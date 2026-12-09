@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en" class="dark" data-theme="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
+    <meta name="theme-color" content="#07090e" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="McHub" />
+    <meta name="description" content="McHub — Jellyfin community hub, Jellyseerr requests, show discussions, and issue reporting." />
+    <title>McHub</title>
+    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link data-trunk rel="css" href="styles/mchub.css" />
+    <link data-trunk rel="copy-dir" href="public" data-target-path="." />
+    <link data-trunk rel="rust" href="crates/mchub-web/Cargo.toml" data-bin="mchub-web" data-wasm-opt="z" data-wasm-opt-params="--enable-bulk-memory-opt --enable-nontrapping-float-to-int --enable-sign-ext --enable-reference-types --converge --strip-debug --strip-producers" />
+    <script defer src="/pwa-register.js"></script>
+  </head>
+  <body>
+    <noscript>McHub requires WebAssembly and JavaScript to load.</noscript>
+  </body>
+</html>

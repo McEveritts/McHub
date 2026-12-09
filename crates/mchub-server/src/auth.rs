@@ -1,0 +1,467 @@
+use crate::config::{extract_origin, Config};
+use crate::crypto::Crypto;
+use crate::db::SessionRecord;
+use crate::error::{ApiError, ApiResult};
+use crate::state::AppState;
+use axum::extract::{ConnectInfo, FromRequestParts, State};
+use axum::http::request::Parts;
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use chrono::{Duration, SecondsFormat, Utc};
+use mchub_models::{LoginRequest, SeerrStatus, SessionResponse};
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+pub const SESSION_COOKIE_NAME: &str = "mchub_session";
+
+#[derive(Clone, Debug)]
+pub struct AuthUser {
+    pub session: SessionRecord,
+    pub jf_access_token: String,
+    pub seerr_cookies: Option<String>,
+}
+
+#[axum::async_trait]
+impl FromRequestParts<Arc<AppState>> for AuthUser {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<AppState>,
+    ) -> Result<Self, Self::Rejection> {
+        let state = Arc::clone(state);
+        let headers = parts.headers.clone();
+        tokio::task::spawn_blocking(move || load_auth_user(&state, &headers))
+            .await
+            .map_err(|e| ApiError::Internal(format!("Auth lookup task failed: {e}")))?
+    }
+}
+
+pub fn extract_session_token(headers: &HeaderMap) -> Option<String> {
+    for val in headers.get_all(header::COOKIE) {
+        let Ok(raw) = val.to_str() else {
+            continue;
+        };
+        for pair in raw.split(';') {
+            let trimmed = pair.trim();
+            if let Some((name, value)) = trimmed.split_once('=') {
+                if name.trim() == SESSION_COOKIE_NAME {
+                    let tok = value.trim();
+                    if !tok.is_empty() {
+                        return Some(tok.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn load_auth_user(state: &AppState, headers: &HeaderMap) -> ApiResult<AuthUser> {
+    let raw_token = extract_session_token(headers)
+        .ok_or_else(|| ApiError::Unauthorized("Authentication required".into()))?;
+    let token_hash = Crypto::hash_token(&raw_token);
+
+    let session = state
+        .db
+        .get_session(&token_hash)?
+        .ok_or_else(|| ApiError::Unauthorized("Session expired or invalid".into()))?;
+
+    let jf_access_token = match state.crypto.decrypt_str(&session.jf_token_enc) {
+        Ok(tok) => tok,
+        Err(err) => {
+            tracing::warn!(error = %err, "Failed to decrypt Jellyfin session token; revoking session");
+            let _ = state.db.delete_session(&token_hash);
+            return Err(ApiError::Unauthorized("Session invalid".into()));
+        }
+    };
+
+    let seerr_cookies = match session.seerr_cookies_enc.as_deref() {
+        Some(enc) => match state.crypto.decrypt_str(enc) {
+            Ok(cookies) if !cookies.trim().is_empty() => Some(cookies),
+            Ok(_) => None,
+            Err(err) => {
+                tracing::warn!(error = %err, "Failed to decrypt Seerr session cookies");
+                None
+            }
+        },
+        None => None,
+    };
+
+    Ok(AuthUser {
+        session,
+        jf_access_token,
+        seerr_cookies,
+    })
+}
+
+pub fn request_is_secure(config: &Config, headers: &HeaderMap) -> bool {
+    if config.trust_proxy {
+        if let Some(proto) = headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(',').next())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return proto.eq_ignore_ascii_case("https");
+        }
+
+        if let Some(fwd) = headers.get("forwarded").and_then(|v| v.to_str().ok()) {
+            for part in fwd.split(';').flat_map(|s| s.split(',')) {
+                let kv = part.trim();
+                if let Some((k, v)) = kv.split_once('=') {
+                    if k.trim().eq_ignore_ascii_case("proto") {
+                        let clean = v.trim().trim_matches('"');
+                        return clean.eq_ignore_ascii_case("https");
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
+        let host_only = strip_host_port(host.trim());
+        if is_loopback_host(host_only) {
+            if let Some(ref origin) = config.public_origin {
+                if origin.starts_with("https://")
+                    && origin.contains(&host_only.to_ascii_lowercase())
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
+    config.cookie_secure_default()
+}
+
+pub fn verify_csrf_origin(config: &Config, headers: &HeaderMap) -> ApiResult<()> {
+    let mut origin_iter = headers.get_all(header::ORIGIN).iter();
+    let candidate_raw = if let Some(first_origin) = origin_iter.next() {
+        if origin_iter.next().is_some() {
+            return Err(ApiError::Forbidden("Cross-origin request rejected".into()));
+        }
+        first_origin
+            .to_str()
+            .ok()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ApiError::Forbidden("Cross-origin request rejected".into()))?
+    } else if let Some(first_referer) = headers.get(header::REFERER) {
+        first_referer
+            .to_str()
+            .ok()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ApiError::Forbidden("Cross-origin request rejected".into()))?
+    } else {
+        return Err(ApiError::Forbidden(
+            "Missing Origin or Referer header".into(),
+        ));
+    };
+
+    if candidate_raw.eq_ignore_ascii_case("null") {
+        return Err(ApiError::Forbidden("Cross-origin request rejected".into()));
+    }
+
+    let Some(candidate_origin) = extract_origin(candidate_raw) else {
+        return Err(ApiError::Forbidden("Cross-origin request rejected".into()));
+    };
+
+    if let Some(ref pub_origin) = config.public_origin {
+        if candidate_origin == *pub_origin {
+            return Ok(());
+        }
+    }
+
+    let secure = request_is_secure(config, headers);
+    let scheme = if secure { "https" } else { "http" };
+
+    if let Some(host) = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(host_origin) = extract_origin(&format!("{scheme}://{host}")) {
+            if candidate_origin == host_origin {
+                return Ok(());
+            }
+        }
+    }
+
+    if config.trust_proxy {
+        if let Some(xfh) = headers
+            .get_all("x-forwarded-host")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|s| s.split(','))
+            .map(str::trim)
+            .rfind(|s| !s.is_empty())
+        {
+            if let Some(xfh_origin) = extract_origin(&format!("{scheme}://{xfh}")) {
+                if candidate_origin == xfh_origin {
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    Err(ApiError::Forbidden("Cross-origin request rejected".into()))
+}
+
+pub fn client_ip_key(config: &Config, headers: &HeaderMap, remote: Option<SocketAddr>) -> String {
+    if config.trust_proxy {
+        if let Some(real_ip) = headers
+            .get("x-real-ip")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return real_ip.to_string();
+        }
+        if let Some(xff) = headers
+            .get_all("x-forwarded-for")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|s| s.split(','))
+            .map(str::trim)
+            .rfind(|s| !s.is_empty())
+        {
+            return xff.to_string();
+        }
+    }
+
+    remote
+        .map(|addr| addr.ip().to_string())
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+pub fn build_seerr_status(config: &Config, session: &SessionRecord) -> SeerrStatus {
+    let demo_seerr = config.demo_mode && config.jellyseerr_url.is_none();
+    SeerrStatus {
+        configured: config.jellyseerr_url.is_some() || demo_seerr,
+        connected: session.seerr_cookies_enc.is_some(),
+        username: session.seerr_username.clone(),
+        email: session.seerr_email.clone(),
+        demo_mode: demo_seerr,
+        proxy_url: "/seerr-proxy/".to_string(),
+        last_error: session.seerr_last_error.clone(),
+    }
+}
+
+pub fn router() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/auth/login", post(login_handler))
+        .route("/auth/logout", post(logout_handler))
+        .route("/auth/me", get(me_handler))
+}
+
+async fn login_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    remote: Option<ConnectInfo<SocketAddr>>,
+    Json(req): Json<LoginRequest>,
+) -> ApiResult<Response> {
+    verify_csrf_origin(&state.config, &headers)?;
+
+    let username = req.username.trim();
+    if username.is_empty() || username.chars().count() > 128 {
+        return Err(ApiError::BadRequest("Username is required".into()));
+    }
+    if req.password.is_empty() || req.password.len() > 512 {
+        return Err(ApiError::BadRequest("Password is required".into()));
+    }
+
+    let ip = client_ip_key(&state.config, &headers, remote.map(|c| c.0));
+    let rate_key = format!("{ip}:{}", username.to_ascii_lowercase());
+    if let Err(retry_secs) = state.login_limiter.check_and_record(&rate_key) {
+        return Err(ApiError::TooManyRequests(format!(
+            "Too many login attempts. Please wait {retry_secs}s and try again."
+        )));
+    }
+
+    let jf = crate::jellyfin::authenticate(&state, username, &req.password).await?;
+
+    let user = state.db.upsert_user(
+        &jf.user_id,
+        &jf.username,
+        &jf.display_name,
+        jf.is_admin,
+        jf.primary_image_tag.as_deref(),
+    )?;
+
+    let (seerr_cookies_enc, seerr_username, seerr_email, seerr_last_error) =
+        if state.config.jellyseerr_url.is_some() {
+            match crate::seerr::authenticate_with_jellyfin(&state, username, &req.password).await {
+                Ok(outcome) => {
+                    let enc = state
+                        .crypto
+                        .encrypt_str(&outcome.cookie_header)
+                        .map_err(|e| ApiError::Internal(format!("Encrypt seerr cookie: {e}")))?;
+                    (Some(enc), outcome.username, outcome.email, None)
+                }
+                Err(err_msg) => (None, None, None, Some(err_msg)),
+            }
+        } else if state.config.demo_mode {
+            let demo_cookie = format!(
+                "mchub_demo_seerr=1; mchub_demo_user={}",
+                urlencoding::encode(&jf.username)
+            );
+            let enc = state
+                .crypto
+                .encrypt_str(&demo_cookie)
+                .map_err(|e| ApiError::Internal(format!("Encrypt demo seerr cookie: {e}")))?;
+            (
+                Some(enc),
+                Some(jf.display_name.clone()),
+                Some(format!("{}@hub.local", jf.username.to_ascii_lowercase())),
+                None,
+            )
+        } else {
+            (None, None, None, None)
+        };
+
+    let jf_token_enc = state
+        .crypto
+        .encrypt_str(&jf.access_token)
+        .map_err(|e| ApiError::Internal(format!("Encrypt Jellyfin token: {e}")))?;
+
+    let raw_session_token = Crypto::generate_session_token();
+    let token_hash = Crypto::hash_token(&raw_session_token);
+    let ttl_secs = state.config.session_ttl_hours * 3600;
+    let expires_at = (Utc::now() + Duration::hours(state.config.session_ttl_hours))
+        .to_rfc3339_opts(SecondsFormat::Millis, true);
+
+    state.db.create_session(
+        &token_hash,
+        &user.id,
+        &jf_token_enc,
+        &jf.device_id,
+        seerr_cookies_enc.as_deref(),
+        seerr_username.as_deref(),
+        seerr_email.as_deref(),
+        seerr_last_error.as_deref(),
+        &expires_at,
+    )?;
+
+    let session_record = SessionRecord {
+        token_hash,
+        user: user.clone(),
+        jf_token_enc,
+        jf_device_id: jf.device_id,
+        seerr_cookies_enc,
+        seerr_username,
+        seerr_email,
+        seerr_last_error,
+        expires_at: expires_at.clone(),
+    };
+
+    let seerr = build_seerr_status(&state.config, &session_record);
+    let payload = SessionResponse {
+        user,
+        seerr,
+        demo_mode: state.config.demo_mode,
+        jellyfin_public_url: state
+            .config
+            .effective_jellyfin_public_url()
+            .map(str::to_string),
+        expires_at,
+    };
+
+    let secure_attr = if request_is_secure(&state.config, &headers) {
+        "; Secure"
+    } else {
+        ""
+    };
+    let cookie_val = format!(
+        "{SESSION_COOKIE_NAME}={raw_session_token}; HttpOnly; SameSite=Lax; Path=/; Max-Age={ttl_secs}{secure_attr}"
+    );
+
+    let mut resp = (StatusCode::OK, Json(payload)).into_response();
+    resp.headers_mut().insert(
+        header::SET_COOKIE,
+        HeaderValue::from_str(&cookie_val)
+            .map_err(|e| ApiError::Internal(format!("Invalid Set-Cookie header: {e}")))?,
+    );
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(resp)
+}
+
+async fn logout_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    verify_csrf_origin(&state.config, &headers)?;
+
+    if let Some(raw_token) = extract_session_token(&headers) {
+        let token_hash = Crypto::hash_token(&raw_token);
+        if let Ok(Some(session)) = state.db.get_session(&token_hash) {
+            let _ = state.db.delete_session(&token_hash);
+            if let Ok(jf_token) = state.crypto.decrypt_str(&session.jf_token_enc) {
+                crate::jellyfin::notify_logout(&state, &jf_token, &session.jf_device_id).await;
+            }
+        } else {
+            let _ = state.db.delete_session(&token_hash);
+        }
+    }
+
+    let secure_attr = if request_is_secure(&state.config, &headers) {
+        "; Secure"
+    } else {
+        ""
+    };
+    let clear_cookie =
+        format!("{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0{secure_attr}");
+
+    let mut resp = (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response();
+    resp.headers_mut().insert(
+        header::SET_COOKIE,
+        HeaderValue::from_str(&clear_cookie)
+            .map_err(|e| ApiError::Internal(format!("Invalid clear cookie header: {e}")))?,
+    );
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(resp)
+}
+
+async fn me_handler(State(state): State<Arc<AppState>>, auth: AuthUser) -> ApiResult<Response> {
+    let seerr = build_seerr_status(&state.config, &auth.session);
+    let payload = SessionResponse {
+        user: auth.session.user,
+        seerr,
+        demo_mode: state.config.demo_mode,
+        jellyfin_public_url: state
+            .config
+            .effective_jellyfin_public_url()
+            .map(str::to_string),
+        expires_at: auth.session.expires_at,
+    };
+
+    let mut resp = (StatusCode::OK, Json(payload)).into_response();
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(resp)
+}
+
+fn strip_host_port(host: &str) -> &str {
+    if host.starts_with('[') {
+        if let Some(end) = host.find(']') {
+            return &host[..=end];
+        }
+        return host;
+    }
+    host.split(':').next().unwrap_or(host)
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host == "127.0.0.1"
+        || host == "[::1]"
+        || host == "::1"
+}

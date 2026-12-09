@@ -1,0 +1,46 @@
+[package]
+name = "mchub-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "mchub-server"
+path = "src/main.rs"
+
+[dependencies]
+mchub-models.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+futures.workspace = true
+tokio.workspace = true
+axum.workspace = true
+tower.workspace = true
+tower-http.workspace = true
+rusqlite.workspace = true
+r2d2.workspace = true
+r2d2_sqlite.workspace = true
+aes-gcm.workspace = true
+rand.workspace = true
+base64.workspace = true
+hex.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+url.workspace = true
+urlencoding.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+dotenvy.workspace = true
+reqwest.workspace = true
+bytes.workspace = true
+mime_guess.workspace = true
+http.workspace = true
+rustls.workspace = true
+
+[dev-dependencies]
+tempfile = "3.14"
+tokio-tungstenite = "0.24"

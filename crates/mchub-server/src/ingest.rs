@@ -1,0 +1,632 @@
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::{
+    extract::{Query, State},
+    http::{HeaderMap, StatusCode},
+    Json,
+};
+use mchub_models::{MediaKind, MediaRef, WsServerEvent};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tracing::{info, warn};
+
+use crate::{
+    error::{ApiError, ApiResult},
+    notifications,
+    state::AppState,
+};
+
+#[derive(Debug, Deserialize)]
+pub struct WebhookSecretQuery {
+    secret: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct BatchKey {
+    channel_slug: String,
+    group_key: String,
+}
+
+#[derive(Clone, Debug)]
+struct EpisodeAdded {
+    season: u32,
+    episode: u32,
+    title: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+enum BatchPayload {
+    Movie {
+        title: String,
+        year: Option<u32>,
+        item_id: Option<String>,
+    },
+    Tv {
+        series_title: String,
+        season: u32,
+        episodes: Vec<EpisodeAdded>,
+        item_id: Option<String>,
+        year: Option<u32>,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct PendingBatch {
+    generation: u64,
+    payload: BatchPayload,
+}
+
+#[derive(Debug)]
+pub struct JustAddedBatcher {
+    debounce: Duration,
+    batches: Mutex<HashMap<BatchKey, PendingBatch>>,
+    next_gen: Mutex<u64>,
+}
+
+impl JustAddedBatcher {
+    pub fn new(debounce: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            debounce,
+            batches: Mutex::new(HashMap::new()),
+            next_gen: Mutex::new(1),
+        })
+    }
+
+    pub fn enqueue(self: &Arc<Self>, state: Arc<AppState>, items: Vec<IngestedMediaEvent>) {
+        if items.is_empty() {
+            return;
+        }
+        let mut touched: Vec<(BatchKey, u64)> = Vec::new();
+        {
+            let mut gen_guard = self.next_gen.lock().unwrap_or_else(|e| e.into_inner());
+            let mut map = self.batches.lock().unwrap_or_else(|e| e.into_inner());
+
+            for item in items {
+                let gen = *gen_guard;
+                *gen_guard += 1;
+
+                match item {
+                    IngestedMediaEvent::Movie {
+                        title,
+                        year,
+                        item_id,
+                    } => {
+                        let key = BatchKey {
+                            channel_slug: "movies".to_string(),
+                            group_key: title.to_ascii_lowercase(),
+                        };
+                        map.insert(
+                            key.clone(),
+                            PendingBatch {
+                                generation: gen,
+                                payload: BatchPayload::Movie {
+                                    title,
+                                    year,
+                                    item_id,
+                                },
+                            },
+                        );
+                        touched.push((key, gen));
+                    }
+                    IngestedMediaEvent::Episode {
+                        series_title,
+                        season,
+                        episode,
+                        episode_title,
+                        item_id,
+                        year,
+                    } => {
+                        let key = BatchKey {
+                            channel_slug: "tv".to_string(),
+                            group_key: format!(
+                                "{}::s{:02}",
+                                series_title.to_ascii_lowercase(),
+                                season
+                            ),
+                        };
+                        match map.get_mut(&key) {
+                            Some(existing) => {
+                                existing.generation = gen;
+                                if let BatchPayload::Tv {
+                                    ref mut episodes,
+                                    item_id: ref mut existing_item,
+                                    ..
+                                } = existing.payload
+                                {
+                                    if existing_item.is_none() && item_id.is_some() {
+                                        *existing_item = item_id;
+                                    }
+                                    if !episodes
+                                        .iter()
+                                        .any(|e| e.season == season && e.episode == episode)
+                                    {
+                                        episodes.push(EpisodeAdded {
+                                            season,
+                                            episode,
+                                            title: episode_title,
+                                        });
+                                    }
+                                }
+                            }
+                            None => {
+                                map.insert(
+                                    key.clone(),
+                                    PendingBatch {
+                                        generation: gen,
+                                        payload: BatchPayload::Tv {
+                                            series_title,
+                                            season,
+                                            episodes: vec![EpisodeAdded {
+                                                season,
+                                                episode,
+                                                title: episode_title,
+                                            }],
+                                            item_id,
+                                            year,
+                                        },
+                                    },
+                                );
+                            }
+                        }
+                        touched.push((key, gen));
+                    }
+                }
+            }
+        }
+
+        let debounce = self.debounce;
+        for (key, gen) in touched {
+            let batcher = Arc::clone(self);
+            let app = Arc::clone(&state);
+            tokio::spawn(async move {
+                tokio::time::sleep(debounce).await;
+                batcher.flush_if_generation(&app, &key, gen);
+            });
+        }
+    }
+
+    fn flush_if_generation(&self, state: &AppState, key: &BatchKey, expected_gen: u64) {
+        let taken = {
+            let mut map = self.batches.lock().unwrap_or_else(|e| e.into_inner());
+            match map.get(key) {
+                Some(entry) if entry.generation == expected_gen => map.remove(key),
+                _ => None,
+            }
+        };
+        if let Some(batch) = taken {
+            publish_batch(state, &key.channel_slug, batch.payload);
+        }
+    }
+
+    pub async fn flush_all(&self, state: &AppState) -> usize {
+        let drained: Vec<(BatchKey, PendingBatch)> = {
+            let mut map = self.batches.lock().unwrap_or_else(|e| e.into_inner());
+            map.drain().collect()
+        };
+        let count = drained.len();
+        for (key, batch) in drained {
+            publish_batch(state, &key.channel_slug, batch.payload);
+        }
+        count
+    }
+}
+
+fn publish_batch(state: &AppState, channel_slug: &str, payload: BatchPayload) {
+    let (thread_title, body, media_ref) = format_batch(payload);
+    match state.db.insert_message(
+        channel_slug,
+        None,
+        thread_title.as_deref(),
+        "system-mchub-bot",
+        &body,
+        Some(&media_ref),
+    ) {
+        Ok(msg) => {
+            info!(channel = channel_slug, msg_id = %msg.id, "Posted batched Just Added update");
+            state
+                .chat
+                .broadcast(WsServerEvent::MessageCreated { message: msg });
+        }
+        Err(err) => {
+            warn!(channel = channel_slug, error = %err, "Failed to post batched Just Added update");
+        }
+    }
+}
+
+fn format_batch(payload: BatchPayload) -> (Option<String>, String, MediaRef) {
+    match payload {
+        BatchPayload::Movie {
+            title,
+            year,
+            item_id,
+        } => {
+            let year_suffix = year.map(|y| format!(" ({y})")).unwrap_or_default();
+            let body = format!("Just added to Movies: **{title}**{year_suffix}");
+            let mr = MediaRef {
+                item_id,
+                title: title.clone(),
+                kind: MediaKind::Movie,
+                subtitle: year.map(|y| y.to_string()),
+                year,
+            };
+            (Some(title), body, mr)
+        }
+        BatchPayload::Tv {
+            series_title,
+            season,
+            mut episodes,
+            item_id,
+            year,
+        } => {
+            episodes.sort_by_key(|e| (e.season, e.episode));
+            if episodes.len() == 1 {
+                let ep = &episodes[0];
+                let code = format!("S{:02}E{:02}", ep.season, ep.episode);
+                let title_suffix = ep
+                    .title
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(|t| format!(" · {t}"))
+                    .unwrap_or_default();
+                let body = format!("Just added to TV: **{series_title}** — {code}{title_suffix}");
+                let mr = MediaRef {
+                    item_id,
+                    title: series_title.clone(),
+                    kind: MediaKind::Series,
+                    subtitle: Some(format!("{code}{title_suffix}")),
+                    year,
+                };
+                return (Some(format!("{series_title} · Season {season}")), body, mr);
+            }
+
+            let numbers: BTreeSet<u32> = episodes.iter().map(|e| e.episode).collect();
+            let count = numbers.len();
+            let range_str = summarize_episode_range(&numbers);
+            let body = format!(
+                "Just added to TV: **{series_title} Season {season}** — {count} episodes added ({range_str})"
+            );
+            let mr = MediaRef {
+                item_id,
+                title: series_title.clone(),
+                kind: MediaKind::Series,
+                subtitle: Some(format!("Season {season} · {count} episodes")),
+                year,
+            };
+            (Some(format!("{series_title} · Season {season}")), body, mr)
+        }
+    }
+}
+
+fn summarize_episode_range(nums: &BTreeSet<u32>) -> String {
+    let vec: Vec<u32> = nums.iter().copied().collect();
+    if vec.is_empty() {
+        return String::new();
+    }
+    let first = vec[0];
+    let last = *vec.last().unwrap_or(&first);
+    let contiguous = vec.windows(2).all(|w| w[1] == w[0] + 1);
+    if contiguous {
+        format!("E{:02}–E{:02}", first, last)
+    } else if vec.len() <= 5 {
+        vec.iter()
+            .map(|n| format!("E{n:02}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    } else {
+        format!("E{:02}…E{:02}", first, last)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IngestedMediaEvent {
+    Movie {
+        title: String,
+        year: Option<u32>,
+        item_id: Option<String>,
+    },
+    Episode {
+        series_title: String,
+        season: u32,
+        episode: u32,
+        episode_title: Option<String>,
+        item_id: Option<String>,
+        year: Option<u32>,
+    },
+}
+
+pub fn parse_ingest_payload(raw: &Value) -> Result<(Vec<IngestedMediaEvent>, bool), String> {
+    // 1. Sonarr / Radarr style (`eventType`)
+    if let Some(event_type) = raw.get("eventType").and_then(|v| v.as_str()) {
+        if event_type.eq_ignore_ascii_case("Test") {
+            return Ok((Vec::new(), true));
+        }
+        if !matches!(
+            event_type.to_ascii_lowercase().as_str(),
+            "download" | "import" | "movieadded"
+        ) {
+            return Ok((Vec::new(), true));
+        }
+
+        if let Some(series) = raw.get("series") {
+            let series_title = non_empty_str(series.get("title"))
+                .ok_or_else(|| "Sonarr payload missing series.title".to_string())?;
+            let series_year = series
+                .get("year")
+                .and_then(|v| v.as_u64())
+                .map(|y| y as u32);
+            let mut events = Vec::new();
+            if let Some(episodes) = raw.get("episodes").and_then(|v| v.as_array()) {
+                for ep in episodes {
+                    let season =
+                        ep.get("seasonNumber").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
+                    let episode = ep
+                        .get("episodeNumber")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(1) as u32;
+                    let ep_title = non_empty_str(ep.get("title"));
+                    events.push(IngestedMediaEvent::Episode {
+                        series_title: series_title.clone(),
+                        season,
+                        episode,
+                        episode_title: ep_title,
+                        item_id: None,
+                        year: series_year,
+                    });
+                }
+            }
+            if events.is_empty() {
+                events.push(IngestedMediaEvent::Episode {
+                    series_title,
+                    season: 1,
+                    episode: 1,
+                    episode_title: None,
+                    item_id: None,
+                    year: series_year,
+                });
+            }
+            return Ok((events, false));
+        }
+
+        if let Some(movie) = raw.get("movie") {
+            let title = non_empty_str(movie.get("title"))
+                .ok_or_else(|| "Radarr payload missing movie.title".to_string())?;
+            let year = movie.get("year").and_then(|v| v.as_u64()).map(|y| y as u32);
+            return Ok((
+                vec![IngestedMediaEvent::Movie {
+                    title,
+                    year,
+                    item_id: None,
+                }],
+                false,
+            ));
+        }
+    }
+
+    // 2. Jellyfin Webhook Plugin (`NotificationType` / `ItemType`)
+    if raw.get("NotificationType").is_some() || raw.get("ItemType").is_some() {
+        if let Some(nt) = raw.get("NotificationType").and_then(|v| v.as_str()) {
+            let lower = nt.to_ascii_lowercase();
+            if !lower.contains("itemadded") && !lower.contains("test") {
+                return Ok((Vec::new(), true));
+            }
+            if lower.contains("test") {
+                return Ok((Vec::new(), true));
+            }
+        }
+        let item_type = non_empty_str(raw.get("ItemType")).unwrap_or_default();
+        let item_id = non_empty_str(raw.get("ItemId"));
+        let year = raw
+            .get("Year")
+            .or_else(|| raw.get("ProductionYear"))
+            .and_then(|v| v.as_u64())
+            .map(|y| y as u32);
+
+        if item_type.eq_ignore_ascii_case("Movie") {
+            let title = non_empty_str(raw.get("Name"))
+                .ok_or_else(|| "Jellyfin webhook Movie missing Name".to_string())?;
+            return Ok((
+                vec![IngestedMediaEvent::Movie {
+                    title,
+                    year,
+                    item_id,
+                }],
+                false,
+            ));
+        }
+        if item_type.eq_ignore_ascii_case("Episode") || raw.get("SeriesName").is_some() {
+            let series_title = non_empty_str(raw.get("SeriesName"))
+                .or_else(|| non_empty_str(raw.get("Name")))
+                .ok_or_else(|| "Jellyfin webhook Episode missing SeriesName".to_string())?;
+            let season = raw
+                .get("SeasonNumber")
+                .or_else(|| raw.get("ParentIndexNumber"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(1) as u32;
+            let episode = raw
+                .get("EpisodeNumber")
+                .or_else(|| raw.get("IndexNumber"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(1) as u32;
+            let episode_title = non_empty_str(raw.get("Name")).filter(|n| n != &series_title);
+            return Ok((
+                vec![IngestedMediaEvent::Episode {
+                    series_title,
+                    season,
+                    episode,
+                    episode_title,
+                    item_id,
+                    year,
+                }],
+                false,
+            ));
+        }
+        return Ok((Vec::new(), true));
+    }
+
+    // 3. Generic JSON (`{ kind, title, ... }`)
+    let kind = non_empty_str(raw.get("kind"))
+        .unwrap_or_else(|| "movie".to_string())
+        .to_ascii_lowercase();
+    let title = non_empty_str(raw.get("title"));
+    let series_title = non_empty_str(raw.get("series_title"));
+    let item_id = non_empty_str(raw.get("item_id"));
+    let year = raw.get("year").and_then(|v| v.as_u64()).map(|y| y as u32);
+
+    if matches!(kind.as_str(), "series" | "episode" | "tv") || series_title.is_some() {
+        let series = series_title
+            .or(title.clone())
+            .ok_or_else(|| "Generic TV ingest missing title/series_title".to_string())?;
+        let season = raw.get("season").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
+        let episode = raw.get("episode").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
+        return Ok((
+            vec![IngestedMediaEvent::Episode {
+                series_title: series,
+                season,
+                episode,
+                episode_title: title,
+                item_id,
+                year,
+            }],
+            false,
+        ));
+    }
+
+    let movie_title =
+        title.ok_or_else(|| "Ingest payload missing recognizable title".to_string())?;
+    Ok((
+        vec![IngestedMediaEvent::Movie {
+            title: movie_title,
+            year,
+            item_id,
+        }],
+        false,
+    ))
+}
+
+fn non_empty_str(v: Option<&Value>) -> Option<String> {
+    v.and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+pub async fn just_added_webhook_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<WebhookSecretQuery>,
+    Json(payload): Json<Value>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let expected = state
+        .config
+        .ingest_webhook_secret
+        .as_deref()
+        .ok_or_else(|| {
+            ApiError::ServiceUnavailable("MCHUB_INGEST_WEBHOOK_SECRET is not configured".into())
+        })?;
+
+    let provided = notifications::extract_webhook_secret(&headers)
+        .or_else(|| {
+            query
+                .secret
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .ok_or_else(|| ApiError::Unauthorized("Missing webhook secret".into()))?;
+
+    if !notifications::constant_time_eq(provided, expected) {
+        return Err(ApiError::Unauthorized("Invalid webhook secret".into()));
+    }
+
+    let (events, ignored) = parse_ingest_payload(&payload).map_err(ApiError::BadRequest)?;
+    if ignored || events.is_empty() {
+        return Ok((
+            StatusCode::OK,
+            Json(json!({ "ok": true, "queued": 0, "ignored": true })),
+        ));
+    }
+
+    let queued = events.len();
+    state.just_added_batcher.enqueue(Arc::clone(&state), events);
+
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({ "ok": true, "queued": queued, "ignored": false })),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_sonarr_radarr_and_jellyfin_and_formats_batch() {
+        let sonarr = json!({
+            "eventType": "Download",
+            "series": { "title": "Severance", "year": 2022 },
+            "episodes": [
+                { "seasonNumber": 2, "episodeNumber": 1, "title": "Hello, Ms. Cobel" },
+                { "seasonNumber": 2, "episodeNumber": 2, "title": "Goodbye, Mrs. Selvig" },
+                { "seasonNumber": 2, "episodeNumber": 3, "title": "Who Is Alive?" }
+            ]
+        });
+        let (events, ignored) = parse_ingest_payload(&sonarr).expect("sonarr parse");
+        assert!(!ignored);
+        assert_eq!(events.len(), 3);
+
+        let eps = events
+            .iter()
+            .filter_map(|e| match e {
+                IngestedMediaEvent::Episode {
+                    season,
+                    episode,
+                    episode_title,
+                    ..
+                } => Some(EpisodeAdded {
+                    season: *season,
+                    episode: *episode,
+                    title: episode_title.clone(),
+                }),
+                _ => None,
+            })
+            .collect();
+        let (_, body, mr) = format_batch(BatchPayload::Tv {
+            series_title: "Severance".to_string(),
+            season: 2,
+            episodes: eps,
+            item_id: None,
+            year: Some(2022),
+        });
+        assert!(body.contains("Severance Season 2"));
+        assert!(body.contains("3 episodes added (E01–E03)"));
+        assert_eq!(mr.kind, MediaKind::Series);
+
+        let radarr = json!({
+            "eventType": "Download",
+            "movie": { "title": "Dune: Part Two", "year": 2024 }
+        });
+        let (mov_events, _) = parse_ingest_payload(&radarr).expect("radarr parse");
+        assert_eq!(
+            mov_events,
+            vec![IngestedMediaEvent::Movie {
+                title: "Dune: Part Two".to_string(),
+                year: Some(2024),
+                item_id: None
+            }]
+        );
+
+        let jf = json!({
+            "NotificationType": "ItemAdded",
+            "ItemType": "Episode",
+            "SeriesName": "Andor",
+            "Name": "One Way Out",
+            "ParentIndexNumber": 1,
+            "IndexNumber": 10,
+            "ItemId": "jf-andor-10"
+        });
+        let (jf_events, _) = parse_ingest_payload(&jf).expect("jf parse");
+        assert_eq!(jf_events.len(), 1);
+    }
+}

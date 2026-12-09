@@ -1,0 +1,989 @@
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use axum::{
+    body::Bytes,
+    extract::{Path, Query, State},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    response::Response,
+    routing::{get, post},
+    Json, Router,
+};
+use mchub_models::{
+    derive_issue_summary, extract_mentions, is_safe_media_id, CreateIssueCommentRequest,
+    CreateIssueRequest, DuplicateCheckResponse, IssueComment, IssueDetailResponse,
+    IssueListResponse, IssueSeverity, IssueStatus, IssueSummary, MediaKind, MergeIssueRequest,
+    MergeIssueResponse, NotificationKind, Platform, PlaybackContextResponse, PlaybackSuggestion,
+    RefreshMetadataResponse, ScreenshotUploadResponse, UpdateIssueRequest, VoteResponse,
+    WsServerEvent, DEFAULT_ISSUE_PAGE_LIMIT, MAX_ADMIN_NOTE_CHARS, MAX_COMMENT_BODY_CHARS,
+    MAX_ISSUE_DESCRIPTION_CHARS, MAX_ISSUE_PAGE_LIMIT, MAX_ISSUE_SUMMARY_CHARS,
+    MAX_MEDIA_DETAIL_CHARS, MAX_MEDIA_TITLE_CHARS, MAX_PLATFORM_DETAIL_CHARS, MAX_SCREENSHOT_BYTES,
+    MAX_SEARCH_QUERY_CHARS, MAX_SYMPTOM_CHARS,
+};
+use serde::Deserialize;
+
+use crate::{
+    attachments,
+    auth::{self, AuthUser},
+    db::IssueFilter,
+    error::{ApiError, ApiResult},
+    jellyfin,
+    state::AppState,
+    webhooks::{self, AlertEvent},
+};
+
+#[derive(Debug, Deserialize)]
+struct ListIssuesQuery {
+    status: Option<String>,
+    media_kind: Option<String>,
+    platform: Option<String>,
+    severity: Option<String>,
+    q: Option<String>,
+    #[serde(default)]
+    mine: bool,
+    sort: Option<String>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DuplicateQuery {
+    item_id: Option<String>,
+    title: Option<String>,
+    kind: Option<String>,
+}
+
+pub fn api_router() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/", get(list_issues).post(create_issue))
+        .route("/playback-context", get(playback_context))
+        .route("/duplicates", get(check_duplicates))
+        .route(
+            "/:id",
+            get(get_issue).patch(update_issue).delete(delete_issue),
+        )
+        .route("/:id/vote", post(vote_issue))
+        .route("/:id/comments", post(create_comment))
+        .route("/:id/merge", post(merge_issue))
+        .route("/:id/refresh-metadata", post(refresh_metadata))
+}
+
+async fn list_issues(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Query(params): Query<ListIssuesQuery>,
+) -> ApiResult<Json<IssueListResponse>> {
+    let status = parse_optional_enum(params.status.as_deref(), IssueStatus::parse, "status")?;
+    let media_kind =
+        parse_optional_enum(params.media_kind.as_deref(), MediaKind::parse, "media_kind")?;
+    let platform = parse_optional_enum(params.platform.as_deref(), Platform::parse, "platform")?;
+    let severity =
+        parse_optional_enum(params.severity.as_deref(), IssueSeverity::parse, "severity")?;
+
+    let query = match params.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(q) => {
+            if q.chars().count() > MAX_SEARCH_QUERY_CHARS {
+                return Err(ApiError::BadRequest(format!(
+                    "Search query exceeds {MAX_SEARCH_QUERY_CHARS} characters."
+                )));
+            }
+            Some(q.to_string())
+        }
+        None => None,
+    };
+
+    let sort = match params
+        .sort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None | Some("newest") => "newest".to_string(),
+        Some("votes") => "votes".to_string(),
+        Some("updated") => "updated".to_string(),
+        Some(other) => {
+            return Err(ApiError::BadRequest(format!(
+                "Invalid sort '{other}'. Expected 'newest', 'votes', or 'updated'."
+            )));
+        }
+    };
+
+    let limit = params
+        .limit
+        .unwrap_or(DEFAULT_ISSUE_PAGE_LIMIT)
+        .clamp(1, MAX_ISSUE_PAGE_LIMIT);
+    let offset = params.offset.unwrap_or(0).max(0);
+
+    let filter = IssueFilter {
+        status,
+        media_kind,
+        platform,
+        severity,
+        query,
+        reporter_id: if params.mine {
+            Some(auth.session.user.id.clone())
+        } else {
+            None
+        },
+        sort,
+        limit,
+        offset,
+    };
+
+    let counts = state.db.issue_counts()?;
+    let (issues, total_matching, has_more) =
+        state.db.list_issues(&filter, &auth.session.user.id)?;
+
+    Ok(Json(IssueListResponse {
+        counts,
+        issues,
+        total_matching,
+        has_more,
+    }))
+}
+
+fn parse_optional_enum<T, F>(raw: Option<&str>, parser: F, field: &str) -> ApiResult<Option<T>>
+where
+    F: Fn(&str) -> Option<T>,
+{
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    parser(trimmed)
+        .map(Some)
+        .ok_or_else(|| ApiError::BadRequest(format!("Invalid {field} filter '{trimmed}'.")))
+}
+
+async fn create_issue(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    auth: AuthUser,
+    Json(req): Json<CreateIssueRequest>,
+) -> ApiResult<(StatusCode, Json<IssueSummary>)> {
+    auth::verify_csrf_origin(&state.config, &headers)?;
+
+    if !auth.session.user.is_admin {
+        if let Err(wait_secs) = state.issue_limiter.check_and_record(&auth.session.user.id) {
+            return Err(ApiError::TooManyRequests(format!(
+                "You've opened several issues recently — please wait {wait_secs}s before submitting another."
+            )));
+        }
+    }
+
+    let media_title = require_trimmed(&req.media_title, MAX_MEDIA_TITLE_CHARS, "media_title")?;
+    let symptom = optional_trimmed(req.symptom.as_deref(), MAX_SYMPTOM_CHARS, "symptom")?;
+    let has_specific_symptom = symptom
+        .as_deref()
+        .is_some_and(|s| !s.eq_ignore_ascii_case("other"));
+    let description = if has_specific_symptom {
+        optional_trimmed(
+            Some(req.description.as_str()),
+            MAX_ISSUE_DESCRIPTION_CHARS,
+            "description",
+        )?
+        .unwrap_or_default()
+    } else {
+        require_trimmed(&req.description, MAX_ISSUE_DESCRIPTION_CHARS, "description")?
+    };
+
+    let media_item_id = match req
+        .media_item_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(id) => {
+            if !is_safe_media_id(id) {
+                return Err(ApiError::BadRequest(
+                    "media_item_id contains invalid characters.".to_string(),
+                ));
+            }
+            Some(id.to_string())
+        }
+        None => None,
+    };
+
+    let media_detail = optional_trimmed(
+        req.media_detail.as_deref(),
+        MAX_MEDIA_DETAIL_CHARS,
+        "media_detail",
+    )?;
+    let platform_details = optional_trimmed(
+        req.platform_details.as_deref(),
+        MAX_PLATFORM_DETAIL_CHARS,
+        "platform_details",
+    )?;
+    let explicit_summary =
+        optional_trimmed(req.summary.as_deref(), MAX_ISSUE_SUMMARY_CHARS, "summary")?;
+
+    let summary = explicit_summary
+        .unwrap_or_else(|| derive_issue_summary(&media_title, symptom.as_deref(), req.platform));
+
+    let snapshot = req
+        .snapshot_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|tok| {
+            state
+                .snapshot_cache
+                .take_for_user(tok, &auth.session.user.id)
+        });
+
+    let normalized = CreateIssueRequest {
+        platform: req.platform,
+        platform_details,
+        media_kind: req.media_kind,
+        media_item_id,
+        media_title,
+        media_detail,
+        symptom,
+        summary: Some(summary.clone()),
+        description,
+        severity: req.severity,
+        snapshot_token: None,
+    };
+
+    let issue = state.db.create_issue_with_snapshot(
+        &auth.session.user.id,
+        &normalized,
+        &summary,
+        snapshot.as_ref(),
+    )?;
+
+    state.chat.broadcast(WsServerEvent::IssueCreated {
+        issue: issue.clone(),
+        counts: state.db.issue_counts()?,
+    });
+
+    let alert = if issue.severity == IssueSeverity::Outage {
+        AlertEvent::OutageIssue(issue.clone())
+    } else {
+        AlertEvent::NewIssue(issue.clone())
+    };
+    webhooks::spawn_dispatch(Arc::clone(&state), alert);
+
+    Ok((StatusCode::CREATED, Json(issue)))
+}
+
+async fn playback_context(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+) -> ApiResult<Json<PlaybackContextResponse>> {
+    let Some(snap) = jellyfin::fetch_user_playback_snapshot(&state, &auth).await else {
+        return Ok(Json(PlaybackContextResponse { suggestion: None }));
+    };
+
+    let device_parts: Vec<&str> = [snap.client_name.as_deref(), snap.device_name.as_deref()]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let device_label = if device_parts.is_empty() {
+        snap.suggested_platform.label().to_string()
+    } else {
+        device_parts.join(" · ")
+    };
+
+    let suggestion = PlaybackSuggestion {
+        media_kind: snap.media_kind,
+        media_item_id: snap.media_item_id.clone(),
+        media_title: snap.media_title.clone(),
+        media_detail: snap.media_detail.clone(),
+        device_label,
+        platform: snap.suggested_platform,
+        position_label: snap.position_label.clone(),
+        is_active_now: !snap.is_paused,
+        captured_at: snap.captured_at.clone(),
+        snapshot_token: state.snapshot_cache.insert(&auth.session.user.id, snap),
+    };
+
+    Ok(Json(PlaybackContextResponse {
+        suggestion: Some(suggestion),
+    }))
+}
+
+async fn check_duplicates(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Query(query): Query<DuplicateQuery>,
+) -> ApiResult<Json<DuplicateCheckResponse>> {
+    let kind = parse_optional_enum(query.kind.as_deref(), MediaKind::parse, "kind")?;
+    let title = query.title.as_deref().unwrap_or("").trim();
+    let matches = state.db.find_duplicate_issues(
+        query.item_id.as_deref(),
+        title,
+        kind,
+        &auth.session.user.id,
+    )?;
+    Ok(Json(DuplicateCheckResponse { matches }))
+}
+
+async fn get_issue(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> ApiResult<Json<IssueDetailResponse>> {
+    let issue = state
+        .db
+        .get_issue(&id, &auth.session.user.id)?
+        .ok_or_else(|| ApiError::NotFound("Issue not found.".to_string()))?;
+
+    let comments = state.db.list_issue_comments(&id)?;
+    let is_admin = auth.session.user.is_admin;
+
+    let playback_snapshot = if is_admin && issue.has_playback_snapshot {
+        state.db.get_issue_playback_snapshot(&id)?
+    } else {
+        None
+    };
+
+    let jellyfin_admin_url = if is_admin {
+        issue
+            .media_item_id
+            .as_deref()
+            .filter(|mid| is_safe_media_id(mid))
+            .and_then(|mid| {
+                state.config.effective_jellyfin_public_url().map(|base| {
+                    format!(
+                        "{}/web/index.html#!/details?id={mid}",
+                        base.trim_end_matches('/')
+                    )
+                })
+            })
+    } else {
+        None
+    };
+
+    let can_refresh_metadata = is_admin && issue.media_item_id.is_some();
+
+    Ok(Json(IssueDetailResponse {
+        issue,
+        comments,
+        playback_snapshot,
+        jellyfin_admin_url,
+        can_refresh_metadata,
+    }))
+}
+
+async fn update_issue(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateIssueRequest>,
+) -> ApiResult<Json<IssueSummary>> {
+    auth::verify_csrf_origin(&state.config, &headers)?;
+
+    let existing = state
+        .db
+        .get_issue(&id, &auth.session.user.id)?
+        .ok_or_else(|| ApiError::NotFound("Issue not found.".to_string()))?;
+
+    let is_admin = auth.session.user.is_admin;
+    let is_reporter = existing.reporter.id == auth.session.user.id;
+
+    if !is_admin {
+        if !is_reporter {
+            return Err(ApiError::Forbidden(
+                "You do not have permission to update this issue.".to_string(),
+            ));
+        }
+        if req.admin_note.is_some() {
+            return Err(ApiError::Forbidden(
+                "Only administrators can set an admin note.".to_string(),
+            ));
+        }
+        if let Some(new_sev) = req.severity {
+            if new_sev != existing.severity && existing.status != IssueStatus::Open {
+                return Err(ApiError::Forbidden(
+                    "Severity can only be changed while the issue is open.".to_string(),
+                ));
+            }
+        }
+        if let Some(new_status) = req.status {
+            if new_status != existing.status {
+                let allowed = matches!(
+                    existing.status,
+                    IssueStatus::Open | IssueStatus::Investigating
+                ) && new_status == IssueStatus::Resolved;
+                if !allowed {
+                    return Err(ApiError::Forbidden(
+                        "You can only mark your own open or investigating issue as resolved."
+                            .to_string(),
+                    ));
+                }
+            }
+        }
+    }
+
+    let admin_note_owned: Option<Option<String>> = match req.admin_note {
+        None => None,
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Some(None)
+            } else {
+                if trimmed.chars().count() > MAX_ADMIN_NOTE_CHARS {
+                    return Err(ApiError::BadRequest(format!(
+                        "Admin note exceeds {MAX_ADMIN_NOTE_CHARS} characters."
+                    )));
+                }
+                Some(Some(trimmed.to_string()))
+            }
+        }
+    };
+
+    let status_changed = req.status.filter(|&s| s != existing.status);
+    let note_changed = match &admin_note_owned {
+        Some(Some(new_note)) => existing.admin_note.as_deref() != Some(new_note.as_str()),
+        Some(None) => existing.admin_note.is_some(),
+        None => false,
+    };
+
+    let status_note_body = match (status_changed, note_changed, &admin_note_owned) {
+        (Some(new_status), true, Some(Some(note))) => Some(format!(
+            "Status changed from {} to {} — {}",
+            existing.status.label(),
+            new_status.label(),
+            note
+        )),
+        (Some(new_status), _, _) => Some(format!(
+            "Status changed from {} to {}",
+            existing.status.label(),
+            new_status.label()
+        )),
+        (None, true, Some(Some(note))) => Some(format!("Admin note updated: {note}")),
+        (None, true, Some(None)) => Some("Admin note cleared".to_string()),
+        _ => None,
+    };
+
+    let admin_note_ref: Option<Option<&str>> =
+        admin_note_owned.as_ref().map(|inner| inner.as_deref());
+
+    let updated = state
+        .db
+        .update_issue(
+            &id,
+            &auth.session.user.id,
+            &auth.session.user.display_name,
+            req.status,
+            req.severity,
+            admin_note_ref,
+            status_note_body.as_deref(),
+        )?
+        .ok_or_else(|| ApiError::NotFound("Issue not found.".to_string()))?;
+
+    if status_changed.is_some() || note_changed {
+        let title = if let Some(new_status) = status_changed {
+            format!("{} moved to {}", updated.media_title, new_status.label())
+        } else {
+            format!("Update on {}", updated.media_title)
+        };
+        let note = status_note_body.as_deref().unwrap_or(&updated.summary);
+        let link = format!("/issues?id={}", updated.id);
+        for uid in state.db.issue_watcher_ids(&id)? {
+            if uid != auth.session.user.id {
+                crate::notifications::notify_user(
+                    &state,
+                    &uid,
+                    NotificationKind::IssueStatus,
+                    &title,
+                    note,
+                    &link,
+                    Some(&auth.session.user.id),
+                );
+            }
+        }
+    }
+
+    if is_admin {
+        let _ = state.db.record_audit(
+            Some(&auth.session.user),
+            "issue_updated",
+            "issue",
+            &updated.id,
+            &format!(
+                "Updated [{}] -> {} ({})",
+                updated.summary,
+                updated.status.label(),
+                updated.severity.label()
+            ),
+            None,
+        );
+    }
+
+    if updated.severity == IssueSeverity::Outage && existing.severity != IssueSeverity::Outage {
+        webhooks::spawn_dispatch(Arc::clone(&state), AlertEvent::OutageIssue(updated.clone()));
+    }
+
+    state.chat.broadcast(WsServerEvent::IssueUpdated {
+        issue: updated.clone(),
+        counts: state.db.issue_counts()?,
+    });
+
+    if status_note_body
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        if let Some(comment) = state.db.list_issue_comments(&id)?.into_iter().last() {
+            state.chat.broadcast(WsServerEvent::IssueCommentCreated {
+                issue_id: updated.id.clone(),
+                comment,
+                comment_count: updated.comment_count,
+            });
+        }
+    }
+
+    Ok(Json(updated))
+}
+
+async fn delete_issue(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    auth::verify_csrf_origin(&state.config, &headers)?;
+
+    let existing = state
+        .db
+        .get_issue(&id, &auth.session.user.id)?
+        .ok_or_else(|| ApiError::NotFound("Issue not found.".to_string()))?;
+
+    let can_delete = auth.session.user.is_admin
+        || (existing.reporter.id == auth.session.user.id && existing.status == IssueStatus::Open);
+    if !can_delete {
+        return Err(ApiError::Forbidden(
+            "You do not have permission to delete this issue.".to_string(),
+        ));
+    }
+
+    let Some(old_screenshot) = state.db.delete_issue_returning_screenshot(&id)? else {
+        return Err(ApiError::NotFound("Issue not found.".to_string()));
+    };
+    if let Some(ref rel_path) = old_screenshot {
+        attachments::delete_issue_screenshot_file(&state.config, rel_path);
+    }
+
+    if auth.session.user.is_admin {
+        let _ = state.db.record_audit(
+            Some(&auth.session.user),
+            "issue_deleted",
+            "issue",
+            &existing.id,
+            &format!("Deleted issue [{}]", existing.summary),
+            None,
+        );
+    }
+
+    state.chat.broadcast(WsServerEvent::IssueDeleted {
+        id: existing.id.clone(),
+        counts: state.db.issue_counts()?,
+    });
+
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+async fn vote_issue(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> ApiResult<Json<VoteResponse>> {
+    auth::verify_csrf_origin(&state.config, &headers)?;
+
+    state
+        .db
+        .get_issue(&id, &auth.session.user.id)?
+        .ok_or_else(|| ApiError::NotFound("Issue not found.".to_string()))?;
+
+    let vote = state.db.toggle_issue_vote(&id, &auth.session.user.id)?;
+    state.chat.broadcast(WsServerEvent::IssueVoted {
+        issue_id: id.clone(),
+        vote_count: vote.vote_count,
+        actor_id: auth.session.user.id.clone(),
+        actor_voted: vote.viewer_voted,
+        counts: state.db.issue_counts()?,
+    });
+    let threshold = state.config.alert_vote_threshold;
+    if vote.viewer_voted
+        && vote.vote_count >= threshold
+        && state.db.claim_vote_threshold_alert(&id, threshold)?
+    {
+        if let Ok(Some(issue)) = state.db.get_issue(&id, &auth.session.user.id) {
+            webhooks::spawn_dispatch(
+                Arc::clone(&state),
+                AlertEvent::VoteThreshold { issue, threshold },
+            );
+        }
+    }
+    Ok(Json(vote))
+}
+
+pub async fn upload_screenshot(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> ApiResult<Json<ScreenshotUploadResponse>> {
+    auth::verify_csrf_origin(&state.config, &headers)?;
+
+    let existing = state
+        .db
+        .get_issue(&id, &auth.session.user.id)?
+        .ok_or_else(|| ApiError::NotFound("Issue not found.".to_string()))?;
+
+    if !auth.session.user.is_admin && existing.reporter.id != auth.session.user.id {
+        return Err(ApiError::Forbidden(
+            "Only the reporter or an administrator can attach a screenshot.".to_string(),
+        ));
+    }
+
+    if body.len() > MAX_SCREENSHOT_BYTES {
+        return Err(ApiError::PayloadTooLarge(format!(
+            "Screenshot exceeds {} MiB limit.",
+            MAX_SCREENSHOT_BYTES / (1024 * 1024)
+        )));
+    }
+
+    let sanitized = attachments::sanitize_screenshot(&body)?;
+    let stored_name = attachments::save_issue_screenshot(&state.config, &id, &sanitized)?;
+    let previous = match state.db.set_issue_screenshot(
+        &id,
+        &stored_name,
+        sanitized.content_type,
+        sanitized.bytes.len() as i64,
+    ) {
+        Ok(prev) => prev,
+        Err(err) => {
+            attachments::delete_issue_screenshot_file(&state.config, &stored_name);
+            return Err(err);
+        }
+    };
+    if let Some(ref old_name) = previous {
+        if old_name != &stored_name {
+            attachments::delete_issue_screenshot_file(&state.config, old_name);
+        }
+    }
+
+    let issue = state
+        .db
+        .get_issue(&id, &auth.session.user.id)?
+        .ok_or_else(|| ApiError::NotFound("Issue not found.".to_string()))?;
+
+    state.chat.broadcast(WsServerEvent::IssueUpdated {
+        issue: issue.clone(),
+        counts: state.db.issue_counts()?,
+    });
+
+    Ok(Json(ScreenshotUploadResponse {
+        issue,
+        content_type: sanitized.content_type.to_string(),
+        bytes: sanitized.bytes.len(),
+    }))
+}
+
+pub async fn get_screenshot(
+    State(state): State<Arc<AppState>>,
+    _auth: AuthUser,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let Some((stored_name, mime, _bytes)) = state.db.get_issue_screenshot_meta(&id)? else {
+        return Err(ApiError::NotFound(
+            "No screenshot attached to this issue.".into(),
+        ));
+    };
+
+    let data = attachments::read_issue_screenshot(&state.config, &stored_name)?;
+    let mime_val = HeaderValue::from_str(&mime)
+        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+
+    let mut resp = Response::new(axum::body::Body::from(data));
+    *resp.status_mut() = StatusCode::OK;
+    let headers = resp.headers_mut();
+    headers.insert(header::CONTENT_TYPE, mime_val);
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; sandbox"),
+    );
+    headers.insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_static("inline"),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=300"),
+    );
+    Ok(resp)
+}
+
+pub async fn delete_screenshot(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    auth::verify_csrf_origin(&state.config, &headers)?;
+
+    let existing = state
+        .db
+        .get_issue(&id, &auth.session.user.id)?
+        .ok_or_else(|| ApiError::NotFound("Issue not found.".to_string()))?;
+    if !auth.session.user.is_admin && existing.reporter.id != auth.session.user.id {
+        return Err(ApiError::Forbidden(
+            "You do not have permission to remove this screenshot.".to_string(),
+        ));
+    }
+
+    if let Some(old_name) = state.db.clear_issue_screenshot(&id)? {
+        attachments::delete_issue_screenshot_file(&state.config, &old_name);
+        if auth.session.user.is_admin {
+            let _ = state.db.record_audit(
+                Some(&auth.session.user),
+                "screenshot_deleted",
+                "issue",
+                &id,
+                &format!("Removed screenshot from [{}]", existing.summary),
+                None,
+            );
+        }
+        if let Some(issue) = state.db.get_issue(&id, &auth.session.user.id)? {
+            state.chat.broadcast(WsServerEvent::IssueUpdated {
+                issue,
+                counts: state.db.issue_counts()?,
+            });
+        }
+    }
+
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+async fn merge_issue(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    Json(req): Json<MergeIssueRequest>,
+) -> ApiResult<Json<MergeIssueResponse>> {
+    auth::verify_csrf_origin(&state.config, &headers)?;
+    if !auth.session.user.is_admin {
+        return Err(ApiError::Forbidden(
+            "Only administrators can merge duplicate issues.".to_string(),
+        ));
+    }
+
+    let target_id = req.target_issue_id.trim();
+    if target_id.is_empty() {
+        return Err(ApiError::BadRequest("target_issue_id is required.".into()));
+    }
+
+    let (merged, source_watchers) =
+        state
+            .db
+            .merge_issue(&id, target_id, &auth.session.user, req.note.as_deref())?;
+
+    let link = format!("/issues?id={}", merged.target.id);
+    let title = format!("Your report was merged into {}", merged.target.media_title);
+    let body = format!(
+        "\"{}\"{} — you'll get notified automatically when the main ticket updates.",
+        merged.target.summary,
+        req.note
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|n| format!(" ({n})"))
+            .unwrap_or_default()
+    );
+    for uid in source_watchers {
+        if uid != auth.session.user.id {
+            crate::notifications::notify_user(
+                &state,
+                &uid,
+                NotificationKind::IssueStatus,
+                &title,
+                &body,
+                &link,
+                Some(&auth.session.user.id),
+            );
+        }
+    }
+
+    let _ = state.db.record_audit(
+        Some(&auth.session.user),
+        "issue_merged",
+        "issue",
+        &merged.source.id,
+        &format!(
+            "Merged [{}] into [{}] (+{} vote(s))",
+            merged.source.summary, merged.target.summary, merged.votes_added
+        ),
+        None,
+    );
+
+    let threshold = state.config.alert_vote_threshold;
+    if merged.target.vote_count >= threshold
+        && state
+            .db
+            .claim_vote_threshold_alert(&merged.target.id, threshold)?
+    {
+        webhooks::spawn_dispatch(
+            Arc::clone(&state),
+            AlertEvent::VoteThreshold {
+                issue: merged.target.clone(),
+                threshold,
+            },
+        );
+    }
+
+    state.chat.broadcast(WsServerEvent::IssueMerged {
+        source: merged.source.clone(),
+        target: merged.target.clone(),
+        counts: state.db.issue_counts()?,
+    });
+
+    Ok(Json(merged))
+}
+
+async fn refresh_metadata(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> ApiResult<Json<RefreshMetadataResponse>> {
+    auth::verify_csrf_origin(&state.config, &headers)?;
+    if !auth.session.user.is_admin {
+        return Err(ApiError::Forbidden(
+            "Only administrators can trigger Jellyfin metadata refreshes.".to_string(),
+        ));
+    }
+
+    let issue = state
+        .db
+        .get_issue(&id, &auth.session.user.id)?
+        .ok_or_else(|| ApiError::NotFound("Issue not found.".to_string()))?;
+    let item_id = issue.media_item_id.as_deref().ok_or_else(|| {
+        ApiError::BadRequest("This ticket does not reference a Jellyfin item ID.".into())
+    })?;
+
+    let resp = jellyfin::refresh_item_metadata(&state, &auth, item_id).await?;
+    let _ = state.db.record_audit(
+        Some(&auth.session.user),
+        "metadata_refreshed",
+        "issue",
+        &issue.id,
+        &format!(
+            "Triggered Jellyfin metadata refresh for {} ({item_id})",
+            issue.media_title
+        ),
+        None,
+    );
+
+    Ok(Json(resp))
+}
+
+async fn create_comment(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    Json(req): Json<CreateIssueCommentRequest>,
+) -> ApiResult<(StatusCode, Json<IssueComment>)> {
+    auth::verify_csrf_origin(&state.config, &headers)?;
+
+    let issue = state
+        .db
+        .get_issue(&id, &auth.session.user.id)?
+        .ok_or_else(|| ApiError::NotFound("Issue not found.".to_string()))?;
+
+    let body = require_trimmed(&req.body, MAX_COMMENT_BODY_CHARS, "body")?;
+
+    let comment = state
+        .db
+        .insert_issue_comment(&id, &auth.session.user.id, &body, false)?;
+
+    let comment_count = state
+        .db
+        .get_issue(&id, &auth.session.user.id)?
+        .map(|updated| updated.comment_count)
+        .unwrap_or(issue.comment_count + 1);
+
+    state.chat.broadcast(WsServerEvent::IssueCommentCreated {
+        issue_id: id.clone(),
+        comment: comment.clone(),
+        comment_count,
+    });
+
+    let link = format!("/issues?id={id}");
+    let mut notified: HashSet<String> = HashSet::new();
+    notified.insert(auth.session.user.id.clone());
+
+    let comment_title = format!("New comment on {}", issue.summary);
+    for uid in state.db.issue_watcher_ids(&id)? {
+        if notified.insert(uid.clone()) {
+            crate::notifications::notify_user(
+                &state,
+                &uid,
+                NotificationKind::IssueComment,
+                &comment_title,
+                &body,
+                &link,
+                Some(&auth.session.user.id),
+            );
+        }
+    }
+
+    let mentions = extract_mentions(&body);
+    if !mentions.is_empty() {
+        let mention_title = format!(
+            "{} mentioned you on {}",
+            auth.session.user.display_name, issue.media_title
+        );
+        for target in state.db.find_users_by_usernames(&mentions)? {
+            if notified.insert(target.id.clone()) {
+                crate::notifications::notify_user(
+                    &state,
+                    &target.id,
+                    NotificationKind::Mention,
+                    &mention_title,
+                    &body,
+                    &link,
+                    Some(&auth.session.user.id),
+                );
+            }
+        }
+    }
+
+    Ok((StatusCode::CREATED, Json(comment)))
+}
+
+fn require_trimmed(raw: &str, max_chars: usize, field: &str) -> ApiResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::BadRequest(format!("{field} cannot be empty.")));
+    }
+    if trimmed.chars().count() > max_chars {
+        return Err(ApiError::BadRequest(format!(
+            "{field} exceeds {max_chars} characters."
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn optional_trimmed(raw: Option<&str>, max_chars: usize, field: &str) -> ApiResult<Option<String>> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if trimmed.chars().count() > max_chars {
+        return Err(ApiError::BadRequest(format!(
+            "{field} exceeds {max_chars} characters."
+        )));
+    }
+    Ok(Some(trimmed.to_string()))
+}

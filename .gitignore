@@ -1,0 +1,9 @@
+/target/
+/dist/
+/data/
+/.build-cache/
+/.env
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.DS_Store

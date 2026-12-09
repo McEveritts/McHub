@@ -1,0 +1,3969 @@
+use crate::error::{ApiError, ApiResult};
+use anyhow::Context;
+use chrono::{DateTime, Duration, SecondsFormat, Utc};
+use mchub_models::{
+    is_safe_device_id, is_valid_channel_slug, is_valid_draft_scope, AdminAuditEntry, Announcement,
+    AnnouncementTone, ChannelSummary, ChatMessage, ConnectedDevice, CreateIssueRequest,
+    DeviceFormFactor, HubCounts, IssueComment, IssueCounts, IssueSeverity, IssueStatus,
+    IssueSummary, LabelCountRow, MarkChannelReadResponse, MediaKind, MediaRef, MergeIssueResponse,
+    MessageReactionsResponse, NotificationItem, NotificationKind, Platform, PlatformInsightRow,
+    PlayMethodKind, PlaybackSnapshot, ReactionSummary, SyncedDraft, UpdateWorkspaceStateRequest,
+    UpsertDraftRequest, UsageInsightsResponse, UserMute, UserSummary, UserWorkspaceState,
+    VoteResponse, DEFAULT_CHANNELS, DEFAULT_CHAT_PAGE_LIMIT, DEFAULT_ISSUE_PAGE_LIMIT,
+    MAX_ACTIVITY_SUMMARY_CHARS, MAX_CHAT_PAGE_LIMIT, MAX_DEVICE_LABEL_CHARS, MAX_DRAFT_JSON_CHARS,
+    MAX_ISSUE_PAGE_LIMIT, MAX_SEARCH_QUERY_CHARS, MAX_SYNC_PATH_CHARS, REACTION_CHOICES,
+};
+use r2d2::{CustomizeConnection, Pool, PooledConnection};
+use r2d2_sqlite::SqliteConnectionManager;
+use rusqlite::types::Value;
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row};
+use std::collections::HashMap;
+use std::path::Path;
+
+#[derive(Debug)]
+struct SqlitePragmaCustomizer;
+
+impl CustomizeConnection<Connection, rusqlite::Error> for SqlitePragmaCustomizer {
+    fn on_acquire(&self, conn: &mut Connection) -> Result<(), rusqlite::Error> {
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA busy_timeout = 5000;",
+        )
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SessionRecord {
+    pub token_hash: String,
+    pub user: UserSummary,
+    pub jf_token_enc: Vec<u8>,
+    pub jf_device_id: String,
+    pub seerr_cookies_enc: Option<Vec<u8>>,
+    pub seerr_username: Option<String>,
+    pub seerr_email: Option<String>,
+    pub seerr_last_error: Option<String>,
+    pub expires_at: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct IssueFilter {
+    pub status: Option<IssueStatus>,
+    pub media_kind: Option<MediaKind>,
+    pub platform: Option<Platform>,
+    pub severity: Option<IssueSeverity>,
+    pub query: Option<String>,
+    pub reporter_id: Option<String>,
+    pub sort: String,
+    pub limit: i64,
+    pub offset: i64,
+}
+
+#[derive(Clone)]
+pub struct Db {
+    pool: Pool<SqliteConnectionManager>,
+}
+
+const CHANNEL_USER_SELECT: &str = "
+SELECT
+    c.slug,
+    c.name,
+    c.description,
+    c.icon,
+    c.sort_order,
+    (SELECT COUNT(*) FROM chat_messages m WHERE m.channel_slug = c.slug) AS message_count,
+    (SELECT COUNT(*) FROM chat_messages r
+     WHERE r.channel_slug = c.slug
+       AND r.parent_id IS NULL
+       AND (r.thread_title IS NOT NULL
+            OR EXISTS(SELECT 1 FROM chat_messages ch WHERE ch.parent_id = r.id))) AS thread_count,
+    (SELECT MAX(m.created_at) FROM chat_messages m WHERE m.channel_slug = c.slug) AS last_message_at,
+    (SELECT COUNT(*) FROM chat_messages m
+     WHERE m.channel_slug = c.slug
+       AND m.parent_id IS NULL
+       AND m.user_id != ?1
+       AND (
+           NOT EXISTS(
+               SELECT 1 FROM channel_read_state rs
+               WHERE rs.user_id = ?1 AND rs.channel_slug = c.slug
+           )
+           OR m.created_at > (
+               SELECT rs.last_read_at FROM channel_read_state rs
+               WHERE rs.user_id = ?1 AND rs.channel_slug = c.slug
+           )
+           OR (
+               m.created_at = (
+                   SELECT rs.last_read_at FROM channel_read_state rs
+                   WHERE rs.user_id = ?1 AND rs.channel_slug = c.slug
+               )
+               AND (
+                   (SELECT rs.last_read_message_id FROM channel_read_state rs
+                    WHERE rs.user_id = ?1 AND rs.channel_slug = c.slug) IS NULL
+                   OR m.rowid > COALESCE(
+                       (SELECT rm.rowid FROM chat_messages rm
+                        WHERE rm.id = (SELECT rs.last_read_message_id FROM channel_read_state rs
+                                       WHERE rs.user_id = ?1 AND rs.channel_slug = c.slug)),
+                       m.rowid
+                   )
+               )
+           )
+       )
+    ) AS unread_count,
+    (SELECT rs.last_read_message_id FROM channel_read_state rs
+     WHERE rs.user_id = ?1 AND rs.channel_slug = c.slug) AS last_read_message_id
+FROM channels c
+";
+
+const MESSAGE_SELECT: &str = "
+SELECT
+    m.id,
+    m.channel_slug,
+    m.parent_id,
+    m.thread_title,
+    m.body,
+    m.media_ref_json,
+    m.pinned,
+    m.created_at,
+    m.edited_at,
+    u.id,
+    u.username,
+    u.display_name,
+    u.is_admin,
+    u.primary_image_tag,
+    (SELECT COUNT(*) FROM chat_messages r WHERE r.parent_id = m.id) AS reply_count,
+    (SELECT MAX(r.created_at) FROM chat_messages r WHERE r.parent_id = m.id) AS last_reply_at
+FROM chat_messages m
+JOIN users u ON u.id = m.user_id
+";
+
+const ISSUE_SELECT: &str = "
+SELECT
+    i.id,
+    i.platform,
+    i.platform_details,
+    i.media_kind,
+    i.media_item_id,
+    i.media_title,
+    i.media_detail,
+    i.symptom,
+    i.summary,
+    i.description,
+    i.severity,
+    i.status,
+    i.admin_note,
+    i.resolved_by,
+    i.created_at,
+    i.updated_at,
+    u.id,
+    u.username,
+    u.display_name,
+    u.is_admin,
+    u.primary_image_tag,
+    (SELECT COUNT(*) FROM issue_votes v WHERE v.issue_id = i.id) AS vote_count,
+    EXISTS(SELECT 1 FROM issue_votes v WHERE v.issue_id = i.id AND v.user_id = ?) AS viewer_voted,
+    (SELECT COUNT(*) FROM issue_comments c WHERE c.issue_id = i.id) AS comment_count,
+    (i.screenshot_path IS NOT NULL) AS has_screenshot,
+    (i.playback_snapshot_json IS NOT NULL) AS has_playback_snapshot,
+    i.merged_into_id
+FROM issues i
+JOIN users u ON u.id = i.reporter_id
+";
+
+impl Db {
+    pub fn open(path: &Path) -> anyhow::Result<Self> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).with_context(|| {
+                    format!("Failed to create SQLite parent dir {}", parent.display())
+                })?;
+            }
+        }
+
+        let manager = SqliteConnectionManager::file(path);
+        let pool = Pool::builder()
+            .max_size(16)
+            .connection_customizer(Box::new(SqlitePragmaCustomizer))
+            .build(manager)
+            .with_context(|| format!("Failed to open SQLite database at {}", path.display()))?;
+
+        let db = Self { pool };
+        db.init_schema()?;
+        Ok(db)
+    }
+
+    fn conn(&self) -> ApiResult<PooledConnection<SqliteConnectionManager>> {
+        self.pool.get().map_err(ApiError::from)
+    }
+
+    fn init_schema(&self) -> anyhow::Result<()> {
+        let conn = self
+            .pool
+            .get()
+            .context("Failed to acquire SQLite connection for schema init")?;
+
+        conn.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS users (
+                id TEXT PRIMARY KEY,
+                username TEXT NOT NULL,
+                display_name TEXT NOT NULL,
+                is_admin INTEGER NOT NULL DEFAULT 0,
+                primary_image_tag TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS sessions (
+                token_hash TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                jf_token_enc BLOB NOT NULL,
+                jf_device_id TEXT NOT NULL,
+                seerr_cookies_enc BLOB,
+                seerr_username TEXT,
+                seerr_email TEXT,
+                seerr_last_error TEXT,
+                created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
+            CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
+
+            CREATE TABLE IF NOT EXISTS channels (
+                slug TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT NOT NULL,
+                icon TEXT NOT NULL,
+                sort_order INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS chat_messages (
+                id TEXT PRIMARY KEY,
+                channel_slug TEXT NOT NULL REFERENCES channels(slug) ON DELETE CASCADE,
+                parent_id TEXT REFERENCES chat_messages(id) ON DELETE CASCADE,
+                thread_title TEXT,
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                body TEXT NOT NULL,
+                media_ref_json TEXT,
+                pinned INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                edited_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_chat_messages_channel_created
+                ON chat_messages(channel_slug, parent_id, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_chat_messages_parent
+                ON chat_messages(parent_id, created_at ASC);
+            CREATE INDEX IF NOT EXISTS idx_chat_messages_pinned
+                ON chat_messages(channel_slug, pinned, created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS issues (
+                id TEXT PRIMARY KEY,
+                reporter_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                platform TEXT NOT NULL,
+                platform_details TEXT,
+                media_kind TEXT NOT NULL,
+                media_item_id TEXT,
+                media_title TEXT NOT NULL,
+                media_detail TEXT,
+                symptom TEXT,
+                summary TEXT NOT NULL,
+                description TEXT NOT NULL,
+                severity TEXT NOT NULL DEFAULT 'normal',
+                status TEXT NOT NULL DEFAULT 'open',
+                admin_note TEXT,
+                resolved_by TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_issues_status_created
+                ON issues(status, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_issues_reporter
+                ON issues(reporter_id);
+            CREATE INDEX IF NOT EXISTS idx_issues_updated
+                ON issues(updated_at DESC);
+
+            CREATE TABLE IF NOT EXISTS issue_votes (
+                issue_id TEXT NOT NULL REFERENCES issues(id) ON DELETE CASCADE,
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (issue_id, user_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_issue_votes_issue
+                ON issue_votes(issue_id);
+
+            CREATE TABLE IF NOT EXISTS issue_comments (
+                id TEXT PRIMARY KEY,
+                issue_id TEXT NOT NULL REFERENCES issues(id) ON DELETE CASCADE,
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                body TEXT NOT NULL,
+                is_status_note INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_issue_comments_issue
+                ON issue_comments(issue_id, created_at ASC);
+
+            CREATE TABLE IF NOT EXISTS announcements (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                body TEXT NOT NULL DEFAULT '',
+                tone TEXT NOT NULL DEFAULT 'info',
+                author_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                active INTEGER NOT NULL DEFAULT 1,
+                expires_at TEXT,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_announcements_active_created
+                ON announcements(active, created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS announcement_dismissals (
+                announcement_id TEXT NOT NULL REFERENCES announcements(id) ON DELETE CASCADE,
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                dismissed_at TEXT NOT NULL,
+                PRIMARY KEY (announcement_id, user_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS notifications (
+                id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                kind TEXT NOT NULL,
+                title TEXT NOT NULL,
+                body TEXT NOT NULL,
+                link_path TEXT NOT NULL,
+                actor_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+                read_at TEXT,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_notifications_user_created
+                ON notifications(user_id, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_notifications_user_unread
+                ON notifications(user_id, read_at);
+
+            CREATE TABLE IF NOT EXISTS chat_reactions (
+                message_id TEXT NOT NULL REFERENCES chat_messages(id) ON DELETE CASCADE,
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                reaction TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (message_id, user_id, reaction)
+            );
+            CREATE INDEX IF NOT EXISTS idx_chat_reactions_message
+                ON chat_reactions(message_id, reaction);
+
+            CREATE TABLE IF NOT EXISTS channel_read_state (
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                channel_slug TEXT NOT NULL REFERENCES channels(slug) ON DELETE CASCADE,
+                last_read_message_id TEXT,
+                last_read_at TEXT NOT NULL,
+                PRIMARY KEY (user_id, channel_slug)
+            );
+
+            CREATE TABLE IF NOT EXISTS user_mutes (
+                user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+                muted_until TEXT NOT NULL,
+                reason TEXT,
+                muted_by TEXT NOT NULL REFERENCES users(id),
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_user_mutes_until
+                ON user_mutes(muted_until);
+
+            CREATE TABLE IF NOT EXISTS admin_audit_log (
+                id TEXT PRIMARY KEY,
+                actor_id TEXT,
+                actor_name TEXT NOT NULL,
+                action TEXT NOT NULL,
+                target_type TEXT NOT NULL,
+                target_id TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                metadata_json TEXT,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_admin_audit_created
+                ON admin_audit_log(created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS user_workspace_state (
+                user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+                revision INTEGER NOT NULL DEFAULT 0,
+                last_path TEXT NOT NULL DEFAULT '/',
+                last_activity_summary TEXT NOT NULL DEFAULT 'Home',
+                last_device_id TEXT NOT NULL DEFAULT '',
+                last_device_label TEXT NOT NULL DEFAULT '',
+                theme TEXT NOT NULL DEFAULT 'dark',
+                text_size TEXT NOT NULL DEFAULT 'normal',
+                home_search_query TEXT NOT NULL DEFAULT '',
+                home_search_kind TEXT NOT NULL DEFAULT '',
+                discuss_channel TEXT NOT NULL DEFAULT 'tv',
+                discuss_thread_id TEXT,
+                issues_status_filter TEXT NOT NULL DEFAULT '',
+                issues_media_filter TEXT NOT NULL DEFAULT '',
+                issues_platform_filter TEXT NOT NULL DEFAULT '',
+                issues_sort TEXT NOT NULL DEFAULT 'newest',
+                issues_mine_only INTEGER NOT NULL DEFAULT 0,
+                issues_search_query TEXT NOT NULL DEFAULT '',
+                issues_detail_id TEXT,
+                follow_live_devices INTEGER NOT NULL DEFAULT 1,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS user_drafts (
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                scope TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                updated_by_device_id TEXT NOT NULL,
+                updated_by_device_label TEXT NOT NULL,
+                revision INTEGER NOT NULL DEFAULT 1,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (user_id, scope)
+            );
+            CREATE INDEX IF NOT EXISTS idx_user_drafts_user_updated
+                ON user_drafts(user_id, updated_at DESC);
+
+            CREATE TABLE IF NOT EXISTS user_devices (
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                device_id TEXT NOT NULL,
+                device_label TEXT NOT NULL,
+                form_factor TEXT NOT NULL DEFAULT 'unknown',
+                active_path TEXT NOT NULL DEFAULT '/',
+                active_summary TEXT NOT NULL DEFAULT 'Home',
+                last_seen_at TEXT NOT NULL,
+                PRIMARY KEY (user_id, device_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_user_devices_user_seen
+                ON user_devices(user_id, last_seen_at DESC);
+            ",
+        )
+        .context("Failed to initialize SQLite schema")?;
+
+        ensure_column(&conn, "issues", "playback_snapshot_json", "TEXT")?;
+        ensure_column(&conn, "issues", "screenshot_path", "TEXT")?;
+        ensure_column(&conn, "issues", "screenshot_mime", "TEXT")?;
+        ensure_column(&conn, "issues", "screenshot_bytes", "INTEGER")?;
+        ensure_column(&conn, "issues", "merged_into_id", "TEXT")?;
+        ensure_column(&conn, "issues", "alert_vote_notified_at", "TEXT")?;
+
+        let now = now_iso();
+        conn.execute(
+            "INSERT OR IGNORE INTO users (id, username, display_name, is_admin, primary_image_tag, created_at, updated_at)
+             VALUES ('system-mchub-bot', 'library-bot', 'Library Bot', 0, NULL, ?1, ?1)",
+            params![now],
+        )
+        .context("Failed to ensure Library Bot system user")?;
+
+        for (slug, name, description, icon, sort_order) in DEFAULT_CHANNELS {
+            conn.execute(
+                "INSERT OR IGNORE INTO channels (slug, name, description, icon, sort_order)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![slug, name, description, icon, sort_order],
+            )
+            .context("Failed to seed default channel")?;
+        }
+
+        Ok(())
+    }
+
+    pub fn seed_demo_data(&self) -> anyhow::Result<()> {
+        let mut conn = self
+            .pool
+            .get()
+            .context("Failed to acquire connection for demo seed")?;
+
+        let msg_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM chat_messages", [], |r| r.get(0))
+            .context("Failed to check chat_messages count")?;
+        let issue_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM issues", [], |r| r.get(0))
+            .context("Failed to check issues count")?;
+
+        let now = Utc::now();
+        let ts = |mins_ago: i64| -> String {
+            (now - Duration::minutes(mins_ago)).to_rfc3339_opts(SecondsFormat::Millis, true)
+        };
+
+        if msg_count == 0 && issue_count == 0 {
+            let tx = conn.transaction().context("Failed to begin demo seed tx")?;
+
+            let demo_users = [
+                ("demo-admin", "admin", "Taylor (Admin)", 1i64),
+                ("demo-alex", "alex", "Alex Rivera", 0i64),
+                ("demo-sam", "sam", "Sam Chen", 0i64),
+            ];
+            for (id, username, display_name, is_admin) in demo_users {
+                let created = ts(60 * 24 * 14);
+                tx.execute(
+                    "INSERT OR IGNORE INTO users (id, username, display_name, is_admin, primary_image_tag, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?5)",
+                    params![id, username, display_name, is_admin, created],
+                )?;
+            }
+
+            // Starter chat messages & threaded replies across tv, movies, live-tv
+            let sev_ref = serde_json::to_string(&MediaRef {
+                item_id: Some("demo-show-severance".to_string()),
+                title: "Severance".to_string(),
+                kind: MediaKind::Series,
+                subtitle: Some("Season 2".to_string()),
+                year: Some(2022),
+            })?;
+            let silo_ref = serde_json::to_string(&MediaRef {
+                item_id: Some("demo-show-silo".to_string()),
+                title: "Silo".to_string(),
+                kind: MediaKind::Series,
+                subtitle: Some("Season 2".to_string()),
+                year: Some(2023),
+            })?;
+            let dune_ref = serde_json::to_string(&MediaRef {
+                item_id: Some("demo-movie-dune2".to_string()),
+                title: "Dune: Part Two".to_string(),
+                kind: MediaKind::Movie,
+                subtitle: Some("4K HDR10".to_string()),
+                year: Some(2024),
+            })?;
+            let live_ref = serde_json::to_string(&MediaRef {
+                item_id: Some("demo-live-espn".to_string()),
+                title: "ESPN HD".to_string(),
+                kind: MediaKind::LiveTv,
+                subtitle: Some("Ch 206".to_string()),
+                year: None,
+            })?;
+
+            tx.execute(
+                "INSERT INTO chat_messages (id, channel_slug, parent_id, thread_title, user_id, body, media_ref_json, pinned, created_at, edited_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL)",
+                params![
+                    "demo-msg-tv-pin",
+                    "tv",
+                    Option::<String>::None,
+                    Some("Welcome & spoiler etiquette"),
+                    "demo-admin",
+                    "Welcome to McHub Discuss! Wrap episode spoilers in ||spoiler tags|| or move them into a reply thread, and tag the show with the Media Picker so folks catching up can browse safely.",
+                    Option::<String>::None,
+                    1i64,
+                    ts(480),
+                ],
+            )?;
+
+            tx.execute(
+                "INSERT INTO chat_messages (id, channel_slug, parent_id, thread_title, user_id, body, media_ref_json, pinned, created_at, edited_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL)",
+                params![
+                    "demo-msg-tv-1",
+                    "tv",
+                    Option::<String>::None,
+                    Some("Severance S02E04 reactions"),
+                    "demo-alex",
+                    "Just finished the outdoor retreat episode and my jaw is still on the floor. Anyone else rewatching the opening 10 minutes to catch all the clues?",
+                    Some(&sev_ref),
+                    0i64,
+                    ts(145),
+                ],
+            )?;
+
+            tx.execute(
+                "INSERT INTO chat_messages (id, channel_slug, parent_id, thread_title, user_id, body, media_ref_json, pinned, created_at, edited_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL)",
+                params![
+                    "demo-msg-tv-1-r1",
+                    "tv",
+                    Some("demo-msg-tv-1"),
+                    Option::<String>::None,
+                    "demo-sam",
+                    "Yes! The cinematography on the frozen lake looked incredible in 4K direct play. That final reveal at the waterfall ||when Helena was exposed as an Eagan|| completely flipped my theory.",
+                    Option::<String>::None,
+                    0i64,
+                    ts(128),
+                ],
+            )?;
+
+            tx.execute(
+                "INSERT INTO chat_messages (id, channel_slug, parent_id, thread_title, user_id, body, media_ref_json, pinned, created_at, edited_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL)",
+                params![
+                    "demo-msg-tv-1-r2",
+                    "tv",
+                    Some("demo-msg-tv-1"),
+                    Option::<String>::None,
+                    "demo-admin",
+                    "Glad the 4K remux streamed smoothly — I also added English SDH subtitles to episodes 1 through 4 this morning.",
+                    Option::<String>::None,
+                    0i64,
+                    ts(112),
+                ],
+            )?;
+
+            tx.execute(
+                "INSERT INTO chat_messages (id, channel_slug, parent_id, thread_title, user_id, body, media_ref_json, pinned, created_at, edited_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL)",
+                params![
+                    "demo-msg-tv-2",
+                    "tv",
+                    Option::<String>::None,
+                    Option::<String>::None,
+                    "demo-sam",
+                    "Hey @alex — if you need something to binge between weekly drops, Silo Season 2 is all caught up on the server now.",
+                    Some(&silo_ref),
+                    0i64,
+                    ts(42),
+                ],
+            )?;
+
+            tx.execute(
+                "INSERT INTO chat_messages (id, channel_slug, parent_id, thread_title, user_id, body, media_ref_json, pinned, created_at, edited_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL)",
+                params![
+                    "demo-msg-mov-1",
+                    "movies",
+                    Option::<String>::None,
+                    Some("Friday movie night picks"),
+                    "demo-alex",
+                    "Finally got around to watching Dune: Part Two with the Atmos track turned up. The sandworm riding sequence rattles the whole living room.",
+                    Some(&dune_ref),
+                    0i64,
+                    ts(210),
+                ],
+            )?;
+
+            tx.execute(
+                "INSERT INTO chat_messages (id, channel_slug, parent_id, thread_title, user_id, body, media_ref_json, pinned, created_at, edited_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL)",
+                params![
+                    "demo-msg-mov-1-r1",
+                    "movies",
+                    Some("demo-msg-mov-1"),
+                    Option::<String>::None,
+                    "demo-sam",
+                    "Requested Interstellar IMAX in Seerr for next weekend too — fingers crossed it lands before Saturday.",
+                    Option::<String>::None,
+                    0i64,
+                    ts(185),
+                ],
+            )?;
+
+            tx.execute(
+                "INSERT INTO chat_messages (id, channel_slug, parent_id, thread_title, user_id, body, media_ref_json, pinned, created_at, edited_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL)",
+                params![
+                    "demo-msg-live-1",
+                    "live-tv",
+                    Option::<String>::None,
+                    Some("Game thread — Live stream check"),
+                    "demo-sam",
+                    "ESPN HD feed is locked in at 60fps for tonight's doubleheader. Zero buffering so far on Apple TV.",
+                    Some(&live_ref),
+                    0i64,
+                    ts(28),
+                ],
+            )?;
+
+            // Starter issues (4 realistic issues: 1 investigating, 2 open, 1 resolved)
+            tx.execute(
+                "INSERT INTO issues (
+                    id, reporter_id, platform, platform_details, media_kind, media_item_id,
+                    media_title, media_detail, symptom, summary, description, severity, status,
+                    admin_note, resolved_by, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                params![
+                    "demo-issue-1",
+                    "demo-alex",
+                    Platform::AppleTv.as_str(),
+                    Some("Apple TV 4K (3rd gen) · Swiftfin 1.2"),
+                    MediaKind::Series.as_str(),
+                    Some("demo-show-severance"),
+                    "Severance",
+                    Some("S02E03 · 4K Dolby Vision"),
+                    Some("Buffering or stuttering"),
+                    "Severance — Buffering or stuttering (Apple TV)",
+                    "Playback pauses every 90 seconds around the 24-minute mark when TrueHD audio triggers transcoding on Apple TV 4K. Switching to the EAC3 5.1 track helps slightly.",
+                    IssueSeverity::High.as_str(),
+                    IssueStatus::Investigating.as_str(),
+                    Some("Checking hardware tone-mapping queue on the Intel Arc node — will add a direct-play compatible EAC3 default track."),
+                    Option::<String>::None,
+                    ts(320),
+                    ts(95),
+                ],
+            )?;
+
+            tx.execute(
+                "INSERT INTO issues (
+                    id, reporter_id, platform, platform_details, media_kind, media_item_id,
+                    media_title, media_detail, symptom, summary, description, severity, status,
+                    admin_note, resolved_by, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                params![
+                    "demo-issue-2",
+                    "demo-sam",
+                    Platform::Roku.as_str(),
+                    Some("Roku Ultra 4802 · Jellyfin channel 2.2"),
+                    MediaKind::Movie.as_str(),
+                    Some("demo-movie-dune2"),
+                    "Dune: Part Two",
+                    Some("English forced subtitles"),
+                    Some("Missing subtitles"),
+                    "Dune: Part Two — Missing subtitles (Roku)",
+                    "The Chakobsa dialogue scenes are missing forced English subtitles on Roku unless full English SDH is turned on manually.",
+                    IssueSeverity::Normal.as_str(),
+                    IssueStatus::Open.as_str(),
+                    Option::<String>::None,
+                    Option::<String>::None,
+                    ts(200),
+                    ts(200),
+                ],
+            )?;
+
+            tx.execute(
+                "INSERT INTO issues (
+                    id, reporter_id, platform, platform_details, media_kind, media_item_id,
+                    media_title, media_detail, symptom, summary, description, severity, status,
+                    admin_note, resolved_by, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                params![
+                    "demo-issue-3",
+                    "demo-alex",
+                    Platform::FireTv.as_str(),
+                    Some("Fire TV Stick 4K Max"),
+                    MediaKind::LiveTv.as_str(),
+                    Some("demo-live-nbcsn"),
+                    "NBC Sports",
+                    Some("Ch 220 · Live Guide"),
+                    Some("Live TV frozen or offline"),
+                    "NBC Sports — Live TV frozen or offline (Fire TV)",
+                    "Channel 220 stays on the spinning loader for ~20 seconds and then drops back to the guide on Fire TV. ESPN and CBS load immediately.",
+                    IssueSeverity::High.as_str(),
+                    IssueStatus::Open.as_str(),
+                    Option::<String>::None,
+                    Option::<String>::None,
+                    ts(75),
+                    ts(75),
+                ],
+            )?;
+
+            tx.execute(
+                "INSERT INTO issues (
+                    id, reporter_id, platform, platform_details, media_kind, media_item_id,
+                    media_title, media_detail, symptom, summary, description, severity, status,
+                    admin_note, resolved_by, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                params![
+                    "demo-issue-4",
+                    "demo-sam",
+                    Platform::Web.as_str(),
+                    Some("Chrome 131 · macOS"),
+                    MediaKind::Series.as_str(),
+                    Some("demo-show-silo"),
+                    "Silo",
+                    Some("S02E05"),
+                    Some("Audio out of sync"),
+                    "Silo — Audio out of sync (Web browser)",
+                    "Audio drifted about half a second behind video after seeking past the intro in Chrome web player.",
+                    IssueSeverity::Low.as_str(),
+                    IssueStatus::Resolved.as_str(),
+                    Some("Replaced the source MKV with a clean web-dl remux and verified seek sync in Chrome and Safari."),
+                    Some("Taylor (Admin)"),
+                    ts(1440),
+                    ts(420),
+                ],
+            )?;
+
+            // Starter votes
+            let votes = [
+                ("demo-issue-1", "demo-alex", ts(315)),
+                ("demo-issue-1", "demo-sam", ts(260)),
+                ("demo-issue-2", "demo-sam", ts(198)),
+                ("demo-issue-2", "demo-alex", ts(150)),
+                ("demo-issue-3", "demo-alex", ts(70)),
+                ("demo-issue-4", "demo-sam", ts(1400)),
+            ];
+            for (issue_id, user_id, created_at) in votes {
+                tx.execute(
+                    "INSERT OR IGNORE INTO issue_votes (issue_id, user_id, created_at) VALUES (?1, ?2, ?3)",
+                    params![issue_id, user_id, created_at],
+                )?;
+            }
+
+            // Starter issue comments
+            tx.execute(
+                "INSERT INTO issue_comments (id, issue_id, user_id, body, is_status_note, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    "demo-ic-1",
+                    "demo-issue-1",
+                    "demo-sam",
+                    "Can confirm this happens on my Apple TV 4K too right when the scene cuts outside.",
+                    0i64,
+                    ts(255),
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO issue_comments (id, issue_id, user_id, body, is_status_note, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    "demo-ic-2",
+                    "demo-issue-1",
+                    "demo-admin",
+                    "Status changed to Investigating — Checking hardware tone-mapping queue on the Intel Arc node.",
+                    1i64,
+                    ts(95),
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO issue_comments (id, issue_id, user_id, body, is_status_note, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    "demo-ic-3",
+                    "demo-issue-4",
+                    "demo-admin",
+                    "Status changed to Resolved — Replaced the source MKV with a clean web-dl remux and verified seek sync.",
+                    1i64,
+                    ts(420),
+                ],
+            )?;
+
+            tx.commit().context("Failed to commit demo seed tx")?;
+        }
+
+        // Idempotent post-seed blocks for announcements, reactions, read state, and notifications.
+        let demo_user_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM users WHERE id IN ('demo-admin', 'demo-alex', 'demo-sam')",
+                [],
+                |r| r.get(0),
+            )
+            .context("Failed to check demo users")?;
+
+        if demo_user_count >= 2 {
+            let tx2 = conn
+                .transaction()
+                .context("Failed to begin demo feature seed tx")?;
+
+            let ann_count: i64 =
+                tx2.query_row("SELECT COUNT(*) FROM announcements", [], |r| r.get(0))?;
+            if ann_count == 0 {
+                tx2.execute(
+                    "INSERT OR IGNORE INTO announcements (id, title, body, tone, author_id, active, expires_at, created_at)
+                     SELECT 'demo-ann-1', ?1, ?2, 'warn', 'demo-admin', 1, NULL, ?3
+                     WHERE EXISTS(SELECT 1 FROM users WHERE id = 'demo-admin')",
+                    params![
+                        "Planned maintenance tonight",
+                        "Brief Jellyfin restart at 2:00–2:15 AM for Live TV guide refresh.",
+                        ts(60),
+                    ],
+                )?;
+            }
+
+            let react_count: i64 =
+                tx2.query_row("SELECT COUNT(*) FROM chat_reactions", [], |r| r.get(0))?;
+            if react_count == 0 {
+                let starter_reactions = [
+                    ("demo-msg-tv-1", "demo-sam", "fire", ts(130)),
+                    ("demo-msg-tv-1", "demo-admin", "popcorn", ts(120)),
+                    ("demo-msg-mov-1", "demo-sam", "thumbs_up", ts(190)),
+                    ("demo-msg-mov-1", "demo-admin", "heart", ts(180)),
+                    ("demo-msg-live-1", "demo-alex", "fire", ts(20)),
+                ];
+                for (msg_id, uid, reaction, created_at) in starter_reactions {
+                    tx2.execute(
+                        "INSERT OR IGNORE INTO chat_reactions (message_id, user_id, reaction, created_at)
+                         SELECT ?1, ?2, ?3, ?4
+                         WHERE EXISTS(SELECT 1 FROM chat_messages WHERE id = ?1)
+                           AND EXISTS(SELECT 1 FROM users WHERE id = ?2)",
+                        params![msg_id, uid, reaction, created_at],
+                    )?;
+                }
+            }
+
+            let read_count: i64 =
+                tx2.query_row("SELECT COUNT(*) FROM channel_read_state", [], |r| r.get(0))?;
+            if read_count == 0 {
+                tx2.execute(
+                    "INSERT OR IGNORE INTO channel_read_state (user_id, channel_slug, last_read_message_id, last_read_at)
+                     SELECT 'demo-alex', 'tv', id, created_at
+                     FROM chat_messages
+                     WHERE id = 'demo-msg-tv-1'
+                       AND EXISTS(SELECT 1 FROM users WHERE id = 'demo-alex')",
+                    [],
+                )?;
+                tx2.execute(
+                    "INSERT OR IGNORE INTO channel_read_state (user_id, channel_slug, last_read_message_id, last_read_at)
+                     SELECT 'demo-alex', 'movies', id, created_at
+                     FROM chat_messages
+                     WHERE id = 'demo-msg-mov-1'
+                       AND EXISTS(SELECT 1 FROM users WHERE id = 'demo-alex')",
+                    [],
+                )?;
+            }
+
+            let notif_count: i64 =
+                tx2.query_row("SELECT COUNT(*) FROM notifications", [], |r| r.get(0))?;
+            if notif_count == 0 {
+                tx2.execute(
+                    "INSERT OR IGNORE INTO notifications (id, user_id, kind, title, body, link_path, actor_id, read_at, created_at)
+                     SELECT 'demo-notif-1', 'demo-alex', 'issue_status',
+                            'Severance moved to Investigating',
+                            'Checking hardware tone-mapping queue on the Intel Arc node.',
+                            '/issues?id=demo-issue-1', 'demo-admin', NULL, ?1
+                     WHERE EXISTS(SELECT 1 FROM users WHERE id = 'demo-alex')",
+                    params![ts(95)],
+                )?;
+                tx2.execute(
+                    "INSERT OR IGNORE INTO notifications (id, user_id, kind, title, body, link_path, actor_id, read_at, created_at)
+                     SELECT 'demo-notif-2', 'demo-alex', 'mention',
+                            'Sam Chen mentioned you in TV Shows',
+                            'Hey @alex — if you need something to binge between weekly drops, Silo Season 2 is all caught up.',
+                            '/discuss?channel=tv', 'demo-sam', NULL, ?1
+                     WHERE EXISTS(SELECT 1 FROM users WHERE id = 'demo-alex')",
+                    params![ts(42)],
+                )?;
+                tx2.execute(
+                    "INSERT OR IGNORE INTO notifications (id, user_id, kind, title, body, link_path, actor_id, read_at, created_at)
+                     SELECT 'demo-notif-3', 'demo-admin', 'issue_comment',
+                            'New comment on Severance — Buffering or stuttering',
+                            'Can confirm this happens on my Apple TV 4K too right when the scene cuts outside.',
+                            '/issues?id=demo-issue-1', 'demo-sam', NULL, ?1
+                     WHERE EXISTS(SELECT 1 FROM users WHERE id = 'demo-admin')",
+                    params![ts(255)],
+                )?;
+            }
+
+            tx2.commit()
+                .context("Failed to commit demo feature seed tx")?;
+        }
+
+        let needs_ops_seed: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM issues WHERE id = 'demo-issue-1' AND playback_snapshot_json IS NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        if needs_ops_seed > 0 {
+            let tx3 = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .context("Failed to begin demo ops seed transaction")?;
+
+            let snap1 = PlaybackSnapshot {
+                session_id: "demo-sess-alex".to_string(),
+                captured_at: now_iso(),
+                client_name: Some("Swiftfin".to_string()),
+                device_name: Some("Apple TV 4K (3rd gen)".to_string()),
+                app_version: Some("1.2.1".to_string()),
+                suggested_platform: Platform::AppleTv,
+                media_kind: MediaKind::Series,
+                media_item_id: Some("demo-show-severance".to_string()),
+                media_title: "Severance".to_string(),
+                media_detail: Some("S02E03 · 4K Dolby Vision".to_string()),
+                play_method: PlayMethodKind::Transcode,
+                transcode_reasons: vec![
+                    "AudioCodecNotSupported".to_string(),
+                    "SubtitleCodecNotSupported".to_string(),
+                ],
+                video_codec: Some("hevc".to_string()),
+                audio_codec: Some("truehd".to_string()),
+                container: Some("mkv".to_string()),
+                bitrate_kbps: Some(24800),
+                subtitle_codec: Some("pgssub".to_string()),
+                subtitle_burn_in: true,
+                position_label: Some("24:12".to_string()),
+                is_paused: false,
+                is_live: false,
+            };
+            let snap3 = PlaybackSnapshot {
+                session_id: "demo-sess-livetv".to_string(),
+                captured_at: now_iso(),
+                client_name: Some("Jellyfin Android TV".to_string()),
+                device_name: Some("Fire TV Stick 4K Max".to_string()),
+                app_version: Some("0.17.6".to_string()),
+                suggested_platform: Platform::FireTv,
+                media_kind: MediaKind::LiveTv,
+                media_item_id: Some("demo-live-nbcsn".to_string()),
+                media_title: "NBC Sports".to_string(),
+                media_detail: Some("Ch 220 · Live Guide".to_string()),
+                play_method: PlayMethodKind::DirectStream,
+                transcode_reasons: vec!["ContainerBitrateExceedsLimit".to_string()],
+                video_codec: Some("h264".to_string()),
+                audio_codec: Some("ac3".to_string()),
+                container: Some("ts".to_string()),
+                bitrate_kbps: Some(12500),
+                subtitle_codec: None,
+                subtitle_burn_in: false,
+                position_label: None,
+                is_paused: false,
+                is_live: true,
+            };
+
+            if let Ok(snap1_json) = serde_json::to_string(&snap1) {
+                tx3.execute(
+                    "UPDATE issues SET playback_snapshot_json = ?1 WHERE id = 'demo-issue-1' AND playback_snapshot_json IS NULL",
+                    params![snap1_json],
+                )?;
+            }
+            if let Ok(snap3_json) = serde_json::to_string(&snap3) {
+                tx3.execute(
+                    "UPDATE issues
+                     SET playback_snapshot_json = ?1,
+                         screenshot_path = '__demo_tv_error__',
+                         screenshot_mime = 'image/png',
+                         screenshot_bytes = 2048
+                     WHERE id = 'demo-issue-3' AND playback_snapshot_json IS NULL",
+                    params![snap3_json],
+                )?;
+            }
+
+            let audit_count: i64 =
+                tx3.query_row("SELECT COUNT(*) FROM admin_audit_log", [], |r| r.get(0))?;
+            if audit_count == 0 {
+                let ts_offset = |mins: i64| {
+                    (Utc::now() - Duration::minutes(mins))
+                        .to_rfc3339_opts(SecondsFormat::Millis, true)
+                };
+                tx3.execute(
+                    "INSERT OR IGNORE INTO admin_audit_log (id, actor_id, actor_name, action, target_type, target_id, summary, metadata_json, created_at)
+                     VALUES
+                     ('demo-audit-1', 'demo-admin', 'Taylor (Admin)', 'issue_updated', 'issue', 'demo-issue-1', 'Moved Severance ticket to Investigating and noted Intel Arc queue check.', NULL, ?1),
+                     ('demo-audit-2', 'demo-admin', 'Taylor (Admin)', 'issue_updated', 'issue', 'demo-issue-4', 'Marked The Bear S03 audio sync ticket Resolved.', NULL, ?2)",
+                    params![ts_offset(95), ts_offset(360)],
+                )?;
+            }
+
+            tx3.commit().context("Failed to commit demo ops seed tx")?;
+        }
+
+        Ok(())
+    }
+
+    pub fn upsert_user(
+        &self,
+        id: &str,
+        username: &str,
+        display_name: &str,
+        is_admin: bool,
+        primary_image_tag: Option<&str>,
+    ) -> ApiResult<UserSummary> {
+        let conn = self.conn()?;
+        let now = now_iso();
+        let tag = primary_image_tag.map(str::trim).filter(|t| !t.is_empty());
+
+        conn.execute(
+            "INSERT INTO users (id, username, display_name, is_admin, primary_image_tag, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
+             ON CONFLICT(id) DO UPDATE SET
+                 username = excluded.username,
+                 display_name = excluded.display_name,
+                 is_admin = excluded.is_admin,
+                 primary_image_tag = excluded.primary_image_tag,
+                 updated_at = excluded.updated_at",
+            params![id, username, display_name, bool_to_i64(is_admin), tag, now],
+        )?;
+
+        Ok(build_user_summary(
+            id.to_string(),
+            username.to_string(),
+            display_name.to_string(),
+            is_admin,
+            tag.map(str::to_string),
+        ))
+    }
+
+    pub fn get_user(&self, id: &str) -> ApiResult<Option<UserSummary>> {
+        let conn = self.conn()?;
+        conn.query_row(
+            "SELECT id, username, display_name, is_admin, primary_image_tag FROM users WHERE id = ?1",
+            params![id],
+            |row| {
+                Ok(build_user_summary(
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get::<_, i64>(3)? != 0,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(ApiError::from)
+    }
+
+    pub fn list_users(&self) -> ApiResult<Vec<UserSummary>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, username, display_name, is_admin, primary_image_tag
+             FROM users
+             WHERE id != 'system-mchub-bot'
+             ORDER BY LOWER(display_name) ASC, LOWER(username) ASC
+             LIMIT 200",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(build_user_summary(
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get::<_, i64>(3)? != 0,
+                    row.get(4)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn find_users_by_usernames(&self, lower_handles: &[String]) -> ApiResult<Vec<UserSummary>> {
+        if lower_handles.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn()?;
+        let placeholders = vec!["?"; lower_handles.len()].join(", ");
+        let sql = format!(
+            "SELECT id, username, display_name, is_admin, primary_image_tag
+             FROM users
+             WHERE LOWER(username) IN ({placeholders})"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let params_vec: Vec<Value> = lower_handles
+            .iter()
+            .map(|h| Value::Text(h.to_ascii_lowercase()))
+            .collect();
+        let rows = stmt
+            .query_map(params_from_iter(params_vec.iter()), |row| {
+                Ok(build_user_summary(
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get::<_, i64>(3)? != 0,
+                    row.get(4)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn find_user_by_name_or_display(&self, name: &str) -> ApiResult<Option<UserSummary>> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let conn = self.conn()?;
+        conn.query_row(
+            "SELECT id, username, display_name, is_admin, primary_image_tag
+             FROM users
+             WHERE LOWER(username) = LOWER(?1) OR LOWER(display_name) = LOWER(?1)
+             LIMIT 1",
+            params![trimmed],
+            |row| {
+                Ok(build_user_summary(
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get::<_, i64>(3)? != 0,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(ApiError::from)
+    }
+
+    pub fn list_admin_user_ids(&self) -> ApiResult<Vec<String>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare("SELECT id FROM users WHERE is_admin = 1 ORDER BY id ASC")?;
+        let rows = stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<Vec<String>, _>>()?;
+        Ok(rows)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_session(
+        &self,
+        token_hash: &str,
+        user_id: &str,
+        jf_token_enc: &[u8],
+        jf_device_id: &str,
+        seerr_cookies_enc: Option<&[u8]>,
+        seerr_username: Option<&str>,
+        seerr_email: Option<&str>,
+        seerr_last_error: Option<&str>,
+        expires_at: &str,
+    ) -> ApiResult<()> {
+        let conn = self.conn()?;
+        let now = now_iso();
+        conn.execute(
+            "INSERT INTO sessions (
+                token_hash, user_id, jf_token_enc, jf_device_id,
+                seerr_cookies_enc, seerr_username, seerr_email, seerr_last_error,
+                created_at, expires_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                token_hash,
+                user_id,
+                jf_token_enc,
+                jf_device_id,
+                seerr_cookies_enc,
+                seerr_username,
+                seerr_email,
+                seerr_last_error,
+                now,
+                expires_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_session(&self, token_hash: &str) -> ApiResult<Option<SessionRecord>> {
+        let conn = self.conn()?;
+        let record: Option<SessionRecord> = conn
+            .query_row(
+                "SELECT
+                    s.token_hash,
+                    s.jf_token_enc,
+                    s.jf_device_id,
+                    s.seerr_cookies_enc,
+                    s.seerr_username,
+                    s.seerr_email,
+                    s.seerr_last_error,
+                    s.expires_at,
+                    u.id,
+                    u.username,
+                    u.display_name,
+                    u.is_admin,
+                    u.primary_image_tag
+                 FROM sessions s
+                 JOIN users u ON u.id = s.user_id
+                 WHERE s.token_hash = ?1",
+                params![token_hash],
+                |row| {
+                    let user = build_user_summary(
+                        row.get(8)?,
+                        row.get(9)?,
+                        row.get(10)?,
+                        row.get::<_, i64>(11)? != 0,
+                        row.get(12)?,
+                    );
+                    Ok(SessionRecord {
+                        token_hash: row.get(0)?,
+                        user,
+                        jf_token_enc: row.get(1)?,
+                        jf_device_id: row.get(2)?,
+                        seerr_cookies_enc: row.get(3)?,
+                        seerr_username: row.get(4)?,
+                        seerr_email: row.get(5)?,
+                        seerr_last_error: row.get(6)?,
+                        expires_at: row.get(7)?,
+                    })
+                },
+            )
+            .optional()?;
+
+        if let Some(ref sess) = record {
+            if is_expired(&sess.expires_at) {
+                let _ = conn.execute(
+                    "DELETE FROM sessions WHERE token_hash = ?1",
+                    params![token_hash],
+                );
+                return Ok(None);
+            }
+        }
+
+        Ok(record)
+    }
+
+    pub fn update_session_seerr(
+        &self,
+        token_hash: &str,
+        seerr_cookies_enc: Option<&[u8]>,
+        seerr_username: Option<&str>,
+        seerr_email: Option<&str>,
+        seerr_last_error: Option<&str>,
+    ) -> ApiResult<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE sessions
+             SET seerr_cookies_enc = ?1,
+                 seerr_username = ?2,
+                 seerr_email = ?3,
+                 seerr_last_error = ?4
+             WHERE token_hash = ?5",
+            params![
+                seerr_cookies_enc,
+                seerr_username,
+                seerr_email,
+                seerr_last_error,
+                token_hash,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_session(&self, token_hash: &str) -> ApiResult<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "DELETE FROM sessions WHERE token_hash = ?1",
+            params![token_hash],
+        )?;
+        Ok(())
+    }
+
+    pub fn prune_expired_sessions(&self) -> ApiResult<usize> {
+        let conn = self.conn()?;
+        let now = now_iso();
+        let deleted = conn.execute("DELETE FROM sessions WHERE expires_at <= ?1", params![now])?;
+        Ok(deleted)
+    }
+
+    pub fn hub_counts(&self, online_users: u64) -> ApiResult<HubCounts> {
+        let conn = self.conn()?;
+        let (open_issues, investigating_issues, resolved_issues): (i64, i64, i64) = conn
+            .query_row(
+                "SELECT
+                COALESCE(SUM(CASE WHEN status = 'open' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN status = 'investigating' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN status = 'resolved' THEN 1 ELSE 0 END), 0)
+             FROM issues",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+        let total_messages: i64 =
+            conn.query_row("SELECT COUNT(*) FROM chat_messages", [], |r| r.get(0))?;
+
+        Ok(HubCounts {
+            open_issues: open_issues.max(0) as u64,
+            investigating_issues: investigating_issues.max(0) as u64,
+            resolved_issues: resolved_issues.max(0) as u64,
+            total_messages: total_messages.max(0) as u64,
+            online_users,
+        })
+    }
+
+    // ---- Chat ----
+
+    pub fn list_channels(&self) -> ApiResult<Vec<ChannelSummary>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT
+                c.slug,
+                c.name,
+                c.description,
+                c.icon,
+                c.sort_order,
+                (SELECT COUNT(*) FROM chat_messages m WHERE m.channel_slug = c.slug) AS message_count,
+                (SELECT COUNT(*) FROM chat_messages r
+                 WHERE r.channel_slug = c.slug
+                   AND r.parent_id IS NULL
+                   AND (r.thread_title IS NOT NULL
+                        OR EXISTS(SELECT 1 FROM chat_messages ch WHERE ch.parent_id = r.id))) AS thread_count,
+                (SELECT MAX(m.created_at) FROM chat_messages m WHERE m.channel_slug = c.slug) AS last_message_at
+             FROM channels c
+             ORDER BY c.sort_order ASC, c.slug ASC",
+        )?;
+
+        let rows = stmt
+            .query_map([], map_channel_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn get_channel(&self, slug: &str) -> ApiResult<Option<ChannelSummary>> {
+        let conn = self.conn()?;
+        conn.query_row(
+            "SELECT
+                c.slug,
+                c.name,
+                c.description,
+                c.icon,
+                c.sort_order,
+                (SELECT COUNT(*) FROM chat_messages m WHERE m.channel_slug = c.slug) AS message_count,
+                (SELECT COUNT(*) FROM chat_messages r
+                 WHERE r.channel_slug = c.slug
+                   AND r.parent_id IS NULL
+                   AND (r.thread_title IS NOT NULL
+                        OR EXISTS(SELECT 1 FROM chat_messages ch WHERE ch.parent_id = r.id))) AS thread_count,
+                (SELECT MAX(m.created_at) FROM chat_messages m WHERE m.channel_slug = c.slug) AS last_message_at
+             FROM channels c
+             WHERE c.slug = ?1",
+            params![slug],
+            map_channel_row,
+        )
+        .optional()
+        .map_err(ApiError::from)
+    }
+
+    pub fn list_channels_for_user(&self, viewer_id: &str) -> ApiResult<Vec<ChannelSummary>> {
+        let conn = self.conn()?;
+        let sql = format!("{CHANNEL_USER_SELECT} ORDER BY c.sort_order ASC, c.slug ASC");
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(params![viewer_id], map_channel_user_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn get_channel_for_user(
+        &self,
+        slug: &str,
+        viewer_id: &str,
+    ) -> ApiResult<Option<ChannelSummary>> {
+        let conn = self.conn()?;
+        let sql = format!("{CHANNEL_USER_SELECT} WHERE c.slug = ?2");
+        conn.query_row(&sql, params![viewer_id, slug], map_channel_user_row)
+            .optional()
+            .map_err(ApiError::from)
+    }
+
+    pub fn get_channel_read_state(
+        &self,
+        viewer_id: &str,
+        slug: &str,
+    ) -> ApiResult<Option<(Option<String>, String)>> {
+        let conn = self.conn()?;
+        conn.query_row(
+            "SELECT last_read_message_id, last_read_at
+             FROM channel_read_state
+             WHERE user_id = ?1 AND channel_slug = ?2",
+            params![viewer_id, slug],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(ApiError::from)
+    }
+
+    pub fn mark_channel_read(
+        &self,
+        viewer_id: &str,
+        slug: &str,
+        message_id: Option<&str>,
+    ) -> ApiResult<MarkChannelReadResponse> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+
+        let (target_msg_id, target_ts, target_rowid): (Option<String>, String, i64) =
+            if let Some(mid) = message_id.map(str::trim).filter(|s| !s.is_empty()) {
+                let row: Option<(String, i64)> = tx
+                    .query_row(
+                        "SELECT created_at, rowid FROM chat_messages
+                         WHERE id = ?1 AND channel_slug = ?2 AND parent_id IS NULL",
+                        params![mid, slug],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                let Some((created_at, rowid)) = row else {
+                    return Err(ApiError::NotFound(
+                        "Message not found in this channel.".into(),
+                    ));
+                };
+                (Some(mid.to_string()), created_at, rowid)
+            } else {
+                let latest: Option<(String, String, i64)> = tx
+                    .query_row(
+                        "SELECT id, created_at, rowid FROM chat_messages
+                         WHERE channel_slug = ?1 AND parent_id IS NULL
+                         ORDER BY created_at DESC, rowid DESC
+                         LIMIT 1",
+                        params![slug],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()?;
+                match latest {
+                    Some((id, ts, rowid)) => (Some(id), ts, rowid),
+                    None => (None, now_iso(), 0),
+                }
+            };
+
+        let existing: Option<(Option<String>, String)> = tx
+            .query_row(
+                "SELECT last_read_message_id, last_read_at
+                 FROM channel_read_state
+                 WHERE user_id = ?1 AND channel_slug = ?2",
+                params![viewer_id, slug],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+
+        let (final_id, final_ts) = if let Some((ex_id, ex_ts)) = existing {
+            let ex_rowid: i64 = match ex_id.as_deref() {
+                Some(eid) => tx
+                    .query_row(
+                        "SELECT rowid FROM chat_messages WHERE id = ?1",
+                        params![eid],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .unwrap_or(0),
+                None => 0,
+            };
+            let regresses = ex_ts > target_ts || (ex_ts == target_ts && ex_rowid >= target_rowid);
+            if regresses {
+                (ex_id, ex_ts)
+            } else {
+                tx.execute(
+                    "UPDATE channel_read_state
+                     SET last_read_message_id = ?1, last_read_at = ?2
+                     WHERE user_id = ?3 AND channel_slug = ?4",
+                    params![target_msg_id, target_ts, viewer_id, slug],
+                )?;
+                (target_msg_id, target_ts)
+            }
+        } else {
+            tx.execute(
+                "INSERT INTO channel_read_state (user_id, channel_slug, last_read_message_id, last_read_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![viewer_id, slug, target_msg_id, target_ts],
+            )?;
+            (target_msg_id, target_ts)
+        };
+
+        let unread_count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM chat_messages m
+             WHERE m.channel_slug = ?1
+               AND m.parent_id IS NULL
+               AND m.user_id != ?2
+               AND (
+                   m.created_at > ?3
+                   OR (
+                       m.created_at = ?3
+                       AND (
+                           ?4 IS NULL
+                           OR m.rowid > COALESCE(
+                               (SELECT rm.rowid FROM chat_messages rm WHERE rm.id = ?4),
+                               m.rowid
+                           )
+                       )
+                   )
+               )",
+            params![slug, viewer_id, final_ts, final_id],
+            |r| r.get(0),
+        )?;
+
+        tx.commit()?;
+
+        Ok(MarkChannelReadResponse {
+            channel_slug: slug.to_string(),
+            last_read_message_id: final_id,
+            last_read_at: final_ts,
+            unread_count,
+        })
+    }
+
+    pub fn list_channel_messages(
+        &self,
+        slug: &str,
+        before: Option<&str>,
+        query: Option<&str>,
+        limit: i64,
+    ) -> ApiResult<(Vec<ChatMessage>, Vec<ChatMessage>, bool)> {
+        self.list_channel_messages_for_user(slug, before, query, limit, "")
+    }
+
+    pub fn list_channel_messages_for_user(
+        &self,
+        slug: &str,
+        before: Option<&str>,
+        query: Option<&str>,
+        limit: i64,
+        viewer_id: &str,
+    ) -> ApiResult<(Vec<ChatMessage>, Vec<ChatMessage>, bool)> {
+        let conn = self.conn()?;
+        let eff_limit = if limit <= 0 {
+            DEFAULT_CHAT_PAGE_LIMIT
+        } else {
+            limit.clamp(1, MAX_CHAT_PAGE_LIMIT)
+        };
+
+        let mut sql = format!("{MESSAGE_SELECT} WHERE m.channel_slug = ? AND m.parent_id IS NULL");
+        let mut params_vec: Vec<Value> = vec![Value::Text(slug.to_string())];
+
+        if let Some(before_ts) = before.map(str::trim).filter(|s| !s.is_empty()) {
+            sql.push_str(" AND m.created_at < ?");
+            params_vec.push(Value::Text(before_ts.to_string()));
+        }
+
+        if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
+            let pattern = escape_like(q);
+            sql.push_str(
+                r#" AND (m.body LIKE ? ESCAPE '\' OR COALESCE(m.thread_title, '') LIKE ? ESCAPE '\' OR COALESCE(m.media_ref_json, '') LIKE ? ESCAPE '\')"#,
+            );
+            params_vec.push(Value::Text(pattern.clone()));
+            params_vec.push(Value::Text(pattern.clone()));
+            params_vec.push(Value::Text(pattern));
+        }
+
+        sql.push_str(" ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?");
+        params_vec.push(Value::Integer(eff_limit + 1));
+
+        let mut stmt = conn.prepare(&sql)?;
+        let mut messages = stmt
+            .query_map(params_from_iter(params_vec.iter()), map_message_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let has_more = (messages.len() as i64) > eff_limit;
+        if has_more {
+            messages.truncate(eff_limit as usize);
+        }
+        messages.reverse();
+
+        let pinned_sql = format!(
+            "{MESSAGE_SELECT} WHERE m.channel_slug = ?1 AND m.parent_id IS NULL AND m.pinned = 1 ORDER BY m.created_at DESC, m.rowid DESC"
+        );
+        let mut pinned_stmt = conn.prepare(&pinned_sql)?;
+        let mut pinned = pinned_stmt
+            .query_map(params![slug], map_message_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        attach_reactions(&conn, &mut messages, viewer_id)?;
+        attach_reactions(&conn, &mut pinned, viewer_id)?;
+
+        Ok((messages, pinned, has_more))
+    }
+
+    pub fn get_message(&self, id: &str) -> ApiResult<Option<ChatMessage>> {
+        self.get_message_for_user(id, "")
+    }
+
+    pub fn get_message_for_user(
+        &self,
+        id: &str,
+        viewer_id: &str,
+    ) -> ApiResult<Option<ChatMessage>> {
+        let conn = self.conn()?;
+        let sql = format!("{MESSAGE_SELECT} WHERE m.id = ?1");
+        let mut msg = conn
+            .query_row(&sql, params![id], map_message_row)
+            .optional()?;
+        if let Some(ref mut m) = msg {
+            attach_reactions(&conn, std::slice::from_mut(m), viewer_id)?;
+        }
+        Ok(msg)
+    }
+
+    pub fn list_thread_replies(&self, root_id: &str, limit: i64) -> ApiResult<Vec<ChatMessage>> {
+        self.list_thread_replies_for_user(root_id, limit, "")
+    }
+
+    pub fn list_thread_replies_for_user(
+        &self,
+        root_id: &str,
+        limit: i64,
+        viewer_id: &str,
+    ) -> ApiResult<Vec<ChatMessage>> {
+        let conn = self.conn()?;
+        let eff_limit = if limit <= 0 { 200 } else { limit.clamp(1, 500) };
+        let sql = format!(
+            "{MESSAGE_SELECT} WHERE m.parent_id = ?1 ORDER BY m.created_at ASC, m.rowid ASC LIMIT ?2"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt
+            .query_map(params![root_id, eff_limit], map_message_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        attach_reactions(&conn, &mut rows, viewer_id)?;
+        Ok(rows)
+    }
+
+    pub fn insert_message(
+        &self,
+        channel_slug: &str,
+        parent_id: Option<&str>,
+        thread_title: Option<&str>,
+        user_id: &str,
+        body: &str,
+        media_ref: Option<&MediaRef>,
+    ) -> ApiResult<ChatMessage> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let id = uuid::Uuid::new_v4().to_string();
+        let now = now_iso();
+        let media_ref_json = match media_ref {
+            Some(mr) => Some(serde_json::to_string(mr)?),
+            None => None,
+        };
+
+        tx.execute(
+            "INSERT INTO chat_messages (
+                id, channel_slug, parent_id, thread_title, user_id, body, media_ref_json, pinned, created_at, edited_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, NULL)",
+            params![
+                id,
+                channel_slug,
+                parent_id,
+                thread_title,
+                user_id,
+                body,
+                media_ref_json,
+                now,
+            ],
+        )?;
+
+        if parent_id.is_none() {
+            tx.execute(
+                "INSERT INTO channel_read_state (user_id, channel_slug, last_read_message_id, last_read_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(user_id, channel_slug) DO UPDATE SET
+                     last_read_message_id = excluded.last_read_message_id,
+                     last_read_at = excluded.last_read_at",
+                params![user_id, channel_slug, id, now],
+            )?;
+        }
+
+        tx.commit()?;
+        drop(conn);
+
+        self.get_message_for_user(&id, user_id)?
+            .ok_or_else(|| ApiError::Internal("Inserted chat message could not be loaded".into()))
+    }
+
+    pub fn edit_message(&self, id: &str, body: &str) -> ApiResult<Option<ChatMessage>> {
+        let conn = self.conn()?;
+        let now = now_iso();
+        let changed = conn.execute(
+            "UPDATE chat_messages SET body = ?1, edited_at = ?2 WHERE id = ?3",
+            params![body, now, id],
+        )?;
+        drop(conn);
+        if changed == 0 {
+            return Ok(None);
+        }
+        self.get_message(id)
+    }
+
+    pub fn set_message_pinned(&self, id: &str, pinned: bool) -> ApiResult<Option<ChatMessage>> {
+        let conn = self.conn()?;
+        let changed = conn.execute(
+            "UPDATE chat_messages SET pinned = ?1 WHERE id = ?2",
+            params![bool_to_i64(pinned), id],
+        )?;
+        drop(conn);
+        if changed == 0 {
+            return Ok(None);
+        }
+        self.get_message(id)
+    }
+
+    pub fn delete_message(&self, id: &str) -> ApiResult<bool> {
+        let conn = self.conn()?;
+        let changed = conn.execute("DELETE FROM chat_messages WHERE id = ?1", params![id])?;
+        Ok(changed > 0)
+    }
+
+    pub fn toggle_reaction(
+        &self,
+        message_id: &str,
+        user_id: &str,
+        reaction: &str,
+    ) -> ApiResult<(MessageReactionsResponse, bool, i64)> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+
+        let meta: Option<(String, Option<String>)> = tx
+            .query_row(
+                "SELECT channel_slug, parent_id FROM chat_messages WHERE id = ?1",
+                params![message_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((channel_slug, parent_id)) = meta else {
+            return Err(ApiError::NotFound("Message not found.".into()));
+        };
+
+        let exists: bool = tx
+            .query_row(
+                "SELECT 1 FROM chat_reactions WHERE message_id = ?1 AND user_id = ?2 AND reaction = ?3",
+                params![message_id, user_id, reaction],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+
+        let added = if exists {
+            tx.execute(
+                "DELETE FROM chat_reactions WHERE message_id = ?1 AND user_id = ?2 AND reaction = ?3",
+                params![message_id, user_id, reaction],
+            )?;
+            false
+        } else {
+            let now = now_iso();
+            tx.execute(
+                "INSERT INTO chat_reactions (message_id, user_id, reaction, created_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![message_id, user_id, reaction, now],
+            )?;
+            true
+        };
+
+        let reactions = query_message_reactions(&tx, message_id, user_id)?;
+        let reaction_count = reactions
+            .iter()
+            .find(|r| r.reaction == reaction)
+            .map(|r| r.count)
+            .unwrap_or(0);
+
+        tx.commit()?;
+
+        Ok((
+            MessageReactionsResponse {
+                message_id: message_id.to_string(),
+                channel_slug,
+                parent_id,
+                reactions,
+            },
+            added,
+            reaction_count,
+        ))
+    }
+
+    pub fn thread_participant_ids(&self, root_id: &str) -> ApiResult<Vec<String>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT user_id FROM chat_messages WHERE id = ?1 OR parent_id = ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![root_id], |r| r.get(0))?
+            .collect::<Result<Vec<String>, _>>()?;
+        Ok(rows)
+    }
+
+    // ---- Issues ----
+
+    pub fn issue_counts(&self) -> ApiResult<IssueCounts> {
+        let conn = self.conn()?;
+        let (open, investigating, resolved, wont_fix, total): (i64, i64, i64, i64, i64) = conn
+            .query_row(
+                "SELECT
+                    COALESCE(SUM(CASE WHEN status = 'open' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN status = 'investigating' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN status = 'resolved' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN status = 'wont_fix' THEN 1 ELSE 0 END), 0),
+                    COUNT(*)
+                 FROM issues",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )?;
+        let total_votes: i64 =
+            conn.query_row("SELECT COUNT(*) FROM issue_votes", [], |r| r.get(0))?;
+
+        Ok(IssueCounts {
+            open,
+            investigating,
+            resolved,
+            wont_fix,
+            total,
+            total_votes,
+        })
+    }
+
+    pub fn list_issues(
+        &self,
+        filter: &IssueFilter,
+        viewer_id: &str,
+    ) -> ApiResult<(Vec<IssueSummary>, i64, bool)> {
+        let conn = self.conn()?;
+
+        let mut where_clauses: Vec<&'static str> = Vec::new();
+        let mut where_params: Vec<Value> = Vec::new();
+
+        if let Some(status) = filter.status {
+            where_clauses.push("i.status = ?");
+            where_params.push(Value::Text(status.as_str().to_string()));
+        }
+        if let Some(kind) = filter.media_kind {
+            where_clauses.push("i.media_kind = ?");
+            where_params.push(Value::Text(kind.as_str().to_string()));
+        }
+        if let Some(platform) = filter.platform {
+            where_clauses.push("i.platform = ?");
+            where_params.push(Value::Text(platform.as_str().to_string()));
+        }
+        if let Some(severity) = filter.severity {
+            where_clauses.push("i.severity = ?");
+            where_params.push(Value::Text(severity.as_str().to_string()));
+        }
+        if let Some(ref reporter_id) = filter.reporter_id {
+            if !reporter_id.trim().is_empty() {
+                where_clauses.push("i.reporter_id = ?");
+                where_params.push(Value::Text(reporter_id.trim().to_string()));
+            }
+        }
+        if let Some(ref q) = filter.query {
+            let trimmed = q.trim();
+            if !trimmed.is_empty() {
+                let pattern = escape_like(trimmed);
+                where_clauses.push(
+                    r#"(i.summary LIKE ? ESCAPE '\'
+                        OR i.media_title LIKE ? ESCAPE '\'
+                        OR COALESCE(i.media_detail, '') LIKE ? ESCAPE '\'
+                        OR COALESCE(i.symptom, '') LIKE ? ESCAPE '\'
+                        OR i.description LIKE ? ESCAPE '\'
+                        OR COALESCE(i.platform_details, '') LIKE ? ESCAPE '\')"#,
+                );
+                for _ in 0..6 {
+                    where_params.push(Value::Text(pattern.clone()));
+                }
+            }
+        }
+
+        let where_sql = if where_clauses.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", where_clauses.join(" AND "))
+        };
+
+        let count_sql = format!("SELECT COUNT(*) FROM issues i{where_sql}");
+        let total_matching: i64 =
+            conn.query_row(&count_sql, params_from_iter(where_params.iter()), |r| {
+                r.get(0)
+            })?;
+
+        let order_sql = match filter.sort.trim().to_ascii_lowercase().as_str() {
+            "votes" => " ORDER BY vote_count DESC, i.created_at DESC, i.rowid DESC",
+            "updated" => " ORDER BY i.updated_at DESC, i.created_at DESC, i.rowid DESC",
+            _ => " ORDER BY i.created_at DESC, i.rowid DESC",
+        };
+
+        let eff_limit = if filter.limit <= 0 {
+            DEFAULT_ISSUE_PAGE_LIMIT
+        } else {
+            filter.limit.clamp(1, MAX_ISSUE_PAGE_LIMIT)
+        };
+        let eff_offset = filter.offset.max(0);
+
+        let select_sql = format!("{ISSUE_SELECT}{where_sql}{order_sql} LIMIT ? OFFSET ?");
+        let mut select_params: Vec<Value> = Vec::with_capacity(where_params.len() + 3);
+        select_params.push(Value::Text(viewer_id.to_string()));
+        select_params.extend(where_params);
+        select_params.push(Value::Integer(eff_limit + 1));
+        select_params.push(Value::Integer(eff_offset));
+
+        let mut stmt = conn.prepare(&select_sql)?;
+        let mut issues = stmt
+            .query_map(params_from_iter(select_params.iter()), map_issue_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let has_more = (issues.len() as i64) > eff_limit;
+        if has_more {
+            issues.truncate(eff_limit as usize);
+        }
+
+        Ok((issues, total_matching, has_more))
+    }
+
+    pub fn get_issue(&self, id: &str, viewer_id: &str) -> ApiResult<Option<IssueSummary>> {
+        let conn = self.conn()?;
+        let sql = format!("{ISSUE_SELECT} WHERE i.id = ?");
+        conn.query_row(&sql, params![viewer_id, id], map_issue_row)
+            .optional()
+            .map_err(ApiError::from)
+    }
+
+    pub fn create_issue(
+        &self,
+        reporter_id: &str,
+        req: &CreateIssueRequest,
+        summary: &str,
+    ) -> ApiResult<IssueSummary> {
+        self.create_issue_with_snapshot(reporter_id, req, summary, None)
+    }
+
+    pub fn create_issue_with_snapshot(
+        &self,
+        reporter_id: &str,
+        req: &CreateIssueRequest,
+        summary: &str,
+        snapshot: Option<&PlaybackSnapshot>,
+    ) -> ApiResult<IssueSummary> {
+        let conn = self.conn()?;
+        let id = uuid::Uuid::new_v4().to_string();
+        let now = now_iso();
+        let snapshot_json = snapshot.and_then(|s| serde_json::to_string(s).ok());
+
+        conn.execute(
+            "INSERT INTO issues (
+                id, reporter_id, platform, platform_details, media_kind, media_item_id,
+                media_title, media_detail, symptom, summary, description, severity, status,
+                admin_note, resolved_by, playback_snapshot_json, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'open', NULL, NULL, ?13, ?14, ?14)",
+            params![
+                id,
+                reporter_id,
+                req.platform.as_str(),
+                req.platform_details.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                req.media_kind.as_str(),
+                req.media_item_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                req.media_title.trim(),
+                req.media_detail.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                req.symptom.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                summary.trim(),
+                req.description.trim(),
+                req.severity.as_str(),
+                snapshot_json,
+                now,
+            ],
+        )?;
+        drop(conn);
+
+        self.get_issue(&id, reporter_id)?
+            .ok_or_else(|| ApiError::Internal("Inserted issue could not be loaded".into()))
+    }
+
+    pub fn get_issue_playback_snapshot(
+        &self,
+        issue_id: &str,
+    ) -> ApiResult<Option<PlaybackSnapshot>> {
+        let conn = self.conn()?;
+        let raw: Option<Option<String>> = conn
+            .query_row(
+                "SELECT playback_snapshot_json FROM issues WHERE id = ?1",
+                params![issue_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match raw.flatten() {
+            Some(json) => Ok(serde_json::from_str::<PlaybackSnapshot>(&json).ok()),
+            None => Ok(None),
+        }
+    }
+
+    pub fn find_duplicate_issues(
+        &self,
+        media_item_id: Option<&str>,
+        media_title: &str,
+        _media_kind: Option<MediaKind>,
+        viewer_id: &str,
+    ) -> ApiResult<Vec<IssueSummary>> {
+        let item_id = media_item_id.map(str::trim).filter(|s| !s.is_empty());
+        let clean_title = media_title.trim();
+
+        let mut branches = Vec::new();
+        let mut params_vec: Vec<Value> = vec![Value::Text(viewer_id.to_string())];
+
+        if let Some(iid) = item_id {
+            branches.push("i.media_item_id = ?");
+            params_vec.push(Value::Text(iid.to_string()));
+        }
+        if clean_title.chars().count() >= 2 {
+            branches.push("LOWER(TRIM(i.media_title)) = LOWER(?)");
+            params_vec.push(Value::Text(clean_title.to_string()));
+            if clean_title.chars().count() >= 4 {
+                branches.push(r#"i.media_title LIKE ? ESCAPE '\'"#);
+                params_vec.push(Value::Text(escape_like(clean_title)));
+            }
+        }
+
+        if branches.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let sql = format!(
+            "{ISSUE_SELECT}
+             WHERE i.status IN ('open', 'investigating')
+               AND i.merged_into_id IS NULL
+               AND ({})
+             ORDER BY
+               (CASE
+                  WHEN i.media_item_id = ? THEN 0
+                  WHEN LOWER(TRIM(i.media_title)) = LOWER(?) THEN 1
+                  ELSE 2
+                END) ASC,
+               vote_count DESC,
+               i.updated_at DESC
+             LIMIT 5",
+            branches.join(" OR ")
+        );
+        params_vec.push(Value::Text(item_id.unwrap_or("").to_string()));
+        params_vec.push(Value::Text(clean_title.to_string()));
+
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(params_from_iter(params_vec.iter()), map_issue_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn set_issue_screenshot(
+        &self,
+        issue_id: &str,
+        rel_path: &str,
+        mime: &str,
+        bytes: i64,
+    ) -> ApiResult<Option<String>> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let prev: Option<Option<String>> = tx
+            .query_row(
+                "SELECT screenshot_path FROM issues WHERE id = ?1",
+                params![issue_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(old_path) = prev else {
+            return Err(ApiError::NotFound("Issue not found".into()));
+        };
+        let now = now_iso();
+        tx.execute(
+            "UPDATE issues
+             SET screenshot_path = ?1, screenshot_mime = ?2, screenshot_bytes = ?3, updated_at = ?4
+             WHERE id = ?5",
+            params![rel_path, mime, bytes, now, issue_id],
+        )?;
+        tx.commit()?;
+        Ok(old_path)
+    }
+
+    pub fn clear_issue_screenshot(&self, issue_id: &str) -> ApiResult<Option<String>> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let prev: Option<Option<String>> = tx
+            .query_row(
+                "SELECT screenshot_path FROM issues WHERE id = ?1",
+                params![issue_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(old_path) = prev else {
+            return Err(ApiError::NotFound("Issue not found".into()));
+        };
+        if old_path.is_some() {
+            let now = now_iso();
+            tx.execute(
+                "UPDATE issues
+                 SET screenshot_path = NULL, screenshot_mime = NULL, screenshot_bytes = NULL, updated_at = ?1
+                 WHERE id = ?2",
+                params![now, issue_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(old_path)
+    }
+
+    pub fn get_issue_screenshot_meta(
+        &self,
+        issue_id: &str,
+    ) -> ApiResult<Option<(String, String, i64)>> {
+        let conn = self.conn()?;
+        let row: Option<(Option<String>, Option<String>, Option<i64>)> = conn
+            .query_row(
+                "SELECT screenshot_path, screenshot_mime, screenshot_bytes FROM issues WHERE id = ?1",
+                params![issue_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        match row {
+            Some((Some(path), Some(mime), Some(bytes))) => Ok(Some((path, mime, bytes))),
+            _ => Ok(None),
+        }
+    }
+
+    pub fn claim_vote_threshold_alert(&self, issue_id: &str, threshold: i64) -> ApiResult<bool> {
+        let conn = self.conn()?;
+        let now = now_iso();
+        let changed = conn.execute(
+            "UPDATE issues
+             SET alert_vote_notified_at = ?1
+             WHERE id = ?2
+               AND alert_vote_notified_at IS NULL
+               AND (SELECT COUNT(*) FROM issue_votes WHERE issue_id = ?2) >= ?3",
+            params![now, issue_id, threshold],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn merge_issue(
+        &self,
+        source_id: &str,
+        target_id: &str,
+        actor: &UserSummary,
+        note: Option<&str>,
+    ) -> ApiResult<(MergeIssueResponse, Vec<String>)> {
+        if source_id == target_id {
+            return Err(ApiError::BadRequest(
+                "Cannot merge an issue into itself".into(),
+            ));
+        }
+
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+
+        let src_row: Option<(String, Option<String>, String)> = tx
+            .query_row(
+                "SELECT reporter_id, merged_into_id, summary FROM issues WHERE id = ?1",
+                params![source_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((src_reporter_id, src_merged_into, src_summary)) = src_row else {
+            return Err(ApiError::NotFound("Source issue not found".into()));
+        };
+        if src_merged_into.is_some() {
+            return Err(ApiError::Conflict(
+                "Source issue has already been merged into another ticket".into(),
+            ));
+        }
+
+        let tgt_row: Option<(Option<String>, String)> = tx
+            .query_row(
+                "SELECT merged_into_id, summary FROM issues WHERE id = ?1",
+                params![target_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((tgt_merged_into, tgt_summary)) = tgt_row else {
+            return Err(ApiError::NotFound("Target issue not found".into()));
+        };
+        if tgt_merged_into.is_some() {
+            return Err(ApiError::BadRequest(
+                "Target issue is itself merged; choose the canonical ticket instead".into(),
+            ));
+        }
+
+        let mut watcher_stmt = tx.prepare(
+            "SELECT reporter_id FROM issues WHERE id = ?1
+             UNION
+             SELECT user_id FROM issue_votes WHERE issue_id = ?1",
+        )?;
+        let watcher_ids = watcher_stmt
+            .query_map(params![source_id], |r| r.get(0))?
+            .collect::<Result<Vec<String>, _>>()?;
+        drop(watcher_stmt);
+
+        let now = now_iso();
+        let mut votes_added: i64 = 0;
+        for uid in &watcher_ids {
+            let inserted = tx.execute(
+                "INSERT OR IGNORE INTO issue_votes (issue_id, user_id, created_at) VALUES (?1, ?2, ?3)",
+                params![target_id, uid, now],
+            )?;
+            votes_added += inserted as i64;
+        }
+        // Ensure reporter vote is counted even if watcher list was somehow empty
+        if !watcher_ids.contains(&src_reporter_id) {
+            let inserted = tx.execute(
+                "INSERT OR IGNORE INTO issue_votes (issue_id, user_id, created_at) VALUES (?1, ?2, ?3)",
+                params![target_id, src_reporter_id, now],
+            )?;
+            votes_added += inserted as i64;
+        }
+
+        let clean_note = note.map(str::trim).filter(|s| !s.is_empty());
+        let src_admin_note = match clean_note {
+            Some(extra) => {
+                format!("Merged duplicate into canonical ticket ({tgt_summary}): {extra}")
+            }
+            None => format!("Merged duplicate into canonical ticket: {tgt_summary}"),
+        };
+        tx.execute(
+            "UPDATE issues
+             SET status = 'wont_fix',
+                 merged_into_id = ?1,
+                 resolved_by = ?2,
+                 admin_note = ?3,
+                 updated_at = ?4
+             WHERE id = ?5",
+            params![
+                target_id,
+                actor.display_name,
+                src_admin_note,
+                now,
+                source_id
+            ],
+        )?;
+        tx.execute(
+            "UPDATE issues SET updated_at = ?1 WHERE id = ?2",
+            params![now, target_id],
+        )?;
+
+        let src_comment = format!("Merged into canonical ticket [{tgt_summary}].");
+        let tgt_comment = match clean_note {
+            Some(extra) => {
+                format!("Merged duplicate ticket [{src_summary}] (+{votes_added} vote(s)): {extra}")
+            }
+            None => {
+                format!("Merged duplicate ticket [{src_summary}] (+{votes_added} vote(s)).")
+            }
+        };
+        tx.execute(
+            "INSERT INTO issue_comments (id, issue_id, user_id, body, is_status_note, created_at)
+             VALUES (?1, ?2, ?3, ?4, 1, ?5)",
+            params![
+                uuid::Uuid::new_v4().to_string(),
+                source_id,
+                actor.id,
+                src_comment,
+                now
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO issue_comments (id, issue_id, user_id, body, is_status_note, created_at)
+             VALUES (?1, ?2, ?3, ?4, 1, ?5)",
+            params![
+                uuid::Uuid::new_v4().to_string(),
+                target_id,
+                actor.id,
+                tgt_comment,
+                now
+            ],
+        )?;
+
+        tx.commit()?;
+        drop(conn);
+
+        let source = self
+            .get_issue(source_id, &actor.id)?
+            .ok_or_else(|| ApiError::Internal("Merged source issue could not be loaded".into()))?;
+        let target = self
+            .get_issue(target_id, &actor.id)?
+            .ok_or_else(|| ApiError::Internal("Merged target issue could not be loaded".into()))?;
+
+        Ok((
+            MergeIssueResponse {
+                source,
+                target,
+                votes_added,
+            },
+            watcher_ids,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_issue(
+        &self,
+        id: &str,
+        actor_id: &str,
+        actor_name: &str,
+        status: Option<IssueStatus>,
+        severity: Option<IssueSeverity>,
+        admin_note: Option<Option<&str>>,
+        status_note_body: Option<&str>,
+    ) -> ApiResult<Option<IssueSummary>> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+
+        let existing: Option<(String, String, Option<String>, Option<String>)> = tx
+            .query_row(
+                "SELECT status, severity, admin_note, resolved_by FROM issues WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+
+        let Some((cur_status_str, cur_sev_str, cur_admin_note, cur_resolved_by)) = existing else {
+            return Ok(None);
+        };
+
+        let cur_status = IssueStatus::parse(&cur_status_str).unwrap_or(IssueStatus::Open);
+        let cur_sev = IssueSeverity::parse(&cur_sev_str).unwrap_or(IssueSeverity::Normal);
+
+        let next_status = status.unwrap_or(cur_status);
+        let next_sev = severity.unwrap_or(cur_sev);
+        let next_admin_note: Option<String> = match admin_note {
+            None => cur_admin_note,
+            Some(None) => None,
+            Some(Some(note)) => {
+                let trimmed = note.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            }
+        };
+        let next_resolved_by: Option<String> = if next_status != cur_status {
+            match next_status {
+                IssueStatus::Resolved | IssueStatus::WontFix => Some(actor_name.to_string()),
+                IssueStatus::Open | IssueStatus::Investigating => None,
+            }
+        } else {
+            cur_resolved_by
+        };
+
+        let now = now_iso();
+        tx.execute(
+            "UPDATE issues
+             SET status = ?1,
+                 severity = ?2,
+                 admin_note = ?3,
+                 resolved_by = ?4,
+                 updated_at = ?5
+             WHERE id = ?6",
+            params![
+                next_status.as_str(),
+                next_sev.as_str(),
+                next_admin_note,
+                next_resolved_by,
+                now,
+                id,
+            ],
+        )?;
+
+        if let Some(note_body) = status_note_body.map(str::trim).filter(|s| !s.is_empty()) {
+            let comment_id = uuid::Uuid::new_v4().to_string();
+            tx.execute(
+                "INSERT INTO issue_comments (id, issue_id, user_id, body, is_status_note, created_at)
+                 VALUES (?1, ?2, ?3, ?4, 1, ?5)",
+                params![comment_id, id, actor_id, note_body, now],
+            )?;
+        }
+
+        tx.commit()?;
+        drop(conn);
+
+        self.get_issue(id, actor_id)
+    }
+
+    pub fn delete_issue(&self, id: &str) -> ApiResult<bool> {
+        Ok(self.delete_issue_returning_screenshot(id)?.is_some())
+    }
+
+    pub fn delete_issue_returning_screenshot(&self, id: &str) -> ApiResult<Option<Option<String>>> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let screenshot: Option<Option<String>> = tx
+            .query_row(
+                "SELECT screenshot_path FROM issues WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(old_path) = screenshot else {
+            return Ok(None);
+        };
+        tx.execute("DELETE FROM issues WHERE id = ?1", params![id])?;
+        tx.commit()?;
+        Ok(Some(old_path))
+    }
+
+    pub fn toggle_issue_vote(&self, issue_id: &str, user_id: &str) -> ApiResult<VoteResponse> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+
+        let exists: bool = tx
+            .query_row(
+                "SELECT 1 FROM issues WHERE id = ?1",
+                params![issue_id],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if !exists {
+            return Err(ApiError::NotFound("Issue not found".into()));
+        }
+
+        let already_voted: bool = tx
+            .query_row(
+                "SELECT 1 FROM issue_votes WHERE issue_id = ?1 AND user_id = ?2",
+                params![issue_id, user_id],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+
+        let viewer_voted = if already_voted {
+            tx.execute(
+                "DELETE FROM issue_votes WHERE issue_id = ?1 AND user_id = ?2",
+                params![issue_id, user_id],
+            )?;
+            false
+        } else {
+            let now = now_iso();
+            tx.execute(
+                "INSERT INTO issue_votes (issue_id, user_id, created_at) VALUES (?1, ?2, ?3)",
+                params![issue_id, user_id, now],
+            )?;
+            true
+        };
+
+        let vote_count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM issue_votes WHERE issue_id = ?1",
+            params![issue_id],
+            |r| r.get(0),
+        )?;
+
+        tx.commit()?;
+
+        Ok(VoteResponse {
+            issue_id: issue_id.to_string(),
+            vote_count,
+            viewer_voted,
+        })
+    }
+
+    pub fn list_issue_comments(&self, issue_id: &str) -> ApiResult<Vec<IssueComment>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT
+                c.id,
+                c.issue_id,
+                c.body,
+                c.is_status_note,
+                c.created_at,
+                u.id,
+                u.username,
+                u.display_name,
+                u.is_admin,
+                u.primary_image_tag
+             FROM issue_comments c
+             JOIN users u ON u.id = c.user_id
+             WHERE c.issue_id = ?1
+             ORDER BY c.created_at ASC, c.rowid ASC
+             LIMIT 500",
+        )?;
+
+        let rows = stmt
+            .query_map(params![issue_id], map_issue_comment_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn insert_issue_comment(
+        &self,
+        issue_id: &str,
+        user_id: &str,
+        body: &str,
+        is_status_note: bool,
+    ) -> ApiResult<IssueComment> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+
+        let exists: bool = tx
+            .query_row(
+                "SELECT 1 FROM issues WHERE id = ?1",
+                params![issue_id],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if !exists {
+            return Err(ApiError::NotFound("Issue not found".into()));
+        }
+
+        let id = uuid::Uuid::new_v4().to_string();
+        let now = now_iso();
+        tx.execute(
+            "INSERT INTO issue_comments (id, issue_id, user_id, body, is_status_note, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                id,
+                issue_id,
+                user_id,
+                body,
+                bool_to_i64(is_status_note),
+                now
+            ],
+        )?;
+        tx.execute(
+            "UPDATE issues SET updated_at = ?1 WHERE id = ?2",
+            params![now, issue_id],
+        )?;
+
+        let comment = tx.query_row(
+            "SELECT
+                c.id,
+                c.issue_id,
+                c.body,
+                c.is_status_note,
+                c.created_at,
+                u.id,
+                u.username,
+                u.display_name,
+                u.is_admin,
+                u.primary_image_tag
+             FROM issue_comments c
+             JOIN users u ON u.id = c.user_id
+             WHERE c.id = ?1",
+            params![id],
+            map_issue_comment_row,
+        )?;
+
+        tx.commit()?;
+        Ok(comment)
+    }
+
+    pub fn issue_watcher_ids(&self, issue_id: &str) -> ApiResult<Vec<String>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT reporter_id FROM issues WHERE id = ?1
+             UNION
+             SELECT user_id FROM issue_votes WHERE issue_id = ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![issue_id], |r| r.get(0))?
+            .collect::<Result<Vec<String>, _>>()?;
+        Ok(rows)
+    }
+
+    // ---- Announcements ----
+
+    pub fn list_active_announcements(&self, viewer_id: &str) -> ApiResult<Vec<Announcement>> {
+        let conn = self.conn()?;
+        let now = now_iso();
+        let mut stmt = conn.prepare(
+            "SELECT
+                a.id,
+                a.title,
+                a.body,
+                a.tone,
+                a.active,
+                a.expires_at,
+                a.created_at,
+                u.id,
+                u.username,
+                u.display_name,
+                u.is_admin,
+                u.primary_image_tag,
+                EXISTS(
+                    SELECT 1 FROM announcement_dismissals d
+                    WHERE d.announcement_id = a.id AND d.user_id = ?1
+                ) AS dismissed
+             FROM announcements a
+             JOIN users u ON u.id = a.author_id
+             WHERE a.active = 1
+               AND (a.expires_at IS NULL OR a.expires_at > ?2)
+             ORDER BY a.created_at DESC, a.rowid DESC",
+        )?;
+        let rows = stmt
+            .query_map(params![viewer_id, now], map_announcement_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn create_announcement(
+        &self,
+        author_id: &str,
+        title: &str,
+        body: &str,
+        tone: AnnouncementTone,
+        expires_at: Option<&str>,
+    ) -> ApiResult<Announcement> {
+        let conn = self.conn()?;
+        let id = uuid::Uuid::new_v4().to_string();
+        let now = now_iso();
+        conn.execute(
+            "INSERT INTO announcements (id, title, body, tone, author_id, active, expires_at, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7)",
+            params![id, title, body, tone.as_str(), author_id, expires_at, now],
+        )?;
+        conn.query_row(
+            "SELECT
+                a.id,
+                a.title,
+                a.body,
+                a.tone,
+                a.active,
+                a.expires_at,
+                a.created_at,
+                u.id,
+                u.username,
+                u.display_name,
+                u.is_admin,
+                u.primary_image_tag,
+                0 AS dismissed
+             FROM announcements a
+             JOIN users u ON u.id = a.author_id
+             WHERE a.id = ?1",
+            params![id],
+            map_announcement_row,
+        )
+        .map_err(ApiError::from)
+    }
+
+    pub fn deactivate_announcement(&self, id: &str) -> ApiResult<bool> {
+        let conn = self.conn()?;
+        let changed = conn.execute(
+            "UPDATE announcements SET active = 0 WHERE id = ?1 AND active = 1",
+            params![id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn dismiss_announcement(&self, id: &str, user_id: &str) -> ApiResult<bool> {
+        let conn = self.conn()?;
+        let exists: bool = conn
+            .query_row(
+                "SELECT 1 FROM announcements WHERE id = ?1",
+                params![id],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if !exists {
+            return Ok(false);
+        }
+        let now = now_iso();
+        conn.execute(
+            "INSERT OR IGNORE INTO announcement_dismissals (announcement_id, user_id, dismissed_at)
+             VALUES (?1, ?2, ?3)",
+            params![id, user_id, now],
+        )?;
+        Ok(true)
+    }
+
+    // ---- Notifications ----
+
+    pub fn create_notification(
+        &self,
+        user_id: &str,
+        kind: NotificationKind,
+        title: &str,
+        body: &str,
+        link_path: &str,
+        actor_id: Option<&str>,
+    ) -> ApiResult<NotificationItem> {
+        let conn = self.conn()?;
+        let id = uuid::Uuid::new_v4().to_string();
+        let now = now_iso();
+        conn.execute(
+            "INSERT INTO notifications (id, user_id, kind, title, body, link_path, actor_id, read_at, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8)",
+            params![id, user_id, kind.as_str(), title, body, link_path, actor_id, now],
+        )?;
+        conn.query_row(
+            "SELECT
+                n.id,
+                n.kind,
+                n.title,
+                n.body,
+                n.link_path,
+                n.read_at,
+                n.created_at,
+                a.id,
+                a.username,
+                a.display_name,
+                a.is_admin,
+                a.primary_image_tag
+             FROM notifications n
+             LEFT JOIN users a ON a.id = n.actor_id
+             WHERE n.id = ?1",
+            params![id],
+            map_notification_row,
+        )
+        .map_err(ApiError::from)
+    }
+
+    pub fn list_notifications(
+        &self,
+        user_id: &str,
+        limit: i64,
+    ) -> ApiResult<(Vec<NotificationItem>, i64)> {
+        let conn = self.conn()?;
+        let eff_limit = limit.clamp(1, 100);
+        let mut stmt = conn.prepare(
+            "SELECT
+                n.id,
+                n.kind,
+                n.title,
+                n.body,
+                n.link_path,
+                n.read_at,
+                n.created_at,
+                a.id,
+                a.username,
+                a.display_name,
+                a.is_admin,
+                a.primary_image_tag
+             FROM notifications n
+             LEFT JOIN users a ON a.id = n.actor_id
+             WHERE n.user_id = ?1
+             ORDER BY n.created_at DESC, n.rowid DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![user_id, eff_limit], map_notification_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        let unread_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM notifications WHERE user_id = ?1 AND read_at IS NULL",
+            params![user_id],
+            |r| r.get(0),
+        )?;
+        Ok((rows, unread_count))
+    }
+
+    pub fn unread_notifications_count(&self, user_id: &str) -> ApiResult<i64> {
+        let conn = self.conn()?;
+        conn.query_row(
+            "SELECT COUNT(*) FROM notifications WHERE user_id = ?1 AND read_at IS NULL",
+            params![user_id],
+            |r| r.get(0),
+        )
+        .map_err(ApiError::from)
+    }
+
+    pub fn mark_notification_read(
+        &self,
+        user_id: &str,
+        notification_id: &str,
+    ) -> ApiResult<(bool, i64)> {
+        let conn = self.conn()?;
+        let exists: bool = conn
+            .query_row(
+                "SELECT 1 FROM notifications WHERE id = ?1 AND user_id = ?2",
+                params![notification_id, user_id],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if !exists {
+            return Ok((false, 0));
+        }
+        let now = now_iso();
+        conn.execute(
+            "UPDATE notifications SET read_at = COALESCE(read_at, ?1) WHERE id = ?2 AND user_id = ?3",
+            params![now, notification_id, user_id],
+        )?;
+        let unread_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM notifications WHERE user_id = ?1 AND read_at IS NULL",
+            params![user_id],
+            |r| r.get(0),
+        )?;
+        Ok((true, unread_count))
+    }
+
+    pub fn mark_all_notifications_read(&self, user_id: &str) -> ApiResult<usize> {
+        let conn = self.conn()?;
+        let now = now_iso();
+        let changed = conn.execute(
+            "UPDATE notifications SET read_at = ?1 WHERE user_id = ?2 AND read_at IS NULL",
+            params![now, user_id],
+        )?;
+        Ok(changed)
+    }
+
+    // ---- Mutes, Audit Log, Usage Insights & Backups ----
+
+    pub fn get_active_mute(&self, user_id: &str) -> ApiResult<Option<UserMute>> {
+        let conn = self.conn()?;
+        let row = conn
+            .query_row(
+                "SELECT
+                    u.id, u.username, u.display_name, u.is_admin, u.primary_image_tag,
+                    m.muted_until, m.reason,
+                    mb.id, mb.username, mb.display_name, mb.is_admin, mb.primary_image_tag,
+                    m.created_at
+                 FROM user_mutes m
+                 JOIN users u ON u.id = m.user_id
+                 JOIN users mb ON mb.id = m.muted_by
+                 WHERE m.user_id = ?1",
+                params![user_id],
+                map_user_mute_row,
+            )
+            .optional()?;
+        if let Some(ref mute) = row {
+            if is_expired(&mute.muted_until) {
+                let _ = conn.execute(
+                    "DELETE FROM user_mutes WHERE user_id = ?1",
+                    params![user_id],
+                );
+                return Ok(None);
+            }
+        }
+        Ok(row)
+    }
+
+    pub fn list_active_mutes(&self) -> ApiResult<Vec<UserMute>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT
+                u.id, u.username, u.display_name, u.is_admin, u.primary_image_tag,
+                m.muted_until, m.reason,
+                mb.id, mb.username, mb.display_name, mb.is_admin, mb.primary_image_tag,
+                m.created_at
+             FROM user_mutes m
+             JOIN users u ON u.id = m.user_id
+             JOIN users mb ON mb.id = m.muted_by
+             ORDER BY m.created_at DESC",
+        )?;
+        let rows = stmt
+            .query_map([], map_user_mute_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows
+            .into_iter()
+            .filter(|m| !is_expired(&m.muted_until))
+            .collect())
+    }
+
+    pub fn upsert_user_mute(
+        &self,
+        user_id: &str,
+        muted_until: &str,
+        reason: Option<&str>,
+        muted_by: &str,
+    ) -> ApiResult<UserMute> {
+        let conn = self.conn()?;
+        let now = now_iso();
+        let clean_reason = reason.map(str::trim).filter(|s| !s.is_empty());
+        conn.execute(
+            "INSERT INTO user_mutes (user_id, muted_until, reason, muted_by, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(user_id) DO UPDATE SET
+                muted_until = excluded.muted_until,
+                reason = excluded.reason,
+                muted_by = excluded.muted_by,
+                created_at = excluded.created_at",
+            params![user_id, muted_until, clean_reason, muted_by, now],
+        )?;
+        drop(conn);
+        self.get_active_mute(user_id)?
+            .ok_or_else(|| ApiError::Internal("Inserted mute could not be loaded".into()))
+    }
+
+    pub fn delete_user_mute(&self, user_id: &str) -> ApiResult<bool> {
+        let conn = self.conn()?;
+        let changed = conn.execute(
+            "DELETE FROM user_mutes WHERE user_id = ?1",
+            params![user_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn prune_expired_mutes(&self) -> ApiResult<usize> {
+        let conn = self.conn()?;
+        let now = now_iso();
+        let changed = conn.execute(
+            "DELETE FROM user_mutes WHERE muted_until <= ?1",
+            params![now],
+        )?;
+        Ok(changed)
+    }
+
+    pub fn record_audit(
+        &self,
+        actor: Option<&UserSummary>,
+        action: &str,
+        target_type: &str,
+        target_id: &str,
+        summary: &str,
+        metadata: Option<&serde_json::Value>,
+    ) -> ApiResult<()> {
+        let conn = self.conn()?;
+        let id = uuid::Uuid::new_v4().to_string();
+        let actor_id = actor.map(|a| a.id.as_str());
+        let actor_name = actor.map(|a| a.display_name.as_str()).unwrap_or("System");
+        let meta_json = metadata.and_then(|v| serde_json::to_string(v).ok());
+        let now = now_iso();
+        conn.execute(
+            "INSERT INTO admin_audit_log
+                (id, actor_id, actor_name, action, target_type, target_id, summary, metadata_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                id,
+                actor_id,
+                actor_name,
+                action,
+                target_type,
+                target_id,
+                summary,
+                meta_json,
+                now
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_audit_entries(&self, limit: i64) -> ApiResult<Vec<AdminAuditEntry>> {
+        let conn = self.conn()?;
+        let eff_limit = limit.clamp(1, 200);
+        let mut stmt = conn.prepare(
+            "SELECT id, actor_name, action, target_type, target_id, summary, metadata_json, created_at
+             FROM admin_audit_log
+             ORDER BY created_at DESC, rowid DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![eff_limit], |row| {
+                Ok(AdminAuditEntry {
+                    id: row.get(0)?,
+                    actor_name: row.get(1)?,
+                    action: row.get(2)?,
+                    target_type: row.get(3)?,
+                    target_id: row.get(4)?,
+                    summary: row.get(5)?,
+                    metadata_json: row.get(6)?,
+                    created_at: row.get(7)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn count_recent_ingest_posts(&self, days: i64) -> ApiResult<i64> {
+        let conn = self.conn()?;
+        let cutoff = (Utc::now() - Duration::days(days.clamp(1, 365)))
+            .to_rfc3339_opts(SecondsFormat::Millis, true);
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM chat_messages WHERE user_id = 'system-mchub-bot' AND created_at >= ?1",
+            params![cutoff],
+            |r| r.get(0),
+        )?;
+        Ok(count)
+    }
+
+    pub fn usage_insights(&self, window_days: i64) -> ApiResult<UsageInsightsResponse> {
+        let eff_days = window_days.clamp(1, 365);
+        let cutoff =
+            (Utc::now() - Duration::days(eff_days)).to_rfc3339_opts(SecondsFormat::Millis, true);
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT platform, media_kind, media_title, symptom, severity, status, merged_into_id, created_at, updated_at
+             FROM issues
+             WHERE created_at >= ?1",
+        )?;
+        let mut rows = stmt.query(params![cutoff])?;
+
+        struct PlatAccum {
+            ticket_count: i64,
+            open_count: i64,
+            symptoms: HashMap<String, i64>,
+        }
+
+        let mut total_tickets: i64 = 0;
+        let mut open_tickets: i64 = 0;
+        let mut outage_tickets: i64 = 0;
+        let mut merged_tickets: i64 = 0;
+        let mut resolution_hours_sum: f64 = 0.0;
+        let mut resolved_count: i64 = 0;
+
+        let mut plat_map: HashMap<Platform, PlatAccum> = HashMap::new();
+        let mut symptom_map: HashMap<String, i64> = HashMap::new();
+        let mut kind_map: HashMap<String, i64> = HashMap::new();
+        let mut title_map: HashMap<String, i64> = HashMap::new();
+
+        while let Some(row) = rows.next()? {
+            let platform_raw: String = row.get(0)?;
+            let kind_raw: String = row.get(1)?;
+            let title_raw: String = row.get(2)?;
+            let symptom_raw: Option<String> = row.get(3)?;
+            let severity_raw: String = row.get(4)?;
+            let status_raw: String = row.get(5)?;
+            let merged_into: Option<String> = row.get(6)?;
+            let created_at: String = row.get(7)?;
+            let updated_at: String = row.get(8)?;
+
+            total_tickets += 1;
+            let platform = Platform::parse(&platform_raw).unwrap_or(Platform::Other);
+            let kind = MediaKind::parse(&kind_raw).unwrap_or(MediaKind::General);
+            let severity = IssueSeverity::parse(&severity_raw).unwrap_or(IssueSeverity::Normal);
+            let status = IssueStatus::parse(&status_raw).unwrap_or(IssueStatus::Open);
+
+            let is_open = matches!(status, IssueStatus::Open | IssueStatus::Investigating);
+            if is_open {
+                open_tickets += 1;
+            }
+            if severity == IssueSeverity::Outage {
+                outage_tickets += 1;
+            }
+            if merged_into.is_some() {
+                merged_tickets += 1;
+            }
+            if status == IssueStatus::Resolved {
+                if let (Ok(c_dt), Ok(u_dt)) = (
+                    DateTime::parse_from_rfc3339(&created_at),
+                    DateTime::parse_from_rfc3339(&updated_at),
+                ) {
+                    let secs = (u_dt.signed_duration_since(c_dt)).num_seconds().max(0) as f64;
+                    resolution_hours_sum += secs / 3600.0;
+                    resolved_count += 1;
+                }
+            }
+
+            let accum = plat_map.entry(platform).or_insert_with(|| PlatAccum {
+                ticket_count: 0,
+                open_count: 0,
+                symptoms: HashMap::new(),
+            });
+            accum.ticket_count += 1;
+            if is_open {
+                accum.open_count += 1;
+            }
+
+            if let Some(sym) = symptom_raw
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                *accum.symptoms.entry(sym.to_string()).or_insert(0) += 1;
+                *symptom_map.entry(sym.to_string()).or_insert(0) += 1;
+            }
+
+            *kind_map.entry(kind.label().to_string()).or_insert(0) += 1;
+            let title = title_raw.trim();
+            if !title.is_empty() {
+                *title_map.entry(title.to_string()).or_insert(0) += 1;
+            }
+        }
+
+        let avg_resolution_hours = if resolved_count > 0 {
+            Some(((resolution_hours_sum / resolved_count as f64) * 10.0).round() / 10.0)
+        } else {
+            None
+        };
+
+        let mut by_platform: Vec<PlatformInsightRow> = plat_map
+            .into_iter()
+            .map(|(platform, accum)| {
+                let top_symptom = accum
+                    .symptoms
+                    .into_iter()
+                    .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+                    .map(|(s, _)| s);
+                let share_pct = if total_tickets > 0 {
+                    (accum.ticket_count * 100 + total_tickets / 2) / total_tickets
+                } else {
+                    0
+                };
+                PlatformInsightRow {
+                    platform,
+                    ticket_count: accum.ticket_count,
+                    open_count: accum.open_count,
+                    share_pct,
+                    top_symptom,
+                }
+            })
+            .collect();
+        by_platform.sort_by(|a, b| {
+            b.ticket_count
+                .cmp(&a.ticket_count)
+                .then_with(|| b.open_count.cmp(&a.open_count))
+                .then_with(|| a.platform.label().cmp(b.platform.label()))
+        });
+
+        let to_sorted_labels =
+            |map: HashMap<String, i64>, max_items: usize| -> Vec<LabelCountRow> {
+                let mut items: Vec<LabelCountRow> = map
+                    .into_iter()
+                    .map(|(label, count)| LabelCountRow { label, count })
+                    .collect();
+                items.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.label.cmp(&b.label)));
+                items.truncate(max_items);
+                items
+            };
+
+        Ok(UsageInsightsResponse {
+            window_days: eff_days,
+            total_tickets,
+            open_tickets,
+            outage_tickets,
+            merged_tickets,
+            avg_resolution_hours,
+            by_platform,
+            by_symptom: to_sorted_labels(symptom_map, 8),
+            by_media_kind: to_sorted_labels(kind_map, 8),
+            top_media_titles: to_sorted_labels(title_map, 8),
+        })
+    }
+
+    pub fn get_workspace_state(&self, user_id: &str) -> ApiResult<UserWorkspaceState> {
+        let conn = self.conn()?;
+        load_workspace_state_conn(&conn, user_id)
+    }
+
+    pub fn update_workspace_state(
+        &self,
+        user_id: &str,
+        patch: &UpdateWorkspaceStateRequest,
+    ) -> ApiResult<UserWorkspaceState> {
+        let device_id = patch.device_id.trim();
+        if !is_safe_device_id(device_id) {
+            return Err(ApiError::BadRequest(
+                "Invalid device_id in workspace sync update.".to_string(),
+            ));
+        }
+        let device_label = sanitize_device_label(&patch.device_label);
+
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut state = load_workspace_state_conn(&tx, user_id)?;
+
+        if let Some(ref path) = patch.last_path {
+            state.last_path = sanitize_sync_path(path);
+        }
+        if let Some(ref summary) = patch.last_activity_summary {
+            state.last_activity_summary = sanitize_activity_summary(summary);
+        }
+        if let Some(ref theme) = patch.theme {
+            state.theme = match theme.trim().to_ascii_lowercase().as_str() {
+                "light" => "light".to_string(),
+                _ => "dark".to_string(),
+            };
+        }
+        if let Some(ref text_size) = patch.text_size {
+            let trimmed = text_size.trim().to_ascii_lowercase();
+            state.text_size = if trimmed.is_empty() {
+                "normal".to_string()
+            } else {
+                clamp_chars(&trimmed, 32)
+            };
+        }
+        if let Some(ref q) = patch.home_search_query {
+            state.home_search_query = clamp_chars(q.trim(), MAX_SEARCH_QUERY_CHARS);
+        }
+        if let Some(ref kind) = patch.home_search_kind {
+            state.home_search_kind = clamp_chars(kind.trim(), 32);
+        }
+        if let Some(ref ch) = patch.discuss_channel {
+            let trimmed = ch.trim();
+            if is_valid_channel_slug(trimmed) {
+                state.discuss_channel = trimmed.to_string();
+            }
+        }
+        if let Some(ref thread_opt) = patch.discuss_thread_id {
+            state.discuss_thread_id = thread_opt
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| clamp_chars(s, 64));
+        }
+        if let Some(ref status_filter) = patch.issues_status_filter {
+            state.issues_status_filter = clamp_chars(status_filter.trim(), 32);
+        }
+        if let Some(ref media_filter) = patch.issues_media_filter {
+            state.issues_media_filter = clamp_chars(media_filter.trim(), 32);
+        }
+        if let Some(ref platform_filter) = patch.issues_platform_filter {
+            state.issues_platform_filter = clamp_chars(platform_filter.trim(), 32);
+        }
+        if let Some(ref sort) = patch.issues_sort {
+            let trimmed = sort.trim();
+            state.issues_sort = if trimmed.is_empty() {
+                "newest".to_string()
+            } else {
+                clamp_chars(trimmed, 32)
+            };
+        }
+        if let Some(mine_only) = patch.issues_mine_only {
+            state.issues_mine_only = mine_only;
+        }
+        if let Some(ref q) = patch.issues_search_query {
+            state.issues_search_query = clamp_chars(q.trim(), MAX_SEARCH_QUERY_CHARS);
+        }
+        if let Some(ref detail_opt) = patch.issues_detail_id {
+            state.issues_detail_id = detail_opt
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| clamp_chars(s, 64));
+        }
+        if let Some(follow) = patch.follow_live_devices {
+            state.follow_live_devices = follow;
+        }
+
+        let now = now_iso();
+        state.revision += 1;
+        state.last_device_id = device_id.to_string();
+        state.last_device_label = device_label.clone();
+        state.updated_at = now.clone();
+
+        tx.execute(
+            "INSERT INTO user_workspace_state (
+                user_id, revision, last_path, last_activity_summary, last_device_id,
+                last_device_label, theme, text_size, home_search_query, home_search_kind,
+                discuss_channel, discuss_thread_id, issues_status_filter, issues_media_filter,
+                issues_platform_filter, issues_sort, issues_mine_only, issues_search_query,
+                issues_detail_id, follow_live_devices, updated_at
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
+                ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21
+             )
+             ON CONFLICT(user_id) DO UPDATE SET
+                revision = excluded.revision,
+                last_path = excluded.last_path,
+                last_activity_summary = excluded.last_activity_summary,
+                last_device_id = excluded.last_device_id,
+                last_device_label = excluded.last_device_label,
+                theme = excluded.theme,
+                text_size = excluded.text_size,
+                home_search_query = excluded.home_search_query,
+                home_search_kind = excluded.home_search_kind,
+                discuss_channel = excluded.discuss_channel,
+                discuss_thread_id = excluded.discuss_thread_id,
+                issues_status_filter = excluded.issues_status_filter,
+                issues_media_filter = excluded.issues_media_filter,
+                issues_platform_filter = excluded.issues_platform_filter,
+                issues_sort = excluded.issues_sort,
+                issues_mine_only = excluded.issues_mine_only,
+                issues_search_query = excluded.issues_search_query,
+                issues_detail_id = excluded.issues_detail_id,
+                follow_live_devices = excluded.follow_live_devices,
+                updated_at = excluded.updated_at",
+            params![
+                user_id,
+                state.revision,
+                state.last_path,
+                state.last_activity_summary,
+                state.last_device_id,
+                state.last_device_label,
+                state.theme,
+                state.text_size,
+                state.home_search_query,
+                state.home_search_kind,
+                state.discuss_channel,
+                state.discuss_thread_id,
+                state.issues_status_filter,
+                state.issues_media_filter,
+                state.issues_platform_filter,
+                state.issues_sort,
+                bool_to_i64(state.issues_mine_only),
+                state.issues_search_query,
+                state.issues_detail_id,
+                bool_to_i64(state.follow_live_devices),
+                state.updated_at,
+            ],
+        )?;
+
+        upsert_device_presence_conn(
+            &tx,
+            user_id,
+            device_id,
+            &device_label,
+            patch.form_factor,
+            &state.last_path,
+            &state.last_activity_summary,
+            &now,
+        )?;
+
+        tx.commit()?;
+        Ok(state)
+    }
+
+    pub fn upsert_device_presence(
+        &self,
+        user_id: &str,
+        device_id: &str,
+        device_label: &str,
+        form_factor: DeviceFormFactor,
+        active_path: &str,
+        active_summary: &str,
+    ) -> ApiResult<()> {
+        let device_id = device_id.trim();
+        if !is_safe_device_id(device_id) {
+            return Err(ApiError::BadRequest("Invalid device_id.".to_string()));
+        }
+        let label = sanitize_device_label(device_label);
+        let path = sanitize_sync_path(active_path);
+        let summary = sanitize_activity_summary(active_summary);
+        let now = now_iso();
+
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        upsert_device_presence_conn(
+            &tx,
+            user_id,
+            device_id,
+            &label,
+            form_factor,
+            &path,
+            &summary,
+            &now,
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_user_devices(&self, user_id: &str) -> ApiResult<Vec<ConnectedDevice>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT device_id, device_label, form_factor, active_path, active_summary, last_seen_at
+             FROM user_devices
+             WHERE user_id = ?1
+             ORDER BY last_seen_at DESC, device_id ASC
+             LIMIT 20",
+        )?;
+        let rows = stmt
+            .query_map(params![user_id], |row| {
+                let form_raw: String = row.get(2)?;
+                Ok(ConnectedDevice {
+                    device_id: row.get(0)?,
+                    device_label: row.get(1)?,
+                    form_factor: DeviceFormFactor::parse(&form_raw),
+                    active_path: row.get(3)?,
+                    active_summary: row.get(4)?,
+                    online: false,
+                    last_seen_at: row.get(5)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn list_user_drafts(&self, user_id: &str) -> ApiResult<Vec<SyncedDraft>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT scope, payload_json, updated_by_device_id, updated_by_device_label, revision, updated_at
+             FROM user_drafts
+             WHERE user_id = ?1
+             ORDER BY updated_at DESC, scope ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![user_id], |row| {
+                Ok(SyncedDraft {
+                    scope: row.get(0)?,
+                    payload_json: row.get(1)?,
+                    updated_by_device_id: row.get(2)?,
+                    updated_by_device_label: row.get(3)?,
+                    revision: row.get(4)?,
+                    updated_at: row.get(5)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn upsert_user_draft(
+        &self,
+        user_id: &str,
+        req: &UpsertDraftRequest,
+    ) -> ApiResult<SyncedDraft> {
+        let scope = req.scope.trim();
+        if !is_valid_draft_scope(scope) {
+            return Err(ApiError::BadRequest("Invalid draft scope.".to_string()));
+        }
+        let device_id = req.device_id.trim();
+        if !is_safe_device_id(device_id) {
+            return Err(ApiError::BadRequest("Invalid device_id.".to_string()));
+        }
+        if req.payload_json.chars().count() > MAX_DRAFT_JSON_CHARS {
+            return Err(ApiError::BadRequest(format!(
+                "Draft payload exceeds {MAX_DRAFT_JSON_CHARS} characters."
+            )));
+        }
+        let device_label = sanitize_device_label(&req.device_label);
+        let now = now_iso();
+
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let existing_rev: Option<i64> = tx
+            .query_row(
+                "SELECT revision FROM user_drafts WHERE user_id = ?1 AND scope = ?2",
+                params![user_id, scope],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let next_rev = existing_rev.unwrap_or(0) + 1;
+
+        tx.execute(
+            "INSERT INTO user_drafts (
+                user_id, scope, payload_json, updated_by_device_id, updated_by_device_label,
+                revision, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(user_id, scope) DO UPDATE SET
+                payload_json = excluded.payload_json,
+                updated_by_device_id = excluded.updated_by_device_id,
+                updated_by_device_label = excluded.updated_by_device_label,
+                revision = excluded.revision,
+                updated_at = excluded.updated_at",
+            params![
+                user_id,
+                scope,
+                req.payload_json,
+                device_id,
+                device_label,
+                next_rev,
+                now,
+            ],
+        )?;
+        tx.commit()?;
+
+        Ok(SyncedDraft {
+            scope: scope.to_string(),
+            payload_json: req.payload_json.clone(),
+            updated_by_device_id: device_id.to_string(),
+            updated_by_device_label: device_label,
+            revision: next_rev,
+            updated_at: now,
+        })
+    }
+
+    pub fn delete_user_draft(&self, user_id: &str, scope: &str) -> ApiResult<i64> {
+        let scope = scope.trim();
+        if !is_valid_draft_scope(scope) {
+            return Err(ApiError::BadRequest("Invalid draft scope.".to_string()));
+        }
+        let conn = self.conn()?;
+        conn.execute(
+            "DELETE FROM user_drafts WHERE user_id = ?1 AND scope = ?2",
+            params![user_id, scope],
+        )?;
+        Ok(Utc::now().timestamp_millis())
+    }
+
+    pub fn vacuum_into(&self, dest: &Path) -> ApiResult<()> {
+        let dest_str = dest
+            .to_str()
+            .ok_or_else(|| ApiError::Internal("Backup path must be valid UTF-8".into()))?;
+        let conn = self.conn()?;
+        conn.execute("VACUUM INTO ?1", params![dest_str])?;
+        Ok(())
+    }
+}
+
+fn clamp_chars(raw: &str, max_chars: usize) -> String {
+    raw.chars().take(max_chars).collect()
+}
+
+fn sanitize_device_label(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        "Browser".to_string()
+    } else {
+        clamp_chars(trimmed, MAX_DEVICE_LABEL_CHARS)
+    }
+}
+
+fn sanitize_sync_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.starts_with('/') {
+        "/".to_string()
+    } else {
+        clamp_chars(trimmed, MAX_SYNC_PATH_CHARS)
+    }
+}
+
+fn sanitize_activity_summary(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        "Home".to_string()
+    } else {
+        clamp_chars(trimmed, MAX_ACTIVITY_SUMMARY_CHARS)
+    }
+}
+
+fn load_workspace_state_conn(conn: &Connection, user_id: &str) -> ApiResult<UserWorkspaceState> {
+    let row = conn
+        .query_row(
+            "SELECT
+                revision, last_path, last_activity_summary, last_device_id, last_device_label,
+                theme, text_size, home_search_query, home_search_kind, discuss_channel,
+                discuss_thread_id, issues_status_filter, issues_media_filter, issues_platform_filter,
+                issues_sort, issues_mine_only, issues_search_query, issues_detail_id,
+                follow_live_devices, updated_at
+             FROM user_workspace_state
+             WHERE user_id = ?1",
+            params![user_id],
+            |r| {
+                Ok(UserWorkspaceState {
+                    revision: r.get(0)?,
+                    last_path: r.get(1)?,
+                    last_activity_summary: r.get(2)?,
+                    last_device_id: r.get(3)?,
+                    last_device_label: r.get(4)?,
+                    theme: r.get(5)?,
+                    text_size: r.get(6)?,
+                    home_search_query: r.get(7)?,
+                    home_search_kind: r.get(8)?,
+                    discuss_channel: r.get(9)?,
+                    discuss_thread_id: r.get(10)?,
+                    issues_status_filter: r.get(11)?,
+                    issues_media_filter: r.get(12)?,
+                    issues_platform_filter: r.get(13)?,
+                    issues_sort: r.get(14)?,
+                    issues_mine_only: r.get::<_, i64>(15)? != 0,
+                    issues_search_query: r.get(16)?,
+                    issues_detail_id: r.get(17)?,
+                    follow_live_devices: r.get::<_, i64>(18)? != 0,
+                    updated_at: r.get(19)?,
+                })
+            },
+        )
+        .optional()?;
+    Ok(row.unwrap_or_default())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upsert_device_presence_conn(
+    conn: &Connection,
+    user_id: &str,
+    device_id: &str,
+    device_label: &str,
+    form_factor: DeviceFormFactor,
+    active_path: &str,
+    active_summary: &str,
+    last_seen_at: &str,
+) -> ApiResult<()> {
+    conn.execute(
+        "INSERT INTO user_devices (
+            user_id, device_id, device_label, form_factor, active_path, active_summary, last_seen_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(user_id, device_id) DO UPDATE SET
+            device_label = excluded.device_label,
+            form_factor = CASE
+                WHEN excluded.form_factor = 'unknown' THEN user_devices.form_factor
+                ELSE excluded.form_factor
+            END,
+            active_path = excluded.active_path,
+            active_summary = excluded.active_summary,
+            last_seen_at = excluded.last_seen_at",
+        params![
+            user_id,
+            device_id,
+            device_label,
+            form_factor.as_str(),
+            active_path,
+            active_summary,
+            last_seen_at,
+        ],
+    )?;
+
+    conn.execute(
+        "DELETE FROM user_devices
+         WHERE user_id = ?1
+           AND device_id NOT IN (
+               SELECT device_id FROM user_devices
+               WHERE user_id = ?1
+               ORDER BY last_seen_at DESC, device_id ASC
+               LIMIT 20
+           )",
+        params![user_id],
+    )?;
+    Ok(())
+}
+
+fn ensure_column(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    ddl_type: &str,
+) -> anyhow::Result<()> {
+    let pragma_sql = format!("PRAGMA table_info({table})");
+    let mut stmt = conn.prepare(&pragma_sql)?;
+    let existing = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if existing.iter().any(|col| col == column) {
+        return Ok(());
+    }
+    let alter_sql = format!("ALTER TABLE {table} ADD COLUMN {column} {ddl_type}");
+    conn.execute_batch(&alter_sql)
+        .with_context(|| format!("Failed to add column {table}.{column}"))?;
+    Ok(())
+}
+
+fn now_iso() -> String {
+    Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+fn is_expired(expires_at: &str) -> bool {
+    match DateTime::parse_from_rfc3339(expires_at) {
+        Ok(dt) => dt.with_timezone(&Utc) <= Utc::now(),
+        Err(_) => expires_at <= now_iso().as_str(),
+    }
+}
+
+fn bool_to_i64(v: bool) -> i64 {
+    if v {
+        1
+    } else {
+        0
+    }
+}
+
+fn escape_like(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 4);
+    out.push('%');
+    for ch in input.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            other => out.push(other),
+        }
+    }
+    out.push('%');
+    out
+}
+
+fn build_user_summary(
+    id: String,
+    username: String,
+    display_name: String,
+    is_admin: bool,
+    primary_image_tag: Option<String>,
+) -> UserSummary {
+    let has_avatar = primary_image_tag
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|t| !t.is_empty());
+    let avatar_url = if has_avatar {
+        Some(format!("/api/hub/users/{id}/avatar"))
+    } else {
+        None
+    };
+    UserSummary {
+        id,
+        username,
+        display_name,
+        is_admin,
+        has_avatar,
+        avatar_url,
+    }
+}
+
+fn attach_reactions(
+    conn: &Connection,
+    messages: &mut [ChatMessage],
+    viewer_id: &str,
+) -> ApiResult<()> {
+    if messages.is_empty() {
+        return Ok(());
+    }
+
+    let mut ids: Vec<String> = Vec::with_capacity(messages.len());
+    for m in messages.iter() {
+        if !ids.contains(&m.id) {
+            ids.push(m.id.clone());
+        }
+    }
+
+    let placeholders = vec!["?"; ids.len()].join(", ");
+    let sql = format!(
+        "SELECT message_id, reaction, user_id
+         FROM chat_reactions
+         WHERE message_id IN ({placeholders})"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let params_vec: Vec<Value> = ids.into_iter().map(Value::Text).collect();
+
+    let mut grouped: HashMap<String, HashMap<String, (i64, bool)>> = HashMap::new();
+    let mut rows = stmt.query(params_from_iter(params_vec.iter()))?;
+    while let Some(row) = rows.next()? {
+        let msg_id: String = row.get(0)?;
+        let reaction: String = row.get(1)?;
+        let uid: String = row.get(2)?;
+        let entry = grouped
+            .entry(msg_id)
+            .or_default()
+            .entry(reaction)
+            .or_insert((0, false));
+        entry.0 += 1;
+        if !viewer_id.is_empty() && uid == viewer_id {
+            entry.1 = true;
+        }
+    }
+
+    for msg in messages.iter_mut() {
+        if let Some(counts) = grouped.remove(&msg.id) {
+            msg.reactions = order_reaction_summaries(&counts);
+        }
+    }
+
+    Ok(())
+}
+
+fn query_message_reactions(
+    conn: &Connection,
+    message_id: &str,
+    viewer_id: &str,
+) -> ApiResult<Vec<ReactionSummary>> {
+    let mut stmt =
+        conn.prepare("SELECT reaction, user_id FROM chat_reactions WHERE message_id = ?1")?;
+    let mut counts: HashMap<String, (i64, bool)> = HashMap::new();
+    let mut rows = stmt.query(params![message_id])?;
+    while let Some(row) = rows.next()? {
+        let reaction: String = row.get(0)?;
+        let uid: String = row.get(1)?;
+        let entry = counts.entry(reaction).or_insert((0, false));
+        entry.0 += 1;
+        if !viewer_id.is_empty() && uid == viewer_id {
+            entry.1 = true;
+        }
+    }
+    Ok(order_reaction_summaries(&counts))
+}
+
+fn order_reaction_summaries(counts: &HashMap<String, (i64, bool)>) -> Vec<ReactionSummary> {
+    let mut out = Vec::new();
+    for (key, _, _) in REACTION_CHOICES {
+        if let Some(&(count, viewer_reacted)) = counts.get(key) {
+            if count > 0 {
+                out.push(ReactionSummary {
+                    reaction: key.to_string(),
+                    count,
+                    viewer_reacted,
+                });
+            }
+        }
+    }
+    out
+}
+
+fn map_channel_row(row: &Row<'_>) -> rusqlite::Result<ChannelSummary> {
+    Ok(ChannelSummary {
+        slug: row.get(0)?,
+        name: row.get(1)?,
+        description: row.get(2)?,
+        icon: row.get(3)?,
+        sort_order: row.get(4)?,
+        message_count: row.get(5)?,
+        thread_count: row.get(6)?,
+        last_message_at: row.get(7)?,
+        unread_count: 0,
+        last_read_message_id: None,
+    })
+}
+
+fn map_channel_user_row(row: &Row<'_>) -> rusqlite::Result<ChannelSummary> {
+    Ok(ChannelSummary {
+        slug: row.get(0)?,
+        name: row.get(1)?,
+        description: row.get(2)?,
+        icon: row.get(3)?,
+        sort_order: row.get(4)?,
+        message_count: row.get(5)?,
+        thread_count: row.get(6)?,
+        last_message_at: row.get(7)?,
+        unread_count: row.get(8)?,
+        last_read_message_id: row.get(9)?,
+    })
+}
+
+fn map_message_row(row: &Row<'_>) -> rusqlite::Result<ChatMessage> {
+    let media_ref_json: Option<String> = row.get(5)?;
+    let media_ref: Option<MediaRef> = media_ref_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str(raw).ok());
+
+    let author = build_user_summary(
+        row.get(9)?,
+        row.get(10)?,
+        row.get(11)?,
+        row.get::<_, i64>(12)? != 0,
+        row.get(13)?,
+    );
+
+    Ok(ChatMessage {
+        id: row.get(0)?,
+        channel_slug: row.get(1)?,
+        parent_id: row.get(2)?,
+        thread_title: row.get(3)?,
+        author,
+        body: row.get(4)?,
+        media_ref,
+        pinned: row.get::<_, i64>(6)? != 0,
+        reply_count: row.get(14)?,
+        last_reply_at: row.get(15)?,
+        created_at: row.get(7)?,
+        edited_at: row.get(8)?,
+        reactions: Vec::new(),
+    })
+}
+
+fn map_announcement_row(row: &Row<'_>) -> rusqlite::Result<Announcement> {
+    let tone_raw: String = row.get(3)?;
+    let author = build_user_summary(
+        row.get(7)?,
+        row.get(8)?,
+        row.get(9)?,
+        row.get::<_, i64>(10)? != 0,
+        row.get(11)?,
+    );
+    Ok(Announcement {
+        id: row.get(0)?,
+        title: row.get(1)?,
+        body: row.get(2)?,
+        tone: AnnouncementTone::parse(&tone_raw).unwrap_or(AnnouncementTone::Info),
+        author,
+        active: row.get::<_, i64>(4)? != 0,
+        expires_at: row.get(5)?,
+        created_at: row.get(6)?,
+        dismissed: row.get::<_, i64>(12)? != 0,
+    })
+}
+
+fn map_notification_row(row: &Row<'_>) -> rusqlite::Result<NotificationItem> {
+    let kind_raw: String = row.get(1)?;
+    let read_at: Option<String> = row.get(5)?;
+    let actor_id: Option<String> = row.get(7)?;
+    let actor = match actor_id {
+        Some(aid) => Some(build_user_summary(
+            aid,
+            row.get::<_, Option<String>>(8)?.unwrap_or_default(),
+            row.get::<_, Option<String>>(9)?.unwrap_or_default(),
+            row.get::<_, Option<i64>>(10)?.unwrap_or(0) != 0,
+            row.get(11)?,
+        )),
+        None => None,
+    };
+
+    Ok(NotificationItem {
+        id: row.get(0)?,
+        kind: NotificationKind::parse(&kind_raw).unwrap_or(NotificationKind::Mention),
+        title: row.get(2)?,
+        body: row.get(3)?,
+        link_path: row.get(4)?,
+        actor,
+        read: read_at.is_some(),
+        created_at: row.get(6)?,
+    })
+}
+
+fn map_issue_row(row: &Row<'_>) -> rusqlite::Result<IssueSummary> {
+    let platform_raw: String = row.get(1)?;
+    let media_kind_raw: String = row.get(3)?;
+    let severity_raw: String = row.get(10)?;
+    let status_raw: String = row.get(11)?;
+
+    let reporter = build_user_summary(
+        row.get(16)?,
+        row.get(17)?,
+        row.get(18)?,
+        row.get::<_, i64>(19)? != 0,
+        row.get(20)?,
+    );
+
+    Ok(IssueSummary {
+        id: row.get(0)?,
+        reporter,
+        platform: Platform::parse(&platform_raw).unwrap_or(Platform::Other),
+        platform_details: row.get(2)?,
+        media_kind: MediaKind::parse(&media_kind_raw).unwrap_or(MediaKind::General),
+        media_item_id: row.get(4)?,
+        media_title: row.get(5)?,
+        media_detail: row.get(6)?,
+        symptom: row.get(7)?,
+        summary: row.get(8)?,
+        description: row.get(9)?,
+        severity: IssueSeverity::parse(&severity_raw).unwrap_or(IssueSeverity::Normal),
+        status: IssueStatus::parse(&status_raw).unwrap_or(IssueStatus::Open),
+        admin_note: row.get(12)?,
+        resolved_by: row.get(13)?,
+        vote_count: row.get(21)?,
+        viewer_voted: row.get::<_, i64>(22)? != 0,
+        comment_count: row.get(23)?,
+        has_screenshot: row.get::<_, i64>(24)? != 0,
+        has_playback_snapshot: row.get::<_, i64>(25)? != 0,
+        merged_into_id: row.get(26)?,
+        created_at: row.get(14)?,
+        updated_at: row.get(15)?,
+    })
+}
+
+fn map_user_mute_row(row: &Row<'_>) -> rusqlite::Result<UserMute> {
+    let user = build_user_summary(
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get::<_, i64>(3)? != 0,
+        row.get(4)?,
+    );
+    let muted_by = build_user_summary(
+        row.get(7)?,
+        row.get(8)?,
+        row.get(9)?,
+        row.get::<_, i64>(10)? != 0,
+        row.get(11)?,
+    );
+    Ok(UserMute {
+        user,
+        muted_until: row.get(5)?,
+        reason: row.get(6)?,
+        muted_by,
+        created_at: row.get(12)?,
+    })
+}
+
+fn map_issue_comment_row(row: &Row<'_>) -> rusqlite::Result<IssueComment> {
+    let author = build_user_summary(
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+        row.get::<_, i64>(8)? != 0,
+        row.get(9)?,
+    );
+
+    Ok(IssueComment {
+        id: row.get(0)?,
+        issue_id: row.get(1)?,
+        author,
+        body: row.get(2)?,
+        is_status_note: row.get::<_, i64>(3)? != 0,
+        created_at: row.get(4)?,
+    })
+}

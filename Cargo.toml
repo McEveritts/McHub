@@ -1,0 +1,119 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/mchub-models",
+    "crates/mchub-server",
+    "crates/mchub-web",
+]
+default-members = [
+    "crates/mchub-models",
+    "crates/mchub-server",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+mchub-models = { path = "crates/mchub-models" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1.11", features = ["v4"] }
+futures = "0.3"
+
+# Backend dependencies
+tokio = { version = "1.43", features = ["full"] }
+axum = { version = "0.7", features = ["ws", "macros"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["fs", "limit", "trace", "set-header"] }
+rusqlite = { version = "0.41.1", features = ["bundled", "chrono", "fallible_uint"] }
+r2d2 = "0.8"
+r2d2_sqlite = "0.36"
+aes-gcm = "0.10"
+rand = "0.8"
+base64 = "0.22"
+hex = "0.4"
+sha2 = "0.10"
+subtle = "2.6"
+url = "2.5"
+urlencoding = "2.1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+thiserror = "2.0"
+anyhow = "1.0"
+dotenvy = "0.15"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream", "gzip", "brotli", "deflate"] }
+bytes = "1.9"
+mime_guess = "2.0"
+http = "1.1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+
+# Frontend (WASM) dependencies
+leptos = { version = "0.8", features = ["csr"] }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+gloo-timers = { version = "0.3", features = ["futures"] }
+gloo-events = "0.2"
+web-sys = { version = "0.3", features = [
+    "Window",
+    "Document",
+    "HtmlDocument",
+    "Location",
+    "History",
+    "Storage",
+    "Navigator",
+    "Clipboard",
+    "Event",
+    "EventTarget",
+    "KeyboardEvent",
+    "MouseEvent",
+    "InputEvent",
+    "SubmitEvent",
+    "ScrollIntoViewOptions",
+    "ScrollLogicalPosition",
+    "HtmlElement",
+    "Element",
+    "DomRect",
+    "Node",
+    "HtmlInputElement",
+    "HtmlTextAreaElement",
+    "HtmlSelectElement",
+    "HtmlDialogElement",
+    "HtmlIFrameElement",
+    "Blob",
+    "File",
+    "FileList",
+    "Request",
+    "RequestInit",
+    "RequestCredentials",
+    "RequestCache",
+    "Headers",
+    "Response",
+    "AbortController",
+    "AbortSignal",
+    "WebSocket",
+    "MessageEvent",
+    "CloseEvent",
+    "ErrorEvent",
+    "UrlSearchParams",
+    "MediaQueryList",
+    "console",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "none"

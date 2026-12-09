@@ -1,0 +1,777 @@
+//! Shell overlays & banners: Quick Connect TV sign-in, admin Announcements, and Notification tray.
+
+use gloo_timers::future::TimeoutFuture;
+use leptos::prelude::*;
+use mchub_models::{
+    Announcement, AnnouncementTone, CreateAnnouncementRequest, NotificationItem, NotificationKind,
+    NotificationReadResponse, QuickConnectAuthorizeRequest, QuickConnectAuthorizeResponse,
+    QuickConnectStatus, MAX_ANNOUNCEMENT_BODY_CHARS, MAX_ANNOUNCEMENT_TITLE_CHARS,
+};
+use wasm_bindgen_futures::spawn_local;
+
+use crate::api::{
+    api_delete, api_get, api_post, api_post_empty, event_within, fmt_relative_time, focus_by_id,
+};
+use crate::components::{Callout, Dot, EmptyState};
+use crate::icons::{Icon, IconName};
+
+fn notification_icon(kind: NotificationKind) -> IconName {
+    match kind {
+        NotificationKind::IssueStatus => IconName::CircleAlert,
+        NotificationKind::IssueComment => IconName::MessageSquare,
+        NotificationKind::ThreadReply => IconName::CornerDownRight,
+        NotificationKind::Mention => IconName::Users,
+        NotificationKind::SeerrAvailable => IconName::Sparkles,
+    }
+}
+
+fn announcement_icon(tone: AnnouncementTone) -> IconName {
+    match tone {
+        AnnouncementTone::Ok => IconName::ShieldCheck,
+        AnnouncementTone::Warn => IconName::TriangleAlert,
+        AnnouncementTone::Bad => IconName::CircleAlert,
+        AnnouncementTone::Info => IconName::Megaphone,
+    }
+}
+
+#[component]
+pub fn QuickConnectModal() -> impl IntoView {
+    let ctx = crate::app();
+
+    let code = RwSignal::new(String::new());
+    let status_info = RwSignal::new(None::<QuickConnectStatus>);
+    let status_loading = RwSignal::new(false);
+    let submitting = RwSignal::new(false);
+    let result_msg = RwSignal::new(None::<(String, String)>);
+    let backdrop_pressed = StoredValue::new(false);
+
+    Effect::new(move |prev: Option<bool>| {
+        let open = ctx.quick_connect_open.get();
+        if open && prev != Some(true) {
+            code.set(String::new());
+            result_msg.set(None);
+            status_loading.set(true);
+            spawn_local(async move {
+                if let Ok(st) =
+                    api_get::<QuickConnectStatus>("/api/hub/jellyfin/quick-connect/status").await
+                {
+                    let _ = status_info.try_set(Some(st));
+                }
+                let _ = status_loading.try_set(false);
+            });
+            spawn_local(async move {
+                TimeoutFuture::new(0).await;
+                if ctx.quick_connect_open.try_get_untracked().unwrap_or(false) {
+                    focus_by_id("qc-code-input");
+                }
+            });
+        }
+        open
+    });
+
+    let keydown_handle = window_event_listener(leptos::ev::keydown, move |ev| {
+        if ev.key() == "Escape" && ctx.quick_connect_open.try_get_untracked().unwrap_or(false) {
+            ctx.quick_connect_open.set(false);
+        }
+    });
+    on_cleanup(move || keydown_handle.remove());
+
+    let submit = move |ev: leptos::ev::SubmitEvent| {
+        ev.prevent_default();
+        if submitting.get_untracked() {
+            return;
+        }
+        let cleaned: String = code
+            .get_untracked()
+            .chars()
+            .filter(|c| c.is_ascii_digit())
+            .collect();
+        if cleaned.len() != 6 {
+            result_msg.set(Some((
+                "bad".to_string(),
+                "Enter the 6-digit code displayed on your TV screen.".to_string(),
+            )));
+            return;
+        }
+        submitting.set(true);
+        result_msg.set(None);
+        let req = QuickConnectAuthorizeRequest { code: cleaned };
+        spawn_local(async move {
+            match api_post::<QuickConnectAuthorizeRequest, QuickConnectAuthorizeResponse>(
+                "/api/hub/jellyfin/quick-connect/authorize",
+                &req,
+            )
+            .await
+            {
+                Ok(res) => {
+                    let _ = result_msg.try_set(Some(("ok".to_string(), res.message)));
+                    let _ = code.try_set(String::new());
+                    ctx.show_toast("ok", "TV connected.");
+                }
+                Err(err) => {
+                    let _ = result_msg.try_set(Some(("bad".to_string(), err.message)));
+                }
+            }
+            let _ = submitting.try_set(false);
+        });
+    };
+
+    view! {
+        <Show when=move || ctx.quick_connect_open.get()>
+            <div
+                class="mh-backdrop"
+                on:pointerdown=move |ev| {
+                    let is_backdrop = ev.target() == ev.current_target();
+                    backdrop_pressed.set_value(is_backdrop);
+                }
+                on:click=move |ev| {
+                    if backdrop_pressed.get_value() && ev.target() == ev.current_target() {
+                        ctx.quick_connect_open.set(false);
+                    }
+                    backdrop_pressed.set_value(false);
+                }
+            >
+                <div
+                    class="mh-modal"
+                    role="dialog"
+                    aria-modal="true"
+                    aria-labelledby="qc-modal-title"
+                >
+                    <div class="mh-dialog-head">
+                        <div class="mh-dialog-head-copy">
+                            <h2 id="qc-modal-title" class="mh-dialog-title">
+                                "Connect a TV"
+                            </h2>
+                            <p class="mh-dialog-sub">
+                                "Enter the 6-digit code shown on your TV screen."
+                            </p>
+                        </div>
+                        <button
+                            type="button"
+                            class="af-v2-icon-btn af-v2-icon-btn--sm"
+                            data-variant="ghost"
+                            aria-label="Close Connect a TV"
+                            on:click=move |_| ctx.quick_connect_open.set(false)
+                        >
+                            <Icon name=IconName::X class="af-icon--sm" />
+                        </button>
+                    </div>
+
+                    <form class="mh-drawer-form" on:submit=submit>
+                        <div class="mh-dialog-body">
+                            {move || {
+                                (!status_loading.get())
+                                    .then(|| status_info.get())
+                                    .flatten()
+                                    .filter(|st| !st.enabled)
+                                    .map(|st| {
+                                        view! {
+                                            <Callout
+                                                tone="warn"
+                                                title="Quick Connect unavailable"
+                                                body=st.message.unwrap_or_else(|| {
+                                                    "Quick Connect is disabled on this Jellyfin server."
+                                                        .to_string()
+                                                })
+                                            />
+                                        }
+                                    })
+                            }}
+
+                            {move || {
+                                result_msg.get().map(|(tone, msg)| {
+                                    let title = if tone == "ok" {
+                                        "Device authorized"
+                                    } else {
+                                        "Could not authorize TV"
+                                    };
+                                    view! { <Callout tone=tone title=title body=msg /> }
+                                })
+                            }}
+
+                            <div class="af-v2-field">
+                                <label class="af-v2-label" for="qc-code-input">
+                                    "TV code"
+                                </label>
+                                <input
+                                    id="qc-code-input"
+                                    type="text"
+                                    class="af-v2-input mh-qc-input"
+                                    inputmode="numeric"
+                                    autocomplete="one-time-code"
+                                    placeholder="6-digit code"
+                                    maxlength="7"
+                                    prop:value=move || code.get()
+                                    on:input=move |ev| code.set(event_target_value(&ev))
+                                />
+                                <p class="af-v2-hint">
+                                    "On Apple TV, Roku, Fire TV, or Google TV, choose “Use Quick Connect” on the Jellyfin sign-in screen."
+                                </p>
+                            </div>
+                        </div>
+
+                        <div class="mh-dialog-foot">
+                            <button
+                                type="button"
+                                class="af-v2-btn"
+                                data-variant="ghost"
+                                on:click=move |_| ctx.quick_connect_open.set(false)
+                            >
+                                "Close"
+                            </button>
+                            <button
+                                type="submit"
+                                class="af-v2-btn-primary"
+                                disabled=move || {
+                                    submitting.get()
+                                        || status_info.get().is_some_and(|st| !st.enabled)
+                                }
+                            >
+                                <Icon name=IconName::Tv class="af-icon--sm" />
+                                <span>
+                                    {move || {
+                                        if submitting.get() {
+                                            "Connecting…"
+                                        } else {
+                                            "Connect TV"
+                                        }
+                                    }}
+                                </span>
+                            </button>
+                        </div>
+                    </form>
+                </div>
+            </div>
+        </Show>
+    }
+}
+
+#[component]
+pub fn AnnouncementModal() -> impl IntoView {
+    let ctx = crate::app();
+
+    let title = RwSignal::new(String::new());
+    let body = RwSignal::new(String::new());
+    let tone = RwSignal::new(AnnouncementTone::Warn);
+    let expires_hours = RwSignal::new("24".to_string());
+    let submitting = RwSignal::new(false);
+    let form_error = RwSignal::new(None::<String>);
+    let backdrop_pressed = StoredValue::new(false);
+
+    Effect::new(move |prev: Option<bool>| {
+        let open = ctx.announcement_modal_open.get();
+        if open && prev != Some(true) {
+            form_error.set(None);
+            spawn_local(async move {
+                TimeoutFuture::new(0).await;
+                if ctx
+                    .announcement_modal_open
+                    .try_get_untracked()
+                    .unwrap_or(false)
+                {
+                    focus_by_id("ann-title-input");
+                }
+            });
+        }
+        open
+    });
+
+    let keydown_handle = window_event_listener(leptos::ev::keydown, move |ev| {
+        if ev.key() == "Escape"
+            && ctx
+                .announcement_modal_open
+                .try_get_untracked()
+                .unwrap_or(false)
+        {
+            ctx.announcement_modal_open.set(false);
+        }
+    });
+    on_cleanup(move || keydown_handle.remove());
+
+    let publish = move |ev: leptos::ev::SubmitEvent| {
+        ev.prevent_default();
+        if submitting.get_untracked() {
+            return;
+        }
+        let clean_title = title.get_untracked().trim().to_string();
+        if clean_title.is_empty() {
+            form_error.set(Some("Enter an announcement headline.".to_string()));
+            return;
+        }
+        let clean_body = body.get_untracked().trim().to_string();
+        let exp = expires_hours.get_untracked().parse::<i64>().ok();
+        let req = CreateAnnouncementRequest {
+            title: clean_title,
+            body: if clean_body.is_empty() {
+                None
+            } else {
+                Some(clean_body)
+            },
+            tone: tone.get_untracked(),
+            expires_in_hours: exp,
+        };
+        submitting.set(true);
+        form_error.set(None);
+
+        spawn_local(async move {
+            match api_post::<CreateAnnouncementRequest, Announcement>(
+                "/api/hub/announcements",
+                &req,
+            )
+            .await
+            {
+                Ok(created) => {
+                    ctx.announcements.try_update(|list| {
+                        if !list.iter().any(|a| a.id == created.id) {
+                            list.insert(0, created);
+                        }
+                    });
+                    let _ = title.try_set(String::new());
+                    let _ = body.try_set(String::new());
+                    ctx.show_toast("ok", "Announcement banner published.");
+                }
+                Err(err) => {
+                    let _ = form_error.try_set(Some(err.message));
+                }
+            }
+            let _ = submitting.try_set(false);
+        });
+    };
+
+    let clear_announcement = move |id: String| {
+        spawn_local(async move {
+            let url = format!("/api/hub/announcements/{id}");
+            match api_delete::<serde_json::Value>(&url).await {
+                Ok(_) => {
+                    ctx.announcements
+                        .try_update(|list| list.retain(|a| a.id != id));
+                    ctx.show_toast("ok", "Announcement cleared.");
+                }
+                Err(err) => ctx.show_toast("bad", err.message),
+            }
+        });
+    };
+
+    view! {
+        <Show when=move || ctx.announcement_modal_open.get()>
+            <div
+                class="mh-backdrop"
+                on:pointerdown=move |ev| {
+                    backdrop_pressed.set_value(ev.target() == ev.current_target());
+                }
+                on:click=move |ev| {
+                    if backdrop_pressed.get_value() && ev.target() == ev.current_target() {
+                        ctx.announcement_modal_open.set(false);
+                    }
+                    backdrop_pressed.set_value(false);
+                }
+            >
+                <div
+                    class="mh-modal"
+                    role="dialog"
+                    aria-modal="true"
+                    aria-labelledby="ann-modal-title"
+                >
+                    <div class="mh-dialog-head">
+                        <div class="mh-dialog-head-copy">
+                            <h2 id="ann-modal-title" class="mh-dialog-title">
+                                "Announcements & maintenance"
+                            </h2>
+                            <p class="mh-dialog-sub">
+                                "Broadcast a dismissible status banner to all connected users."
+                            </p>
+                        </div>
+                        <button
+                            type="button"
+                            class="af-v2-icon-btn af-v2-icon-btn--sm"
+                            data-variant="ghost"
+                            aria-label="Close announcements"
+                            on:click=move |_| ctx.announcement_modal_open.set(false)
+                        >
+                            <Icon name=IconName::X class="af-icon--sm" />
+                        </button>
+                    </div>
+
+                    <form class="mh-drawer-form" on:submit=publish>
+                        <div class="mh-dialog-body">
+                            {move || {
+                                form_error.get().map(|err| {
+                                    view! { <Callout tone="bad" title="Unable to publish" body=err /> }
+                                })
+                            }}
+
+                            <div class="af-v2-field">
+                                <label class="af-v2-label" for="ann-title-input">"Headline"</label>
+                                <input
+                                    id="ann-title-input"
+                                    type="text"
+                                    class="af-v2-input"
+                                    placeholder="e.g. Server reboot tonight 2:00–2:30 AM"
+                                    maxlength=MAX_ANNOUNCEMENT_TITLE_CHARS as i64
+                                    prop:value=move || title.get()
+                                    on:input=move |ev| title.set(event_target_value(&ev))
+                                />
+                            </div>
+
+                            <div class="af-v2-field">
+                                <label class="af-v2-label" for="ann-body-input">
+                                    "Details (optional)"
+                                </label>
+                                <textarea
+                                    id="ann-body-input"
+                                    class="af-v2-textarea"
+                                    rows=2
+                                    placeholder="Optional context for family and friends…"
+                                    maxlength=MAX_ANNOUNCEMENT_BODY_CHARS as i64
+                                    prop:value=move || body.get()
+                                    on:input=move |ev| body.set(event_target_value(&ev))
+                                />
+                            </div>
+
+                            <div class="af-v2-field-row">
+                                <div class="af-v2-field">
+                                    <span class="af-v2-label">"Banner tone"</span>
+                                    <div class="af-v2-seg" role="group" aria-label="Announcement tone">
+                                        {AnnouncementTone::ALL
+                                            .into_iter()
+                                            .map(|t| {
+                                                view! {
+                                                    <button
+                                                        type="button"
+                                                        class=move || {
+                                                            if tone.get() == t {
+                                                                "af-v2-seg-btn af-v2-seg-btn--active"
+                                                            } else {
+                                                                "af-v2-seg-btn"
+                                                            }
+                                                        }
+                                                        aria-pressed=move || (tone.get() == t).to_string()
+                                                        on:click=move |_| tone.set(t)
+                                                    >
+                                                        {t.label()}
+                                                    </button>
+                                                }
+                                            })
+                                            .collect_view()}
+                                    </div>
+                                </div>
+
+                                <div class="af-v2-field">
+                                    <label class="af-v2-label" for="ann-expire-select">
+                                        "Auto-expire"
+                                    </label>
+                                    <select
+                                        id="ann-expire-select"
+                                        class="af-v2-select"
+                                        prop:value=move || expires_hours.get()
+                                        on:change=move |ev| expires_hours.set(event_target_value(&ev))
+                                    >
+                                        <option value="">"No expiry"</option>
+                                        <option value="2">"In 2 hours"</option>
+                                        <option value="6">"In 6 hours"</option>
+                                        <option value="24">"In 24 hours"</option>
+                                        <option value="72">"In 3 days"</option>
+                                    </select>
+                                </div>
+                            </div>
+
+                            {move || {
+                                let active = ctx.announcements.get();
+                                (!active.is_empty()).then(|| {
+                                    view! {
+                                        <div class="af-v2-field">
+                                            <span class="af-v2-label">"Active banners"</span>
+                                            <div class="mh-ann-active-list">
+                                                {active
+                                                    .into_iter()
+                                                    .map(|a| {
+                                                        let id = a.id.clone();
+                                                        let tone_str = a.tone.css_tone().to_string();
+                                                        view! {
+                                                            <div class="mh-ann-active-row">
+                                                                <Dot tone=tone_str />
+                                                                <span class="mh-ann-active-title">{a.title}</span>
+                                                                <button
+                                                                    type="button"
+                                                                    class="af-v2-btn af-v2-btn--xs"
+                                                                    data-variant="ghost"
+                                                                    data-tone="bad"
+                                                                    on:click=move |_| clear_announcement(id.clone())
+                                                                >
+                                                                    "Clear"
+                                                                </button>
+                                                            </div>
+                                                        }
+                                                    })
+                                                    .collect_view()}
+                                            </div>
+                                        </div>
+                                    }
+                                })
+                            }}
+                        </div>
+
+                        <div class="mh-dialog-foot">
+                            <button
+                                type="button"
+                                class="af-v2-btn"
+                                data-variant="ghost"
+                                on:click=move |_| ctx.announcement_modal_open.set(false)
+                            >
+                                "Close"
+                            </button>
+                            <button
+                                type="submit"
+                                class="af-v2-btn-primary"
+                                disabled=move || submitting.get()
+                            >
+                                <Icon name=IconName::Megaphone class="af-icon--sm" />
+                                <span>
+                                    {move || if submitting.get() { "Publishing…" } else { "Publish banner" }}
+                                </span>
+                            </button>
+                        </div>
+                    </form>
+                </div>
+            </div>
+        </Show>
+    }
+}
+
+#[component]
+pub fn NotificationBell() -> impl IntoView {
+    let ctx = crate::app();
+    let open = RwSignal::new(false);
+
+    let keydown_handle = window_event_listener(leptos::ev::keydown, move |ev| {
+        if ev.key() == "Escape" && open.try_get_untracked().unwrap_or(false) {
+            open.set(false);
+            focus_by_id("header-notif-bell");
+        }
+    });
+    on_cleanup(move || keydown_handle.remove());
+
+    let outside_handle = window_event_listener(leptos::ev::pointerdown, move |ev| {
+        if open.try_get_untracked().unwrap_or(false) && !event_within(&ev, ".mh-bell-wrap") {
+            open.set(false);
+        }
+    });
+    on_cleanup(move || outside_handle.remove());
+
+    let mark_one = move |item: NotificationItem| {
+        let id = item.id.clone();
+        let link = item.link_path.clone();
+        let was_unread = !item.read;
+        open.set(false);
+
+        if was_unread {
+            ctx.notifications.update(|list| {
+                if let Some(n) = list.iter_mut().find(|n| n.id == id) {
+                    n.read = true;
+                }
+            });
+            ctx.unread_notifications.update(|c| *c = (*c - 1).max(0));
+            spawn_local(async move {
+                let url = format!("/api/hub/notifications/{id}/read");
+                if let Ok(res) = api_post_empty::<NotificationReadResponse>(&url).await {
+                    ctx.unread_notifications.try_set(res.unread_count);
+                }
+            });
+        }
+        ctx.navigate(&link);
+    };
+
+    let mark_all = move |_| {
+        ctx.notifications.update(|list| {
+            for n in list.iter_mut() {
+                n.read = true;
+            }
+        });
+        ctx.unread_notifications.set(0);
+        spawn_local(async move {
+            let _ =
+                api_post_empty::<NotificationReadResponse>("/api/hub/notifications/read-all").await;
+        });
+    };
+
+    view! {
+        <div class="mh-pop-wrap mh-bell-wrap">
+            <button
+                id="header-notif-bell"
+                type="button"
+                class="af-v2-icon-btn mh-bell-btn"
+                data-variant="ghost"
+                aria-haspopup="dialog"
+                aria-expanded=move || open.get().to_string()
+                aria-label=move || {
+                    let count = ctx.unread_notifications.get();
+                    if count > 0 {
+                        format!("Notifications, {count} unread")
+                    } else {
+                        "Notifications".to_string()
+                    }
+                }
+                title="Notifications"
+                on:click=move |_| open.update(|v| *v = !*v)
+            >
+                <Icon name=IconName::Bell />
+                {move || {
+                    let count = ctx.unread_notifications.get();
+                    (count > 0).then(|| {
+                        let label = if count > 99 {
+                            "99+".to_string()
+                        } else {
+                            count.to_string()
+                        };
+                        view! {
+                            <span class="mh-bell-badge" aria-hidden="true">{label}</span>
+                        }
+                    })
+                }}
+            </button>
+
+            <Show when=move || open.get()>
+                <div class="mh-popover mh-notif-popover" role="dialog" aria-label="Notifications">
+                    <div class="mh-notif-head">
+                        <span class="mh-notif-head-title">"Notifications"</span>
+                        {move || {
+                            (ctx.unread_notifications.get() > 0).then(|| {
+                                view! {
+                                    <button
+                                        type="button"
+                                        class="af-v2-btn af-v2-btn--xs"
+                                        data-variant="ghost"
+                                        on:click=mark_all
+                                    >
+                                        "Mark all read"
+                                    </button>
+                                }
+                            })
+                        }}
+                    </div>
+
+                    <div class="mh-notif-list af-v2-scroll">
+                        {move || {
+                            let list = ctx.notifications.get();
+                            if list.is_empty() {
+                                return view! {
+                                    <EmptyState
+                                        icon=IconName::Bell
+                                        title="All caught up"
+                                        hint="Issue updates, @mentions, and Seerr alerts appear here."
+                                    />
+                                }
+                                .into_any();
+                            }
+                            list.into_iter()
+                                .map(|item| {
+                                    let icon = notification_icon(item.kind);
+                                    let unread = !item.read;
+                                    let item_click = item.clone();
+                                    let cls = if unread {
+                                        "mh-notif-item mh-notif-item--unread"
+                                    } else {
+                                        "mh-notif-item"
+                                    };
+                                    view! {
+                                        <button
+                                            type="button"
+                                            class=cls
+                                            on:click=move |_| mark_one(item_click.clone())
+                                        >
+                                            <span class="mh-notif-icon">
+                                                <Icon name=icon class="af-icon--sm" />
+                                            </span>
+                                            <span class="mh-notif-copy">
+                                                <span class="mh-notif-title">{item.title}</span>
+                                                {(!item.body.is_empty()).then(|| view! {
+                                                    <span class="mh-notif-body">{item.body}</span>
+                                                })}
+                                                <span class="mh-notif-time">
+                                                    {fmt_relative_time(&item.created_at)}
+                                                </span>
+                                            </span>
+                                            {unread.then(|| view! { <Dot tone="accent" /> })}
+                                        </button>
+                                    }
+                                })
+                                .collect_view()
+                                .into_any()
+                        }}
+                    </div>
+                </div>
+            </Show>
+        </div>
+    }
+}
+
+#[component]
+pub fn AnnouncementBanner() -> impl IntoView {
+    let ctx = crate::app();
+
+    let dismiss = move |id: String| {
+        ctx.announcements.update(|list| {
+            if let Some(a) = list.iter_mut().find(|a| a.id == id) {
+                a.dismissed = true;
+            }
+        });
+        spawn_local(async move {
+            let url = format!("/api/hub/announcements/{id}/dismiss");
+            let _ = api_post_empty::<serde_json::Value>(&url).await;
+        });
+    };
+
+    view! {
+        {move || {
+            let visible = ctx
+                .announcements
+                .get()
+                .into_iter()
+                .find(|a| a.active && !a.dismissed);
+
+            visible.map(|ann| {
+                let id = ann.id.clone();
+                let tone = ann.tone.css_tone().to_string();
+                let icon = announcement_icon(ann.tone);
+                let is_admin = ctx.session.get().is_some_and(|s| s.user.is_admin);
+                view! {
+                    <div class="mh-announce-bar" data-tone=tone role="status">
+                        <span class="mh-announce-icon">
+                            <Icon name=icon class="af-icon--sm" />
+                        </span>
+                        <div class="mh-announce-copy">
+                            <strong class="mh-announce-title">{ann.title}</strong>
+                            {(!ann.body.is_empty()).then(|| view! {
+                                <span class="mh-announce-body">{ann.body}</span>
+                            })}
+                        </div>
+                        <div class="mh-announce-actions">
+                            {is_admin.then(|| {
+                                view! {
+                                    <button
+                                        type="button"
+                                        class="af-v2-btn af-v2-btn--xs"
+                                        data-variant="ghost"
+                                        on:click=move |_| ctx.announcement_modal_open.set(true)
+                                    >
+                                        "Manage"
+                                    </button>
+                                }
+                            })}
+                            <button
+                                type="button"
+                                class="af-v2-icon-btn af-v2-icon-btn--sm"
+                                data-variant="ghost"
+                                aria-label="Dismiss announcement"
+                                title="Dismiss"
+                                on:click=move |_| dismiss(id.clone())
+                            >
+                                <Icon name=IconName::X class="af-icon--sm" />
+                            </button>
+                        </div>
+                    </div>
+                }
+            })
+        }}
+    }
+}

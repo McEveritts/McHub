@@ -1,0 +1,181 @@
+use std::sync::Arc;
+
+use axum::{
+    extract::{Path, Query, State},
+    http::HeaderMap,
+    routing::{delete, get, put},
+    Json, Router,
+};
+use mchub_models::{
+    is_safe_device_id, is_valid_draft_scope, DeleteDraftQuery, SyncSnapshotResponse, SyncedDraft,
+    UpdateWorkspaceStateRequest, UpsertDraftRequest, UserWorkspaceState, WsServerEvent,
+    MAX_DEVICE_LABEL_CHARS, MAX_DRAFT_JSON_CHARS,
+};
+
+use crate::{
+    auth::{self, AuthUser},
+    error::{ApiError, ApiResult},
+    state::AppState,
+};
+
+pub fn api_router() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/", get(get_sync_snapshot))
+        .route("/state", put(update_workspace_state))
+        .route("/drafts", put(upsert_draft))
+        .route("/drafts/:scope", delete(delete_draft))
+}
+
+async fn get_sync_snapshot(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+) -> ApiResult<Json<SyncSnapshotResponse>> {
+    let uid = &auth.session.user.id;
+    let workspace_state = state.db.get_workspace_state(uid)?;
+    let drafts = state.db.list_user_drafts(uid)?;
+    let devices = state.chat.merged_devices(&state.db, uid)?;
+
+    Ok(Json(SyncSnapshotResponse {
+        state: workspace_state,
+        drafts,
+        devices,
+    }))
+}
+
+async fn update_workspace_state(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    auth: AuthUser,
+    Json(req): Json<UpdateWorkspaceStateRequest>,
+) -> ApiResult<Json<UserWorkspaceState>> {
+    auth::verify_csrf_origin(&state.config, &headers)?;
+
+    let device_id = req.device_id.trim();
+    if !is_safe_device_id(device_id) {
+        return Err(ApiError::BadRequest(
+            "Invalid device_id in workspace state update.".to_string(),
+        ));
+    }
+
+    let uid = &auth.session.user.id;
+    let updated = state.db.update_workspace_state(uid, &req)?;
+
+    state.chat.update_live_device_by_id(
+        uid,
+        &updated.last_device_id,
+        &updated.last_device_label,
+        req.form_factor,
+        &updated.last_path,
+        &updated.last_activity_summary,
+        &updated.updated_at,
+    );
+
+    state.chat.send_to_user(
+        uid,
+        WsServerEvent::WorkspaceStateSynced {
+            state: updated.clone(),
+            origin_device_id: updated.last_device_id.clone(),
+            origin_device_label: updated.last_device_label.clone(),
+        },
+    );
+
+    if let Ok(devices) = state.chat.merged_devices(&state.db, uid) {
+        state
+            .chat
+            .send_to_user(uid, WsServerEvent::DevicesUpdated { devices });
+    }
+
+    Ok(Json(updated))
+}
+
+async fn upsert_draft(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    auth: AuthUser,
+    Json(req): Json<UpsertDraftRequest>,
+) -> ApiResult<Json<SyncedDraft>> {
+    auth::verify_csrf_origin(&state.config, &headers)?;
+
+    if !is_valid_draft_scope(req.scope.trim()) {
+        return Err(ApiError::BadRequest("Invalid draft scope.".to_string()));
+    }
+    if !is_safe_device_id(req.device_id.trim()) {
+        return Err(ApiError::BadRequest("Invalid device_id.".to_string()));
+    }
+    if req.payload_json.chars().count() > MAX_DRAFT_JSON_CHARS {
+        return Err(ApiError::BadRequest(format!(
+            "Draft payload exceeds {MAX_DRAFT_JSON_CHARS} characters."
+        )));
+    }
+
+    let uid = &auth.session.user.id;
+    let draft = state.db.upsert_user_draft(uid, &req)?;
+
+    state.chat.send_to_user(
+        uid,
+        WsServerEvent::DraftSynced {
+            draft: draft.clone(),
+        },
+    );
+
+    Ok(Json(draft))
+}
+
+async fn delete_draft(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    auth: AuthUser,
+    Path(scope): Path<String>,
+    Query(query): Query<DeleteDraftQuery>,
+) -> ApiResult<Json<serde_json::Value>> {
+    auth::verify_csrf_origin(&state.config, &headers)?;
+
+    let scope = scope.trim().to_string();
+    if !is_valid_draft_scope(&scope) {
+        return Err(ApiError::BadRequest("Invalid draft scope.".to_string()));
+    }
+
+    let origin_device_id = match query
+        .device_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(id) => {
+            if !is_safe_device_id(id) {
+                return Err(ApiError::BadRequest("Invalid device_id.".to_string()));
+            }
+            id.to_string()
+        }
+        None => String::new(),
+    };
+
+    let origin_device_label = match query
+        .device_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(label) => label.chars().take(MAX_DEVICE_LABEL_CHARS).collect(),
+        None => "Browser".to_string(),
+    };
+
+    let uid = &auth.session.user.id;
+    let revision = state.db.delete_user_draft(uid, &scope)?;
+
+    state.chat.send_to_user(
+        uid,
+        WsServerEvent::DraftCleared {
+            scope: scope.clone(),
+            origin_device_id,
+            origin_device_label,
+            revision,
+        },
+    );
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "scope": scope,
+        "revision": revision,
+    })))
+}

@@ -1,0 +1,306 @@
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use axum::{
+    extract::{Path, Query, State},
+    http::{header, HeaderMap, StatusCode},
+    routing::{get, post},
+    Json, Router,
+};
+use mchub_models::{
+    NotificationKind, NotificationReadResponse, NotificationsResponse, WsServerEvent,
+};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+use tracing::warn;
+
+use crate::{
+    auth::{self, AuthUser},
+    error::{ApiError, ApiResult},
+    state::AppState,
+};
+
+#[derive(Debug, Deserialize)]
+struct ListNotificationsQuery {
+    limit: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SeerrWebhookPayload {
+    #[serde(default)]
+    notification_type: Option<String>,
+    #[serde(default)]
+    event: Option<String>,
+    #[serde(default)]
+    subject: Option<String>,
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default)]
+    request: Option<SeerrWebhookRequestInfo>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SeerrWebhookRequestInfo {
+    #[serde(default, rename = "requestedBy_username")]
+    requested_by_username: Option<String>,
+    #[serde(default, rename = "requestedBy_email")]
+    requested_by_email: Option<String>,
+}
+
+pub fn notify_user(
+    state: &AppState,
+    user_id: &str,
+    kind: NotificationKind,
+    title: &str,
+    body: &str,
+    link_path: &str,
+    actor_id: Option<&str>,
+) {
+    let clean_title = truncate_str(title.trim(), 160);
+    let clean_body = truncate_str(body.trim(), 280);
+    match state.db.create_notification(
+        user_id,
+        kind,
+        &clean_title,
+        &clean_body,
+        link_path,
+        actor_id,
+    ) {
+        Ok(notification) => {
+            state
+                .chat
+                .send_to_user(user_id, WsServerEvent::NotificationCreated { notification });
+        }
+        Err(err) => {
+            warn!(error = %err, user_id = %user_id, "Failed to persist notification");
+        }
+    }
+}
+
+pub fn api_router() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/", get(list_notifications))
+        .route("/read-all", post(mark_all_read))
+        .route("/:id/read", post(mark_one_read))
+}
+
+async fn list_notifications(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Query(query): Query<ListNotificationsQuery>,
+) -> ApiResult<Json<NotificationsResponse>> {
+    let limit = query.limit.unwrap_or(30).clamp(1, 100);
+    let (notifications, unread_count) =
+        state.db.list_notifications(&auth.session.user.id, limit)?;
+    Ok(Json(NotificationsResponse {
+        notifications,
+        unread_count,
+    }))
+}
+
+async fn mark_one_read(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> ApiResult<Json<NotificationReadResponse>> {
+    auth::verify_csrf_origin(&state.config, &headers)?;
+
+    let (found, unread_count) = state
+        .db
+        .mark_notification_read(&auth.session.user.id, &id)?;
+    if !found {
+        return Err(ApiError::NotFound("Notification not found.".to_string()));
+    }
+
+    state.chat.send_to_user(
+        &auth.session.user.id,
+        WsServerEvent::NotificationsRead {
+            id: Some(id),
+            unread_count,
+        },
+    );
+
+    Ok(Json(NotificationReadResponse {
+        ok: true,
+        unread_count,
+    }))
+}
+
+async fn mark_all_read(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    auth: AuthUser,
+) -> ApiResult<Json<NotificationReadResponse>> {
+    auth::verify_csrf_origin(&state.config, &headers)?;
+
+    state
+        .db
+        .mark_all_notifications_read(&auth.session.user.id)?;
+
+    state.chat.send_to_user(
+        &auth.session.user.id,
+        WsServerEvent::NotificationsRead {
+            id: None,
+            unread_count: 0,
+        },
+    );
+
+    Ok(Json(NotificationReadResponse {
+        ok: true,
+        unread_count: 0,
+    }))
+}
+
+pub async fn seerr_webhook_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(payload): Json<SeerrWebhookPayload>,
+) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
+    let expected = state
+        .config
+        .seerr_webhook_secret
+        .as_deref()
+        .ok_or_else(|| {
+            ApiError::ServiceUnavailable("Seerr webhook ingestion is not configured.".to_string())
+        })?;
+
+    let provided = extract_webhook_secret(&headers).ok_or_else(|| {
+        ApiError::Unauthorized("Missing webhook authentication secret.".to_string())
+    })?;
+
+    if !constant_time_eq(provided, expected) {
+        return Err(ApiError::Unauthorized(
+            "Invalid webhook secret.".to_string(),
+        ));
+    }
+
+    let mut target_user_ids: Vec<String> = Vec::new();
+    if let Some(req_info) = payload.request.as_ref() {
+        let candidates = [
+            req_info.requested_by_username.as_deref(),
+            req_info
+                .requested_by_email
+                .as_deref()
+                .and_then(|e| e.split('@').next()),
+        ];
+        for candidate in candidates.into_iter().flatten() {
+            if let Some(user) = state.db.find_user_by_name_or_display(candidate)? {
+                target_user_ids.push(user.id);
+                break;
+            }
+        }
+    }
+
+    if target_user_ids.is_empty() {
+        target_user_ids = state.db.list_admin_user_ids()?;
+    }
+
+    let mut seen = HashSet::new();
+    target_user_ids.retain(|id| seen.insert(id.clone()));
+
+    let notif_type = payload
+        .notification_type
+        .as_deref()
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    let link_path = if notif_type.contains("AVAILABLE") {
+        "/"
+    } else {
+        "/seerr"
+    };
+
+    let title = payload
+        .subject
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            payload
+                .event
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("Jellyseerr update");
+
+    let body = payload
+        .message
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            payload
+                .event
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("Check Seerr or your Jellyfin library for the latest status.");
+
+    let notified = target_user_ids.len();
+    for uid in target_user_ids {
+        notify_user(
+            &state,
+            &uid,
+            NotificationKind::SeerrAvailable,
+            title,
+            body,
+            link_path,
+            None,
+        );
+    }
+
+    Ok((
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": true,
+            "notified": notified,
+        })),
+    ))
+}
+
+pub(crate) fn extract_webhook_secret(headers: &HeaderMap) -> Option<&str> {
+    if let Some(raw) = headers
+        .get("x-mchub-webhook-secret")
+        .and_then(|v| v.to_str().ok())
+    {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed);
+        }
+    }
+
+    if let Some(auth_val) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
+        let trimmed = auth_val.trim();
+        if let Some(token) = trimmed
+            .strip_prefix("Bearer ")
+            .or_else(|| trimmed.strip_prefix("bearer "))
+        {
+            let clean = token.trim();
+            if !clean.is_empty() {
+                return Some(clean);
+            }
+        }
+    }
+
+    None
+}
+
+pub(crate) fn constant_time_eq(a: &str, b: &str) -> bool {
+    let ha = Sha256::digest(a.as_bytes());
+    let hb = Sha256::digest(b.as_bytes());
+    bool::from(ha.as_slice().ct_eq(hb.as_slice()))
+}
+
+fn truncate_str(raw: &str, max_chars: usize) -> String {
+    if raw.chars().count() <= max_chars {
+        return raw.to_string();
+    }
+    let head: String = raw.chars().take(max_chars.saturating_sub(1)).collect();
+    format!("{}…", head.trim_end())
+}

@@ -1,0 +1,558 @@
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+fn web_manifest_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn repo_root() -> PathBuf {
+    web_manifest_dir()
+        .join("../..")
+        .canonicalize()
+        .expect("resolve repository root")
+}
+
+fn read_mchub_css() -> String {
+    let path = repo_root().join("styles/mchub.css");
+    fs::read_to_string(&path).unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()))
+}
+
+fn strip_css_comments(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            if i + 1 < bytes.len() {
+                i += 2;
+            } else {
+                i = bytes.len();
+            }
+        } else {
+            let ch = input[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+#[derive(Debug)]
+struct CssRule {
+    selector: String,
+    declarations: Vec<(String, String)>,
+}
+
+fn parse_declarations(body: &str) -> Vec<(String, String)> {
+    let mut decls = Vec::new();
+    let mut cur = String::new();
+    let mut in_sq = false;
+    let mut in_dq = false;
+    let mut paren_depth = 0usize;
+
+    for ch in body.chars() {
+        match ch {
+            '\'' if !in_dq => {
+                in_sq = !in_sq;
+                cur.push(ch);
+            }
+            '"' if !in_sq => {
+                in_dq = !in_dq;
+                cur.push(ch);
+            }
+            '(' if !in_sq && !in_dq => {
+                paren_depth += 1;
+                cur.push(ch);
+            }
+            ')' if !in_sq && !in_dq => {
+                paren_depth = paren_depth.saturating_sub(1);
+                cur.push(ch);
+            }
+            ';' if !in_sq && !in_dq && paren_depth == 0 => {
+                if let Some((prop, val)) = cur.split_once(':') {
+                    let p = prop.trim().to_string();
+                    let v = val.trim().to_string();
+                    if !p.is_empty() {
+                        decls.push((p, v));
+                    }
+                }
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if let Some((prop, val)) = cur.split_once(':') {
+        let p = prop.trim().to_string();
+        let v = val.trim().to_string();
+        if !p.is_empty() {
+            decls.push((p, v));
+        }
+    }
+    decls
+}
+
+fn parse_css_rules(css_no_comments: &str, out: &mut Vec<CssRule>) {
+    let chars: Vec<char> = css_no_comments.chars().collect();
+    let mut i = 0usize;
+    let mut sel_start = 0usize;
+    let mut in_sq = false;
+    let mut in_dq = false;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        match ch {
+            '\'' if !in_dq => in_sq = !in_sq,
+            '"' if !in_sq => in_dq = !in_dq,
+            '{' if !in_sq && !in_dq => {
+                let selector: String = chars[sel_start..i].iter().collect();
+                let selector = selector.trim().to_string();
+                let body_start = i + 1;
+                let mut depth = 1usize;
+                i += 1;
+                let mut b_sq = false;
+                let mut b_dq = false;
+                while i < chars.len() && depth > 0 {
+                    match chars[i] {
+                        '\'' if !b_dq => b_sq = !b_sq,
+                        '"' if !b_sq => b_dq = !b_dq,
+                        '{' if !b_sq && !b_dq => depth += 1,
+                        '}' if !b_sq && !b_dq => depth -= 1,
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                let body_end = if depth == 0 { i - 1 } else { i };
+                let body: String = chars[body_start..body_end].iter().collect();
+
+                if selector.starts_with('@') {
+                    // Recurse into @media / @supports / @layer blocks, skip @keyframes / @font-face declarations
+                    let lower_sel = selector.to_ascii_lowercase();
+                    if lower_sel.starts_with("@media")
+                        || lower_sel.starts_with("@supports")
+                        || lower_sel.starts_with("@layer")
+                    {
+                        parse_css_rules(&body, out);
+                    }
+                } else if !selector.is_empty() {
+                    out.push(CssRule {
+                        selector,
+                        declarations: parse_declarations(&body),
+                    });
+                }
+                sel_start = i;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+fn selector_has_token(selector_list: &str, target: &str) -> bool {
+    selector_list.split(',').map(str::trim).any(|s| s == target)
+}
+
+fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let entries = fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("failed to read directory {}: {e}", dir.display()));
+    for entry in entries {
+        let entry = entry.expect("read_dir entry");
+        let path = entry.path();
+        if path.is_dir() {
+            collect_rs_files(&path, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            out.push(path);
+        }
+    }
+}
+
+#[test]
+fn dark_and_light_tokens_have_exact_parity() {
+    let css = strip_css_comments(&read_mchub_css());
+    let mut rules = Vec::new();
+    parse_css_rules(&css, &mut rules);
+
+    let mut dark_tokens = BTreeSet::new();
+    let mut light_tokens = BTreeSet::new();
+
+    for rule in &rules {
+        if selector_has_token(&rule.selector, ":root") {
+            for (prop, _) in &rule.declarations {
+                if prop.starts_with("--af-") {
+                    dark_tokens.insert(prop.clone());
+                }
+            }
+        }
+        let normalized_sel = rule.selector.replace(" ", "");
+        if selector_has_token(&normalized_sel, "html[data-theme=\"light\"]")
+            || selector_has_token(&normalized_sel, "html[data-theme='light']")
+        {
+            for (prop, _) in &rule.declarations {
+                if prop.starts_with("--af-") {
+                    light_tokens.insert(prop.clone());
+                }
+            }
+        }
+    }
+
+    assert!(
+        !dark_tokens.is_empty(),
+        "expected :root to declare --af-* CSS custom properties"
+    );
+    assert!(
+        !light_tokens.is_empty(),
+        "expected html[data-theme=\"light\"] to declare --af-* CSS custom properties"
+    );
+
+    let missing_in_light: Vec<&String> = dark_tokens.difference(&light_tokens).collect();
+    let missing_in_dark: Vec<&String> = light_tokens.difference(&dark_tokens).collect();
+    assert!(
+        missing_in_light.is_empty() && missing_in_dark.is_empty(),
+        "dark/light --af-* token parity mismatch:\n  missing in light: {missing_in_light:?}\n  missing in dark: {missing_in_dark:?}"
+    );
+}
+
+#[test]
+fn css_forbids_gradients_glass_and_text_shadows() {
+    let css = strip_css_comments(&read_mchub_css()).to_ascii_lowercase();
+    let forbidden = [
+        "linear-gradient(",
+        "radial-gradient(",
+        "conic-gradient(",
+        "backdrop-filter",
+        "text-shadow",
+        "drop-shadow(",
+    ];
+    for needle in forbidden {
+        assert!(
+            !css.contains(needle),
+            "styles/mchub.css must not contain `{needle}` (AetherFlow UI v2 flat surface contract)"
+        );
+    }
+}
+
+#[test]
+fn css_allows_box_shadow_only_on_overlays() {
+    let css = strip_css_comments(&read_mchub_css());
+    let mut rules = Vec::new();
+    parse_css_rules(&css, &mut rules);
+
+    for rule in &rules {
+        for (prop, val) in &rule.declarations {
+            if prop.eq_ignore_ascii_case("box-shadow") {
+                let normalized = val.trim();
+                assert!(
+                    normalized == "none" || normalized == "var(--af-v2-shadow-popover)",
+                    "forbidden `box-shadow: {normalized}` in `{}` (only `none` or `var(--af-v2-shadow-popover)` allowed)",
+                    rule.selector
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn css_enforces_v2_radius_scale() {
+    let css = strip_css_comments(&read_mchub_css());
+    let mut rules = Vec::new();
+    parse_css_rules(&css, &mut rules);
+
+    let allowed = [
+        "0",
+        "0px",
+        "4px",
+        "6px",
+        "8px",
+        "12px",
+        "50%",
+        "var(--af-radius-sm)",
+        "var(--af-radius-md)",
+        "var(--af-radius-lg)",
+        "var(--af-radius-control)",
+    ];
+
+    for rule in &rules {
+        for (prop, val) in &rule.declarations {
+            let p = prop.to_ascii_lowercase();
+            if p == "border-radius"
+                || p == "border-top-left-radius"
+                || p == "border-top-right-radius"
+                || p == "border-bottom-left-radius"
+                || p == "border-bottom-right-radius"
+            {
+                for token in val.split_whitespace() {
+                    if token == "/" {
+                        continue;
+                    }
+                    assert!(
+                        allowed.contains(&token),
+                        "forbidden `{p}` token `{token}` in `{}` (allowed: {allowed:?})",
+                        rule.selector
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn css_forbids_layout_antipatterns() {
+    let css = strip_css_comments(&read_mchub_css());
+    let mut rules = Vec::new();
+    parse_css_rules(&css, &mut rules);
+
+    for rule in &rules {
+        // 1. Forbid `.light` selector anywhere
+        for part in rule.selector.split(',') {
+            let bytes = part.as_bytes();
+            let mut idx = 0usize;
+            while let Some(pos) = part[idx..].find(".light") {
+                let abs = idx + pos + ".light".len();
+                let next = bytes.get(abs).copied();
+                let is_boundary = next.is_none_or(|b| {
+                    matches!(
+                        b,
+                        b' ' | b'\t'
+                            | b'\n'
+                            | b','
+                            | b':'
+                            | b'{'
+                            | b'['
+                            | b'.'
+                            | b'+'
+                            | b'>'
+                            | b'~'
+                    )
+                });
+                assert!(
+                    !is_boundary,
+                    "forbidden `.light` selector in `{}`; use `html[data-theme=\"light\"]`",
+                    rule.selector
+                );
+                idx = abs;
+            }
+        }
+
+        // 2. Forbid `overflow-x: hidden` on `html` or `body`
+        let targets_root_scroll = selector_has_token(&rule.selector, "html")
+            || selector_has_token(&rule.selector, "body");
+        if targets_root_scroll {
+            for (prop, val) in &rule.declarations {
+                if prop.eq_ignore_ascii_case("overflow-x")
+                    && val.trim().eq_ignore_ascii_case("hidden")
+                {
+                    panic!(
+                        "forbidden `overflow-x: hidden` on `{}` (breaks sticky headers)",
+                        rule.selector
+                    );
+                }
+            }
+        }
+
+        // 3. Forbid font-weight 700/bold, display !important, and sub-12px font-size
+        for (prop, val) in &rule.declarations {
+            let p = prop.to_ascii_lowercase();
+            let v = val.trim().to_ascii_lowercase();
+
+            if p == "font-weight" {
+                let clean = v.trim_end_matches("!important").trim();
+                assert!(
+                    clean != "700" && clean != "bold",
+                    "forbidden `font-weight: {val}` in `{}` (max UI v2 weight is 600)",
+                    rule.selector
+                );
+            }
+
+            if p == "display" {
+                assert!(
+                    !v.contains("!important"),
+                    "forbidden `!important` on `display` in `{}`",
+                    rule.selector
+                );
+            }
+
+            if p == "font-size" {
+                let clean = v.trim_end_matches("!important").trim();
+                if let Some(num_str) = clean.strip_suffix("px") {
+                    if let Ok(px) = num_str.trim().parse::<f32>() {
+                        assert!(
+                            px >= 12.0,
+                            "forbidden sub-12px `font-size: {val}` in `{}`",
+                            rule.selector
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn rust_templates_forbid_inline_style_attributes() {
+    let src_dir = web_manifest_dir().join("src");
+    let mut files = Vec::new();
+    collect_rs_files(&src_dir, &mut files);
+    assert!(
+        !files.is_empty(),
+        "expected Rust files under {}",
+        src_dir.display()
+    );
+
+    for file in files {
+        let content = fs::read_to_string(&file)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", file.display()));
+        for (idx, line) in content.lines().enumerate() {
+            let code_part = line.split("//").next().unwrap_or("");
+            assert!(
+                !code_part.contains("style=\""),
+                "forbidden inline `style=\"...\"` attribute in {}:{} (strict CSP forbids inline style attributes; use CSS classes or single-property `style:...=`)",
+                file.display(),
+                idx + 1
+            );
+        }
+    }
+}
+
+#[test]
+fn self_hosted_fonts_and_licenses_exist() {
+    let root = repo_root();
+    let required = [
+        "public/fonts/Inter-latin.woff2",
+        "public/fonts/Inter-latin-ext.woff2",
+        "public/fonts/LICENSE-Inter.txt",
+        "public/LICENSE-Lucide.txt",
+        "public/seerr-bridge.js",
+    ];
+    for rel in required {
+        let path = root.join(rel);
+        let meta = fs::metadata(&path).unwrap_or_else(|e| {
+            panic!("required asset `{rel}` missing at {}: {e}", path.display())
+        });
+        assert!(meta.is_file(), "`{rel}` must be a file");
+        assert!(meta.len() > 0, "`{rel}` must not be empty");
+    }
+}
+
+#[test]
+fn pwa_manifest_icons_and_sw_exist() {
+    let root = repo_root();
+
+    let manifest_raw = fs::read_to_string(root.join("public/manifest.webmanifest"))
+        .expect("read public/manifest.webmanifest");
+    let manifest: serde_json::Value = serde_json::from_str(&manifest_raw)
+        .expect("public/manifest.webmanifest must be valid JSON");
+    assert_eq!(manifest["display"], "standalone");
+    assert!(
+        manifest["name"].as_str().is_some_and(|s| !s.is_empty()),
+        "manifest name must be non-empty"
+    );
+    assert!(
+        manifest["short_name"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "manifest short_name must be non-empty"
+    );
+    let icon_srcs: Vec<&str> = manifest["icons"]
+        .as_array()
+        .expect("manifest icons must be array")
+        .iter()
+        .filter_map(|i| i["src"].as_str())
+        .collect();
+    for expected in [
+        "/icons/icon-192.png",
+        "/icons/icon-512.png",
+        "/icons/icon-maskable-512.png",
+    ] {
+        assert!(
+            icon_srcs.contains(&expected),
+            "manifest missing icon `{expected}`"
+        );
+    }
+
+    const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    for png in [
+        "public/apple-touch-icon.png",
+        "public/icons/icon-192.png",
+        "public/icons/icon-512.png",
+        "public/icons/icon-maskable-512.png",
+    ] {
+        let bytes =
+            fs::read(root.join(png)).unwrap_or_else(|e| panic!("failed to read `{png}`: {e}"));
+        assert!(bytes.len() > 8, "`{png}` must not be empty");
+        assert_eq!(
+            &bytes[..8],
+            PNG_MAGIC,
+            "`{png}` must start with PNG magic bytes"
+        );
+    }
+
+    for script in ["public/sw.js", "public/pwa-register.js"] {
+        let meta =
+            fs::metadata(root.join(script)).unwrap_or_else(|e| panic!("missing `{script}`: {e}"));
+        assert!(
+            meta.is_file() && meta.len() > 0,
+            "`{script}` must be non-empty"
+        );
+    }
+
+    let html = fs::read_to_string(root.join("index.html")).expect("read index.html");
+    for needle in [
+        "/manifest.webmanifest",
+        "/apple-touch-icon.png",
+        "/pwa-register.js",
+    ] {
+        assert!(
+            html.contains(needle),
+            "index.html missing PWA reference `{needle}`"
+        );
+    }
+}
+
+#[test]
+fn css_supports_foldables_comfort_text_and_dl_reset() {
+    let raw_css = read_mchub_css();
+    let css = strip_css_comments(&raw_css);
+
+    for needle in [
+        "horizontal-viewport-segments: 2",
+        "vertical-viewport-segments: 2",
+        "data-text-size=\"large\"",
+        "--af-ts-base",
+        "100dvh",
+    ] {
+        assert!(
+            css.contains(needle),
+            "styles/mchub.css missing required foldable/comfort rule `{needle}`"
+        );
+    }
+
+    let mut rules = Vec::new();
+    parse_css_rules(&css, &mut rules);
+    let has_dl_dd_reset = rules.iter().any(|rule| {
+        let targets_dl = selector_has_token(&rule.selector, "dl");
+        let targets_dd = selector_has_token(&rule.selector, "dd");
+        let resets_margin = rule
+            .declarations
+            .iter()
+            .any(|(p, v)| p.eq_ignore_ascii_case("margin") && v.trim() == "0");
+        targets_dl && targets_dd && resets_margin
+    });
+    assert!(
+        has_dl_dd_reset,
+        "styles/mchub.css must include a `dl, dd {{ margin: 0; }}` reset"
+    );
+
+    let html = fs::read_to_string(repo_root().join("index.html")).expect("read index.html");
+    assert!(
+        html.contains("interactive-widget=resizes-content"),
+        "index.html viewport meta must include `interactive-widget=resizes-content`"
+    );
+}

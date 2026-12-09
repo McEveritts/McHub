@@ -1,0 +1,170 @@
+use std::fs;
+use std::path::Path;
+
+use chrono::{DateTime, SecondsFormat, Utc};
+use mchub_models::{BackupFileInfo, BackupStatusResponse, UserSummary};
+use tracing::{info, warn};
+
+use crate::{
+    config::Config,
+    error::{ApiError, ApiResult},
+    state::AppState,
+};
+
+pub fn run_backup(state: &AppState, actor: Option<&UserSummary>) -> ApiResult<BackupFileInfo> {
+    let dir = state.config.backup_dir();
+    fs::create_dir_all(&dir)
+        .map_err(|e| ApiError::Internal(format!("Failed to create backup directory: {e}")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+    }
+
+    let now = Utc::now();
+    let stamp = now.format("%Y%m%d-%H%M%S");
+    let short_id: String = uuid::Uuid::new_v4().to_string().chars().take(6).collect();
+    let filename = format!("mchub-backup-{stamp}-{short_id}.sqlite");
+    let tmp_path = dir.join(format!("{filename}.tmp"));
+    let final_path = dir.join(&filename);
+
+    if tmp_path.exists() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+
+    if let Err(err) = state.db.vacuum_into(&tmp_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(err) = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(ApiError::Internal(format!(
+                "Failed to set backup file permissions: {err}"
+            )));
+        }
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, &final_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(ApiError::Internal(format!(
+            "Failed to finalize SQLite backup: {err}"
+        )));
+    }
+
+    let bytes = fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
+    let created_at = now.to_rfc3339_opts(SecondsFormat::Millis, true);
+
+    rotate_backups(&dir, state.config.backup_retain_count);
+
+    let summary = format!("Created SQLite backup {filename} ({} KiB)", bytes / 1024);
+    if let Err(err) =
+        state
+            .db
+            .record_audit(actor, "backup_created", "backup", &filename, &summary, None)
+    {
+        warn!(error = %err, "Failed to record audit entry for SQLite backup");
+    }
+
+    info!(filename = %filename, bytes, "Completed online SQLite backup");
+    Ok(BackupFileInfo {
+        filename,
+        bytes,
+        created_at,
+    })
+}
+
+pub fn list_backups(config: &Config) -> ApiResult<BackupStatusResponse> {
+    let dir = config.backup_dir();
+    let backups = scan_backup_files(&dir);
+    Ok(BackupStatusResponse {
+        enabled: config.backup_enabled,
+        interval_hours: config.backup_interval_hours,
+        retain_count: config.backup_retain_count,
+        backup_dir: dir.display().to_string(),
+        backups,
+    })
+}
+
+pub fn rotate_backups(dir: &Path, retain_count: usize) {
+    let keep = retain_count.max(1);
+    let files = scan_backup_files(dir);
+    for old in files.into_iter().skip(keep) {
+        let path = dir.join(&old.filename);
+        if let Err(err) = fs::remove_file(&path) {
+            warn!(file = %old.filename, error = %err, "Failed to remove expired SQLite backup");
+        }
+    }
+}
+
+fn scan_backup_files(dir: &Path) -> Vec<BackupFileInfo> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out: Vec<(std::time::SystemTime, BackupFileInfo)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.starts_with("mchub-backup-") || !name.ends_with(".sqlite") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let modified = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        let dt: DateTime<Utc> = modified.into();
+        out.push((
+            modified,
+            BackupFileInfo {
+                filename: name,
+                bytes: meta.len(),
+                created_at: dt.to_rfc3339_opts(SecondsFormat::Millis, true),
+            },
+        ));
+    }
+    out.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.filename.cmp(&a.1.filename)));
+    out.into_iter().map(|(_, info)| info).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    #[test]
+    fn vacuum_into_creates_valid_sqlite_backup_and_rotates() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut cfg = Config::default_for_tests(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            temp.path().to_path_buf(),
+            temp.path().join("dist"),
+        );
+        cfg.backup_retain_count = 2;
+        let state = AppState::new(cfg).expect("app state");
+
+        let mut created = Vec::new();
+        for _ in 0..3 {
+            let info = run_backup(&state, None).expect("backup runs");
+            assert!(info.bytes > 0);
+            created.push(info.filename);
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+
+        let listed = list_backups(&state.config).expect("list backups");
+        assert_eq!(listed.backups.len(), 2);
+
+        // Verify newest backup file opens cleanly as SQLite and contains seeded schema/issues.
+        let latest_path = state.config.backup_dir().join(&listed.backups[0].filename);
+        let conn = Connection::open(&latest_path).expect("open backup sqlite");
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM issues", [], |r| r.get(0))
+            .expect("query issues in backup");
+        assert!(count > 0);
+    }
+}

@@ -1,0 +1,22 @@
+[build]
+target = "index.html"
+dist = "dist"
+filehash = true
+public_url = "/"
+cargo_profile = "wasm-release"
+
+[[hooks]]
+stage = "post_build"
+command = "python3"
+command_arguments = ["scripts/finalize_dist.py"]
+
+[serve]
+addresses = ["127.0.0.1"]
+port = 1420
+open = false
+
+[[proxy]]
+backend = "http://127.0.0.1:8080/api/"
+
+[[proxy]]
+backend = "http://127.0.0.1:8080/seerr-proxy/"

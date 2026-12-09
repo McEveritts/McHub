@@ -1,0 +1,54 @@
+{
+  "id": "/",
+  "name": "McHub",
+  "short_name": "McHub",
+  "description": "Jellyfin community hub, Jellyseerr requests, show discussions, Quick Connect, and playback issue reporting.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#07090e",
+  "theme_color": "#07090e",
+  "icons": [
+    {
+      "src": "/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Report issue",
+      "short_name": "Report",
+      "description": "Report a playback, subtitle, or Live TV issue",
+      "url": "/issues?new=1",
+      "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192" }]
+    },
+    {
+      "name": "Discuss",
+      "short_name": "Discuss",
+      "description": "Open show and movie channels",
+      "url": "/discuss",
+      "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192" }]
+    },
+    {
+      "name": "How to watch",
+      "short_name": "Guide",
+      "description": "Server URL and device setup cards",
+      "url": "/guide",
+      "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192" }]
+    }
+  ]
+}

@@ -1,0 +1,272 @@
+use std::sync::Arc;
+
+use axum::{
+    extract::{Path, Query, State},
+    http::HeaderMap,
+    routing::{delete, get, post},
+    Json, Router,
+};
+use chrono::{Duration, SecondsFormat, Utc};
+use mchub_models::{
+    AdminAuditEntry, AdminLivePulseResponse, AlertTestResponse, BackupFileInfo,
+    BackupStatusResponse, CreateMuteRequest, OpsStatusResponse, UsageInsightsResponse, UserMute,
+    UserSummary, MAX_MUTE_REASON_CHARS,
+};
+use serde::Deserialize;
+use serde_json::json;
+
+use crate::{
+    auth::{self, AuthUser},
+    backup,
+    error::{ApiError, ApiResult},
+    jellyfin,
+    state::AppState,
+    webhooks::{self, AlertEvent},
+};
+
+#[derive(Debug, Deserialize)]
+struct InsightsQuery {
+    days: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AuditQuery {
+    limit: Option<i64>,
+}
+
+pub fn api_router() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/pulse", get(get_live_pulse))
+        .route("/insights", get(get_usage_insights))
+        .route("/audit", get(get_audit_log))
+        .route("/users", get(list_admin_users))
+        .route("/mutes", get(list_mutes).post(create_mute))
+        .route("/mutes/:user_id", delete(delete_mute))
+        .route("/backups", get(get_backups))
+        .route("/backups/run", post(trigger_backup))
+        .route("/ops-status", get(get_ops_status))
+        .route("/alerts/test", post(trigger_test_alert))
+}
+
+fn require_admin(auth: &AuthUser) -> ApiResult<()> {
+    if !auth.session.user.is_admin {
+        return Err(ApiError::Forbidden("Admin privileges required".into()));
+    }
+    Ok(())
+}
+
+async fn get_live_pulse(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+) -> ApiResult<Json<AdminLivePulseResponse>> {
+    require_admin(&auth)?;
+    let pulse = jellyfin::fetch_admin_pulse(&state, &auth).await;
+    Ok(Json(pulse))
+}
+
+async fn get_usage_insights(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Query(query): Query<InsightsQuery>,
+) -> ApiResult<Json<UsageInsightsResponse>> {
+    require_admin(&auth)?;
+    let days = query.days.unwrap_or(30).clamp(1, 365);
+    let insights = state.db.usage_insights(days)?;
+    Ok(Json(insights))
+}
+
+async fn get_audit_log(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Query(query): Query<AuditQuery>,
+) -> ApiResult<Json<Vec<AdminAuditEntry>>> {
+    require_admin(&auth)?;
+    let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    let entries = state.db.list_audit_entries(limit)?;
+    Ok(Json(entries))
+}
+
+async fn list_admin_users(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+) -> ApiResult<Json<Vec<UserSummary>>> {
+    require_admin(&auth)?;
+    let users = state.db.list_users()?;
+    Ok(Json(users))
+}
+
+async fn list_mutes(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+) -> ApiResult<Json<Vec<UserMute>>> {
+    require_admin(&auth)?;
+    let mutes = state.db.list_active_mutes()?;
+    Ok(Json(mutes))
+}
+
+async fn create_mute(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    headers: HeaderMap,
+    Json(req): Json<CreateMuteRequest>,
+) -> ApiResult<Json<UserMute>> {
+    require_admin(&auth)?;
+    auth::verify_csrf_origin(&state.config, &headers)?;
+
+    let target_id = req.user_id.trim();
+    if target_id.is_empty() {
+        return Err(ApiError::BadRequest("user_id is required".into()));
+    }
+    if target_id == auth.session.user.id {
+        return Err(ApiError::BadRequest("You cannot timeout yourself".into()));
+    }
+
+    let users = state.db.list_users()?;
+    let target_user = users
+        .into_iter()
+        .find(|u| u.id == target_id)
+        .ok_or_else(|| ApiError::NotFound("User not found".into()))?;
+    if target_user.is_admin {
+        return Err(ApiError::BadRequest(
+            "Cannot timeout another admin user".into(),
+        ));
+    }
+
+    let duration_mins = req.duration_minutes.clamp(1, 43_200);
+    if let Some(ref reason) = req.reason {
+        if reason.trim().chars().count() > MAX_MUTE_REASON_CHARS {
+            return Err(ApiError::BadRequest(format!(
+                "Mute reason must be {} characters or fewer",
+                MAX_MUTE_REASON_CHARS
+            )));
+        }
+    }
+
+    let muted_until = (Utc::now() + Duration::minutes(duration_mins))
+        .to_rfc3339_opts(SecondsFormat::Millis, true);
+    let mute = state.db.upsert_user_mute(
+        &target_user.id,
+        &muted_until,
+        req.reason.as_deref(),
+        &auth.session.user.id,
+    )?;
+
+    let summary = format!(
+        "Timed out {} (@{}) for {}m{}",
+        target_user.display_name,
+        target_user.username,
+        duration_mins,
+        mute.reason
+            .as_deref()
+            .map(|r| format!(" ({r})"))
+            .unwrap_or_default()
+    );
+    let _ = state.db.record_audit(
+        Some(&auth.session.user),
+        "user_muted",
+        "user",
+        &target_user.id,
+        &summary,
+        Some(&json!({ "duration_minutes": duration_mins })),
+    );
+
+    Ok(Json(mute))
+}
+
+async fn delete_mute(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    headers: HeaderMap,
+    Path(user_id): Path<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    require_admin(&auth)?;
+    auth::verify_csrf_origin(&state.config, &headers)?;
+
+    let removed = state.db.delete_user_mute(user_id.trim())?;
+    if !removed {
+        return Err(ApiError::NotFound("Active mute not found".into()));
+    }
+
+    let _ = state.db.record_audit(
+        Some(&auth.session.user),
+        "user_unmuted",
+        "user",
+        user_id.trim(),
+        &format!("Removed chat timeout for user {}", user_id.trim()),
+        None,
+    );
+
+    Ok(Json(json!({ "unmuted": true })))
+}
+
+async fn get_backups(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+) -> ApiResult<Json<BackupStatusResponse>> {
+    require_admin(&auth)?;
+    Ok(Json(backup::list_backups(&state.config)?))
+}
+
+async fn trigger_backup(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    headers: HeaderMap,
+) -> ApiResult<Json<BackupFileInfo>> {
+    require_admin(&auth)?;
+    auth::verify_csrf_origin(&state.config, &headers)?;
+
+    let info = backup::run_backup(&state, Some(&auth.session.user))?;
+    Ok(Json(info))
+}
+
+async fn get_ops_status(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+) -> ApiResult<Json<OpsStatusResponse>> {
+    require_admin(&auth)?;
+    let backups = backup::list_backups(&state.config)?;
+    let recent_ingest_posts = state.db.count_recent_ingest_posts(7).unwrap_or(0);
+    Ok(Json(OpsStatusResponse {
+        alert_channels: state.config.configured_alert_channels(),
+        alert_vote_threshold: state.config.alert_vote_threshold,
+        ingest_webhook_configured: state.config.ingest_webhook_secret.is_some(),
+        ingest_debounce_secs: state.config.ingest_debounce_secs,
+        recent_ingest_posts,
+        chat_rate_limit_max: state.config.chat_rate_limit_max,
+        chat_rate_limit_window_secs: state.config.chat_rate_limit_window_secs,
+        backup_enabled: backups.enabled,
+        backup_count: backups.backups.len(),
+        last_backup_at: backups.backups.first().map(|b| b.created_at.clone()),
+    }))
+}
+
+async fn trigger_test_alert(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    headers: HeaderMap,
+) -> ApiResult<Json<AlertTestResponse>> {
+    require_admin(&auth)?;
+    auth::verify_csrf_origin(&state.config, &headers)?;
+
+    let res = webhooks::dispatch_all(
+        &state,
+        &AlertEvent::TestAlert {
+            actor_name: auth.session.user.display_name.clone(),
+        },
+    )
+    .await;
+
+    let _ = state.db.record_audit(
+        Some(&auth.session.user),
+        "alert_test_sent",
+        "webhook",
+        "alerts",
+        &format!(
+            "Sent test alert to {}/{} configured webhook channel(s)",
+            res.succeeded, res.attempted
+        ),
+        None,
+    );
+
+    Ok(Json(res))
+}
