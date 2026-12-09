@@ -2,7 +2,7 @@
   "id": "/",
   "name": "McHub",
   "short_name": "McHub",
-  "description": "Jellyfin community hub, Jellyseerr requests, show discussions, Quick Connect, and playback issue reporting.",
+  "description": "Media hub for movies, TV shows, requests, community chat, TV setup, and real-time multi-device continuity.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
@@ -30,23 +30,23 @@
   ],
   "shortcuts": [
     {
-      "name": "Report issue",
-      "short_name": "Report",
-      "description": "Report a playback, subtitle, or Live TV issue",
+      "name": "Report a problem",
+      "short_name": "Help",
+      "description": "Report buffering, missing subtitles, or Live TV problems",
       "url": "/issues?new=1",
       "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192" }]
     },
     {
-      "name": "Discuss",
-      "short_name": "Discuss",
-      "description": "Open show and movie channels",
+      "name": "Chat",
+      "short_name": "Chat",
+      "description": "Open TV show, movie, and Live TV chat channels",
       "url": "/discuss",
       "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192" }]
     },
     {
-      "name": "How to watch",
-      "short_name": "Guide",
-      "description": "Server URL and device setup cards",
+      "name": "TV & App Setup",
+      "short_name": "TV Setup",
+      "description": "Watch address, TV code sign-in, and device setup cards",
       "url": "/guide",
       "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192" }]
     }
