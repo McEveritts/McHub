@@ -72,16 +72,22 @@ const REPORT_DRAWER_ID: &str = "issue-report-drawer";
 const REPORT_CLOSE_ID: &str = "issue-report-close";
 const REPORT_CANCEL_ID: &str = "issue-report-cancel";
 const REPORT_SUBMIT_ID: &str = "issue-report-submit";
+const REPORT_DISCARD_KEEP_ID: &str = "issue-report-discard-keep";
+const REPORT_DISCARD_CONFIRM_ID: &str = "issue-report-discard-confirm";
 const PLATFORM_FIRST_ID: &str = "issue-platform-first";
 const MEDIA_TITLE_ID: &str = "issue-media-title";
 const DESCRIPTION_ID: &str = "issue-description";
 const SUGGEST_LIST_ID: &str = "issue-suggest-list";
+const DUP_CARD_ID: &str = "issue-dup-card";
 const DETAIL_DRAWER_ID: &str = "issue-detail-drawer";
 const DETAIL_CLOSE_ID: &str = "issue-detail-close";
 const DELETE_BTN_ID: &str = "issue-delete-btn";
 const DELETE_CANCEL_ID: &str = "issue-delete-cancel";
 const COMMENT_INPUT_ID: &str = "issue-comment-input";
 const COMMENT_SUBMIT_ID: &str = "issue-comment-submit";
+const TRIAGE_BOX_ID: &str = "issue-triage-box";
+const TRIAGE_SAVE_ID: &str = "issue-triage-save";
+const QUICK_TRIAGE_SAVE_ID: &str = "issue-quick-triage-save";
 
 /// What the issue list panel shows. Memoised so vote / comment updates keep the
 /// keyed `<For>` alive instead of rebuilding every row.
@@ -205,6 +211,28 @@ fn focus_later(id: impl Into<String>) {
     });
 }
 
+/// Scroll an element into view without jumping unnecessarily.
+fn scroll_by_id_nearest(id: &str) {
+    if let Some(el) = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.get_element_by_id(id))
+    {
+        let opts = web_sys::ScrollIntoViewOptions::new();
+        opts.set_block(web_sys::ScrollLogicalPosition::Nearest);
+        el.scroll_into_view_with_scroll_into_view_options(&opts);
+    }
+}
+
+/// Focus and scroll an element into view on the next task.
+fn focus_and_scroll_later(id: impl Into<String>) {
+    let id = id.into();
+    spawn_local(async move {
+        TimeoutFuture::new(0).await;
+        scroll_by_id_nearest(&id);
+        focus_by_id(&id);
+    });
+}
+
 /// When a keyed re-render replaces the focused control, put focus back on the
 /// element that now carries the same id (only if focus fell to `<body>`).
 fn refocus_later(prev_id: String) {
@@ -293,7 +321,23 @@ pub fn IssuesPage() -> impl IntoView {
     let form_summary = RwSignal::new(String::new());
     let headline_open = RwSignal::new(false);
     let form_error = RwSignal::new(None::<String>);
+    let err_platform = RwSignal::new(None::<&'static str>);
+    let err_title = RwSignal::new(None::<&'static str>);
+    let err_desc = RwSignal::new(None::<&'static str>);
+    let confirm_discard_report = RwSignal::new(false);
     let form_submitting = RwSignal::new(false);
+    let highlight_issue_id = RwSignal::new(None::<String>);
+    let highlight_seq = RwSignal::new(0u64);
+    let pending_focus_issue_id = RwSignal::new(None::<String>);
+    let pending_detail_focus = RwSignal::new(None::<&'static str>);
+    let docked_two_pane = RwSignal::new(is_docked_two_pane());
+    let resize_handle = window_event_listener(leptos::ev::resize, move |_| {
+        let next = is_docked_two_pane();
+        if docked_two_pane.try_get_untracked() != Some(next) {
+            let _ = docked_two_pane.try_set(next);
+        }
+    });
+    on_cleanup(move || resize_handle.remove());
 
     let playback_suggestion = RwSignal::new(None::<PlaybackSuggestion>);
     let playback_dismissed = RwSignal::new(false);
@@ -426,6 +470,12 @@ pub fn IssuesPage() -> impl IntoView {
                     } else {
                         issues.try_set(resp.issues);
                         has_loaded.try_set(true);
+                        if let Some(target_id) =
+                            pending_focus_issue_id.try_get_untracked().flatten()
+                        {
+                            let _ = pending_focus_issue_id.try_set(None);
+                            focus_and_scroll_later(format!("issue-row-{target_id}"));
+                        }
                     }
                 }
                 Err(err) => {
@@ -441,7 +491,8 @@ pub fn IssuesPage() -> impl IntoView {
         });
     };
 
-    let any_drawer_open = move || report_open.get() || detail_id.get().is_some();
+    let overlay_open =
+        move || report_open.get() || (detail_id.get().is_some() && !docked_two_pane.get());
 
     let capture_trigger = move || {
         if report_open.get_untracked() || detail_id.get_untracked().is_some() {
@@ -488,7 +539,13 @@ pub fn IssuesPage() -> impl IntoView {
                     triage_severity.try_set(resp.issue.severity);
                     triage_admin_note.try_set(resp.issue.admin_note.clone().unwrap_or_default());
                     detail_data.try_set(Some(resp));
-                    refocus_later(prev_focus);
+                    if let Some(explicit_focus) = pending_detail_focus.try_get_untracked().flatten()
+                    {
+                        let _ = pending_detail_focus.try_set(None);
+                        focus_later(explicit_focus);
+                    } else {
+                        refocus_later(prev_focus);
+                    }
                 }
                 Err(err) => {
                     let has_same = detail_data
@@ -691,6 +748,17 @@ pub fn IssuesPage() -> impl IntoView {
 
     let close_detail = move || close_detail_inner(true);
 
+    let report_is_dirty = move || {
+        form_platform.get_untracked().is_some()
+            || !form_platform_details.get_untracked().trim().is_empty()
+            || !form_media_title.get_untracked().trim().is_empty()
+            || !form_media_detail.get_untracked().trim().is_empty()
+            || form_symptom.get_untracked().is_some()
+            || !form_description.get_untracked().trim().is_empty()
+            || !form_summary.get_untracked().trim().is_empty()
+            || form_screenshot_meta.get_untracked().is_some()
+    };
+
     let reset_report_form = move || {
         form_platform.set(None);
         form_platform_details.set(String::new());
@@ -704,6 +772,10 @@ pub fn IssuesPage() -> impl IntoView {
         form_summary.set(String::new());
         headline_open.set(false);
         form_error.set(None);
+        err_platform.set(None);
+        err_title.set(None);
+        err_desc.set(None);
+        confirm_discard_report.set(false);
         wizard_draft_notice.set(None);
         playback_seq.update(|s| *s = s.wrapping_add(1));
         playback_suggestion.set(None);
@@ -726,6 +798,10 @@ pub fn IssuesPage() -> impl IntoView {
             push_issues_workspace_sync();
         }
         form_error.set(None);
+        err_platform.set(None);
+        err_title.set(None);
+        err_desc.set(None);
+        confirm_discard_report.set(false);
         let form_is_empty = form_platform.get_untracked().is_none()
             && form_media_title.get_untracked().trim().is_empty()
             && form_description.get_untracked().trim().is_empty();
@@ -739,6 +815,23 @@ pub fn IssuesPage() -> impl IntoView {
         if !report_open.try_get_untracked().unwrap_or(false) || form_submitting.get_untracked() {
             return;
         }
+        let had_draft = report_is_dirty();
+        confirm_discard_report.set(false);
+        suggest_open.set(false);
+        suggest_active.set(None);
+        report_open.set(false);
+        restore_focus();
+        if had_draft {
+            ctx.show_toast("accent", "Draft saved — reopen Report a problem to resume.");
+        }
+    };
+
+    let discard_report_now = move || {
+        if form_submitting.get_untracked() {
+            return;
+        }
+        ctx.clear_draft(NEW_ISSUE_DRAFT_SCOPE);
+        reset_report_form();
         suggest_open.set(false);
         suggest_active.set(None);
         report_open.set(false);
@@ -749,9 +842,12 @@ pub fn IssuesPage() -> impl IntoView {
         if form_submitting.get_untracked() {
             return;
         }
-        ctx.clear_draft(NEW_ISSUE_DRAFT_SCOPE);
-        reset_report_form();
-        close_report();
+        if report_is_dirty() && !confirm_discard_report.get_untracked() {
+            confirm_discard_report.set(true);
+            focus_later(REPORT_DISCARD_KEEP_ID);
+            return;
+        }
+        discard_report_now();
     };
 
     let toggle_status = move |status: IssueStatus| {
@@ -1066,12 +1162,31 @@ pub fn IssuesPage() -> impl IntoView {
                 ctx.open_issues_count
                     .try_set((next_counts.open + next_counts.investigating).max(0));
                 counts.try_set(next_counts);
+                let mut viewer_had_source_vote =
+                    !viewer_uid.is_empty() && source.reporter.id == viewer_uid;
+                if !viewer_had_source_vote {
+                    viewer_had_source_vote = issues.with_untracked(|list| {
+                        list.iter()
+                            .find(|i| i.id == source.id)
+                            .is_some_and(|i| i.viewer_voted)
+                    }) || detail_data.with_untracked(|opt| {
+                        opt.as_ref()
+                            .is_some_and(|d| d.issue.id == source.id && d.issue.viewer_voted)
+                    });
+                }
+                let mut target_needs_vote_sync = false;
                 issues.try_update(|list| {
-                    for updated in [&source, &target] {
-                        if let Some(existing) = list.iter_mut().find(|i| i.id == updated.id) {
-                            let voted = existing.viewer_voted;
-                            *existing = updated.clone();
-                            existing.viewer_voted = voted;
+                    if let Some(existing) = list.iter_mut().find(|i| i.id == source.id) {
+                        let voted = existing.viewer_voted;
+                        *existing = source.clone();
+                        existing.viewer_voted = voted;
+                    }
+                    if let Some(existing) = list.iter_mut().find(|i| i.id == target.id) {
+                        let voted = existing.viewer_voted || viewer_had_source_vote;
+                        *existing = target.clone();
+                        existing.viewer_voted = voted;
+                        if !voted {
+                            target_needs_vote_sync = true;
                         }
                     }
                 });
@@ -1082,12 +1197,42 @@ pub fn IssuesPage() -> impl IntoView {
                             d.issue = source.clone();
                             d.issue.viewer_voted = voted;
                         } else if d.issue.id == target.id {
-                            let voted = d.issue.viewer_voted;
+                            let voted = d.issue.viewer_voted || viewer_had_source_vote;
                             d.issue = target.clone();
                             d.issue.viewer_voted = voted;
+                            if !voted {
+                                target_needs_vote_sync = true;
+                            }
                         }
                     }
                 });
+                // Reconcile authoritative `viewer_voted` for the canonical ticket in case the
+                // viewer voted on `source` while `source` was filtered out of the local list.
+                if target_needs_vote_sync {
+                    let tid = target.id.clone();
+                    spawn_local(async move {
+                        if let Ok(resp) =
+                            api_get::<IssueDetailResponse>(&format!("/api/hub/issues/{tid}")).await
+                        {
+                            let voted = resp.issue.viewer_voted;
+                            let vcount = resp.issue.vote_count;
+                            issues.try_update(|list| {
+                                if let Some(item) = list.iter_mut().find(|i| i.id == tid) {
+                                    item.viewer_voted = voted;
+                                    item.vote_count = vcount;
+                                }
+                            });
+                            detail_data.try_update(|opt| {
+                                if let Some(d) = opt {
+                                    if d.issue.id == tid {
+                                        d.issue.viewer_voted = voted;
+                                        d.issue.vote_count = vcount;
+                                    }
+                                }
+                            });
+                        }
+                    });
+                }
             }
             WsServerEvent::WorkspaceStateSynced {
                 state,
@@ -1240,6 +1385,18 @@ pub fn IssuesPage() -> impl IntoView {
         fetch_issues(false);
     });
 
+    // Scroll duplicate-report suggestion card into view on narrow screens when it appears.
+    Effect::new(move |prev_non_empty: Option<bool>| {
+        let non_empty = duplicate_matches.with(|m| !m.is_empty());
+        if non_empty && prev_non_empty != Some(true) {
+            spawn_local(async move {
+                TimeoutFuture::new(0).await;
+                scroll_by_id_nearest(DUP_CARD_ID);
+            });
+        }
+        non_empty
+    });
+
     // Move focus & query playback context when Report drawer opens.
     Effect::new(move |prev: Option<bool>| {
         let open = report_open.get();
@@ -1289,7 +1446,12 @@ pub fn IssuesPage() -> impl IntoView {
         if detail_open {
             close_detail();
         } else if report_open.get_untracked() {
-            close_report();
+            if confirm_discard_report.get_untracked() {
+                confirm_discard_report.set(false);
+                focus_later(REPORT_CANCEL_ID);
+            } else {
+                close_report();
+            }
         }
     });
     on_cleanup(move || keydown_handle.remove());
@@ -1305,7 +1467,9 @@ pub fn IssuesPage() -> impl IntoView {
     on_cleanup(move || outside_handle.remove());
 
     let trap_report = move |ev: leptos::ev::KeyboardEvent| {
-        let last = if form_submitting.get_untracked() {
+        let last = if confirm_discard_report.get_untracked() {
+            REPORT_DISCARD_CONFIRM_ID
+        } else if form_submitting.get_untracked() {
             REPORT_CANCEL_ID
         } else {
             REPORT_SUBMIT_ID
@@ -1500,19 +1664,22 @@ pub fn IssuesPage() -> impl IntoView {
         if form_submitting.get_untracked() {
             return;
         }
+        err_platform.set(None);
+        err_title.set(None);
+        err_desc.set(None);
         let Some(platform) = form_platform.get_untracked() else {
-            form_error.set(Some(
-                "Please pick which device or TV app had the problem.".to_string(),
-            ));
-            focus_later(PLATFORM_FIRST_ID);
+            let msg = "Please pick which device or TV app had the problem.";
+            err_platform.set(Some(msg));
+            form_error.set(Some(msg.to_string()));
+            focus_and_scroll_later(PLATFORM_FIRST_ID);
             return;
         };
         let title = form_media_title.get_untracked().trim().to_string();
         if title.is_empty() {
-            form_error.set(Some(
-                "Please enter the movie, TV show, channel, or subject.".to_string(),
-            ));
-            focus_later(MEDIA_TITLE_ID);
+            let msg = "Please enter the movie, TV show, channel, or subject.";
+            err_title.set(Some(msg));
+            form_error.set(Some(msg.to_string()));
+            focus_and_scroll_later(MEDIA_TITLE_ID);
             return;
         }
         let desc = form_description.get_untracked().trim().to_string();
@@ -1521,8 +1688,10 @@ pub fn IssuesPage() -> impl IntoView {
             .as_deref()
             .is_none_or(|s| s.trim().is_empty() || s.eq_ignore_ascii_case("other"));
         if desc_required && desc.is_empty() {
-            form_error.set(Some("Tell us briefly what went wrong.".to_string()));
-            focus_later(DESCRIPTION_ID);
+            let msg = "Tell us briefly what went wrong.";
+            err_desc.set(Some(msg));
+            form_error.set(Some(msg.to_string()));
+            focus_and_scroll_later(DESCRIPTION_ID);
             return;
         }
 
@@ -1579,17 +1748,35 @@ pub fn IssuesPage() -> impl IntoView {
                     if form_submitting.try_set(false).is_some() {
                         return;
                     }
+                    let created_id = created.id.clone();
                     ctx.clear_draft(NEW_ISSUE_DRAFT_SCOPE);
                     reset_report_form();
-                    close_report();
+                    drawer_trigger.try_set_value(None);
+                    drawer_trigger_id.try_set_value(String::new());
+                    report_open.set(false);
+                    if matches_current_filters(&created) {
+                        issues.try_update(|list| {
+                            if !list.iter().any(|i| i.id == created.id) {
+                                list.insert(0, created.clone());
+                            }
+                        });
+                    }
+                    let hseq = highlight_seq.get_untracked().wrapping_add(1);
+                    highlight_seq.set(hseq);
+                    highlight_issue_id.try_set(Some(created_id.clone()));
+                    pending_focus_issue_id.try_set(Some(created_id.clone()));
+                    focus_and_scroll_later(format!("issue-row-{created_id}"));
+                    spawn_local(async move {
+                        TimeoutFuture::new(2_500).await;
+                        if highlight_seq.try_get_untracked() == Some(hseq) {
+                            let _ = highlight_issue_id.try_set(None);
+                        }
+                    });
                     fetch_issues(false);
                     if let Some(msg) = upload_warn {
-                        ctx.show_toast(
-                            "warn",
-                            format!("Problem reported, but photo upload failed: {msg}"),
-                        );
+                        ctx.show_toast("warn", format!("Reported, but photo upload failed: {msg}"));
                     } else {
-                        ctx.show_toast("ok", format!("Problem reported: {}", created.summary));
+                        ctx.show_toast("ok", "Reported. We'll update it here and notify you.");
                     }
                 }
                 Err(err) => {
@@ -1600,7 +1787,7 @@ pub fn IssuesPage() -> impl IntoView {
         });
     };
 
-    let save_triage = move |issue_id: String| {
+    let save_triage = move |issue_id: String, focus_target: &'static str| {
         if triage_saving.get_untracked() {
             return;
         }
@@ -1618,12 +1805,16 @@ pub fn IssuesPage() -> impl IntoView {
             }
             match res {
                 Ok(_) => {
+                    pending_detail_focus.try_set(Some(focus_target));
                     fetch_issues(false);
                     // Refresh in place: keeps any unsent comment draft.
                     load_detail(issue_id);
                     ctx.show_toast("ok", "Issue updated.");
                 }
-                Err(err) => ctx.show_toast("bad", err.message),
+                Err(err) => {
+                    focus_later(focus_target);
+                    ctx.show_toast("bad", err.message);
+                }
             }
         });
     };
@@ -1962,7 +2153,7 @@ pub fn IssuesPage() -> impl IntoView {
                         id="issues-report-btn"
                         type="button"
                         class=move || {
-                            if any_drawer_open() { "af-v2-btn" } else { "af-v2-btn-primary" }
+                            if overlay_open() { "af-v2-btn" } else { "af-v2-btn-primary" }
                         }
                         on:click=move |_| open_report_drawer()
                     >
@@ -1985,7 +2176,7 @@ pub fn IssuesPage() -> impl IntoView {
                 <KpiTile
                     label="Investigating"
                     value=kpi_inv
-                    meta="Being looked at".to_string()
+                    meta="In progress".to_string()
                     tone=kpi_tone("idle")
                     dot=true
                     pressed=Signal::derive(move || filter_status.with(|s| s == "investigating"))
@@ -1994,7 +2185,7 @@ pub fn IssuesPage() -> impl IntoView {
                 <KpiTile
                     label="Resolved"
                     value=kpi_res
-                    meta="Fixed or closed".to_string()
+                    meta="Fixed".to_string()
                     tone=kpi_tone("ok")
                     dot=true
                     pressed=Signal::derive(move || filter_status.with(|s| s == "resolved"))
@@ -2003,7 +2194,7 @@ pub fn IssuesPage() -> impl IntoView {
                 <KpiTile
                     label="Me-too votes"
                     value=kpi_votes
-                    meta="Confirmed by viewers".to_string()
+                    meta="By viewers".to_string()
                     tone=kpi_tone("")
                 />
             </div>
@@ -2062,7 +2253,7 @@ pub fn IssuesPage() -> impl IntoView {
                         }}
                     </div>
 
-                    <div class="af-v2-seg" role="group" aria-label="Filter by issue status">
+                    <div class="af-v2-seg mh-issue-status-seg" role="group" aria-label="Filter by issue status">
                         {status_tabs
                             .into_iter()
                             .map(|(val, label)| {
@@ -2160,6 +2351,50 @@ pub fn IssuesPage() -> impl IntoView {
                     </div>
                 </div>
             </div>
+
+            {move || {
+                (has_loaded.get() && !loading.get()).then(|| {
+                    let count = issues.with(Vec::len);
+                    let more = has_more.get();
+                    let filtered = has_filters.get();
+                    let count_text = if count == 0 {
+                        if filtered {
+                            "No reports match".to_string()
+                        } else {
+                            "0 reports".to_string()
+                        }
+                    } else if more {
+                        format!("Showing {count}+ reports")
+                    } else if count == 1 {
+                        "1 report".to_string()
+                    } else {
+                        format!("{count} reports")
+                    };
+                    view! {
+                        <div class="mh-issue-results-bar" role="status" aria-live="polite">
+                            <span>{count_text}</span>
+                            {filtered.then(|| {
+                                view! {
+                                    <button
+                                        type="button"
+                                        class="af-v2-btn af-v2-btn--xs"
+                                        data-variant="ghost"
+                                        on:click=move |_| {
+                                            filter_status.set(String::new());
+                                            filter_media_kind.set(String::new());
+                                            filter_platform.set(String::new());
+                                            filter_mine.set(false);
+                                            clear_search();
+                                        }
+                                    >
+                                        "Clear filters"
+                                    </button>
+                                }
+                            })}
+                        </div>
+                    }
+                })
+            }}
 
             {move || {
                 load_error.get().map(|err| {
@@ -2288,7 +2523,9 @@ pub fn IssuesPage() -> impl IntoView {
 
                                 view! {
                                     <div class=move || {
-                                        if detail_id.get().as_deref() == Some(row_id_active.as_str()) {
+                                        let is_open = detail_id.get().as_deref() == Some(row_id_active.as_str());
+                                        let is_hi = highlight_issue_id.get().as_deref() == Some(row_id_active.as_str());
+                                        if is_open || is_hi {
                                             "mh-issue-row mh-issue-row--active"
                                         } else {
                                             "mh-issue-row"
@@ -2411,7 +2648,7 @@ pub fn IssuesPage() -> impl IntoView {
                         >
                             <div
                                 id=REPORT_DRAWER_ID
-                                class="mh-drawer"
+                                class="mh-drawer mh-drawer--report"
                                 role="dialog"
                                 aria-modal="true"
                                 aria-labelledby="report-issue-title"
@@ -2555,7 +2792,19 @@ pub fn IssuesPage() -> impl IntoView {
                                                 <span class="mh-step-num" aria-hidden="true">"1"</span>
                                                 <span>"Which device had the issue?"</span>
                                             </h3>
-                                            <div class="mh-platform-grid" role="group" aria-labelledby="issue-step-1">
+                                            <div
+                                                class=move || {
+                                                    if err_platform.get().is_some() {
+                                                        "mh-platform-grid mh-field--invalid"
+                                                    } else {
+                                                        "mh-platform-grid"
+                                                    }
+                                                }
+                                                role="group"
+                                                aria-labelledby="issue-step-1"
+                                                aria-invalid=move || err_platform.get().is_some().then_some("true")
+                                                aria-describedby=move || err_platform.get().map(|_| "issue-step1-error")
+                                            >
                                                 {Platform::ALL
                                                     .into_iter()
                                                     .enumerate()
@@ -2568,6 +2817,7 @@ pub fn IssuesPage() -> impl IntoView {
                                                                 aria-pressed=move || (form_platform.get() == Some(p)).to_string()
                                                                 on:click=move |_| {
                                                                     form_platform.set(Some(p));
+                                                                    err_platform.set(None);
                                                                     schedule_wizard_draft_push();
                                                                     if form_error.with_untracked(Option::is_some) {
                                                                         form_error.set(None);
@@ -2581,6 +2831,9 @@ pub fn IssuesPage() -> impl IntoView {
                                                     })
                                                     .collect_view()}
                                             </div>
+                                            {move || err_platform.get().map(|msg| view! {
+                                                <p id="issue-step1-error" class="af-v2-hint mh-field-error" role="alert">{msg}</p>
+                                            })}
                                             <div class="af-v2-field">
                                                 <label class="af-v2-label" for="issue-platform-detail">
                                                     "App or device detail (optional)"
@@ -2648,7 +2901,13 @@ pub fn IssuesPage() -> impl IntoView {
                                                 <input
                                                     id=MEDIA_TITLE_ID
                                                     type="text"
-                                                    class="af-v2-input"
+                                                    class=move || {
+                                                        if err_title.get().is_some() {
+                                                            "af-v2-input mh-input--invalid"
+                                                        } else {
+                                                            "af-v2-input"
+                                                        }
+                                                    }
                                                     role="combobox"
                                                     aria-autocomplete="list"
                                                     aria-expanded=move || suggest_visible().to_string()
@@ -2660,7 +2919,14 @@ pub fn IssuesPage() -> impl IntoView {
                                                             None
                                                         }
                                                     }
-                                                    aria-describedby="issue-media-title-hint"
+                                                    aria-invalid=move || err_title.get().is_some().then_some("true")
+                                                    aria-describedby=move || {
+                                                        if err_title.get().is_some() {
+                                                            "issue-step2-error issue-media-title-hint"
+                                                        } else {
+                                                            "issue-media-title-hint"
+                                                        }
+                                                    }
                                                     autocomplete="off"
                                                     placeholder=move || match form_media_kind.get() {
                                                         MediaKind::Series | MediaKind::Episode => "e.g. Severance",
@@ -2677,11 +2943,20 @@ pub fn IssuesPage() -> impl IntoView {
                                                         let mk = form_media_kind.get_untracked();
                                                         form_media_title.set(val.clone());
                                                         form_media_item_id.set(None);
+                                                        if !val.trim().is_empty() {
+                                                            err_title.set(None);
+                                                            if form_error.with_untracked(Option::is_some) {
+                                                                form_error.set(None);
+                                                            }
+                                                        }
                                                         schedule_wizard_draft_push();
                                                         trigger_suggest(val.clone(), mk);
                                                         trigger_duplicate_check(None, val, mk);
                                                     }
                                                 />
+                                                {move || err_title.get().map(|msg| view! {
+                                                    <p id="issue-step2-error" class="af-v2-hint mh-field-error" role="alert">{msg}</p>
+                                                })}
                                                 <span id="issue-media-title-hint" class="af-v2-hint">
                                                     {move || match form_media_kind.get() {
                                                         MediaKind::General => "Describe the part of the app that misbehaved.",
@@ -2746,7 +3021,7 @@ pub fn IssuesPage() -> impl IntoView {
                                                 let dups = duplicate_matches.get();
                                                 (!dups.is_empty()).then(|| {
                                                     view! {
-                                                        <div class="mh-dup-card" role="status">
+                                                        <div id=DUP_CARD_ID class="mh-dup-card" role="status" aria-live="polite">
                                                             <div class="mh-dup-head">
                                                                 <Icon name=IconName::TriangleAlert class="af-icon--sm" />
                                                                 <strong>"Already reported — tap \"Me too\" instead?"</strong>
@@ -2841,6 +3116,9 @@ pub fn IssuesPage() -> impl IntoView {
                                                                         form_symptom.set(None);
                                                                     } else {
                                                                         form_symptom.set(Some(sym.to_string()));
+                                                                        if !sym.eq_ignore_ascii_case("other") {
+                                                                            err_desc.set(None);
+                                                                        }
                                                                     }
                                                                     schedule_wizard_draft_push();
                                                                 }
@@ -2894,17 +3172,35 @@ pub fn IssuesPage() -> impl IntoView {
                                                 </label>
                                                 <textarea
                                                     id=DESCRIPTION_ID
-                                                    class="af-v2-textarea"
+                                                    class=move || {
+                                                        if err_desc.get().is_some() {
+                                                            "af-v2-textarea mh-input--invalid"
+                                                        } else {
+                                                            "af-v2-textarea"
+                                                        }
+                                                    }
                                                     rows=3
                                                     placeholder="What showed on screen, when it happens, and whether retrying helped."
                                                     maxlength=MAX_ISSUE_DESCRIPTION_CHARS as i64
                                                     required=description_required
+                                                    aria-invalid=move || err_desc.get().is_some().then_some("true")
+                                                    aria-describedby=move || err_desc.get().map(|_| "issue-step3-error")
                                                     prop:value=move || form_description.get()
                                                     on:input=move |ev| {
-                                                        form_description.set(event_target_value(&ev));
+                                                        let val = event_target_value(&ev);
+                                                        form_description.set(val.clone());
+                                                        if !val.trim().is_empty() {
+                                                            err_desc.set(None);
+                                                            if form_error.with_untracked(Option::is_some) {
+                                                                form_error.set(None);
+                                                            }
+                                                        }
                                                         schedule_wizard_draft_push();
                                                     }
                                                 />
+                                                {move || err_desc.get().map(|msg| view! {
+                                                    <p id="issue-step3-error" class="af-v2-hint mh-field-error" role="alert">{msg}</p>
+                                                })}
                                             </div>
 
                                             <div class="mh-headline">
@@ -2949,15 +3245,16 @@ pub fn IssuesPage() -> impl IntoView {
                                             </div>
 
                                             <div class="af-v2-field">
-                                                <label class="af-v2-label" for="issue-screenshot-input">
-                                                    "Add a photo (optional)"
-                                                </label>
+                                                <span id="issue-screenshot-label" class="af-v2-label">
+                                                    "Photo (optional)"
+                                                </span>
                                                 <div class="mh-screenshot-picker">
                                                     <input
                                                         id="issue-screenshot-input"
                                                         type="file"
                                                         accept="image/png,image/jpeg,image/webp"
                                                         class="mh-file-input"
+                                                        aria-labelledby="issue-screenshot-label"
                                                         on:change=move |ev| {
                                                             let Some(input) = ev
                                                                 .target()
@@ -2984,13 +3281,20 @@ pub fn IssuesPage() -> impl IntoView {
                                                             form_screenshot_meta.set(Some((name, size)));
                                                         }
                                                     />
-                                                    {move || {
-                                                        form_screenshot_meta.get().map(|(name, size)| {
+                                                    {move || match form_screenshot_meta.get() {
+                                                        None => view! {
+                                                            <label for="issue-screenshot-input" class="af-v2-btn mh-file-trigger">
+                                                                <Icon name=IconName::ImagePlus class="af-icon--sm" />
+                                                                <span>"Add a photo"</span>
+                                                            </label>
+                                                        }
+                                                        .into_any(),
+                                                        Some((name, size)) => {
                                                             let size_label = format_file_size(size);
                                                             view! {
                                                                 <div class="mh-screenshot-selected">
                                                                     <Icon name=IconName::Image class="af-icon--sm" />
-                                                                    <span>{format!("{name} ({size_label})")}</span>
+                                                                    <span class="mh-screenshot-name">{format!("{name} ({size_label})")}</span>
                                                                     <button
                                                                         type="button"
                                                                         class="af-v2-btn af-v2-btn--xs"
@@ -3005,13 +3309,15 @@ pub fn IssuesPage() -> impl IntoView {
                                                                             {
                                                                                 el.set_value("");
                                                                             }
+                                                                            focus_later("issue-screenshot-input");
                                                                         }
                                                                     >
-                                                                        "Clear"
+                                                                        "Remove"
                                                                     </button>
                                                                 </div>
                                                             }
-                                                        })
+                                                            .into_any()
+                                                        }
                                                     }}
                                                 </div>
                                                 <span class="af-v2-hint">"Optional photo of your TV or error screen (up to 4 MB — location info removed automatically)"</span>
@@ -3020,27 +3326,65 @@ pub fn IssuesPage() -> impl IntoView {
                                     </div>
 
                                     <div class="mh-dialog-foot">
-                                        <button
-                                            id=REPORT_CANCEL_ID
-                                            type="button"
-                                            class="af-v2-btn"
-                                            data-variant="ghost"
-                                            aria-disabled=move || form_submitting.get().then_some("true")
-                                            on:click=move |_| cancel_report()
-                                        >
-                                            "Cancel"
-                                        </button>
-                                        <button
-                                            id=REPORT_SUBMIT_ID
-                                            type="submit"
-                                            class="af-v2-btn-primary"
-                                            disabled=move || form_submitting.get()
-                                        >
-                                            <Icon name=IconName::Send class="af-icon--sm" />
-                                            <span>
-                                                {move || if form_submitting.get() { "Sending..." } else { "Send report" }}
-                                            </span>
-                                        </button>
+                                        {move || {
+                                            if confirm_discard_report.get() {
+                                                view! {
+                                                    <div class="mh-discard-confirm" role="alert">
+                                                        <span class="mh-discard-label">"Discard this report?"</span>
+                                                        <div class="af-v2-toolbar-group">
+                                                            <button
+                                                                id=REPORT_DISCARD_KEEP_ID
+                                                                type="button"
+                                                                class="af-v2-btn af-v2-btn--sm"
+                                                                on:click=move |_| {
+                                                                    confirm_discard_report.set(false);
+                                                                    focus_later(REPORT_CANCEL_ID);
+                                                                }
+                                                            >
+                                                                "Keep editing"
+                                                            </button>
+                                                            <button
+                                                                id=REPORT_DISCARD_CONFIRM_ID
+                                                                type="button"
+                                                                class="af-v2-btn af-v2-btn--sm"
+                                                                data-tone="bad"
+                                                                on:click=move |_| discard_report_now()
+                                                            >
+                                                                "Discard"
+                                                            </button>
+                                                        </div>
+                                                    </div>
+                                                }
+                                                .into_any()
+                                            } else {
+                                                view! {
+                                                    <>
+                                                        <button
+                                                            id=REPORT_CANCEL_ID
+                                                            type="button"
+                                                            class="af-v2-btn"
+                                                            data-variant="ghost"
+                                                            aria-disabled=move || form_submitting.get().then_some("true")
+                                                            on:click=move |_| cancel_report()
+                                                        >
+                                                            "Cancel"
+                                                        </button>
+                                                        <button
+                                                            id=REPORT_SUBMIT_ID
+                                                            type="submit"
+                                                            class="af-v2-btn-primary"
+                                                            disabled=move || form_submitting.get()
+                                                        >
+                                                            <Icon name=IconName::Send class="af-icon--sm" />
+                                                            <span>
+                                                                {move || if form_submitting.get() { "Sending..." } else { "Send report" }}
+                                                            </span>
+                                                        </button>
+                                                    </>
+                                                }
+                                                .into_any()
+                                            }
+                                        }}
                                     </div>
                                 </form>
                             </div>
@@ -3069,6 +3413,7 @@ pub fn IssuesPage() -> impl IntoView {
                             id=DETAIL_DRAWER_ID
                             class="mh-drawer mh-drawer--detail"
                             role="dialog"
+                            aria-modal=move || (!docked_two_pane.get()).to_string()
                             aria-labelledby="issue-detail-title"
                             aria-describedby="issue-detail-sub"
                             tabindex="-1"
@@ -3076,45 +3421,64 @@ pub fn IssuesPage() -> impl IntoView {
                         >
                             <div class="mh-dialog-head">
                                 <div class="mh-dialog-head-copy">
-                                    <h2 id="issue-detail-title" class="mh-dialog-title">
-                                        "Problem details"
-                                    </h2>
-                                        <p id="issue-detail-sub" class="mh-dialog-sub">
+                                    <span class="mh-dialog-eyebrow">"Problem details"</span>
+                                    <div class="mh-detail-header-row">
+                                        <h2 id="issue-detail-title" class="mh-dialog-title mh-detail-header-title">
                                             {move || {
                                                 detail_data.with(|d| match d {
-                                                    Some(d) => format!(
-                                                        "{} · {} · Reported {}",
-                                                        d.issue.media_kind.label(),
-                                                        d.issue.platform.label(),
-                                                        fmt_relative_time(&d.issue.created_at)
-                                                    ),
-                                                    None if detail_error.get().is_some() => {
-                                                        "Could not load this report".to_string()
-                                                    }
-                                                    None => "Loading...".to_string(),
+                                                    Some(d) => d.issue.summary.clone(),
+                                                    None => "Problem details".to_string(),
                                                 })
                                             }}
-                                        </p>
+                                        </h2>
+                                        {move || {
+                                            let st = detail_data.with(|d| d.as_ref().map(|d| d.issue.status));
+                                            st.map(|status| {
+                                                view! {
+                                                    <Chip tone=status_tone(status) xs=true>
+                                                        {status.label()}
+                                                    </Chip>
+                                                }
+                                            })
+                                        }}
                                     </div>
-                                    <button
-                                        id=DETAIL_CLOSE_ID
-                                        type="button"
-                                        class="af-v2-icon-btn"
-                                        data-variant="ghost"
-                                        aria-label="Close"
-                                        on:click=move |_| close_detail()
-                                    >
-                                        <Icon name=IconName::X class="af-icon" />
-                                    </button>
+                                    <p id="issue-detail-sub" class="mh-dialog-sub">
+                                        {move || {
+                                            detail_data.with(|d| match d {
+                                                Some(d) => format!(
+                                                    "{} · {} · Reported {}",
+                                                    d.issue.media_kind.label(),
+                                                    d.issue.platform.label(),
+                                                    fmt_relative_time(&d.issue.created_at)
+                                                ),
+                                                None if detail_error.get().is_some() => {
+                                                    "Could not load this report".to_string()
+                                                }
+                                                None => String::new(),
+                                            })
+                                        }}
+                                    </p>
                                 </div>
+                                <button
+                                    id=DETAIL_CLOSE_ID
+                                    type="button"
+                                    class="af-v2-icon-btn"
+                                    data-variant="ghost"
+                                    aria-label="Close"
+                                    on:click=move |_| close_detail()
+                                >
+                                    <Icon name=IconName::X class="af-icon" />
+                                </button>
+                            </div>
 
                                 <div class="mh-dialog-body">
                                     {move || {
                                         if detail_loading.get() && detail_data.with(Option::is_none) {
                                             return view! {
-                                                <div class="af-v2-rows" aria-busy="true">
-                                                    <div class="af-v2-skeleton" />
-                                                    <div class="af-v2-skeleton" />
+                                                <div class="af-v2-rows mh-detail-skeleton" aria-busy="true" aria-label="Loading report details">
+                                                    <div class="af-v2-skeleton mh-skeleton--title" />
+                                                    <div class="af-v2-skeleton mh-skeleton--chips" />
+                                                    <div class="af-v2-skeleton mh-skeleton--body" />
                                                 </div>
                                             }
                                             .into_any();
@@ -3144,7 +3508,11 @@ pub fn IssuesPage() -> impl IntoView {
                                         let can_refresh_metadata = detail.can_refresh_metadata;
                                         let merged_into_id = issue.merged_into_id.clone();
                                         let has_screenshot = issue.has_screenshot;
-                                        let screenshot_url = format!("/api/hub/issues/{}/screenshot", issue.id);
+                                        let screenshot_url = format!(
+                                            "/api/hub/issues/{}/screenshot?v={}",
+                                            issue.id,
+                                            encode_uri_component(&issue.updated_at)
+                                        );
                                         let platform_text = match issue.platform_details.as_deref().map(str::trim) {
                                             Some(d) if !d.is_empty() => format!("{} ({d})", issue.platform.label()),
                                             _ => issue.platform.label().to_string(),
@@ -3158,21 +3526,35 @@ pub fn IssuesPage() -> impl IntoView {
                                         let description = issue.description.trim().to_string();
                                         let comment_count = comments.len();
 
+                                        let quick_triage_issue_id = issue.id.clone();
+                                        let detail_vote_aria = if issue.viewer_voted {
+                                            format!(
+                                                "Remove your vote, {}",
+                                                plural(issue.vote_count, "vote", "votes")
+                                            )
+                                        } else {
+                                            format!(
+                                                "Me too, I have this problem, {}",
+                                                plural(issue.vote_count, "vote", "votes")
+                                            )
+                                        };
+                                        let detail_vote_text = if issue.viewer_voted {
+                                            format!("You voted · {}", issue.vote_count)
+                                        } else {
+                                            format!("Me too · {}", issue.vote_count)
+                                        };
+
                                         view! {
                                             <>
                                                 <div class="mh-detail-head">
-                                                    <div class="mh-issue-badges">
-                                                        <Chip tone=status_tone(issue.status) small=true>{issue.status.label()}</Chip>
-                                                        <Chip tone=severity_tone(issue.severity) small=true>
-                                                            {severity_label(issue.severity)}
-                                                        </Chip>
-                                                    </div>
-                                                    <h3 class="mh-detail-summary">{issue.summary.clone()}</h3>
                                                     <div class="mh-detail-byline">
                                                         <Avatar user=issue.reporter.clone() size="sm" />
                                                         <span>{issue.reporter.display_name.clone()}</span>
                                                         <span aria-hidden="true">"·"</span>
                                                         <span>{fmt_date_time(&issue.created_at)}</span>
+                                                        <Chip tone=severity_tone(issue.severity) xs=true>
+                                                            {severity_label(issue.severity)}
+                                                        </Chip>
                                                     </div>
                                                 </div>
 
@@ -3182,7 +3564,7 @@ pub fn IssuesPage() -> impl IntoView {
                                                             <Callout
                                                                 tone="info"
                                                                 title="Merged duplicate"
-                                                                body="This ticket was folded into the main issue so votes and updates stay in one place."
+                                                                body="This report was folded into the main report so votes and updates stay in one place."
                                                             />
                                                             <button
                                                                 type="button"
@@ -3190,28 +3572,89 @@ pub fn IssuesPage() -> impl IntoView {
                                                                 on:click=move |_| open_detail(target_id.clone())
                                                             >
                                                                 <Icon name=IconName::GitMerge class="af-icon--sm" />
-                                                                <span>"Open canonical ticket"</span>
+                                                                <span>"Open main report"</span>
                                                             </button>
                                                         </div>
                                                     }
                                                 })}
 
-                                                <div>
+                                                <div class="mh-detail-actions-row">
                                                     <button
                                                         id="issue-detail-vote"
                                                         type="button"
                                                         class=if issue.viewer_voted {
-                                                            "af-v2-btn af-v2-btn--sm af-v2-btn--active"
+                                                            "af-v2-btn af-v2-btn--sm af-v2-btn--active mh-detail-vote--active"
                                                         } else {
                                                             "af-v2-btn af-v2-btn--sm"
                                                         }
                                                         aria-pressed=issue.viewer_voted.to_string()
+                                                        aria-label=detail_vote_aria
                                                         on:click=move |_| toggle_vote(vote_issue_id.clone())
                                                     >
                                                         <Icon name=IconName::ThumbsUp class="af-icon--sm" />
-                                                        <span>{format!("Me too ({})", issue.vote_count)}</span>
+                                                        <span>{detail_vote_text}</span>
                                                     </button>
                                                 </div>
+
+                                                {is_admin.then(|| {
+                                                    let qid = quick_triage_issue_id.clone();
+                                                    view! {
+                                                        <div class="mh-quick-triage" aria-label="Quick status update">
+                                                            <select
+                                                                id="triage-quick-status"
+                                                                class="af-v2-select"
+                                                                aria-label="Status"
+                                                                prop:value=move || triage_status.get().as_str()
+                                                                on:change=move |ev| {
+                                                                    if let Some(st) = IssueStatus::parse(&event_target_value(&ev)) {
+                                                                        triage_status.set(st);
+                                                                    }
+                                                                }
+                                                            >
+                                                                {IssueStatus::ALL
+                                                                    .into_iter()
+                                                                    .map(|st| view! { <option value=st.as_str()>{st.label()}</option> })
+                                                                    .collect_view()}
+                                                            </select>
+                                                            <select
+                                                                id="triage-quick-severity"
+                                                                class="af-v2-select"
+                                                                aria-label="Severity"
+                                                                prop:value=move || triage_severity.get().as_str()
+                                                                on:change=move |ev| {
+                                                                    if let Some(sv) = IssueSeverity::parse(&event_target_value(&ev)) {
+                                                                        triage_severity.set(sv);
+                                                                    }
+                                                                }
+                                                            >
+                                                                {IssueSeverity::ALL
+                                                                    .into_iter()
+                                                                    .map(|sv| view! { <option value=sv.as_str()>{severity_label(sv)}</option> })
+                                                                    .collect_view()}
+                                                            </select>
+                                                            <button
+                                                                id=QUICK_TRIAGE_SAVE_ID
+                                                                type="button"
+                                                                class="af-v2-btn-primary af-v2-btn-primary--sm"
+                                                                disabled=move || triage_saving.get()
+                                                                on:click=move |_| save_triage(qid.clone(), QUICK_TRIAGE_SAVE_ID)
+                                                            >
+                                                                {move || if triage_saving.get() { "Saving..." } else { "Save update" }}
+                                                            </button>
+                                                            <button
+                                                                type="button"
+                                                                class="af-v2-btn af-v2-btn--sm"
+                                                                data-variant="ghost"
+                                                                on:click=move |_| {
+                                                                    scroll_by_id_nearest(TRIAGE_BOX_ID);
+                                                                    focus_later("triage-note");
+                                                                }
+                                                            >
+                                                                "Add a note"
+                                                            </button>
+                                                        </div>
+                                                    }
+                                                })}
 
                                                 <dl class="af-v2-facts">
                                                     <div class="af-v2-fact">
@@ -3339,6 +3782,8 @@ pub fn IssuesPage() -> impl IntoView {
                                                                 class="mh-issue-screenshot-img"
                                                                 src=img_url
                                                                 alt="Attached error screenshot"
+                                                                loading="lazy"
+                                                                decoding="async"
                                                             />
                                                         </section>
                                                     }
@@ -3437,7 +3882,7 @@ pub fn IssuesPage() -> impl IntoView {
                                                     view! {
                                                         <>
                                                             {diag_card}
-                                                            <div class="mh-triage-box">
+                                                            <div id=TRIAGE_BOX_ID class="mh-triage-box">
                                                                 <div class="mh-triage-head">
                                                                     <h4 class="mh-form-step-title">"Update status & note"</h4>
                                                                     <div class="af-v2-toolbar-group">
@@ -3543,11 +3988,12 @@ pub fn IssuesPage() -> impl IntoView {
                                                                 </div>
                                                                 <div class="af-v2-toolbar-group">
                                                                     <button
-                                                                        id="issue-triage-save"
+                                                                        id=TRIAGE_SAVE_ID
                                                                         type="button"
-                                                                        class="af-v2-btn-primary af-v2-btn-primary--sm"
+                                                                        class="af-v2-btn af-v2-btn--sm"
+                                                                        data-tone="accent"
                                                                         disabled=move || triage_saving.get()
-                                                                        on:click=move |_| save_triage(triage_issue_id.clone())
+                                                                        on:click=move |_| save_triage(triage_issue_id.clone(), TRIAGE_SAVE_ID)
                                                                     >
                                                                         {move || if triage_saving.get() { "Saving..." } else { "Save update" }}
                                                                     </button>
@@ -3561,18 +4007,18 @@ pub fn IssuesPage() -> impl IntoView {
                                                                         <details class="mh-merge-box">
                                                                             <summary class="mh-merge-summary">
                                                                                 <Icon name=IconName::GitMerge class="af-icon--sm" />
-                                                                                <span>"Combine duplicate report"</span>
+                                                                                <span>"This is a duplicate"</span>
                                                                             </summary>
                                                                             <div class="mh-merge-body">
                                                                                 <div class="af-v2-field">
-                                                                                    <label class="af-v2-label" for="issue-merge-target">"Canonical target ticket"</label>
+                                                                                    <label class="af-v2-label" for="issue-merge-target">"Keep this report instead:"</label>
                                                                                     <select
                                                                                         id="issue-merge-target"
                                                                                         class="af-v2-select"
                                                                                         prop:value=move || merge_target_id.get()
                                                                                         on:change=move |ev| merge_target_id.set(event_target_value(&ev))
                                                                                     >
-                                                                                        <option value="">"Choose an active ticket..."</option>
+                                                                                        <option value="">"Choose the report to keep..."</option>
                                                                                         {move || {
                                                                                             issues.get().into_iter()
                                                                                                 .filter(|cand| {
@@ -3590,7 +4036,7 @@ pub fn IssuesPage() -> impl IntoView {
                                                                                     </select>
                                                                                 </div>
                                                                                 <div class="af-v2-field">
-                                                                                    <label class="af-v2-label" for="issue-merge-note">"Optional merge note"</label>
+                                                                                    <label class="af-v2-label" for="issue-merge-note">"Optional note"</label>
                                                                                     <input
                                                                                         id="issue-merge-note"
                                                                                         type="text"
@@ -3608,7 +4054,7 @@ pub fn IssuesPage() -> impl IntoView {
                                                                                     disabled=move || merge_busy.get() || merge_target_id.get().is_empty()
                                                                                     on:click=move |_| submit_merge(src_id.clone())
                                                                                 >
-                                                                                    {move || if merge_busy.get() { "Merging..." } else { "Merge & roll up votes" }}
+                                                                                    {move || if merge_busy.get() { "Merging..." } else { "Merge and move votes" }}
                                                                                 </button>
                                                                             </div>
                                                                         </details>

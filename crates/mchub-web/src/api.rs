@@ -87,10 +87,15 @@ async fn request_json<T: DeserializeOwned>(
             });
         }
         let trimmed = text.trim();
-        let fallback = if !trimmed.is_empty() && !trimmed.starts_with('<') && trimmed.len() <= 240 {
+        let fallback = if !trimmed.is_empty()
+            && !trimmed.starts_with('<')
+            && !trimmed.starts_with('{')
+            && !trimmed.starts_with('[')
+            && trimmed.len() <= 240
+        {
             trimmed.to_string()
         } else {
-            format!("Request failed ({status})")
+            format!("Something went wrong ({status}). Try again.")
         };
         return Err(ApiErr {
             status,
