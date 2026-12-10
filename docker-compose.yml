@@ -1,0 +1,40 @@
+services:
+  mchub:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    # To use a published GHCR image instead of building locally, comment out `build:`
+    # above and uncomment `image:` below with your repository owner/tag:
+    # image: ghcr.io/<owner>/mchub:latest
+    container_name: mchub
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      # Override host-local paths/bind from .env so container networking and volumes always align.
+      MCHUB_BIND: "0.0.0.0:8080"
+      MCHUB_DATA_DIR: "/data"
+      MCHUB_DIST_DIR: "/app/dist"
+    ports:
+      # Bound to loopback by default: put a TLS-terminating reverse proxy (Caddy or Nginx,
+      # see deploy/Caddyfile.example and deploy/nginx.conf.example) in front of 127.0.0.1:8080
+      # and set MCHUB_TRUST_PROXY=true in .env only when all traffic arrives via that proxy.
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - mchub_data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/api/hub/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  mchub_data:

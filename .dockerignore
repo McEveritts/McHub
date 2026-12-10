@@ -1,0 +1,16 @@
+.git
+.github
+.build-cache
+.DS_Store
+.env
+.env.*
+target/
+dist/
+data/
+docs/
+deploy/
+master.key
+*.key
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm

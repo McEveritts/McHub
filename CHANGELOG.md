@@ -2,6 +2,20 @@
 
 All notable changes to **McHub** are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Open-source governance & GitHub templates**: Added root MIT [`LICENSE`](LICENSE), [`SECURITY.md`](SECURITY.md), [`CONTRIBUTING.md`](CONTRIBUTING.md), [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md), structured issue templates (`.github/ISSUE_TEMPLATE/`), pull request template (`.github/pull_request_template.md`), and weekly Dependabot configuration (`.github/dependabot.yml`).
+- **CI & automated releases**: Added `.github/workflows/ci.yml` (`cargo fmt`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, `design_contract`, `wasm32-unknown-unknown` check, Trunk release bundle upload, and non-blocking RustSec audit) and `.github/workflows/release.yml` (tagged `v*` builds for `linux/x86_64` and `linux/aarch64` tarballs with SHA-256 checksums, GitHub Releases, and multi-arch GHCR OCI images).
+- **Container & systemd packaging**: Added multi-stage non-root [`Dockerfile`](Dockerfile) (`uid 10001`, `/data` volume, `/api/hub/health` healthcheck), [`.dockerignore`](.dockerignore), [`docker-compose.yml`](docker-compose.yml), and hardened [`deploy/mchub.service`](deploy/mchub.service).
+- **Draft AetherFlow Marketplace metadata**: Added [`docs/marketplace/listing.json`](docs/marketplace/listing.json) and [`docs/marketplace/README.md`](docs/marketplace/README.md).
+- **Operator documentation**: Expanded [`README.md`](README.md) with Docker Compose and `systemd` quickstarts, a complete environment variable reference table covering every server config flag, SQLite `VACUUM INTO` backup & restore instructions, upgrade steps, and a screenshots placeholder section.
+
+### Changed
+- **Hardened deployment templates & `.env.example`**: Defaulted `.env.example` to `MCHUB_BIND=127.0.0.1:8080` and `MCHUB_TRUST_PROXY=false`, switched placeholder domains to RFC 2606 `*.example.com` across docs and config templates, replaced the guessable `ntfy.sh` topic example with a clear private-topic placeholder, and added HSTS, `X-Content-Type-Options`, `Referrer-Policy`, header-sanitization, and `16MB` body-size limits to [`deploy/Caddyfile.example`](deploy/Caddyfile.example) and [`deploy/nginx.conf.example`](deploy/nginx.conf.example).
+- **Updated [`ARCHITECTURE.md`](ARCHITECTURE.md)**: Synced the HTTP/WebSocket API contract and backend/frontend module maps with the live router (including `/api/hub/sync*`, `/api/hub/announcements*`, `/api/hub/notifications*`, `/api/hub/admin/*`, `/api/hub/webhooks/*`, `/api/hub/media/upcoming`, Quick Connect, chat reactions/read state, issue diagnostics/screenshots/merges, and `Route::Guide`) and removed internal development swarm notes.
+- **Tightened [`.gitignore`](.gitignore)**: Ignored `.env.*` (except `.env.example`), `master.key`, and `*.key`.
+
 ## [0.1.0] - 2026-12-09
 
 ### Highlights

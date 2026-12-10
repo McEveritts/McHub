@@ -1,31 +1,52 @@
+# Example Nginx reverse proxy for McHub (replace hub.example.com with your domain).
+# Set MCHUB_BIND=127.0.0.1:8080 and MCHUB_TRUST_PROXY=true in .env when serving
+# McHub exclusively behind this proxy.
+
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
 server {
     listen 80;
     listen [::]:80;
-    server_name hub.x.x;
+    server_name hub.example.com;
     return 301 https://$host$request_uri;
 }
 
 server {
-    listen 443 ssl http2;
-    listen [::]:443 ssl http2;
-    server_name hub.x.x;
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    http2 on;
+    server_name hub.example.com;
 
-    ssl_certificate     /etc/letsencrypt/live/hub.x.x/fullchain.pem;
-    ssl_certificate_key /etc/letsencrypt/live/hub.x.x/privkey.pem;
+    ssl_certificate     /etc/letsencrypt/live/hub.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/hub.example.com/privkey.pem;
 
+    # Matches McHub's 16 MiB Seerr proxy limit and 4 MiB screenshot upload limit.
     client_max_body_size 16m;
+
+    # Security headers (enable HSTS once HTTPS is verified on your domain).
+    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header Referrer-Policy "same-origin" always;
 
     location / {
         proxy_pass http://127.0.0.1:8080;
         proxy_http_version 1.1;
+
+        # Overwrite client-supplied forwarding headers so McHub trusts only Nginx.
         proxy_set_header Host $host;
         proxy_set_header X-Forwarded-Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_set_header Forwarded "";
+
+        # WebSocket upgrade support (/api/hub/ws)
         proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection "upgrade";
+        proxy_set_header Connection $connection_upgrade;
+
         proxy_read_timeout 3600s;
         proxy_send_timeout 3600s;
         proxy_buffering off;

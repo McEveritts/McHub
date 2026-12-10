@@ -3,6 +3,10 @@
 /data/
 /.build-cache/
 /.env
+/.env.*
+!.env.example
+master.key
+*.key
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm
