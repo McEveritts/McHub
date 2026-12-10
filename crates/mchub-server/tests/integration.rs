@@ -2947,7 +2947,8 @@ async fn ops_just_added_batched_webhook_and_ws() {
 
     // Rapid Sonarr burst across two requests for same series & season -> 1 batched post.
     let batch1 = client
-        .post(srv.url("/api/hub/webhooks/just-added?secret=ingest-secret"))
+        .post(srv.url("/api/hub/webhooks/just-added"))
+        .header("x-mchub-secret", "ingest-secret")
         .json(&serde_json::json!({
             "eventType": "Download",
             "series": { "title": "Andor", "year": 2022 },

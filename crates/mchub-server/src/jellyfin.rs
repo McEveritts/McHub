@@ -17,7 +17,7 @@ use subtle::ConstantTimeEq;
 
 const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct JellyfinAuthResult {
     pub user_id: String,
     pub username: String,
@@ -27,6 +27,22 @@ pub struct JellyfinAuthResult {
     pub access_token: String,
     pub device_id: String,
 }
+
+impl std::fmt::Debug for JellyfinAuthResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JellyfinAuthResult")
+            .field("user_id", &self.user_id)
+            .field("username", &self.username)
+            .field("display_name", &self.display_name)
+            .field("is_admin", &self.is_admin)
+            .field("primary_image_tag", &self.primary_image_tag)
+            .field("access_token", &"[REDACTED]")
+            .field("device_id", &self.device_id)
+            .finish()
+    }
+}
+
+pub const SESSION_REVALIDATE_TTL: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
 fn sanitize_header_part(raw: &str) -> String {
     raw.chars()
@@ -78,6 +94,8 @@ struct JfUserDto {
 struct JfUserPolicy {
     #[serde(default)]
     is_administrator: bool,
+    #[serde(default)]
+    is_disabled: bool,
 }
 
 #[derive(Deserialize)]
@@ -225,7 +243,7 @@ pub async fn authenticate(
         .send()
         .await
         .map_err(|err| {
-            tracing::warn!(error = %err, "Failed to reach Jellyfin during authentication");
+            tracing::warn!(error = %err.without_url(), "Failed to reach Jellyfin during authentication");
             ApiError::BadGateway("Could not reach Jellyfin server".into())
         })?;
 
@@ -244,7 +262,7 @@ pub async fn authenticate(
     }
 
     let body: JfAuthResponse = resp.json().await.map_err(|err| {
-        tracing::warn!(error = %err, "Failed to decode Jellyfin auth payload");
+        tracing::warn!(error = %err.without_url(), "Failed to decode Jellyfin auth payload");
         ApiError::BadGateway("Invalid response from Jellyfin server".into())
     })?;
 
@@ -286,8 +304,159 @@ pub async fn notify_logout(state: &AppState, token: &str, device_id: &str) {
         .await;
 
     if let Err(err) = res {
-        tracing::debug!(error = %err, "Best-effort Jellyfin logout notification failed");
+        tracing::debug!(error = %err.without_url(), "Best-effort Jellyfin logout notification failed");
     }
+}
+
+/// Periodically revalidates the caller's cached Jellyfin access token and `IsAdministrator`
+/// policy against Jellyfin `/Users/Me` (strictly using the user's own token, never
+/// `JELLYFIN_API_KEY`). Revokes the local McHub session immediately if Jellyfin returns
+/// 401/403 or marks the account disabled.
+pub async fn revalidate_session(
+    state: &AppState,
+    auth: &mut AuthUser,
+    force: bool,
+) -> ApiResult<()> {
+    let Some(base) = state.config.jellyfin_url.as_deref() else {
+        return Ok(());
+    };
+    if auth.jf_access_token.is_empty() || auth.jf_access_token.starts_with("demo-token-") {
+        return Ok(());
+    }
+    if !force
+        && !state
+            .session_validation_cache
+            .needs_revalidation(&auth.session.token_hash, SESSION_REVALIDATE_TTL)
+    {
+        return Ok(());
+    }
+
+    let auth_header = build_auth_header(&auth.session.jf_device_id, Some(&auth.jf_access_token));
+    let url = format!("{}/Users/Me", base.trim_end_matches('/'));
+    let resp = match state
+        .http
+        .get(&url)
+        .header("X-Emby-Authorization", &auth_header)
+        .header("Authorization", &auth_header)
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            tracing::warn!(
+                error = %err.without_url(),
+                user_id = %auth.session.user.id,
+                "Jellyfin session revalidation failed due to upstream error"
+            );
+            if force {
+                return Err(ApiError::BadGateway(
+                    "Unable to verify session with Jellyfin server".into(),
+                ));
+            }
+            return Ok(());
+        }
+    };
+
+    let status = resp.status();
+    if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+        tracing::info!(
+            user_id = %auth.session.user.id,
+            status = status.as_u16(),
+            "Jellyfin rejected cached user token; revoking McHub session"
+        );
+        let _ = state.db.delete_session(&auth.session.token_hash);
+        state
+            .session_validation_cache
+            .invalidate(&auth.session.token_hash);
+        return Err(ApiError::Unauthorized(
+            "Session expired or revoked in Jellyfin".into(),
+        ));
+    }
+
+    if !status.is_success() {
+        tracing::warn!(
+            status = status.as_u16(),
+            user_id = %auth.session.user.id,
+            "Jellyfin /Users/Me returned non-success status during revalidation"
+        );
+        if force {
+            return Err(ApiError::BadGateway(
+                "Unable to verify session with Jellyfin server".into(),
+            ));
+        }
+        return Ok(());
+    }
+
+    let user_dto: JfUserDto = match resp.json().await {
+        Ok(u) => u,
+        Err(err) => {
+            tracing::warn!(
+                error = %err.without_url(),
+                "Failed decoding Jellyfin /Users/Me payload during revalidation"
+            );
+            if force {
+                return Err(ApiError::BadGateway(
+                    "Invalid response from Jellyfin server".into(),
+                ));
+            }
+            return Ok(());
+        }
+    };
+
+    let is_disabled = user_dto.policy.as_ref().is_some_and(|p| p.is_disabled);
+    if is_disabled {
+        tracing::info!(
+            user_id = %auth.session.user.id,
+            "Jellyfin account is disabled; revoking McHub session"
+        );
+        let _ = state.db.delete_session(&auth.session.token_hash);
+        state
+            .session_validation_cache
+            .invalidate(&auth.session.token_hash);
+        return Err(ApiError::Unauthorized(
+            "Jellyfin account is disabled".into(),
+        ));
+    }
+
+    let is_admin = user_dto.policy.as_ref().is_some_and(|p| p.is_administrator);
+    let image_tag = user_dto.primary_image_tag.as_deref();
+    if is_admin != auth.session.user.is_admin || user_dto.name != auth.session.user.username {
+        if let Ok(updated) = state.db.upsert_user(
+            &auth.session.user.id,
+            &user_dto.name,
+            &user_dto.name,
+            is_admin,
+            image_tag,
+        ) {
+            auth.session.user = updated;
+        } else {
+            auth.session.user.is_admin = is_admin;
+            auth.session.user.username = user_dto.name;
+        }
+    }
+
+    state
+        .session_validation_cache
+        .mark_validated(&auth.session.token_hash);
+    Ok(())
+}
+
+/// Ensures `JELLYFIN_API_KEY` never masks a revoked user token or demoted administrator
+/// by freshly validating the caller's own Jellyfin token before escalating to the service key.
+async fn verify_caller_before_service_key(
+    state: &AppState,
+    auth: &AuthUser,
+    require_admin: bool,
+) -> ApiResult<()> {
+    if state.config.jellyfin_api_key.is_none() || state.config.jellyfin_url.is_none() {
+        return Ok(());
+    }
+    let mut checked = auth.clone();
+    revalidate_session(state, &mut checked, true).await?;
+    if require_admin && !checked.session.user.is_admin {
+        return Err(ApiError::Forbidden("Admin privileges required".into()));
+    }
+    Ok(())
 }
 
 pub async fn quick_connect_status(state: &AppState) -> ApiResult<QuickConnectStatus> {
@@ -382,7 +551,7 @@ pub async fn authorize_quick_connect(
         .send()
         .await
         .map_err(|err| {
-            tracing::warn!(error = %err, "Failed to reach Jellyfin during Quick Connect");
+            tracing::warn!(error = %err.without_url(), "Failed to reach Jellyfin during Quick Connect");
             ApiError::BadGateway("Could not reach Jellyfin server.".to_string())
         })?;
 
@@ -904,7 +1073,11 @@ async fn jf_get_json<T: serde::de::DeserializeOwned>(
         .header("Authorization", auth_header)
         .send()
         .await
-        .map_err(|e| format!("Jellyfin request failed: {e}"))?;
+        .map_err(|e| {
+            let safe = e.without_url();
+            tracing::warn!(error = %safe, "Jellyfin JSON request failed");
+            format!("Jellyfin request failed: {safe}")
+        })?;
 
     if !resp.status().is_success() {
         return Err(format!("Jellyfin returned HTTP {}", resp.status().as_u16()));
@@ -912,7 +1085,7 @@ async fn jf_get_json<T: serde::de::DeserializeOwned>(
 
     resp.json::<T>()
         .await
-        .map_err(|e| format!("Failed to parse Jellyfin JSON: {e}"))
+        .map_err(|e| format!("Failed to parse Jellyfin JSON: {}", e.without_url()))
 }
 
 async fn fetch_upstream_image(
@@ -928,7 +1101,7 @@ async fn fetch_upstream_image(
         .send()
         .await
         .map_err(|err| {
-            tracing::warn!(error = %err, "Failed to proxy image from Jellyfin");
+            tracing::warn!(error = %err.without_url(), "Failed to proxy image from Jellyfin");
             ApiError::BadGateway("Failed to load artwork from Jellyfin".into())
         })
 }
@@ -2105,7 +2278,7 @@ pub async fn fetch_user_playback_snapshot(
     state: &AppState,
     auth: &AuthUser,
 ) -> Option<PlaybackSnapshot> {
-    if state.config.demo_mode {
+    if state.config.demo_mode && state.config.jellyfin_url.is_none() {
         return Some(PlaybackSnapshot {
             session_id: "demo-session-active".to_string(),
             captured_at: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
@@ -2135,6 +2308,12 @@ pub async fn fetch_user_playback_snapshot(
     }
 
     let jf_url = state.config.jellyfin_url.as_deref()?;
+    if verify_caller_before_service_key(state, auth, false)
+        .await
+        .is_err()
+    {
+        return None;
+    }
     let url = format!("{}/Sessions", jf_url.trim_end_matches('/'));
     let auth_header = service_auth_header(&state.config, auth);
     let sessions = jf_get_json::<Vec<JfSessionDto>>(state, &url, &auth_header)
@@ -2169,9 +2348,12 @@ pub async fn fetch_user_playback_snapshot(
     None
 }
 
-pub async fn fetch_admin_pulse(state: &AppState, auth: &AuthUser) -> AdminLivePulseResponse {
+pub async fn fetch_admin_pulse(
+    state: &AppState,
+    auth: &AuthUser,
+) -> ApiResult<AdminLivePulseResponse> {
     let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
-    if state.config.demo_mode {
+    if state.config.demo_mode && state.config.jellyfin_url.is_none() {
         let streams = vec![
             ActiveStreamSummary {
                 session_id: "demo-stream-1".to_string(),
@@ -2234,7 +2416,7 @@ pub async fn fetch_admin_pulse(state: &AppState, auth: &AuthUser) -> AdminLivePu
                 is_live: true,
             },
         ];
-        return AdminLivePulseResponse {
+        return Ok(AdminLivePulseResponse {
             active_streams: 3,
             paused_streams: 1,
             direct_play_count: 1,
@@ -2246,11 +2428,11 @@ pub async fn fetch_admin_pulse(state: &AppState, auth: &AuthUser) -> AdminLivePu
             fetched_at: now,
             demo_mode: true,
             jellyfin_reachable: true,
-        };
+        });
     }
 
     let Some(jf_url) = state.config.jellyfin_url.as_deref() else {
-        return AdminLivePulseResponse {
+        return Ok(AdminLivePulseResponse {
             active_streams: 0,
             paused_streams: 0,
             direct_play_count: 0,
@@ -2262,8 +2444,10 @@ pub async fn fetch_admin_pulse(state: &AppState, auth: &AuthUser) -> AdminLivePu
             fetched_at: now,
             demo_mode: false,
             jellyfin_reachable: false,
-        };
+        });
     };
+
+    verify_caller_before_service_key(state, auth, true).await?;
 
     let base = jf_url.trim_end_matches('/');
     let auth_header = service_auth_header(&state.config, auth);
@@ -2271,7 +2455,7 @@ pub async fn fetch_admin_pulse(state: &AppState, auth: &AuthUser) -> AdminLivePu
         jf_get_json::<Vec<JfSessionDto>>(state, &format!("{base}/Sessions"), &auth_header).await;
 
     let Ok(sessions) = sessions_res else {
-        return AdminLivePulseResponse {
+        return Ok(AdminLivePulseResponse {
             active_streams: 0,
             paused_streams: 0,
             direct_play_count: 0,
@@ -2283,7 +2467,7 @@ pub async fn fetch_admin_pulse(state: &AppState, auth: &AuthUser) -> AdminLivePu
             fetched_at: now,
             demo_mode: false,
             jellyfin_reachable: false,
-        };
+        });
     };
 
     let mut streams = Vec::new();
@@ -2361,7 +2545,7 @@ pub async fn fetch_admin_pulse(state: &AppState, auth: &AuthUser) -> AdminLivePu
         None
     };
 
-    AdminLivePulseResponse {
+    Ok(AdminLivePulseResponse {
         active_streams: streams.len(),
         paused_streams,
         direct_play_count,
@@ -2373,7 +2557,7 @@ pub async fn fetch_admin_pulse(state: &AppState, auth: &AuthUser) -> AdminLivePu
         fetched_at: now,
         demo_mode: false,
         jellyfin_reachable: true,
-    }
+    })
 }
 
 pub async fn refresh_item_metadata(
@@ -2386,7 +2570,7 @@ pub async fn refresh_item_metadata(
             "Invalid Jellyfin media item ID".into(),
         ));
     }
-    if state.config.demo_mode {
+    if state.config.demo_mode && state.config.jellyfin_url.is_none() {
         return Ok(RefreshMetadataResponse {
             ok: true,
             message: format!("Demo metadata refresh queued for item {item_id}."),
@@ -2397,6 +2581,7 @@ pub async fn refresh_item_metadata(
         .jellyfin_url
         .as_deref()
         .ok_or_else(|| ApiError::ServiceUnavailable("Jellyfin is not configured".into()))?;
+    verify_caller_before_service_key(state, auth, true).await?;
     let url = format!(
         "{}/Items/{item_id}/Refresh?Recursive=true&MetadataRefreshMode=FullRefresh&ImageRefreshMode=Default&ReplaceAllMetadata=false",
         jf_url.trim_end_matches('/')
@@ -2409,7 +2594,11 @@ pub async fn refresh_item_metadata(
         .header("Authorization", &auth_header)
         .send()
         .await
-        .map_err(|e| ApiError::BadGateway(format!("Jellyfin refresh request failed: {e}")))?;
+        .map_err(|e| {
+            let safe = e.without_url();
+            tracing::warn!(error = %safe, "Jellyfin metadata refresh request failed");
+            ApiError::BadGateway(format!("Jellyfin refresh request failed: {safe}"))
+        })?;
 
     if !resp.status().is_success() {
         return Err(ApiError::BadGateway(format!(

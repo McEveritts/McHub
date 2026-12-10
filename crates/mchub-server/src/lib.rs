@@ -22,20 +22,38 @@ pub mod webhooks;
 use crate::error::ApiError;
 use crate::state::AppState;
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Request, State};
 use axum::http::{header, HeaderName, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use mchub_models::PublicConfig;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const HUB_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 const SEERR_PROXY_MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 
-const STRICT_CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self' ws: wss:; frame-src 'self'; frame-ancestors 'none'; manifest-src 'self'; worker-src 'self'; base-uri 'self'; object-src 'none'; form-action 'self'";
+pub fn build_strict_csp(public_origin: Option<&str>) -> String {
+    let ws_origin = public_origin.and_then(|origin| {
+        if let Some(rest) = origin.strip_prefix("https://") {
+            Some(format!("wss://{rest}"))
+        } else {
+            origin
+                .strip_prefix("http://")
+                .map(|rest| format!("ws://{rest}"))
+        }
+    });
+    let connect_src = match ws_origin {
+        Some(ws) => format!("'self' {ws}"),
+        None => "'self'".to_string(),
+    };
+    format!(
+        "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; font-src 'self'; connect-src {connect_src}; frame-src 'self'; frame-ancestors 'none'; manifest-src 'self'; worker-src 'self'; base-uri 'self'; object-src 'none'; form-action 'self'"
+    )
+}
 
 pub fn build_router(state: Arc<AppState>) -> Router {
     let hub_api = Router::new()
@@ -83,12 +101,26 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/images/*path", any(seerr::root_passthrough))
         .layer(DefaultBodyLimit::max(SEERR_PROXY_MAX_BODY_BYTES));
 
+    let strict_csp = HeaderValue::from_str(&build_strict_csp(state.config.public_origin.as_deref()))
+        .unwrap_or_else(|_| {
+            HeaderValue::from_static(
+                "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; frame-src 'self'; frame-ancestors 'none'; manifest-src 'self'; worker-src 'self'; base-uri 'self'; object-src 'none'; form-action 'self'",
+            )
+        });
+
     Router::new()
         .nest("/api/hub", hub_api)
         .merge(screenshot_routes)
         .merge(seerr_proxy)
         .fallback(spa_fallback)
-        .layer(middleware::from_fn(security_headers_middleware))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            strip_untrusted_proxy_headers_middleware,
+        ))
+        .layer(middleware::from_fn_with_state(
+            strict_csp,
+            security_headers_middleware,
+        ))
         .with_state(state)
 }
 
@@ -113,7 +145,31 @@ fn is_seerr_route(path: &str) -> bool {
         || path.starts_with("/images/")
 }
 
-async fn security_headers_middleware(req: Request, next: Next) -> Response {
+async fn strip_untrusted_proxy_headers_middleware(
+    State(state): State<Arc<AppState>>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    let peer = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| c.0);
+    if !state.config.is_trusted_proxy(peer) {
+        let headers = req.headers_mut();
+        headers.remove("x-forwarded-for");
+        headers.remove("x-real-ip");
+        headers.remove("x-forwarded-proto");
+        headers.remove("x-forwarded-host");
+        headers.remove("forwarded");
+    }
+    next.run(req).await
+}
+
+async fn security_headers_middleware(
+    State(strict_csp): State<HeaderValue>,
+    req: Request,
+    next: Next,
+) -> Response {
     let seerr_route = is_seerr_route(req.uri().path());
     let mut resp = next.run(req).await;
     let headers = resp.headers_mut();
@@ -134,10 +190,7 @@ async fn security_headers_middleware(req: Request, next: Next) -> Response {
     if !seerr_route {
         headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
         if !headers.contains_key(header::CONTENT_SECURITY_POLICY) {
-            headers.insert(
-                header::CONTENT_SECURITY_POLICY,
-                HeaderValue::from_static(STRICT_CSP),
-            );
+            headers.insert(header::CONTENT_SECURITY_POLICY, strict_csp);
         }
     }
 

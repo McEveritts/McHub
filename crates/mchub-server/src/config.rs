@@ -1,11 +1,149 @@
 use anyhow::{bail, Context};
 use mchub_models::PublicConfig;
 use std::env;
-use std::net::SocketAddr;
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
+use std::str::FromStr;
 use url::Url;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IpCidr {
+    V4 { network: u32, prefix: u8 },
+    V6 { network: u128, prefix: u8 },
+}
+
+impl IpCidr {
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        match (*self, ip) {
+            (IpCidr::V4 { network, prefix }, IpAddr::V4(v4)) => {
+                let mask = ipv4_mask(prefix);
+                (u32::from(v4) & mask) == network
+            }
+            (IpCidr::V4 { network, prefix }, IpAddr::V6(v6)) => {
+                if let Some(v4) = v6.to_ipv4_mapped() {
+                    let mask = ipv4_mask(prefix);
+                    (u32::from(v4) & mask) == network
+                } else {
+                    false
+                }
+            }
+            (IpCidr::V6 { network, prefix }, IpAddr::V6(v6)) => {
+                let mask = ipv6_mask(prefix);
+                (u128::from(v6) & mask) == network
+            }
+            (IpCidr::V6 { .. }, IpAddr::V4(_)) => false,
+        }
+    }
+}
+
+fn ipv4_mask(prefix: u8) -> u32 {
+    if prefix == 0 {
+        0
+    } else if prefix >= 32 {
+        u32::MAX
+    } else {
+        !0u32 << (32 - prefix)
+    }
+}
+
+fn ipv6_mask(prefix: u8) -> u128 {
+    if prefix == 0 {
+        0
+    } else if prefix >= 128 {
+        u128::MAX
+    } else {
+        !0u128 << (128 - prefix)
+    }
+}
+
+impl FromStr for IpCidr {
+    type Err = anyhow::Error;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            bail!("Empty CIDR entry");
+        }
+        let (addr_part, prefix_part) = match trimmed.split_once('/') {
+            Some((a, p)) => (a.trim(), Some(p.trim())),
+            None => (trimmed, None),
+        };
+        let ip: IpAddr = addr_part
+            .parse()
+            .with_context(|| format!("Invalid IP address in CIDR '{trimmed}'"))?;
+        match ip {
+            IpAddr::V4(v4) => {
+                let prefix = match prefix_part {
+                    Some(p) => {
+                        let parsed: u8 = p
+                            .parse()
+                            .with_context(|| format!("Invalid IPv4 prefix in CIDR '{trimmed}'"))?;
+                        if parsed > 32 {
+                            bail!("IPv4 prefix length out of range in CIDR '{trimmed}'");
+                        }
+                        parsed
+                    }
+                    None => 32,
+                };
+                let mask = ipv4_mask(prefix);
+                Ok(IpCidr::V4 {
+                    network: u32::from(v4) & mask,
+                    prefix,
+                })
+            }
+            IpAddr::V6(v6) => {
+                let prefix = match prefix_part {
+                    Some(p) => {
+                        let parsed: u8 = p
+                            .parse()
+                            .with_context(|| format!("Invalid IPv6 prefix in CIDR '{trimmed}'"))?;
+                        if parsed > 128 {
+                            bail!("IPv6 prefix length out of range in CIDR '{trimmed}'");
+                        }
+                        parsed
+                    }
+                    None => 128,
+                };
+                let mask = ipv6_mask(prefix);
+                Ok(IpCidr::V6 {
+                    network: u128::from(v6) & mask,
+                    prefix,
+                })
+            }
+        }
+    }
+}
+
+pub fn default_trusted_proxies() -> Vec<IpCidr> {
+    vec![
+        IpCidr::V4 {
+            network: u32::from(Ipv4Addr::new(127, 0, 0, 0)),
+            prefix: 8,
+        },
+        IpCidr::V6 {
+            network: u128::from(Ipv6Addr::LOCALHOST),
+            prefix: 128,
+        },
+    ]
+}
+
+pub fn parse_trusted_proxies_list(raw: &str) -> anyhow::Result<Vec<IpCidr>> {
+    let mut cidrs = Vec::new();
+    for entry in raw.split(',') {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        cidrs.push(IpCidr::from_str(trimmed)?);
+    }
+    if cidrs.is_empty() {
+        bail!("MCHUB_TRUSTED_PROXIES must contain at least one valid IP or CIDR");
+    }
+    Ok(cidrs)
+}
+
+#[derive(Clone)]
 pub struct Config {
     pub bind_addr: SocketAddr,
     pub public_url: String,
@@ -15,6 +153,7 @@ pub struct Config {
     pub session_secret: Option<String>,
     pub session_ttl_hours: i64,
     pub trust_proxy: bool,
+    pub trusted_proxies: Vec<IpCidr>,
     pub jellyfin_url: Option<String>,
     pub jellyfin_public_url: Option<String>,
     pub jellyfin_api_key: Option<String>,
@@ -47,6 +186,87 @@ pub struct Config {
     pub backup_interval_hours: u64,
     pub backup_retain_count: usize,
     pub demo_mode: bool,
+    pub demo_allow_public: bool,
+}
+
+fn redacted_opt<T>(opt: &Option<T>) -> Option<&'static str> {
+    opt.as_ref().map(|_| "[REDACTED]")
+}
+
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Config")
+            .field("bind_addr", &self.bind_addr)
+            .field("public_url", &self.public_url)
+            .field("public_origin", &self.public_origin)
+            .field("data_dir", &self.data_dir)
+            .field("dist_dir", &self.dist_dir)
+            .field("session_secret", &redacted_opt(&self.session_secret))
+            .field("session_ttl_hours", &self.session_ttl_hours)
+            .field("trust_proxy", &self.trust_proxy)
+            .field("trusted_proxies", &self.trusted_proxies)
+            .field("jellyfin_url", &self.jellyfin_url)
+            .field("jellyfin_public_url", &self.jellyfin_public_url)
+            .field("jellyfin_api_key", &redacted_opt(&self.jellyfin_api_key))
+            .field("jellyseerr_url", &self.jellyseerr_url)
+            .field("jellyseerr_public_url", &self.jellyseerr_public_url)
+            .field(
+                "seerr_webhook_secret",
+                &redacted_opt(&self.seerr_webhook_secret),
+            )
+            .field("sonarr_url", &self.sonarr_url)
+            .field("sonarr_api_key", &redacted_opt(&self.sonarr_api_key))
+            .field("radarr_url", &self.radarr_url)
+            .field("radarr_api_key", &redacted_opt(&self.radarr_api_key))
+            .field(
+                "alert_discord_webhook_url",
+                &redacted_opt(&self.alert_discord_webhook_url),
+            )
+            .field("alert_ntfy_url", &redacted_opt(&self.alert_ntfy_url))
+            .field("alert_ntfy_token", &redacted_opt(&self.alert_ntfy_token))
+            .field(
+                "alert_pushover_token",
+                &redacted_opt(&self.alert_pushover_token),
+            )
+            .field(
+                "alert_pushover_user",
+                &redacted_opt(&self.alert_pushover_user),
+            )
+            .field("alert_pushover_api_url", &self.alert_pushover_api_url)
+            .field("alert_gotify_url", &self.alert_gotify_url)
+            .field(
+                "alert_gotify_token",
+                &redacted_opt(&self.alert_gotify_token),
+            )
+            .field(
+                "alert_telegram_bot_token",
+                &redacted_opt(&self.alert_telegram_bot_token),
+            )
+            .field("alert_telegram_chat_id", &self.alert_telegram_chat_id)
+            .field("alert_telegram_api_base", &self.alert_telegram_api_base)
+            .field("alert_vote_threshold", &self.alert_vote_threshold)
+            .field(
+                "ingest_webhook_secret",
+                &redacted_opt(&self.ingest_webhook_secret),
+            )
+            .field("ingest_debounce_secs", &self.ingest_debounce_secs)
+            .field("chat_rate_limit_max", &self.chat_rate_limit_max)
+            .field(
+                "chat_rate_limit_window_secs",
+                &self.chat_rate_limit_window_secs,
+            )
+            .field("issue_rate_limit_max", &self.issue_rate_limit_max)
+            .field(
+                "issue_rate_limit_window_secs",
+                &self.issue_rate_limit_window_secs,
+            )
+            .field("backup_enabled", &self.backup_enabled)
+            .field("backup_interval_hours", &self.backup_interval_hours)
+            .field("backup_retain_count", &self.backup_retain_count)
+            .field("demo_mode", &self.demo_mode)
+            .field("demo_allow_public", &self.demo_allow_public)
+            .finish()
+    }
 }
 
 impl Config {
@@ -85,9 +305,10 @@ impl Config {
             public_origin: None,
             data_dir,
             dist_dir,
-            session_secret: Some("integration-test-session-secret".to_string()),
+            session_secret: Some("integration-test-session-secret-01".to_string()),
             session_ttl_hours: 24,
             trust_proxy: false,
+            trusted_proxies: default_trusted_proxies(),
             jellyfin_url: None,
             jellyfin_public_url: None,
             jellyfin_api_key: None,
@@ -120,7 +341,44 @@ impl Config {
             backup_interval_hours: 6,
             backup_retain_count: 14,
             demo_mode: true,
+            demo_allow_public: false,
         }
+    }
+
+    pub fn is_trusted_proxy_ip(&self, ip: IpAddr) -> bool {
+        self.trusted_proxies.iter().any(|cidr| cidr.contains(ip))
+    }
+
+    pub fn is_trusted_proxy(&self, peer: Option<SocketAddr>) -> bool {
+        self.trust_proxy && peer.is_some_and(|addr| self.is_trusted_proxy_ip(addr.ip()))
+    }
+
+    pub fn validate_demo_guard(&self) -> anyhow::Result<()> {
+        if self.demo_mode && !self.bind_addr.ip().is_loopback() {
+            if !self.demo_allow_public {
+                bail!(
+                    "Refusing to start with MCHUB_DEMO_MODE=true on non-loopback bind address {} \
+                     because demo mode enables well-known credentials (admin/admin, alex/demo, sam/demo). \
+                     Bind to 127.0.0.1/::1 or explicitly set MCHUB_DEMO_ALLOW_PUBLIC=true if you intend to expose a public demo.",
+                    self.bind_addr
+                );
+            }
+            tracing::warn!(
+                bind = %self.bind_addr,
+                "MCHUB_DEMO_MODE=true is enabled on a non-loopback bind address because MCHUB_DEMO_ALLOW_PUBLIC=true is set"
+            );
+        }
+        Ok(())
+    }
+}
+
+pub fn default_public_url_for_bind(bind_addr: SocketAddr) -> String {
+    if bind_addr.ip().is_unspecified() {
+        format!("http://localhost:{}", bind_addr.port())
+    } else if bind_addr.is_ipv6() {
+        format!("http://[{}]:{}", bind_addr.ip(), bind_addr.port())
+    } else {
+        format!("http://{bind_addr}")
     }
 }
 
@@ -144,13 +402,22 @@ fn parse_usize_env(name: &str, default: usize) -> usize {
 
 impl Config {
     pub fn from_env() -> anyhow::Result<Self> {
-        let bind_raw = env_non_empty("MCHUB_BIND").unwrap_or_else(|| "0.0.0.0:8080".to_string());
+        let bind_raw = env_non_empty("MCHUB_BIND").unwrap_or_else(|| "127.0.0.1:8080".to_string());
         let bind_addr: SocketAddr = bind_raw
             .parse()
             .with_context(|| format!("Invalid MCHUB_BIND address: {bind_raw}"))?;
 
-        let public_raw =
-            env_non_empty("MCHUB_PUBLIC_URL").unwrap_or_else(|| "https://hub.x.x".to_string());
+        let public_raw = match env_non_empty("MCHUB_PUBLIC_URL") {
+            Some(raw) => raw,
+            None => {
+                let derived = default_public_url_for_bind(bind_addr);
+                tracing::warn!(
+                    derived_public_url = %derived,
+                    "MCHUB_PUBLIC_URL is unset; defaulting to bind-derived HTTP URL so LAN HTTP cookies work. Set MCHUB_PUBLIC_URL when deploying behind HTTPS."
+                );
+                derived
+            }
+        };
         let public_url = validate_http_url("MCHUB_PUBLIC_URL", &public_raw)?;
         let public_origin = extract_origin(&public_url);
 
@@ -170,7 +437,12 @@ impl Config {
         };
 
         let trust_proxy = parse_bool_env("MCHUB_TRUST_PROXY", false);
+        let trusted_proxies = match env_non_empty("MCHUB_TRUSTED_PROXIES") {
+            Some(raw) => parse_trusted_proxies_list(&raw)?,
+            None => default_trusted_proxies(),
+        };
         let demo_mode = parse_bool_env("MCHUB_DEMO_MODE", false);
+        let demo_allow_public = parse_bool_env("MCHUB_DEMO_ALLOW_PUBLIC", false);
 
         let jellyfin_url = match env_non_empty("JELLYFIN_URL") {
             Some(raw) => Some(validate_http_url("JELLYFIN_URL", &raw)?),
@@ -240,7 +512,7 @@ impl Config {
         let backup_interval_hours = parse_u64_env("MCHUB_BACKUP_INTERVAL_HOURS", 6).clamp(1, 168);
         let backup_retain_count = parse_usize_env("MCHUB_BACKUP_RETAIN_COUNT", 14).clamp(1, 365);
 
-        Ok(Self {
+        let cfg = Self {
             bind_addr,
             public_url,
             public_origin,
@@ -249,6 +521,7 @@ impl Config {
             session_secret,
             session_ttl_hours,
             trust_proxy,
+            trusted_proxies,
             jellyfin_url,
             jellyfin_public_url,
             jellyfin_api_key,
@@ -281,7 +554,10 @@ impl Config {
             backup_interval_hours,
             backup_retain_count,
             demo_mode,
-        })
+            demo_allow_public,
+        };
+        cfg.validate_demo_guard()?;
+        Ok(cfg)
     }
 
     pub fn effective_jellyfin_public_url(&self) -> Option<&str> {
@@ -347,5 +623,95 @@ pub fn extract_origin(raw: &str) -> Option<String> {
     match parsed.port() {
         Some(port) => Some(format!("{scheme}://{host}:{port}")),
         None => Some(format!("{scheme}://{host}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ip_cidr_matches_ipv4_ipv6_and_mapped() {
+        let lo_v4: IpCidr = "127.0.0.0/8".parse().expect("parse v4 cidr");
+        assert!(lo_v4.contains("127.0.0.1".parse().unwrap()));
+        assert!(lo_v4.contains("127.255.0.42".parse().unwrap()));
+        assert!(lo_v4.contains("::ffff:127.0.0.1".parse().unwrap()));
+        assert!(!lo_v4.contains("10.0.0.1".parse().unwrap()));
+
+        let lan: IpCidr = "10.20.0.0/16".parse().expect("parse lan cidr");
+        assert!(lan.contains("10.20.99.5".parse().unwrap()));
+        assert!(!lan.contains("10.21.0.1".parse().unwrap()));
+
+        let lo_v6: IpCidr = "::1".parse().expect("parse v6 host");
+        assert!(lo_v6.contains("::1".parse().unwrap()));
+        assert!(!lo_v6.contains("::2".parse().unwrap()));
+
+        let all_v4: IpCidr = "0.0.0.0/0".parse().expect("parse 0/0");
+        assert!(all_v4.contains("203.0.113.5".parse().unwrap()));
+
+        assert!("127.0.0.1/33".parse::<IpCidr>().is_err());
+        assert!("::1/129".parse::<IpCidr>().is_err());
+    }
+
+    #[test]
+    fn default_public_url_maps_unspecified_bind_to_localhost() {
+        assert_eq!(
+            default_public_url_for_bind("0.0.0.0:8080".parse().unwrap()),
+            "http://localhost:8080"
+        );
+        assert_eq!(
+            default_public_url_for_bind("[::]:9000".parse().unwrap()),
+            "http://localhost:9000"
+        );
+        assert_eq!(
+            default_public_url_for_bind("127.0.0.1:8080".parse().unwrap()),
+            "http://127.0.0.1:8080"
+        );
+        assert_eq!(
+            default_public_url_for_bind("[::1]:8080".parse().unwrap()),
+            "http://[::1]:8080"
+        );
+    }
+
+    #[test]
+    fn demo_guard_blocks_non_loopback_unless_overridden() {
+        let mut cfg = Config::default_for_tests(
+            "0.0.0.0:8080".parse().unwrap(),
+            PathBuf::from("/tmp/data"),
+            PathBuf::from("/tmp/dist"),
+        );
+        cfg.demo_mode = true;
+        cfg.demo_allow_public = false;
+        assert!(cfg.validate_demo_guard().is_err());
+
+        cfg.demo_allow_public = true;
+        assert!(cfg.validate_demo_guard().is_ok());
+
+        cfg.demo_allow_public = false;
+        cfg.bind_addr = "127.0.0.1:8080".parse().unwrap();
+        assert!(cfg.validate_demo_guard().is_ok());
+    }
+
+    #[test]
+    fn debug_impl_redacts_secrets() {
+        let mut cfg = Config::default_for_tests(
+            "127.0.0.1:8080".parse().unwrap(),
+            PathBuf::from("/tmp/data"),
+            PathBuf::from("/tmp/dist"),
+        );
+        cfg.session_secret = Some("super-secret-session-key-1234567890".to_string());
+        cfg.jellyfin_api_key = Some("jf-secret-api-key".to_string());
+        cfg.alert_telegram_bot_token = Some("123456:telegram-bot-secret".to_string());
+        cfg.alert_discord_webhook_url =
+            Some("https://discord.com/api/webhooks/1/secret-token".to_string());
+        cfg.ingest_webhook_secret = Some("ingest-secret-xyz".to_string());
+
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("super-secret-session-key"));
+        assert!(!dbg.contains("jf-secret-api-key"));
+        assert!(!dbg.contains("telegram-bot-secret"));
+        assert!(!dbg.contains("secret-token"));
+        assert!(!dbg.contains("ingest-secret-xyz"));
+        assert!(dbg.contains("[REDACTED]"));
     }
 }

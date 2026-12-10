@@ -11,16 +11,30 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{Duration, SecondsFormat, Utc};
 use mchub_models::{LoginRequest, SeerrStatus, SessionResponse};
-use std::net::SocketAddr;
+use std::fmt;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 pub const SESSION_COOKIE_NAME: &str = "mchub_session";
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct AuthUser {
     pub session: SessionRecord,
     pub jf_access_token: String,
     pub seerr_cookies: Option<String>,
+}
+
+impl fmt::Debug for AuthUser {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthUser")
+            .field("session", &self.session)
+            .field("jf_access_token", &"[REDACTED]")
+            .field(
+                "seerr_cookies",
+                &self.seerr_cookies.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
 }
 
 #[axum::async_trait]
@@ -69,8 +83,15 @@ pub fn load_auth_user(state: &AppState, headers: &HeaderMap) -> ApiResult<AuthUs
         .get_session(&token_hash)?
         .ok_or_else(|| ApiError::Unauthorized("Session expired or invalid".into()))?;
 
-    let jf_access_token = match state.crypto.decrypt_str(&session.jf_token_enc) {
-        Ok(tok) => tok,
+    let jf_access_token = match state.crypto.decrypt_str_checked(&session.jf_token_enc) {
+        Ok((tok, used_legacy)) => {
+            if used_legacy {
+                if let Ok(reencrypted) = state.crypto.encrypt_str(&tok) {
+                    let _ = state.db.update_session_jf_token(&token_hash, &reencrypted);
+                }
+            }
+            tok
+        }
         Err(err) => {
             tracing::warn!(error = %err, "Failed to decrypt Jellyfin session token; revoking session");
             let _ = state.db.delete_session(&token_hash);
@@ -79,8 +100,21 @@ pub fn load_auth_user(state: &AppState, headers: &HeaderMap) -> ApiResult<AuthUs
     };
 
     let seerr_cookies = match session.seerr_cookies_enc.as_deref() {
-        Some(enc) => match state.crypto.decrypt_str(enc) {
-            Ok(cookies) if !cookies.trim().is_empty() => Some(cookies),
+        Some(enc) => match state.crypto.decrypt_str_checked(enc) {
+            Ok((cookies, used_legacy)) if !cookies.trim().is_empty() => {
+                if used_legacy {
+                    if let Ok(reencrypted) = state.crypto.encrypt_str(&cookies) {
+                        let _ = state.db.update_session_seerr(
+                            &token_hash,
+                            Some(&reencrypted),
+                            session.seerr_username.as_deref(),
+                            session.seerr_email.as_deref(),
+                            session.seerr_last_error.as_deref(),
+                        );
+                    }
+                }
+                Some(cookies)
+            }
             Ok(_) => None,
             Err(err) => {
                 tracing::warn!(error = %err, "Failed to decrypt Seerr session cookies");
@@ -98,27 +132,46 @@ pub fn load_auth_user(state: &AppState, headers: &HeaderMap) -> ApiResult<AuthUs
 }
 
 pub fn request_is_secure(config: &Config, headers: &HeaderMap) -> bool {
-    if config.trust_proxy {
+    request_is_secure_for_peer(config, headers, None)
+}
+
+pub fn request_is_secure_for_peer(
+    config: &Config,
+    headers: &HeaderMap,
+    remote: Option<SocketAddr>,
+) -> bool {
+    if config.is_trusted_proxy(remote) {
         if let Some(proto) = headers
-            .get("x-forwarded-proto")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.split(',').next())
+            .get_all("x-forwarded-proto")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|s| s.split(','))
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .rfind(|s| !s.is_empty())
         {
             return proto.eq_ignore_ascii_case("https");
         }
 
-        if let Some(fwd) = headers.get("forwarded").and_then(|v| v.to_str().ok()) {
-            for part in fwd.split(';').flat_map(|s| s.split(',')) {
-                let kv = part.trim();
-                if let Some((k, v)) = kv.split_once('=') {
+        if let Some(proto) = headers
+            .get_all("forwarded")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|s| s.split(','))
+            .rev()
+            .find_map(|elem| {
+                elem.split(';').find_map(|part| {
+                    let (k, v) = part.trim().split_once('=')?;
                     if k.trim().eq_ignore_ascii_case("proto") {
                         let clean = v.trim().trim_matches('"');
-                        return clean.eq_ignore_ascii_case("https");
+                        if !clean.is_empty() {
+                            return Some(clean);
+                        }
                     }
-                }
-            }
+                    None
+                })
+            })
+        {
+            return proto.eq_ignore_ascii_case("https");
         }
     }
 
@@ -126,10 +179,16 @@ pub fn request_is_secure(config: &Config, headers: &HeaderMap) -> bool {
         let host_only = strip_host_port(host.trim());
         if is_loopback_host(host_only) {
             if let Some(ref origin) = config.public_origin {
-                if origin.starts_with("https://")
-                    && origin.contains(&host_only.to_ascii_lowercase())
-                {
-                    return true;
+                if let Ok(parsed) = url::Url::parse(origin) {
+                    if parsed.scheme() == "https" {
+                        let clean_host = host_only.trim_matches(|c| c == '[' || c == ']');
+                        if parsed.host_str().is_some_and(|h| {
+                            h.trim_matches(|c| c == '[' || c == ']')
+                                .eq_ignore_ascii_case(clean_host)
+                        }) {
+                            return true;
+                        }
+                    }
                 }
             }
             return false;
@@ -140,6 +199,14 @@ pub fn request_is_secure(config: &Config, headers: &HeaderMap) -> bool {
 }
 
 pub fn verify_csrf_origin(config: &Config, headers: &HeaderMap) -> ApiResult<()> {
+    verify_csrf_origin_for_peer(config, headers, None)
+}
+
+pub fn verify_csrf_origin_for_peer(
+    config: &Config,
+    headers: &HeaderMap,
+    remote: Option<SocketAddr>,
+) -> ApiResult<()> {
     let mut origin_iter = headers.get_all(header::ORIGIN).iter();
     let candidate_raw = if let Some(first_origin) = origin_iter.next() {
         if origin_iter.next().is_some() {
@@ -178,7 +245,7 @@ pub fn verify_csrf_origin(config: &Config, headers: &HeaderMap) -> ApiResult<()>
         }
     }
 
-    let secure = request_is_secure(config, headers);
+    let secure = request_is_secure_for_peer(config, headers, remote);
     let scheme = if secure { "https" } else { "http" };
 
     if let Some(host) = headers
@@ -194,7 +261,7 @@ pub fn verify_csrf_origin(config: &Config, headers: &HeaderMap) -> ApiResult<()>
         }
     }
 
-    if config.trust_proxy {
+    if config.is_trusted_proxy(remote) {
         if let Some(xfh) = headers
             .get_all("x-forwarded-host")
             .iter()
@@ -215,24 +282,35 @@ pub fn verify_csrf_origin(config: &Config, headers: &HeaderMap) -> ApiResult<()>
 }
 
 pub fn client_ip_key(config: &Config, headers: &HeaderMap, remote: Option<SocketAddr>) -> String {
-    if config.trust_proxy {
-        if let Some(real_ip) = headers
-            .get("x-real-ip")
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return real_ip.to_string();
-        }
-        if let Some(xff) = headers
+    if config.is_trusted_proxy(remote) {
+        // Walk X-Forwarded-For right-to-left and pick the right-most untrusted hop.
+        let xff_ips: Vec<IpAddr> = headers
             .get_all("x-forwarded-for")
             .iter()
             .filter_map(|v| v.to_str().ok())
             .flat_map(|s| s.split(','))
-            .map(str::trim)
-            .rfind(|s| !s.is_empty())
+            .filter_map(|part| part.trim().parse::<IpAddr>().ok())
+            .collect();
+
+        if let Some(untrusted) = xff_ips
+            .iter()
+            .rev()
+            .find(|ip| !config.is_trusted_proxy_ip(**ip))
         {
-            return xff.to_string();
+            return untrusted.to_string();
+        }
+
+        // Fall back to a syntactically valid X-Real-IP only if X-Forwarded-For had no untrusted hop.
+        if let Some(real_ip) = headers
+            .get("x-real-ip")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<IpAddr>().ok())
+        {
+            return real_ip.to_string();
+        }
+
+        if let Some(first_xff) = xff_ips.first() {
+            return first_xff.to_string();
         }
     }
 
@@ -267,7 +345,8 @@ async fn login_handler(
     remote: Option<ConnectInfo<SocketAddr>>,
     Json(req): Json<LoginRequest>,
 ) -> ApiResult<Response> {
-    verify_csrf_origin(&state.config, &headers)?;
+    let peer = remote.map(|c| c.0);
+    verify_csrf_origin_for_peer(&state.config, &headers, peer)?;
 
     let username = req.username.trim();
     if username.is_empty() || username.chars().count() > 128 {
@@ -277,9 +356,8 @@ async fn login_handler(
         return Err(ApiError::BadRequest("Password is required".into()));
     }
 
-    let ip = client_ip_key(&state.config, &headers, remote.map(|c| c.0));
-    let rate_key = format!("{ip}:{}", username.to_ascii_lowercase());
-    if let Err(retry_secs) = state.login_limiter.check_and_record(&rate_key) {
+    let ip = client_ip_key(&state.config, &headers, peer);
+    if let Err(retry_secs) = state.login_limiter.check_and_record(&ip, username) {
         return Err(ApiError::TooManyRequests(format!(
             "Too many login attempts. Please wait {retry_secs}s and try again."
         )));
@@ -348,6 +426,7 @@ async fn login_handler(
         seerr_last_error.as_deref(),
         &expires_at,
     )?;
+    state.session_validation_cache.mark_validated(&token_hash);
 
     let session_record = SessionRecord {
         token_hash,
@@ -365,7 +444,7 @@ async fn login_handler(
     let payload = SessionResponse {
         user,
         seerr,
-        demo_mode: state.config.demo_mode,
+        demo_mode: state.config.demo_mode && state.config.jellyfin_url.is_none(),
         jellyfin_public_url: state
             .config
             .effective_jellyfin_public_url()
@@ -373,7 +452,7 @@ async fn login_handler(
         expires_at,
     };
 
-    let secure_attr = if request_is_secure(&state.config, &headers) {
+    let secure_attr = if request_is_secure_for_peer(&state.config, &headers, peer) {
         "; Secure"
     } else {
         ""
@@ -396,11 +475,14 @@ async fn login_handler(
 async fn logout_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    remote: Option<ConnectInfo<SocketAddr>>,
 ) -> ApiResult<Response> {
-    verify_csrf_origin(&state.config, &headers)?;
+    let peer = remote.map(|c| c.0);
+    verify_csrf_origin_for_peer(&state.config, &headers, peer)?;
 
     if let Some(raw_token) = extract_session_token(&headers) {
         let token_hash = Crypto::hash_token(&raw_token);
+        state.session_validation_cache.invalidate(&token_hash);
         if let Ok(Some(session)) = state.db.get_session(&token_hash) {
             let _ = state.db.delete_session(&token_hash);
             if let Ok(jf_token) = state.crypto.decrypt_str(&session.jf_token_enc) {
@@ -411,7 +493,7 @@ async fn logout_handler(
         }
     }
 
-    let secure_attr = if request_is_secure(&state.config, &headers) {
+    let secure_attr = if request_is_secure_for_peer(&state.config, &headers, peer) {
         "; Secure"
     } else {
         ""
@@ -430,12 +512,14 @@ async fn logout_handler(
     Ok(resp)
 }
 
-async fn me_handler(State(state): State<Arc<AppState>>, auth: AuthUser) -> ApiResult<Response> {
+async fn me_handler(State(state): State<Arc<AppState>>, mut auth: AuthUser) -> ApiResult<Response> {
+    crate::jellyfin::revalidate_session(&state, &mut auth, false).await?;
+
     let seerr = build_seerr_status(&state.config, &auth.session);
     let payload = SessionResponse {
         user: auth.session.user,
         seerr,
-        demo_mode: state.config.demo_mode,
+        demo_mode: state.config.demo_mode && state.config.jellyfin_url.is_none(),
         jellyfin_public_url: state
             .config
             .effective_jellyfin_public_url()

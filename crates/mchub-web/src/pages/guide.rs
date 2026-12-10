@@ -117,7 +117,7 @@ pub fn GuidePage() -> impl IntoView {
             .with(|c| c.as_ref().map(|x| x.demo_mode).unwrap_or(false));
         match from_session.or(from_config) {
             Some(url) => (url, false),
-            None if is_demo => ("https://watch.x.x".to_string(), true),
+            None if is_demo => ("https://watch.example.com".to_string(), true),
             None => (String::new(), false),
         }
     });

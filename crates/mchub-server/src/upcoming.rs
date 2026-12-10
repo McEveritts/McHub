@@ -160,7 +160,7 @@ async fn fetch_sonarr_calendar(state: &AppState, start: &str, end: &str) -> Vec<
             return Vec::new();
         }
         Err(err) => {
-            debug!(error = %err, "Sonarr calendar request failed");
+            debug!(error = %err.without_url(), "Sonarr calendar request failed");
             return Vec::new();
         }
     };
@@ -168,7 +168,7 @@ async fn fetch_sonarr_calendar(state: &AppState, start: &str, end: &str) -> Vec<
     let episodes: Vec<SonarrEpisode> = match resp.json().await {
         Ok(list) => list,
         Err(err) => {
-            debug!(error = %err, "Failed to parse Sonarr calendar JSON");
+            debug!(error = %err.without_url(), "Failed to parse Sonarr calendar JSON");
             return Vec::new();
         }
     };
@@ -230,7 +230,7 @@ async fn fetch_radarr_calendar(state: &AppState, start: &str, end: &str) -> Vec<
             return Vec::new();
         }
         Err(err) => {
-            debug!(error = %err, "Radarr calendar request failed");
+            debug!(error = %err.without_url(), "Radarr calendar request failed");
             return Vec::new();
         }
     };
@@ -238,7 +238,7 @@ async fn fetch_radarr_calendar(state: &AppState, start: &str, end: &str) -> Vec<
     let movies: Vec<RadarrMovie> = match resp.json().await {
         Ok(list) => list,
         Err(err) => {
-            debug!(error = %err, "Failed to parse Radarr calendar JSON");
+            debug!(error = %err.without_url(), "Failed to parse Radarr calendar JSON");
             return Vec::new();
         }
     };

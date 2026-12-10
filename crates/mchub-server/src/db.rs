@@ -34,7 +34,7 @@ impl CustomizeConnection<Connection, rusqlite::Error> for SqlitePragmaCustomizer
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SessionRecord {
     pub token_hash: String,
     pub user: UserSummary,
@@ -45,6 +45,25 @@ pub struct SessionRecord {
     pub seerr_email: Option<String>,
     pub seerr_last_error: Option<String>,
     pub expires_at: String,
+}
+
+impl std::fmt::Debug for SessionRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionRecord")
+            .field("token_hash", &"[REDACTED]")
+            .field("user", &self.user)
+            .field("jf_token_enc", &"[REDACTED]")
+            .field("jf_device_id", &self.jf_device_id)
+            .field(
+                "seerr_cookies_enc",
+                &self.seerr_cookies_enc.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("seerr_username", &self.seerr_username)
+            .field("seerr_email", &self.seerr_email)
+            .field("seerr_last_error", &self.seerr_last_error)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -177,6 +196,7 @@ impl Db {
                 std::fs::create_dir_all(parent).with_context(|| {
                     format!("Failed to create SQLite parent dir {}", parent.display())
                 })?;
+                crate::crypto::tighten_dir_permissions(parent);
             }
         }
 
@@ -189,6 +209,13 @@ impl Db {
 
         let db = Self { pool };
         db.init_schema()?;
+
+        crate::crypto::tighten_file_permissions(path);
+        let wal_path = std::path::PathBuf::from(format!("{}-wal", path.display()));
+        let shm_path = std::path::PathBuf::from(format!("{}-shm", path.display()));
+        crate::crypto::tighten_file_permissions(&wal_path);
+        crate::crypto::tighten_file_permissions(&shm_path);
+
         Ok(db)
     }
 
@@ -674,7 +701,7 @@ impl Db {
                     "Playback pauses every 90 seconds around the 24-minute mark when TrueHD audio triggers transcoding on Apple TV 4K. Switching to the EAC3 5.1 track helps slightly.",
                     IssueSeverity::High.as_str(),
                     IssueStatus::Investigating.as_str(),
-                    Some("Checking hardware tone-mapping queue on the Intel Arc node — will add a direct-play compatible EAC3 default track."),
+                    Some("Checking the hardware tone-mapping queue — will add a direct-play compatible EAC3 default track."),
                     Option::<String>::None,
                     ts(320),
                     ts(95),
@@ -798,7 +825,7 @@ impl Db {
                     "demo-ic-2",
                     "demo-issue-1",
                     "demo-admin",
-                    "Status changed to Investigating — Checking hardware tone-mapping queue on the Intel Arc node.",
+                    "Status changed to Investigating — Checking the hardware tone-mapping queue.",
                     1i64,
                     ts(95),
                 ],
@@ -897,7 +924,7 @@ impl Db {
                     "INSERT OR IGNORE INTO notifications (id, user_id, kind, title, body, link_path, actor_id, read_at, created_at)
                      SELECT 'demo-notif-1', 'demo-alex', 'issue_status',
                             'Severance moved to Investigating',
-                            'Checking hardware tone-mapping queue on the Intel Arc node.',
+                            'Checking the hardware tone-mapping queue.',
                             '/issues?id=demo-issue-1', 'demo-admin', NULL, ?1
                      WHERE EXISTS(SELECT 1 FROM users WHERE id = 'demo-alex')",
                     params![ts(95)],
@@ -1014,7 +1041,7 @@ impl Db {
                 tx3.execute(
                     "INSERT OR IGNORE INTO admin_audit_log (id, actor_id, actor_name, action, target_type, target_id, summary, metadata_json, created_at)
                      VALUES
-                     ('demo-audit-1', 'demo-admin', 'Taylor (Admin)', 'issue_updated', 'issue', 'demo-issue-1', 'Moved Severance ticket to Investigating and noted Intel Arc queue check.', NULL, ?1),
+                     ('demo-audit-1', 'demo-admin', 'Taylor (Admin)', 'issue_updated', 'issue', 'demo-issue-1', 'Moved Severance ticket to Investigating and noted hardware tone-mapping queue check.', NULL, ?1),
                      ('demo-audit-2', 'demo-admin', 'Taylor (Admin)', 'issue_updated', 'issue', 'demo-issue-4', 'Marked The Bear S03 audio sync ticket Resolved.', NULL, ?2)",
                     params![ts_offset(95), ts_offset(360)],
                 )?;
@@ -1259,6 +1286,15 @@ impl Db {
         }
 
         Ok(record)
+    }
+
+    pub fn update_session_jf_token(&self, token_hash: &str, jf_token_enc: &[u8]) -> ApiResult<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE sessions SET jf_token_enc = ?1 WHERE token_hash = ?2",
+            params![jf_token_enc, token_hash],
+        )?;
+        Ok(())
     }
 
     pub fn update_session_seerr(

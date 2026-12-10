@@ -1,8 +1,9 @@
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::{
     body::Body,
-    extract::{Path, Query, Request, State},
+    extract::{ConnectInfo, Path, Query, Request, State},
     http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -545,11 +546,21 @@ const DEMO_SEERR_JS: &str = r##"(function () {
 })();
 "##;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SeerrAuthOutcome {
     pub cookie_header: String,
     pub username: Option<String>,
     pub email: Option<String>,
+}
+
+impl std::fmt::Debug for SeerrAuthOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SeerrAuthOutcome")
+            .field("cookie_header", &"[REDACTED]")
+            .field("username", &self.username)
+            .field("email", &self.email)
+            .finish()
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -574,7 +585,7 @@ pub async fn authenticate_with_jellyfin(
             return Ok(SeerrAuthOutcome {
                 cookie_header: "mchub_demo_seerr=1".to_string(),
                 username: Some(trimmed_user.to_string()),
-                email: Some(format!("{trimmed_user}@hub.x.x")),
+                email: Some(format!("{trimmed_user}@hub.example.com")),
             });
         }
         return Err("Jellyseerr URL is not configured.".to_string());
@@ -636,7 +647,11 @@ async fn authenticate_seerr_endpoint(
         .json(&payload)
         .send()
         .await
-        .map_err(|err| format!("Unable to reach Jellyseerr: {err}"))?;
+        .map_err(|err| {
+            let safe = err.without_url();
+            warn!(error = %safe, "Unable to reach Jellyseerr during authentication");
+            format!("Unable to reach Jellyseerr: {safe}")
+        })?;
 
     let status = resp.status();
     let set_cookie_values: Vec<String> = resp
@@ -648,7 +663,7 @@ async fn authenticate_seerr_endpoint(
     let body_bytes = resp
         .bytes()
         .await
-        .map_err(|err| format!("Failed reading Jellyseerr response: {err}"))?;
+        .map_err(|err| format!("Failed reading Jellyseerr response: {}", err.without_url()))?;
 
     if !status.is_success() {
         let detail = serde_json::from_slice::<serde_json::Value>(&body_bytes)
@@ -849,7 +864,7 @@ async fn get_status(
                     }
                 }
                 Err(err) => {
-                    warn!(error = %err, "Failed verifying Jellyseerr session");
+                    warn!(error = %err.without_url(), "Failed verifying Jellyseerr session");
                 }
             }
         }
@@ -862,10 +877,12 @@ async fn get_status(
 async fn connect_seerr(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    remote: Option<ConnectInfo<SocketAddr>>,
     auth: AuthUser,
     Json(req): Json<SeerrConnectRequest>,
 ) -> ApiResult<Response> {
-    auth::verify_csrf_origin(&state.config, &headers)?;
+    let peer = remote.map(|c| c.0);
+    auth::verify_csrf_origin_for_peer(&state.config, &headers, peer)?;
 
     let username = req.username.trim();
     if username.is_empty() || req.password.is_empty() {
@@ -879,12 +896,12 @@ async fn connect_seerr(
         ));
     }
 
-    let limiter_key = format!(
-        "seerr:{}:{}",
-        auth.session.user.id,
-        username.to_ascii_lowercase()
-    );
-    if let Err(retry_after) = state.login_limiter.check_and_record(&limiter_key) {
+    let ip = auth::client_ip_key(&state.config, &headers, peer);
+    let account_key = format!("{}:{}", auth.session.user.id, username.to_ascii_lowercase());
+    if let Err(retry_after) = state
+        .seerr_connect_limiter
+        .check_and_record(&ip, &account_key)
+    {
         return Err(ApiError::TooManyRequests(format!(
             "Too many Jellyseerr sign-in attempts. Try again in {retry_after}s."
         )));
@@ -1003,7 +1020,11 @@ async fn handle_proxy(
     };
 
     if !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS) {
-        if let Err(err) = auth::verify_csrf_origin(&state.config, req.headers()) {
+        let peer = req
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|c| c.0);
+        if let Err(err) = auth::verify_csrf_origin_for_peer(&state.config, req.headers(), peer) {
             return err.into_response();
         }
     }
@@ -1348,12 +1369,15 @@ pub fn sanitize_proxy_path(raw: &str) -> ApiResult<String> {
         ));
     }
 
-    // Also guard against double-encoded traversal (%252e%252e)
+    // Also guard against double-encoded traversal (%252e%252e) or single-dot segments
     if let Ok(decoded_twice) = urlencoding::decode(&decoded) {
         if decoded_twice.contains('\\')
-            || decoded_twice
-                .split('/')
-                .any(|seg| seg == ".." || seg.eq_ignore_ascii_case("%2e%2e"))
+            || decoded_twice.split('/').any(|seg| {
+                seg == "."
+                    || seg == ".."
+                    || seg.eq_ignore_ascii_case("%2e")
+                    || seg.eq_ignore_ascii_case("%2e%2e")
+            })
         {
             return Err(ApiError::BadRequest(
                 "Path traversal is not allowed.".to_string(),
@@ -1385,15 +1409,76 @@ pub fn sanitize_proxy_path(raw: &str) -> ApiResult<String> {
             ));
         }
         for seg in candidate.split('/') {
-            if seg == ".." {
+            if seg == "." || seg == ".." {
                 return Err(ApiError::BadRequest(
-                    "Path traversal segments are not allowed.".to_string(),
+                    "Dot segments are not allowed in proxy path.".to_string(),
                 ));
             }
         }
     }
 
+    // Verify canonicalization does not escape root.
+    let _ = canonicalize_proxy_path(trimmed_raw)?;
+
     Ok(trimmed_raw.to_string())
+}
+
+/// Percent-decodes (up to two passes) and resolves dot segments on a proxy path,
+/// rejecting any path that contains control chars, backslashes, or escapes root.
+pub fn canonicalize_proxy_path(raw: &str) -> ApiResult<String> {
+    let mut current = raw.to_string();
+    for _ in 0..2 {
+        let decoded = urlencoding::decode(&current)
+            .map_err(|_| ApiError::BadRequest("Invalid percent-encoding in proxy path.".into()))?;
+        if decoded.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f) || decoded.contains('\\') {
+            return Err(ApiError::BadRequest(
+                "Invalid characters in proxy path.".into(),
+            ));
+        }
+        if decoded.as_ref() == current {
+            break;
+        }
+        current = decoded.into_owned();
+    }
+
+    let mut segments: Vec<&str> = Vec::new();
+    for seg in current.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if segments.pop().is_none() {
+                return Err(ApiError::BadRequest(
+                    "Proxy path escapes root prefix.".into(),
+                ));
+            }
+            continue;
+        }
+        segments.push(seg);
+    }
+
+    if segments.is_empty() {
+        Ok("/".to_string())
+    } else {
+        Ok(format!("/{}", segments.join("/")))
+    }
+}
+
+/// Evaluates whether a proxy path targets Jellyseerr's `/imageproxy` or `/avatarproxy`
+/// after full percent-decoding, dot-segment resolution, and ASCII lowercasing.
+pub fn is_media_proxy_path(path: &str) -> bool {
+    let Ok(canonical) = canonicalize_proxy_path(path) else {
+        return true;
+    };
+    let lc = canonical.to_ascii_lowercase();
+    lc == "/imageproxy"
+        || lc.starts_with("/imageproxy/")
+        || lc == "/avatarproxy"
+        || lc.starts_with("/avatarproxy/")
+        || lc == "/seerr-proxy/imageproxy"
+        || lc.starts_with("/seerr-proxy/imageproxy/")
+        || lc == "/seerr-proxy/avatarproxy"
+        || lc.starts_with("/seerr-proxy/avatarproxy/")
 }
 
 fn build_target_url(seerr_base: &str, clean_path: &str, query: Option<&str>) -> ApiResult<Url> {
@@ -1460,6 +1545,12 @@ async fn forward_to_seerr(
         }
     };
 
+    let target_path_raw = target_url.path().to_string();
+    let canonical_target_path = match canonicalize_proxy_path(&target_path_raw) {
+        Ok(p) => p,
+        Err(err) => return err.into_response(),
+    };
+
     let mut builder = state.proxy_http.request(method, target_url);
 
     for (name, value) in parts.headers.iter() {
@@ -1485,7 +1576,7 @@ async fn forward_to_seerr(
     let upstream = match builder.send().await {
         Ok(resp) => resp,
         Err(err) => {
-            warn!(error = %err, "Jellyseerr upstream proxy error");
+            warn!(error = %err.without_url(), "Jellyseerr upstream proxy error");
             return ApiError::BadGateway("Failed to reach Jellyseerr upstream.".to_string())
                 .into_response();
         }
@@ -1593,11 +1684,8 @@ async fn forward_to_seerr(
         }
     }
 
-    let req_path = parts.uri.path();
-    let is_media_proxy_path = req_path.starts_with("/imageproxy/")
-        || req_path.starts_with("/avatarproxy/")
-        || req_path.starts_with("/seerr-proxy/imageproxy/")
-        || req_path.starts_with("/seerr-proxy/avatarproxy/");
+    let is_media_proxy =
+        is_media_proxy_path(&canonical_target_path) || is_media_proxy_path(parts.uri.path());
     let is_active_xml = out_headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -1614,7 +1702,7 @@ async fn forward_to_seerr(
                 "image/svg+xml" | "application/xhtml+xml" | "text/xml" | "application/xml"
             )
         });
-    if is_media_proxy_path {
+    if is_media_proxy {
         is_html = false;
     }
 
@@ -1622,15 +1710,26 @@ async fn forward_to_seerr(
         header::X_FRAME_OPTIONS,
         HeaderValue::from_static("SAMEORIGIN"),
     );
-    let csp_value = if is_media_proxy_path || is_active_xml {
+    let csp_value = if is_media_proxy || is_active_xml {
         "default-src 'none'; sandbox; frame-ancestors 'self'"
     } else {
-        "frame-ancestors 'self'; object-src 'none'; base-uri 'self'"
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'self'; object-src 'none'; base-uri 'self'; form-action 'self'"
     };
     out_headers.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(csp_value),
     );
+
+    // Prevent shared/browser caching of authenticated SSR HTML, /api/v1/* JSON, and
+    // proxied media while keeping Next.js content-hashed /_next/static/* assets cacheable.
+    let canonical_target_lc = canonical_target_path.to_ascii_lowercase();
+    let is_immutable_static = canonical_target_lc.starts_with("/_next/static/");
+    if !is_immutable_static {
+        out_headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, no-store"),
+        );
+    }
 
     if is_html {
         if let Some(len) = upstream.content_length() {
@@ -1647,7 +1746,7 @@ async fn forward_to_seerr(
         while let Some(chunk) = match stream.try_next().await {
             Ok(c) => c,
             Err(err) => {
-                warn!(error = %err, "Failed reading upstream HTML stream");
+                warn!(error = %err.without_url(), "Failed reading upstream HTML stream");
                 return ApiError::BadGateway("Failed reading Jellyseerr response.".to_string())
                     .into_response();
             }
@@ -1729,7 +1828,48 @@ fn is_stripped_response_header(name_lc: &str) -> bool {
     )
 }
 
-fn rewrite_location(
+fn validate_redirect_path(path_and_query: &str) -> ApiResult<()> {
+    let path_only = path_and_query
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(path_and_query);
+    if path_only.contains('\\') || path_only.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f) {
+        return Err(ApiError::BadGateway(
+            "Blocked unsafe upstream redirect.".to_string(),
+        ));
+    }
+
+    let mut current = path_only.to_string();
+    for _ in 0..2 {
+        if current.split('/').any(|seg| seg == "..") {
+            return Err(ApiError::BadGateway(
+                "Blocked path-traversal upstream redirect.".to_string(),
+            ));
+        }
+        let Ok(decoded) = urlencoding::decode(&current) else {
+            return Err(ApiError::BadGateway(
+                "Blocked malformed upstream redirect.".to_string(),
+            ));
+        };
+        if decoded.contains('\\') || decoded.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f) {
+            return Err(ApiError::BadGateway(
+                "Blocked unsafe upstream redirect.".to_string(),
+            ));
+        }
+        if decoded.as_ref() == current {
+            break;
+        }
+        current = decoded.into_owned();
+    }
+    if current.split('/').any(|seg| seg == "..") {
+        return Err(ApiError::BadGateway(
+            "Blocked path-traversal upstream redirect.".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn rewrite_location(
     loc: &str,
     seerr_base: &str,
     seerr_public_url: Option<&str>,
@@ -1737,6 +1877,7 @@ fn rewrite_location(
 ) -> ApiResult<String> {
     let trimmed = loc.trim();
     if trimmed.starts_with('/') && !trimmed.starts_with("//") {
+        validate_redirect_path(trimmed)?;
         if trimmed == "/seerr-proxy" || trimmed.starts_with("/seerr-proxy/") {
             return Ok(trimmed.to_string());
         }
@@ -1758,6 +1899,13 @@ fn rewrite_location(
             .is_some_and(|b| same_origin(&parsed, &b));
 
         if same_as_base || same_as_public {
+            // Validate the raw pre-normalization path so `Url::parse` cannot silently
+            // collapse `/%2e%2e/api/hub/...` before traversal checks run.
+            if let Some(after_scheme) = trimmed.split_once("://").map(|(_, rest)| rest) {
+                if let Some(slash_idx) = after_scheme.find('/') {
+                    validate_redirect_path(&after_scheme[slash_idx..])?;
+                }
+            }
             let mut path_and_query = parsed.path().to_string();
             if let Some(q) = parsed.query() {
                 path_and_query.push('?');
@@ -1767,6 +1915,7 @@ fn rewrite_location(
                 path_and_query.push('#');
                 path_and_query.push_str(frag);
             }
+            validate_redirect_path(&path_and_query)?;
             if path_and_query == "/seerr-proxy" || path_and_query.starts_with("/seerr-proxy/") {
                 return Ok(path_and_query);
             }
@@ -1779,6 +1928,7 @@ fn rewrite_location(
     }
 
     if !is_passthrough && !trimmed.contains(':') {
+        validate_redirect_path(trimmed)?;
         return Ok(format!("/seerr-proxy/{}", trimmed.trim_start_matches('/')));
     }
 
@@ -1906,9 +2056,12 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_proxy_path_blocks_traversal_and_schemes() {
+    fn sanitize_proxy_path_blocks_traversal_dot_segments_and_schemes() {
         assert_eq!(sanitize_proxy_path("discover").unwrap(), "discover");
         assert_eq!(sanitize_proxy_path("/movie/123").unwrap(), "movie/123");
+        assert!(sanitize_proxy_path("./imageproxy/foo").is_err());
+        assert!(sanitize_proxy_path("a/./b").is_err());
+        assert!(sanitize_proxy_path("%2e/imageproxy/foo").is_err());
         assert!(sanitize_proxy_path("../etc/passwd").is_err());
         assert!(sanitize_proxy_path("%2e%2e/secret").is_err());
         assert!(sanitize_proxy_path("..%2fetc").is_err());
@@ -1917,6 +2070,38 @@ mod tests {
         assert!(sanitize_proxy_path("user@evil.com/foo").is_err());
         assert!(sanitize_proxy_path("a\\b").is_err());
         assert!(sanitize_proxy_path("a\0b").is_err());
+    }
+
+    #[test]
+    fn canonicalize_and_media_proxy_detection_handles_case_encoding_and_dots() {
+        assert!(is_media_proxy_path("/imageproxy/abc"));
+        assert!(is_media_proxy_path("/seerr-proxy/./imageproxy/abc"));
+        assert!(is_media_proxy_path("/seerr-proxy/ImageProxy/abc"));
+        assert!(is_media_proxy_path("/seerr-proxy/%69mageproxy/abc"));
+        assert!(is_media_proxy_path("/seerr-proxy/%2569mageproxy/abc"));
+        assert!(is_media_proxy_path("/seerr-proxy/AVATARPROXY/user1"));
+        assert!(is_media_proxy_path("/seerr-proxy/./%61vatarproxy/user1"));
+        assert!(!is_media_proxy_path("/seerr-proxy/discover"));
+        assert!(!is_media_proxy_path("/_next/static/chunk.js"));
+        assert!(canonicalize_proxy_path("/seerr-proxy/../../api/hub/me").is_err());
+    }
+
+    #[test]
+    fn rewrite_location_blocks_dotdot_escapes_onto_hub_api() {
+        let base = "http://127.0.0.1:5055";
+        assert_eq!(
+            rewrite_location("/discover?page=2", base, None, false).unwrap(),
+            "/seerr-proxy/discover?page=2"
+        );
+        assert!(rewrite_location("/../api/hub/auth/logout", base, None, false).is_err());
+        assert!(
+            rewrite_location("/seerr-proxy/../api/hub/auth/logout", base, None, false).is_err()
+        );
+        assert!(rewrite_location("/%2e%2e/api/hub/auth/logout", base, None, false).is_err());
+        assert!(rewrite_location("../api/hub/auth/logout", base, None, false).is_err());
+        assert!(
+            rewrite_location("http://127.0.0.1:5055/%2e%2e/api/hub/me", base, None, false).is_err()
+        );
     }
 
     #[test]

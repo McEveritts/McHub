@@ -218,18 +218,37 @@ pub struct SessionResponse {
     pub expires_at: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct LoginRequest {
     pub username: String,
     pub password: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+impl std::fmt::Debug for LoginRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoginRequest")
+            .field("username", &self.username)
+            .field("password", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 pub struct SeerrConnectRequest {
     pub username: String,
     pub password: String,
     #[serde(default)]
     pub auth_type: SeerrAuthType,
+}
+
+impl std::fmt::Debug for SeerrConnectRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SeerrConnectRequest")
+            .field("username", &self.username)
+            .field("password", &"[REDACTED]")
+            .field("auth_type", &self.auth_type)
+            .finish()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]

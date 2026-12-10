@@ -2,7 +2,7 @@ use crate::auth::{self, AuthUser};
 use crate::error::{ApiError, ApiResult};
 use crate::jellyfin;
 use crate::state::AppState;
-use axum::extract::{Path, Query, State};
+use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::HeaderMap;
 use axum::response::Response;
 use axum::routing::{get, post};
@@ -12,6 +12,7 @@ use mchub_models::{
     QuickConnectAuthorizeResponse, QuickConnectStatus, UpcomingDrop, MAX_SEARCH_QUERY_CHARS,
 };
 use serde::Deserialize;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 #[derive(Deserialize)]
@@ -125,13 +126,18 @@ async fn qc_status_handler(
 async fn qc_authorize_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    remote: Option<ConnectInfo<SocketAddr>>,
     auth: AuthUser,
     Json(req): Json<QuickConnectAuthorizeRequest>,
 ) -> ApiResult<Json<QuickConnectAuthorizeResponse>> {
-    auth::verify_csrf_origin(&state.config, &headers)?;
+    let peer = remote.map(|c| c.0);
+    auth::verify_csrf_origin_for_peer(&state.config, &headers, peer)?;
 
-    let rate_key = format!("qc:{}", auth.session.user.id);
-    if let Err(retry_secs) = state.login_limiter.check_and_record(&rate_key) {
+    let ip = auth::client_ip_key(&state.config, &headers, peer);
+    if let Err(retry_secs) = state
+        .quick_connect_limiter
+        .check_and_record(&ip, &auth.session.user.id)
+    {
         return Err(ApiError::TooManyRequests(format!(
             "Too many Quick Connect attempts. Wait {retry_secs}s and try again."
         )));
