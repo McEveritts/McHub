@@ -79,22 +79,25 @@ struct ThreadReplyDraft {
 }
 
 fn channel_icon(icon: &str) -> IconName {
-    match icon {
-        "tv" => IconName::Tv,
-        "film" => IconName::Film,
-        "radio" => IconName::Radio,
-        _ => IconName::Hash,
-    }
+    IconName::from_channel_icon_key(icon)
 }
 
-/// Human-readable, sentence-case channel name (never the raw `#slug`).
+/// Human-readable channel name (never the raw `#slug`), respecting admin renames.
 fn channel_label(slug: &str, name: &str) -> String {
-    match slug {
-        "tv" => "TV shows".to_string(),
-        "movies" => "Movies".to_string(),
-        "live-tv" => "Live TV".to_string(),
-        _ if !name.trim().is_empty() => name.trim().to_string(),
-        _ => slug.replace('-', " "),
+    let trimmed = name.trim();
+    if !trimmed.is_empty() {
+        if slug == "tv" && trimmed == "TV Shows" {
+            "TV shows".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    } else {
+        match slug {
+            "tv" => "TV shows".to_string(),
+            "movies" => "Movies".to_string(),
+            "live-tv" => "Live TV".to_string(),
+            _ => slug.replace('-', " "),
+        }
     }
 }
 
@@ -112,6 +115,8 @@ fn default_channel_list() -> Vec<ChannelSummary> {
             last_message_at: None,
             unread_count: 0,
             last_read_message_id: None,
+            archived_at: None,
+            created_by: None,
         })
         .collect()
 }
@@ -477,7 +482,10 @@ pub fn DiscussPage() -> impl IntoView {
     });
 
     let channels = RwSignal::new(default_channel_list());
+    let loaded_channel = RwSignal::new(None::<ChannelSummary>);
     let active_channel = RwSignal::new(initial_slug);
+    let opened_via_url_channel = RwSignal::new(url_channel.is_some());
+    let preserved_draft_once = RwSignal::new(None::<ChatComposerDraft>);
     let unread_divider = RwSignal::new(None::<(Option<String>, Option<String>)>);
     let pending_thread_open = RwSignal::new(initial_thread);
     let revealed_spoilers = RwSignal::new(HashSet::<String>::new());
@@ -668,8 +676,16 @@ pub fn DiscussPage() -> impl IntoView {
         spawn_local(async move {
             if let Ok(resp) = api_get::<ChannelsResponse>("/api/hub/chat/channels").await {
                 if !resp.channels.is_empty() {
+                    let cur = active_channel.try_get_untracked().unwrap_or_default();
+                    let cur_in_active = resp.channels.iter().any(|c| c.slug == cur);
+                    let first_slug = resp.channels[0].slug.clone();
                     channels.try_set(resp.channels);
                     sync_unread_chat_count();
+                    if !cur_in_active
+                        && !opened_via_url_channel.try_get_untracked().unwrap_or(false)
+                    {
+                        let _ = active_channel.try_set(first_slug);
+                    }
                 }
                 if ctx
                     .online_users
@@ -742,6 +758,8 @@ pub fn DiscussPage() -> impl IntoView {
                         unread_divider.try_set(None);
                     }
                     let newest_id = resp.messages.last().map(|m| m.id.clone());
+                    let channel_is_archived = resp.channel.is_archived();
+                    loaded_channel.try_set(Some(resp.channel.clone()));
                     channels.try_update(|list| {
                         if let Some(existing) =
                             list.iter_mut().find(|c| c.slug == resp.channel.slug)
@@ -761,7 +779,7 @@ pub fn DiscussPage() -> impl IntoView {
                         scroll_and_highlight(jump_id);
                     } else if scroll_to_end {
                         scroll_stream_bottom();
-                        if is_unfiltered {
+                        if is_unfiltered && !channel_is_archived {
                             mark_channel_read(slug, newest_id);
                         }
                     } else {
@@ -893,6 +911,13 @@ pub fn DiscussPage() -> impl IntoView {
     };
 
     let hydrate_main_draft = move |slug: &str| {
+        if let Some(preserved) = preserved_draft_once.get_untracked() {
+            preserved_draft_once.set(None);
+            keep_media_once.set(false);
+            main_draft_notice.set(None);
+            apply_main_draft(&preserved, false);
+            return;
+        }
         let preserve_media = keep_media_once.get_untracked();
         if preserve_media {
             keep_media_once.set(false);
@@ -1158,6 +1183,7 @@ pub fn DiscussPage() -> impl IntoView {
     Effect::new(move |_| {
         let _ = ctx.path.get();
         if let Some(ch) = query_param("channel").filter(|s| is_valid_channel_slug(s)) {
+            opened_via_url_channel.set(true);
             if active_channel.get_untracked() != ch {
                 active_channel.set(ch);
             }
@@ -1187,11 +1213,17 @@ pub fn DiscussPage() -> impl IntoView {
     // Watch pending draft from HomePage "Chat" buttons
     Effect::new(move |_| {
         if let Some(draft) = ctx.discuss_draft.get() {
-            let target = if is_valid_channel_slug(&draft.channel) {
-                draft.channel
-            } else {
-                "tv".to_string()
-            };
+            let target = channels.with_untracked(|list| {
+                if is_valid_channel_slug(&draft.channel)
+                    && list.iter().any(|c| c.slug == draft.channel)
+                {
+                    draft.channel.clone()
+                } else {
+                    list.first()
+                        .map(|c| c.slug.clone())
+                        .unwrap_or_else(|| "tv".to_string())
+                }
+            });
             keep_media_once.set(true);
             composer_media.set(Some(draft.media_ref));
             if active_channel.get_untracked() != target {
@@ -1235,7 +1267,11 @@ pub fn DiscussPage() -> impl IntoView {
             cache.day_labels.clear();
         });
 
+        let had_preserved = preserved_draft_once.get_untracked().is_some();
         hydrate_main_draft(&slug);
+        if had_preserved {
+            schedule_main_draft_push();
+        }
         ctx.send_ws(WsClientEvent::Subscribe {
             channel: slug.clone(),
         });
@@ -1500,6 +1536,67 @@ pub fn DiscussPage() -> impl IntoView {
                     }
                 });
                 sync_unread_chat_count();
+            }
+            WsServerEvent::ChannelsUpdated {
+                channels: updated_channels,
+            } => {
+                let cur_slug = active_channel.get_untracked();
+                let prev_list = channels.get_untracked();
+                let prev_cur = prev_list.iter().find(|c| c.slug == cur_slug).cloned();
+                let mut merged = updated_channels;
+                for ch in merged.iter_mut() {
+                    if let Some(prev) = prev_list.iter().find(|p| p.slug == ch.slug) {
+                        ch.unread_count = prev.unread_count;
+                        ch.last_read_message_id = prev.last_read_message_id.clone();
+                    }
+                }
+                let still_active = merged.iter().find(|c| c.slug == cur_slug).cloned();
+                let first_active = merged.first().cloned();
+                channels.set(merged);
+                sync_unread_chat_count();
+                fetch_channels();
+
+                if let Some(ref updated_cur) = still_active {
+                    loaded_channel.update(|opt| {
+                        if let Some(loaded) = opt.as_mut() {
+                            if loaded.slug == cur_slug {
+                                *loaded = updated_cur.clone();
+                            }
+                        }
+                    });
+                } else if let Some(prev_ch) = prev_cur {
+                    // The channel the user was actively viewing was just archived.
+                    // Move gracefully to the first active channel and preserve any unsent draft.
+                    if let Some(dest) = first_active {
+                        let unsent = ChatComposerDraft {
+                            body: composer_body.get_untracked(),
+                            thread_title: if show_thread_title.get_untracked() {
+                                composer_thread_title.get_untracked()
+                            } else {
+                                String::new()
+                            },
+                            media_ref: composer_media.get_untracked(),
+                        };
+                        let kept_draft = !unsent.is_empty();
+                        if kept_draft {
+                            preserved_draft_once.set(Some(unsent));
+                        }
+                        opened_via_url_channel.set(false);
+                        pending_thread_open.set(None);
+                        active_channel.set(dest.slug.clone());
+                        sync_discuss_workspace(dest.slug.clone(), None);
+                        let prev_label = channel_label(&prev_ch.slug, &prev_ch.name);
+                        let dest_label = channel_label(&dest.slug, &dest.name);
+                        let notice = if kept_draft {
+                            format!(
+                                "{prev_label} was archived. Switched to {dest_label} and kept your draft."
+                            )
+                        } else {
+                            format!("{prev_label} was archived. Switched to {dest_label}.")
+                        };
+                        ctx.show_toast("accent", notice);
+                    }
+                }
             }
             WsServerEvent::MessageDeleted {
                 id,
@@ -2036,24 +2133,41 @@ pub fn DiscussPage() -> impl IntoView {
         });
     };
 
+    let is_current_channel_archived = Memo::new(move |_| {
+        let slug = active_channel.get();
+        if channels.with(|list| list.iter().any(|c| c.slug == slug && !c.is_archived())) {
+            return false;
+        }
+        loaded_channel.with(|opt| {
+            opt.as_ref()
+                .is_some_and(|c| c.slug == slug && c.is_archived())
+        })
+    });
+
     let current_channel_info = move || {
         let slug = active_channel.get();
-        channels
-            .get()
-            .into_iter()
-            .find(|c| c.slug == slug)
-            .unwrap_or_else(|| ChannelSummary {
-                slug,
-                name: String::new(),
-                description: String::new(),
-                icon: "hash".to_string(),
-                sort_order: 0,
-                message_count: 0,
-                thread_count: 0,
-                last_message_at: None,
-                unread_count: 0,
-                last_read_message_id: None,
-            })
+        if let Some(found) = channels.get().into_iter().find(|c| c.slug == slug) {
+            return found;
+        }
+        if let Some(loaded) = loaded_channel.get() {
+            if loaded.slug == slug {
+                return loaded;
+            }
+        }
+        ChannelSummary {
+            slug,
+            name: String::new(),
+            description: String::new(),
+            icon: "hash".to_string(),
+            sort_order: 0,
+            message_count: 0,
+            thread_count: 0,
+            last_message_at: None,
+            unread_count: 0,
+            last_read_message_id: None,
+            archived_at: None,
+            created_by: None,
+        }
     };
     let current_channel_label = move || {
         let info = current_channel_info();
@@ -2221,6 +2335,9 @@ pub fn DiscussPage() -> impl IntoView {
     };
 
     let toggle_reaction = move |message_id: String, reaction_key: String| {
+        if is_current_channel_archived.get_untracked() {
+            return;
+        }
         reaction_picker_id.set(None);
         spawn_local(async move {
             let url = format!("/api/hub/chat/messages/{message_id}/reactions");
@@ -2523,71 +2640,76 @@ pub fn DiscussPage() -> impl IntoView {
                     let report_author_outer = report_author.clone();
                     let has_mod_actions =
                         report_author_outer.is_some() || mute_outer.is_some() || can_delete;
+                    let archived_now = is_current_channel_archived.get_untracked();
                     view! {
-                        <div class="mh-reaction-wrap">
-                            <button
-                                id=format!("msg-react-{react_id}")
-                                type="button"
-                                class="mh-card-action"
-                                aria-label="Add reaction"
-                                aria-haspopup="menu"
-                                aria-expanded=move || {
-                                    (reaction_picker_id.get().as_deref()
-                                        == Some(react_expanded.as_str()))
-                                        .to_string()
-                                }
-                                on:click=move |ev| open_reaction_picker(react_id.clone(), ev)
-                            >
-                                <Icon name=IconName::SmilePlus class="af-icon--sm" />
-                            </button>
-                            {move || {
-                                (reaction_picker_id.get().as_deref() == Some(react_check.as_str()))
-                                    .then(|| {
-                                        let picker_msg_id = react_check.clone();
-                                        let picker_dom_id = format!("msg-react-picker-{picker_msg_id}");
-                                        let cls = if reaction_picker_up.get() {
-                                            "mh-reaction-picker mh-reaction-picker--up"
-                                        } else {
-                                            "mh-reaction-picker"
-                                        };
-                                        view! {
-                                            <div
-                                                id=picker_dom_id
-                                                class=cls
-                                                role="menu"
-                                                aria-label="Quick reactions"
-                                                on:keydown=reaction_picker_keydown
-                                            >
-                                                {REACTION_CHOICES
-                                                    .iter()
-                                                    .map(|(key, emoji, label)| {
-                                                        let msg_id = picker_msg_id.clone();
-                                                        let rkey = (*key).to_string();
-                                                        view! {
-                                                            <button
-                                                                type="button"
-                                                                class="mh-reaction-choice"
-                                                                role="menuitem"
-                                                                aria-label=*label
-                                                                title=*label
-                                                                on:click=move |_| {
-                                                                    toggle_reaction(
-                                                                        msg_id.clone(),
-                                                                        rkey.clone(),
-                                                                    )
-                                                                }
-                                                            >
-                                                                {*emoji}
-                                                            </button>
-                                                        }
-                                                    })
-                                                    .collect_view()}
-                                            </div>
+                        {(!archived_now).then(|| {
+                            view! {
+                                <div class="mh-reaction-wrap">
+                                    <button
+                                        id=format!("msg-react-{react_id}")
+                                        type="button"
+                                        class="mh-card-action"
+                                        aria-label="Add reaction"
+                                        aria-haspopup="menu"
+                                        aria-expanded=move || {
+                                            (reaction_picker_id.get().as_deref()
+                                                == Some(react_expanded.as_str()))
+                                                .to_string()
                                         }
-                                    })
-                            }}
-                        </div>
-                        {show_reply.then(|| {
+                                        on:click=move |ev| open_reaction_picker(react_id.clone(), ev)
+                                    >
+                                        <Icon name=IconName::SmilePlus class="af-icon--sm" />
+                                    </button>
+                                    {move || {
+                                        (reaction_picker_id.get().as_deref() == Some(react_check.as_str()))
+                                            .then(|| {
+                                                let picker_msg_id = react_check.clone();
+                                                let picker_dom_id = format!("msg-react-picker-{picker_msg_id}");
+                                                let cls = if reaction_picker_up.get() {
+                                                    "mh-reaction-picker mh-reaction-picker--up"
+                                                } else {
+                                                    "mh-reaction-picker"
+                                                };
+                                                view! {
+                                                    <div
+                                                        id=picker_dom_id
+                                                        class=cls
+                                                        role="menu"
+                                                        aria-label="Quick reactions"
+                                                        on:keydown=reaction_picker_keydown
+                                                    >
+                                                        {REACTION_CHOICES
+                                                            .iter()
+                                                            .map(|(key, emoji, label)| {
+                                                                let msg_id = picker_msg_id.clone();
+                                                                let rkey = (*key).to_string();
+                                                                view! {
+                                                                    <button
+                                                                        type="button"
+                                                                        class="mh-reaction-choice"
+                                                                        role="menuitem"
+                                                                        aria-label=*label
+                                                                        title=*label
+                                                                        on:click=move |_| {
+                                                                            toggle_reaction(
+                                                                                msg_id.clone(),
+                                                                                rkey.clone(),
+                                                                            )
+                                                                        }
+                                                                    >
+                                                                        {*emoji}
+                                                                    </button>
+                                                                }
+                                                            })
+                                                            .collect_view()}
+                                                    </div>
+                                                }
+                                            })
+                                    }}
+                                </div>
+                            }
+                        })}
+                        {(show_reply && !archived_now).then(|| {
                             view! {
                                 <button
                                     type="button"
@@ -2665,7 +2787,7 @@ pub fn DiscussPage() -> impl IntoView {
                                                             <Icon name=IconName::Copy class="af-icon--sm" />
                                                             <span>"Copy text"</span>
                                                         </button>
-                                                        {can_edit.then(|| {
+                                                        {(can_edit && !archived_now).then(|| {
                                                             view! {
                                                                 <button
                                                                     type="button"
@@ -3014,6 +3136,7 @@ pub fn DiscussPage() -> impl IntoView {
                                             <button
                                                 type="button"
                                                 class=cls
+                                                disabled=move || is_current_channel_archived.get()
                                                 aria-pressed=r.viewer_reacted.to_string()
                                                 aria-label=format!("{label}: {}", r.count)
                                                 title=label
@@ -3129,7 +3252,7 @@ pub fn DiscussPage() -> impl IntoView {
                 <nav class="mh-chan-list" aria-label="Chat channels">
                     <For
                         each=move || channels.get()
-                        key=|ch| ch.slug.clone()
+                        key=|ch| (ch.slug.clone(), ch.name.clone(), ch.icon.clone(), ch.description.clone())
                         children=move |ch| {
                             let slug = ch.slug.clone();
                             let slug_active = slug.clone();
@@ -3153,6 +3276,7 @@ pub fn DiscussPage() -> impl IntoView {
                                     title=ch.description.clone()
                                     on:click=move |_| {
                                         rail_open.set(false);
+                                        opened_via_url_channel.set(false);
                                         pending_thread_open.set(None);
                                         if active_channel.get_untracked() != slug_click {
                                             active_channel.set(slug_click.clone());
@@ -3285,7 +3409,14 @@ pub fn DiscussPage() -> impl IntoView {
                             }}
                         </button>
                         <div class="mh-chat-head-copy">
-                            <h1 class="mh-chat-head-title">{current_channel_label}</h1>
+                            <div class="mh-chat-head-title-row">
+                                <h1 class="mh-chat-head-title">{current_channel_label}</h1>
+                                {move || {
+                                    is_current_channel_archived.get().then(|| {
+                                        view! { <Chip tone="neutral" xs=true>"Archived"</Chip> }
+                                    })
+                                }}
+                            </div>
                             <p class="mh-chat-head-desc">
                                 {move || current_channel_info().description}
                             </p>
@@ -3684,6 +3815,9 @@ pub fn DiscussPage() -> impl IntoView {
                         })
                     }}
                     {move || {
+                        if is_current_channel_archived.get() {
+                            return None;
+                        }
                         main_draft_notice.get().map(|(dev_label, pending_draft)| {
                             view! {
                                 <div class="mh-draft-sync-bar" role="status">
@@ -3713,6 +3847,20 @@ pub fn DiscussPage() -> impl IntoView {
                             }
                         })
                     }}
+                    <Show
+                        when=move || !is_current_channel_archived.get()
+                        fallback=move || {
+                            view! {
+                                <div class="mh-archived-banner" role="status">
+                                    <Icon name=IconName::Lock class="af-icon--sm" />
+                                    <div class="mh-archived-banner-copy">
+                                        <strong>"This channel was archived"</strong>
+                                        <span>"Past messages remain readable here, but posting, replying, and reactions are turned off."</span>
+                                    </div>
+                                </div>
+                            }
+                        }
+                    >
                     <div class="mh-composer">
                         {move || {
                             composer_media.get().map(|media| {
@@ -4044,6 +4192,7 @@ pub fn DiscussPage() -> impl IntoView {
                             </div>
                         </div>
                     </div>
+                    </Show>
                 </div>
             </div>
 
@@ -4255,6 +4404,20 @@ pub fn DiscussPage() -> impl IntoView {
                                         }
                                     })
                                 }}
+                                <Show
+                                    when=move || !is_current_channel_archived.get()
+                                    fallback=move || {
+                                        view! {
+                                            <div class="mh-archived-banner mh-archived-banner--compact" role="status">
+                                                <Icon name=IconName::Lock class="af-icon--sm" />
+                                                <div class="mh-archived-banner-copy">
+                                                    <strong>"This channel was archived"</strong>
+                                                    <span>"Replies are turned off for archived channels."</span>
+                                                </div>
+                                            </div>
+                                        }
+                                    }
+                                >
                                 <div class="mh-composer">
                                     <textarea
                                         id="discuss-thread-reply"
@@ -4312,6 +4475,7 @@ pub fn DiscussPage() -> impl IntoView {
                                         </div>
                                     </div>
                                 </div>
+                                </Show>
                             </div>
                         </aside>
                     }

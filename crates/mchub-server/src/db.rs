@@ -2,8 +2,8 @@ use crate::error::{ApiError, ApiResult};
 use anyhow::Context;
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use mchub_models::{
-    is_safe_device_id, is_valid_channel_slug, is_valid_draft_scope, AccountExport,
-    AccountExportChatMessage, AccountExportIssue, AccountExportIssueComment,
+    is_safe_device_id, is_valid_channel_slug, is_valid_draft_scope, slugify_channel_name,
+    AccountExport, AccountExportChatMessage, AccountExportIssue, AccountExportIssueComment,
     AccountExportIssueVote, AccountExportProfile, AccountExportReaction, AdminAuditEntry,
     AdminMessageReport, AlertOutboxHealth, Announcement, AnnouncementTone, AuthSessionInfo,
     ChannelSummary, ChatMessage, ConnectedDevice, CreateIssueRequest, DeviceFormFactor, HubCounts,
@@ -14,9 +14,9 @@ use mchub_models::{
     ReportResolveAction, ReportStatus, SyncedDraft, UpdateNotificationPrefsRequest,
     UpdateWorkspaceStateRequest, UpsertDraftRequest, UsageInsightsResponse, UserBan, UserMute,
     UserSummary, UserWorkspaceState, VoteResponse, DEFAULT_CHANNELS, DEFAULT_CHAT_PAGE_LIMIT,
-    DEFAULT_ISSUE_PAGE_LIMIT, MAX_ACTIVITY_SUMMARY_CHARS, MAX_CHAT_PAGE_LIMIT,
-    MAX_DEVICE_LABEL_CHARS, MAX_DRAFT_JSON_CHARS, MAX_ISSUE_PAGE_LIMIT, MAX_SEARCH_QUERY_CHARS,
-    MAX_SYNC_PATH_CHARS, REACTION_CHOICES,
+    DEFAULT_ISSUE_PAGE_LIMIT, MAX_ACTIVE_CHANNELS, MAX_ACTIVITY_SUMMARY_CHARS,
+    MAX_CHANNEL_SLUG_CHARS, MAX_CHAT_PAGE_LIMIT, MAX_DEVICE_LABEL_CHARS, MAX_DRAFT_JSON_CHARS,
+    MAX_ISSUE_PAGE_LIMIT, MAX_SEARCH_QUERY_CHARS, MAX_SYNC_PATH_CHARS, REACTION_CHOICES,
 };
 use r2d2::{CustomizeConnection, Pool, PooledConnection};
 use r2d2_sqlite::SqliteConnectionManager;
@@ -120,7 +120,7 @@ pub struct OpenReportBatch {
     pub open_report_count: usize,
 }
 
-pub const LATEST_SCHEMA_VERSION: i64 = 8;
+pub const LATEST_SCHEMA_VERSION: i64 = 9;
 pub const SYSTEM_BOT_USER_ID: &str = "system-mchub-bot";
 pub const FORMER_MEMBER_USER_ID: &str = "system-former-member";
 pub const FORMER_MEMBER_DISPLAY_NAME: &str = "Former member";
@@ -254,23 +254,26 @@ SELECT
        AND (r.thread_title IS NOT NULL
             OR EXISTS(SELECT 1 FROM chat_messages ch WHERE ch.parent_id = r.id))) AS thread_count,
     cs.last_message_at,
-    (SELECT COUNT(*) FROM chat_messages m
-     WHERE m.channel_slug = c.slug
-       AND m.parent_id IS NULL
-       AND m.user_id != ?1
-       AND (
-           rs.user_id IS NULL
-           OR m.created_at > rs.last_read_at
-           OR (
-               m.created_at = rs.last_read_at
-               AND (
-                   rs.last_read_message_id IS NULL
-                   OR m.rowid > COALESCE(rm.rowid, m.rowid)
-               )
-           )
-       )
-    ) AS unread_count,
-    rs.last_read_message_id
+    CASE WHEN c.archived_at IS NOT NULL THEN 0 ELSE (
+        SELECT COUNT(*) FROM chat_messages m
+        WHERE m.channel_slug = c.slug
+          AND m.parent_id IS NULL
+          AND m.user_id != ?1
+          AND (
+              rs.user_id IS NULL
+              OR m.created_at > rs.last_read_at
+              OR (
+                  m.created_at = rs.last_read_at
+                  AND (
+                      rs.last_read_message_id IS NULL
+                      OR m.rowid > COALESCE(rm.rowid, m.rowid)
+                  )
+              )
+          )
+    ) END AS unread_count,
+    rs.last_read_message_id,
+    c.archived_at,
+    c.created_by
 FROM channels c
 LEFT JOIN (
     SELECT
@@ -473,6 +476,11 @@ impl Db {
                 tx.execute_batch("PRAGMA user_version = 8;")
                     .context("Failed to set PRAGMA user_version = 8")?;
             }
+            if current_version < 9 {
+                apply_migration_channels(&tx)?;
+                tx.execute_batch("PRAGMA user_version = 9;")
+                    .context("Failed to set PRAGMA user_version = 9")?;
+            }
 
             tx.commit()
                 .context("Failed to commit schema migration transaction")?;
@@ -499,8 +507,8 @@ impl Db {
 
         for (slug, name, description, icon, sort_order) in DEFAULT_CHANNELS {
             conn.execute(
-                "INSERT OR IGNORE INTO channels (slug, name, description, icon, sort_order)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                "INSERT OR IGNORE INTO channels (slug, name, description, icon, sort_order, archived_at, created_by)
+                 VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL)",
                 params![slug, name, description, icon, sort_order],
             )
             .context("Failed to seed default channel")?;
@@ -1552,9 +1560,40 @@ impl Db {
                    AND r.parent_id IS NULL
                    AND (r.thread_title IS NOT NULL
                         OR EXISTS(SELECT 1 FROM chat_messages ch WHERE ch.parent_id = r.id))) AS thread_count,
-                (SELECT MAX(m.created_at) FROM chat_messages m WHERE m.channel_slug = c.slug) AS last_message_at
+                (SELECT MAX(m.created_at) FROM chat_messages m WHERE m.channel_slug = c.slug) AS last_message_at,
+                c.archived_at,
+                c.created_by
              FROM channels c
+             WHERE c.archived_at IS NULL
              ORDER BY c.sort_order ASC, c.slug ASC",
+        )?;
+
+        let rows = stmt
+            .query_map([], map_channel_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn list_all_channels(&self) -> ApiResult<Vec<ChannelSummary>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT
+                c.slug,
+                c.name,
+                c.description,
+                c.icon,
+                c.sort_order,
+                (SELECT COUNT(*) FROM chat_messages m WHERE m.channel_slug = c.slug) AS message_count,
+                (SELECT COUNT(*) FROM chat_messages r
+                 WHERE r.channel_slug = c.slug
+                   AND r.parent_id IS NULL
+                   AND (r.thread_title IS NOT NULL
+                        OR EXISTS(SELECT 1 FROM chat_messages ch WHERE ch.parent_id = r.id))) AS thread_count,
+                (SELECT MAX(m.created_at) FROM chat_messages m WHERE m.channel_slug = c.slug) AS last_message_at,
+                c.archived_at,
+                c.created_by
+             FROM channels c
+             ORDER BY (c.archived_at IS NOT NULL) ASC, c.sort_order ASC, c.slug ASC",
         )?;
 
         let rows = stmt
@@ -1578,7 +1617,9 @@ impl Db {
                    AND r.parent_id IS NULL
                    AND (r.thread_title IS NOT NULL
                         OR EXISTS(SELECT 1 FROM chat_messages ch WHERE ch.parent_id = r.id))) AS thread_count,
-                (SELECT MAX(m.created_at) FROM chat_messages m WHERE m.channel_slug = c.slug) AS last_message_at
+                (SELECT MAX(m.created_at) FROM chat_messages m WHERE m.channel_slug = c.slug) AS last_message_at,
+                c.archived_at,
+                c.created_by
              FROM channels c
              WHERE c.slug = ?1",
             params![slug],
@@ -1590,7 +1631,9 @@ impl Db {
 
     pub fn list_channels_for_user(&self, viewer_id: &str) -> ApiResult<Vec<ChannelSummary>> {
         let conn = self.conn()?;
-        let sql = format!("{CHANNEL_USER_SELECT} ORDER BY c.sort_order ASC, c.slug ASC");
+        let sql = format!(
+            "{CHANNEL_USER_SELECT} WHERE c.archived_at IS NULL ORDER BY c.sort_order ASC, c.slug ASC"
+        );
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt
             .query_map(params![viewer_id], map_channel_user_row)?
@@ -1608,6 +1651,243 @@ impl Db {
         conn.query_row(&sql, params![viewer_id, slug], map_channel_user_row)
             .optional()
             .map_err(ApiError::from)
+    }
+
+    pub fn create_channel(
+        &self,
+        name: &str,
+        description: &str,
+        icon: &str,
+        created_by: &str,
+    ) -> ApiResult<ChannelSummary> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+
+        let active_count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM channels WHERE archived_at IS NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        if active_count >= MAX_ACTIVE_CHANNELS as i64 {
+            return Err(ApiError::Conflict(format!(
+                "You can have at most {MAX_ACTIVE_CHANNELS} active channels. Archive one before creating another."
+            )));
+        }
+
+        let base = slugify_channel_name(name);
+        let mut candidate = base.clone();
+        let mut suffix: u32 = 2;
+        loop {
+            let exists: bool = tx
+                .query_row(
+                    "SELECT 1 FROM channels WHERE slug = ?1",
+                    params![candidate],
+                    |_| Ok(true),
+                )
+                .optional()?
+                .unwrap_or(false);
+            if !exists {
+                break;
+            }
+            let suffix_str = format!("-{suffix}");
+            let max_prefix = MAX_CHANNEL_SLUG_CHARS.saturating_sub(suffix_str.len());
+            let mut prefix: String = base.chars().take(max_prefix).collect();
+            while prefix.ends_with('-') {
+                prefix.pop();
+            }
+            if prefix.is_empty() {
+                prefix = "channel".to_string();
+            }
+            candidate = format!("{prefix}{suffix_str}");
+            suffix = suffix.saturating_add(1);
+        }
+
+        let next_order: i32 = tx.query_row(
+            "SELECT COALESCE(MAX(sort_order), 0) + 1 FROM channels WHERE archived_at IS NULL",
+            [],
+            |r| r.get(0),
+        )?;
+
+        tx.execute(
+            "INSERT INTO channels (slug, name, description, icon, sort_order, archived_at, created_by)
+             VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6)",
+            params![candidate, name, description, icon, next_order, created_by],
+        )?;
+
+        tx.commit()?;
+        drop(conn);
+
+        self.get_channel(&candidate)?
+            .ok_or_else(|| ApiError::Internal("Created channel could not be loaded".into()))
+    }
+
+    pub fn update_channel(
+        &self,
+        slug: &str,
+        name: Option<&str>,
+        description: Option<&str>,
+        icon: Option<&str>,
+        archived: Option<bool>,
+    ) -> ApiResult<(ChannelSummary, Option<bool>)> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+
+        let existing: Option<(String, String, String, i32, Option<String>)> = tx
+            .query_row(
+                "SELECT name, description, icon, sort_order, archived_at
+                 FROM channels WHERE slug = ?1",
+                params![slug],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+        let Some((cur_name, cur_desc, cur_icon, mut sort_order, mut archived_at)) = existing else {
+            return Err(ApiError::NotFound(format!("Channel '{slug}' not found")));
+        };
+
+        let next_name = name.unwrap_or(&cur_name);
+        let next_desc = description.unwrap_or(&cur_desc);
+        let next_icon = icon.unwrap_or(&cur_icon);
+        let mut archive_transition: Option<bool> = None;
+
+        if let Some(want_archived) = archived {
+            if want_archived && archived_at.is_none() {
+                let active_count: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM channels WHERE archived_at IS NULL",
+                    [],
+                    |r| r.get(0),
+                )?;
+                if active_count <= 1 {
+                    return Err(ApiError::Conflict(
+                        "You cannot archive the last active channel.".into(),
+                    ));
+                }
+                archived_at = Some(now_iso());
+                archive_transition = Some(true);
+            } else if !want_archived && archived_at.is_some() {
+                let active_count: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM channels WHERE archived_at IS NULL",
+                    [],
+                    |r| r.get(0),
+                )?;
+                if active_count >= MAX_ACTIVE_CHANNELS as i64 {
+                    return Err(ApiError::Conflict(format!(
+                        "You can have at most {MAX_ACTIVE_CHANNELS} active channels. Archive another before restoring this one."
+                    )));
+                }
+                sort_order = tx.query_row(
+                    "SELECT COALESCE(MAX(sort_order), 0) + 1 FROM channels WHERE archived_at IS NULL",
+                    [],
+                    |r| r.get(0),
+                )?;
+                archived_at = None;
+                archive_transition = Some(false);
+            }
+        }
+
+        tx.execute(
+            "UPDATE channels
+             SET name = ?1, description = ?2, icon = ?3, sort_order = ?4, archived_at = ?5
+             WHERE slug = ?6",
+            params![
+                next_name,
+                next_desc,
+                next_icon,
+                sort_order,
+                archived_at,
+                slug
+            ],
+        )?;
+
+        tx.commit()?;
+        drop(conn);
+
+        let updated = self
+            .get_channel(slug)?
+            .ok_or_else(|| ApiError::Internal("Updated channel could not be loaded".into()))?;
+        Ok((updated, archive_transition))
+    }
+
+    pub fn reorder_channels(&self, slugs: &[String]) -> ApiResult<Vec<ChannelSummary>> {
+        if slugs.is_empty() {
+            return Err(ApiError::BadRequest(
+                "Channel order list cannot be empty.".into(),
+            ));
+        }
+
+        let mut seen = std::collections::HashSet::with_capacity(slugs.len());
+        for slug in slugs {
+            let trimmed = slug.trim();
+            if trimmed.is_empty() || !is_valid_channel_slug(trimmed) {
+                return Err(ApiError::BadRequest(format!(
+                    "Invalid channel slug '{slug}'."
+                )));
+            }
+            if !seen.insert(trimmed.to_string()) {
+                return Err(ApiError::BadRequest(format!(
+                    "Duplicate channel slug '{trimmed}' in reorder list."
+                )));
+            }
+        }
+
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+
+        let existing: Vec<(String, bool)> = {
+            let mut stmt = tx.prepare(
+                "SELECT slug, archived_at IS NOT NULL
+                 FROM channels
+                 ORDER BY (archived_at IS NOT NULL) ASC, sort_order ASC, slug ASC",
+            )?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+
+        let known: HashMap<&str, bool> = existing
+            .iter()
+            .map(|(s, archived)| (s.as_str(), *archived))
+            .collect();
+
+        for slug in slugs {
+            let trimmed = slug.trim();
+            if !known.contains_key(trimmed) {
+                return Err(ApiError::BadRequest(format!(
+                    "Unknown channel slug '{trimmed}'."
+                )));
+            }
+        }
+
+        for (slug, is_archived) in &existing {
+            if !*is_archived && !seen.contains(slug.as_str()) {
+                return Err(ApiError::BadRequest(
+                    "Reorder list must include all active channels.".into(),
+                ));
+            }
+        }
+
+        let mut order: i32 = 1;
+        for slug in slugs {
+            tx.execute(
+                "UPDATE channels SET sort_order = ?1 WHERE slug = ?2",
+                params![order, slug.trim()],
+            )?;
+            order += 1;
+        }
+        for (slug, _) in &existing {
+            if !seen.contains(slug.as_str()) {
+                tx.execute(
+                    "UPDATE channels SET sort_order = ?1 WHERE slug = ?2",
+                    params![order, slug],
+                )?;
+                order += 1;
+            }
+        }
+
+        tx.commit()?;
+        drop(conn);
+
+        self.list_all_channels()
     }
 
     pub fn get_channel_read_state(
@@ -1635,6 +1915,25 @@ impl Db {
     ) -> ApiResult<MarkChannelReadResponse> {
         let mut conn = self.conn()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+
+        let chan_archived: Option<Option<String>> = tx
+            .query_row(
+                "SELECT archived_at FROM channels WHERE slug = ?1",
+                params![slug],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(archived_at) = chan_archived else {
+            return Err(ApiError::NotFound(format!("Unknown channel '{slug}'")));
+        };
+        if archived_at.is_some() {
+            return Ok(MarkChannelReadResponse {
+                channel_slug: slug.to_string(),
+                last_read_message_id: None,
+                last_read_at: now_iso(),
+                unread_count: 0,
+            });
+        }
 
         let (target_msg_id, target_ts, target_rowid): (Option<String>, String, i64) =
             if let Some(mid) = message_id.map(str::trim).filter(|s| !s.is_empty()) {
@@ -1903,6 +2202,25 @@ impl Db {
     ) -> ApiResult<ChatMessage> {
         let mut conn = self.conn()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+
+        let chan_archived: Option<Option<String>> = tx
+            .query_row(
+                "SELECT archived_at FROM channels WHERE slug = ?1",
+                params![channel_slug],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(archived_at) = chan_archived else {
+            return Err(ApiError::NotFound(format!(
+                "Unknown channel '{channel_slug}'"
+            )));
+        };
+        if archived_at.is_some() {
+            return Err(ApiError::Conflict(
+                "This channel is archived and read-only.".into(),
+            ));
+        }
+
         let id = uuid::Uuid::new_v4().to_string();
         let mut now_dt = Utc::now();
         if parent_id.is_none() {
@@ -1968,6 +2286,24 @@ impl Db {
 
     pub fn edit_message(&self, id: &str, body: &str) -> ApiResult<Option<ChatMessage>> {
         let conn = self.conn()?;
+        let archived: Option<Option<String>> = conn
+            .query_row(
+                "SELECT c.archived_at
+                 FROM chat_messages m
+                 JOIN channels c ON c.slug = m.channel_slug
+                 WHERE m.id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(archived_at) = archived else {
+            return Ok(None);
+        };
+        if archived_at.is_some() {
+            return Err(ApiError::Conflict(
+                "Cannot edit messages in an archived channel.".into(),
+            ));
+        }
         let now = now_iso();
         let changed = conn.execute(
             "UPDATE chat_messages SET body = ?1, edited_at = ?2 WHERE id = ?3",
@@ -2027,16 +2363,24 @@ impl Db {
         let mut conn = self.conn()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
-        let meta: Option<(String, Option<String>)> = tx
+        let meta: Option<(String, Option<String>, Option<String>)> = tx
             .query_row(
-                "SELECT channel_slug, parent_id FROM chat_messages WHERE id = ?1",
+                "SELECT m.channel_slug, m.parent_id, c.archived_at
+                 FROM chat_messages m
+                 JOIN channels c ON c.slug = m.channel_slug
+                 WHERE m.id = ?1",
                 params![message_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-        let Some((channel_slug, parent_id)) = meta else {
+        let Some((channel_slug, parent_id, archived_at)) = meta else {
             return Err(ApiError::NotFound("Message not found.".into()));
         };
+        if archived_at.is_some() {
+            return Err(ApiError::Conflict(
+                "Cannot react to messages in an archived channel.".into(),
+            ));
+        }
 
         let exists: bool = tx
             .query_row(
@@ -5032,7 +5376,17 @@ impl Db {
         if let Some(ref ch) = patch.discuss_channel {
             let trimmed = ch.trim();
             if is_valid_channel_slug(trimmed) {
-                state.discuss_channel = trimmed.to_string();
+                let exists: bool = tx
+                    .query_row(
+                        "SELECT 1 FROM channels WHERE slug = ?1",
+                        params![trimmed],
+                        |_| Ok(true),
+                    )
+                    .optional()?
+                    .unwrap_or(false);
+                if exists {
+                    state.discuss_channel = trimmed.to_string();
+                }
             }
         }
         if let Some(ref thread_opt) = patch.discuss_thread_id {
@@ -5975,7 +6329,7 @@ fn apply_migration_ops(conn: &Connection) -> anyhow::Result<()> {
             WHERE status = 'failed';
         ",
     )
-    .context("Failed to create alert_outbox table in migration v6 (ops)")?;
+    .context("Failed to create alert_outbox table in migration v8 (ops)")?;
 
     // Migrate any pending legacy vote-threshold alert retries onto alert_outbox
     // when the `issues` table exists with the v3 `alert_vote_pending` column.
@@ -6106,6 +6460,32 @@ fn map_alert_outbox_row(row: &Row<'_>) -> rusqlite::Result<AlertOutboxRow> {
         created_at: row.get(9)?,
         delivered_at: row.get(10)?,
     })
+}
+
+fn apply_migration_channels(conn: &Connection) -> anyhow::Result<()> {
+    ensure_column(conn, "channels", "icon", "TEXT NOT NULL DEFAULT ''")?;
+    ensure_column(conn, "channels", "sort_order", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column(conn, "channels", "archived_at", "TEXT")?;
+    ensure_column(conn, "channels", "created_by", "TEXT")?;
+
+    for (slug, _name, _description, icon, sort_order) in DEFAULT_CHANNELS {
+        conn.execute(
+            "UPDATE channels
+             SET sort_order = CASE WHEN sort_order <= 0 THEN ?1 ELSE sort_order END,
+                 icon = CASE WHEN TRIM(COALESCE(icon, '')) = '' THEN ?2 ELSE icon END
+             WHERE slug = ?3",
+            params![sort_order, icon, slug],
+        )
+        .context("Failed to backfill seeded channel metadata in migration v9")?;
+    }
+
+    conn.execute_batch(
+        "UPDATE channels SET icon = 'hash' WHERE TRIM(COALESCE(icon, '')) = '';
+         CREATE INDEX IF NOT EXISTS idx_channels_active_order
+             ON channels(archived_at, sort_order, slug);",
+    )
+    .context("Failed to finalize channels backfill and index in migration v9")?;
+    Ok(())
 }
 
 fn ensure_column(
@@ -6289,6 +6669,8 @@ fn map_channel_row(row: &Row<'_>) -> rusqlite::Result<ChannelSummary> {
         last_message_at: row.get(7)?,
         unread_count: 0,
         last_read_message_id: None,
+        archived_at: row.get(8)?,
+        created_by: row.get(9)?,
     })
 }
 
@@ -6304,6 +6686,8 @@ fn map_channel_user_row(row: &Row<'_>) -> rusqlite::Result<ChannelSummary> {
         last_message_at: row.get(7)?,
         unread_count: row.get(8)?,
         last_read_message_id: row.get(9)?,
+        archived_at: row.get(10)?,
+        created_by: row.get(11)?,
     })
 }
 

@@ -301,7 +301,7 @@ fn migration_v4_to_v5_upgrades_cleanly_and_backfills_last_seen_at() {
         .expect("seed v4 schema");
     }
 
-    let db = Db::open(&db_path).expect("open and migrate v4 -> v5");
+    let db = Db::open(&db_path).expect("open and migrate v4 -> latest");
     assert_eq!(
         db.schema_version().expect("schema version"),
         LATEST_SCHEMA_VERSION
