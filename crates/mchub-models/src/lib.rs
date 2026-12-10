@@ -1519,6 +1519,8 @@ pub struct IssueDetailResponse {
     pub jellyfin_admin_url: Option<String>,
     #[serde(default)]
     pub can_refresh_metadata: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merged_into_summary: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1981,6 +1983,16 @@ pub struct BackupStatusResponse {
     pub backups: Vec<BackupFileInfo>,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AlertOutboxHealth {
+    pub pending_count: i64,
+    pub failed_last_24h: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error_at: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct OpsStatusResponse {
     pub alert_channels: Vec<String>,
@@ -1994,6 +2006,8 @@ pub struct OpsStatusResponse {
     pub backup_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_backup_at: Option<String>,
+    #[serde(default)]
+    pub alert_outbox: AlertOutboxHealth,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -2002,6 +2016,12 @@ pub struct AlertTestResponse {
     pub succeeded: usize,
     pub channels: Vec<String>,
     pub errors: Vec<String>,
+    #[serde(default)]
+    pub queued: usize,
+    #[serde(default)]
+    pub pending: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outbox_ids: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -2319,6 +2339,7 @@ mod tests {
                 "https://jf.example.com/web/index.html#!/details?id=item123".to_string(),
             ),
             can_refresh_metadata: true,
+            merged_into_summary: None,
         };
 
         assert!(detail.issue.has_playback_snapshot);

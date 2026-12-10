@@ -371,6 +371,7 @@ pub fn IssuesPage() -> impl IntoView {
     let merge_target_id = RwSignal::new(String::new());
     let merge_note = RwSignal::new(String::new());
     let merge_busy = RwSignal::new(false);
+    let unmerge_busy = RwSignal::new(false);
     let refresh_busy = RwSignal::new(false);
     let screenshot_busy = RwSignal::new(false);
     let confirm_remove_screenshot = RwSignal::new(false);
@@ -730,6 +731,7 @@ pub fn IssuesPage() -> impl IntoView {
             || delete_busy.get_untracked()
             || comment_submitting.get_untracked()
             || merge_busy.get_untracked()
+            || unmerge_busy.get_untracked()
     };
 
     let close_detail_inner = move |sync_ws: bool| {
@@ -1174,7 +1176,6 @@ pub fn IssuesPage() -> impl IntoView {
                             .is_some_and(|d| d.issue.id == source.id && d.issue.viewer_voted)
                     });
                 }
-                let mut target_needs_vote_sync = false;
                 issues.try_update(|list| {
                     if let Some(existing) = list.iter_mut().find(|i| i.id == source.id) {
                         let voted = existing.viewer_voted;
@@ -1185,9 +1186,6 @@ pub fn IssuesPage() -> impl IntoView {
                         let voted = existing.viewer_voted || viewer_had_source_vote;
                         *existing = target.clone();
                         existing.viewer_voted = voted;
-                        if !voted {
-                            target_needs_vote_sync = true;
-                        }
                     }
                 });
                 detail_data.try_update(|opt| {
@@ -1196,43 +1194,36 @@ pub fn IssuesPage() -> impl IntoView {
                             let voted = d.issue.viewer_voted;
                             d.issue = source.clone();
                             d.issue.viewer_voted = voted;
+                            d.merged_into_summary = Some(target.summary.clone());
                         } else if d.issue.id == target.id {
                             let voted = d.issue.viewer_voted || viewer_had_source_vote;
                             d.issue = target.clone();
                             d.issue.viewer_voted = voted;
-                            if !voted {
-                                target_needs_vote_sync = true;
-                            }
                         }
                     }
                 });
-                // Reconcile authoritative `viewer_voted` for the canonical ticket in case the
-                // viewer voted on `source` while `source` was filtered out of the local list.
-                if target_needs_vote_sync {
-                    let tid = target.id.clone();
-                    spawn_local(async move {
-                        if let Ok(resp) =
-                            api_get::<IssueDetailResponse>(&format!("/api/hub/issues/{tid}")).await
-                        {
-                            let voted = resp.issue.viewer_voted;
-                            let vcount = resp.issue.vote_count;
-                            issues.try_update(|list| {
-                                if let Some(item) = list.iter_mut().find(|i| i.id == tid) {
-                                    item.viewer_voted = voted;
-                                    item.vote_count = vcount;
+                // Always refetch the canonical target issue on `IssueMerged` so vote state,
+                // comment history, and summary stay authoritative.
+                let tid = target.id.clone();
+                spawn_local(async move {
+                    if let Ok(resp) =
+                        api_get::<IssueDetailResponse>(&format!("/api/hub/issues/{tid}")).await
+                    {
+                        let fresh_issue = resp.issue.clone();
+                        issues.try_update(|list| {
+                            if let Some(item) = list.iter_mut().find(|i| i.id == tid) {
+                                *item = fresh_issue.clone();
+                            }
+                        });
+                        detail_data.try_update(|opt| {
+                            if let Some(d) = opt {
+                                if d.issue.id == tid {
+                                    *d = resp;
                                 }
-                            });
-                            detail_data.try_update(|opt| {
-                                if let Some(d) = opt {
-                                    if d.issue.id == tid {
-                                        d.issue.viewer_voted = voted;
-                                        d.issue.vote_count = vcount;
-                                    }
-                                }
-                            });
-                        }
-                    });
-                }
+                            }
+                        });
+                    }
+                });
             }
             WsServerEvent::WorkspaceStateSynced {
                 state,
@@ -1903,6 +1894,31 @@ pub fn IssuesPage() -> impl IntoView {
                         ),
                     );
                     open_detail(resp.target.id);
+                }
+                Err(err) => ctx.show_toast("bad", err.message),
+            }
+        });
+    };
+
+    let submit_unmerge = move |source_id: String| {
+        if unmerge_busy.get_untracked() {
+            return;
+        }
+        unmerge_busy.set(true);
+        spawn_local(async move {
+            let url = format!("/api/hub/issues/{source_id}/unmerge");
+            let res = api_post_empty::<IssueSummary>(&url).await;
+            let _ = unmerge_busy.try_set(false);
+            match res {
+                Ok(reopened) => {
+                    issues.try_update(|list| {
+                        if let Some(item) = list.iter_mut().find(|i| i.id == reopened.id) {
+                            *item = reopened.clone();
+                        }
+                    });
+                    fetch_issues(false);
+                    open_detail(reopened.id);
+                    ctx.show_toast("ok", "Report unmerged and reopened.");
                 }
                 Err(err) => ctx.show_toast("bad", err.message),
             }
@@ -3518,10 +3534,13 @@ pub fn IssuesPage() -> impl IntoView {
                                         let refresh_issue_id = issue.id.clone();
                                         let merge_source_id = issue.id.clone();
                                         let merge_filter_id = issue.id.clone();
+                                        let unmerge_source_id = issue.id.clone();
                                         let playback_snapshot = detail.playback_snapshot;
                                         let jellyfin_admin_url = detail.jellyfin_admin_url;
                                         let can_refresh_metadata = detail.can_refresh_metadata;
                                         let merged_into_id = issue.merged_into_id.clone();
+                                        let is_merged = merged_into_id.is_some();
+                                        let merged_into_summary = detail.merged_into_summary.clone();
                                         let has_screenshot = issue.has_screenshot;
                                         let screenshot_url = format!(
                                             "/api/hub/issues/{}/screenshot?v={}",
@@ -3574,21 +3593,60 @@ pub fn IssuesPage() -> impl IntoView {
                                                 </div>
 
                                                 {merged_into_id.clone().map(|target_id| {
+                                                    let short_id: String = if target_id.len() <= 14 {
+                                                        target_id.clone()
+                                                    } else {
+                                                        target_id.chars().take(8).collect()
+                                                    };
+                                                    let target_title = merged_into_summary
+                                                        .clone()
+                                                        .or_else(|| {
+                                                            issues.with_untracked(|list| {
+                                                                list.iter()
+                                                                    .find(|i| i.id == target_id)
+                                                                    .map(|i| i.summary.clone())
+                                                            })
+                                                        })
+                                                        .unwrap_or_else(|| "Main report".to_string());
+                                                    let banner_title = format!("Merged into #{short_id} — {target_title}");
+                                                    let target_href = format!("/issues?id={}", encode_uri_component(&target_id));
+                                                    let target_click_id = target_id.clone();
+                                                    let unmerge_id = unmerge_source_id.clone();
                                                     view! {
                                                         <div class="mh-merge-callout">
                                                             <Callout
                                                                 tone="info"
-                                                                title="Merged duplicate"
-                                                                body="This report was folded into the main report so votes and updates stay in one place."
+                                                                title=banner_title
+                                                                body="This duplicate report is closed. Votes redirect to the main report, and status, comments, and screenshots are locked."
                                                             />
-                                                            <button
-                                                                type="button"
-                                                                class="af-v2-btn af-v2-btn--sm"
-                                                                on:click=move |_| open_detail(target_id.clone())
-                                                            >
-                                                                <Icon name=IconName::GitMerge class="af-icon--sm" />
-                                                                <span>"Open main report"</span>
-                                                            </button>
+                                                            <div class="mh-merge-actions">
+                                                                <a
+                                                                    href=target_href
+                                                                    class="af-v2-btn af-v2-btn--sm"
+                                                                    on:click=move |ev| {
+                                                                        ev.prevent_default();
+                                                                        open_detail(target_click_id.clone());
+                                                                    }
+                                                                >
+                                                                    <Icon name=IconName::GitMerge class="af-icon--sm" />
+                                                                    <span>"Open main report"</span>
+                                                                </a>
+                                                                {is_admin.then(|| {
+                                                                    let uid = unmerge_id.clone();
+                                                                    view! {
+                                                                        <button
+                                                                            id="issue-unmerge-btn"
+                                                                            type="button"
+                                                                            class="af-v2-btn af-v2-btn--sm"
+                                                                            disabled=move || unmerge_busy.get()
+                                                                            on:click=move |_| submit_unmerge(uid.clone())
+                                                                        >
+                                                                            <Icon name=IconName::Unlink class="af-icon--sm" />
+                                                                            <span>{move || if unmerge_busy.get() { "Unmerging..." } else { "Unmerge" }}</span>
+                                                                        </button>
+                                                                    }
+                                                                })}
+                                                            </div>
                                                         </div>
                                                     }
                                                 })}
@@ -3611,7 +3669,7 @@ pub fn IssuesPage() -> impl IntoView {
                                                     </button>
                                                 </div>
 
-                                                {is_admin.then(|| {
+                                                {(is_admin && !is_merged).then(|| {
                                                     let qid = quick_triage_issue_id.clone();
                                                     view! {
                                                         <div class="mh-quick-triage" aria-label="Quick status update">
@@ -3725,7 +3783,7 @@ pub fn IssuesPage() -> impl IntoView {
                                                 })}
 
                                                 {has_screenshot.then(|| {
-                                                    let can_remove_shot = is_admin || is_reporter;
+                                                    let can_remove_shot = !is_merged && (is_admin || is_reporter);
                                                     let full_url = screenshot_url.clone();
                                                     let img_url = screenshot_url.clone();
                                                     let rm_id = del_screenshot_id.clone();
@@ -3897,128 +3955,139 @@ pub fn IssuesPage() -> impl IntoView {
                                                     view! {
                                                         <>
                                                             {diag_card}
-                                                            <div id=TRIAGE_BOX_ID class="mh-triage-box">
-                                                                <div class="mh-triage-head">
-                                                                    <h4 class="mh-form-step-title">"Update status & note"</h4>
-                                                                    <div class="af-v2-toolbar-group">
-                                                                        {jellyfin_admin_url.clone().map(|url| {
-                                                                            view! {
-                                                                                <a
-                                                                                    href=url
-                                                                                    target="_blank"
-                                                                                    rel="noopener noreferrer"
-                                                                                    class="af-v2-btn af-v2-btn--xs"
-                                                                                >
-                                                                                    <Icon name=IconName::ExternalLink class="af-icon--sm" />
-                                                                                    <span>"Open in Jellyfin"</span>
-                                                                                </a>
-                                                                            }
-                                                                        })}
-                                                                        {can_refresh_metadata.then(|| {
-                                                                            let rid = refresh_issue_id.clone();
-                                                                            view! {
-                                                                                <button
-                                                                                    type="button"
-                                                                                    class="af-v2-btn af-v2-btn--xs"
-                                                                                    disabled=move || refresh_busy.get()
-                                                                                    on:click=move |_| trigger_metadata_refresh(rid.clone())
-                                                                                >
-                                                                                    <Icon name=IconName::RefreshCw class="af-icon--sm" />
-                                                                                    <span>{move || if refresh_busy.get() { "Refreshing..." } else { "Refresh metadata" }}</span>
-                                                                                </button>
-                                                                            }
-                                                                        })}
+                                                            {if is_merged {
+                                                                view! {
+                                                                    <div id=TRIAGE_BOX_ID class="mh-triage-box">
+                                                                        <div class="mh-triage-head">
+                                                                            <h4 class="mh-form-step-title">"Duplicate locked"</h4>
+                                                                            {delete_controls(del_issue_id.clone())}
+                                                                        </div>
+                                                                        <p class="af-v2-hint">
+                                                                            "Unmerge this report above if you need to reopen it or edit its status."
+                                                                        </p>
                                                                     </div>
-                                                                </div>
-                                                                <div class="af-v2-field-row">
-                                                                    <div class="af-v2-field">
-                                                                        <label class="af-v2-label" for="triage-status">"Status"</label>
-                                                                        <select
-                                                                            id="triage-status"
-                                                                            class="af-v2-select"
-                                                                            prop:value=move || triage_status.get().as_str()
-                                                                            on:change=move |ev| {
-                                                                                if let Some(st) = IssueStatus::parse(&event_target_value(&ev)) {
-                                                                                    triage_status.set(st);
-                                                                                }
-                                                                            }
-                                                                        >
-                                                                            {IssueStatus::ALL
-                                                                                .into_iter()
-                                                                                .map(|st| view! { <option value=st.as_str()>{st.label()}</option> })
-                                                                                .collect_view()}
-                                                                        </select>
-                                                                    </div>
-                                                                    <div class="af-v2-field">
-                                                                        <label class="af-v2-label" for="triage-severity">"Severity"</label>
-                                                                        <select
-                                                                            id="triage-severity"
-                                                                            class="af-v2-select"
-                                                                            prop:value=move || triage_severity.get().as_str()
-                                                                            on:change=move |ev| {
-                                                                                if let Some(sv) = IssueSeverity::parse(&event_target_value(&ev)) {
-                                                                                    triage_severity.set(sv);
-                                                                                }
-                                                                            }
-                                                                        >
-                                                                            {IssueSeverity::ALL
-                                                                                .into_iter()
-                                                                                .map(|sv| view! { <option value=sv.as_str()>{severity_label(sv)}</option> })
-                                                                                .collect_view()}
-                                                                        </select>
-                                                                    </div>
-                                                                </div>
-                                                                <div class="af-v2-field">
-                                                                    <span class="af-v2-label">"Quick replies"</span>
-                                                                    <div class="mh-canned-bar">
-                                                                        {ADMIN_CANNED_REPLIES.iter().map(|preset| {
-                                                                            view! {
-                                                                                <button
-                                                                                    type="button"
-                                                                                    class="mh-canned-chip"
-                                                                                    on:click=move |_| {
-                                                                                        triage_admin_note.set(preset.note.to_string());
-                                                                                        if let Some(st) = preset.suggested_status {
+                                                                }
+                                                                .into_any()
+                                                            } else {
+                                                                view! {
+                                                                    <div id=TRIAGE_BOX_ID class="mh-triage-box">
+                                                                        <div class="mh-triage-head">
+                                                                            <h4 class="mh-form-step-title">"Update status & note"</h4>
+                                                                            <div class="af-v2-toolbar-group">
+                                                                                {jellyfin_admin_url.clone().map(|url| {
+                                                                                    view! {
+                                                                                        <a
+                                                                                            href=url
+                                                                                            target="_blank"
+                                                                                            rel="noopener noreferrer"
+                                                                                            class="af-v2-btn af-v2-btn--xs"
+                                                                                        >
+                                                                                            <Icon name=IconName::ExternalLink class="af-icon--sm" />
+                                                                                            <span>"Open in Jellyfin"</span>
+                                                                                        </a>
+                                                                                    }
+                                                                                })}
+                                                                                {can_refresh_metadata.then(|| {
+                                                                                    let rid = refresh_issue_id.clone();
+                                                                                    view! {
+                                                                                        <button
+                                                                                            type="button"
+                                                                                            class="af-v2-btn af-v2-btn--xs"
+                                                                                            disabled=move || refresh_busy.get()
+                                                                                            on:click=move |_| trigger_metadata_refresh(rid.clone())
+                                                                                        >
+                                                                                            <Icon name=IconName::RefreshCw class="af-icon--sm" />
+                                                                                            <span>{move || if refresh_busy.get() { "Refreshing..." } else { "Refresh metadata" }}</span>
+                                                                                        </button>
+                                                                                    }
+                                                                                })}
+                                                                            </div>
+                                                                        </div>
+                                                                        <div class="af-v2-field-row">
+                                                                            <div class="af-v2-field">
+                                                                                <label class="af-v2-label" for="triage-status">"Status"</label>
+                                                                                <select
+                                                                                    id="triage-status"
+                                                                                    class="af-v2-select"
+                                                                                    prop:value=move || triage_status.get().as_str()
+                                                                                    on:change=move |ev| {
+                                                                                        if let Some(st) = IssueStatus::parse(&event_target_value(&ev)) {
                                                                                             triage_status.set(st);
                                                                                         }
                                                                                     }
                                                                                 >
-                                                                                    {preset.label}
-                                                                                </button>
-                                                                            }
-                                                                        }).collect_view()}
-                                                                    </div>
-                                                                </div>
-                                                                <div class="af-v2-field">
-                                                                    <label class="af-v2-label" for="triage-note">"Admin note"</label>
-                                                                    <textarea
-                                                                        id="triage-note"
-                                                                        class="af-v2-textarea"
-                                                                        rows=2
-                                                                        maxlength=MAX_ADMIN_NOTE_CHARS as i64
-                                                                        placeholder="Share status or fix details with the reporter..."
-                                                                        prop:value=move || triage_admin_note.get()
-                                                                        on:input=move |ev| triage_admin_note.set(event_target_value(&ev))
-                                                                    />
-                                                                </div>
-                                                                <div class="af-v2-toolbar-group">
-                                                                    <button
-                                                                        id=TRIAGE_SAVE_ID
-                                                                        type="button"
-                                                                        class="af-v2-btn af-v2-btn--sm"
-                                                                        data-tone="accent"
-                                                                        disabled=move || triage_saving.get()
-                                                                        on:click=move |_| save_triage(triage_issue_id.clone(), TRIAGE_SAVE_ID)
-                                                                    >
-                                                                        {move || if triage_saving.get() { "Saving..." } else { "Save update" }}
-                                                                    </button>
-                                                                    <span class="af-v2-toolbar-spacer" />
-                                                                    {delete_controls(del_issue_id.clone())}
-                                                                </div>
-                                                                {merged_into_id.is_none().then(|| {
-                                                                    let src_id = merge_source_id.clone();
-                                                                    let filt_id = merge_filter_id.clone();
-                                                                    view! {
+                                                                                    {IssueStatus::ALL
+                                                                                        .into_iter()
+                                                                                        .map(|st| view! { <option value=st.as_str()>{st.label()}</option> })
+                                                                                        .collect_view()}
+                                                                                </select>
+                                                                            </div>
+                                                                            <div class="af-v2-field">
+                                                                                <label class="af-v2-label" for="triage-severity">"Severity"</label>
+                                                                                <select
+                                                                                    id="triage-severity"
+                                                                                    class="af-v2-select"
+                                                                                    prop:value=move || triage_severity.get().as_str()
+                                                                                    on:change=move |ev| {
+                                                                                        if let Some(sv) = IssueSeverity::parse(&event_target_value(&ev)) {
+                                                                                            triage_severity.set(sv);
+                                                                                        }
+                                                                                    }
+                                                                                >
+                                                                                    {IssueSeverity::ALL
+                                                                                        .into_iter()
+                                                                                        .map(|sv| view! { <option value=sv.as_str()>{severity_label(sv)}</option> })
+                                                                                        .collect_view()}
+                                                                                </select>
+                                                                            </div>
+                                                                        </div>
+                                                                        <div class="af-v2-field">
+                                                                            <span class="af-v2-label">"Quick replies"</span>
+                                                                            <div class="mh-canned-bar">
+                                                                                {ADMIN_CANNED_REPLIES.iter().map(|preset| {
+                                                                                    view! {
+                                                                                        <button
+                                                                                            type="button"
+                                                                                            class="mh-canned-chip"
+                                                                                            on:click=move |_| {
+                                                                                                triage_admin_note.set(preset.note.to_string());
+                                                                                                if let Some(st) = preset.suggested_status {
+                                                                                                    triage_status.set(st);
+                                                                                                }
+                                                                                            }
+                                                                                        >
+                                                                                            {preset.label}
+                                                                                        </button>
+                                                                                    }
+                                                                                }).collect_view()}
+                                                                            </div>
+                                                                        </div>
+                                                                        <div class="af-v2-field">
+                                                                            <label class="af-v2-label" for="triage-note">"Admin note"</label>
+                                                                            <textarea
+                                                                                id="triage-note"
+                                                                                class="af-v2-textarea"
+                                                                                rows=2
+                                                                                maxlength=MAX_ADMIN_NOTE_CHARS as i64
+                                                                                placeholder="Share status or fix details with the reporter..."
+                                                                                prop:value=move || triage_admin_note.get()
+                                                                                on:input=move |ev| triage_admin_note.set(event_target_value(&ev))
+                                                                            />
+                                                                        </div>
+                                                                        <div class="af-v2-toolbar-group">
+                                                                            <button
+                                                                                id=TRIAGE_SAVE_ID
+                                                                                type="button"
+                                                                                class="af-v2-btn af-v2-btn--sm"
+                                                                                data-tone="accent"
+                                                                                disabled=move || triage_saving.get()
+                                                                                on:click=move |_| save_triage(triage_issue_id.clone(), TRIAGE_SAVE_ID)
+                                                                            >
+                                                                                {move || if triage_saving.get() { "Saving..." } else { "Save update" }}
+                                                                            </button>
+                                                                            <span class="af-v2-toolbar-spacer" />
+                                                                            {delete_controls(del_issue_id.clone())}
+                                                                        </div>
                                                                         <details class="mh-merge-box">
                                                                             <summary class="mh-merge-summary">
                                                                                 <Icon name=IconName::GitMerge class="af-icon--sm" />
@@ -4035,6 +4104,7 @@ pub fn IssuesPage() -> impl IntoView {
                                                                                     >
                                                                                         <option value="">"Choose the report to keep..."</option>
                                                                                         {move || {
+                                                                                            let filt_id = merge_filter_id.clone();
                                                                                             issues.get().into_iter()
                                                                                                 .filter(|cand| {
                                                                                                     cand.id != filt_id
@@ -4067,15 +4137,16 @@ pub fn IssuesPage() -> impl IntoView {
                                                                                     type="button"
                                                                                     class="af-v2-btn af-v2-btn--sm"
                                                                                     disabled=move || merge_busy.get() || merge_target_id.get().is_empty()
-                                                                                    on:click=move |_| submit_merge(src_id.clone())
+                                                                                    on:click=move |_| submit_merge(merge_source_id.clone())
                                                                                 >
                                                                                     {move || if merge_busy.get() { "Merging..." } else { "Merge and move votes" }}
                                                                                 </button>
                                                                             </div>
                                                                         </details>
-                                                                    }
-                                                                })}
-                                                            </div>
+                                                                    </div>
+                                                                }
+                                                                .into_any()
+                                                            }}
                                                         </>
                                                     }
                                                     .into_any()
@@ -4164,72 +4235,84 @@ pub fn IssuesPage() -> impl IntoView {
                                                         }}
                                                     </div>
 
-                                                    <form class="mh-comment-form" on:submit=submit_comment>
-                                                        {move || {
-                                                            comment_draft_notice.get().map(|(dev_label, pending_body)| {
-                                                                view! {
-                                                                    <div class="mh-draft-sync-bar" role="status">
-                                                                        <span>
-                                                                            {if pending_body.is_some() {
-                                                                                format!("Draft updated on {dev_label}")
-                                                                            } else {
-                                                                                format!("Live draft from {dev_label}")
-                                                                            }}
-                                                                        </span>
-                                                                        {pending_body.map(|body| {
-                                                                            view! {
-                                                                                <button
-                                                                                    type="button"
-                                                                                    class="af-v2-btn af-v2-btn--xs"
-                                                                                    data-tone="accent"
-                                                                                    on:click=move |_| {
-                                                                                        comment_body.set(body.clone());
-                                                                                        comment_draft_notice.set(Some((dev_label.clone(), None)));
+                                                    {if is_merged {
+                                                        view! {
+                                                            <p class="af-v2-hint">
+                                                                "Comments are locked on merged duplicates. Add follow-ups on the main report instead."
+                                                            </p>
+                                                        }
+                                                        .into_any()
+                                                    } else {
+                                                        view! {
+                                                            <form class="mh-comment-form" on:submit=submit_comment>
+                                                                {move || {
+                                                                    comment_draft_notice.get().map(|(dev_label, pending_body)| {
+                                                                        view! {
+                                                                            <div class="mh-draft-sync-bar" role="status">
+                                                                                <span>
+                                                                                    {if pending_body.is_some() {
+                                                                                        format!("Draft updated on {dev_label}")
+                                                                                    } else {
+                                                                                        format!("Live draft from {dev_label}")
+                                                                                    }}
+                                                                                </span>
+                                                                                {pending_body.map(|body| {
+                                                                                    view! {
+                                                                                        <button
+                                                                                            type="button"
+                                                                                            class="af-v2-btn af-v2-btn--xs"
+                                                                                            data-tone="accent"
+                                                                                            on:click=move |_| {
+                                                                                                comment_body.set(body.clone());
+                                                                                                comment_draft_notice.set(Some((dev_label.clone(), None)));
+                                                                                            }
+                                                                                        >
+                                                                                            "Apply"
+                                                                                        </button>
                                                                                     }
-                                                                                >
-                                                                                    "Apply"
-                                                                                </button>
-                                                                            }
-                                                                        })}
-                                                                    </div>
-                                                                }
-                                                            })
-                                                        }}
-                                                        <label class="af-v2-label" for=COMMENT_INPUT_ID>
-                                                            "Add a comment"
-                                                        </label>
-                                                        <textarea
-                                                            id=COMMENT_INPUT_ID
-                                                            class="af-v2-textarea"
-                                                            rows=2
-                                                            maxlength=MAX_COMMENT_BODY_CHARS as i64
-                                                            placeholder="Share extra details or ask a follow-up question..."
-                                                            prop:value=move || comment_body.get()
-                                                            on:input=move |ev| {
-                                                                comment_body.set(event_target_value(&ev));
-                                                                schedule_comment_draft_push();
-                                                            }
-                                                        />
-                                                        <div>
-                                                            <button
-                                                                id=COMMENT_SUBMIT_ID
-                                                                type="submit"
-                                                                class=if is_admin {
-                                                                    "af-v2-btn af-v2-btn--sm"
-                                                                } else {
-                                                                    "af-v2-btn-primary af-v2-btn-primary--sm"
-                                                                }
-                                                                disabled=move || {
-                                                                    comment_submitting.get() || comment_body.with(|b| b.trim().is_empty())
-                                                                }
-                                                            >
-                                                                <Icon name=IconName::Send class="af-icon--sm" />
-                                                                <span>
-                                                                    {move || if comment_submitting.get() { "Posting..." } else { "Post comment" }}
-                                                                </span>
-                                                            </button>
-                                                        </div>
-                                                    </form>
+                                                                                })}
+                                                                            </div>
+                                                                        }
+                                                                    })
+                                                                }}
+                                                                <label class="af-v2-label" for=COMMENT_INPUT_ID>
+                                                                    "Add a comment"
+                                                                </label>
+                                                                <textarea
+                                                                    id=COMMENT_INPUT_ID
+                                                                    class="af-v2-textarea"
+                                                                    rows=2
+                                                                    maxlength=MAX_COMMENT_BODY_CHARS as i64
+                                                                    placeholder="Share extra details or ask a follow-up question..."
+                                                                    prop:value=move || comment_body.get()
+                                                                    on:input=move |ev| {
+                                                                        comment_body.set(event_target_value(&ev));
+                                                                        schedule_comment_draft_push();
+                                                                    }
+                                                                />
+                                                                <div>
+                                                                    <button
+                                                                        id=COMMENT_SUBMIT_ID
+                                                                        type="submit"
+                                                                        class=if is_admin {
+                                                                            "af-v2-btn af-v2-btn--sm"
+                                                                        } else {
+                                                                            "af-v2-btn-primary af-v2-btn-primary--sm"
+                                                                        }
+                                                                        disabled=move || {
+                                                                            comment_submitting.get() || comment_body.with(|b| b.trim().is_empty())
+                                                                        }
+                                                                    >
+                                                                        <Icon name=IconName::Send class="af-icon--sm" />
+                                                                        <span>
+                                                                            {move || if comment_submitting.get() { "Posting..." } else { "Post comment" }}
+                                                                        </span>
+                                                                    </button>
+                                                                </div>
+                                                            </form>
+                                                        }
+                                                        .into_any()
+                                                    }}
                                                 </section>
                                             </>
                                         }

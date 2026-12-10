@@ -88,6 +88,7 @@ fn audit_action_label(slug: &str) -> String {
         "issue_updated" => "Report updated".to_string(),
         "issue_deleted" => "Report deleted".to_string(),
         "issue_merged" => "Report merged".to_string(),
+        "issue_unmerged" => "Report unmerged".to_string(),
         "screenshot_deleted" => "Photo removed".to_string(),
         "metadata_refreshed" => "Metadata refreshed".to_string(),
         "backup_created" => "Backup created".to_string(),
@@ -749,6 +750,11 @@ pub fn AdminOpsDrawer(open: RwSignal<bool>) -> impl IntoView {
             match res {
                 Ok(r) => {
                     alert_test_result.try_set(Some(r));
+                    if let Ok(fresh_ops) =
+                        api_get::<OpsStatusResponse>("/api/hub/admin/ops-status").await
+                    {
+                        ops_status.try_set(Some(fresh_ops));
+                    }
                 }
                 Err(err) => {
                     ops_error.try_set(Some(err.message));
@@ -1792,6 +1798,21 @@ pub fn AdminOpsDrawer(open: RwSignal<bool>) -> impl IntoView {
                                             } else {
                                                 st.alert_channels.join(", ")
                                             };
+                                            let pending_label = if st.alert_outbox.pending_count == 1 {
+                                                "1 pending".to_string()
+                                            } else {
+                                                format!("{} pending", st.alert_outbox.pending_count)
+                                            };
+                                            let failed_label = if st.alert_outbox.failed_last_24h == 1 {
+                                                "1 failed".to_string()
+                                            } else {
+                                                format!("{} failed", st.alert_outbox.failed_last_24h)
+                                            };
+                                            let last_error_text = st
+                                                .alert_outbox
+                                                .last_error
+                                                .clone()
+                                                .unwrap_or_else(|| "None".to_string());
                                             view! {
                                                 <dl class="af-v2-facts mh-ops-facts">
                                                     <div class="af-v2-fact">
@@ -1801,6 +1822,14 @@ pub fn AdminOpsDrawer(open: RwSignal<bool>) -> impl IntoView {
                                                     <div class="af-v2-fact">
                                                         <dt class="af-v2-fact-label">"Vote spike threshold"</dt>
                                                         <dd class="af-v2-fact-value">{format!("{}+ votes", st.alert_vote_threshold)}</dd>
+                                                    </div>
+                                                    <div class="af-v2-fact">
+                                                        <dt class="af-v2-fact-label">"Outbox queue"</dt>
+                                                        <dd class="af-v2-fact-value">{pending_label}</dd>
+                                                    </div>
+                                                    <div class="af-v2-fact">
+                                                        <dt class="af-v2-fact-label">"Alert failures (24h)"</dt>
+                                                        <dd class="af-v2-fact-value">{failed_label}</dd>
                                                     </div>
                                                     <div class="af-v2-fact">
                                                         <dt class="af-v2-fact-label">"Just Added webhook"</dt>
@@ -1816,6 +1845,10 @@ pub fn AdminOpsDrawer(open: RwSignal<bool>) -> impl IntoView {
                                                         <dt class="af-v2-fact-label">"Chat rate limit"</dt>
                                                         <dd class="af-v2-fact-value">{format!("{} msgs / {}s", st.chat_rate_limit_max, st.chat_rate_limit_window_secs)}</dd>
                                                     </div>
+                                                    <div class="af-v2-fact mh-ops-fact--wide">
+                                                        <dt class="af-v2-fact-label">"Last alert error"</dt>
+                                                        <dd class="af-v2-fact-value mh-ops-error-value">{last_error_text}</dd>
+                                                    </div>
                                                 </dl>
                                             }
                                         })}
@@ -1827,11 +1860,19 @@ pub fn AdminOpsDrawer(open: RwSignal<bool>) -> impl IntoView {
                                                 }.into_any()
                                             } else if res.errors.is_empty() {
                                                 view! {
-                                                    <Callout tone="ok" title="Test alert sent" body=format!("Delivered to {}/{} channel(s): {}", res.succeeded, res.attempted, res.channels.join(", ")) />
+                                                    <Callout tone="ok" title="Test alert delivered" body=format!("Queued via outbox and delivered to {}/{} channel(s): {}", res.succeeded, res.attempted, res.channels.join(", ")) />
+                                                }.into_any()
+                                            } else if res.succeeded > 0 {
+                                                view! {
+                                                    <Callout tone="warn" title="Test alert partially delivered" body=format!("{}/{} delivered; {} queued for retry — {}", res.succeeded, res.attempted, res.pending, res.errors.join(" · ")) />
+                                                }.into_any()
+                                            } else if res.pending > 0 {
+                                                view! {
+                                                    <Callout tone="bad" title="Test alert failed — queued for retry" body=format!("{} channel(s) will retry automatically: {}", res.pending, res.errors.join(" · ")) />
                                                 }.into_any()
                                             } else {
                                                 view! {
-                                                    <Callout tone="bad" title="Alert delivery partial failure" body=res.errors.join(" · ") />
+                                                    <Callout tone="bad" title="Test alert failed" body=res.errors.join(" · ") />
                                                 }.into_any()
                                             }
                                         })}

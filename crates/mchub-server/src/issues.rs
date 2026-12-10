@@ -1,9 +1,10 @@
 use std::collections::HashSet;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::{
     body::Bytes,
-    extract::{Path, Query, State},
+    extract::{ConnectInfo, Path, Query, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::Response,
     routing::{get, post},
@@ -65,6 +66,7 @@ pub fn api_router() -> Router<Arc<AppState>> {
         .route("/:id/vote", post(vote_issue))
         .route("/:id/comments", post(create_comment))
         .route("/:id/merge", post(merge_issue))
+        .route("/:id/unmerge", post(unmerge_issue))
         .route("/:id/refresh-metadata", post(refresh_metadata))
 }
 
@@ -274,7 +276,7 @@ async fn create_issue(
         Some(AlertEvent::NewIssue(issue.clone()))
     };
     if let Some(alert) = alert {
-        webhooks::spawn_dispatch(Arc::clone(&state), alert);
+        webhooks::enqueue_and_dispatch(Arc::clone(&state), alert).await;
     }
 
     Ok((StatusCode::CREATED, Json(issue)))
@@ -343,7 +345,7 @@ async fn get_issue(
     let db = state.db.clone();
     let uid = auth.session.user.id.clone();
     let id_c = id.clone();
-    let (issue, comments, playback_snapshot) =
+    let (issue, comments, playback_snapshot, merged_into_summary) =
         tokio::task::spawn_blocking(move || -> ApiResult<_> {
             let issue = db
                 .get_issue(&id_c, &uid)?
@@ -354,7 +356,11 @@ async fn get_issue(
             } else {
                 None
             };
-            Ok((issue, comments, playback_snapshot))
+            let merged_into_summary = match issue.merged_into_id.as_deref() {
+                Some(tid) => db.get_issue_summary_title(tid)?,
+                None => None,
+            };
+            Ok((issue, comments, playback_snapshot, merged_into_summary))
         })
         .await
         .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
@@ -384,17 +390,19 @@ async fn get_issue(
         playback_snapshot,
         jellyfin_admin_url,
         can_refresh_metadata,
+        merged_into_summary,
     }))
 }
 
 async fn update_issue(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    remote: Option<ConnectInfo<SocketAddr>>,
     auth: AuthUser,
     Path(id): Path<String>,
     Json(req): Json<UpdateIssueRequest>,
 ) -> ApiResult<Json<IssueSummary>> {
-    auth::verify_csrf_origin(&state.config, &headers)?;
+    auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.map(|c| c.0))?;
 
     let existing = state
         .db
@@ -404,12 +412,19 @@ async fn update_issue(
     let is_admin = auth.session.user.is_admin;
     let is_reporter = existing.reporter.id == auth.session.user.id;
 
+    if !is_admin && !is_reporter {
+        return Err(ApiError::Forbidden(
+            "You do not have permission to update this issue.".to_string(),
+        ));
+    }
+
+    if let Some(ref target_id) = existing.merged_into_id {
+        return Err(state
+            .db
+            .merged_target_conflict(target_id, "change status or details")?);
+    }
+
     if !is_admin {
-        if !is_reporter {
-            return Err(ApiError::Forbidden(
-                "You do not have permission to update this issue.".to_string(),
-            ));
-        }
         if req.admin_note.is_some() {
             return Err(ApiError::Forbidden(
                 "Only administrators can set an admin note.".to_string(),
@@ -548,7 +563,11 @@ async fn update_issue(
         && existing.severity != IssueSeverity::Outage
         && state.db.claim_outage_alert(&updated.id)?
     {
-        webhooks::spawn_dispatch(Arc::clone(&state), AlertEvent::OutageIssue(updated.clone()));
+        webhooks::enqueue_and_dispatch(
+            Arc::clone(&state),
+            AlertEvent::OutageIssue(updated.clone()),
+        )
+        .await;
     }
 
     state.chat.broadcast(WsServerEvent::IssueUpdated {
@@ -575,10 +594,11 @@ async fn update_issue(
 async fn delete_issue(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    remote: Option<ConnectInfo<SocketAddr>>,
     auth: AuthUser,
     Path(id): Path<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    auth::verify_csrf_origin(&state.config, &headers)?;
+    auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.map(|c| c.0))?;
 
     let existing = state
         .db
@@ -595,37 +615,39 @@ async fn delete_issue(
 
     let db = state.db.clone();
     let cfg = state.config.clone();
+    let actor = auth.session.user.clone();
     let id_c = id.clone();
-    let deleted = tokio::task::spawn_blocking(move || -> ApiResult<bool> {
-        let Some(old_screenshot) = db.delete_issue_returning_screenshot(&id_c)? else {
-            return Ok(false);
-        };
-        if let Some(ref rel_path) = old_screenshot {
-            attachments::delete_issue_screenshot_file(&cfg, rel_path);
-        }
-        Ok(true)
-    })
-    .await
-    .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
-    if !deleted {
-        return Err(ApiError::NotFound("Issue not found.".to_string()));
-    }
-
-    if auth.session.user.is_admin {
-        let _ = state.db.record_audit(
-            Some(&auth.session.user),
-            "issue_deleted",
-            "issue",
-            &existing.id,
-            &format!("Deleted issue [{}]", existing.summary),
-            None,
-        );
-    }
+    let (reopened_issues, counts) =
+        tokio::task::spawn_blocking(move || -> ApiResult<Option<(Vec<IssueSummary>, _)>> {
+            let Some(res) = db.delete_issue_with_cleanup(&id_c, Some(&actor))? else {
+                return Ok(None);
+            };
+            if let Some(ref rel_path) = res.screenshot_path {
+                attachments::delete_issue_screenshot_file(&cfg, rel_path);
+            }
+            let mut reopened = Vec::with_capacity(res.reopened_source_ids.len());
+            for src_id in &res.reopened_source_ids {
+                if let Some(issue) = db.get_issue(src_id, &actor.id)? {
+                    reopened.push(issue);
+                }
+            }
+            let counts = db.issue_counts()?;
+            Ok(Some((reopened, counts)))
+        })
+        .await
+        .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??
+        .ok_or_else(|| ApiError::NotFound("Issue not found.".to_string()))?;
 
     state.chat.broadcast(WsServerEvent::IssueDeleted {
         id: existing.id.clone(),
-        counts: state.db.issue_counts()?,
+        counts: counts.clone(),
     });
+    for reopened in reopened_issues {
+        state.chat.broadcast(WsServerEvent::IssueUpdated {
+            issue: reopened,
+            counts: counts.clone(),
+        });
+    }
 
     Ok(Json(serde_json::json!({ "ok": true })))
 }
@@ -663,7 +685,11 @@ async fn vote_issue(
         && has_channels
     {
         if let Ok(Some(issue)) = state.db.get_issue(&target_id, &auth.session.user.id) {
-            webhooks::spawn_vote_threshold_dispatch(Arc::clone(&state), issue, threshold);
+            webhooks::enqueue_and_dispatch(
+                Arc::clone(&state),
+                AlertEvent::VoteThreshold { issue, threshold },
+            )
+            .await;
         }
     }
     Ok(Json(vote))
@@ -672,11 +698,12 @@ async fn vote_issue(
 pub async fn upload_screenshot(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    remote: Option<ConnectInfo<SocketAddr>>,
     auth: AuthUser,
     Path(id): Path<String>,
     body: Bytes,
 ) -> ApiResult<Json<ScreenshotUploadResponse>> {
-    auth::verify_csrf_origin(&state.config, &headers)?;
+    auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.map(|c| c.0))?;
     crate::moderation::ensure_not_muted(&state, &auth.session.user).await?;
 
     let existing = state
@@ -684,12 +711,19 @@ pub async fn upload_screenshot(
         .get_issue(&id, &auth.session.user.id)?
         .ok_or_else(|| ApiError::NotFound("Issue not found.".to_string()))?;
 
+    if !auth.session.user.is_admin && existing.reporter.id != auth.session.user.id {
+        return Err(ApiError::Forbidden(
+            "Only the reporter or an administrator can attach a screenshot.".to_string(),
+        ));
+    }
+
+    if let Some(ref target_id) = existing.merged_into_id {
+        return Err(state
+            .db
+            .merged_target_conflict(target_id, "change screenshots")?);
+    }
+
     if !auth.session.user.is_admin {
-        if existing.reporter.id != auth.session.user.id {
-            return Err(ApiError::Forbidden(
-                "Only the reporter or an administrator can attach a screenshot.".to_string(),
-            ));
-        }
         if existing.status != IssueStatus::Open {
             return Err(ApiError::Forbidden(
                 "Screenshots can only be updated while the issue is open.".to_string(),
@@ -811,26 +845,30 @@ pub async fn get_screenshot(
 pub async fn delete_screenshot(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    remote: Option<ConnectInfo<SocketAddr>>,
     auth: AuthUser,
     Path(id): Path<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    auth::verify_csrf_origin(&state.config, &headers)?;
+    auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.map(|c| c.0))?;
 
     let existing = state
         .db
         .get_issue(&id, &auth.session.user.id)?
         .ok_or_else(|| ApiError::NotFound("Issue not found.".to_string()))?;
-    if !auth.session.user.is_admin {
-        if existing.reporter.id != auth.session.user.id {
-            return Err(ApiError::Forbidden(
-                "You do not have permission to remove this screenshot.".to_string(),
-            ));
-        }
-        if existing.status != IssueStatus::Open {
-            return Err(ApiError::Forbidden(
-                "Screenshots can only be removed while the issue is open.".to_string(),
-            ));
-        }
+    if !auth.session.user.is_admin && existing.reporter.id != auth.session.user.id {
+        return Err(ApiError::Forbidden(
+            "You do not have permission to remove this screenshot.".to_string(),
+        ));
+    }
+    if let Some(ref target_id) = existing.merged_into_id {
+        return Err(state
+            .db
+            .merged_target_conflict(target_id, "change screenshots")?);
+    }
+    if !auth.session.user.is_admin && existing.status != IssueStatus::Open {
+        return Err(ApiError::Forbidden(
+            "Screenshots can only be removed while the issue is open.".to_string(),
+        ));
     }
 
     let db = state.db.clone();
@@ -940,11 +978,14 @@ async fn merge_issue(
             .claim_vote_threshold_alert(&merged.target.id, threshold, has_channels)?
         && has_channels
     {
-        webhooks::spawn_vote_threshold_dispatch(
+        webhooks::enqueue_and_dispatch(
             Arc::clone(&state),
-            merged.target.clone(),
-            threshold,
-        );
+            AlertEvent::VoteThreshold {
+                issue: merged.target.clone(),
+                threshold,
+            },
+        )
+        .await;
     }
 
     state.chat.broadcast(WsServerEvent::IssueMerged {
@@ -954,6 +995,37 @@ async fn merge_issue(
     });
 
     Ok(Json(merged))
+}
+
+async fn unmerge_issue(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    remote: Option<ConnectInfo<SocketAddr>>,
+    mut auth: AuthUser,
+    Path(id): Path<String>,
+) -> ApiResult<Json<IssueSummary>> {
+    crate::admin::require_admin_revalidated(&state, &mut auth).await?;
+    auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.map(|c| c.0))?;
+
+    let db = state.db.clone();
+    let actor = auth.session.user.clone();
+    let id_c = id.clone();
+    let (reopened, comment, counts) =
+        tokio::task::spawn_blocking(move || db.unmerge_issue(&id_c, &actor))
+            .await
+            .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
+
+    state.chat.broadcast(WsServerEvent::IssueUpdated {
+        issue: reopened.clone(),
+        counts,
+    });
+    state.chat.broadcast(WsServerEvent::IssueCommentCreated {
+        issue_id: reopened.id.clone(),
+        comment,
+        comment_count: reopened.comment_count,
+    });
+
+    Ok(Json(reopened))
 }
 
 async fn refresh_metadata(
@@ -996,17 +1068,22 @@ async fn refresh_metadata(
 async fn create_comment(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    remote: Option<ConnectInfo<SocketAddr>>,
     auth: AuthUser,
     Path(id): Path<String>,
     Json(req): Json<CreateIssueCommentRequest>,
 ) -> ApiResult<(StatusCode, Json<IssueComment>)> {
-    auth::verify_csrf_origin(&state.config, &headers)?;
+    auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.map(|c| c.0))?;
     crate::moderation::ensure_not_muted(&state, &auth.session.user).await?;
 
     let issue = state
         .db
         .get_issue(&id, &auth.session.user.id)?
         .ok_or_else(|| ApiError::NotFound("Issue not found.".to_string()))?;
+
+    if let Some(ref target_id) = issue.merged_into_id {
+        return Err(state.db.merged_target_conflict(target_id, "comment")?);
+    }
 
     let body = require_trimmed(&req.body, MAX_COMMENT_BODY_CHARS, "body")?;
 
