@@ -11,34 +11,35 @@
 All McHub backend endpoints live under `/api/hub/*` so Jellyseerr's `/api/v1/*` and `/_next/*` routes never collide.
 
 - **Body limits**: `/api/hub/*` enforces a `2 MiB` default limit; `/api/hub/issues/:id/screenshot` enforces `MAX_SCREENSHOT_BYTES + 4096` (`4 MiB + 4 KiB`); `/seerr-proxy/*` and Seerr root passthroughs enforce `16 MiB`.
-- **CSRF / CSWSH protection**: State-changing `/api/hub/*` endpoints validate `Origin` / `Referer` against the request `Host` and `MCHUB_PUBLIC_URL`; `GET /api/hub/ws` enforces strict `Origin` matching. Inbound webhooks (`/api/hub/webhooks/*`) authenticate via shared secret instead of session cookies.
-- **Role guards**: Endpoints marked *(admin)* require `auth.session.user.is_admin == true` and return `403 Forbidden` otherwise.
+- **Trusted-proxy handling & CSRF / CSWSH protection**: `strip_untrusted_proxy_headers_middleware` strips `X-Forwarded-For`, `X-Real-IP`, `X-Forwarded-Proto`, `X-Forwarded-Host`, and `Forwarded` unless `MCHUB_TRUST_PROXY=true` and the direct TCP peer matches `MCHUB_TRUSTED_PROXIES` (default `127.0.0.0/8,::1/128`). State-changing `/api/hub/*` endpoints and mutating `/seerr-proxy/*` requests validate `Origin` / `Referer` against `MCHUB_PUBLIC_URL`, `Host`, and trusted `X-Forwarded-Host`; `GET /api/hub/ws` requires an explicit same-origin `Origin` header. Inbound webhooks (`/api/hub/webhooks/*`) authenticate via shared secret instead of session cookies.
+- **Role guards & session revalidation**: Endpoints marked *(admin)* revalidate the caller's Jellyfin session against `/Users/Me` every 15 minutes (`SessionValidationCache`) and require `auth.session.user.is_admin == true`, returning `403 Forbidden` otherwise. Operations escalating to `JELLYFIN_API_KEY` force fresh caller token revalidation first.
 
 ### Public & Auth (`lib.rs`, `auth.rs`)
-- `GET  /api/hub/health` -> `200 { "status": "ok", "demo_mode": bool }`
+- `GET  /api/hub/health` -> `200 { "status": "ok", "demo_mode": bool }` (cheap liveness probe; does not touch SQLite or disk)
+- `GET  /api/hub/ready` -> `200 { "status": "ready", "checks": { "database": "ok", "frontend": "ok" } }` or `503 { "status": "not_ready", "reason": String, "checks": { "database": String, "frontend": String } }` (readiness probe verifying SQLite `SELECT 1` and `$MCHUB_DIST_DIR/index.html`)
 - `GET  /api/hub/config` -> `200 PublicConfig`
-- `POST /api/hub/auth/login` (`LoginRequest`) -> `200 SessionResponse` + `Set-Cookie: mchub_session=<opaque>; HttpOnly; SameSite=Lax; Path=/[; Secure]; Max-Age=...`
+- `POST /api/hub/auth/login` (`LoginRequest`) -> `200 SessionResponse` + `Set-Cookie: mchub_session=<opaque>; HttpOnly; SameSite=Lax; Path=/[; Secure]; Max-Age=...` + `Cache-Control: no-store`
   - Authenticates with Jellyfin (`POST {JELLYFIN_URL}/Users/AuthenticateByName`). Plaintext passwords are never persisted.
   - Best-effort follow-up SSO login against Jellyseerr (`POST {JELLYSEERR_URL}/api/v1/auth/jellyfin`) capturing the `connect.sid` cookie jar into the encrypted SQLite session (`seerr_cookies_enc`). Login still succeeds if Jellyseerr is unreachable or unlinked (`seerr.connected = false`, `seerr.last_error = Some(...)`).
-  - Rate-limited via `AppState::login_limiter`.
-- `POST /api/hub/auth/logout` -> `200 { "ok": true }` (deletes session row, clears cookie, notifies Jellyfin best-effort).
-- `GET  /api/hub/auth/me` -> `200 SessionResponse` (or `401`).
+  - Rate-limited via multi-bucket `AppState::login_limiter` (`AuthRateLimiter`: per-IP, per-IP+account, and per-account sliding windows).
+- `POST /api/hub/auth/logout` -> `200 { "ok": true }` + `Cache-Control: no-store` (invalidates session cache, deletes session row, clears cookie, notifies Jellyfin best-effort).
+- `GET  /api/hub/auth/me` -> `200 SessionResponse` + `Cache-Control: no-store` (or `401`; revalidates against Jellyfin `/Users/Me` every 15 min).
 
 ### Jellyfin Media & Quick Connect (`media.rs`, `jellyfin.rs`, `upcoming.rs`) — requires session
-- `GET  /api/hub/media/home` -> `200 MediaHomeResponse` (Continue Watching, Recently Added Movies & TV Shows, Live TV, hub counts)
+- `GET  /api/hub/media/home` -> `200 MediaHomeResponse` (Continue Watching, Recently Added Movies & TV Shows, Live TV, upcoming drops, live hub counts; caches per-user Jellyfin payload in `MediaHomeCache` for 20s, invalidated on Just Added ingest publish)
 - `GET  /api/hub/media/search?q=<query>&kind=<movie|series|episode|live_tv>&limit=<1..30>` -> `200 MediaSearchResponse`
 - `GET  /api/hub/media/live` -> `200 Vec<MediaItem>`
 - `GET  /api/hub/media/upcoming` -> `200 Vec<UpcomingDrop>` (aggregated from Sonarr/Radarr calendars with 5-minute `UpcomingCache`, falling back to Jellyseerr or demo schedule)
-- `GET  /api/hub/media/image/:item_id?max_width=<u32>` -> proxies Jellyfin item Primary/Backdrop image (`image/jpeg|png|webp`, or `image/svg+xml` in demo mode). Validates `is_safe_media_id`.
-- `GET  /api/hub/users/:user_id/avatar` -> proxies Jellyfin user avatar (or `404` when absent). Validates `is_safe_media_id`.
+- `GET  /api/hub/media/image/:item_id?max_width=<u32>` -> streams proxied Jellyfin item Primary/Backdrop image bounded to `10 MiB` (`image/jpeg|png|webp`, or `image/svg+xml` in demo mode). Validates `is_safe_media_id`.
+- `GET  /api/hub/users/:user_id/avatar` -> streams proxied Jellyfin user avatar bounded to `10 MiB` (or `404` when absent). Validates `is_safe_media_id`.
 - `GET  /api/hub/jellyfin/quick-connect/status` -> `200 QuickConnectStatus`
-- `POST /api/hub/jellyfin/quick-connect/authorize` (`QuickConnectAuthorizeRequest`) -> `200 QuickConnectAuthorizeResponse` (CSRF-checked, rate-limited)
+- `POST /api/hub/jellyfin/quick-connect/authorize` (`QuickConnectAuthorizeRequest`) -> `200 QuickConnectAuthorizeResponse` (CSRF-checked, rate-limited via multi-bucket `quick_connect_limiter`)
 
 ### Jellyseerr SSO & Authenticating Reverse Proxy (`seerr.rs`) — requires session
-- `GET  /api/hub/seerr/status?verify=<bool>` -> `200 SeerrStatus` (optionally probes `/api/v1/auth/me` when `verify=true`)
-- `POST /api/hub/seerr/connect` (`SeerrConnectRequest`) -> `200 SeerrStatus` (authenticates via Jellyfin or Local endpoint, stores encrypted cookie jar on active session; CSRF-checked, rate-limited)
-- `POST /api/hub/seerr/disconnect` -> `200 SeerrStatus` (clears stored Seerr cookies on active session; CSRF-checked)
-- `ANY  /seerr-proxy`, `ANY /seerr-proxy/`, `ANY /seerr-proxy/*path` -> authenticated reverse proxy to `JELLYSEERR_URL` injecting the caller's decrypted upstream `Cookie` header. Rewrites `Location`, captures refreshed `Set-Cookie` headers back into the encrypted session, rewrites HTML root-relative attributes, and injects `<script src="/seerr-bridge.js"></script>` into `<head>` (external script, never inline). In `MCHUB_DEMO_MODE=true` without a live `JELLYSEERR_URL`, serves a built-in interactive demo Jellyseerr preview page showing the signed-in user.
+- `GET  /api/hub/seerr/status?verify=<bool>` -> `200 SeerrStatus` + `Cache-Control: no-store` (optionally probes `/api/v1/auth/me` when `verify=true`)
+- `POST /api/hub/seerr/connect` (`SeerrConnectRequest`) -> `200 SeerrStatus` + `Cache-Control: no-store` (authenticates via Jellyfin or Local endpoint, stores encrypted cookie jar on active session, emits session-scoped `WsServerEvent::SeerrStatusUpdated`; CSRF-checked, rate-limited via multi-bucket `seerr_connect_limiter`)
+- `POST /api/hub/seerr/disconnect` -> `200 SeerrStatus` + `Cache-Control: no-store` (clears stored Seerr cookies on active session, emits session-scoped `WsServerEvent::SeerrStatusUpdated`; CSRF-checked)
+- `ANY  /seerr-proxy`, `ANY /seerr-proxy/`, `ANY /seerr-proxy/*path` -> authenticated reverse proxy to `JELLYSEERR_URL` injecting the caller's decrypted upstream `Cookie` header. Canonicalizes paths against traversal/redirect escapes, rewrites `Location`, captures refreshed `Set-Cookie` headers back into the encrypted session, sets `Cache-Control: private, no-store` on authenticated responses (except content-hashed `/_next/static/*` assets), rewrites HTML root-relative attributes, and injects `<script src="/seerr-bridge.js"></script>` into `<head>` (external script, never inline). In `MCHUB_DEMO_MODE=true` without a live `JELLYSEERR_URL`, serves a built-in interactive demo Jellyseerr preview page showing the signed-in user.
 - Authenticated root passthrough routes for Jellyseerr's Next.js assets/APIs (returns `401` if unauthenticated or `404` if Seerr is unconfigured):
   - `ANY /_next/*path`
   - `ANY /api/v1/*path`
@@ -49,11 +50,11 @@ All McHub backend endpoints live under `/api/hub/*` so Jellyseerr's `/api/v1/*` 
 ### Chat / Discuss (`chat.rs`) — requires session
 - `GET    /api/hub/chat/users` -> `200 Vec<UserSummary>` (for `@mention` autocomplete)
 - `GET    /api/hub/chat/channels` -> `200 ChannelsResponse` (channels with per-user unread counts + currently online users)
-- `GET    /api/hub/chat/channels/:slug/messages?before=<iso>&q=<search>&limit=<1..150>` -> `200 ChannelMessagesResponse` (top-level messages with `parent_id IS NULL`, plus pinned messages, ordered oldest-to-newest for display)
+- `GET    /api/hub/chat/channels/:slug/messages?before=<iso|iso|id>&before_id=<id>&q=<search>&limit=<1..150>` -> `200 ChannelMessagesResponse` (top-level messages with `parent_id IS NULL`, plus pinned messages, ordered oldest-to-newest for display; returns `next_before: Option<String>` as composite `"<created_at>|<id>"` cursor when `has_more` is true, and accepts either composite `before=<created_at>|<id>` or separate `before=<created_at>&before_id=<id>` for tie-safe pagination)
 - `POST   /api/hub/chat/channels/:slug/messages` (`SendMessageRequest`) -> `201 ChatMessage` (checks active mute & `chat_limiter`, notifies `@mentions` & thread participants, broadcasts `WsServerEvent::MessageCreated`)
-- `POST   /api/hub/chat/channels/:slug/read` (`MarkChannelReadRequest`) -> `200 ChannelReadResponse` (persists per-user read cursor, sends `WsServerEvent::ChannelReadUpdated` to user's devices)
-- `GET    /api/hub/chat/messages/:id/thread` -> `200 ThreadResponse`
-- `PATCH  /api/hub/chat/messages/:id` (`EditMessageRequest`) -> `200 ChatMessage` (author only; broadcasts `MessageUpdated`)
+- `POST   /api/hub/chat/channels/:slug/read` (`MarkChannelReadRequest`) -> `200 MarkChannelReadResponse` (persists per-user read cursor, sends `WsServerEvent::ChannelReadUpdated` to user's devices)
+- `GET    /api/hub/chat/messages/:id/thread?limit=<1..250>` -> `200 ThreadResponse` (`{ root, replies, has_more }`; returns up to `limit` newest replies ordered oldest-to-newest, default/max `250`, with `has_more: true` if older replies exist)
+- `PATCH  /api/hub/chat/messages/:id` (`EditMessageRequest`) -> `200 ChatMessage` (author only; enforces active mute & `chat_limiter` for non-admin users; broadcasts `MessageUpdated`)
 - `DELETE /api/hub/chat/messages/:id` -> `200 { "ok": true }` (author or admin; cascades replies; records admin audit log when deleted by admin; broadcasts `MessageDeleted`)
 - `PATCH  /api/hub/chat/messages/:id/pin` (`PinMessageRequest`) -> `200 ChatMessage` *(admin)* (records audit entry; broadcasts `MessageUpdated`)
 - `POST   /api/hub/chat/messages/:id/reactions` (`ToggleReactionRequest`) -> `200 MessageReactionsResponse` (validates against `REACTION_CHOICES`; broadcasts `MessageReactionUpdated`)
@@ -61,29 +62,31 @@ All McHub backend endpoints live under `/api/hub/*` so Jellyseerr's `/api/v1/*` 
 ### Multi-Device Continuity & Sync (`sync.rs`) — requires session
 - `GET    /api/hub/sync` -> `200 SyncSnapshotResponse` (persisted workspace state, synced drafts, and merged active/recent devices)
 - `PUT    /api/hub/sync/state` (`UpdateWorkspaceStateRequest`) -> `200 UserWorkspaceState` (updates theme, text size, active route, chat/issue filters, and live device metadata; emits `WorkspaceStateSynced` and `DevicesUpdated` to the user's connected sockets)
-- `PUT    /api/hub/sync/drafts` (`UpsertDraftRequest`) -> `200 SyncedDraft` (persists scoped draft payload up to `MAX_DRAFT_JSON_CHARS` and emits `DraftSynced` to the user's devices)
-- `DELETE /api/hub/sync/drafts/:scope?device_id=&device_label=` -> `200 { "ok": true, "scope": String, "revision": i64 }` (clears draft and emits `DraftCleared` to the user's devices)
+- `PUT    /api/hub/sync/drafts` (`UpsertDraftRequest`) -> `200 SyncedDraft` (persists scoped draft payload up to `MAX_DRAFT_JSON_CHARS` with strictly monotonic per-scope revisions via `user_draft_revisions` and emits `DraftSynced` to the user's devices)
+- `DELETE /api/hub/sync/drafts/:scope?device_id=&device_label=` -> `200 { "ok": true, "scope": String, "revision": i64 }` (clears draft, advances revision monotonically, and emits `DraftCleared` to the user's devices)
 
 ### Real-Time WebSocket (`chat.rs`) — requires session + same-origin `Origin`
-- `GET /api/hub/ws` -> WebSocket upgrade backed by `ChatHub`.
+- `GET /api/hub/ws` -> WebSocket upgrade backed by `ChatHub` (revalidates Jellyfin session on upgrade; periodic 30s keepalive verifies the session remains active in SQLite).
+  - **Fanout & backpressure**: Global events broadcast over a `512`-slot channel; per-user events route over dedicated per-connection channels (`128`-slot). If a client lags behind either channel, the server closes the socket with WebSocket close code **`4000`** and reason **`"resync"`** so the client reconnects and reloads fresh state.
+  - **Session-scoped events**: `SeerrStatusUpdated` is delivered strictly to WebSocket connections sharing the caller's session (`send_to_session` keyed by `token_hash`), not user-wide across other sessions.
   - **Client events (`WsClientEvent`)**: `Subscribe`, `Typing`, `Ping`, `DeviceHello`, `SyncWorkspace`, `SyncDraft`, `ClearDraft`.
   - **Server events (`WsServerEvent`)**: `Ready`, `Presence`, `MessageCreated`, `MessageUpdated`, `MessageDeleted`, `MessageReactionUpdated`, `ChannelReadUpdated`, `AnnouncementCreated`, `AnnouncementRemoved`, `AnnouncementDismissed`, `NotificationCreated`, `NotificationsRead`, `Typing`, `Pong`, `Error`, `IssueCreated`, `IssueUpdated`, `IssueDeleted`, `IssueVoted`, `IssueCommentCreated`, `IssueMerged`, `SeerrStatusUpdated`, `SyncSnapshot`, `WorkspaceStateSynced`, `DraftSynced`, `DraftCleared`, `DevicesUpdated`.
 
 ### Issues / Help & Fixes (`issues.rs`, `attachments.rs`, `webhooks.rs`) — requires session
 - `GET    /api/hub/issues?status=&media_kind=&platform=&severity=&q=&mine=<bool>&sort=<newest|votes|updated>&limit=&offset=` -> `200 IssueListResponse`
-- `POST   /api/hub/issues` (`CreateIssueRequest`) -> `201 IssueSummary` (rate-limited via `issue_limiter`; consumes optional `PlaybackSnapshotCache` token; dispatches outbound admin alerts; broadcasts `IssueCreated`)
+- `POST   /api/hub/issues` (`CreateIssueRequest`) -> `201 IssueSummary` (rate-limited via `issue_limiter`; consumes optional `PlaybackSnapshotCache` token; dispatches outbound admin alerts — latching `Outage` alerts once per issue via `alert_outage_notified_at`; broadcasts `IssueCreated`)
 - `GET    /api/hub/issues/playback-context` -> `200 PlaybackContextResponse` (queries active/recent Jellyfin playback session for the caller and caches a short-lived snapshot token)
 - `GET    /api/hub/issues/duplicates?item_id=&title=&kind=` -> `200 DuplicateCheckResponse` (suggests matching open/investigating reports)
 - `GET    /api/hub/issues/:id` -> `200 IssueDetailResponse`
-- `PATCH  /api/hub/issues/:id` (`UpdateIssueRequest`) -> `200 IssueSummary` (admin can update `status`, `severity`, `admin_note`; reporter can adjust `severity` while `open` or close own issue to `resolved`; auto-appends `is_status_note` comment on status changes; notifies watchers; broadcasts `IssueUpdated`)
+- `PATCH  /api/hub/issues/:id` (`UpdateIssueRequest`) -> `200 IssueSummary` (admin can update `status`, `severity`, `admin_note`; reporter can adjust `severity` while `open` — rate-limited via `issue_severity_limiter` at 4/300s — or close own open/investigating issue to `resolved`; outage alerts are latched once per issue so repeated severity toggles cannot re-alert; auto-appends `is_status_note` comment on status/note changes; notifies watchers; broadcasts `IssueUpdated`)
 - `DELETE /api/hub/issues/:id` -> `200 { "ok": true }` (reporter while open, or admin; deletes attached screenshot file; broadcasts `IssueDeleted`)
-- `POST   /api/hub/issues/:id/vote` -> `200 VoteResponse` (atomically toggles `Me too` confirmation; triggers one-shot vote-threshold admin alert when `vote_count >= MCHUB_ALERT_VOTE_THRESHOLD`; broadcasts `IssueVoted`)
+- `POST   /api/hub/issues/:id/vote` -> `200 VoteResponse` (resolves merged duplicate chains via `resolve_canonical_issue_id` so voting on a merged duplicate transparently redirects to the canonical target issue and returns the canonical `VoteResponse.issue_id`; atomically toggles `Me too` confirmation; queues a durable one-shot vote-threshold admin alert when `vote_count >= MCHUB_ALERT_VOTE_THRESHOLD` that retries with exponential backoff up to 6 attempts on channel failure; broadcasts `IssueVoted`)
 - `POST   /api/hub/issues/:id/comments` (`CreateIssueCommentRequest`) -> `201 IssueComment` (notifies issue watchers & `@mentions`; broadcasts `IssueCommentCreated`)
-- `POST   /api/hub/issues/:id/merge` (`MergeIssueRequest`) -> `200 MergeIssueResponse` *(admin)* (merges duplicate ticket & votes into target, notifies watchers, records audit entry, broadcasts `IssueMerged`)
+- `POST   /api/hub/issues/:id/merge` (`MergeIssueRequest`) -> `200 MergeIssueResponse` *(admin)* (merges duplicate ticket & votes into target, notifies watchers, records audit entry, queues durable vote-threshold alert if target crosses threshold, broadcasts `IssueMerged`)
 - `POST   /api/hub/issues/:id/refresh-metadata` -> `200 RefreshMetadataResponse` *(admin)* (triggers Jellyfin metadata refresh for the issue's `media_item_id`, records audit entry)
 - `GET    /api/hub/issues/:id/screenshot` -> serves sanitized PNG/JPEG/WebP screenshot with `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, `Cache-Control: private, max-age=300`
-- `POST   /api/hub/issues/:id/screenshot` (raw image bytes, max `4 MiB`) -> `200 ScreenshotUploadResponse` (reporter or admin; validates magic bytes/dimensions and strips metadata via `attachments::sanitize_screenshot`; broadcasts `IssueUpdated`)
-- `DELETE /api/hub/issues/:id/screenshot` -> `200 { "ok": true }` (reporter or admin; removes file from disk; broadcasts `IssueUpdated`)
+- `POST   /api/hub/issues/:id/screenshot` (raw image bytes, max `4 MiB`) -> `200 ScreenshotUploadResponse` (admin at any status, or reporter **only while `open`** and rate-limited via `screenshot_limiter` at 6/60s; validates magic bytes/dimensions and strips metadata via allowlist-only `attachments::sanitize_screenshot`; broadcasts `IssueUpdated`)
+- `DELETE /api/hub/issues/:id/screenshot` -> `200 { "ok": true }` (admin at any status, or reporter **only while `open`**; removes file from disk; broadcasts `IssueUpdated`)
 
 ### Announcements (`announcements.rs`) — requires session
 - `GET    /api/hub/announcements` -> `200 AnnouncementsResponse` (active, non-dismissed announcements for caller)
@@ -110,10 +113,11 @@ All McHub backend endpoints live under `/api/hub/*` so Jellyseerr's `/api/v1/*` 
 - `POST   /api/hub/admin/alerts/test` -> `200 AlertTestResponse` (dispatches a test alert to all configured outbound webhook channels + audit entry)
 
 ### Inbound Webhooks (`notifications.rs`, `ingest.rs`) — shared secret auth
+- Both endpoints enforce per-IP rate limits (`webhook_limiter`: 60/60s; `webhook_auth_fail_limiter`: 10 failed auth attempts/60s), verify secrets via constant-time SHA-256 comparison from `X-McHub-Secret`, `X-McHub-Webhook-Secret`, `Authorization: Bearer <secret>`, or HTTP Basic password (`Authorization: Basic ...`), and **reject `?secret=` query parameters** (`401`).
 - `POST /api/hub/webhooks/seerr` (`SeerrWebhookPayload`) -> `200 { "ok": true, "notified": usize }`
-  - Fails closed (`503`) if `MCHUB_SEERR_WEBHOOK_SECRET` is unset. Authenticates via constant-time SHA-256 comparison of `X-McHub-Webhook-Secret` or `Authorization: Bearer <secret>`. Creates in-app `SeerrAvailable` notifications for the requester (or admins if unmatched).
+  - Fails closed (`503`) if `MCHUB_SEERR_WEBHOOK_SECRET` is unset. Creates in-app `SeerrAvailable` notifications for the requester (or admins if unmatched).
 - `POST /api/hub/webhooks/just-added` (Jellyfin Webhook Plugin, Sonarr, or Radarr JSON payload) -> `202 { "ok": true, "queued": usize, "ignored": false }` (or `200 { "ok": true, "queued": 0, "ignored": true }`)
-  - Fails closed (`503`) if `MCHUB_INGEST_WEBHOOK_SECRET` is unset. Authenticates via `X-McHub-Webhook-Secret` or `Authorization: Bearer <secret>`. Debounces bursts (`MCHUB_INGEST_DEBOUNCE_SECS`) via `JustAddedBatcher` and posts grouped "Just Added" announcements into `#tv` and `#movies` as Library Bot.
+  - Fails closed (`503`) if `MCHUB_INGEST_WEBHOOK_SECRET` is unset. Enforces title (`<= 256` chars), episode count (`<= 50`/request), safe `ItemId`, and bounded batcher caps (`256` pending batches, `200` episodes/batch); ignores Jellyfin `Season`/`Series` notifications. Debounces bursts (`MCHUB_INGEST_DEBOUNCE_SECS`) via `JustAddedBatcher`, invalidates `MediaHomeCache`, and posts grouped "Just Added" announcements into `#tv` and `#movies` as Library Bot.
 
 ---
 
@@ -121,28 +125,28 @@ All McHub backend endpoints live under `/api/hub/*` so Jellyseerr's `/api/v1/*` 
 
 | Module | Responsibility |
 | :--- | :--- |
-| `main.rs` | Loads `.env` (`dotenvy`), initializes `tracing-subscriber` (`RUST_LOG`) and `rustls` ring provider, builds `AppState`, spawns periodic session/mute pruner (15 min) and scheduled `VACUUM INTO` backup loop, serves Axum with `ConnectInfo<SocketAddr>`, and flushes pending `JustAddedBatcher` items on graceful `SIGINT`/`SIGTERM` shutdown. |
-| `lib.rs` | Declares all 20 server modules, wires `build_router(Arc<AppState>)`, applies route body limits and global `security_headers_middleware` (`X-Content-Type-Options`, `Referrer-Policy`, `Permissions-Policy`, `X-Frame-Options`, `STRICT_CSP`), and serves static assets + SPA fallback from `config.dist_dir`. |
-| `config.rs` | Parses and validates all `MCHUB_*`, `JELLYFIN_*`, `JELLYSEERR_*`, `SONARR_*`, and `RADARR_*` environment variables into `Config`, validates `http`/`https` URLs, derives `public_origin`, and builds `PublicConfig`. |
+| `main.rs` | Loads `.env` (`dotenvy`), initializes `tracing-subscriber` (`RUST_LOG`) and `rustls` ring provider, builds `AppState`, spawns periodic session/mute pruner (15 min), vote-alert outbox retry loop (30s), and restart-safe scheduled `VACUUM INTO` backup loop (`next_backup_delay`), serves Axum with `ConnectInfo<SocketAddr>`, and flushes pending `JustAddedBatcher` items on graceful `SIGINT`/`SIGTERM` shutdown. |
+| `lib.rs` | Declares all 20 server modules, wires `build_router(Arc<AppState>)` (including `/api/hub/health` and `/api/hub/ready`), applies route body limits, `strip_untrusted_proxy_headers_middleware`, and global `security_headers_middleware` (`X-Content-Type-Options`, `Referrer-Policy`, `Permissions-Policy`, `X-Frame-Options`, origin-scoped `build_strict_csp`), and serves static assets + SPA fallback from `config.dist_dir` with gzip/Brotli `CompressionLayer` and immutable caching for Trunk-hashed assets. |
+| `config.rs` | Parses and validates all `MCHUB_*`, `JELLYFIN_*`, `JELLYSEERR_*`, `SONARR_*`, and `RADARR_*` environment variables into `Config` (with secret-redacting `Debug`), parses `IpCidr` lists for `MCHUB_TRUSTED_PROXIES`, enforces the non-loopback `MCHUB_DEMO_ALLOW_PUBLIC` guard, derives bind-based `MCHUB_PUBLIC_URL` fallback, and builds `PublicConfig`. |
 | `error.rs` | `ApiError` enum and `ApiResult<T>` alias serializing as `mchub_models::ApiErrorResponse { error, code }`. Logs `Internal` errors server-side and returns a generic client message. |
-| `crypto.rs` | AES-256-GCM encryption/decryption with random 96-bit `OsRng` nonces per write, `master.key` (`0600`) persistence when `MCHUB_SESSION_SECRET` is unset, CSPRNG session token generation, and SHA-256 token hashing. |
-| `db.rs` | Bundled SQLite (`rusqlite` + `r2d2_sqlite`) in `WAL` mode (`foreign_keys = ON`, `busy_timeout = 5000`). Owns schema initialization, idempotent demo data seeding, and queries for users, sessions, chat channels/messages/reactions/read cursors, issues/votes/comments/merges, announcements, notifications, mutes, audit log, workspace continuity/drafts/devices, and `VACUUM INTO` snapshots. |
-| `state.rs` | `AppState` container holding `Config`, `Db`, `Crypto`, `reqwest` clients (`http` 15s + `proxy_http` 30s, no auto-redirects), `ChatHub`, sliding-window limiters (`login_limiter`, `chat_limiter`, `issue_limiter`), `PlaybackSnapshotCache` (15-min TTL), `UpcomingCache` (5-min TTL), and `JustAddedBatcher`. |
-| `auth.rs` | `AuthUser` Axum extractor (`mchub_session` cookie lookup + token decryption via `spawn_blocking`), login/logout/me handlers, CSRF `Origin`/`Referer` verification, forwarded-header helpers, and `SeerrStatus` builder. |
-| `jellyfin.rs` | Jellyfin REST client (`Users/AuthenticateByName`, library home/search/live TV, artwork/avatar proxy, Quick Connect status & authorization, `/Sessions` playback diagnostics, live Admin Pulse, item metadata refresh) plus deterministic Demo Mode fixtures. |
+| `crypto.rs` | AES-256-GCM encryption/decryption with random 96-bit `OsRng` nonces per write; accepts 64-hex keys or >=32-char passphrases via RFC 5869 HKDF-SHA256 (with transparent legacy SHA-256 decryption & re-encryption), `master.key` (`0600`) persistence and permission tightening when `MCHUB_SESSION_SECRET` is unset, CSPRNG session token generation, and SHA-256 token hashing. |
+| `db.rs` | Bundled SQLite (`rusqlite` + `r2d2_sqlite`) in `WAL` mode (`foreign_keys = ON`, `busy_timeout = 5000`) with `0700` dir / `0600` DB+WAL+SHM permission tightening. Owns `PRAGMA user_version` migrations (latest v4) with automatic pre-migration `VACUUM INTO` backups and downgrade refusal, idempotent demo seeding, and queries for users, sessions, chat channels/messages/reactions/read cursors/composite pagination, issues/votes/canonical duplicate resolution/comments/merges/alert outbox, announcements, notifications, mutes, audit log, workspace continuity/monotonic draft revisions/devices, and `VACUUM INTO` snapshots. |
+| `state.rs` | `AppState` container holding `Config`, `Db`, `Crypto`, `reqwest` clients (`http` 15s + `proxy_http` 30s, no auto-redirects), `ChatHub`, multi-bucket `AuthRateLimiter`s (`login_limiter`, `seerr_connect_limiter`, `quick_connect_limiter`), sliding-window limiters (`webhook_limiter`, `webhook_auth_fail_limiter`, `chat_limiter`, `issue_limiter`, `issue_severity_limiter`, `screenshot_limiter`), `PlaybackSnapshotCache` (15-min TTL), `UpcomingCache` (5-min TTL), `SessionValidationCache`, `MediaHomeCache` (20s TTL), and `JustAddedBatcher`. |
+| `auth.rs` | `AuthUser` Axum extractor (`mchub_session` cookie lookup + token decryption & transparent legacy re-encryption via `spawn_blocking`), login/logout/me handlers, CSRF `Origin`/`Referer` verification, CIDR-checked right-to-left `X-Forwarded-For` / `X-Real-IP` helpers, and `SeerrStatus` builder. |
+| `jellyfin.rs` | Jellyfin REST client (`Users/AuthenticateByName`, 15-min `/Users/Me` session revalidation & forced caller verification before `JELLYFIN_API_KEY` escalation, library home/search/live TV, 10 MiB streaming artwork/avatar proxy, Quick Connect status & authorization, `/Sessions` playback diagnostics, live Admin Pulse, item metadata refresh) plus deterministic Demo Mode fixtures. |
 | `media.rs` | Axum router for `/api/hub/media/*`, `/api/hub/users/:user_id/avatar`, and `/api/hub/jellyfin/quick-connect/*`. |
-| `seerr.rs` | Jellyseerr / Seerr SSO authentication (`authenticate_with_jellyfin`, `authenticate_local`), `/api/hub/seerr/*` API router, authenticated reverse proxy (`/seerr-proxy/*` and root passthroughs), cookie-jar rotation, HTML/Location rewriting, `/seerr-bridge.js` injection, and Demo Mode preview page. |
-| `chat.rs` | `ChatHub` WebSocket broker (presence tracking, live device registry, channel/global & user-targeted dispatch), `/api/hub/chat/*` REST router, and `GET /api/hub/ws` handler. |
+| `seerr.rs` | Jellyseerr / Seerr SSO authentication (`authenticate_with_jellyfin`, `authenticate_local`), `/api/hub/seerr/*` API router (with session-scoped `SeerrStatusUpdated` events), authenticated reverse proxy (`/seerr-proxy/*` and root passthroughs) with path canonicalization, `Cache-Control: private, no-store`, cookie-jar rotation, HTML/Location rewriting, `/seerr-bridge.js` injection, and Demo Mode preview page. |
+| `chat.rs` | `ChatHub` WebSocket broker (presence tracking, live device registry, global `512`-slot & per-user `128`-slot channels, session-scoped dispatch, close code `4000` `"resync"` on lag), `/api/hub/chat/*` REST router, and `GET /api/hub/ws` handler. |
 | `sync.rs` | `/api/hub/sync*` REST router for multi-device workspace continuity state and scoped unsent drafts. |
-| `issues.rs` | `/api/hub/issues*` REST router (CRUD, playback context, duplicate detection, voting, comments, duplicate merging, metadata refresh, and screenshot upload/download/delete). |
-| `attachments.rs` | Binary image validation & metadata sanitizer (`sanitize_screenshot` for PNG, JPEG, WebP up to `4 MiB` / `8192×8192`) and safe on-disk storage under `$MCHUB_DATA_DIR/uploads/issues/`. |
+| `issues.rs` | `/api/hub/issues*` REST router (CRUD, playback context, duplicate detection, canonical duplicate voting, comments, duplicate merging, metadata refresh, reporter severity rate-limiting, outage alert latching, and open-only reporter screenshot upload/download/delete). |
+| `attachments.rs` | Allowlist-only binary image validation & metadata sanitizer (`sanitize_screenshot` for PNG, JPEG, WebP up to `4 MiB` / `8192×8192`, stripping EXIF/XMP/ICC/text metadata and clearing WebP `VP8X` flags) and safe `0600` on-disk storage under `$MCHUB_DATA_DIR/uploads/issues/`. |
 | `announcements.rs` | `/api/hub/announcements*` REST router for admin-created banners and per-user dismissal synced across devices. |
-| `notifications.rs` | `/api/hub/notifications*` REST router, `notify_user` helper, shared webhook secret extraction & constant-time comparison, and `POST /api/hub/webhooks/seerr`. |
-| `admin.rs` | Admin-gated `/api/hub/admin/*` router (live pulse, usage insights, audit log, user list, chat mutes, backup listing/trigger, ops status, and outbound test alerts). |
-| `backup.rs` | Online SQLite `VACUUM INTO` snapshot creation (mode `0600` inside `0700` `$MCHUB_DATA_DIR/backups/`), listing, and count-based rotation (`MCHUB_BACKUP_RETAIN_COUNT`). |
+| `notifications.rs` | `/api/hub/notifications*` REST router, `notify_user` helper, header/Basic webhook secret extraction & constant-time comparison, and `POST /api/hub/webhooks/seerr`. |
+| `admin.rs` | Admin-gated `/api/hub/admin/*` router (with revalidated admin checks, live pulse, usage insights, audit log, user list, chat mutes, backup listing/trigger, ops status, and outbound test alerts). |
+| `backup.rs` | Online SQLite `VACUUM INTO` snapshot creation (mode `0600` inside `0700` `$MCHUB_DATA_DIR/backups/`), listing, restart-safe `next_backup_delay` scheduling, and count-based rotation (`MCHUB_BACKUP_RETAIN_COUNT`, preserving `pre-migration-*.sqlite` files). |
 | `upcoming.rs` | Aggregates upcoming TV episodes and movie releases from Sonarr, Radarr, and Jellyseerr into `Vec<UpcomingDrop>` with in-memory TTL caching. |
-| `webhooks.rs` | Outbound admin alert formatter and async dispatcher supporting Discord, ntfy, Pushover, Gotify, and Telegram (`NewIssue`, `OutageIssue`, `VoteThreshold`, `TestAlert`). |
-| `ingest.rs` | `JustAddedBatcher` debouncer and `POST /api/hub/webhooks/just-added` handler parsing Jellyfin Webhook Plugin, Sonarr, and Radarr payloads into batched Library Bot posts. |
+| `webhooks.rs` | Outbound admin alert formatter, async dispatcher, and durable vote-threshold outbox retry worker (`process_pending_vote_alerts`) supporting Discord, ntfy, Pushover, Gotify, and Telegram (`NewIssue`, `OutageIssue`, `VoteThreshold`, `TestAlert`) with URL/token-redacted errors. |
+| `ingest.rs` | Bounded `JustAddedBatcher` debouncer and `POST /api/hub/webhooks/just-added` handler parsing Jellyfin Webhook Plugin, Sonarr, and Radarr payloads into batched Library Bot posts. |
 
 ---
 
@@ -166,7 +170,7 @@ All McHub backend endpoints live under `/api/hub/*` so Jellyseerr's `/api/v1/*` 
 | `pages/guide.rs` | TV & App Setup guide (`/guide`) with one-click watch address copy, Quick Connect launcher, and platform setup cards. |
 
 ### Shared Models (`crates/mchub-models/src/lib.rs`)
-Shared `serde` DTOs, validation bounds (`MAX_SCREENSHOT_BYTES`, `MAX_DRAFT_JSON_CHARS`, `MAX_MESSAGE_CHARS`, etc.), `REACTION_CHOICES`, `ADMIN_CANNED_REPLIES`, and canonical enums (`MediaKind`, `Platform`, `IssueStatus`, `IssueSeverity`, `AnnouncementTone`, `NotificationKind`, `DeviceFormFactor`, `WsClientEvent`, `WsServerEvent`) compiled for both native server and `wasm32-unknown-unknown`.
+Shared `serde` DTOs, validation bounds (`MAX_SCREENSHOT_BYTES`, `MAX_DRAFT_JSON_CHARS`, `MAX_CHAT_BODY_CHARS`, etc.), `REACTION_CHOICES`, `ADMIN_CANNED_REPLIES`, and canonical enums (`MediaKind`, `Platform`, `IssueStatus`, `IssueSeverity`, `AnnouncementTone`, `NotificationKind`, `DeviceFormFactor`, `WsClientEvent`, `WsServerEvent`) compiled for both native server and `wasm32-unknown-unknown`.
 
 ---
 

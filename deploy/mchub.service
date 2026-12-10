@@ -7,7 +7,7 @@
 #        sudo install -d -m 0755 /opt/mchub
 #        sudo install -m 0755 target/release/mchub-server /opt/mchub/mchub-server
 #        sudo cp -r dist /opt/mchub/dist
-#   3. Create environment file (mode 0600, owned by root:mchub or mchub:mchub):
+#   3. Create environment file (mode 0640 owned by root:mchub, or 0600 owned by mchub:mchub):
 #        sudo install -d -m 0750 -o root -g mchub /etc/mchub
 #        sudo install -m 0640 -o root -g mchub .env.example /etc/mchub/mchub.env
 #        # Edit /etc/mchub/mchub.env and set MCHUB_DATA_DIR=/var/lib/mchub,

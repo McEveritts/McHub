@@ -1,6 +1,8 @@
 # Example Caddy reverse proxy for McHub (replace hub.example.com with your domain).
 # Set MCHUB_BIND=127.0.0.1:8080 and MCHUB_TRUST_PROXY=true in .env when serving
-# McHub exclusively behind this proxy.
+# McHub exclusively behind this proxy. MCHUB_TRUSTED_PROXIES defaults to
+# 127.0.0.0/8,::1/128 (which covers a local Caddy instance); add Caddy's IP or
+# Docker bridge CIDR if Caddy connects over a non-loopback network.
 
 hub.example.com {
     encode zstd gzip

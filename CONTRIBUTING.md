@@ -38,8 +38,8 @@ Install the following tools:
 This builds `./dist` if missing and launches `mchub-server` at `http://127.0.0.1:8080` with deterministic mock Jellyfin data, a preview `/seerr-proxy/` page, seeded chat channels, and sample Help & Fixes reports.
 
 Demo accounts:
-- Member: `alex` / `demo`
-- Administrator: `admin` / `admin`
+- Members: `alex` / `demo` (`Alex Rivera`), `sam` / `demo` (`Sam Chen`)
+- Administrator: `admin` / `admin` (display name `Taylor (Admin)`)
 
 ### Full release build
 
@@ -102,7 +102,7 @@ McHub's UI follows **AetherFlow UI v2 ("Softened A")**, and key visual, accessib
 - Keep PRs focused on a single feature, fix, or refactor.
 - Update [`ARCHITECTURE.md`](ARCHITECTURE.md) if you add or change HTTP/WebSocket routes or workspace module boundaries.
 - Update [`.env.example`](.env.example) and [`README.md`](README.md) if you add, rename, or change environment variables.
-- Add or update tests in `crates/mchub-server/tests/integration.rs`, crate unit tests, or `crates/mchub-web/tests/design_contract.rs`.
+- Add or update tests in `crates/mchub-server/tests/` (`integration.rs`, `security_hardening.rs`, `reliability.rs`), crate unit tests, or `crates/mchub-web/tests/design_contract.rs`.
 - Never commit `.env` files, real hostnames, tokens, API keys, or personal information.
 
 ## Reporting Security Issues
