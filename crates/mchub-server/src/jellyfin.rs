@@ -368,6 +368,12 @@ pub async fn revalidate_session(
         state
             .session_validation_cache
             .invalidate(&auth.session.token_hash);
+        state
+            .session_last_seen_throttle
+            .invalidate(&auth.session.token_hash);
+        state
+            .chat
+            .disconnect_session(&auth.session.user.id, &auth.session.token_hash);
         return Err(ApiError::Unauthorized(
             "Session expired or revoked in Jellyfin".into(),
         ));
@@ -413,6 +419,12 @@ pub async fn revalidate_session(
         state
             .session_validation_cache
             .invalidate(&auth.session.token_hash);
+        state
+            .session_last_seen_throttle
+            .invalidate(&auth.session.token_hash);
+        state
+            .chat
+            .disconnect_session(&auth.session.user.id, &auth.session.token_hash);
         return Err(ApiError::Unauthorized(
             "Jellyfin account is disabled".into(),
         ));

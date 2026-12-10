@@ -606,6 +606,7 @@ fn AuthenticatedShell() -> impl IntoView {
     let ctx = crate::app();
     let ws_state = StoredValue::new_local(Rc::new(RefCell::new(WsManagerState::new())));
     let ops_drawer_open = RwSignal::new(false);
+    let sessions_modal_open = RwSignal::new(false);
     let devices_open = RwSignal::new(false);
     let account_open = RwSignal::new(false);
     let signout_confirm = RwSignal::new(false);
@@ -1581,6 +1582,20 @@ fn AuthenticatedShell() -> impl IntoView {
                                                     <span>"TV & App Setup"</span>
                                                 </button>
 
+                                                <button
+                                                    id="account-sessions-btn"
+                                                    type="button"
+                                                    class="mh-menu-item"
+                                                    role="menuitem"
+                                                    on:click=move |_| {
+                                                        account_open.set(false);
+                                                        sessions_modal_open.set(true);
+                                                    }
+                                                >
+                                                    <Icon name=IconName::ShieldCheck class="af-icon--sm" />
+                                                    <span>"Signed-in sessions"</span>
+                                                </button>
+
                                                 <div class="mh-menu-divider" role="separator"></div>
 
                                                 <button
@@ -1792,6 +1807,7 @@ fn AuthenticatedShell() -> impl IntoView {
 
             <modals::QuickConnectModal />
             <modals::AnnouncementModal />
+            <crate::sessions::SessionsModal open=sessions_modal_open />
             {move || {
                 is_admin_memo
                     .get()

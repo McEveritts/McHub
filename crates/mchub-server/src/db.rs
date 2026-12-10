@@ -79,7 +79,34 @@ pub struct IssueFilter {
     pub offset: i64,
 }
 
-pub const LATEST_SCHEMA_VERSION: i64 = 4;
+#[derive(Clone)]
+pub struct UserSessionRow {
+    pub token_hash: String,
+    pub jf_token_enc: Vec<u8>,
+    pub jf_device_id: String,
+    pub created_at: String,
+    pub last_seen_at: String,
+    pub expires_at: String,
+    pub user_agent: Option<String>,
+    pub ip_prefix: Option<String>,
+}
+
+impl std::fmt::Debug for UserSessionRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UserSessionRow")
+            .field("token_hash", &"[REDACTED]")
+            .field("jf_token_enc", &"[REDACTED]")
+            .field("jf_device_id", &self.jf_device_id)
+            .field("created_at", &self.created_at)
+            .field("last_seen_at", &self.last_seen_at)
+            .field("expires_at", &self.expires_at)
+            .field("user_agent", &self.user_agent)
+            .field("ip_prefix", &self.ip_prefix)
+            .finish()
+    }
+}
+
+pub const LATEST_SCHEMA_VERSION: i64 = 5;
 
 #[cfg(unix)]
 pub fn tighten_dir_permissions(dir: &Path) {
@@ -343,6 +370,11 @@ impl Db {
                 apply_migration_v4(&tx)?;
                 tx.execute_batch("PRAGMA user_version = 4;")
                     .context("Failed to set PRAGMA user_version = 4")?;
+            }
+            if current_version < 5 {
+                apply_migration_v5(&tx)?;
+                tx.execute_batch("PRAGMA user_version = 5;")
+                    .context("Failed to set PRAGMA user_version = 5")?;
             }
 
             tx.commit()
@@ -1092,6 +1124,8 @@ impl Db {
         seerr_email: Option<&str>,
         seerr_last_error: Option<&str>,
         expires_at: &str,
+        user_agent: Option<&str>,
+        ip_prefix: Option<&str>,
     ) -> ApiResult<()> {
         let conn = self.conn()?;
         let now = now_iso();
@@ -1099,8 +1133,8 @@ impl Db {
             "INSERT INTO sessions (
                 token_hash, user_id, jf_token_enc, jf_device_id,
                 seerr_cookies_enc, seerr_username, seerr_email, seerr_last_error,
-                created_at, expires_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                created_at, expires_at, last_seen_at, user_agent, ip_prefix
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 token_hash,
                 user_id,
@@ -1112,6 +1146,9 @@ impl Db {
                 seerr_last_error,
                 now,
                 expires_at,
+                now,
+                user_agent,
+                ip_prefix,
             ],
         )?;
         Ok(())
@@ -1218,6 +1255,108 @@ impl Db {
             params![token_hash],
         )?;
         Ok(())
+    }
+
+    pub fn list_user_sessions(&self, user_id: &str) -> ApiResult<Vec<UserSessionRow>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT
+                token_hash,
+                jf_token_enc,
+                jf_device_id,
+                created_at,
+                COALESCE(last_seen_at, created_at) AS last_seen_at,
+                expires_at,
+                user_agent,
+                ip_prefix
+             FROM sessions
+             WHERE user_id = ?1
+             ORDER BY COALESCE(last_seen_at, created_at) DESC, created_at DESC",
+        )?;
+        let rows = stmt
+            .query_map(params![user_id], |row| {
+                Ok(UserSessionRow {
+                    token_hash: row.get(0)?,
+                    jf_token_enc: row.get(1)?,
+                    jf_device_id: row.get(2)?,
+                    created_at: row.get(3)?,
+                    last_seen_at: row.get(4)?,
+                    expires_at: row.get(5)?,
+                    user_agent: row.get(6)?,
+                    ip_prefix: row.get(7)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut active = Vec::with_capacity(rows.len());
+        for row in rows {
+            if is_expired(&row.expires_at) {
+                let _ = conn.execute(
+                    "DELETE FROM sessions WHERE token_hash = ?1",
+                    params![row.token_hash],
+                );
+            } else {
+                active.push(row);
+            }
+        }
+        Ok(active)
+    }
+
+    pub fn touch_session_last_seen(&self, token_hash: &str) -> ApiResult<()> {
+        let conn = self.conn()?;
+        let now = now_iso();
+        conn.execute(
+            "UPDATE sessions SET last_seen_at = ?1 WHERE token_hash = ?2",
+            params![now, token_hash],
+        )?;
+        Ok(())
+    }
+
+    /// Deletes all sessions for `user_id` except `keep_token_hash` and returns the removed
+    /// session rows so callers can invalidate caches, disconnect WebSockets, and notify Jellyfin.
+    pub fn delete_other_user_sessions(
+        &self,
+        user_id: &str,
+        keep_token_hash: &str,
+    ) -> ApiResult<Vec<UserSessionRow>> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        let removed: Vec<UserSessionRow> = {
+            let mut stmt = tx.prepare(
+                "SELECT
+                    token_hash,
+                    jf_token_enc,
+                    jf_device_id,
+                    created_at,
+                    COALESCE(last_seen_at, created_at) AS last_seen_at,
+                    expires_at,
+                    user_agent,
+                    ip_prefix
+                 FROM sessions
+                 WHERE user_id = ?1 AND token_hash != ?2",
+            )?;
+            let mapped = stmt
+                .query_map(params![user_id, keep_token_hash], |row| {
+                    Ok(UserSessionRow {
+                        token_hash: row.get(0)?,
+                        jf_token_enc: row.get(1)?,
+                        jf_device_id: row.get(2)?,
+                        created_at: row.get(3)?,
+                        last_seen_at: row.get(4)?,
+                        expires_at: row.get(5)?,
+                        user_agent: row.get(6)?,
+                        ip_prefix: row.get(7)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            mapped
+        };
+        tx.execute(
+            "DELETE FROM sessions WHERE user_id = ?1 AND token_hash != ?2",
+            params![user_id, keep_token_hash],
+        )?;
+        tx.commit()?;
+        Ok(removed)
     }
 
     pub fn prune_expired_sessions(&self) -> ApiResult<usize> {
@@ -4126,6 +4265,15 @@ fn apply_migration_v4(conn: &Connection) -> anyhow::Result<()> {
         ",
     )
     .context("Failed to apply migration v4 draft revisions table")?;
+    Ok(())
+}
+
+fn apply_migration_v5(conn: &Connection) -> anyhow::Result<()> {
+    ensure_column(conn, "sessions", "last_seen_at", "TEXT")?;
+    ensure_column(conn, "sessions", "user_agent", "TEXT")?;
+    ensure_column(conn, "sessions", "ip_prefix", "TEXT")?;
+    conn.execute_batch("UPDATE sessions SET last_seen_at = created_at WHERE last_seen_at IS NULL;")
+        .context("Failed to backfill sessions.last_seen_at in migration v5")?;
     Ok(())
 }
 

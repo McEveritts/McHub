@@ -218,6 +218,35 @@ pub struct SessionResponse {
     pub expires_at: String,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AuthSessionInfo {
+    /// Opaque public session identifier derived from the server-side token hash (never the token).
+    pub id: String,
+    pub created_at: String,
+    pub last_seen_at: String,
+    pub expires_at: String,
+    pub device_label: String,
+    pub ip_prefix: Option<String>,
+    pub is_current: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AuthSessionsResponse {
+    pub sessions: Vec<AuthSessionInfo>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RevokeSessionResponse {
+    pub ok: bool,
+    pub revoked_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RevokeOtherSessionsResponse {
+    pub ok: bool,
+    pub revoked_count: usize,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct LoginRequest {
     pub username: String,

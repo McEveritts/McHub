@@ -6,6 +6,7 @@ pub mod components;
 pub mod icons;
 pub mod modals;
 pub mod pages;
+pub mod sessions;
 pub mod shell;
 
 use std::collections::HashMap;

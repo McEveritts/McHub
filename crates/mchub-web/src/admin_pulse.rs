@@ -10,8 +10,8 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::api::{
-    api_delete, api_get, api_post, api_post_empty, clean_display_name, fmt_date_time,
-    fmt_relative_time, focus_by_id, humanize_transcode_reason,
+    api_delete, api_get, api_post, api_post_empty, clean_display_name, encode_uri_component,
+    fmt_date_time, fmt_relative_time, focus_by_id, humanize_transcode_reason,
 };
 use crate::components::{Callout, Chip, EmptyState, KpiTile};
 use crate::icons::{Icon, IconName};
@@ -89,6 +89,7 @@ fn audit_action_label(slug: &str) -> String {
         "screenshot_deleted" => "Photo removed".to_string(),
         "metadata_refreshed" => "Metadata refreshed".to_string(),
         "backup_created" => "Backup created".to_string(),
+        "backup_downloaded" => "Backup downloaded".to_string(),
         "user_muted" => "Member timed out".to_string(),
         "user_unmuted" => "Timeout removed".to_string(),
         "message_pinned" => "Message pinned".to_string(),
@@ -1247,10 +1248,27 @@ pub fn AdminOpsDrawer(open: RwSignal<bool>) -> impl IntoView {
                                                                     } else {
                                                                         format!("{} KB", (f.bytes / 1024).max(1))
                                                                     };
+                                                                    let download_href = format!(
+                                                                        "/api/hub/admin/backups/{}/download",
+                                                                        encode_uri_component(&f.filename)
+                                                                    );
+                                                                    let download_name = f.filename.clone();
+                                                                    let download_aria = format!("Download backup {}", f.filename);
                                                                     view! {
-                                                                        <div class="mh-ops-list-row">
-                                                                            <code class="mh-ops-filename">{f.filename}</code>
-                                                                            <span class="mh-muted">{format!("{size_label} · {}", fmt_date_time(&f.created_at))}</span>
+                                                                        <div class="mh-ops-list-row mh-ops-backup-row">
+                                                                            <div class="mh-ops-backup-meta">
+                                                                                <code class="mh-ops-filename">{f.filename}</code>
+                                                                                <span class="mh-muted">{format!("{size_label} · {}", fmt_date_time(&f.created_at))}</span>
+                                                                            </div>
+                                                                            <a
+                                                                                class="af-v2-btn af-v2-btn--sm mh-ops-backup-dl"
+                                                                                href=download_href
+                                                                                download=download_name
+                                                                                aria-label=download_aria
+                                                                            >
+                                                                                <Icon name=IconName::Download class="af-icon--sm" />
+                                                                                <span>"Download"</span>
+                                                                            </a>
                                                                         </div>
                                                                     }
                                                                 }).collect_view()}

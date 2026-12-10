@@ -31,7 +31,7 @@ use mchub_models::{
     MAX_SEARCH_QUERY_CHARS, MAX_SYNC_PATH_CHARS, MAX_THREAD_TITLE_CHARS,
 };
 use serde::Deserialize;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use tracing::warn;
 
 use crate::{
@@ -48,10 +48,12 @@ const THREAD_REPLY_LIMIT: i64 = 250;
 const GLOBAL_BROADCAST_CAPACITY: usize = 512;
 const USER_CHANNEL_CAPACITY: usize = 128;
 const WS_CLOSE_RESYNC_CODE: u16 = 4000;
+const WS_CLOSE_SESSION_REVOKED_CODE: u16 = 4001;
 
 struct UserConnEntry {
     session_hash: String,
     tx: broadcast::Sender<WsServerEvent>,
+    close_tx: watch::Sender<bool>,
 }
 
 #[derive(Clone)]
@@ -262,19 +264,66 @@ impl ChatHub {
         }
     }
 
+    pub fn disconnect_session(&self, user_id: &str, session_hash: &str) {
+        let closers: Vec<watch::Sender<bool>> = {
+            let guard = self.user_conns.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .get(user_id)
+                .map(|conns| {
+                    conns
+                        .values()
+                        .filter(|entry| entry.session_hash == session_hash)
+                        .map(|entry| entry.close_tx.clone())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        for tx in closers {
+            let _ = tx.send(true);
+        }
+    }
+
+    pub fn disconnect_other_sessions(&self, user_id: &str, keep_session_hash: &str) {
+        let closers: Vec<watch::Sender<bool>> = {
+            let guard = self.user_conns.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .get(user_id)
+                .map(|conns| {
+                    conns
+                        .values()
+                        .filter(|entry| entry.session_hash != keep_session_hash)
+                        .map(|entry| entry.close_tx.clone())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        for tx in closers {
+            let _ = tx.send(true);
+        }
+    }
+
     fn register_user_channel(
         &self,
         user_id: &str,
         conn_id: u64,
         session_hash: String,
-    ) -> (UserConnGuard, broadcast::Receiver<WsServerEvent>) {
+    ) -> (
+        UserConnGuard,
+        broadcast::Receiver<WsServerEvent>,
+        watch::Receiver<bool>,
+    ) {
         let (tx, rx) = broadcast::channel(USER_CHANNEL_CAPACITY);
+        let (close_tx, close_rx) = watch::channel(false);
         {
             let mut guard = self.user_conns.lock().unwrap_or_else(|e| e.into_inner());
-            guard
-                .entry(user_id.to_string())
-                .or_default()
-                .insert(conn_id, UserConnEntry { session_hash, tx });
+            guard.entry(user_id.to_string()).or_default().insert(
+                conn_id,
+                UserConnEntry {
+                    session_hash,
+                    tx,
+                    close_tx,
+                },
+            );
         }
         (
             UserConnGuard {
@@ -283,6 +332,7 @@ impl ChatHub {
                 hub: self.clone(),
             },
             rx,
+            close_rx,
         )
     }
 
@@ -1097,7 +1147,7 @@ async fn handle_ws(state: Arc<AppState>, auth: AuthUser, mut socket: WebSocket) 
     let uid = auth.session.user.id.clone();
     let conn_id = state.chat.next_connection_id();
     let (_presence_guard, online) = state.chat.register_connection(auth.session.user.clone());
-    let (_user_conn_guard, mut user_rx) =
+    let (_user_conn_guard, mut user_rx, mut close_rx) =
         state
             .chat
             .register_user_channel(&uid, conn_id, auth.session.token_hash.clone());
@@ -1551,6 +1601,17 @@ async fn handle_ws(state: Arc<AppState>, auth: AuthUser, mut socket: WebSocket) 
                         break;
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            revoked = close_rx.changed() => {
+                if revoked.is_err() || *close_rx.borrow() {
+                    let _ = socket
+                        .send(Message::Close(Some(CloseFrame {
+                            code: WS_CLOSE_SESSION_REVOKED_CODE,
+                            reason: Cow::Borrowed("session_revoked"),
+                        })))
+                        .await;
+                    break;
                 }
             }
             _ = keepalive.tick() => {

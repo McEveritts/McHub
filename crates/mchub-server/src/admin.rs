@@ -1,11 +1,14 @@
 use std::sync::Arc;
 
 use axum::{
+    body::Body,
     extract::{Path, Query, State},
-    http::HeaderMap,
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    response::{IntoResponse, Response},
     routing::{delete, get, post},
     Json, Router,
 };
+use bytes::Bytes;
 use chrono::{Duration, SecondsFormat, Utc};
 use mchub_models::{
     AdminAuditEntry, AdminLivePulseResponse, AlertTestResponse, BackupFileInfo,
@@ -44,6 +47,7 @@ pub fn api_router() -> Router<Arc<AppState>> {
         .route("/mutes/:user_id", delete(delete_mute))
         .route("/backups", get(get_backups))
         .route("/backups/run", post(trigger_backup))
+        .route("/backups/:name/download", get(download_backup))
         .route("/ops-status", get(get_ops_status))
         .route("/alerts/test", post(trigger_test_alert))
 }
@@ -232,6 +236,75 @@ async fn trigger_backup(
         .await
         .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
     Ok(Json(info))
+}
+
+async fn download_backup(
+    State(state): State<Arc<AppState>>,
+    mut auth: AuthUser,
+    Path(name): Path<String>,
+) -> ApiResult<Response> {
+    require_admin_revalidated(&state, &mut auth).await?;
+
+    let cfg = state.config.clone();
+    let (path, info) =
+        tokio::task::spawn_blocking(move || backup::resolve_backup_for_download(&cfg, &name))
+            .await
+            .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
+
+    let file = tokio::fs::File::open(&path)
+        .await
+        .map_err(|e| ApiError::Internal(format!("Failed to open backup file: {e}")))?;
+    let file_len = file.metadata().await.map(|m| m.len()).unwrap_or(info.bytes);
+
+    let db = state.db.clone();
+    let actor = auth.session.user.clone();
+    let audit_filename = info.filename.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        let summary = format!(
+            "Downloaded SQLite backup {} ({} KB)",
+            audit_filename,
+            (file_len / 1024).max(1)
+        );
+        let _ = db.record_audit(
+            Some(&actor),
+            "backup_downloaded",
+            "backup",
+            &audit_filename,
+            &summary,
+            None,
+        );
+    })
+    .await;
+
+    let stream = futures::stream::try_unfold(file, |mut file| async move {
+        let mut buf = vec![0u8; 64 * 1024];
+        match tokio::io::AsyncReadExt::read(&mut file, &mut buf).await {
+            Ok(0) => Ok(None),
+            Ok(n) => {
+                buf.truncate(n);
+                Ok(Some((Bytes::from(buf), file)))
+            }
+            Err(err) => Err(err),
+        }
+    });
+
+    let disposition = format!("attachment; filename=\"{}\"", info.filename);
+    let mut resp = (StatusCode::OK, Body::from_stream(stream)).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/vnd.sqlite3"),
+    );
+    resp.headers_mut().insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_str(&disposition)
+            .map_err(|e| ApiError::Internal(format!("Invalid Content-Disposition header: {e}")))?,
+    );
+    if let Ok(len_val) = HeaderValue::from_str(&file_len.to_string()) {
+        resp.headers_mut().insert(header::CONTENT_LENGTH, len_val);
+    }
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(resp)
 }
 
 async fn get_ops_status(

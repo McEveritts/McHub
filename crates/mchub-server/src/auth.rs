@@ -3,19 +3,25 @@ use crate::crypto::Crypto;
 use crate::db::SessionRecord;
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
-use axum::extract::{ConnectInfo, FromRequestParts, State};
+use axum::extract::{ConnectInfo, FromRequestParts, Path, State};
 use axum::http::request::Parts;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use chrono::{Duration, SecondsFormat, Utc};
-use mchub_models::{LoginRequest, SeerrStatus, SessionResponse};
+use mchub_models::{
+    AuthSessionInfo, AuthSessionsResponse, LoginRequest, RevokeOtherSessionsResponse,
+    RevokeSessionResponse, SeerrStatus, SessionResponse,
+};
 use std::fmt;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration as StdDuration;
 
 pub const SESSION_COOKIE_NAME: &str = "mchub_session";
+const SESSION_LAST_SEEN_INTERVAL: StdDuration = StdDuration::from_secs(60);
+const MAX_STORED_USER_AGENT_CHARS: usize = 256;
 
 #[derive(Clone)]
 pub struct AuthUser {
@@ -123,6 +129,13 @@ pub fn load_auth_user(state: &AppState, headers: &HeaderMap) -> ApiResult<AuthUs
         },
         None => None,
     };
+
+    if state
+        .session_last_seen_throttle
+        .should_touch(&token_hash, SESSION_LAST_SEEN_INTERVAL)
+    {
+        let _ = state.db.touch_session_last_seen(&token_hash);
+    }
 
     Ok(AuthUser {
         session,
@@ -337,6 +350,12 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/auth/login", post(login_handler))
         .route("/auth/logout", post(logout_handler))
         .route("/auth/me", get(me_handler))
+        .route("/auth/sessions", get(list_sessions_handler))
+        .route(
+            "/auth/sessions/revoke-others",
+            post(revoke_other_sessions_handler),
+        )
+        .route("/auth/sessions/:id", delete(revoke_session_handler))
 }
 
 async fn login_handler(
@@ -397,7 +416,10 @@ async fn login_handler(
             (
                 Some(enc),
                 Some(jf.display_name.clone()),
-                Some(format!("{}@hub.local", jf.username.to_ascii_lowercase())),
+                Some(format!(
+                    "{}@demo.example.com",
+                    jf.username.to_ascii_lowercase()
+                )),
                 None,
             )
         } else {
@@ -415,6 +437,9 @@ async fn login_handler(
     let expires_at = (Utc::now() + Duration::hours(state.config.session_ttl_hours))
         .to_rfc3339_opts(SecondsFormat::Millis, true);
 
+    let user_agent = sanitize_user_agent(&headers);
+    let ip_prefix = truncate_ip_prefix(&ip);
+
     state.db.create_session(
         &token_hash,
         &user.id,
@@ -425,8 +450,11 @@ async fn login_handler(
         seerr_email.as_deref(),
         seerr_last_error.as_deref(),
         &expires_at,
+        user_agent.as_deref(),
+        ip_prefix.as_deref(),
     )?;
     state.session_validation_cache.mark_validated(&token_hash);
+    state.session_last_seen_throttle.mark_touched(&token_hash);
 
     let session_record = SessionRecord {
         token_hash,
@@ -483,8 +511,10 @@ async fn logout_handler(
     if let Some(raw_token) = extract_session_token(&headers) {
         let token_hash = Crypto::hash_token(&raw_token);
         state.session_validation_cache.invalidate(&token_hash);
+        state.session_last_seen_throttle.invalidate(&token_hash);
         if let Ok(Some(session)) = state.db.get_session(&token_hash) {
             let _ = state.db.delete_session(&token_hash);
+            state.chat.disconnect_session(&session.user.id, &token_hash);
             if let Ok(jf_token) = state.crypto.decrypt_str(&session.jf_token_enc) {
                 crate::jellyfin::notify_logout(&state, &jf_token, &session.jf_device_id).await;
             }
@@ -531,6 +561,258 @@ async fn me_handler(State(state): State<Arc<AppState>>, mut auth: AuthUser) -> A
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     Ok(resp)
+}
+
+async fn list_sessions_handler(
+    State(state): State<Arc<AppState>>,
+    mut auth: AuthUser,
+) -> ApiResult<Response> {
+    crate::jellyfin::revalidate_session(&state, &mut auth, false).await?;
+
+    let db = state.db.clone();
+    let user_id = auth.session.user.id.clone();
+    let current_hash = auth.session.token_hash.clone();
+    let rows = tokio::task::spawn_blocking(move || db.list_user_sessions(&user_id))
+        .await
+        .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
+
+    let mut sessions: Vec<AuthSessionInfo> = rows
+        .into_iter()
+        .map(|row| {
+            let is_current = row.token_hash == current_hash;
+            AuthSessionInfo {
+                id: Crypto::session_public_id(&row.token_hash),
+                created_at: row.created_at,
+                last_seen_at: row.last_seen_at,
+                expires_at: row.expires_at,
+                device_label: derive_device_label(row.user_agent.as_deref()),
+                ip_prefix: row.ip_prefix,
+                is_current,
+            }
+        })
+        .collect();
+
+    sessions.sort_by(|a, b| {
+        b.is_current
+            .cmp(&a.is_current)
+            .then_with(|| b.last_seen_at.cmp(&a.last_seen_at))
+            .then_with(|| b.created_at.cmp(&a.created_at))
+    });
+
+    let mut resp = (StatusCode::OK, Json(AuthSessionsResponse { sessions })).into_response();
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(resp)
+}
+
+async fn revoke_session_handler(
+    State(state): State<Arc<AppState>>,
+    mut auth: AuthUser,
+    headers: HeaderMap,
+    remote: Option<ConnectInfo<SocketAddr>>,
+    Path(session_id): Path<String>,
+) -> ApiResult<Response> {
+    let peer = remote.map(|c| c.0);
+    verify_csrf_origin_for_peer(&state.config, &headers, peer)?;
+    crate::jellyfin::revalidate_session(&state, &mut auth, false).await?;
+
+    let target_id = session_id.trim().to_string();
+    if target_id.is_empty() || target_id.len() > 64 {
+        return Err(ApiError::NotFound("Session not found".into()));
+    }
+
+    let db = state.db.clone();
+    let user_id = auth.session.user.id.clone();
+    let target_id_lookup = target_id.clone();
+    let target = tokio::task::spawn_blocking(move || -> ApiResult<_> {
+        let rows = db.list_user_sessions(&user_id)?;
+        let found = rows
+            .into_iter()
+            .find(|r| Crypto::session_public_id(&r.token_hash) == target_id_lookup);
+        if let Some(ref row) = found {
+            db.delete_session(&row.token_hash)?;
+        }
+        Ok(found)
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??
+    .ok_or_else(|| ApiError::NotFound("Session not found".into()))?;
+
+    state
+        .session_validation_cache
+        .invalidate(&target.token_hash);
+    state
+        .session_last_seen_throttle
+        .invalidate(&target.token_hash);
+    state
+        .chat
+        .disconnect_session(&auth.session.user.id, &target.token_hash);
+
+    if let Ok(jf_token) = state.crypto.decrypt_str(&target.jf_token_enc) {
+        crate::jellyfin::notify_logout(&state, &jf_token, &target.jf_device_id).await;
+    }
+
+    let payload = RevokeSessionResponse {
+        ok: true,
+        revoked_id: target_id,
+    };
+    let mut resp = (StatusCode::OK, Json(payload)).into_response();
+    if target.token_hash == auth.session.token_hash {
+        let secure_attr = if request_is_secure_for_peer(&state.config, &headers, peer) {
+            "; Secure"
+        } else {
+            ""
+        };
+        let clear_cookie = format!(
+            "{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0{secure_attr}"
+        );
+        resp.headers_mut().insert(
+            header::SET_COOKIE,
+            HeaderValue::from_str(&clear_cookie)
+                .map_err(|e| ApiError::Internal(format!("Invalid clear cookie header: {e}")))?,
+        );
+    }
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(resp)
+}
+
+async fn revoke_other_sessions_handler(
+    State(state): State<Arc<AppState>>,
+    mut auth: AuthUser,
+    headers: HeaderMap,
+    remote: Option<ConnectInfo<SocketAddr>>,
+) -> ApiResult<Response> {
+    let peer = remote.map(|c| c.0);
+    verify_csrf_origin_for_peer(&state.config, &headers, peer)?;
+    crate::jellyfin::revalidate_session(&state, &mut auth, false).await?;
+
+    let db = state.db.clone();
+    let user_id = auth.session.user.id.clone();
+    let keep_hash = auth.session.token_hash.clone();
+    let removed =
+        tokio::task::spawn_blocking(move || db.delete_other_user_sessions(&user_id, &keep_hash))
+            .await
+            .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
+
+    let revoked_count = removed.len();
+    for row in &removed {
+        state.session_validation_cache.invalidate(&row.token_hash);
+        state.session_last_seen_throttle.invalidate(&row.token_hash);
+        state
+            .chat
+            .disconnect_session(&auth.session.user.id, &row.token_hash);
+    }
+    state
+        .chat
+        .disconnect_other_sessions(&auth.session.user.id, &auth.session.token_hash);
+
+    for row in removed {
+        if let Ok(jf_token) = state.crypto.decrypt_str(&row.jf_token_enc) {
+            crate::jellyfin::notify_logout(&state, &jf_token, &row.jf_device_id).await;
+        }
+    }
+
+    let payload = RevokeOtherSessionsResponse {
+        ok: true,
+        revoked_count,
+    };
+    let mut resp = (StatusCode::OK, Json(payload)).into_response();
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(resp)
+}
+
+pub fn sanitize_user_agent(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(header::USER_AGENT)?.to_str().ok()?;
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_STORED_USER_AGENT_CHARS)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+pub fn truncate_ip_prefix(raw_ip: &str) -> Option<String> {
+    let parsed = raw_ip.trim().parse::<IpAddr>().ok()?;
+    let normalized = match parsed {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+        v4 => v4,
+    };
+    match normalized {
+        IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            Some(format!("{a}.{b}.{c}.0/24"))
+        }
+        IpAddr::V6(v6) => {
+            let [s0, s1, s2, _, _, _, _, _] = v6.segments();
+            let masked = Ipv6Addr::new(s0, s1, s2, 0, 0, 0, 0, 0);
+            Some(format!("{masked}/48"))
+        }
+    }
+}
+
+pub fn derive_device_label(user_agent: Option<&str>) -> String {
+    let Some(ua) = user_agent.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "Web browser".to_string();
+    };
+    let lower = ua.to_ascii_lowercase();
+
+    let browser = if lower.contains("edg/") || lower.contains("edga/") || lower.contains("edgios/")
+    {
+        Some("Edge")
+    } else if lower.contains("opr/") || lower.contains("opera") {
+        Some("Opera")
+    } else if lower.contains("vivaldi/") {
+        Some("Vivaldi")
+    } else if lower.contains("brave") {
+        Some("Brave")
+    } else if lower.contains("firefox/") || lower.contains("fxios/") {
+        Some("Firefox")
+    } else if lower.contains("crios/") || lower.contains("chrome/") {
+        Some("Chrome")
+    } else if lower.contains("chromium/") {
+        Some("Chromium")
+    } else if lower.contains("safari/") {
+        Some("Safari")
+    } else if lower.starts_with("curl/") || lower.contains(" curl/") {
+        Some("curl")
+    } else {
+        None
+    };
+
+    let os = if lower.contains("iphone") {
+        Some("iPhone")
+    } else if lower.contains("ipad") {
+        Some("iPad")
+    } else if lower.contains("android") {
+        Some("Android")
+    } else if lower.contains("cros") {
+        Some("ChromeOS")
+    } else if lower.contains("windows") {
+        Some("Windows")
+    } else if lower.contains("macintosh") || lower.contains("mac os x") {
+        Some("macOS")
+    } else if lower.contains("linux") {
+        Some("Linux")
+    } else {
+        None
+    };
+
+    match (browser, os) {
+        (Some(b), Some(o)) => format!("{b} on {o}"),
+        (Some(b), None) => b.to_string(),
+        (None, Some(o)) => format!("Browser on {o}"),
+        (None, None) => "Web browser".to_string(),
+    }
 }
 
 fn strip_host_port(host: &str) -> &str {
