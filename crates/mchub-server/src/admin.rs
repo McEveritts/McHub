@@ -1,19 +1,22 @@
-use std::sync::Arc;
+use std::{net::SocketAddr, sync::Arc};
 
 use axum::{
     body::Body,
-    extract::{Path, Query, State},
+    extract::{ConnectInfo, Path, Query, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{delete, get, patch, post},
     Json, Router,
 };
 use bytes::Bytes;
 use chrono::{Duration, SecondsFormat, Utc};
 use mchub_models::{
-    AdminAuditEntry, AdminLivePulseResponse, AlertTestResponse, BackupFileInfo,
-    BackupStatusResponse, CreateMuteRequest, OpsStatusResponse, UsageInsightsResponse, UserMute,
-    UserSummary, MAX_MUTE_REASON_CHARS,
+    is_valid_channel_icon, is_valid_channel_slug, AdminAuditEntry, AdminChannelsResponse,
+    AdminLivePulseResponse, AlertTestResponse, BackupFileInfo, BackupStatusResponse,
+    ChannelSummary, CreateChannelRequest, CreateMuteRequest, OpsStatusResponse,
+    ReorderChannelsRequest, UpdateChannelRequest, UsageInsightsResponse, UserMute, UserSummary,
+    WsServerEvent, MAX_ACTIVE_CHANNELS, MAX_CHANNEL_DESC_CHARS, MAX_CHANNEL_NAME_CHARS,
+    MAX_MUTE_REASON_CHARS,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -50,6 +53,12 @@ pub fn api_router() -> Router<Arc<AppState>> {
         .route("/backups/:name/download", get(download_backup))
         .route("/ops-status", get(get_ops_status))
         .route("/alerts/test", post(trigger_test_alert))
+        .route(
+            "/channels",
+            get(list_admin_channels).post(create_admin_channel),
+        )
+        .route("/channels/reorder", post(reorder_admin_channels))
+        .route("/channels/:slug", patch(update_admin_channel))
 }
 
 async fn require_admin_revalidated(state: &AppState, auth: &mut AuthUser) -> ApiResult<()> {
@@ -364,4 +373,221 @@ async fn trigger_test_alert(
     );
 
     Ok(Json(res))
+}
+
+fn validate_channel_name(raw: &str) -> ApiResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::BadRequest("Channel name cannot be empty.".into()));
+    }
+    if trimmed.chars().count() > MAX_CHANNEL_NAME_CHARS {
+        return Err(ApiError::BadRequest(format!(
+            "Channel name must be {MAX_CHANNEL_NAME_CHARS} characters or fewer."
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_channel_description(raw: &str) -> ApiResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() > MAX_CHANNEL_DESC_CHARS {
+        return Err(ApiError::BadRequest(format!(
+            "Channel description must be {MAX_CHANNEL_DESC_CHARS} characters or fewer."
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_channel_icon(raw: &str) -> ApiResult<String> {
+    let trimmed = raw.trim();
+    if !is_valid_channel_icon(trimmed) {
+        return Err(ApiError::BadRequest(format!(
+            "Icon '{trimmed}' is not an allowed channel icon."
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+async fn list_admin_channels(
+    State(state): State<Arc<AppState>>,
+    mut auth: AuthUser,
+) -> ApiResult<Json<AdminChannelsResponse>> {
+    require_admin_revalidated(&state, &mut auth).await?;
+    let db = state.db.clone();
+    let channels = tokio::task::spawn_blocking(move || db.list_all_channels())
+        .await
+        .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
+    let active_count = channels.iter().filter(|c| !c.is_archived()).count();
+    Ok(Json(AdminChannelsResponse {
+        channels,
+        active_count,
+        max_active: MAX_ACTIVE_CHANNELS,
+    }))
+}
+
+async fn create_admin_channel(
+    State(state): State<Arc<AppState>>,
+    mut auth: AuthUser,
+    headers: HeaderMap,
+    remote: Option<ConnectInfo<SocketAddr>>,
+    Json(req): Json<CreateChannelRequest>,
+) -> ApiResult<(StatusCode, Json<ChannelSummary>)> {
+    let peer = remote.map(|c| c.0);
+    auth::verify_csrf_origin_for_peer(&state.config, &headers, peer)?;
+    require_admin_revalidated(&state, &mut auth).await?;
+
+    let name = validate_channel_name(&req.name)?;
+    let description = validate_channel_description(&req.description)?;
+    let icon = validate_channel_icon(&req.icon)?;
+
+    let db = state.db.clone();
+    let actor = auth.session.user.clone();
+    let (created, active_channels) = tokio::task::spawn_blocking(move || -> ApiResult<_> {
+        let created = db.create_channel(&name, &description, &icon, &actor.id)?;
+        let _ = db.record_audit(
+            Some(&actor),
+            "channel_created",
+            "channel",
+            &created.slug,
+            &format!("Created channel {} (#{})", created.name, created.slug),
+            Some(&json!({ "icon": created.icon })),
+        );
+        let active = db.list_channels()?;
+        Ok((created, active))
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
+
+    state.chat.broadcast(WsServerEvent::ChannelsUpdated {
+        channels: active_channels,
+    });
+
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+async fn update_admin_channel(
+    State(state): State<Arc<AppState>>,
+    mut auth: AuthUser,
+    headers: HeaderMap,
+    remote: Option<ConnectInfo<SocketAddr>>,
+    Path(slug): Path<String>,
+    Json(req): Json<UpdateChannelRequest>,
+) -> ApiResult<Json<ChannelSummary>> {
+    let peer = remote.map(|c| c.0);
+    auth::verify_csrf_origin_for_peer(&state.config, &headers, peer)?;
+    require_admin_revalidated(&state, &mut auth).await?;
+
+    let slug = slug.trim().to_string();
+    if !is_valid_channel_slug(&slug) {
+        return Err(ApiError::NotFound(format!("Channel '{slug}' not found")));
+    }
+
+    if req.name.is_none()
+        && req.description.is_none()
+        && req.icon.is_none()
+        && req.archived.is_none()
+    {
+        return Err(ApiError::BadRequest(
+            "Provide at least one channel field to update.".into(),
+        ));
+    }
+
+    let name = req.name.as_deref().map(validate_channel_name).transpose()?;
+    let description = req
+        .description
+        .as_deref()
+        .map(validate_channel_description)
+        .transpose()?;
+    let icon = req.icon.as_deref().map(validate_channel_icon).transpose()?;
+    let archived = req.archived;
+
+    let db = state.db.clone();
+    let actor = auth.session.user.clone();
+    let (updated, active_channels) = tokio::task::spawn_blocking(move || -> ApiResult<_> {
+        let (updated, archive_transition) = db.update_channel(
+            &slug,
+            name.as_deref(),
+            description.as_deref(),
+            icon.as_deref(),
+            archived,
+        )?;
+        let (action, summary) = match archive_transition {
+            Some(true) => (
+                "channel_archived",
+                format!("Archived channel {} (#{})", updated.name, updated.slug),
+            ),
+            Some(false) => (
+                "channel_unarchived",
+                format!("Restored channel {} (#{})", updated.name, updated.slug),
+            ),
+            None => (
+                "channel_updated",
+                format!("Updated channel {} (#{})", updated.name, updated.slug),
+            ),
+        };
+        let _ = db.record_audit(
+            Some(&actor),
+            action,
+            "channel",
+            &updated.slug,
+            &summary,
+            Some(&json!({
+                "name": updated.name,
+                "icon": updated.icon,
+                "archived": updated.is_archived(),
+            })),
+        );
+        let active = db.list_channels()?;
+        Ok((updated, active))
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
+
+    state.chat.broadcast(WsServerEvent::ChannelsUpdated {
+        channels: active_channels,
+    });
+
+    Ok(Json(updated))
+}
+
+async fn reorder_admin_channels(
+    State(state): State<Arc<AppState>>,
+    mut auth: AuthUser,
+    headers: HeaderMap,
+    remote: Option<ConnectInfo<SocketAddr>>,
+    Json(req): Json<ReorderChannelsRequest>,
+) -> ApiResult<Json<AdminChannelsResponse>> {
+    let peer = remote.map(|c| c.0);
+    auth::verify_csrf_origin_for_peer(&state.config, &headers, peer)?;
+    require_admin_revalidated(&state, &mut auth).await?;
+
+    let db = state.db.clone();
+    let actor = auth.session.user.clone();
+    let slugs = req.slugs;
+    let (channels, active_channels) = tokio::task::spawn_blocking(move || -> ApiResult<_> {
+        let channels = db.reorder_channels(&slugs)?;
+        let _ = db.record_audit(
+            Some(&actor),
+            "channels_reordered",
+            "channel",
+            "order",
+            &format!("Reordered {} chat channel(s)", slugs.len()),
+            Some(&json!({ "slugs": slugs })),
+        );
+        let active = db.list_channels()?;
+        Ok((channels, active))
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
+
+    state.chat.broadcast(WsServerEvent::ChannelsUpdated {
+        channels: active_channels,
+    });
+
+    let active_count = channels.iter().filter(|c| !c.is_archived()).count();
+    Ok(Json(AdminChannelsResponse {
+        channels,
+        active_count,
+        max_active: MAX_ACTIVE_CHANNELS,
+    }))
 }

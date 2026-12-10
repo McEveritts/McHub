@@ -462,6 +462,27 @@ impl IconName {
             ],
         }
     }
+    pub fn from_channel_icon_key(key: &str) -> Self {
+        match key.trim() {
+            "tv" => IconName::Tv,
+            "film" => IconName::Film,
+            "radio" => IconName::Radio,
+            "hash" => IconName::Hash,
+            "message-square" => IconName::MessageSquare,
+            "play" => IconName::Play,
+            "tv-minimal-play" => IconName::TvMinimalPlay,
+            "sparkles" => IconName::Sparkles,
+            "star" => IconName::Star,
+            "flame" => IconName::Flame,
+            "megaphone" => IconName::Megaphone,
+            "calendar" => IconName::Calendar,
+            "users" => IconName::Users,
+            "globe" => IconName::Globe,
+            "book-open" => IconName::BookOpen,
+            "compass" => IconName::Compass,
+            _ => IconName::Hash,
+        }
+    }
 }
 
 /// Decorative 24×24 stroke icon. Hidden from assistive technology so the parent
@@ -487,5 +508,26 @@ pub fn Icon(name: IconName, #[prop(optional, into)] class: String) -> impl IntoV
         >
             {name.paths().iter().map(|d| view! { <path d=*d /> }).collect_view()}
         </svg>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::IconName;
+    use mchub_models::CHANNEL_ICON_CHOICES;
+
+    #[test]
+    fn every_allowlisted_channel_icon_maps_to_valid_svg() {
+        for (key, _) in CHANNEL_ICON_CHOICES {
+            let icon = IconName::from_channel_icon_key(key);
+            if key != "hash" {
+                assert_ne!(
+                    icon,
+                    IconName::Hash,
+                    "allowlisted channel icon key `{key}` fell back to Hash"
+                );
+            }
+            assert!(!icon.paths().is_empty());
+        }
     }
 }

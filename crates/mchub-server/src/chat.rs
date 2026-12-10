@@ -671,6 +671,16 @@ async fn send_message(
         return Err(ApiError::NotFound(format!("Unknown channel '{slug}'")));
     }
 
+    let channel = state
+        .db
+        .get_channel(&slug)?
+        .ok_or_else(|| ApiError::NotFound(format!("Unknown channel '{slug}'")))?;
+    if channel.is_archived() {
+        return Err(ApiError::Conflict(
+            "This channel is archived and read-only.".into(),
+        ));
+    }
+
     if let Some(mute) = state.db.get_active_mute(&auth.session.user.id)? {
         let reason_part = mute
             .reason
@@ -763,12 +773,7 @@ async fn send_message(
         message: msg.clone(),
     });
 
-    let chan_label = match slug.as_str() {
-        "tv" => "TV Shows",
-        "movies" => "Movies",
-        "live-tv" => "Live TV",
-        other => other,
-    };
+    let chan_label = channel.name.as_str();
     let link_path = match parent_id {
         Some(pid) => format!("/discuss?channel={slug}&thread={pid}"),
         None => format!("/discuss?channel={slug}"),
@@ -1194,7 +1199,19 @@ async fn handle_ws(state: Arc<AppState>, auth: AuthUser, mut socket: WebSocket) 
                                 }
                             }
                             Ok(WsClientEvent::Subscribe { channel }) => {
-                                if !is_valid_channel_slug(&channel) {
+                                let valid = if is_valid_channel_slug(&channel) {
+                                    let db = state.db.clone();
+                                    let ch = channel.clone();
+                                    tokio::task::spawn_blocking(move || db.get_channel(&ch))
+                                        .await
+                                        .ok()
+                                        .and_then(Result::ok)
+                                        .flatten()
+                                        .is_some()
+                                } else {
+                                    false
+                                };
+                                if !valid {
                                     let _ = send_ws_event(
                                         &mut socket,
                                         &WsServerEvent::Error {
@@ -1204,13 +1221,27 @@ async fn handle_ws(state: Arc<AppState>, auth: AuthUser, mut socket: WebSocket) 
                                 }
                             }
                             Ok(WsClientEvent::Typing { channel, parent_id }) => {
-                                if !is_valid_channel_slug(&channel) {
+                                let chan_opt = if is_valid_channel_slug(&channel) {
+                                    let db = state.db.clone();
+                                    let ch = channel.clone();
+                                    tokio::task::spawn_blocking(move || db.get_channel(&ch))
+                                        .await
+                                        .ok()
+                                        .and_then(Result::ok)
+                                        .flatten()
+                                } else {
+                                    None
+                                };
+                                let Some(chan_meta) = chan_opt else {
                                     let _ = send_ws_event(
                                         &mut socket,
                                         &WsServerEvent::Error {
                                             message: "Invalid channel slug.".to_string(),
                                         },
                                     ).await;
+                                    continue;
+                                };
+                                if chan_meta.is_archived() {
                                     continue;
                                 }
                                 let allowed = last_typing

@@ -599,6 +599,16 @@ fn connect_ws(state: Rc<RefCell<WsManagerState>>, ctx: AppContext, gen: u64, att
                     }
                 });
             }
+            WsServerEvent::ChannelsUpdated { .. } => {
+                spawn_local(async move {
+                    if let Ok(resp) =
+                        crate::api::api_get::<ChannelsResponse>("/api/hub/chat/channels").await
+                    {
+                        let total: i64 = resp.channels.iter().map(|c| c.unread_count.max(0)).sum();
+                        let _ = ctx.unread_chat_count.try_set(total);
+                    }
+                });
+            }
             _ => {}
         }
 

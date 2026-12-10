@@ -2,35 +2,42 @@ use gloo_events::{EventListener, EventListenerOptions};
 use gloo_timers::future::TimeoutFuture;
 use leptos::prelude::*;
 use mchub_models::{
-    AdminAuditEntry, AdminLivePulseResponse, AlertTestResponse, BackupFileInfo,
-    BackupStatusResponse, CreateMuteRequest, OpsStatusResponse, PlayMethodKind,
-    UsageInsightsResponse, UserMute, UserSummary, MAX_MUTE_REASON_CHARS,
+    slugify_channel_name, AdminAuditEntry, AdminChannelsResponse, AdminLivePulseResponse,
+    AlertTestResponse, BackupFileInfo, BackupStatusResponse, ChannelSummary, CreateChannelRequest,
+    CreateMuteRequest, OpsStatusResponse, PlayMethodKind, ReorderChannelsRequest,
+    UpdateChannelRequest, UsageInsightsResponse, UserMute, UserSummary, WsServerEvent,
+    CHANNEL_ICON_CHOICES, MAX_ACTIVE_CHANNELS, MAX_CHANNEL_DESC_CHARS, MAX_CHANNEL_NAME_CHARS,
+    MAX_MUTE_REASON_CHARS,
 };
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::api::{
-    api_delete, api_get, api_post, api_post_empty, clean_display_name, encode_uri_component,
-    fmt_date_time, fmt_relative_time, focus_by_id, humanize_transcode_reason,
+    api_delete, api_get, api_patch, api_post, api_post_empty, clean_display_name,
+    encode_uri_component, fmt_date_time, fmt_relative_time, focus_by_id, humanize_transcode_reason,
 };
 use crate::components::{Callout, Chip, EmptyState, KpiTile};
 use crate::icons::{Icon, IconName};
 
 const OPS_DRAWER_ID: &str = "admin-ops-drawer";
 const OPS_CLOSE_ID: &str = "admin-ops-close";
+const EDIT_CHAN_DIALOG_ID: &str = "admin-channel-edit-dialog";
+const EDIT_CHAN_NAME_ID: &str = "admin-chan-edit-name";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OpsTab {
     Pulse,
     Insights,
+    Channels,
     Moderation,
     Backups,
 }
 
 impl OpsTab {
-    const ALL: [OpsTab; 4] = [
+    const ALL: [OpsTab; 5] = [
         OpsTab::Pulse,
         OpsTab::Insights,
+        OpsTab::Channels,
         OpsTab::Moderation,
         OpsTab::Backups,
     ];
@@ -39,6 +46,7 @@ impl OpsTab {
         match self {
             OpsTab::Pulse => "ops-tab-pulse",
             OpsTab::Insights => "ops-tab-insights",
+            OpsTab::Channels => "ops-tab-channels",
             OpsTab::Moderation => "ops-tab-moderation",
             OpsTab::Backups => "ops-tab-backups",
         }
@@ -48,6 +56,7 @@ impl OpsTab {
         match self {
             OpsTab::Pulse => "ops-panel-pulse",
             OpsTab::Insights => "ops-panel-insights",
+            OpsTab::Channels => "ops-panel-channels",
             OpsTab::Moderation => "ops-panel-moderation",
             OpsTab::Backups => "ops-panel-backups",
         }
@@ -57,6 +66,7 @@ impl OpsTab {
         match self {
             OpsTab::Pulse => "Pulse",
             OpsTab::Insights => "Insights",
+            OpsTab::Channels => "Channels",
             OpsTab::Moderation => "Moderation",
             OpsTab::Backups => "Backups",
         }
@@ -66,6 +76,7 @@ impl OpsTab {
         match self {
             OpsTab::Pulse => IconName::Activity,
             OpsTab::Insights => IconName::BarChart2,
+            OpsTab::Channels => IconName::Hash,
             OpsTab::Moderation => IconName::VolumeX,
             OpsTab::Backups => IconName::Database,
         }
@@ -75,8 +86,9 @@ impl OpsTab {
         match self {
             OpsTab::Pulse => 0,
             OpsTab::Insights => 1,
-            OpsTab::Moderation => 2,
-            OpsTab::Backups => 3,
+            OpsTab::Channels => 2,
+            OpsTab::Moderation => 3,
+            OpsTab::Backups => 4,
         }
     }
 }
@@ -96,6 +108,11 @@ fn audit_action_label(slug: &str) -> String {
         "message_unpinned" => "Message unpinned".to_string(),
         "message_deleted" => "Message deleted".to_string(),
         "alert_test_sent" => "Test alert sent".to_string(),
+        "channel_created" => "Channel created".to_string(),
+        "channel_updated" => "Channel updated".to_string(),
+        "channel_archived" => "Channel archived".to_string(),
+        "channel_unarchived" => "Channel restored".to_string(),
+        "channels_reordered" => "Channels reordered".to_string(),
         other => {
             let spaced = other.replace('_', " ");
             let mut chars = spaced.chars();
@@ -163,21 +180,21 @@ fn collect_focusable_elements(root: &web_sys::Node, out: &mut Vec<web_sys::HtmlE
     }
 }
 
-fn trap_ops_tab(ev: &web_sys::KeyboardEvent) {
+fn trap_dialog_tab_in_id(ev: &web_sys::KeyboardEvent, container_id: &str) {
     if ev.key() != "Tab" {
         return;
     }
     let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
         return;
     };
-    let Some(drawer) = doc.get_element_by_id(OPS_DRAWER_ID) else {
+    let Some(container) = doc.get_element_by_id(container_id) else {
         return;
     };
     let mut focusables = Vec::new();
-    collect_focusable_elements(drawer.as_ref(), &mut focusables);
+    collect_focusable_elements(container.as_ref(), &mut focusables);
     if focusables.is_empty() {
         ev.prevent_default();
-        if let Ok(html) = drawer.dyn_into::<web_sys::HtmlElement>() {
+        if let Ok(html) = container.dyn_into::<web_sys::HtmlElement>() {
             let _ = html.focus();
         }
         return;
@@ -205,6 +222,10 @@ fn trap_ops_tab(ev: &web_sys::KeyboardEvent) {
     }
 }
 
+fn trap_ops_tab(ev: &web_sys::KeyboardEvent) {
+    trap_dialog_tab_in_id(ev, OPS_DRAWER_ID);
+}
+
 #[component]
 pub fn AdminOpsDrawer(open: RwSignal<bool>) -> impl IntoView {
     let ctx = crate::app();
@@ -224,6 +245,27 @@ pub fn AdminOpsDrawer(open: RwSignal<bool>) -> impl IntoView {
     let insights_data = RwSignal::new(None::<UsageInsightsResponse>);
     let insights_loading = RwSignal::new(false);
     let insights_error = RwSignal::new(None::<String>);
+
+    // Channels management state
+    let admin_channels = RwSignal::new(Vec::<ChannelSummary>::new());
+    let chan_max_active = RwSignal::new(MAX_ACTIVE_CHANNELS);
+    let chan_loading = RwSignal::new(false);
+    let chan_saving = RwSignal::new(false);
+    let chan_error = RwSignal::new(None::<String>);
+    let new_chan_name = RwSignal::new(String::new());
+    let new_chan_desc = RwSignal::new(String::new());
+    let new_chan_icon = RwSignal::new("hash".to_string());
+    let confirm_archive = RwSignal::new(None::<(String, bool)>);
+
+    // Edit Channel modal dialog state
+    let edit_chan_slug = RwSignal::new(None::<String>);
+    let edit_chan_name = RwSignal::new(String::new());
+    let edit_chan_desc = RwSignal::new(String::new());
+    let edit_chan_icon = RwSignal::new("hash".to_string());
+    let edit_chan_error = RwSignal::new(None::<String>);
+    let edit_chan_saving = RwSignal::new(false);
+    let edit_backdrop_pressed = StoredValue::new(false);
+    let edit_return_focus_id = StoredValue::new(String::new());
 
     // Moderation & Audit state
     let users_list = RwSignal::new(Vec::<UserSummary>::new());
@@ -279,6 +321,24 @@ pub fn AdminOpsDrawer(open: RwSignal<bool>) -> impl IntoView {
                 }
                 Err(err) => {
                     insights_error.try_set(Some(err.message));
+                }
+            }
+        });
+    };
+
+    let load_channels = move || {
+        chan_loading.try_set(true);
+        chan_error.try_set(None);
+        spawn_local(async move {
+            let res = api_get::<AdminChannelsResponse>("/api/hub/admin/channels").await;
+            let _ = chan_loading.try_set(false);
+            match res {
+                Ok(data) => {
+                    chan_max_active.try_set(data.max_active);
+                    admin_channels.try_set(data.channels);
+                }
+                Err(err) => {
+                    chan_error.try_set(Some(err.message));
                 }
             }
         });
@@ -375,6 +435,9 @@ pub fn AdminOpsDrawer(open: RwSignal<bool>) -> impl IntoView {
             OpsTab::Insights => {
                 load_insights(insights_days.get_untracked());
             }
+            OpsTab::Channels => {
+                load_channels();
+            }
             OpsTab::Moderation => {
                 load_moderation();
             }
@@ -431,6 +494,58 @@ pub fn AdminOpsDrawer(open: RwSignal<bool>) -> impl IntoView {
         is_open
     });
 
+    // Refresh Channels list if another admin updates channels while the tab is open.
+    let initial_chan_ws_seq = ctx.ws_event.get_untracked().map(|(s, _)| s).unwrap_or(0);
+    let last_chan_ws_seq = RwSignal::new(initial_chan_ws_seq);
+    Effect::new(move |_| {
+        let Some((seq, ev)) = ctx.ws_event.get() else {
+            return;
+        };
+        if seq <= last_chan_ws_seq.get_untracked() {
+            return;
+        }
+        last_chan_ws_seq.set(seq);
+        if matches!(ev, WsServerEvent::ChannelsUpdated { .. })
+            && open.get_untracked()
+            && active_tab.get_untracked() == OpsTab::Channels
+        {
+            load_channels();
+        }
+    });
+
+    // Close nested edit/confirm states whenever the drawer closes.
+    Effect::new(move |_| {
+        if !open.get() {
+            edit_chan_slug.set(None);
+            confirm_archive.set(None);
+        }
+    });
+
+    // Manage focus for the nested Edit Channel dialog: focus first input on open, restore to Edit button on close.
+    Effect::new(move |prev: Option<Option<String>>| {
+        let cur = edit_chan_slug.get();
+        if cur.is_some() && prev.as_ref().is_none_or(Option::is_none) {
+            spawn_local(async move {
+                TimeoutFuture::new(0).await;
+                if edit_chan_slug.try_get_untracked().flatten().is_some() {
+                    focus_by_id(EDIT_CHAN_NAME_ID);
+                }
+            });
+        } else if cur.is_none() && prev.as_ref().is_some_and(Option::is_some) {
+            let target_id = edit_return_focus_id.try_get_value().unwrap_or_default();
+            edit_return_focus_id.try_set_value(String::new());
+            if !target_id.is_empty() && open.get_untracked() {
+                spawn_local(async move {
+                    TimeoutFuture::new(0).await;
+                    if open.try_get_untracked().unwrap_or(false) {
+                        focus_by_id(&target_id);
+                    }
+                });
+            }
+        }
+        cur
+    });
+
     // Global Escape close & modal focus trap while Ops drawer is open (non-passive so preventDefault is legal).
     if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
         let listener = EventListener::new_with_options(
@@ -444,11 +559,22 @@ pub fn AdminOpsDrawer(open: RwSignal<bool>) -> impl IntoView {
                 if !open.try_get_untracked().unwrap_or(false) {
                     return;
                 }
+                let edit_open = edit_chan_slug.try_get_untracked().flatten().is_some();
                 if ke.key() == "Escape" {
                     ke.prevent_default();
-                    open.try_set(false);
+                    if edit_open {
+                        edit_chan_slug.try_set(None);
+                    } else if confirm_archive.try_get_untracked().flatten().is_some() {
+                        confirm_archive.try_set(None);
+                    } else {
+                        open.try_set(false);
+                    }
                 } else if ke.key() == "Tab" {
-                    trap_ops_tab(ke);
+                    if edit_open {
+                        trap_dialog_tab_in_id(ke, EDIT_CHAN_DIALOG_ID);
+                    } else {
+                        trap_ops_tab(ke);
+                    }
                 }
             },
         );
@@ -457,6 +583,168 @@ pub fn AdminOpsDrawer(open: RwSignal<bool>) -> impl IntoView {
             listener_holder.set_value(None);
         });
     }
+
+    let create_channel = move |ev: leptos::ev::SubmitEvent| {
+        ev.prevent_default();
+        if chan_saving.get_untracked() {
+            return;
+        }
+        let name = new_chan_name.get_untracked().trim().to_string();
+        let description = new_chan_desc.get_untracked().trim().to_string();
+        let icon = new_chan_icon.get_untracked();
+        if name.is_empty() {
+            chan_error.set(Some("Enter a channel name.".to_string()));
+            return;
+        }
+        chan_saving.set(true);
+        chan_error.set(None);
+        let req = CreateChannelRequest {
+            name,
+            description,
+            icon,
+        };
+        spawn_local(async move {
+            let res =
+                api_post::<CreateChannelRequest, ChannelSummary>("/api/hub/admin/channels", &req)
+                    .await;
+            let _ = chan_saving.try_set(false);
+            match res {
+                Ok(created) => {
+                    new_chan_name.try_set(String::new());
+                    new_chan_desc.try_set(String::new());
+                    new_chan_icon.try_set("hash".to_string());
+                    ctx.show_toast("ok", format!("Created channel {}.", created.name));
+                    load_channels();
+                }
+                Err(err) => {
+                    chan_error.try_set(Some(err.message));
+                }
+            }
+        });
+    };
+
+    let move_channel = move |slug: String, delta: isize| {
+        if chan_saving.get_untracked() {
+            return;
+        }
+        let mut active_slugs: Vec<String> = admin_channels
+            .get_untracked()
+            .into_iter()
+            .filter(|c| !c.is_archived())
+            .map(|c| c.slug)
+            .collect();
+        let Some(pos) = active_slugs.iter().position(|s| s == &slug) else {
+            return;
+        };
+        let target = pos as isize + delta;
+        if target < 0 || (target as usize) >= active_slugs.len() {
+            return;
+        }
+        active_slugs.swap(pos, target as usize);
+        chan_saving.set(true);
+        chan_error.set(None);
+        let req = ReorderChannelsRequest {
+            slugs: active_slugs,
+        };
+        spawn_local(async move {
+            let res = api_post::<ReorderChannelsRequest, AdminChannelsResponse>(
+                "/api/hub/admin/channels/reorder",
+                &req,
+            )
+            .await;
+            let _ = chan_saving.try_set(false);
+            match res {
+                Ok(data) => {
+                    chan_max_active.try_set(data.max_active);
+                    admin_channels.try_set(data.channels);
+                }
+                Err(err) => {
+                    chan_error.try_set(Some(err.message));
+                }
+            }
+        });
+    };
+
+    let open_edit_channel = move |ch: ChannelSummary| {
+        edit_return_focus_id.set_value(format!("admin-chan-edit-btn-{}", ch.slug));
+        edit_chan_name.set(ch.name);
+        edit_chan_desc.set(ch.description);
+        edit_chan_icon.set(ch.icon);
+        edit_chan_error.set(None);
+        edit_chan_slug.set(Some(ch.slug));
+    };
+
+    let save_channel_edit = move |ev: leptos::ev::SubmitEvent| {
+        ev.prevent_default();
+        if edit_chan_saving.get_untracked() {
+            return;
+        }
+        let Some(slug) = edit_chan_slug.get_untracked() else {
+            return;
+        };
+        let name = edit_chan_name.get_untracked().trim().to_string();
+        if name.is_empty() {
+            edit_chan_error.set(Some("Channel name cannot be empty.".to_string()));
+            return;
+        }
+        let description = edit_chan_desc.get_untracked().trim().to_string();
+        let icon = edit_chan_icon.get_untracked();
+        edit_chan_saving.set(true);
+        edit_chan_error.set(None);
+        let req = UpdateChannelRequest {
+            name: Some(name),
+            description: Some(description),
+            icon: Some(icon),
+            archived: None,
+        };
+        spawn_local(async move {
+            let url = format!("/api/hub/admin/channels/{}", encode_uri_component(&slug));
+            let res = api_patch::<UpdateChannelRequest, ChannelSummary>(&url, &req).await;
+            let _ = edit_chan_saving.try_set(false);
+            match res {
+                Ok(updated) => {
+                    edit_chan_slug.try_set(None);
+                    ctx.show_toast("ok", format!("Updated {}.", updated.name));
+                    load_channels();
+                }
+                Err(err) => {
+                    edit_chan_error.try_set(Some(err.message));
+                }
+            }
+        });
+    };
+
+    let set_channel_archived = move |slug: String, archived: bool| {
+        if chan_saving.get_untracked() {
+            return;
+        }
+        chan_saving.set(true);
+        chan_error.set(None);
+        confirm_archive.set(None);
+        let req = UpdateChannelRequest {
+            archived: Some(archived),
+            ..Default::default()
+        };
+        spawn_local(async move {
+            let url = format!("/api/hub/admin/channels/{}", encode_uri_component(&slug));
+            let res = api_patch::<UpdateChannelRequest, ChannelSummary>(&url, &req).await;
+            let _ = chan_saving.try_set(false);
+            match res {
+                Ok(updated) => {
+                    let msg = if archived {
+                        format!("Archived {}.", updated.name)
+                    } else {
+                        format!("Restored {}.", updated.name)
+                    };
+                    ctx.show_toast("ok", msg);
+                    load_channels();
+                }
+                Err(err) => {
+                    chan_error.try_set(Some(err.message));
+                }
+            }
+        });
+    };
 
     let apply_mute = move |ev: leptos::ev::SubmitEvent| {
         ev.prevent_default();
@@ -588,7 +876,7 @@ pub fn AdminOpsDrawer(open: RwSignal<bool>) -> impl IntoView {
                                 "Admin Operations"
                             </h2>
                             <p class="mh-dialog-sub">
-                                "Live media sessions, report hotspots, chat moderation, alerts, and database backups."
+                                "Live media sessions, report hotspots, chat channels, moderation, alerts, and database backups."
                             </p>
                         </div>
                         <button
@@ -961,6 +1249,417 @@ pub fn AdminOpsDrawer(open: RwSignal<bool>) -> impl IntoView {
                                 </div>
                             }.into_any(),
 
+                            OpsTab::Channels => view! {
+                                <div
+                                    id=OpsTab::Channels.panel_id()
+                                    class="mh-ops-panel"
+                                    role="tabpanel"
+                                    aria-labelledby=OpsTab::Channels.tab_id()
+                                    tabindex="0"
+                                >
+                                    <div class="mh-ops-bar">
+                                        <span class="mh-ops-caption">
+                                            {move || {
+                                                let list = admin_channels.get();
+                                                let active_n = list.iter().filter(|c| !c.is_archived()).count();
+                                                let archived_n = list.len().saturating_sub(active_n);
+                                                let max_n = chan_max_active.get();
+                                                if archived_n > 0 {
+                                                    format!("{active_n} of {max_n} active · {archived_n} archived")
+                                                } else {
+                                                    format!("{active_n} of {max_n} active channels")
+                                                }
+                                            }}
+                                        </span>
+                                        <button
+                                            type="button"
+                                            class="af-v2-btn af-v2-btn--sm"
+                                            data-variant="ghost"
+                                            disabled=move || chan_loading.get()
+                                            on:click=move |_| load_channels()
+                                        >
+                                            <Icon name=IconName::RefreshCw class="af-icon--sm" />
+                                            <span>"Refresh"</span>
+                                        </button>
+                                    </div>
+
+                                    {move || chan_error.get().map(|err| view! {
+                                        <Callout tone="bad" title="Channel update failed" body=err />
+                                    })}
+
+                                    <section class="mh-ops-card">
+                                        <div class="mh-ops-bar">
+                                            <h4 class="mh-ops-card-title">"Active channels"</h4>
+                                            <span class="af-v2-hint">"Order controls the Chat sidebar."</span>
+                                        </div>
+
+                                        {move || {
+                                            let all = admin_channels.get();
+                                            let active: Vec<ChannelSummary> =
+                                                all.into_iter().filter(|c| !c.is_archived()).collect();
+                                            let total_active = active.len();
+                                            if chan_loading.get() && total_active == 0 {
+                                                return view! {
+                                                    <div class="mh-ops-list" aria-busy="true" aria-label="Loading channels">
+                                                        <div class="af-v2-skeleton mh-skeleton--row" />
+                                                        <div class="af-v2-skeleton mh-skeleton--row" />
+                                                        <div class="af-v2-skeleton mh-skeleton--row" />
+                                                    </div>
+                                                }.into_any();
+                                            }
+                                            if total_active == 0 {
+                                                return view! {
+                                                    <EmptyState
+                                                        icon=IconName::Hash
+                                                        title="No active channels"
+                                                        hint="Create a channel below to start chat conversations."
+                                                    />
+                                                }.into_any();
+                                            }
+                                            view! {
+                                                <div class="mh-ops-list">
+                                                    {active.into_iter().enumerate().map(|(idx, ch)| {
+                                                        let slug_up = ch.slug.clone();
+                                                        let slug_down = ch.slug.clone();
+                                                        let slug_arch = ch.slug.clone();
+                                                        let slug_confirm = ch.slug.clone();
+                                                        let slug_check = ch.slug.clone();
+                                                        let ch_for_edit = ch.clone();
+                                                        let edit_btn_id = format!("admin-chan-edit-btn-{}", ch.slug);
+                                                        let is_first = idx == 0;
+                                                        let is_last = idx + 1 == total_active;
+                                                        let is_only_active = total_active <= 1;
+                                                        let icon_name = IconName::from_channel_icon_key(&ch.icon);
+                                                        let move_up_aria = format!("Move {} up", ch.name);
+                                                        let move_down_aria = format!("Move {} down", ch.name);
+                                                        let edit_aria = format!("Edit {}", ch.name);
+                                                        let archive_aria = format!("Archive {}", ch.name);
+                                                        let confirm_label = format!("Archive {} (#{})?", ch.name, ch.slug);
+                                                        let msg_label = if ch.message_count == 1 {
+                                                            "1 message".to_string()
+                                                        } else {
+                                                            format!("{} messages", ch.message_count)
+                                                        };
+                                                        view! {
+                                                            <div class="mh-admin-chan-row">
+                                                                <div class="mh-admin-chan-main">
+                                                                    <span class="mh-admin-chan-icon" aria-hidden="true">
+                                                                        <Icon name=icon_name class="af-icon--sm" />
+                                                                    </span>
+                                                                    <div class="mh-admin-chan-copy">
+                                                                        <div class="mh-admin-chan-title-row">
+                                                                            <strong class="mh-admin-chan-name">{ch.name}</strong>
+                                                                            <code class="mh-admin-chan-slug">{format!("#{}", ch.slug)}</code>
+                                                                        </div>
+                                                                        {(!ch.description.is_empty()).then(|| view! {
+                                                                            <div class="mh-ops-subtext">{ch.description}</div>
+                                                                        })}
+                                                                        <div class="mh-admin-chan-meta">{msg_label}</div>
+                                                                    </div>
+                                                                    <div class="mh-admin-chan-actions">
+                                                                        <button
+                                                                            type="button"
+                                                                            class="af-v2-icon-btn af-v2-icon-btn--sm mh-admin-chan-move-btn"
+                                                                            data-variant="ghost"
+                                                                            aria-label=move_up_aria
+                                                                            title="Move up"
+                                                                            disabled=move || is_first || chan_saving.get()
+                                                                            on:click=move |_| move_channel(slug_up.clone(), -1)
+                                                                        >
+                                                                            <Icon name=IconName::ArrowUp class="af-icon--sm" />
+                                                                        </button>
+                                                                        <button
+                                                                            type="button"
+                                                                            class="af-v2-icon-btn af-v2-icon-btn--sm mh-admin-chan-move-btn"
+                                                                            data-variant="ghost"
+                                                                            aria-label=move_down_aria
+                                                                            title="Move down"
+                                                                            disabled=move || is_last || chan_saving.get()
+                                                                            on:click=move |_| move_channel(slug_down.clone(), 1)
+                                                                        >
+                                                                            <Icon name=IconName::ArrowDown class="af-icon--sm" />
+                                                                        </button>
+                                                                        <button
+                                                                            id=edit_btn_id
+                                                                            type="button"
+                                                                            class="af-v2-btn af-v2-btn--sm"
+                                                                            data-variant="ghost"
+                                                                            aria-label=edit_aria
+                                                                            disabled=move || chan_saving.get()
+                                                                            on:click=move |_| open_edit_channel(ch_for_edit.clone())
+                                                                        >
+                                                                            <Icon name=IconName::Pencil class="af-icon--sm" />
+                                                                            <span>"Edit"</span>
+                                                                        </button>
+                                                                        <button
+                                                                            type="button"
+                                                                            class="af-v2-btn af-v2-btn--sm"
+                                                                            data-variant="ghost"
+                                                                            data-tone="bad"
+                                                                            aria-label=archive_aria
+                                                                            title=if is_only_active {
+                                                                                "At least one active channel must remain"
+                                                                            } else {
+                                                                                "Archive channel"
+                                                                            }
+                                                                            disabled=move || is_only_active || chan_saving.get()
+                                                                            on:click=move |_| confirm_archive.set(Some((slug_arch.clone(), true)))
+                                                                        >
+                                                                            <span>"Archive"</span>
+                                                                        </button>
+                                                                    </div>
+                                                                </div>
+                                                                {move || {
+                                                                    let matching = confirm_archive.get().is_some_and(|(s, want)| s == slug_check && want);
+                                                                    matching.then(|| {
+                                                                        let slug_go = slug_confirm.clone();
+                                                                        view! {
+                                                                            <div class="mh-admin-chan-confirm" role="alert">
+                                                                                <span class="mh-admin-chan-confirm-copy">
+                                                                                    {format!("{confirm_label} Members won't be able to post or react here, and past messages stay read-only.")}
+                                                                                </span>
+                                                                                <div class="mh-admin-chan-confirm-btns">
+                                                                                    <button
+                                                                                        type="button"
+                                                                                        class="af-v2-btn af-v2-btn--sm"
+                                                                                        data-variant="ghost"
+                                                                                        disabled=move || chan_saving.get()
+                                                                                        on:click=move |_| confirm_archive.set(None)
+                                                                                    >
+                                                                                        "Cancel"
+                                                                                    </button>
+                                                                                    <button
+                                                                                        type="button"
+                                                                                        class="af-v2-btn af-v2-btn--sm"
+                                                                                        data-tone="bad"
+                                                                                        disabled=move || chan_saving.get()
+                                                                                        on:click=move |_| set_channel_archived(slug_go.clone(), true)
+                                                                                    >
+                                                                                        "Archive channel"
+                                                                                    </button>
+                                                                                </div>
+                                                                            </div>
+                                                                        }
+                                                                    })
+                                                                }}
+                                                            </div>
+                                                        }
+                                                    }).collect_view()}
+                                                </div>
+                                            }.into_any()
+                                        }}
+                                    </section>
+
+                                    <section class="mh-ops-card">
+                                        <h4 class="mh-ops-card-title">"Create a channel"</h4>
+                                        <form class="mh-ops-form" on:submit=create_channel>
+                                            <div class="af-v2-field">
+                                                <label class="af-v2-label" for="ops-chan-name">"Name"</label>
+                                                <input
+                                                    id="ops-chan-name"
+                                                    type="text"
+                                                    class="af-v2-input"
+                                                    maxlength=MAX_CHANNEL_NAME_CHARS as i64
+                                                    placeholder="e.g. Sci-Fi & Anime"
+                                                    prop:value=move || new_chan_name.get()
+                                                    on:input=move |ev| new_chan_name.set(event_target_value(&ev))
+                                                />
+                                                <span class="af-v2-hint">
+                                                    {move || {
+                                                        let raw = new_chan_name.get();
+                                                        let trimmed = raw.trim();
+                                                        if trimmed.is_empty() {
+                                                            format!("1–{MAX_CHANNEL_NAME_CHARS} characters. Link slug is set automatically and stays fixed.")
+                                                        } else {
+                                                            format!("Link slug: #{} (cannot be changed later)", slugify_channel_name(trimmed))
+                                                        }
+                                                    }}
+                                                </span>
+                                            </div>
+
+                                            <div class="af-v2-field">
+                                                <label class="af-v2-label" for="ops-chan-desc">"Description (optional)"</label>
+                                                <input
+                                                    id="ops-chan-desc"
+                                                    type="text"
+                                                    class="af-v2-input"
+                                                    maxlength=MAX_CHANNEL_DESC_CHARS as i64
+                                                    placeholder="Short topic summary shown in the channel header"
+                                                    prop:value=move || new_chan_desc.get()
+                                                    on:input=move |ev| new_chan_desc.set(event_target_value(&ev))
+                                                />
+                                            </div>
+
+                                            <div class="af-v2-field">
+                                                <span class="af-v2-label">"Icon"</span>
+                                                <div class="mh-icon-picker" role="group" aria-label="Channel icon">
+                                                    {CHANNEL_ICON_CHOICES.into_iter().map(|(key, label)| {
+                                                        let icon_name = IconName::from_channel_icon_key(key);
+                                                        view! {
+                                                            <button
+                                                                type="button"
+                                                                class=move || {
+                                                                    if new_chan_icon.get() == key {
+                                                                        "mh-icon-picker-btn mh-icon-picker-btn--active"
+                                                                    } else {
+                                                                        "mh-icon-picker-btn"
+                                                                    }
+                                                                }
+                                                                aria-label=label
+                                                                title=label
+                                                                aria-pressed=move || (new_chan_icon.get() == key).to_string()
+                                                                on:click=move |_| new_chan_icon.set(key.to_string())
+                                                            >
+                                                                <Icon name=icon_name class="af-icon--sm" />
+                                                            </button>
+                                                        }
+                                                    }).collect_view()}
+                                                </div>
+                                            </div>
+
+                                            <div class="af-v2-toolbar-group">
+                                                <button
+                                                    type="submit"
+                                                    class="af-v2-btn-primary af-v2-btn-primary--sm"
+                                                    disabled=move || {
+                                                        let active_n = admin_channels.with(|l| l.iter().filter(|c| !c.is_archived()).count());
+                                                        chan_saving.get()
+                                                            || new_chan_name.with(|n| n.trim().is_empty())
+                                                            || active_n >= chan_max_active.get()
+                                                    }
+                                                >
+                                                    <Icon name=IconName::Plus class="af-icon--sm" />
+                                                    <span>{move || if chan_saving.get() { "Creating..." } else { "Create channel" }}</span>
+                                                </button>
+                                            </div>
+                                        </form>
+                                    </section>
+
+                                    {move || {
+                                        let archived: Vec<ChannelSummary> = admin_channels
+                                            .get()
+                                            .into_iter()
+                                            .filter(|c| c.is_archived())
+                                            .collect();
+                                        (!archived.is_empty()).then(|| {
+                                            let count = archived.len();
+                                            let at_cap = admin_channels.with(|l| {
+                                                l.iter().filter(|c| !c.is_archived()).count() >= chan_max_active.get()
+                                            });
+                                            view! {
+                                                <section class="mh-ops-card">
+                                                    <div class="mh-ops-bar">
+                                                        <h4 class="mh-ops-card-title">"Archived channels"</h4>
+                                                        <Chip tone="neutral" xs=true>{count.to_string()}</Chip>
+                                                    </div>
+                                                    <div class="mh-ops-list">
+                                                        {archived.into_iter().map(|ch| {
+                                                            let slug_unarch = ch.slug.clone();
+                                                            let slug_confirm = ch.slug.clone();
+                                                            let slug_check = ch.slug.clone();
+                                                            let ch_for_edit = ch.clone();
+                                                            let edit_btn_id = format!("admin-chan-edit-btn-{}", ch.slug);
+                                                            let icon_name = IconName::from_channel_icon_key(&ch.icon);
+                                                            let edit_aria = format!("Edit {}", ch.name);
+                                                            let unarchive_aria = format!("Unarchive {}", ch.name);
+                                                            let confirm_label = format!("Restore {} (#{})?", ch.name, ch.slug);
+                                                            let count_label = if ch.message_count == 1 {
+                                                                "1 message".to_string()
+                                                            } else {
+                                                                format!("{} messages", ch.message_count)
+                                                            };
+                                                            let archived_meta = ch
+                                                                .archived_at
+                                                                .as_deref()
+                                                                .map(|ts| format!("Archived {} · {count_label}", fmt_relative_time(ts)))
+                                                                .unwrap_or(count_label);
+                                                            view! {
+                                                                <div class="mh-admin-chan-row mh-admin-chan-row--archived">
+                                                                    <div class="mh-admin-chan-main">
+                                                                        <span class="mh-admin-chan-icon" aria-hidden="true">
+                                                                            <Icon name=icon_name class="af-icon--sm" />
+                                                                        </span>
+                                                                        <div class="mh-admin-chan-copy">
+                                                                            <div class="mh-admin-chan-title-row">
+                                                                                <strong class="mh-admin-chan-name">{ch.name}</strong>
+                                                                                <code class="mh-admin-chan-slug">{format!("#{}", ch.slug)}</code>
+                                                                                <Chip tone="neutral" xs=true>"Archived"</Chip>
+                                                                            </div>
+                                                                            {(!ch.description.is_empty()).then(|| view! {
+                                                                                <div class="mh-ops-subtext">{ch.description}</div>
+                                                                            })}
+                                                                            <div class="mh-admin-chan-meta">{archived_meta}</div>
+                                                                        </div>
+                                                                        <div class="mh-admin-chan-actions">
+                                                                            <button
+                                                                                id=edit_btn_id
+                                                                                type="button"
+                                                                                class="af-v2-btn af-v2-btn--sm"
+                                                                                data-variant="ghost"
+                                                                                aria-label=edit_aria
+                                                                                disabled=move || chan_saving.get()
+                                                                                on:click=move |_| open_edit_channel(ch_for_edit.clone())
+                                                                            >
+                                                                                <Icon name=IconName::Pencil class="af-icon--sm" />
+                                                                                <span>"Edit"</span>
+                                                                            </button>
+                                                                            <button
+                                                                                type="button"
+                                                                                class="af-v2-btn af-v2-btn--sm"
+                                                                                data-variant="ghost"
+                                                                                data-tone="accent"
+                                                                                aria-label=unarchive_aria
+                                                                                disabled=move || at_cap || chan_saving.get()
+                                                                                on:click=move |_| confirm_archive.set(Some((slug_unarch.clone(), false)))
+                                                                            >
+                                                                                <span>"Unarchive"</span>
+                                                                            </button>
+                                                                        </div>
+                                                                    </div>
+                                                                    {move || {
+                                                                        let matching = confirm_archive.get().is_some_and(|(s, want)| s == slug_check && !want);
+                                                                        matching.then(|| {
+                                                                            let slug_go = slug_confirm.clone();
+                                                                            view! {
+                                                                                <div class="mh-admin-chan-confirm" role="alert">
+                                                                                    <span class="mh-admin-chan-confirm-copy">
+                                                                                        {format!("{confirm_label} It will reappear in Chat for all members.")}
+                                                                                    </span>
+                                                                                    <div class="mh-admin-chan-confirm-btns">
+                                                                                        <button
+                                                                                            type="button"
+                                                                                            class="af-v2-btn af-v2-btn--sm"
+                                                                                            data-variant="ghost"
+                                                                                            disabled=move || chan_saving.get()
+                                                                                            on:click=move |_| confirm_archive.set(None)
+                                                                                        >
+                                                                                            "Cancel"
+                                                                                        </button>
+                                                                                        <button
+                                                                                            type="button"
+                                                                                            class="af-v2-btn af-v2-btn--sm"
+                                                                                            data-tone="accent"
+                                                                                            disabled=move || chan_saving.get()
+                                                                                            on:click=move |_| set_channel_archived(slug_go.clone(), false)
+                                                                                        >
+                                                                                            "Unarchive channel"
+                                                                                        </button>
+                                                                                    </div>
+                                                                                </div>
+                                                                            }
+                                                                        })
+                                                                    }}
+                                                                </div>
+                                                            }
+                                                        }).collect_view()}
+                                                    </div>
+                                                </section>
+                                            }
+                                        })
+                                    }}
+                                </div>
+                            }.into_any(),
+
                             OpsTab::Moderation => view! {
                                 <div
                                     id=OpsTab::Moderation.panel_id()
@@ -1295,6 +1994,143 @@ pub fn AdminOpsDrawer(open: RwSignal<bool>) -> impl IntoView {
                     </div>
                 </div>
             </div>
+
+            <Show when=move || edit_chan_slug.get().is_some()>
+                <div
+                    class="mh-backdrop mh-backdrop--nested"
+                    on:pointerdown=move |ev| {
+                        let on_bg = ev
+                            .target()
+                            .zip(ev.current_target())
+                            .is_some_and(|(a, b)| a == b);
+                        edit_backdrop_pressed.set_value(on_bg);
+                    }
+                    on:click=move |ev| {
+                        let on_bg = ev
+                            .target()
+                            .zip(ev.current_target())
+                            .is_some_and(|(a, b)| a == b);
+                        let pressed = edit_backdrop_pressed.get_value();
+                        edit_backdrop_pressed.set_value(false);
+                        if on_bg && pressed {
+                            edit_chan_slug.set(None);
+                        }
+                    }
+                >
+                    <div
+                        id=EDIT_CHAN_DIALOG_ID
+                        class="mh-modal mh-admin-chan-modal"
+                        role="dialog"
+                        aria-modal="true"
+                        aria-labelledby="admin-chan-edit-title"
+                        tabindex="-1"
+                    >
+                        <div class="mh-dialog-head">
+                            <div class="mh-dialog-head-copy">
+                                <h3 id="admin-chan-edit-title" class="mh-dialog-title">
+                                    "Edit channel"
+                                </h3>
+                                <p class="mh-dialog-sub">
+                                    {move || {
+                                        let slug = edit_chan_slug.get().unwrap_or_default();
+                                        format!("Slug #{slug} stays fixed so existing links, drafts, and messages keep working.")
+                                    }}
+                                </p>
+                            </div>
+                            <button
+                                type="button"
+                                class="af-v2-icon-btn af-v2-icon-btn--sm"
+                                data-variant="ghost"
+                                aria-label="Close edit channel dialog"
+                                on:click=move |_| edit_chan_slug.set(None)
+                            >
+                                <Icon name=IconName::X class="af-icon--sm" />
+                            </button>
+                        </div>
+
+                        <form on:submit=save_channel_edit>
+                            <div class="mh-dialog-body mh-ops-form">
+                                {move || edit_chan_error.get().map(|err| view! {
+                                    <Callout tone="bad" title="Could not save channel" body=err />
+                                })}
+
+                                <div class="af-v2-field">
+                                    <label class="af-v2-label" for=EDIT_CHAN_NAME_ID>"Name"</label>
+                                    <input
+                                        id=EDIT_CHAN_NAME_ID
+                                        type="text"
+                                        class="af-v2-input"
+                                        maxlength=MAX_CHANNEL_NAME_CHARS as i64
+                                        prop:value=move || edit_chan_name.get()
+                                        on:input=move |ev| edit_chan_name.set(event_target_value(&ev))
+                                    />
+                                </div>
+
+                                <div class="af-v2-field">
+                                    <label class="af-v2-label" for="admin-chan-edit-desc">"Description"</label>
+                                    <input
+                                        id="admin-chan-edit-desc"
+                                        type="text"
+                                        class="af-v2-input"
+                                        maxlength=MAX_CHANNEL_DESC_CHARS as i64
+                                        prop:value=move || edit_chan_desc.get()
+                                        on:input=move |ev| edit_chan_desc.set(event_target_value(&ev))
+                                    />
+                                </div>
+
+                                <div class="af-v2-field">
+                                    <span class="af-v2-label">"Icon"</span>
+                                    <div class="mh-icon-picker" role="group" aria-label="Channel icon">
+                                        {CHANNEL_ICON_CHOICES.into_iter().map(|(key, label)| {
+                                            let icon_name = IconName::from_channel_icon_key(key);
+                                            view! {
+                                                <button
+                                                    type="button"
+                                                    class=move || {
+                                                        if edit_chan_icon.get() == key {
+                                                            "mh-icon-picker-btn mh-icon-picker-btn--active"
+                                                        } else {
+                                                            "mh-icon-picker-btn"
+                                                        }
+                                                    }
+                                                    aria-label=label
+                                                    title=label
+                                                    aria-pressed=move || (edit_chan_icon.get() == key).to_string()
+                                                    on:click=move |_| edit_chan_icon.set(key.to_string())
+                                                >
+                                                    <Icon name=icon_name class="af-icon--sm" />
+                                                </button>
+                                            }
+                                        }).collect_view()}
+                                    </div>
+                                </div>
+                            </div>
+
+                            <div class="mh-dialog-foot">
+                                <button
+                                    type="button"
+                                    class="af-v2-btn af-v2-btn--sm"
+                                    data-variant="ghost"
+                                    disabled=move || edit_chan_saving.get()
+                                    on:click=move |_| edit_chan_slug.set(None)
+                                >
+                                    "Cancel"
+                                </button>
+                                <button
+                                    type="submit"
+                                    class="af-v2-btn-primary af-v2-btn-primary--sm"
+                                    disabled=move || {
+                                        edit_chan_saving.get()
+                                            || edit_chan_name.with(|n| n.trim().is_empty())
+                                    }
+                                >
+                                    <span>{move || if edit_chan_saving.get() { "Saving..." } else { "Save changes" }}</span>
+                                </button>
+                            </div>
+                        </form>
+                    </div>
+                </div>
+            </Show>
         </Show>
     }
 }

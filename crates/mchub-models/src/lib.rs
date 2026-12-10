@@ -28,6 +28,10 @@ pub const MAX_SYNC_PATH_CHARS: usize = 256;
 pub const MAX_ACTIVITY_SUMMARY_CHARS: usize = 140;
 pub const MAX_DRAFT_SCOPE_CHARS: usize = 96;
 pub const MAX_DRAFT_JSON_CHARS: usize = 8_192;
+pub const MAX_CHANNEL_NAME_CHARS: usize = 40;
+pub const MAX_CHANNEL_DESC_CHARS: usize = 140;
+pub const MAX_CHANNEL_SLUG_CHARS: usize = 48;
+pub const MAX_ACTIVE_CHANNELS: usize = 24;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CannedReplyPreset {
@@ -143,9 +147,85 @@ pub fn is_safe_media_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-/// Validate one of the known channel slugs.
+/// Allowlisted channel icon keys `(key, accessible_label)` backed by Lucide
+/// stroke icons already present in `mchub-web/src/icons.rs`.
+pub const CHANNEL_ICON_CHOICES: [(&str, &str); 16] = [
+    ("tv", "TV"),
+    ("film", "Film"),
+    ("radio", "Live broadcast"),
+    ("hash", "Topic"),
+    ("message-square", "Chat"),
+    ("play", "Watch"),
+    ("tv-minimal-play", "Streaming"),
+    ("sparkles", "Highlights"),
+    ("star", "Favorites"),
+    ("flame", "Trending"),
+    ("megaphone", "Announcements"),
+    ("calendar", "Schedule"),
+    ("users", "Household"),
+    ("globe", "World"),
+    ("book-open", "Guide"),
+    ("compass", "Discover"),
+];
+
+pub fn is_valid_channel_icon(icon: &str) -> bool {
+    CHANNEL_ICON_CHOICES.iter().any(|(k, _)| *k == icon)
+}
+
+/// Validate channel slug syntax: lowercase ASCII letters/digits separated by single hyphens.
 pub fn is_valid_channel_slug(slug: &str) -> bool {
-    matches!(slug, "tv" | "movies" | "live-tv")
+    let bytes = slug.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_CHANNEL_SLUG_CHARS {
+        return false;
+    }
+    if !bytes[0].is_ascii_lowercase() && !bytes[0].is_ascii_digit() {
+        return false;
+    }
+    let last = bytes[bytes.len() - 1];
+    if !last.is_ascii_lowercase() && !last.is_ascii_digit() {
+        return false;
+    }
+    let mut prev_hyphen = false;
+    for &b in bytes {
+        if b == b'-' {
+            if prev_hyphen {
+                return false;
+            }
+            prev_hyphen = true;
+        } else if b.is_ascii_lowercase() || b.is_ascii_digit() {
+            prev_hyphen = false;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+/// Derive a URL-safe base channel slug from a human-readable channel name.
+pub fn slugify_channel_name(name: &str) -> String {
+    let mut out = String::new();
+    let mut prev_hyphen = true;
+    for ch in name.trim().chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_lowercase() || lower.is_ascii_digit() {
+            out.push(lower);
+            prev_hyphen = false;
+        } else if !prev_hyphen {
+            out.push('-');
+            prev_hyphen = true;
+        }
+        if out.len() >= 40 {
+            break;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty() {
+        "channel".to_string()
+    } else {
+        out
+    }
 }
 
 pub fn is_safe_device_id(id: &str) -> bool {
@@ -462,6 +542,48 @@ pub struct ChannelSummary {
     pub unread_count: i64,
     #[serde(default)]
     pub last_read_message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<String>,
+}
+
+impl ChannelSummary {
+    pub fn is_archived(&self) -> bool {
+        self.archived_at.is_some()
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AdminChannelsResponse {
+    pub channels: Vec<ChannelSummary>,
+    pub active_count: usize,
+    pub max_active: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CreateChannelRequest {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub icon: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpdateChannelRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub archived: Option<bool>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReorderChannelsRequest {
+    pub slugs: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -980,6 +1102,9 @@ pub enum WsServerEvent {
         channel_slug: String,
         last_read_message_id: Option<String>,
         unread_count: i64,
+    },
+    ChannelsUpdated {
+        channels: Vec<ChannelSummary>,
     },
     AnnouncementCreated {
         announcement: Announcement,
@@ -2948,6 +3073,22 @@ mod tests {
             WsServerEvent::DevicesUpdated {
                 devices: snapshot.devices,
             },
+            WsServerEvent::ChannelsUpdated {
+                channels: vec![ChannelSummary {
+                    slug: "tv".to_string(),
+                    name: "TV Shows".to_string(),
+                    description: "Series talk".to_string(),
+                    icon: "tv".to_string(),
+                    sort_order: 1,
+                    message_count: 10,
+                    thread_count: 2,
+                    last_message_at: Some("2026-01-01T00:00:00Z".to_string()),
+                    unread_count: 0,
+                    last_read_message_id: None,
+                    archived_at: None,
+                    created_by: None,
+                }],
+            },
         ];
 
         for event in events {
@@ -2956,5 +3097,27 @@ mod tests {
                 test_json::from_str(&encoded).expect("deserialize WsServerEvent");
             assert_eq!(decoded, event);
         }
+    }
+
+    #[test]
+    fn channel_slug_icon_and_dto_helpers() {
+        assert!(is_valid_channel_slug("tv"));
+        assert!(is_valid_channel_slug("live-tv"));
+        assert!(is_valid_channel_slug("sci-fi-2"));
+        assert!(!is_valid_channel_slug(""));
+        assert!(!is_valid_channel_slug("-bad"));
+        assert!(!is_valid_channel_slug("bad-"));
+        assert!(!is_valid_channel_slug("bad--slug"));
+        assert!(!is_valid_channel_slug("BadUpper"));
+        assert!(!is_valid_channel_slug("bad_under"));
+
+        assert_eq!(slugify_channel_name("  Sci-Fi & Anime! "), "sci-fi-anime");
+        assert_eq!(slugify_channel_name("4K Releases"), "4k-releases");
+        assert_eq!(slugify_channel_name("!!!"), "channel");
+
+        assert!(is_valid_channel_icon("tv"));
+        assert!(is_valid_channel_icon("film"));
+        assert!(is_valid_channel_icon("sparkles"));
+        assert!(!is_valid_channel_icon("nonexistent-icon"));
     }
 }
