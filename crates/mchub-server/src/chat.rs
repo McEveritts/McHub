@@ -304,7 +304,7 @@ impl ChatHub {
     }
 
     /// Immediately disconnects every WebSocket connection belonging to `user_id`
-    /// with close code 4001 (used on account suspension).
+    /// with close code 4001 (used on account suspension and McHub data deletion).
     pub fn disconnect_user_sessions(&self, user_id: &str) {
         let closers: Vec<watch::Sender<bool>> = {
             let guard = self.user_conns.lock().unwrap_or_else(|e| e.into_inner());

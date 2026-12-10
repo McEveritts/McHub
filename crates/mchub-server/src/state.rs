@@ -506,6 +506,11 @@ impl MediaHomeCache {
         let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         guard.clear();
     }
+
+    pub fn invalidate_user(&self, user_id: &str) {
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(user_id);
+    }
 }
 
 pub struct AppState {
@@ -525,6 +530,8 @@ pub struct AppState {
     pub issue_limiter: LoginRateLimiter,
     pub issue_severity_limiter: LoginRateLimiter,
     pub screenshot_limiter: LoginRateLimiter,
+    pub account_export_limiter: LoginRateLimiter,
+    pub account_delete_limiter: AuthRateLimiter,
     pub snapshot_cache: PlaybackSnapshotCache,
     pub upcoming_cache: UpcomingCache,
     pub session_validation_cache: SessionValidationCache,
@@ -616,6 +623,15 @@ impl AppState {
             issue_limiter,
             issue_severity_limiter: LoginRateLimiter::new(4, Duration::from_secs(300)),
             screenshot_limiter: LoginRateLimiter::new(6, Duration::from_secs(60)),
+            account_export_limiter: LoginRateLimiter::new(3, Duration::from_secs(3600)),
+            account_delete_limiter: AuthRateLimiter::new(
+                10,
+                Duration::from_secs(300),
+                5,
+                Duration::from_secs(300),
+                10,
+                Duration::from_secs(900),
+            ),
             snapshot_cache: PlaybackSnapshotCache::new(),
             upcoming_cache: UpcomingCache::new(),
             session_validation_cache: SessionValidationCache::new(),

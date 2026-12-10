@@ -102,6 +102,7 @@ fn audit_action_label(slug: &str) -> String {
         "message_unpinned" => "Message unpinned".to_string(),
         "message_deleted" => "Message deleted".to_string(),
         "alert_test_sent" => "Test alert sent".to_string(),
+        "account_data_deleted" => "Account data deleted".to_string(),
         other => {
             let spaced = other.replace('_', " ");
             let mut chars = spaced.chars();

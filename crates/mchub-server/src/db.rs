@@ -2,18 +2,20 @@ use crate::error::{ApiError, ApiResult};
 use anyhow::Context;
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use mchub_models::{
-    is_safe_device_id, is_valid_channel_slug, is_valid_draft_scope, AdminAuditEntry,
-    AdminMessageReport, Announcement, AnnouncementTone, ChannelSummary, ChatMessage,
-    ConnectedDevice, CreateIssueRequest, DeviceFormFactor, HubCounts, IssueComment, IssueCounts,
-    IssueSeverity, IssueStatus, IssueSummary, LabelCountRow, MarkChannelReadResponse, MediaKind,
-    MediaRef, MergeIssueResponse, MessageReactionsResponse, MessageReportResponse,
-    NotificationItem, NotificationKind, Platform, PlatformInsightRow, PlayMethodKind,
-    PlaybackSnapshot, ReactionSummary, ReportReason, ReportResolveAction, ReportStatus,
-    SyncedDraft, UpdateWorkspaceStateRequest, UpsertDraftRequest, UsageInsightsResponse, UserBan,
-    UserMute, UserSummary, UserWorkspaceState, VoteResponse, DEFAULT_CHANNELS,
-    DEFAULT_CHAT_PAGE_LIMIT, DEFAULT_ISSUE_PAGE_LIMIT, MAX_ACTIVITY_SUMMARY_CHARS,
-    MAX_CHAT_PAGE_LIMIT, MAX_DEVICE_LABEL_CHARS, MAX_DRAFT_JSON_CHARS, MAX_ISSUE_PAGE_LIMIT,
-    MAX_SEARCH_QUERY_CHARS, MAX_SYNC_PATH_CHARS, REACTION_CHOICES,
+    is_safe_device_id, is_valid_channel_slug, is_valid_draft_scope, AccountExport,
+    AccountExportChatMessage, AccountExportIssue, AccountExportIssueComment,
+    AccountExportIssueVote, AccountExportProfile, AccountExportReaction, AdminAuditEntry,
+    AdminMessageReport, Announcement, AnnouncementTone, AuthSessionInfo, ChannelSummary,
+    ChatMessage, ConnectedDevice, CreateIssueRequest, DeviceFormFactor, HubCounts, IssueComment,
+    IssueCounts, IssueSeverity, IssueStatus, IssueSummary, LabelCountRow, MarkChannelReadResponse,
+    MediaKind, MediaRef, MergeIssueResponse, MessageReactionsResponse, MessageReportResponse,
+    NotificationItem, NotificationKind, NotificationPrefs, Platform, PlatformInsightRow,
+    PlayMethodKind, PlaybackSnapshot, ReactionSummary, ReportReason, ReportResolveAction,
+    ReportStatus, SyncedDraft, UpdateNotificationPrefsRequest, UpdateWorkspaceStateRequest,
+    UpsertDraftRequest, UsageInsightsResponse, UserBan, UserMute, UserSummary, UserWorkspaceState,
+    VoteResponse, DEFAULT_CHANNELS, DEFAULT_CHAT_PAGE_LIMIT, DEFAULT_ISSUE_PAGE_LIMIT,
+    MAX_ACTIVITY_SUMMARY_CHARS, MAX_CHAT_PAGE_LIMIT, MAX_DEVICE_LABEL_CHARS, MAX_DRAFT_JSON_CHARS,
+    MAX_ISSUE_PAGE_LIMIT, MAX_SEARCH_QUERY_CHARS, MAX_SYNC_PATH_CHARS, REACTION_CHOICES,
 };
 use r2d2::{CustomizeConnection, Pool, PooledConnection};
 use r2d2_sqlite::SqliteConnectionManager;
@@ -117,7 +119,54 @@ pub struct OpenReportBatch {
     pub open_report_count: usize,
 }
 
-pub const LATEST_SCHEMA_VERSION: i64 = 6;
+pub const LATEST_SCHEMA_VERSION: i64 = 7;
+pub const SYSTEM_BOT_USER_ID: &str = "system-mchub-bot";
+pub const FORMER_MEMBER_USER_ID: &str = "system-former-member";
+pub const FORMER_MEMBER_DISPLAY_NAME: &str = "Former member";
+pub const MESSAGE_REMOVED_BODY: &str = "Message removed";
+
+const RETENTION_BATCH_SIZE: i64 = 500;
+const RETENTION_MAX_BATCHES_PER_TABLE: usize = 20;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RetentionPolicy {
+    pub notif_read_days: i64,
+    pub notif_unread_days: i64,
+    pub audit_days: i64,
+    pub draft_days: i64,
+    pub device_days: i64,
+}
+
+impl RetentionPolicy {
+    pub fn from_config(cfg: &crate::config::Config) -> Self {
+        Self {
+            notif_read_days: cfg.retention_notif_read_days,
+            notif_unread_days: cfg.retention_notif_unread_days,
+            audit_days: cfg.retention_audit_days,
+            draft_days: cfg.retention_draft_days,
+            device_days: cfg.retention_device_days,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RetentionPruneSummary {
+    pub read_notifications: usize,
+    pub unread_notifications: usize,
+    pub audit_entries: usize,
+    pub drafts: usize,
+    pub devices: usize,
+}
+
+impl RetentionPruneSummary {
+    pub fn total(&self) -> usize {
+        self.read_notifications
+            + self.unread_notifications
+            + self.audit_entries
+            + self.drafts
+            + self.devices
+    }
+}
 
 #[cfg(unix)]
 pub fn tighten_dir_permissions(dir: &Path) {
@@ -392,6 +441,11 @@ impl Db {
                 tx.execute_batch("PRAGMA user_version = 6;")
                     .context("Failed to set PRAGMA user_version = 6")?;
             }
+            if current_version < 7 {
+                apply_migration_account(&tx)?;
+                tx.execute_batch("PRAGMA user_version = 7;")
+                    .context("Failed to set PRAGMA user_version = 7")?;
+            }
 
             tx.commit()
                 .context("Failed to commit schema migration transaction")?;
@@ -409,6 +463,12 @@ impl Db {
             params![now],
         )
         .context("Failed to ensure Library Bot system user")?;
+        conn.execute(
+            "INSERT OR IGNORE INTO users (id, username, display_name, is_admin, primary_image_tag, created_at, updated_at)
+             VALUES (?1, 'former-member', ?2, 0, NULL, ?3, ?3)",
+            params![FORMER_MEMBER_USER_ID, FORMER_MEMBER_DISPLAY_NAME, now],
+        )
+        .context("Failed to ensure Former member tombstone user")?;
 
         for (slug, name, description, icon, sort_order) in DEFAULT_CHANNELS {
             conn.execute(
@@ -1045,7 +1105,7 @@ impl Db {
         let mut stmt = conn.prepare(
             "SELECT id, username, display_name, is_admin, primary_image_tag
              FROM users
-             WHERE id != 'system-mchub-bot'
+             WHERE id NOT IN ('system-mchub-bot', 'system-former-member')
              ORDER BY LOWER(display_name) ASC, LOWER(username) ASC
              LIMIT 200",
         )?;
@@ -1072,7 +1132,8 @@ impl Db {
         let sql = format!(
             "SELECT id, username, display_name, is_admin, primary_image_tag
              FROM users
-             WHERE LOWER(username) IN ({placeholders})"
+             WHERE id NOT IN ('system-mchub-bot', 'system-former-member')
+               AND LOWER(username) IN ({placeholders})"
         );
         let mut stmt = conn.prepare(&sql)?;
         let params_vec: Vec<Value> = lower_handles
@@ -1102,7 +1163,8 @@ impl Db {
         conn.query_row(
             "SELECT id, username, display_name, is_admin, primary_image_tag
              FROM users
-             WHERE LOWER(username) = LOWER(?1) OR LOWER(display_name) = LOWER(?1)
+             WHERE id NOT IN ('system-mchub-bot', 'system-former-member')
+               AND (LOWER(username) = LOWER(?1) OR LOWER(display_name) = LOWER(?1))
              LIMIT 1",
             params![trimmed],
             |row| {
@@ -1998,7 +2060,9 @@ impl Db {
     pub fn thread_participant_ids(&self, root_id: &str) -> ApiResult<Vec<String>> {
         let conn = self.conn()?;
         let mut stmt = conn.prepare(
-            "SELECT DISTINCT user_id FROM chat_messages WHERE id = ?1 OR parent_id = ?1",
+            "SELECT DISTINCT user_id FROM chat_messages
+             WHERE (id = ?1 OR parent_id = ?1)
+               AND user_id NOT IN ('system-mchub-bot', 'system-former-member')",
         )?;
         let rows = stmt
             .query_map(params![root_id], |r| r.get(0))?
@@ -2919,9 +2983,11 @@ impl Db {
     pub fn issue_watcher_ids(&self, issue_id: &str) -> ApiResult<Vec<String>> {
         let conn = self.conn()?;
         let mut stmt = conn.prepare(
-            "SELECT reporter_id FROM issues WHERE id = ?1
+            "SELECT reporter_id FROM issues
+              WHERE id = ?1 AND reporter_id NOT IN ('system-mchub-bot', 'system-former-member')
              UNION
-             SELECT user_id FROM issue_votes WHERE issue_id = ?1",
+             SELECT user_id FROM issue_votes
+              WHERE issue_id = ?1 AND user_id NOT IN ('system-mchub-bot', 'system-former-member')",
         )?;
         let rows = stmt
             .query_map(params![issue_id], |r| r.get(0))?
@@ -3163,6 +3229,592 @@ impl Db {
             params![now, user_id],
         )?;
         Ok(changed)
+    }
+
+    pub fn get_notification_prefs(
+        &self,
+        user_id: &str,
+    ) -> ApiResult<(NotificationPrefs, Option<String>)> {
+        let conn = self.conn()?;
+        let mut prefs = NotificationPrefs::default();
+        let mut latest_updated: Option<String> = None;
+        let mut stmt = conn.prepare(
+            "SELECT kind, in_app, updated_at
+             FROM user_notification_prefs
+             WHERE user_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![user_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)? != 0,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (kind_raw, enabled, updated_at) = row?;
+            if let Some(kind) = NotificationKind::parse(&kind_raw) {
+                prefs.set_kind(kind, enabled);
+            }
+            if latest_updated
+                .as_deref()
+                .is_none_or(|cur| updated_at.as_str() > cur)
+            {
+                latest_updated = Some(updated_at);
+            }
+        }
+        Ok((prefs, latest_updated))
+    }
+
+    pub fn is_notification_kind_enabled(
+        &self,
+        user_id: &str,
+        kind: NotificationKind,
+    ) -> ApiResult<bool> {
+        if user_id == SYSTEM_BOT_USER_ID || user_id == FORMER_MEMBER_USER_ID {
+            return Ok(false);
+        }
+        if kind == NotificationKind::Moderation {
+            // Moderation outcomes are always delivered (no user-facing toggle).
+            return Ok(true);
+        }
+        let conn = self.conn()?;
+        let enabled = conn
+            .query_row(
+                "SELECT in_app FROM user_notification_prefs WHERE user_id = ?1 AND kind = ?2",
+                params![user_id, kind.as_str()],
+                |r| Ok(r.get::<_, i64>(0)? != 0),
+            )
+            .optional()?
+            .unwrap_or(true);
+        Ok(enabled)
+    }
+
+    pub fn update_notification_prefs(
+        &self,
+        user_id: &str,
+        req: &UpdateNotificationPrefsRequest,
+    ) -> ApiResult<(NotificationPrefs, String)> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let now = now_iso();
+
+        let updates = [
+            (NotificationKind::Mention, req.mention),
+            (NotificationKind::ThreadReply, req.thread_reply),
+            (NotificationKind::IssueStatus, req.issue_status),
+            (NotificationKind::IssueComment, req.issue_comment),
+            (NotificationKind::SeerrAvailable, req.seerr_available),
+        ];
+
+        for (kind, maybe_enabled) in updates {
+            if let Some(enabled) = maybe_enabled {
+                tx.execute(
+                    "INSERT INTO user_notification_prefs (user_id, kind, in_app, updated_at)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(user_id, kind) DO UPDATE SET
+                        in_app = excluded.in_app,
+                        updated_at = excluded.updated_at",
+                    params![user_id, kind.as_str(), bool_to_i64(enabled), now],
+                )?;
+            }
+        }
+
+        let mut prefs = NotificationPrefs::default();
+        {
+            let mut stmt =
+                tx.prepare("SELECT kind, in_app FROM user_notification_prefs WHERE user_id = ?1")?;
+            let rows = stmt.query_map(params![user_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? != 0))
+            })?;
+            for row in rows {
+                let (kind_raw, enabled) = row?;
+                if let Some(kind) = NotificationKind::parse(&kind_raw) {
+                    prefs.set_kind(kind, enabled);
+                }
+            }
+        }
+
+        tx.commit()?;
+        Ok((prefs, now))
+    }
+
+    // ---- Retention Pruning ----
+
+    fn delete_in_batches(&self, sql: &str, cutoff: &str) -> ApiResult<usize> {
+        let mut total = 0usize;
+        for _ in 0..RETENTION_MAX_BATCHES_PER_TABLE {
+            let conn = self.conn()?;
+            let deleted = conn.execute(sql, params![cutoff, RETENTION_BATCH_SIZE])?;
+            total += deleted;
+            if (deleted as i64) < RETENTION_BATCH_SIZE {
+                break;
+            }
+        }
+        Ok(total)
+    }
+
+    pub fn prune_retention(&self, policy: &RetentionPolicy) -> ApiResult<RetentionPruneSummary> {
+        let now = Utc::now();
+        let read_notif_cutoff = (now - Duration::days(policy.notif_read_days.max(1)))
+            .to_rfc3339_opts(SecondsFormat::Millis, true);
+        let unread_notif_cutoff = (now - Duration::days(policy.notif_unread_days.max(1)))
+            .to_rfc3339_opts(SecondsFormat::Millis, true);
+        let audit_cutoff = (now - Duration::days(policy.audit_days.max(1)))
+            .to_rfc3339_opts(SecondsFormat::Millis, true);
+        let draft_cutoff = (now - Duration::days(policy.draft_days.max(1)))
+            .to_rfc3339_opts(SecondsFormat::Millis, true);
+        let device_cutoff = (now - Duration::days(policy.device_days.max(1)))
+            .to_rfc3339_opts(SecondsFormat::Millis, true);
+
+        let read_notifications = self.delete_in_batches(
+            "DELETE FROM notifications WHERE rowid IN (
+                SELECT rowid FROM notifications
+                 WHERE read_at IS NOT NULL AND created_at < ?1
+                 LIMIT ?2
+             )",
+            &read_notif_cutoff,
+        )?;
+
+        let unread_notifications = self.delete_in_batches(
+            "DELETE FROM notifications WHERE rowid IN (
+                SELECT rowid FROM notifications
+                 WHERE read_at IS NULL AND created_at < ?1
+                 LIMIT ?2
+             )",
+            &unread_notif_cutoff,
+        )?;
+
+        let audit_entries = self.delete_in_batches(
+            "DELETE FROM admin_audit_log WHERE rowid IN (
+                SELECT rowid FROM admin_audit_log
+                 WHERE created_at < ?1
+                 LIMIT ?2
+             )",
+            &audit_cutoff,
+        )?;
+
+        let drafts = self.delete_in_batches(
+            "DELETE FROM user_drafts WHERE rowid IN (
+                SELECT rowid FROM user_drafts
+                 WHERE updated_at < ?1
+                 LIMIT ?2
+             )",
+            &draft_cutoff,
+        )?;
+
+        let devices = self.delete_in_batches(
+            "DELETE FROM user_devices WHERE rowid IN (
+                SELECT rowid FROM user_devices
+                 WHERE last_seen_at < ?1
+                 LIMIT ?2
+             )",
+            &device_cutoff,
+        )?;
+
+        Ok(RetentionPruneSummary {
+            read_notifications,
+            unread_notifications,
+            audit_entries,
+            drafts,
+            devices,
+        })
+    }
+
+    // ---- Account Data Export & Deletion ----
+
+    pub fn export_user_data(
+        &self,
+        user_id: &str,
+        current_session_hash: &str,
+    ) -> ApiResult<Option<AccountExport>> {
+        let profile = {
+            let conn = self.conn()?;
+            conn.query_row(
+                "SELECT id, username, display_name, is_admin, created_at, updated_at
+                 FROM users
+                 WHERE id = ?1",
+                params![user_id],
+                |row| {
+                    Ok(AccountExportProfile {
+                        id: row.get(0)?,
+                        username: row.get(1)?,
+                        display_name: row.get(2)?,
+                        is_admin: row.get::<_, i64>(3)? != 0,
+                        created_at: row.get(4)?,
+                        updated_at: row.get(5)?,
+                    })
+                },
+            )
+            .optional()?
+        };
+
+        let Some(profile) = profile else {
+            return Ok(None);
+        };
+
+        // Sessions (sanitized identically to GET /api/hub/auth/sessions: no raw tokens, hashes, or encrypted blobs)
+        let session_rows = self.list_user_sessions(user_id)?;
+        let mut sessions: Vec<AuthSessionInfo> = session_rows
+            .into_iter()
+            .map(|row| AuthSessionInfo {
+                id: crate::crypto::Crypto::session_public_id(&row.token_hash),
+                created_at: row.created_at,
+                last_seen_at: row.last_seen_at,
+                expires_at: row.expires_at,
+                device_label: crate::auth::derive_device_label(row.user_agent.as_deref()),
+                ip_prefix: row.ip_prefix,
+                is_current: row.token_hash == current_session_hash,
+            })
+            .collect();
+        sessions.sort_by(|a, b| {
+            b.is_current
+                .cmp(&a.is_current)
+                .then_with(|| b.last_seen_at.cmp(&a.last_seen_at))
+                .then_with(|| b.created_at.cmp(&a.created_at))
+        });
+
+        let devices = self.list_user_devices(user_id)?;
+        let workspace_state = self.get_workspace_state(user_id)?;
+        let drafts = self.list_user_drafts(user_id)?;
+        let (notification_prefs, _) = self.get_notification_prefs(user_id)?;
+
+        let conn = self.conn()?;
+
+        // User's chat messages
+        let chat_messages = {
+            let mut stmt = conn.prepare(
+                "SELECT id, channel_slug, parent_id, thread_title, body, media_ref_json, pinned, created_at, edited_at
+                 FROM chat_messages
+                 WHERE user_id = ?1
+                 ORDER BY created_at ASC, rowid ASC",
+            )?;
+            let rows = stmt
+                .query_map(params![user_id], |row| {
+                    let media_raw: Option<String> = row.get(5)?;
+                    let media_ref = media_raw
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str::<MediaRef>(s).ok());
+                    Ok(AccountExportChatMessage {
+                        id: row.get(0)?,
+                        channel_slug: row.get(1)?,
+                        parent_id: row.get(2)?,
+                        thread_title: row.get(3)?,
+                        body: row.get(4)?,
+                        media_ref,
+                        pinned: row.get::<_, i64>(6)? != 0,
+                        created_at: row.get(7)?,
+                        edited_at: row.get(8)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+
+        // User's chat reactions
+        let chat_reactions = {
+            let mut stmt = conn.prepare(
+                "SELECT message_id, reaction, created_at
+                 FROM chat_reactions
+                 WHERE user_id = ?1
+                 ORDER BY created_at ASC",
+            )?;
+            let rows = stmt
+                .query_map(params![user_id], |row| {
+                    Ok(AccountExportReaction {
+                        message_id: row.get(0)?,
+                        reaction: row.get(1)?,
+                        created_at: row.get(2)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+
+        // Problems reported by user
+        let reported_issues = {
+            let mut stmt = conn.prepare(
+                "SELECT id, platform, platform_details, media_kind, media_item_id, media_title,
+                        media_detail, symptom, summary, description, severity, status, admin_note,
+                        resolved_by, merged_into_id, (screenshot_path IS NOT NULL) AS has_screenshot,
+                        created_at, updated_at
+                 FROM issues
+                 WHERE reporter_id = ?1
+                 ORDER BY created_at ASC, rowid ASC",
+            )?;
+            let rows = stmt
+                .query_map(params![user_id], |row| {
+                    let platform_raw: String = row.get(1)?;
+                    let media_kind_raw: String = row.get(3)?;
+                    let severity_raw: String = row.get(10)?;
+                    let status_raw: String = row.get(11)?;
+                    Ok(AccountExportIssue {
+                        id: row.get(0)?,
+                        platform: Platform::parse(&platform_raw).unwrap_or(Platform::Other),
+                        platform_details: row.get(2)?,
+                        media_kind: MediaKind::parse(&media_kind_raw).unwrap_or(MediaKind::General),
+                        media_item_id: row.get(4)?,
+                        media_title: row.get(5)?,
+                        media_detail: row.get(6)?,
+                        symptom: row.get(7)?,
+                        summary: row.get(8)?,
+                        description: row.get(9)?,
+                        severity: IssueSeverity::parse(&severity_raw)
+                            .unwrap_or(IssueSeverity::Normal),
+                        status: IssueStatus::parse(&status_raw).unwrap_or(IssueStatus::Open),
+                        admin_note: row.get(12)?,
+                        resolved_by: row.get(13)?,
+                        merged_into_id: row.get(14)?,
+                        has_screenshot: row.get::<_, i64>(15)? != 0,
+                        created_at: row.get(16)?,
+                        updated_at: row.get(17)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+
+        // User's issue comments
+        let issue_comments = {
+            let mut stmt = conn.prepare(
+                "SELECT id, issue_id, body, is_status_note, created_at
+                 FROM issue_comments
+                 WHERE user_id = ?1
+                 ORDER BY created_at ASC, rowid ASC",
+            )?;
+            let rows = stmt
+                .query_map(params![user_id], |row| {
+                    Ok(AccountExportIssueComment {
+                        id: row.get(0)?,
+                        issue_id: row.get(1)?,
+                        body: row.get(2)?,
+                        is_status_note: row.get::<_, i64>(3)? != 0,
+                        created_at: row.get(4)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+
+        // User's issue votes
+        let issue_votes = {
+            let mut stmt = conn.prepare(
+                "SELECT issue_id, created_at
+                 FROM issue_votes
+                 WHERE user_id = ?1
+                 ORDER BY created_at ASC",
+            )?;
+            let rows = stmt
+                .query_map(params![user_id], |row| {
+                    Ok(AccountExportIssueVote {
+                        issue_id: row.get(0)?,
+                        created_at: row.get(1)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+
+        // User's notifications (up to 10,000)
+        let notifications = {
+            let mut stmt = conn.prepare(
+                "SELECT
+                    n.id, n.kind, n.title, n.body, n.link_path, n.read_at, n.created_at,
+                    a.id, a.username, a.display_name, a.is_admin, a.primary_image_tag
+                 FROM notifications n
+                 LEFT JOIN users a ON a.id = n.actor_id
+                 WHERE n.user_id = ?1
+                 ORDER BY n.created_at DESC, n.rowid DESC
+                 LIMIT 10000",
+            )?;
+            let rows = stmt
+                .query_map(params![user_id], map_notification_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+
+        Ok(Some(AccountExport {
+            schema_version: 1,
+            exported_at: now_iso(),
+            profile,
+            sessions,
+            devices,
+            workspace_state,
+            drafts,
+            chat_messages,
+            chat_reactions,
+            reported_issues,
+            issue_comments,
+            issue_votes,
+            notifications,
+            notification_prefs,
+        }))
+    }
+
+    pub fn delete_user_mchub_data(&self, user_id: &str) -> ApiResult<Vec<UserSessionRow>> {
+        if user_id == SYSTEM_BOT_USER_ID || user_id == FORMER_MEMBER_USER_ID {
+            return Err(ApiError::BadRequest(
+                "System accounts cannot be deleted.".into(),
+            ));
+        }
+
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let now = now_iso();
+
+        let user_names: Option<(String, String)> = tx
+            .query_row(
+                "SELECT username, display_name FROM users WHERE id = ?1",
+                params![user_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((username, display_name)) = user_names else {
+            return Err(ApiError::NotFound("Account not found.".into()));
+        };
+
+        // Capture sessions so caller can invalidate caches, close WS sockets, and notify Jellyfin.
+        let sessions = {
+            let mut stmt = tx.prepare(
+                "SELECT token_hash, jf_token_enc, jf_device_id, created_at,
+                        COALESCE(last_seen_at, created_at) AS last_seen_at,
+                        expires_at, user_agent, ip_prefix
+                 FROM sessions
+                 WHERE user_id = ?1",
+            )?;
+            let rows = stmt
+                .query_map(params![user_id], |row| {
+                    Ok(UserSessionRow {
+                        token_hash: row.get(0)?,
+                        jf_token_enc: row.get(1)?,
+                        jf_device_id: row.get(2)?,
+                        created_at: row.get(3)?,
+                        last_seen_at: row.get(4)?,
+                        expires_at: row.get(5)?,
+                        user_agent: row.get(6)?,
+                        ip_prefix: row.get(7)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+
+        // Ensure tombstone user exists before reassigning authored content.
+        tx.execute(
+            "INSERT OR IGNORE INTO users (id, username, display_name, is_admin, primary_image_tag, created_at, updated_at)
+             VALUES (?1, 'former-member', ?2, 0, NULL, ?3, ?3)",
+            params![FORMER_MEMBER_USER_ID, FORMER_MEMBER_DISPLAY_NAME, now],
+        )?;
+
+        // Anonymize chat messages: author -> Former member, body -> tombstone, strip media tags & thread titles.
+        tx.execute(
+            "UPDATE chat_messages
+             SET user_id = ?1,
+                 body = ?2,
+                 media_ref_json = NULL,
+                 thread_title = NULL,
+                 edited_at = NULL
+             WHERE user_id = ?3",
+            params![FORMER_MEMBER_USER_ID, MESSAGE_REMOVED_BODY, user_id],
+        )?;
+
+        // Anonymize issue comments: author -> Former member, body -> tombstone.
+        tx.execute(
+            "UPDATE issue_comments
+             SET user_id = ?1,
+                 body = ?2
+             WHERE user_id = ?3",
+            params![FORMER_MEMBER_USER_ID, MESSAGE_REMOVED_BODY, user_id],
+        )?;
+
+        // Keep reported issues for the household, but anonymize the reporter (and resolved_by if it named this user).
+        tx.execute(
+            "UPDATE issues
+             SET reporter_id = ?1
+             WHERE reporter_id = ?2",
+            params![FORMER_MEMBER_USER_ID, user_id],
+        )?;
+        tx.execute(
+            "UPDATE issues
+             SET resolved_by = ?1
+             WHERE resolved_by = ?2 OR resolved_by = ?3",
+            params![FORMER_MEMBER_DISPLAY_NAME, display_name, username],
+        )?;
+
+        // Preserve household announcements and satisfy user_mutes.muted_by FK before removing user row.
+        tx.execute(
+            "UPDATE announcements SET author_id = ?1 WHERE author_id = ?2",
+            params![FORMER_MEMBER_USER_ID, user_id],
+        )?;
+        tx.execute(
+            "UPDATE user_mutes SET muted_by = ?1 WHERE muted_by = ?2",
+            params![FORMER_MEMBER_USER_ID, user_id],
+        )?;
+
+        // Delete personal records.
+        tx.execute("DELETE FROM sessions WHERE user_id = ?1", params![user_id])?;
+        tx.execute(
+            "DELETE FROM user_drafts WHERE user_id = ?1",
+            params![user_id],
+        )?;
+        tx.execute(
+            "DELETE FROM user_draft_revisions WHERE user_id = ?1",
+            params![user_id],
+        )?;
+        tx.execute(
+            "DELETE FROM user_workspace_state WHERE user_id = ?1",
+            params![user_id],
+        )?;
+        tx.execute(
+            "DELETE FROM user_devices WHERE user_id = ?1",
+            params![user_id],
+        )?;
+        tx.execute(
+            "DELETE FROM notifications WHERE user_id = ?1",
+            params![user_id],
+        )?;
+        tx.execute(
+            "UPDATE notifications SET actor_id = NULL WHERE actor_id = ?1",
+            params![user_id],
+        )?;
+        tx.execute(
+            "DELETE FROM user_notification_prefs WHERE user_id = ?1",
+            params![user_id],
+        )?;
+        tx.execute(
+            "DELETE FROM chat_reactions WHERE user_id = ?1",
+            params![user_id],
+        )?;
+        tx.execute(
+            "DELETE FROM channel_read_state WHERE user_id = ?1",
+            params![user_id],
+        )?;
+        tx.execute(
+            "DELETE FROM issue_votes WHERE user_id = ?1",
+            params![user_id],
+        )?;
+        tx.execute(
+            "DELETE FROM announcement_dismissals WHERE user_id = ?1",
+            params![user_id],
+        )?;
+        tx.execute(
+            "DELETE FROM user_mutes WHERE user_id = ?1",
+            params![user_id],
+        )?;
+
+        // Remove the McHub profile row itself so signing in again starts fresh.
+        tx.execute("DELETE FROM users WHERE id = ?1", params![user_id])?;
+
+        // Record a privacy-preserving audit entry containing no personal content.
+        let audit_id = uuid::Uuid::new_v4().to_string();
+        tx.execute(
+            "INSERT INTO admin_audit_log
+                (id, actor_id, actor_name, action, target_type, target_id, summary, metadata_json, created_at)
+             VALUES (?1, NULL, ?2, 'account_data_deleted', 'account', 'redacted', 'A member deleted their McHub data.', NULL, ?3)",
+            params![audit_id, FORMER_MEMBER_DISPLAY_NAME, now],
+        )?;
+
+        tx.commit()?;
+        Ok(sessions)
     }
 
     // ---- Mutes, Audit Log, Usage Insights & Backups ----
@@ -4784,6 +5436,64 @@ fn apply_migration_moderation(conn: &Connection) -> anyhow::Result<()> {
         ",
     )
     .context("Failed to apply moderation schema migration (message_reports, user_bans)")?;
+    Ok(())
+}
+
+fn table_exists(conn: &Connection, table: &str) -> anyhow::Result<bool> {
+    let exists: bool = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            params![table],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
+    Ok(exists)
+}
+
+fn apply_migration_account(conn: &Connection) -> anyhow::Result<()> {
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS user_notification_prefs (
+            user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            kind TEXT NOT NULL,
+            in_app INTEGER NOT NULL DEFAULT 1,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (user_id, kind)
+        );
+        ",
+    )
+    .context("Failed to create user_notification_prefs table in account migration")?;
+
+    if table_exists(conn, "notifications")? {
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_notifications_read_created
+                ON notifications(read_at, created_at);",
+        )
+        .context("Failed to create idx_notifications_read_created")?;
+    }
+    if table_exists(conn, "user_drafts")? {
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_user_drafts_updated
+                ON user_drafts(updated_at);",
+        )
+        .context("Failed to create idx_user_drafts_updated")?;
+    }
+    if table_exists(conn, "user_devices")? {
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_user_devices_seen
+                ON user_devices(last_seen_at);",
+        )
+        .context("Failed to create idx_user_devices_seen")?;
+    }
+
+    let now = now_iso();
+    conn.execute(
+        "INSERT OR IGNORE INTO users (id, username, display_name, is_admin, primary_image_tag, created_at, updated_at)
+         VALUES (?1, 'former-member', ?2, 0, NULL, ?3, ?3)",
+        params![FORMER_MEMBER_USER_ID, FORMER_MEMBER_DISPLAY_NAME, now],
+    )
+    .context("Failed to seed Former member tombstone user in account migration")?;
     Ok(())
 }
 

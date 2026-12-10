@@ -170,6 +170,11 @@ Alerts fire on new issues, `Outage` severity reports, and when an issue's `Me to
 | `MCHUB_BACKUP_ENABLED` | Enable automatic online SQLite `VACUUM INTO` backups. | `true` | No |
 | `MCHUB_BACKUP_INTERVAL_HOURS` | Hours between scheduled backups (clamped `1..=168`). | `6` | No |
 | `MCHUB_BACKUP_RETAIN_COUNT` | Number of most recent backup files kept before pruning older ones (clamped `1..=365`). | `14` | No |
+| `MCHUB_RETENTION_NOTIF_READ_DAYS` | Days to retain read in-app notifications before daily pruning (clamped `1..=3650`). | `90` | No |
+| `MCHUB_RETENTION_NOTIF_UNREAD_DAYS` | Days to retain unread in-app notifications before daily pruning (clamped `1..=3650`). | `180` | No |
+| `MCHUB_RETENTION_AUDIT_DAYS` | Days to retain admin audit log entries before daily pruning (clamped `7..=3650`). | `365` | No |
+| `MCHUB_RETENTION_DRAFT_DAYS` | Days to retain inactive unsent drafts before daily pruning (clamped `1..=365`). | `30` | No |
+| `MCHUB_RETENTION_DEVICE_DAYS` | Days to retain stale connected-device presence rows before daily pruning (clamped `1..=3650`). | `90` | No |
 
 ### Health & Readiness Probes
 
@@ -226,7 +231,7 @@ Use this same procedure to restore either a scheduled backup (`mchub-backup-*.sq
 
 ## Upgrading
 
-SQLite schema changes are versioned with `PRAGMA user_version` (current latest: **`5`**) and run automatically on startup inside a transaction:
+SQLite schema changes are versioned with `PRAGMA user_version` (current latest: **`6`**) and run automatically on startup inside a transaction:
 
 - **Automatic pre-migration backup**: Before migrating an existing database, McHub automatically writes a consistent `VACUUM INTO` snapshot to `$MCHUB_DATA_DIR/backups/pre-migration-v<from>-to-v<to>-<YYYYMMDD-HHMMSS>-<id>.sqlite` (`0600`).
 - **Downgrades are refused**: If `mchub.sqlite` has a `PRAGMA user_version` newer than the binary supports, `mchub-server` refuses to start rather than corrupting data. To roll back to an older McHub release, restore the corresponding `pre-migration-*.sqlite` snapshot using the [Restoring a SQLite backup](#restoring-a-sqlite-backup) steps above before starting the older binary/image.

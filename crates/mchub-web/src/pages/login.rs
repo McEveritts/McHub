@@ -61,6 +61,7 @@ pub fn LoginPage() -> impl IntoView {
                     let seerr_warn = sess.seerr.configured && !sess.seerr.connected;
                     let target = return_to.try_get_value().unwrap_or_else(|| "/".to_string());
                     ctx.session_expired_notice.set(None);
+                    ctx.account_deleted_notice.set(None);
                     ctx.session.set(Some(sess));
                     ctx.auth_loading.set(false);
                     let _ = submitting.try_set(false);
@@ -186,6 +187,17 @@ pub fn LoginPage() -> impl IntoView {
                                     tone="bad"
                                     title="Unable to sign in"
                                     body=err
+                                />
+                            }
+                            .into_any(),
+                        )
+                    } else if let Some(notice) = ctx.account_deleted_notice.get() {
+                        Some(
+                            view! {
+                                <Callout
+                                    tone="ok"
+                                    title="McHub data deleted"
+                                    body=notice
                                 />
                             }
                             .into_any(),

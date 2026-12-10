@@ -306,7 +306,6 @@ fn migration_v4_to_v5_upgrades_cleanly_and_backfills_last_seen_at() {
         db.schema_version().expect("schema version"),
         LATEST_SCHEMA_VERSION
     );
-    assert!(LATEST_SCHEMA_VERSION >= 5);
 
     // Pre-migration backup should have been written before migrating v4 -> LATEST_SCHEMA_VERSION.
     let backup_dir = data_dir.join("backups");

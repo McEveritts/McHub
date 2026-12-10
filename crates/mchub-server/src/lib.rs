@@ -1,3 +1,4 @@
+pub mod account;
 pub mod admin;
 pub mod announcements;
 pub mod attachments;
@@ -71,6 +72,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .nest("/issues", issues::api_router())
         .nest("/announcements", announcements::api_router())
         .nest("/notifications", notifications::api_router())
+        .nest("/account", account::api_router())
         .nest("/admin", admin::api_router())
         .route(
             "/webhooks/seerr",

@@ -2863,6 +2863,206 @@ html[data-theme="light"] .af-v2-seg {
   gap: 6px;
 }
 
+.mh-account-modal {
+  max-width: 560px;
+}
+
+.mh-account-foot {
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.mh-pref-list {
+  display: grid;
+  gap: 8px;
+}
+
+.mh-pref-row {
+  width: 100%;
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: var(--af-radius-md);
+  background-color: var(--af-v2-surface-1);
+  border: 1px solid var(--af-v2-border-subtle);
+  color: var(--af-fg-primary);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.mh-pref-row:hover:not(:disabled) {
+  background-color: var(--af-v2-surface-2);
+  border-color: var(--af-v2-border-default);
+}
+
+.mh-pref-row:focus-visible {
+  outline: 2px solid var(--af-selection);
+  outline-offset: 2px;
+}
+
+.mh-pref-row:disabled {
+  opacity: 0.65;
+  cursor: wait;
+}
+
+.mh-pref-row--locked {
+  cursor: default;
+  background-color: var(--af-v2-surface-2);
+}
+
+.mh-pref-row--locked:hover {
+  background-color: var(--af-v2-surface-2);
+  border-color: var(--af-v2-border-subtle);
+}
+
+.mh-pref-row--locked .af-v2-chip {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.mh-pref-copy {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.mh-pref-title {
+  font-size: var(--af-ts-sm);
+  font-weight: 600;
+  color: var(--af-fg-primary);
+}
+
+.mh-pref-hint {
+  font-size: var(--af-ts-xs);
+  color: var(--af-fg-muted);
+  line-height: 1.4;
+}
+
+.mh-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 42px;
+  height: 24px;
+  padding: 2px;
+  border-radius: 12px;
+  background-color: var(--af-v2-surface-3);
+  border: 1px solid var(--af-v2-border-strong);
+  flex-shrink: 0;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.mh-switch--on {
+  background-color: var(--af-v2-accent-strong);
+  border-color: var(--af-v2-accent-strong);
+}
+
+.mh-switch-thumb {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background-color: var(--af-fg-on-accent);
+  transform: translateX(0);
+  transition: transform 140ms ease;
+}
+
+.mh-switch--on .mh-switch-thumb {
+  transform: translateX(18px);
+}
+
+.mh-pref-status {
+  display: flex;
+  align-items: center;
+  min-height: 24px;
+}
+
+.mh-pref-status-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--af-ts-xs);
+  color: var(--af-fg-muted);
+}
+
+.mh-pref-status-text--ok {
+  color: var(--af-status-ok);
+  font-weight: 500;
+}
+
+.mh-pref-status-text--bad {
+  color: var(--af-status-bad);
+  font-weight: 500;
+}
+
+.mh-data-section {
+  display: grid;
+  gap: 12px;
+  padding: 16px;
+  border-radius: var(--af-radius-md);
+  background-color: var(--af-v2-surface-1);
+  border: 1px solid var(--af-v2-border-subtle);
+}
+
+.mh-data-section--danger {
+  background-color: var(--af-v2-bad-soft);
+  border-color: var(--af-v2-bad-hairline);
+}
+
+.mh-data-section-head {
+  display: grid;
+  gap: 6px;
+}
+
+.mh-data-section-title {
+  margin: 0;
+  font-size: var(--af-ts-base);
+  font-weight: 600;
+  color: var(--af-fg-primary);
+}
+
+.mh-data-section-title--bad {
+  color: var(--af-status-bad);
+}
+
+.mh-data-section-copy {
+  margin: 0;
+  font-size: var(--af-ts-sm);
+  color: var(--af-fg-secondary);
+  line-height: 1.45;
+}
+
+.mh-data-section-note {
+  margin: 0;
+  font-size: var(--af-ts-xs);
+  color: var(--af-fg-muted);
+  line-height: 1.45;
+}
+
+.mh-data-export-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.mh-delete-form {
+  display: grid;
+  gap: 12px;
+}
+
+.mh-delete-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  padding-top: 2px;
+}
+
 .mh-pop-wrap {
   position: relative;
   display: inline-flex;
@@ -8444,7 +8644,8 @@ html[data-theme="light"] .mh-pulse-stream {
     min-height: 48px;
   }
 
-  .mh-report-radio-row {
+  .mh-report-radio-row,
+  .mh-pref-row {
     min-height: 48px;
   }
 }

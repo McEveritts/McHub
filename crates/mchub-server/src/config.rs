@@ -185,6 +185,11 @@ pub struct Config {
     pub backup_enabled: bool,
     pub backup_interval_hours: u64,
     pub backup_retain_count: usize,
+    pub retention_notif_read_days: i64,
+    pub retention_notif_unread_days: i64,
+    pub retention_audit_days: i64,
+    pub retention_draft_days: i64,
+    pub retention_device_days: i64,
     pub demo_mode: bool,
     pub demo_allow_public: bool,
 }
@@ -263,6 +268,14 @@ impl fmt::Debug for Config {
             .field("backup_enabled", &self.backup_enabled)
             .field("backup_interval_hours", &self.backup_interval_hours)
             .field("backup_retain_count", &self.backup_retain_count)
+            .field("retention_notif_read_days", &self.retention_notif_read_days)
+            .field(
+                "retention_notif_unread_days",
+                &self.retention_notif_unread_days,
+            )
+            .field("retention_audit_days", &self.retention_audit_days)
+            .field("retention_draft_days", &self.retention_draft_days)
+            .field("retention_device_days", &self.retention_device_days)
             .field("demo_mode", &self.demo_mode)
             .field("demo_allow_public", &self.demo_allow_public)
             .finish()
@@ -340,6 +353,11 @@ impl Config {
             backup_enabled: false,
             backup_interval_hours: 6,
             backup_retain_count: 14,
+            retention_notif_read_days: 90,
+            retention_notif_unread_days: 180,
+            retention_audit_days: 365,
+            retention_draft_days: 30,
+            retention_device_days: 90,
             demo_mode: true,
             demo_allow_public: false,
         }
@@ -511,6 +529,13 @@ impl Config {
         let backup_enabled = parse_bool_env("MCHUB_BACKUP_ENABLED", true);
         let backup_interval_hours = parse_u64_env("MCHUB_BACKUP_INTERVAL_HOURS", 6).clamp(1, 168);
         let backup_retain_count = parse_usize_env("MCHUB_BACKUP_RETAIN_COUNT", 14).clamp(1, 365);
+        let retention_notif_read_days =
+            parse_i64_env("MCHUB_RETENTION_NOTIF_READ_DAYS", 90).clamp(1, 3650);
+        let retention_notif_unread_days =
+            parse_i64_env("MCHUB_RETENTION_NOTIF_UNREAD_DAYS", 180).clamp(1, 3650);
+        let retention_audit_days = parse_i64_env("MCHUB_RETENTION_AUDIT_DAYS", 365).clamp(7, 3650);
+        let retention_draft_days = parse_i64_env("MCHUB_RETENTION_DRAFT_DAYS", 30).clamp(1, 365);
+        let retention_device_days = parse_i64_env("MCHUB_RETENTION_DEVICE_DAYS", 90).clamp(1, 3650);
 
         let cfg = Self {
             bind_addr,
@@ -553,6 +578,11 @@ impl Config {
             backup_enabled,
             backup_interval_hours,
             backup_retain_count,
+            retention_notif_read_days,
+            retention_notif_unread_days,
+            retention_audit_days,
+            retention_draft_days,
+            retention_device_days,
             demo_mode,
             demo_allow_public,
         };

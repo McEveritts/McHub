@@ -1,5 +1,6 @@
 //! Root Leptos 0.8 application state (`AppContext`), client-side router, and theme hydration.
 
+pub mod account;
 pub mod admin_pulse;
 pub mod api;
 pub mod components;
@@ -19,8 +20,8 @@ use leptos::prelude::*;
 use mchub_models::{
     AdminReportsResponse, Announcement, AnnouncementsResponse, ChannelsResponse, ConnectedDevice,
     DeviceFormFactor, IssueListResponse, MediaItem, MediaKind, MediaRef, NotificationItem,
-    NotificationsResponse, PublicConfig, SessionResponse, SyncSnapshotResponse, SyncedDraft,
-    UpdateWorkspaceStateRequest, UpsertDraftRequest, UserSummary, UserWorkspaceState,
+    NotificationPrefs, NotificationsResponse, PublicConfig, SessionResponse, SyncSnapshotResponse,
+    SyncedDraft, UpdateWorkspaceStateRequest, UpsertDraftRequest, UserSummary, UserWorkspaceState,
     WsClientEvent, WsServerEvent,
 };
 use wasm_bindgen_futures::spawn_local;
@@ -483,12 +484,14 @@ pub struct AppContext {
     pub ws_connected: RwSignal<bool>,
     pub resync_epoch: RwSignal<u64>,
     pub session_expired_notice: RwSignal<Option<String>>,
+    pub account_deleted_notice: RwSignal<Option<String>>,
     pub ws_event: RwSignal<Option<(u64, WsServerEvent)>>,
     pub online_users: RwSignal<Vec<UserSummary>>,
     pub open_issues_count: RwSignal<i64>,
     pub open_reports_count: RwSignal<i64>,
     pub announcements: RwSignal<Vec<Announcement>>,
     pub notifications: RwSignal<Vec<NotificationItem>>,
+    pub notification_prefs: RwSignal<NotificationPrefs>,
     pub unread_notifications: RwSignal<i64>,
     pub unread_chat_count: RwSignal<i64>,
     pub quick_connect_open: RwSignal<bool>,
@@ -563,6 +566,9 @@ impl AppContext {
         let _ = self.open_reports_count.try_set(0);
         let _ = self.announcements.try_set(Vec::new());
         let _ = self.notifications.try_set(Vec::new());
+        let _ = self
+            .notification_prefs
+            .try_set(NotificationPrefs::default());
         let _ = self.unread_notifications.try_set(0);
         let _ = self.unread_chat_count.try_set(0);
         let _ = self.quick_connect_open.try_set(false);
@@ -1133,11 +1139,25 @@ impl AppContext {
         });
     }
 
+    pub fn finish_account_deleted(&self) {
+        let _ = self.toast.try_set(None);
+        let _ = self.session_expired_notice.try_set(None);
+        let _ = self.account_deleted_notice.try_set(Some(
+            "Your McHub data has been deleted. Your media account stays — sign in again anytime to start fresh."
+                .to_string(),
+        ));
+        self.clear_session_state();
+        api::replace_url("/login");
+        let _ = self.path.try_set("/login".to_string());
+        let _ = self.route.try_set(Route::Login);
+    }
+
     pub fn logout(&self) {
         let ctx = *self;
         spawn_local(async move {
             let _ = api::api_post_empty::<serde_json::Value>("/api/hub/auth/logout").await;
             ctx.session_expired_notice.set(None);
+            ctx.account_deleted_notice.set(None);
             ctx.clear_session_state();
             ctx.navigate("/login");
             ctx.show_toast("ok", "Signed out.");
@@ -1242,12 +1262,14 @@ pub fn App() -> impl IntoView {
         ws_connected: RwSignal::new(false),
         resync_epoch: RwSignal::new(0),
         session_expired_notice: RwSignal::new(None),
+        account_deleted_notice: RwSignal::new(None),
         ws_event: RwSignal::new(None),
         online_users: RwSignal::new(Vec::new()),
         open_issues_count: RwSignal::new(0),
         open_reports_count: RwSignal::new(0),
         announcements: RwSignal::new(Vec::new()),
         notifications: RwSignal::new(Vec::new()),
+        notification_prefs: RwSignal::new(NotificationPrefs::default()),
         unread_notifications: RwSignal::new(0),
         unread_chat_count: RwSignal::new(0),
         quick_connect_open: RwSignal::new(false),

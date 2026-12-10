@@ -71,9 +71,9 @@ pub(crate) fn should_notify_unauthorized(path: &str, status: u16, message: &str)
     ) {
         return false;
     }
-    // Wrong Jellyseerr credentials also return 401; only expire the McHub session when
+    // Wrong Jellyseerr or re-auth passwords also return 401; only expire the McHub session when
     // the error comes from McHub's own session extractor.
-    if path_only == "/api/hub/seerr/connect" {
+    if path_only == "/api/hub/seerr/connect" || path_only == "/api/hub/account/delete" {
         return matches!(
             message,
             "Authentication required" | "Session expired or invalid" | "Session invalid"
@@ -880,6 +880,16 @@ mod tests {
         ));
         assert!(should_notify_unauthorized(
             "/api/hub/seerr/connect",
+            401,
+            "Session expired or invalid"
+        ));
+        assert!(!should_notify_unauthorized(
+            "/api/hub/account/delete",
+            401,
+            "Incorrect password. Check your media account password and try again."
+        ));
+        assert!(should_notify_unauthorized(
+            "/api/hub/account/delete",
             401,
             "Session expired or invalid"
         ));
