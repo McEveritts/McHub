@@ -142,7 +142,7 @@ Quick setup for common media services:
 
 ### Outbound Admin Alert Webhooks
 
-Alerts fire on new issues, `Outage` severity reports, and when an issue's `Me too` votes reach `MCHUB_ALERT_VOTE_THRESHOLD`. Test configured channels from the Admin Operations drawer (`POST /api/hub/admin/alerts/test`).
+Alerts fire on new issues, `Outage` severity reports, and when an issue's `Me too` votes reach `MCHUB_ALERT_VOTE_THRESHOLD`. Every outbound alert (including test alerts from `POST /api/hub/admin/alerts/test`) is durably queued in SQLite's `alert_outbox` table per configured channel, deduplicated while pending, and delivered independently with bounded concurrency (`4` concurrent requests, `10s` per-request timeout), deterministic exponential backoff (`30s`, `2m`, `8m`, `30m`, `2h`, capped at `6` attempts), HTTP `429 Retry-After` support, URL/secret-redacted `last_error` tracking, and automatic pruning of delivered rows older than `30` days. Outbox health (pending queue depth, 24h failures, and last sanitized error) is surfaced in the Admin Operations drawer (`GET /api/hub/admin/ops-status`).
 
 | Variable | Description | Default | Secret |
 | :--- | :--- | :--- | :--- |

@@ -1,10 +1,45 @@
 use std::sync::Arc;
+use std::time::Duration;
 
+use chrono::Utc;
+use futures::stream::{self, StreamExt};
 use mchub_models::{AlertTestResponse, IssueSeverity, IssueSummary};
+use reqwest::StatusCode;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tracing::{info, warn};
 
+use crate::config::Config;
+use crate::db::AlertOutboxRow;
+use crate::error::ApiResult;
 use crate::state::AppState;
+
+/// Maximum delivery attempts per outbox row before transitioning to terminal `failed`.
+pub const MAX_OUTBOX_ATTEMPTS: i64 = 6;
+
+/// Deterministic exponential retry backoff delays (seconds) between attempts 1..6:
+/// 30s, 2m, 8m, 30m, 2h.
+pub const OUTBOX_BACKOFF_SECS: [i64; 5] = [30, 120, 480, 1_800, 7_200];
+
+/// Maximum due outbox rows fetched per worker tick.
+pub const OUTBOX_BATCH_LIMIT: i64 = 32;
+
+/// Maximum concurrent outbound webhook HTTP deliveries per tick.
+pub const OUTBOX_MAX_CONCURRENCY: usize = 4;
+
+/// Per-request outbound delivery timeout.
+pub const OUTBOX_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Delivered outbox rows older than this many days are pruned automatically.
+pub const OUTBOX_DELIVERED_RETENTION_DAYS: i64 = 30;
+
+/// Legacy constant kept for compatibility with callers referencing vote alert attempt caps.
+pub const MAX_VOTE_ALERT_ATTEMPTS: i64 = MAX_OUTBOX_ATTEMPTS;
+
+pub fn backoff_delay_secs(completed_attempts: i64) -> i64 {
+    let idx = completed_attempts.saturating_sub(1).clamp(0, 4) as usize;
+    OUTBOX_BACKOFF_SECS[idx]
+}
 
 #[derive(Clone, Debug)]
 pub enum AlertEvent {
@@ -12,6 +47,26 @@ pub enum AlertEvent {
     OutageIssue(IssueSummary),
     VoteThreshold { issue: IssueSummary, threshold: i64 },
     TestAlert { actor_name: String },
+}
+
+impl AlertEvent {
+    pub fn kind_str(&self) -> &'static str {
+        match self {
+            AlertEvent::NewIssue(_) => "new_issue",
+            AlertEvent::OutageIssue(_) => "outage_issue",
+            AlertEvent::VoteThreshold { .. } => "vote_threshold",
+            AlertEvent::TestAlert { .. } => "test_alert",
+        }
+    }
+
+    pub fn dedupe_base(&self) -> String {
+        match self {
+            AlertEvent::NewIssue(issue) => format!("new_issue:{}", issue.id),
+            AlertEvent::OutageIssue(issue) => format!("outage_issue:{}", issue.id),
+            AlertEvent::VoteThreshold { issue, .. } => format!("vote_threshold:{}", issue.id),
+            AlertEvent::TestAlert { .. } => format!("test_alert:{}", uuid::Uuid::new_v4()),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -25,6 +80,63 @@ pub struct FormattedAlert {
     pub pushover_priority: i64,
     pub discord_color: u32,
     pub fields: Vec<(String, String, bool)>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StoredAlert {
+    pub title: String,
+    pub body: String,
+    pub link_url: Option<String>,
+    pub ntfy_priority: String,
+    pub ntfy_tags: String,
+    pub gotify_priority: i64,
+    pub pushover_priority: i64,
+    pub discord_color: u32,
+    pub fields: Vec<(String, String, bool)>,
+}
+
+impl From<&FormattedAlert> for StoredAlert {
+    fn from(fmt: &FormattedAlert) -> Self {
+        Self {
+            title: fmt.title.clone(),
+            body: fmt.body.clone(),
+            link_url: fmt.link_url.clone(),
+            ntfy_priority: fmt.ntfy_priority.to_string(),
+            ntfy_tags: fmt.ntfy_tags.to_string(),
+            gotify_priority: fmt.gotify_priority,
+            pushover_priority: fmt.pushover_priority,
+            discord_color: fmt.discord_color,
+            fields: fmt.fields.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum OutboxPayload {
+    Formatted { alert: StoredAlert },
+    MigratedVoteThreshold { issue_id: String },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OutboxTickReport {
+    pub attempted: usize,
+    pub delivered: usize,
+    pub retried: usize,
+    pub failed: usize,
+}
+
+#[derive(Debug)]
+struct DeliveryError {
+    message: String,
+    retry_after_secs: Option<i64>,
+}
+
+enum RowDeliveryOutcome {
+    Delivered,
+    Retried,
+    Failed,
+    Skipped,
 }
 
 pub fn format_alert(event: &AlertEvent, public_url: &str) -> FormattedAlert {
@@ -161,219 +273,422 @@ pub fn format_alert(event: &AlertEvent, public_url: &str) -> FormattedAlert {
     }
 }
 
-pub const MAX_VOTE_ALERT_ATTEMPTS: i64 = 6;
-
-pub fn spawn_dispatch(state: Arc<AppState>, event: AlertEvent) {
-    if state.config.configured_alert_channels().is_empty() {
-        return;
+/// Durably enqueues an `AlertEvent` into `alert_outbox`, creating one independent row per
+/// configured channel and deduplicating identical pending events by `dedupe_key`.
+/// Returns the created `(outbox_id, channel)` pairs.
+pub async fn enqueue_event(
+    state: &Arc<AppState>,
+    event: &AlertEvent,
+) -> ApiResult<Vec<(String, String)>> {
+    let channels = state.config.configured_alert_channels();
+    if channels.is_empty() {
+        return Ok(Vec::new());
     }
-    tokio::spawn(async move {
-        let res = dispatch_all(&state, &event).await;
-        if !res.errors.is_empty() {
-            warn!(
-                attempted = res.attempted,
-                succeeded = res.succeeded,
-                failed = res.errors.len(),
-                "Some outbound admin alert webhooks failed"
-            );
-        } else if res.attempted > 0 {
-            info!(
-                channels = ?res.channels,
-                "Dispatched outbound admin alert"
-            );
-        }
-    });
-}
-
-pub fn spawn_vote_threshold_dispatch(state: Arc<AppState>, issue: IssueSummary, threshold: i64) {
-    if state.config.configured_alert_channels().is_empty() {
-        return;
-    }
-    tokio::spawn(async move {
-        let _ = deliver_vote_threshold_alert(&state, issue, threshold).await;
-    });
-}
-
-async fn deliver_vote_threshold_alert(
-    state: &AppState,
-    issue: IssueSummary,
-    threshold: i64,
-) -> bool {
-    let issue_id = issue.id.clone();
-    let res = dispatch_all(state, &AlertEvent::VoteThreshold { issue, threshold }).await;
-    if res.attempted == 0 || res.succeeded > 0 {
-        let db = state.db.clone();
-        let id_c = issue_id.clone();
-        let _ = tokio::task::spawn_blocking(move || db.mark_vote_threshold_alert_sent(&id_c)).await;
-        if !res.errors.is_empty() {
-            warn!(
-                issue_id = %issue_id,
-                attempted = res.attempted,
-                succeeded = res.succeeded,
-                failed = res.errors.len(),
-                "Vote-threshold alert partially delivered"
-            );
-        } else if res.attempted > 0 {
-            info!(
-                issue_id = %issue_id,
-                channels = ?res.channels,
-                "Dispatched vote-threshold admin alert"
-            );
-        }
-        true
-    } else {
-        let db = state.db.clone();
-        let id_c = issue_id.clone();
-        let queued_for_retry = tokio::task::spawn_blocking(move || {
-            db.record_vote_threshold_alert_failure(&id_c, MAX_VOTE_ALERT_ATTEMPTS)
-        })
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or(false);
-        warn!(
-            issue_id = %issue_id,
-            attempted = res.attempted,
-            queued_for_retry,
-            "Vote-threshold alert delivery failed across all channels"
-        );
-        false
-    }
-}
-
-pub async fn process_pending_vote_alerts(state: &Arc<AppState>) -> usize {
-    if state.config.configured_alert_channels().is_empty() {
-        return 0;
-    }
+    let formatted = format_alert(event, &state.config.public_url);
+    let payload = OutboxPayload::Formatted {
+        alert: StoredAlert::from(&formatted),
+    };
+    let payload_json = serde_json::to_string(&payload)?;
+    let event_kind = event.kind_str().to_string();
+    let dedupe_base = event.dedupe_base();
     let db = state.db.clone();
-    let due_ids =
-        match tokio::task::spawn_blocking(move || db.list_due_vote_threshold_alerts(10)).await {
-            Ok(Ok(ids)) => ids,
-            Ok(Err(err)) => {
-                warn!(error = %err, "Failed querying pending vote-threshold alerts");
-                return 0;
-            }
-            Err(err) => {
-                warn!(error = %err, "Pending vote-threshold alert task failed");
-                return 0;
-            }
-        };
 
-    let threshold = state.config.alert_vote_threshold;
-    let mut delivered = 0usize;
-    for issue_id in due_ids {
-        let db = state.db.clone();
-        let id_c = issue_id.clone();
-        let issue = match tokio::task::spawn_blocking(move || db.get_issue(&id_c, "")).await {
-            Ok(Ok(Some(issue))) => issue,
-            Ok(Ok(None)) => {
-                let db = state.db.clone();
-                let id_c = issue_id.clone();
-                let _ =
-                    tokio::task::spawn_blocking(move || db.mark_vote_threshold_alert_sent(&id_c))
-                        .await;
-                continue;
+    tokio::task::spawn_blocking(move || -> ApiResult<Vec<(String, String)>> {
+        let mut created = Vec::with_capacity(channels.len());
+        for ch in channels {
+            let dedupe_key = format!("{dedupe_base}:{ch}");
+            if let Some(id) =
+                db.enqueue_alert_outbox(&event_kind, &ch, &payload_json, &dedupe_key)?
+            {
+                created.push((id, ch));
             }
-            _ => continue,
-        };
-        if deliver_vote_threshold_alert(state, issue, threshold).await {
-            delivered += 1;
         }
-    }
-    delivered
+        Ok(created)
+    })
+    .await
+    .map_err(|e| crate::error::ApiError::Internal(format!("Outbox enqueue task failed: {e}")))?
 }
 
-pub async fn dispatch_all(state: &AppState, event: &AlertEvent) -> AlertTestResponse {
-    let fmt = format_alert(event, &state.config.public_url);
-    let mut channels = Vec::new();
-    let mut errors = Vec::new();
-    let mut attempted = 0usize;
-    let mut succeeded = 0usize;
-
-    if let Some(ref url) = state.config.alert_discord_webhook_url {
-        attempted += 1;
-        channels.push("discord".to_string());
-        match send_discord(&state.http, url, &fmt).await {
-            Ok(()) => succeeded += 1,
-            Err(err) => errors.push(format!("discord: {err}")),
+/// Durably enqueues an alert into `alert_outbox` and kicks the background delivery worker
+/// so healthy channels deliver immediately while failures retry on the outbox schedule.
+pub async fn enqueue_and_dispatch(state: Arc<AppState>, event: AlertEvent) {
+    match enqueue_event(&state, &event).await {
+        Ok(rows) if !rows.is_empty() => {
+            kick_outbox_worker(state);
+        }
+        Ok(_) => {}
+        Err(err) => {
+            warn!(error = %err, kind = event.kind_str(), "Failed to enqueue alert into outbox");
         }
     }
+}
 
-    if let Some(ref url) = state.config.alert_ntfy_url {
-        attempted += 1;
-        channels.push("ntfy".to_string());
-        match send_ntfy(
-            &state.http,
-            url,
-            state.config.alert_ntfy_token.as_deref(),
-            &fmt,
-        )
+/// Spawns an immediate non-blocking worker tick for newly queued outbox alerts.
+pub fn kick_outbox_worker(state: Arc<AppState>) {
+    if state.config.configured_alert_channels().is_empty() {
+        return;
+    }
+    tokio::spawn(async move {
+        let report = process_alert_outbox(&state).await;
+        if report.failed > 0 || report.retried > 0 {
+            warn!(
+                attempted = report.attempted,
+                delivered = report.delivered,
+                retried = report.retried,
+                failed = report.failed,
+                "Outbound alert outbox pass finished with failures"
+            );
+        } else if report.delivered > 0 {
+            info!(
+                delivered = report.delivered,
+                "Delivered outbound alerts from outbox"
+            );
+        }
+    });
+}
+
+/// Queues a test alert for every configured channel through `alert_outbox`, immediately attempts
+/// delivery through the outbox worker, and returns the resulting per-channel status.
+pub async fn enqueue_and_deliver_test(
+    state: &Arc<AppState>,
+    actor_name: String,
+) -> ApiResult<AlertTestResponse> {
+    let event = AlertEvent::TestAlert { actor_name };
+    let created = enqueue_event(state, &event).await?;
+    if created.is_empty() {
+        return Ok(AlertTestResponse {
+            attempted: 0,
+            succeeded: 0,
+            channels: Vec::new(),
+            errors: Vec::new(),
+            queued: 0,
+            pending: 0,
+            outbox_ids: Vec::new(),
+        });
+    }
+
+    let ids: Vec<String> = created.iter().map(|(id, _)| id.clone()).collect();
+    let channels: Vec<String> = created.iter().map(|(_, ch)| ch.clone()).collect();
+
+    {
+        let _guard = state.outbox_worker_lock.lock().await;
+        let db = state.db.clone();
+        let ids_c = ids.clone();
+        let rows = tokio::task::spawn_blocking(move || db.get_alert_outbox_rows_by_ids(&ids_c))
+            .await
+            .map_err(|e| {
+                crate::error::ApiError::Internal(format!("Outbox fetch task failed: {e}"))
+            })??;
+        let _ = deliver_rows_bounded(state, rows).await;
+    }
+
+    let db = state.db.clone();
+    let ids_c = ids.clone();
+    let final_rows = tokio::task::spawn_blocking(move || db.get_alert_outbox_rows_by_ids(&ids_c))
         .await
-        {
-            Ok(()) => succeeded += 1,
-            Err(err) => errors.push(format!("ntfy: {err}")),
+        .map_err(|e| {
+            crate::error::ApiError::Internal(format!("Outbox status task failed: {e}"))
+        })??;
+
+    let mut succeeded = 0usize;
+    let mut pending = 0usize;
+    let mut errors = Vec::new();
+    for row in &final_rows {
+        match row.status.as_str() {
+            "delivered" => succeeded += 1,
+            "pending" => {
+                pending += 1;
+                if let Some(ref err) = row.last_error {
+                    errors.push(format!("{}: {err}", row.channel));
+                }
+            }
+            _ => {
+                if let Some(ref err) = row.last_error {
+                    errors.push(format!("{}: {err}", row.channel));
+                }
+            }
         }
     }
 
-    if let (Some(token), Some(user)) = (
-        state.config.alert_pushover_token.as_deref(),
-        state.config.alert_pushover_user.as_deref(),
-    ) {
-        attempted += 1;
-        channels.push("pushover".to_string());
-        let endpoint = state
-            .config
-            .alert_pushover_api_url
-            .as_deref()
-            .unwrap_or("https://api.pushover.net/1/messages.json");
-        match send_pushover(&state.http, endpoint, token, user, &fmt).await {
-            Ok(()) => succeeded += 1,
-            Err(err) => errors.push(format!("pushover: {err}")),
-        }
-    }
-
-    if let (Some(base_url), Some(token)) = (
-        state.config.alert_gotify_url.as_deref(),
-        state.config.alert_gotify_token.as_deref(),
-    ) {
-        attempted += 1;
-        channels.push("gotify".to_string());
-        match send_gotify(&state.http, base_url, token, &fmt).await {
-            Ok(()) => succeeded += 1,
-            Err(err) => errors.push(format!("gotify: {err}")),
-        }
-    }
-
-    if let (Some(bot_token), Some(chat_id)) = (
-        state.config.alert_telegram_bot_token.as_deref(),
-        state.config.alert_telegram_chat_id.as_deref(),
-    ) {
-        attempted += 1;
-        channels.push("telegram".to_string());
-        let api_base = state
-            .config
-            .alert_telegram_api_base
-            .as_deref()
-            .unwrap_or("https://api.telegram.org");
-        match send_telegram(&state.http, api_base, bot_token, chat_id, &fmt).await {
-            Ok(()) => succeeded += 1,
-            Err(err) => errors.push(format!("telegram: {err}")),
-        }
-    }
-
-    AlertTestResponse {
-        attempted,
+    Ok(AlertTestResponse {
+        attempted: created.len(),
         succeeded,
         channels,
         errors,
+        queued: created.len(),
+        pending,
+        outbox_ids: ids,
+    })
+}
+
+/// Runs ONE worker tick over due `alert_outbox` rows (expanding any migrated legacy rows first),
+/// delivering independent channels with bounded concurrency and per-request timeouts.
+pub async fn process_alert_outbox(state: &Arc<AppState>) -> OutboxTickReport {
+    let configured = state.config.configured_alert_channels();
+    if configured.is_empty() {
+        return OutboxTickReport::default();
+    }
+
+    let _guard = state.outbox_worker_lock.lock().await;
+
+    let db = state.db.clone();
+    let configured_c = configured.clone();
+    if let Err(err) = tokio::task::spawn_blocking(move || {
+        db.expand_migrated_outbox_rows(&configured_c, OUTBOX_BATCH_LIMIT)
+    })
+    .await
+    .map_err(|e| format!("task join failed: {e}"))
+    .and_then(|res| res.map_err(|e| format!("{e}")))
+    {
+        warn!(error = %err, "Failed expanding migrated alert_outbox rows");
+    }
+
+    let db = state.db.clone();
+    let due_rows =
+        match tokio::task::spawn_blocking(move || db.list_due_alert_outbox(OUTBOX_BATCH_LIMIT))
+            .await
+        {
+            Ok(Ok(rows)) => rows,
+            Ok(Err(err)) => {
+                warn!(error = %err, "Failed querying due alert_outbox rows");
+                return OutboxTickReport::default();
+            }
+            Err(err) => {
+                warn!(error = %err, "Alert outbox query task failed");
+                return OutboxTickReport::default();
+            }
+        };
+
+    if due_rows.is_empty() {
+        return OutboxTickReport::default();
+    }
+
+    deliver_rows_bounded(state, due_rows).await
+}
+
+/// Compatibility alias for the unified outbox worker tick.
+pub async fn process_pending_vote_alerts(state: &Arc<AppState>) -> usize {
+    process_alert_outbox(state).await.delivered
+}
+
+async fn deliver_rows_bounded(
+    state: &Arc<AppState>,
+    rows: Vec<AlertOutboxRow>,
+) -> OutboxTickReport {
+    let outcomes: Vec<RowDeliveryOutcome> = stream::iter(rows)
+        .map(|row| deliver_one_row(Arc::clone(state), row))
+        .buffer_unordered(OUTBOX_MAX_CONCURRENCY)
+        .collect()
+        .await;
+
+    let mut report = OutboxTickReport::default();
+    for outcome in outcomes {
+        match outcome {
+            RowDeliveryOutcome::Delivered => {
+                report.attempted += 1;
+                report.delivered += 1;
+            }
+            RowDeliveryOutcome::Retried => {
+                report.attempted += 1;
+                report.retried += 1;
+            }
+            RowDeliveryOutcome::Failed => {
+                report.attempted += 1;
+                report.failed += 1;
+            }
+            RowDeliveryOutcome::Skipped => {}
+        }
+    }
+    report
+}
+
+async fn deliver_one_row(state: Arc<AppState>, row: AlertOutboxRow) -> RowDeliveryOutcome {
+    if row.status != "pending" {
+        return RowDeliveryOutcome::Skipped;
+    }
+
+    let stored_alert = match resolve_outbox_payload(&state, &row).await {
+        Ok(Some(alert)) => alert,
+        Ok(None) => {
+            // Issue referenced by a migrated vote-threshold row no longer exists; retire row.
+            let db = state.db.clone();
+            let id = row.id.clone();
+            let _ = tokio::task::spawn_blocking(move || db.mark_alert_outbox_delivered(&id)).await;
+            return RowDeliveryOutcome::Skipped;
+        }
+        Err(err_msg) => {
+            let sanitized = sanitize_error(&state.config, &err_msg);
+            let db = state.db.clone();
+            let id = row.id.clone();
+            let err_c = sanitized.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                db.record_alert_outbox_failure(
+                    &id,
+                    &err_c,
+                    None,
+                    MAX_OUTBOX_ATTEMPTS,
+                    backoff_delay_secs,
+                )
+            })
+            .await;
+            return RowDeliveryOutcome::Failed;
+        }
+    };
+
+    match send_to_channel(&state, &row.channel, &stored_alert).await {
+        Ok(()) => {
+            let db = state.db.clone();
+            let id = row.id.clone();
+            let _ = tokio::task::spawn_blocking(move || db.mark_alert_outbox_delivered(&id)).await;
+            RowDeliveryOutcome::Delivered
+        }
+        Err(err) => {
+            let sanitized = sanitize_error(&state.config, &err.message);
+            let db = state.db.clone();
+            let id = row.id.clone();
+            let err_c = sanitized.clone();
+            let retry_after = err.retry_after_secs;
+            let still_pending = tokio::task::spawn_blocking(move || {
+                db.record_alert_outbox_failure(
+                    &id,
+                    &err_c,
+                    retry_after,
+                    MAX_OUTBOX_ATTEMPTS,
+                    backoff_delay_secs,
+                )
+            })
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(false);
+
+            if still_pending {
+                RowDeliveryOutcome::Retried
+            } else {
+                RowDeliveryOutcome::Failed
+            }
+        }
+    }
+}
+
+async fn resolve_outbox_payload(
+    state: &Arc<AppState>,
+    row: &AlertOutboxRow,
+) -> Result<Option<StoredAlert>, String> {
+    let payload: OutboxPayload = serde_json::from_str(&row.payload_json)
+        .map_err(|_| "invalid outbox payload".to_string())?;
+    match payload {
+        OutboxPayload::Formatted { alert } => Ok(Some(alert)),
+        OutboxPayload::MigratedVoteThreshold { issue_id } => {
+            let db = state.db.clone();
+            let id_c = issue_id.clone();
+            let issue = tokio::task::spawn_blocking(move || db.get_issue(&id_c, ""))
+                .await
+                .map_err(|_| "failed to load migrated issue".to_string())?
+                .map_err(|_| "database error loading migrated issue".to_string())?;
+            let Some(issue) = issue else {
+                return Ok(None);
+            };
+            let fmt = format_alert(
+                &AlertEvent::VoteThreshold {
+                    issue,
+                    threshold: state.config.alert_vote_threshold,
+                },
+                &state.config.public_url,
+            );
+            Ok(Some(StoredAlert::from(&fmt)))
+        }
+    }
+}
+
+async fn send_to_channel(
+    state: &AppState,
+    channel: &str,
+    alert: &StoredAlert,
+) -> Result<(), DeliveryError> {
+    match channel {
+        "discord" => {
+            let Some(ref url) = state.config.alert_discord_webhook_url else {
+                return Err(DeliveryError {
+                    message: "discord channel is not configured".to_string(),
+                    retry_after_secs: None,
+                });
+            };
+            send_discord(&state.http, url, alert).await
+        }
+        "ntfy" => {
+            let Some(ref url) = state.config.alert_ntfy_url else {
+                return Err(DeliveryError {
+                    message: "ntfy channel is not configured".to_string(),
+                    retry_after_secs: None,
+                });
+            };
+            send_ntfy(
+                &state.http,
+                url,
+                state.config.alert_ntfy_token.as_deref(),
+                alert,
+            )
+            .await
+        }
+        "pushover" => {
+            let (Some(token), Some(user)) = (
+                state.config.alert_pushover_token.as_deref(),
+                state.config.alert_pushover_user.as_deref(),
+            ) else {
+                return Err(DeliveryError {
+                    message: "pushover channel is not configured".to_string(),
+                    retry_after_secs: None,
+                });
+            };
+            let endpoint = state
+                .config
+                .alert_pushover_api_url
+                .as_deref()
+                .unwrap_or("https://api.pushover.net/1/messages.json");
+            send_pushover(&state.http, endpoint, token, user, alert).await
+        }
+        "gotify" => {
+            let (Some(base_url), Some(token)) = (
+                state.config.alert_gotify_url.as_deref(),
+                state.config.alert_gotify_token.as_deref(),
+            ) else {
+                return Err(DeliveryError {
+                    message: "gotify channel is not configured".to_string(),
+                    retry_after_secs: None,
+                });
+            };
+            send_gotify(&state.http, base_url, token, alert).await
+        }
+        "telegram" => {
+            let (Some(bot_token), Some(chat_id)) = (
+                state.config.alert_telegram_bot_token.as_deref(),
+                state.config.alert_telegram_chat_id.as_deref(),
+            ) else {
+                return Err(DeliveryError {
+                    message: "telegram channel is not configured".to_string(),
+                    retry_after_secs: None,
+                });
+            };
+            let api_base = state
+                .config
+                .alert_telegram_api_base
+                .as_deref()
+                .unwrap_or("https://api.telegram.org");
+            send_telegram(&state.http, api_base, bot_token, chat_id, alert).await
+        }
+        other => Err(DeliveryError {
+            message: format!("unknown alert channel '{other}'"),
+            retry_after_secs: None,
+        }),
     }
 }
 
 async fn send_discord(
     http: &reqwest::Client,
     webhook_url: &str,
-    alert: &FormattedAlert,
-) -> Result<(), String> {
+    alert: &StoredAlert,
+) -> Result<(), DeliveryError> {
     let fields: Vec<serde_json::Value> = alert
         .fields
         .iter()
@@ -399,14 +714,14 @@ async fn send_ntfy(
     http: &reqwest::Client,
     url: &str,
     token: Option<&str>,
-    alert: &FormattedAlert,
-) -> Result<(), String> {
+    alert: &StoredAlert,
+) -> Result<(), DeliveryError> {
     let clean_title = alert.title.replace(['\r', '\n'], " ");
     let mut req = http
         .post(url)
         .header("Title", truncate(&clean_title, 200))
-        .header("Priority", alert.ntfy_priority)
-        .header("Tags", alert.ntfy_tags)
+        .header("Priority", alert.ntfy_priority.as_str())
+        .header("Tags", alert.ntfy_tags.as_str())
         .body(alert.body.clone());
     if let Some(ref link) = alert.link_url {
         req = req.header("Click", link.replace(['\r', '\n'], ""));
@@ -422,8 +737,8 @@ async fn send_pushover(
     endpoint: &str,
     token: &str,
     user: &str,
-    alert: &FormattedAlert,
-) -> Result<(), String> {
+    alert: &StoredAlert,
+) -> Result<(), DeliveryError> {
     let mut payload = json!({
         "token": token,
         "user": user,
@@ -442,8 +757,8 @@ async fn send_gotify(
     http: &reqwest::Client,
     base_url: &str,
     token: &str,
-    alert: &FormattedAlert,
-) -> Result<(), String> {
+    alert: &StoredAlert,
+) -> Result<(), DeliveryError> {
     let url = format!("{}/message", base_url.trim_end_matches('/'));
     let mut msg = alert.body.clone();
     if let Some(ref link) = alert.link_url {
@@ -462,8 +777,8 @@ async fn send_telegram(
     api_base: &str,
     bot_token: &str,
     chat_id: &str,
-    alert: &FormattedAlert,
-) -> Result<(), String> {
+    alert: &StoredAlert,
+) -> Result<(), DeliveryError> {
     let url = format!(
         "{}/bot{}/sendMessage",
         api_base.trim_end_matches('/'),
@@ -481,16 +796,139 @@ async fn send_telegram(
     post_json_checked(http.post(url).json(&payload)).await
 }
 
-async fn post_json_checked(req: reqwest::RequestBuilder) -> Result<(), String> {
+async fn post_json_checked(req: reqwest::RequestBuilder) -> Result<(), DeliveryError> {
     let resp = req
+        .timeout(OUTBOX_REQUEST_TIMEOUT)
         .send()
         .await
-        .map_err(|e| format!("request failed: {}", e.without_url()))?;
+        .map_err(|e| {
+            let msg = if e.is_timeout() {
+                "request timed out".to_string()
+            } else {
+                format!("request failed: {}", e.without_url())
+            };
+            DeliveryError {
+                message: msg,
+                retry_after_secs: None,
+            }
+        })?;
     let status = resp.status();
     if !status.is_success() {
-        return Err(format!("HTTP {}", status.as_u16()));
+        let retry_after_secs = if status == StatusCode::TOO_MANY_REQUESTS {
+            parse_retry_after(resp.headers())
+        } else {
+            None
+        };
+        let message = match retry_after_secs {
+            Some(secs) => format!("HTTP {} (Retry-After {secs}s)", status.as_u16()),
+            None => format!("HTTP {}", status.as_u16()),
+        };
+        return Err(DeliveryError {
+            message,
+            retry_after_secs,
+        });
     }
     Ok(())
+}
+
+pub fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<i64> {
+    let raw = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = raw.parse::<i64>() {
+        return Some(secs.clamp(1, 86_400));
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(raw) {
+        let delta = (dt.with_timezone(&Utc) - Utc::now()).num_seconds();
+        return Some(delta.clamp(1, 86_400));
+    }
+    None
+}
+
+/// Sanitizes any outbound delivery error so full URLs, bearer tokens, webhook paths,
+/// and configured secrets can never be persisted in `alert_outbox.last_error` or returned in APIs.
+pub fn sanitize_error(config: &Config, raw: &str) -> String {
+    let mut cleaned = raw.replace(['\r', '\n', '\t'], " ");
+
+    // 1. Explicitly redact all configured webhook URLs and secrets.
+    let secrets: [Option<&str>; 9] = [
+        config.alert_discord_webhook_url.as_deref(),
+        config.alert_ntfy_url.as_deref(),
+        config.alert_ntfy_token.as_deref(),
+        config.alert_pushover_token.as_deref(),
+        config.alert_pushover_user.as_deref(),
+        config.alert_gotify_url.as_deref(),
+        config.alert_gotify_token.as_deref(),
+        config.alert_telegram_bot_token.as_deref(),
+        config.alert_telegram_api_base.as_deref(),
+    ];
+    for secret in secrets.into_iter().flatten() {
+        let trimmed = secret.trim();
+        if !trimmed.is_empty() {
+            cleaned = cleaned.replace(trimmed, "[REDACTED]");
+        }
+    }
+
+    // 2. Redact any remaining http:// or https:// URLs.
+    cleaned = redact_urls(&cleaned);
+
+    // 3. Redact Bearer tokens and Telegram `bot<id>:<token>` segments if present.
+    cleaned = redact_bearer_tokens(&cleaned);
+
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    truncate(&collapsed, 240)
+}
+
+fn redact_urls(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = find_url_scheme(rest) {
+        out.push_str(&rest[..pos]);
+        out.push_str("[REDACTED_URL]");
+        let after = &rest[pos..];
+        let end = after
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '>' | ','))
+            .unwrap_or(after.len());
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn find_url_scheme(s: &str) -> Option<usize> {
+    let lower = s.to_ascii_lowercase();
+    match (lower.find("https://"), lower.find("http://")) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+fn redact_bearer_tokens(input: &str) -> String {
+    let mut tokens: Vec<String> = Vec::new();
+    let mut redact_next = false;
+    for part in input.split_whitespace() {
+        if redact_next {
+            tokens.push("[REDACTED]".to_string());
+            redact_next = false;
+            continue;
+        }
+        if part.eq_ignore_ascii_case("bearer") {
+            tokens.push(part.to_string());
+            redact_next = true;
+        } else if part.starts_with("bot") && part.contains(':') {
+            tokens.push("[REDACTED]".to_string());
+        } else {
+            tokens.push(part.to_string());
+        }
+    }
+    tokens.join(" ")
 }
 
 fn truncate(raw: &str, max_chars: usize) -> String {
@@ -574,5 +1012,35 @@ mod tests {
         );
         assert_eq!(test.title, "McHub test alert");
         assert!(test.body.contains("Taylor"));
+    }
+
+    #[test]
+    fn deterministic_backoff_and_error_sanitization() {
+        assert_eq!(backoff_delay_secs(1), 30);
+        assert_eq!(backoff_delay_secs(2), 120);
+        assert_eq!(backoff_delay_secs(3), 480);
+        assert_eq!(backoff_delay_secs(4), 1_800);
+        assert_eq!(backoff_delay_secs(5), 7_200);
+        assert_eq!(backoff_delay_secs(9), 7_200);
+
+        let mut cfg = Config::default_for_tests(
+            "127.0.0.1:0".parse().unwrap(),
+            std::path::PathBuf::from("."),
+            std::path::PathBuf::from("."),
+        );
+        cfg.alert_discord_webhook_url =
+            Some("https://discord.com/api/webhooks/12345/SECRET_HOOK_TOKEN".to_string());
+        cfg.alert_ntfy_token = Some("tk_super_secret_ntfy".to_string());
+        cfg.alert_telegram_bot_token = Some("999:TG_SECRET".to_string());
+
+        let dirty = "request failed for https://discord.com/api/webhooks/12345/SECRET_HOOK_TOKEN with Bearer tk_super_secret_ntfy and https://other.internal/path?key=abc and bot999:TG_SECRET";
+        let clean = sanitize_error(&cfg, dirty);
+        assert!(!clean.contains("SECRET_HOOK_TOKEN"), "leaked hook: {clean}");
+        assert!(
+            !clean.contains("tk_super_secret_ntfy"),
+            "leaked ntfy: {clean}"
+        );
+        assert!(!clean.contains("TG_SECRET"), "leaked tg: {clean}");
+        assert!(!clean.contains("https://"), "leaked url: {clean}");
     }
 }

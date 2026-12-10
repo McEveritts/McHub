@@ -1074,17 +1074,21 @@ async fn issues_outage_latch_severity_ratelimit_vote_redirect_outbox_retry_and_s
     hook_state.fail_next.store(false, Ordering::SeqCst);
     {
         let conn = Connection::open(srv.data_dir.join("mchub.sqlite")).expect("open sqlite");
+        let dedupe_key = format!("vote_threshold:{}:discord", flaky_issue.id);
         let pending: i64 = conn
             .query_row(
-                "SELECT alert_vote_pending FROM issues WHERE id = ?1",
-                rusqlite::params![flaky_issue.id],
+                "SELECT COUNT(*) FROM alert_outbox WHERE dedupe_key = ?1 AND status = 'pending'",
+                rusqlite::params![dedupe_key],
                 |r| r.get(0),
             )
             .expect("query pending");
-        assert_eq!(pending, 1, "failed vote alert must stay pending in DB");
+        assert_eq!(
+            pending, 1,
+            "failed vote alert must stay pending in alert_outbox"
+        );
         conn.execute(
-            "UPDATE issues SET alert_vote_next_retry_at = '2000-01-01T00:00:00.000Z' WHERE id = ?1",
-            rusqlite::params![flaky_issue.id],
+            "UPDATE alert_outbox SET next_attempt_at = '2000-01-01T00:00:00.000Z' WHERE dedupe_key = ?1",
+            rusqlite::params![dedupe_key],
         )
         .expect("backdate retry timestamp");
     }
@@ -1095,7 +1099,7 @@ async fn issues_outage_latch_severity_ratelimit_vote_redirect_outbox_retry_and_s
         hook_state.vote_hits.load(Ordering::SeqCst),
         votes_before + 1
     );
-    // Second run has nothing pending.
+    // Second run has nothing due yet.
     assert_eq!(webhooks::process_pending_vote_alerts(&srv.state).await, 0);
 
     // 4. S-22: Reporter cannot replace or delete screenshots once triaged, and uploads are rate-limited.

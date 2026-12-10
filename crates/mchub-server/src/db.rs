@@ -2,16 +2,17 @@ use crate::error::{ApiError, ApiResult};
 use anyhow::Context;
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use mchub_models::{
-    is_safe_device_id, is_valid_channel_slug, is_valid_draft_scope, AdminAuditEntry, Announcement,
-    AnnouncementTone, ChannelSummary, ChatMessage, ConnectedDevice, CreateIssueRequest,
-    DeviceFormFactor, HubCounts, IssueComment, IssueCounts, IssueSeverity, IssueStatus,
-    IssueSummary, LabelCountRow, MarkChannelReadResponse, MediaKind, MediaRef, MergeIssueResponse,
-    MessageReactionsResponse, NotificationItem, NotificationKind, Platform, PlatformInsightRow,
-    PlayMethodKind, PlaybackSnapshot, ReactionSummary, SyncedDraft, UpdateWorkspaceStateRequest,
-    UpsertDraftRequest, UsageInsightsResponse, UserMute, UserSummary, UserWorkspaceState,
-    VoteResponse, DEFAULT_CHANNELS, DEFAULT_CHAT_PAGE_LIMIT, DEFAULT_ISSUE_PAGE_LIMIT,
-    MAX_ACTIVITY_SUMMARY_CHARS, MAX_CHAT_PAGE_LIMIT, MAX_DEVICE_LABEL_CHARS, MAX_DRAFT_JSON_CHARS,
-    MAX_ISSUE_PAGE_LIMIT, MAX_SEARCH_QUERY_CHARS, MAX_SYNC_PATH_CHARS, REACTION_CHOICES,
+    is_safe_device_id, is_valid_channel_slug, is_valid_draft_scope, AdminAuditEntry,
+    AlertOutboxHealth, Announcement, AnnouncementTone, ChannelSummary, ChatMessage,
+    ConnectedDevice, CreateIssueRequest, DeviceFormFactor, HubCounts, IssueComment, IssueCounts,
+    IssueSeverity, IssueStatus, IssueSummary, LabelCountRow, MarkChannelReadResponse, MediaKind,
+    MediaRef, MergeIssueResponse, MessageReactionsResponse, NotificationItem, NotificationKind,
+    Platform, PlatformInsightRow, PlayMethodKind, PlaybackSnapshot, ReactionSummary, SyncedDraft,
+    UpdateWorkspaceStateRequest, UpsertDraftRequest, UsageInsightsResponse, UserMute, UserSummary,
+    UserWorkspaceState, VoteResponse, DEFAULT_CHANNELS, DEFAULT_CHAT_PAGE_LIMIT,
+    DEFAULT_ISSUE_PAGE_LIMIT, MAX_ACTIVITY_SUMMARY_CHARS, MAX_CHAT_PAGE_LIMIT,
+    MAX_DEVICE_LABEL_CHARS, MAX_DRAFT_JSON_CHARS, MAX_ISSUE_PAGE_LIMIT, MAX_SEARCH_QUERY_CHARS,
+    MAX_SYNC_PATH_CHARS, REACTION_CHOICES,
 };
 use r2d2::{CustomizeConnection, Pool, PooledConnection};
 use r2d2_sqlite::SqliteConnectionManager;
@@ -106,7 +107,28 @@ impl std::fmt::Debug for UserSessionRow {
     }
 }
 
-pub const LATEST_SCHEMA_VERSION: i64 = 5;
+#[derive(Clone, Debug)]
+pub struct AlertOutboxRow {
+    pub id: String,
+    pub event_kind: String,
+    pub channel: String,
+    pub payload_json: String,
+    pub dedupe_key: String,
+    pub status: String,
+    pub attempts: i64,
+    pub next_attempt_at: String,
+    pub last_error: Option<String>,
+    pub created_at: String,
+    pub delivered_at: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct DeletedIssueResult {
+    pub screenshot_path: Option<String>,
+    pub reopened_source_ids: Vec<String>,
+}
+
+pub const LATEST_SCHEMA_VERSION: i64 = 6;
 
 #[cfg(unix)]
 pub fn tighten_dir_permissions(dir: &Path) {
@@ -375,6 +397,11 @@ impl Db {
                 apply_migration_v5(&tx)?;
                 tx.execute_batch("PRAGMA user_version = 5;")
                     .context("Failed to set PRAGMA user_version = 5")?;
+            }
+            if current_version < 6 {
+                apply_migration_ops(&tx)?;
+                tx.execute_batch("PRAGMA user_version = 6;")
+                    .context("Failed to set PRAGMA user_version = 6")?;
             }
 
             tx.commit()
@@ -2188,6 +2215,23 @@ impl Db {
         Ok(rows)
     }
 
+    pub fn get_issue_summary_title(&self, issue_id: &str) -> ApiResult<Option<String>> {
+        let conn = self.conn()?;
+        let summary: Option<String> = conn
+            .query_row(
+                "SELECT summary FROM issues WHERE id = ?1",
+                params![issue_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(summary)
+    }
+
+    pub fn merged_target_conflict(&self, target_id: &str, action: &str) -> ApiResult<ApiError> {
+        let conn = self.conn()?;
+        merged_conflict_tx(&conn, target_id, action)
+    }
+
     pub fn set_issue_screenshot(
         &self,
         issue_id: &str,
@@ -2197,16 +2241,19 @@ impl Db {
     ) -> ApiResult<Option<String>> {
         let mut conn = self.conn()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let prev: Option<Option<String>> = tx
+        let prev: Option<(Option<String>, Option<String>)> = tx
             .query_row(
-                "SELECT screenshot_path FROM issues WHERE id = ?1",
+                "SELECT screenshot_path, merged_into_id FROM issues WHERE id = ?1",
                 params![issue_id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        let Some(old_path) = prev else {
+        let Some((old_path, merged_into_id)) = prev else {
             return Err(ApiError::NotFound("Issue not found".into()));
         };
+        if let Some(ref target_id) = merged_into_id {
+            return Err(merged_conflict_tx(&tx, target_id, "change screenshots")?);
+        }
         let now = now_iso();
         tx.execute(
             "UPDATE issues
@@ -2221,16 +2268,19 @@ impl Db {
     pub fn clear_issue_screenshot(&self, issue_id: &str) -> ApiResult<Option<String>> {
         let mut conn = self.conn()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let prev: Option<Option<String>> = tx
+        let prev: Option<(Option<String>, Option<String>)> = tx
             .query_row(
-                "SELECT screenshot_path FROM issues WHERE id = ?1",
+                "SELECT screenshot_path, merged_into_id FROM issues WHERE id = ?1",
                 params![issue_id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        let Some(old_path) = prev else {
+        let Some((old_path, merged_into_id)) = prev else {
             return Err(ApiError::NotFound("Issue not found".into()));
         };
+        if let Some(ref target_id) = merged_into_id {
+            return Err(merged_conflict_tx(&tx, target_id, "change screenshots")?);
+        }
         if old_path.is_some() {
             let now = now_iso();
             tx.execute(
@@ -2279,105 +2329,285 @@ impl Db {
         &self,
         issue_id: &str,
         threshold: i64,
-        mark_pending: bool,
+        _mark_pending: bool,
     ) -> ApiResult<bool> {
         let conn = self.conn()?;
         let now = now_iso();
-        let pending_flag = bool_to_i64(mark_pending);
-        let next_retry = if mark_pending {
-            Some(now.as_str())
-        } else {
-            None
-        };
         let changed = conn.execute(
             "UPDATE issues
              SET alert_vote_notified_at = ?1,
-                 alert_vote_pending = ?4,
+                 alert_vote_pending = 0,
                  alert_vote_attempts = 0,
-                 alert_vote_next_retry_at = ?5
+                 alert_vote_next_retry_at = NULL
              WHERE id = ?2
                AND alert_vote_notified_at IS NULL
                AND (SELECT COUNT(*) FROM issue_votes WHERE issue_id = ?2) >= ?3",
-            params![now, issue_id, threshold, pending_flag, next_retry],
+            params![now, issue_id, threshold],
         )?;
         Ok(changed > 0)
     }
 
-    pub fn mark_vote_threshold_alert_sent(&self, issue_id: &str) -> ApiResult<()> {
+    pub fn enqueue_alert_outbox(
+        &self,
+        event_kind: &str,
+        channel: &str,
+        payload_json: &str,
+        dedupe_key: &str,
+    ) -> ApiResult<Option<String>> {
         let conn = self.conn()?;
-        conn.execute(
-            "UPDATE issues
-             SET alert_vote_pending = 0,
-                 alert_vote_next_retry_at = NULL
-             WHERE id = ?1",
-            params![issue_id],
+        let id = uuid::Uuid::new_v4().to_string();
+        let now = now_iso();
+        let inserted = conn.execute(
+            "INSERT OR IGNORE INTO alert_outbox (
+                id, event_kind, channel, payload_json, dedupe_key,
+                status, attempts, next_attempt_at, last_error, created_at, delivered_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, 'pending', 0, ?6, NULL, ?6, NULL)",
+            params![id, event_kind, channel, payload_json, dedupe_key, now],
         )?;
-        Ok(())
+        if inserted > 0 {
+            Ok(Some(id))
+        } else {
+            Ok(None)
+        }
     }
 
-    /// Records a failed vote-threshold alert delivery attempt with exponential backoff.
-    /// Returns `true` if the alert remains pending for a future retry, or `false` if max attempts
-    /// were reached and the outbox entry was retired.
-    pub fn record_vote_threshold_alert_failure(
+    /// Expands migrated legacy vote-threshold outbox rows (`channel = 'all'`) into
+    /// independent per-channel rows for each currently configured alert channel.
+    pub fn expand_migrated_outbox_rows(
         &self,
-        issue_id: &str,
+        configured_channels: &[String],
+        batch_limit: i64,
+    ) -> ApiResult<usize> {
+        if configured_channels.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let now = now_iso();
+        let eff_limit = batch_limit.clamp(1, 100);
+        let rows: Vec<(String, String, String, String, i64, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, event_kind, payload_json, dedupe_key, attempts, created_at
+                 FROM alert_outbox
+                 WHERE status = 'pending'
+                   AND channel = 'all'
+                   AND next_attempt_at <= ?1
+                 ORDER BY next_attempt_at ASC, created_at ASC
+                 LIMIT ?2",
+            )?;
+            let mapped = stmt.query_map(params![now, eff_limit], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            })?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        };
+
+        let mut expanded = 0usize;
+        for (old_id, event_kind, payload_json, old_dedupe_key, attempts, created_at) in rows {
+            let base_key = old_dedupe_key
+                .strip_suffix(":all")
+                .unwrap_or(&old_dedupe_key);
+            for ch in configured_channels {
+                let new_id = uuid::Uuid::new_v4().to_string();
+                let dedupe_key = format!("{base_key}:{ch}");
+                tx.execute(
+                    "INSERT OR IGNORE INTO alert_outbox (
+                        id, event_kind, channel, payload_json, dedupe_key,
+                        status, attempts, next_attempt_at, last_error, created_at, delivered_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6, ?7, NULL, ?8, NULL)",
+                    params![
+                        new_id,
+                        event_kind,
+                        ch,
+                        payload_json,
+                        dedupe_key,
+                        attempts.max(0),
+                        now,
+                        created_at,
+                    ],
+                )?;
+            }
+            tx.execute("DELETE FROM alert_outbox WHERE id = ?1", params![old_id])?;
+            expanded += 1;
+        }
+        tx.commit()?;
+        Ok(expanded)
+    }
+
+    pub fn list_due_alert_outbox(&self, limit: i64) -> ApiResult<Vec<AlertOutboxRow>> {
+        let conn = self.conn()?;
+        let now = now_iso();
+        let eff_limit = limit.clamp(1, 100);
+        let mut stmt = conn.prepare(
+            "SELECT id, event_kind, channel, payload_json, dedupe_key, status,
+                    attempts, next_attempt_at, last_error, created_at, delivered_at
+             FROM alert_outbox
+             WHERE status = 'pending'
+               AND channel != 'all'
+               AND next_attempt_at <= ?1
+             ORDER BY next_attempt_at ASC, created_at ASC
+             LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![now, eff_limit], map_alert_outbox_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn get_alert_outbox_rows_by_ids(&self, ids: &[String]) -> ApiResult<Vec<AlertOutboxRow>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn()?;
+        let mut out = Vec::with_capacity(ids.len());
+        let mut stmt = conn.prepare(
+            "SELECT id, event_kind, channel, payload_json, dedupe_key, status,
+                    attempts, next_attempt_at, last_error, created_at, delivered_at
+             FROM alert_outbox
+             WHERE id = ?1",
+        )?;
+        for id in ids {
+            if let Some(row) = stmt
+                .query_row(params![id], map_alert_outbox_row)
+                .optional()?
+            {
+                out.push(row);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn mark_alert_outbox_delivered(&self, id: &str) -> ApiResult<bool> {
+        let conn = self.conn()?;
+        let now = now_iso();
+        let changed = conn.execute(
+            "UPDATE alert_outbox
+             SET status = 'delivered',
+                 attempts = attempts + 1,
+                 last_error = NULL,
+                 delivered_at = ?1
+             WHERE id = ?2
+               AND status = 'pending'",
+            params![now, id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Records a failed outbox delivery attempt.
+    /// Returns `Ok(true)` if the row remains `pending` for a future retry, or `Ok(false)` if
+    /// max attempts were reached and the row transitioned to terminal `failed`.
+    pub fn record_alert_outbox_failure(
+        &self,
+        id: &str,
+        sanitized_error: &str,
+        retry_after_secs: Option<i64>,
         max_attempts: i64,
+        backoff_fn: impl Fn(i64) -> i64,
     ) -> ApiResult<bool> {
         let mut conn = self.conn()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let current_attempts: Option<i64> = tx
+        let prev_attempts: Option<i64> = tx
             .query_row(
-                "SELECT alert_vote_attempts FROM issues WHERE id = ?1 AND alert_vote_pending = 1",
-                params![issue_id],
+                "SELECT attempts FROM alert_outbox WHERE id = ?1 AND status = 'pending'",
+                params![id],
                 |r| r.get(0),
             )
             .optional()?;
-        let Some(prev_attempts) = current_attempts else {
+        let Some(prev) = prev_attempts else {
             return Ok(false);
         };
-        let next_attempts = prev_attempts + 1;
+        let next_attempts = prev + 1;
+        let now = now_iso();
         if next_attempts >= max_attempts {
             tx.execute(
-                "UPDATE issues
-                 SET alert_vote_pending = 0,
-                     alert_vote_attempts = ?1,
-                     alert_vote_next_retry_at = NULL
-                 WHERE id = ?2",
-                params![next_attempts, issue_id],
+                "UPDATE alert_outbox
+                 SET status = 'failed',
+                     attempts = ?1,
+                     last_error = ?2,
+                     next_attempt_at = ?3
+                 WHERE id = ?4",
+                params![next_attempts, sanitized_error, now, id],
             )?;
             tx.commit()?;
             return Ok(false);
         }
-        let backoff_secs = (30i64 << (next_attempts - 1).min(5)).min(900);
-        let next_retry_at = (Utc::now() + Duration::seconds(backoff_secs))
+        let delay_secs = retry_after_secs
+            .unwrap_or_else(|| backoff_fn(next_attempts))
+            .clamp(1, 86_400);
+        let next_attempt_at = (Utc::now() + Duration::seconds(delay_secs))
             .to_rfc3339_opts(SecondsFormat::Millis, true);
         tx.execute(
-            "UPDATE issues
-             SET alert_vote_attempts = ?1,
-                 alert_vote_next_retry_at = ?2
-             WHERE id = ?3",
-            params![next_attempts, next_retry_at, issue_id],
+            "UPDATE alert_outbox
+             SET attempts = ?1,
+                 last_error = ?2,
+                 next_attempt_at = ?3
+             WHERE id = ?4",
+            params![next_attempts, sanitized_error, next_attempt_at, id],
         )?;
         tx.commit()?;
         Ok(true)
     }
 
-    pub fn list_due_vote_threshold_alerts(&self, limit: i64) -> ApiResult<Vec<String>> {
+    pub fn alert_outbox_health(&self) -> ApiResult<AlertOutboxHealth> {
         let conn = self.conn()?;
-        let now = now_iso();
-        let eff_limit = limit.clamp(1, 100);
-        let mut stmt = conn.prepare(
-            "SELECT id
-             FROM issues
-             WHERE alert_vote_pending = 1
-               AND (alert_vote_next_retry_at IS NULL OR alert_vote_next_retry_at <= ?1)
-             ORDER BY alert_vote_next_retry_at ASC, updated_at ASC
-             LIMIT ?2",
+        let pending_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM alert_outbox WHERE status = 'pending'",
+            [],
+            |r| r.get(0),
         )?;
-        let ids = stmt
-            .query_map(params![now, eff_limit], |r| r.get(0))?
-            .collect::<Result<Vec<String>, _>>()?;
-        Ok(ids)
+        let cutoff_24h =
+            (Utc::now() - Duration::hours(24)).to_rfc3339_opts(SecondsFormat::Millis, true);
+        let failed_last_24h: i64 = conn.query_row(
+            "SELECT COUNT(*)
+             FROM alert_outbox
+             WHERE status = 'failed'
+               AND next_attempt_at >= ?1",
+            params![cutoff_24h],
+            |r| r.get(0),
+        )?;
+        let last_err: Option<(String, String)> = conn
+            .query_row(
+                "SELECT last_error, next_attempt_at
+                 FROM alert_outbox
+                 WHERE status != 'delivered'
+                   AND last_error IS NOT NULL
+                   AND last_error != ''
+                 ORDER BY created_at DESC, rowid DESC
+                 LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let (last_error, last_error_at) = match last_err {
+            Some((e, ts)) => (Some(e), Some(ts)),
+            None => (None, None),
+        };
+        Ok(AlertOutboxHealth {
+            pending_count,
+            failed_last_24h,
+            last_error,
+            last_error_at,
+        })
+    }
+
+    pub fn prune_delivered_alert_outbox(&self, retention_days: i64) -> ApiResult<usize> {
+        let conn = self.conn()?;
+        let cutoff = (Utc::now() - Duration::days(retention_days.max(1)))
+            .to_rfc3339_opts(SecondsFormat::Millis, true);
+        let deleted = conn.execute(
+            "DELETE FROM alert_outbox
+             WHERE status = 'delivered'
+               AND delivered_at IS NOT NULL
+               AND delivered_at < ?1",
+            params![cutoff],
+        )?;
+        Ok(deleted)
     }
 
     /// Resolves an issue ID through any `merged_into_id` chain to its canonical issue ID.
@@ -2563,6 +2793,104 @@ impl Db {
         ))
     }
 
+    pub fn unmerge_issue(
+        &self,
+        source_id: &str,
+        actor: &UserSummary,
+    ) -> ApiResult<(IssueSummary, IssueComment, IssueCounts)> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+
+        let src_row: Option<(Option<String>, String)> = tx
+            .query_row(
+                "SELECT merged_into_id, summary FROM issues WHERE id = ?1",
+                params![source_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((merged_into_id, src_summary)) = src_row else {
+            return Err(ApiError::NotFound("Issue not found.".into()));
+        };
+        let Some(prev_target_id) = merged_into_id else {
+            return Err(ApiError::Conflict("This issue is not merged.".into()));
+        };
+
+        let prev_target_summary: Option<String> = tx
+            .query_row(
+                "SELECT summary FROM issues WHERE id = ?1",
+                params![prev_target_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+
+        let now = now_iso();
+        tx.execute(
+            "UPDATE issues
+             SET merged_into_id = NULL,
+                 status = 'open',
+                 resolved_by = NULL,
+                 alert_outage_notified_at = NULL,
+                 admin_note = CASE
+                     WHEN admin_note LIKE 'Merged duplicate into canonical ticket%' THEN NULL
+                     ELSE admin_note
+                 END,
+                 updated_at = ?1
+             WHERE id = ?2",
+            params![now, source_id],
+        )?;
+
+        let comment_id = uuid::Uuid::new_v4().to_string();
+        let comment_body = match prev_target_summary.as_deref() {
+            Some(ts) => format!("Unmerged from #{prev_target_id} ({ts}) and reopened."),
+            None => format!("Unmerged from #{prev_target_id} and reopened."),
+        };
+        tx.execute(
+            "INSERT INTO issue_comments (id, issue_id, user_id, body, is_status_note, created_at)
+             VALUES (?1, ?2, ?3, ?4, 1, ?5)",
+            params![comment_id, source_id, actor.id, comment_body, now],
+        )?;
+
+        let comment = tx.query_row(
+            "SELECT
+                c.id,
+                c.issue_id,
+                c.body,
+                c.is_status_note,
+                c.created_at,
+                u.id,
+                u.username,
+                u.display_name,
+                u.is_admin,
+                u.primary_image_tag
+             FROM issue_comments c
+             JOIN users u ON u.id = c.user_id
+             WHERE c.id = ?1",
+            params![comment_id],
+            map_issue_comment_row,
+        )?;
+
+        let audit_meta = serde_json::json!({ "previous_target_id": prev_target_id });
+        insert_audit_tx(
+            &tx,
+            Some(actor),
+            "issue_unmerged",
+            "issue",
+            source_id,
+            &format!("Unmerged [{src_summary}] from #{prev_target_id} and reopened"),
+            Some(&audit_meta),
+            &now,
+        )?;
+
+        tx.commit()?;
+        drop(conn);
+
+        let reopened = self
+            .get_issue(source_id, &actor.id)?
+            .ok_or_else(|| ApiError::Internal("Unmerged issue could not be loaded".into()))?;
+        let counts = self.issue_counts()?;
+        Ok((reopened, comment, counts))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn update_issue(
         &self,
@@ -2577,17 +2905,47 @@ impl Db {
         let mut conn = self.conn()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
-        let existing: Option<(String, String, Option<String>, Option<String>)> = tx
+        struct ExistingIssueRow {
+            status: String,
+            severity: String,
+            admin_note: Option<String>,
+            resolved_by: Option<String>,
+            merged_into_id: Option<String>,
+        }
+
+        let existing = tx
             .query_row(
-                "SELECT status, severity, admin_note, resolved_by FROM issues WHERE id = ?1",
+                "SELECT status, severity, admin_note, resolved_by, merged_into_id FROM issues WHERE id = ?1",
                 params![id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| {
+                    Ok(ExistingIssueRow {
+                        status: r.get(0)?,
+                        severity: r.get(1)?,
+                        admin_note: r.get(2)?,
+                        resolved_by: r.get(3)?,
+                        merged_into_id: r.get(4)?,
+                    })
+                },
             )
             .optional()?;
 
-        let Some((cur_status_str, cur_sev_str, cur_admin_note, cur_resolved_by)) = existing else {
+        let Some(ExistingIssueRow {
+            status: cur_status_str,
+            severity: cur_sev_str,
+            admin_note: cur_admin_note,
+            resolved_by: cur_resolved_by,
+            merged_into_id,
+        }) = existing
+        else {
             return Ok(None);
         };
+        if let Some(ref target_id) = merged_into_id {
+            return Err(merged_conflict_tx(
+                &tx,
+                target_id,
+                "change status or details",
+            )?);
+        }
 
         let cur_status = IssueStatus::parse(&cur_status_str).unwrap_or(IssueStatus::Open);
         let cur_sev = IssueSeverity::parse(&cur_sev_str).unwrap_or(IssueSeverity::Normal);
@@ -2678,21 +3036,118 @@ impl Db {
     }
 
     pub fn delete_issue_returning_screenshot(&self, id: &str) -> ApiResult<Option<Option<String>>> {
+        Ok(self
+            .delete_issue_with_cleanup(id, None)?
+            .map(|r| r.screenshot_path))
+    }
+
+    /// Deletes an issue in a single transaction, reopening any merged duplicate sources
+    /// (clearing `merged_into_id` and setting status back to `open`), removing watchers
+    /// (`issue_votes`), and recording audit log entries atomically.
+    pub fn delete_issue_with_cleanup(
+        &self,
+        id: &str,
+        actor: Option<&UserSummary>,
+    ) -> ApiResult<Option<DeletedIssueResult>> {
         let mut conn = self.conn()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let screenshot: Option<Option<String>> = tx
+        let target_row: Option<(Option<String>, String)> = tx
             .query_row(
-                "SELECT screenshot_path FROM issues WHERE id = ?1",
+                "SELECT screenshot_path, summary FROM issues WHERE id = ?1",
                 params![id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        let Some(old_path) = screenshot else {
+        let Some((old_path, deleted_summary)) = target_row else {
             return Ok(None);
         };
+
+        let merged_sources: Vec<(String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, summary FROM issues WHERE merged_into_id = ?1 ORDER BY created_at ASC",
+            )?;
+            let rows = stmt.query_map(params![id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+
+        let now = now_iso();
+        let mut reopened_source_ids = Vec::with_capacity(merged_sources.len());
+        for (src_id, src_summary) in &merged_sources {
+            tx.execute(
+                "UPDATE issues
+                 SET merged_into_id = NULL,
+                     status = 'open',
+                     resolved_by = NULL,
+                     alert_outage_notified_at = NULL,
+                     admin_note = CASE
+                         WHEN admin_note LIKE 'Merged duplicate into canonical ticket%' THEN NULL
+                         ELSE admin_note
+                     END,
+                     updated_at = ?1
+                 WHERE id = ?2",
+                params![now, src_id],
+            )?;
+            if let Some(u) = actor {
+                let note = format!(
+                    "Reopened automatically because canonical ticket [{deleted_summary}] was deleted."
+                );
+                tx.execute(
+                    "INSERT INTO issue_comments (id, issue_id, user_id, body, is_status_note, created_at)
+                     VALUES (?1, ?2, ?3, ?4, 1, ?5)",
+                    params![uuid::Uuid::new_v4().to_string(), src_id, u.id, note, now],
+                )?;
+            }
+            let reopen_meta = serde_json::json!({ "deleted_canonical_id": id });
+            insert_audit_tx(
+                &tx,
+                actor,
+                "issue_unmerged",
+                "issue",
+                src_id,
+                &format!(
+                    "Reopened [{src_summary}] after canonical ticket [{deleted_summary}] was deleted"
+                ),
+                Some(&reopen_meta),
+                &now,
+            )?;
+            reopened_source_ids.push(src_id.clone());
+        }
+
+        // Explicitly remove watchers/votes before deleting the issue row.
+        tx.execute("DELETE FROM issue_votes WHERE issue_id = ?1", params![id])?;
         tx.execute("DELETE FROM issues WHERE id = ?1", params![id])?;
+
+        if actor.is_some_and(|u| u.is_admin) {
+            let summary = if reopened_source_ids.is_empty() {
+                format!("Deleted issue [{deleted_summary}]")
+            } else {
+                format!(
+                    "Deleted issue [{deleted_summary}] (reopened {} merged duplicate(s))",
+                    reopened_source_ids.len()
+                )
+            };
+            let meta = if reopened_source_ids.is_empty() {
+                None
+            } else {
+                Some(serde_json::json!({ "reopened_source_ids": reopened_source_ids }))
+            };
+            insert_audit_tx(
+                &tx,
+                actor,
+                "issue_deleted",
+                "issue",
+                id,
+                &summary,
+                meta.as_ref(),
+                &now,
+            )?;
+        }
+
         tx.commit()?;
-        Ok(Some(old_path))
+        Ok(Some(DeletedIssueResult {
+            screenshot_path: old_path,
+            reopened_source_ids,
+        }))
     }
 
     pub fn toggle_issue_vote(&self, issue_id: &str, user_id: &str) -> ApiResult<VoteResponse> {
@@ -2787,16 +3242,20 @@ impl Db {
         let mut conn = self.conn()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
-        let exists: bool = tx
+        let row: Option<Option<String>> = tx
             .query_row(
-                "SELECT 1 FROM issues WHERE id = ?1",
+                "SELECT merged_into_id FROM issues WHERE id = ?1",
                 params![issue_id],
-                |_| Ok(true),
+                |r| r.get(0),
             )
-            .optional()?
-            .unwrap_or(false);
-        if !exists {
+            .optional()?;
+        let Some(merged_into_id) = row else {
             return Err(ApiError::NotFound("Issue not found".into()));
+        };
+        if !is_status_note {
+            if let Some(ref target_id) = merged_into_id {
+                return Err(merged_conflict_tx(&tx, target_id, "comment")?);
+            }
         }
 
         let id = uuid::Uuid::new_v4().to_string();
@@ -3197,28 +3656,17 @@ impl Db {
         metadata: Option<&serde_json::Value>,
     ) -> ApiResult<()> {
         let conn = self.conn()?;
-        let id = uuid::Uuid::new_v4().to_string();
-        let actor_id = actor.map(|a| a.id.as_str());
-        let actor_name = actor.map(|a| a.display_name.as_str()).unwrap_or("System");
-        let meta_json = metadata.and_then(|v| serde_json::to_string(v).ok());
         let now = now_iso();
-        conn.execute(
-            "INSERT INTO admin_audit_log
-                (id, actor_id, actor_name, action, target_type, target_id, summary, metadata_json, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![
-                id,
-                actor_id,
-                actor_name,
-                action,
-                target_type,
-                target_id,
-                summary,
-                meta_json,
-                now
-            ],
-        )?;
-        Ok(())
+        insert_audit_tx(
+            &conn,
+            actor,
+            action,
+            target_type,
+            target_id,
+            summary,
+            metadata,
+            &now,
+        )
     }
 
     pub fn list_audit_entries(&self, limit: i64) -> ApiResult<Vec<AdminAuditEntry>> {
@@ -4275,6 +4723,169 @@ fn apply_migration_v5(conn: &Connection) -> anyhow::Result<()> {
     conn.execute_batch("UPDATE sessions SET last_seen_at = created_at WHERE last_seen_at IS NULL;")
         .context("Failed to backfill sessions.last_seen_at in migration v5")?;
     Ok(())
+}
+
+fn apply_migration_ops(conn: &Connection) -> anyhow::Result<()> {
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS alert_outbox (
+            id TEXT PRIMARY KEY,
+            event_kind TEXT NOT NULL,
+            channel TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            dedupe_key TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending',
+            attempts INTEGER NOT NULL DEFAULT 0,
+            next_attempt_at TEXT NOT NULL,
+            last_error TEXT,
+            created_at TEXT NOT NULL,
+            delivered_at TEXT
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_alert_outbox_pending_dedupe
+            ON alert_outbox(dedupe_key)
+            WHERE status = 'pending';
+        CREATE INDEX IF NOT EXISTS idx_alert_outbox_due
+            ON alert_outbox(status, next_attempt_at)
+            WHERE status = 'pending';
+        CREATE INDEX IF NOT EXISTS idx_alert_outbox_delivered_at
+            ON alert_outbox(delivered_at)
+            WHERE status = 'delivered';
+        CREATE INDEX IF NOT EXISTS idx_alert_outbox_failed_created
+            ON alert_outbox(status, next_attempt_at DESC)
+            WHERE status = 'failed';
+        ",
+    )
+    .context("Failed to create alert_outbox table in migration v6 (ops)")?;
+
+    // Migrate any pending legacy vote-threshold alert retries onto alert_outbox
+    // when the `issues` table exists with the v3 `alert_vote_pending` column.
+    let has_vote_pending_col: bool = conn
+        .prepare("PRAGMA table_info(issues)")?
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?
+        .iter()
+        .any(|col| col == "alert_vote_pending");
+
+    if !has_vote_pending_col {
+        return Ok(());
+    }
+
+    let pending_votes: Vec<(String, i64, Option<String>, String)> = {
+        let mut stmt = conn.prepare(
+            "SELECT id, alert_vote_attempts, alert_vote_next_retry_at,
+                    COALESCE(alert_vote_notified_at, updated_at, created_at)
+             FROM issues
+             WHERE alert_vote_pending = 1",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+
+    let now = now_iso();
+    for (issue_id, attempts, next_retry_at, created_at) in &pending_votes {
+        let payload_json = serde_json::json!({
+            "kind": "migrated_vote_threshold",
+            "issue_id": issue_id,
+        })
+        .to_string();
+        let dedupe_key = format!("vote_threshold:{issue_id}:all");
+        let next_at = next_retry_at.as_deref().unwrap_or(&now);
+        conn.execute(
+            "INSERT OR IGNORE INTO alert_outbox (
+                id, event_kind, channel, payload_json, dedupe_key,
+                status, attempts, next_attempt_at, last_error, created_at, delivered_at
+             ) VALUES (?1, 'vote_threshold', 'all', ?2, ?3, 'pending', ?4, ?5, NULL, ?6, NULL)",
+            params![
+                uuid::Uuid::new_v4().to_string(),
+                payload_json,
+                dedupe_key,
+                (*attempts).max(0),
+                next_at,
+                created_at,
+            ],
+        )
+        .context("Failed to migrate pending vote-threshold alert to alert_outbox")?;
+    }
+
+    if !pending_votes.is_empty() {
+        conn.execute(
+            "UPDATE issues
+             SET alert_vote_pending = 0,
+                 alert_vote_next_retry_at = NULL
+             WHERE alert_vote_pending = 1",
+            [],
+        )
+        .context("Failed to clear legacy alert_vote_pending flags after migration")?;
+    }
+
+    Ok(())
+}
+
+fn merged_conflict_tx(conn: &Connection, target_id: &str, action: &str) -> ApiResult<ApiError> {
+    let target_summary: Option<String> = conn
+        .query_row(
+            "SELECT summary FROM issues WHERE id = ?1",
+            params![target_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let msg = match target_summary {
+        Some(summary) => {
+            format!("Cannot {action} on a merged issue — merged into #{target_id} ({summary}).")
+        }
+        None => format!("Cannot {action} on a merged issue — merged into #{target_id}."),
+    };
+    Ok(ApiError::Conflict(msg))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_audit_tx(
+    conn: &Connection,
+    actor: Option<&UserSummary>,
+    action: &str,
+    target_type: &str,
+    target_id: &str,
+    summary: &str,
+    metadata: Option<&serde_json::Value>,
+    now: &str,
+) -> ApiResult<()> {
+    let id = uuid::Uuid::new_v4().to_string();
+    let actor_id = actor.map(|a| a.id.as_str());
+    let actor_name = actor.map(|a| a.display_name.as_str()).unwrap_or("System");
+    let meta_json = metadata.and_then(|v| serde_json::to_string(v).ok());
+    conn.execute(
+        "INSERT INTO admin_audit_log
+            (id, actor_id, actor_name, action, target_type, target_id, summary, metadata_json, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            id,
+            actor_id,
+            actor_name,
+            action,
+            target_type,
+            target_id,
+            summary,
+            meta_json,
+            now
+        ],
+    )?;
+    Ok(())
+}
+
+fn map_alert_outbox_row(row: &Row<'_>) -> rusqlite::Result<AlertOutboxRow> {
+    Ok(AlertOutboxRow {
+        id: row.get(0)?,
+        event_kind: row.get(1)?,
+        channel: row.get(2)?,
+        payload_json: row.get(3)?,
+        dedupe_key: row.get(4)?,
+        status: row.get(5)?,
+        attempts: row.get(6)?,
+        next_attempt_at: row.get(7)?,
+        last_error: row.get(8)?,
+        created_at: row.get(9)?,
+        delivered_at: row.get(10)?,
+    })
 }
 
 fn ensure_column(

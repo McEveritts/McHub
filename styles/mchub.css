@@ -6428,6 +6428,14 @@ html[data-theme="light"] .mh-ops-tabs {
   grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 
+.mh-ops-fact--wide {
+  grid-column: 1 / -1;
+}
+
+.mh-ops-error-value {
+  word-break: break-word;
+}
+
 .mh-ops-card {
   display: flex;
   flex-direction: column;
@@ -6906,7 +6914,14 @@ html[data-theme="light"] .mh-pulse-stream {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  align-items: flex-start;
+  align-items: stretch;
+}
+
+.mh-merge-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
 }
 
 .mh-diag-card {

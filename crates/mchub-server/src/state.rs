@@ -530,6 +530,7 @@ pub struct AppState {
     pub session_last_seen_throttle: SessionLastSeenThrottle,
     pub media_home_cache: MediaHomeCache,
     pub just_added_batcher: Arc<crate::ingest::JustAddedBatcher>,
+    pub outbox_worker_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl AppState {
@@ -620,6 +621,7 @@ impl AppState {
             session_last_seen_throttle: SessionLastSeenThrottle::new(),
             media_home_cache: MediaHomeCache::new(),
             just_added_batcher,
+            outbox_worker_lock: Arc::new(tokio::sync::Mutex::new(())),
         }))
     }
 }

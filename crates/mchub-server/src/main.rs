@@ -42,10 +42,16 @@ async fn main() -> anyhow::Result<()> {
                 _ = prune_interval.tick() => {
                     let db = pruner_state.db.clone();
                     let res = tokio::task::spawn_blocking(move || {
-                        (db.prune_expired_sessions(), db.prune_expired_mutes())
+                        (
+                            db.prune_expired_sessions(),
+                            db.prune_expired_mutes(),
+                            db.prune_delivered_alert_outbox(
+                                mchub_server::webhooks::OUTBOX_DELIVERED_RETENTION_DAYS,
+                            ),
+                        )
                     })
                     .await;
-                    if let Ok((sess_res, mute_res)) = res {
+                    if let Ok((sess_res, mute_res, outbox_res)) = res {
                         match sess_res {
                             Ok(n) if n > 0 => tracing::debug!(pruned = n, "Pruned expired sessions"),
                             Ok(_) => {}
@@ -56,12 +62,23 @@ async fn main() -> anyhow::Result<()> {
                             Ok(_) => {}
                             Err(err) => tracing::warn!(error = %err, "Failed to prune expired mutes"),
                         }
+                        match outbox_res {
+                            Ok(n) if n > 0 => tracing::debug!(pruned = n, "Pruned delivered alert outbox rows"),
+                            Ok(_) => {}
+                            Err(err) => tracing::warn!(error = %err, "Failed to prune delivered alert outbox rows"),
+                        }
                     }
                 }
                 _ = alert_retry_interval.tick() => {
-                    let delivered = mchub_server::webhooks::process_pending_vote_alerts(&pruner_state).await;
-                    if delivered > 0 {
-                        tracing::info!(delivered, "Delivered pending vote-threshold alerts");
+                    let report = mchub_server::webhooks::process_alert_outbox(&pruner_state).await;
+                    if report.delivered > 0 || report.failed > 0 {
+                        tracing::info!(
+                            attempted = report.attempted,
+                            delivered = report.delivered,
+                            retried = report.retried,
+                            failed = report.failed,
+                            "Processed alert outbox tick"
+                        );
                     }
                 }
                 _ = pruner_shutdown.changed() => {

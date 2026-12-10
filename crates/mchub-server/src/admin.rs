@@ -1,8 +1,9 @@
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::{
     body::Body,
-    extract::{Path, Query, State},
+    extract::{ConnectInfo, Path, Query, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
@@ -24,7 +25,7 @@ use crate::{
     error::{ApiError, ApiResult},
     jellyfin,
     state::AppState,
-    webhooks::{self, AlertEvent},
+    webhooks,
 };
 
 #[derive(Debug, Deserialize)]
@@ -52,7 +53,10 @@ pub fn api_router() -> Router<Arc<AppState>> {
         .route("/alerts/test", post(trigger_test_alert))
 }
 
-async fn require_admin_revalidated(state: &AppState, auth: &mut AuthUser) -> ApiResult<()> {
+pub(crate) async fn require_admin_revalidated(
+    state: &AppState,
+    auth: &mut AuthUser,
+) -> ApiResult<()> {
     jellyfin::revalidate_session(state, auth, false).await?;
     if !auth.session.user.is_admin {
         return Err(ApiError::Forbidden("Admin privileges required".into()));
@@ -314,13 +318,15 @@ async fn get_ops_status(
     require_admin_revalidated(&state, &mut auth).await?;
     let cfg = state.config.clone();
     let db = state.db.clone();
-    let (backups, recent_ingest_posts) = tokio::task::spawn_blocking(move || -> ApiResult<_> {
-        let backups = backup::list_backups(&cfg)?;
-        let recent_ingest_posts = db.count_recent_ingest_posts(7).unwrap_or(0);
-        Ok((backups, recent_ingest_posts))
-    })
-    .await
-    .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
+    let (backups, recent_ingest_posts, alert_outbox) =
+        tokio::task::spawn_blocking(move || -> ApiResult<_> {
+            let backups = backup::list_backups(&cfg)?;
+            let recent_ingest_posts = db.count_recent_ingest_posts(7).unwrap_or(0);
+            let alert_outbox = db.alert_outbox_health()?;
+            Ok((backups, recent_ingest_posts, alert_outbox))
+        })
+        .await
+        .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
     Ok(Json(OpsStatusResponse {
         alert_channels: state.config.configured_alert_channels(),
         alert_vote_threshold: state.config.alert_vote_threshold,
@@ -332,6 +338,7 @@ async fn get_ops_status(
         backup_enabled: backups.enabled,
         backup_count: backups.backups.len(),
         last_backup_at: backups.backups.first().map(|b| b.created_at.clone()),
+        alert_outbox,
     }))
 }
 
@@ -339,29 +346,29 @@ async fn trigger_test_alert(
     State(state): State<Arc<AppState>>,
     mut auth: AuthUser,
     headers: HeaderMap,
+    remote: Option<ConnectInfo<SocketAddr>>,
 ) -> ApiResult<Json<AlertTestResponse>> {
     require_admin_revalidated(&state, &mut auth).await?;
-    auth::verify_csrf_origin(&state.config, &headers)?;
+    auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.map(|c| c.0))?;
 
-    let res = webhooks::dispatch_all(
-        &state,
-        &AlertEvent::TestAlert {
-            actor_name: auth.session.user.display_name.clone(),
-        },
-    )
+    let res =
+        webhooks::enqueue_and_deliver_test(&state, auth.session.user.display_name.clone()).await?;
+
+    let db = state.db.clone();
+    let actor = auth.session.user.clone();
+    let succeeded = res.succeeded;
+    let attempted = res.attempted;
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = db.record_audit(
+            Some(&actor),
+            "alert_test_sent",
+            "webhook",
+            "alerts",
+            &format!("Queued test alert via outbox ({succeeded}/{attempted} delivered)"),
+            None,
+        );
+    })
     .await;
-
-    let _ = state.db.record_audit(
-        Some(&auth.session.user),
-        "alert_test_sent",
-        "webhook",
-        "alerts",
-        &format!(
-            "Sent test alert to {}/{} configured webhook channel(s)",
-            res.succeeded, res.attempted
-        ),
-        None,
-    );
 
     Ok(Json(res))
 }
