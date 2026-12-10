@@ -4,6 +4,29 @@ All notable changes to **McHub** are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-10
+
+### Added
+- **Chat message reporting & moderation queue**: Added `POST /api/hub/chat/messages/:id/report` (idempotent per reporter while open, rejects self-reports and deleted messages, rate-limited) and a live-updating **Admin Operations → Moderation** report queue (`GET /api/hub/admin/reports`, `POST /api/hub/admin/reports/:id/resolve`) with private reporter review notifications and live open-report badges.
+- **Account suspensions & bulk message purge**: Added `GET`/`POST /api/hub/admin/bans` and `DELETE /api/hub/admin/bans/:user_id` (suspensions immediately revoke sessions, close WebSockets with `4001`, block login and cached-session access, and expire automatically) plus `POST /api/hub/admin/users/:id/purge-messages`.
+- **Admin chat channel management**: Added `GET`/`POST /api/hub/admin/channels`, `PATCH /api/hub/admin/channels/:slug`, and `POST /api/hub/admin/channels/reorder` with a **Channels** tab in Admin Operations (icon allowlist picker, move up/down ordering, edit dialog, archive/unarchive confirmation, 24 active-channel cap, immutable slugs, full audit logging).
+- **Live channel sync & archived channels**: Added `WsServerEvent::ChannelsUpdated`, which refreshes member channel lists and unread badges across the sidebar and phone dock and moves viewers out of a newly archived channel while keeping unsent drafts. Direct links to archived channels stay readable with a read-only banner; posts, replies, reactions, and edits return `409 Conflict`.
+- **Notification settings**: Added per-kind in-app notification preferences (`GET`/`PUT /api/hub/notifications/prefs` and **Account → Notification settings**) synced across devices via `WsServerEvent::NotificationPrefsUpdated`, suppressing disabled kinds at creation time while announcements and moderation outcomes stay always on.
+- **Data export & McHub data deletion**: Added `GET /api/hub/account/export` (secret-free JSON download, rate-limited to 3/hour) and password-verified `POST /api/hub/account/delete` (**Account → Your data**) that removes personal rows, anonymizes authored content under "Former member", closes active WebSockets (`4001`), and leaves the Jellyfin account untouched.
+- **Data retention**: Added daily bounded-batch pruning of read/unread notifications, admin audit entries, stale drafts, and inactive devices, configurable via `MCHUB_RETENTION_{NOTIF_READ,NOTIF_UNREAD,AUDIT,DRAFT,DEVICE}_DAYS`.
+- **Issue unmerge & durable alert outbox**: Added admin `POST /api/hub/issues/:id/unmerge` with a merged-target banner and **Unmerge** action, and routed all outbound alerts through a durable `alert_outbox` (per-channel delivery, `30s`–`2h` exponential backoff, 6-attempt cap, `429 Retry-After` support, 30-day delivered pruning, and outbox health in Admin Operations → Backups).
+
+### Changed
+- **Terminal issue merges**: Merged duplicates are now terminal (`409 Conflict` naming the canonical target on status, comment, or screenshot edits); deleting a canonical issue atomically reopens its merged sources and removes watchers in one audited transaction; `IssueMerged` events always refetch the canonical ticket.
+- **SQLite schema v9**: Added migrations v6 (`message_reports`, `user_bans`), v7 (`user_notification_prefs`, retention indexes, "Former member" tombstone user), v8 (`alert_outbox`, converting pending legacy vote-threshold retries), and v9 (channel `icon`, `sort_order`, `archived_at`, `created_by`). Databases from 0.1.4 (v5) upgrade in a single transaction after an automatic `pre-migration-v5-to-v9-*` backup, and existing sessions stay signed in.
+- **Dependencies**: Upgraded `rand` 0.10 (`SysRng`), `sha2` 0.11 (verified against known-answer vectors and pre-upgrade sessions), `tower-http` 0.7, `gloo-timers` 0.4, and `tokio-tungstenite` 0.30 (integration tests), merging Dependabot PRs #1–#9.
+- **GitHub Actions**: Moved CI and release workflows to `actions/checkout` v7, `actions/upload-artifact` v7, `actions/download-artifact` v8, `softprops/action-gh-release` v3, and `docker/setup-qemu-action` v4.
+- **Responsive UI polish**: Compacted phone Signed-in sessions cards; reorganized narrow-screen Home hero actions and announcement banners; fixed Login demo buttons at 344px, laptop Continue watching rails, phone thread replies, tablet composer crowding, issue detail fact alignment, dark-mode Report a problem tiles, TV & App Setup copy/jump chips, and fold-open Help & Fixes filters; the five Admin Operations tabs now fit on one row down to 344px.
+
+### Fixed
+- **Uniform chat timeouts**: Active mutes are now enforced through a single `ensure_not_muted` check on chat messages, thread replies, edits, reactions, issue creation, issue comments, and screenshot uploads.
+- **Release metadata**: Replaced `OWNER` placeholders in the marketplace listing and systemd unit with `McEveritts/McHub` (`ghcr.io/mceveritts/mchub`), and demo-privacy tests now assert the exact neutral placeholder allowlist.
+
 ### Packaging & Docs
 - **Prebuilt release container images**: Added runtime-only [`Dockerfile.release`](Dockerfile.release) and updated `.github/workflows/release.yml` so the multi-arch GHCR `container` job reuses the cross-compiled `x86_64` and `aarch64` release binaries and WASM `dist/` bundle instead of compiling Rust under QEMU, enforces a `<= GLIBC_2.36` symbol-version guard in `build-linux`, smoke-tests both `linux/amd64` and `linux/arm64` images against `/api/hub/ready` before pushing, and supports `workflow_dispatch` tag republishing.
 
