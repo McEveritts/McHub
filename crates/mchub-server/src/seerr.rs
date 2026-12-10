@@ -944,8 +944,9 @@ async fn connect_seerr(
     updated_session.seerr_last_error = None;
 
     let status = auth::build_seerr_status(&state.config, &updated_session);
-    state.chat.send_to_user(
+    state.chat.send_to_session(
         &auth.session.user.id,
+        &auth.session.token_hash,
         WsServerEvent::SeerrStatusUpdated {
             seerr: status.clone(),
         },
@@ -971,8 +972,9 @@ async fn disconnect_seerr(
     updated_session.seerr_last_error = None;
 
     let status = auth::build_seerr_status(&state.config, &updated_session);
-    state.chat.send_to_user(
+    state.chat.send_to_session(
         &auth.session.user.id,
+        &auth.session.token_hash,
         WsServerEvent::SeerrStatusUpdated {
             seerr: status.clone(),
         },

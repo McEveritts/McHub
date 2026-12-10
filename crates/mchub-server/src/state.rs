@@ -396,6 +396,63 @@ impl PlaybackSnapshotCache {
     }
 }
 
+#[derive(Clone, Debug)]
+struct CachedMediaHomeEntry {
+    fetched_at: Instant,
+    response: mchub_models::MediaHomeResponse,
+}
+
+#[derive(Clone, Default)]
+pub struct MediaHomeCache {
+    entries: Arc<Mutex<HashMap<String, CachedMediaHomeEntry>>>,
+}
+
+impl MediaHomeCache {
+    pub const TTL: Duration = Duration::from_secs(20);
+    const MAX_ENTRIES: usize = 256;
+
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn get_fresh(&self, user_id: &str) -> Option<mchub_models::MediaHomeResponse> {
+        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.get(user_id)?;
+        if entry.fetched_at.elapsed() < Self::TTL {
+            Some(entry.response.clone())
+        } else {
+            None
+        }
+    }
+
+    pub fn set(&self, user_id: &str, response: mchub_models::MediaHomeResponse) {
+        let now = Instant::now();
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, entry| now.duration_since(entry.fetched_at) < Self::TTL);
+        if guard.len() >= Self::MAX_ENTRIES && !guard.contains_key(user_id) {
+            if let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, entry)| entry.fetched_at)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            }
+        }
+        guard.insert(
+            user_id.to_string(),
+            CachedMediaHomeEntry {
+                fetched_at: now,
+                response,
+            },
+        );
+    }
+
+    pub fn invalidate_all(&self) {
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.clear();
+    }
+}
+
 pub struct AppState {
     pub config: Config,
     pub db: Db,
@@ -410,9 +467,12 @@ pub struct AppState {
     pub webhook_auth_fail_limiter: LoginRateLimiter,
     pub chat_limiter: LoginRateLimiter,
     pub issue_limiter: LoginRateLimiter,
+    pub issue_severity_limiter: LoginRateLimiter,
+    pub screenshot_limiter: LoginRateLimiter,
     pub snapshot_cache: PlaybackSnapshotCache,
     pub upcoming_cache: UpcomingCache,
     pub session_validation_cache: SessionValidationCache,
+    pub media_home_cache: MediaHomeCache,
     pub just_added_batcher: Arc<crate::ingest::JustAddedBatcher>,
 }
 
@@ -426,7 +486,7 @@ impl AppState {
                 config.data_dir.display()
             )
         })?;
-        crate::crypto::tighten_dir_permissions(&config.data_dir);
+        crate::db::tighten_dir_permissions(&config.data_dir);
 
         let crypto = Crypto::from_config(&config.data_dir, config.session_secret.as_deref())?;
         let db_path = config.data_dir.join("mchub.sqlite");
@@ -496,9 +556,12 @@ impl AppState {
             webhook_auth_fail_limiter: LoginRateLimiter::new(10, Duration::from_secs(60)),
             chat_limiter,
             issue_limiter,
+            issue_severity_limiter: LoginRateLimiter::new(4, Duration::from_secs(300)),
+            screenshot_limiter: LoginRateLimiter::new(6, Duration::from_secs(60)),
             snapshot_cache: PlaybackSnapshotCache::new(),
             upcoming_cache: UpcomingCache::new(),
             session_validation_cache: SessionValidationCache::new(),
+            media_home_cache: MediaHomeCache::new(),
             just_added_batcher,
         }))
     }

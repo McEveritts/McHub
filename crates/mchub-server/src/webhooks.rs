@@ -161,6 +161,8 @@ pub fn format_alert(event: &AlertEvent, public_url: &str) -> FormattedAlert {
     }
 }
 
+pub const MAX_VOTE_ALERT_ATTEMPTS: i64 = 6;
+
 pub fn spawn_dispatch(state: Arc<AppState>, event: AlertEvent) {
     if state.config.configured_alert_channels().is_empty() {
         return;
@@ -181,6 +183,104 @@ pub fn spawn_dispatch(state: Arc<AppState>, event: AlertEvent) {
             );
         }
     });
+}
+
+pub fn spawn_vote_threshold_dispatch(state: Arc<AppState>, issue: IssueSummary, threshold: i64) {
+    if state.config.configured_alert_channels().is_empty() {
+        return;
+    }
+    tokio::spawn(async move {
+        let _ = deliver_vote_threshold_alert(&state, issue, threshold).await;
+    });
+}
+
+async fn deliver_vote_threshold_alert(
+    state: &AppState,
+    issue: IssueSummary,
+    threshold: i64,
+) -> bool {
+    let issue_id = issue.id.clone();
+    let res = dispatch_all(state, &AlertEvent::VoteThreshold { issue, threshold }).await;
+    if res.attempted == 0 || res.succeeded > 0 {
+        let db = state.db.clone();
+        let id_c = issue_id.clone();
+        let _ = tokio::task::spawn_blocking(move || db.mark_vote_threshold_alert_sent(&id_c)).await;
+        if !res.errors.is_empty() {
+            warn!(
+                issue_id = %issue_id,
+                attempted = res.attempted,
+                succeeded = res.succeeded,
+                failed = res.errors.len(),
+                "Vote-threshold alert partially delivered"
+            );
+        } else if res.attempted > 0 {
+            info!(
+                issue_id = %issue_id,
+                channels = ?res.channels,
+                "Dispatched vote-threshold admin alert"
+            );
+        }
+        true
+    } else {
+        let db = state.db.clone();
+        let id_c = issue_id.clone();
+        let queued_for_retry = tokio::task::spawn_blocking(move || {
+            db.record_vote_threshold_alert_failure(&id_c, MAX_VOTE_ALERT_ATTEMPTS)
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or(false);
+        warn!(
+            issue_id = %issue_id,
+            attempted = res.attempted,
+            queued_for_retry,
+            "Vote-threshold alert delivery failed across all channels"
+        );
+        false
+    }
+}
+
+pub async fn process_pending_vote_alerts(state: &Arc<AppState>) -> usize {
+    if state.config.configured_alert_channels().is_empty() {
+        return 0;
+    }
+    let db = state.db.clone();
+    let due_ids =
+        match tokio::task::spawn_blocking(move || db.list_due_vote_threshold_alerts(10)).await {
+            Ok(Ok(ids)) => ids,
+            Ok(Err(err)) => {
+                warn!(error = %err, "Failed querying pending vote-threshold alerts");
+                return 0;
+            }
+            Err(err) => {
+                warn!(error = %err, "Pending vote-threshold alert task failed");
+                return 0;
+            }
+        };
+
+    let threshold = state.config.alert_vote_threshold;
+    let mut delivered = 0usize;
+    for issue_id in due_ids {
+        let db = state.db.clone();
+        let id_c = issue_id.clone();
+        let issue = match tokio::task::spawn_blocking(move || db.get_issue(&id_c, "")).await {
+            Ok(Ok(Some(issue))) => issue,
+            Ok(Ok(None)) => {
+                let db = state.db.clone();
+                let id_c = issue_id.clone();
+                let _ =
+                    tokio::task::spawn_blocking(move || db.mark_vote_threshold_alert_sent(&id_c))
+                        .await;
+                continue;
+            }
+            _ => continue,
+        };
+        if deliver_vote_threshold_alert(state, issue, threshold).await {
+            delivered += 1;
+        }
+    }
+    delivered
 }
 
 pub async fn dispatch_all(state: &AppState, event: &AlertEvent) -> AlertTestResponse {

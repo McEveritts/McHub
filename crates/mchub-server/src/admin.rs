@@ -72,7 +72,10 @@ async fn get_usage_insights(
 ) -> ApiResult<Json<UsageInsightsResponse>> {
     require_admin_revalidated(&state, &mut auth).await?;
     let days = query.days.unwrap_or(30).clamp(1, 365);
-    let insights = state.db.usage_insights(days)?;
+    let db = state.db.clone();
+    let insights = tokio::task::spawn_blocking(move || db.usage_insights(days))
+        .await
+        .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
     Ok(Json(insights))
 }
 
@@ -83,7 +86,10 @@ async fn get_audit_log(
 ) -> ApiResult<Json<Vec<AdminAuditEntry>>> {
     require_admin_revalidated(&state, &mut auth).await?;
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
-    let entries = state.db.list_audit_entries(limit)?;
+    let db = state.db.clone();
+    let entries = tokio::task::spawn_blocking(move || db.list_audit_entries(limit))
+        .await
+        .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
     Ok(Json(entries))
 }
 
@@ -205,7 +211,11 @@ async fn get_backups(
     mut auth: AuthUser,
 ) -> ApiResult<Json<BackupStatusResponse>> {
     require_admin_revalidated(&state, &mut auth).await?;
-    Ok(Json(backup::list_backups(&state.config)?))
+    let cfg = state.config.clone();
+    let backups = tokio::task::spawn_blocking(move || backup::list_backups(&cfg))
+        .await
+        .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
+    Ok(Json(backups))
 }
 
 async fn trigger_backup(
@@ -216,7 +226,11 @@ async fn trigger_backup(
     require_admin_revalidated(&state, &mut auth).await?;
     auth::verify_csrf_origin(&state.config, &headers)?;
 
-    let info = backup::run_backup(&state, Some(&auth.session.user))?;
+    let state_clone = Arc::clone(&state);
+    let actor = auth.session.user.clone();
+    let info = tokio::task::spawn_blocking(move || backup::run_backup(&state_clone, Some(&actor)))
+        .await
+        .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
     Ok(Json(info))
 }
 
@@ -225,8 +239,15 @@ async fn get_ops_status(
     mut auth: AuthUser,
 ) -> ApiResult<Json<OpsStatusResponse>> {
     require_admin_revalidated(&state, &mut auth).await?;
-    let backups = backup::list_backups(&state.config)?;
-    let recent_ingest_posts = state.db.count_recent_ingest_posts(7).unwrap_or(0);
+    let cfg = state.config.clone();
+    let db = state.db.clone();
+    let (backups, recent_ingest_posts) = tokio::task::spawn_blocking(move || -> ApiResult<_> {
+        let backups = backup::list_backups(&cfg)?;
+        let recent_ingest_posts = db.count_recent_ingest_posts(7).unwrap_or(0);
+        Ok((backups, recent_ingest_posts))
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
     Ok(Json(OpsStatusResponse {
         alert_channels: state.config.configured_alert_channels(),
         alert_vote_threshold: state.config.alert_vote_threshold,

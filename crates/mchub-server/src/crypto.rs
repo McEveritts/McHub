@@ -217,29 +217,6 @@ pub(crate) fn tighten_dir_permissions(dir: &Path) {
     }
 }
 
-pub(crate) fn tighten_file_permissions(path: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Ok(meta) = fs::metadata(path) {
-            let mode = meta.permissions().mode() & 0o777;
-            if mode & 0o077 != 0 {
-                if let Err(err) = fs::set_permissions(path, fs::Permissions::from_mode(0o600)) {
-                    tracing::warn!(
-                        path = %path.display(),
-                        error = %err,
-                        "Could not tighten file permissions to 0600"
-                    );
-                }
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-    }
-}
-
 fn load_or_create_master_key(key_path: &Path) -> anyhow::Result<[u8; 32]> {
     if key_path.exists() {
         return read_master_key(key_path);

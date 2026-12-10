@@ -4,7 +4,7 @@ use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 use axum::body::Body;
 use axum::http::{header, HeaderValue, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
 use mchub_models::{
     is_safe_media_id, ActiveStreamSummary, AdminLivePulseResponse, LibrarySummary,
@@ -583,7 +583,11 @@ pub async fn authorize_quick_connect(
 }
 
 pub async fn fetch_home(state: &AppState, auth: &AuthUser) -> ApiResult<MediaHomeResponse> {
-    let counts = state.db.hub_counts(state.chat.online_count())?;
+    let db = state.db.clone();
+    let online = state.chat.online_count();
+    let counts = tokio::task::spawn_blocking(move || db.hub_counts(online))
+        .await
+        .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
 
     if state.config.demo_mode && state.config.jellyfin_url.is_none() {
         let catalog = demo_catalog(state.config.effective_jellyfin_public_url());
@@ -625,6 +629,11 @@ pub async fn fetch_home(state: &AppState, auth: &AuthUser) -> ApiResult<MediaHom
         });
     };
 
+    if let Some(mut cached) = state.media_home_cache.get_fresh(&auth.session.user.id) {
+        cached.counts = counts;
+        return Ok(cached);
+    }
+
     let auth_header = build_auth_header(&auth.session.jf_device_id, Some(&auth.jf_access_token));
     let uid = urlencoding::encode(&auth.session.user.id);
     let public_jf = state.config.effective_jellyfin_public_url();
@@ -643,14 +652,32 @@ pub async fn fetch_home(state: &AppState, auth: &AuthUser) -> ApiResult<MediaHom
     let live_url = format!(
         "{base}/LiveTv/Channels?UserId={uid}&Limit=12&AddCurrentProgram=true&EnableUserData=true"
     );
+    let now = Utc::now();
+    let min_start = now.to_rfc3339_opts(SecondsFormat::Secs, true);
+    let max_start = (now + ChronoDuration::hours(8)).to_rfc3339_opts(SecondsFormat::Secs, true);
+    let programs_url = format!(
+        "{base}/LiveTv/Programs?UserId={uid}&MinStartDate={}&MaxStartDate={}&SortBy=StartDate&SortOrder=Ascending&Limit=80",
+        urlencoding::encode(&min_start),
+        urlencoding::encode(&max_start),
+    );
 
-    let (info_res, counts_res, resume_res, movies_res, shows_res, live_res, upcoming_drops) = tokio::join!(
+    let (
+        info_res,
+        counts_res,
+        resume_res,
+        movies_res,
+        shows_res,
+        live_res,
+        programs_res,
+        upcoming_drops,
+    ) = tokio::join!(
         jf_get_json::<JfSystemInfoPublic>(state, &info_url, &auth_header),
         jf_get_json::<JfItemCounts>(state, &counts_url, &auth_header),
         jf_get_json::<JfItemsResult>(state, &resume_url, &auth_header),
         jf_get_json::<JfItemsResult>(state, &movies_url, &auth_header),
         jf_get_json::<JfItemsResult>(state, &shows_url, &auth_header),
         jf_get_json::<JfItemsResult>(state, &live_url, &auth_header),
+        jf_get_json::<JfProgramsResult>(state, &programs_url, &auth_header),
         crate::upcoming::fetch_upcoming_drops(state, auth),
     );
 
@@ -691,7 +718,25 @@ pub async fn fetch_home(state: &AppState, auth: &AuthUser) -> ApiResult<MediaHom
         })
         .unwrap_or_default();
     if !live_channels.is_empty() {
-        enrich_live_channels_with_next(state, base, &uid, &auth_header, &mut live_channels).await;
+        match programs_res {
+            Ok(res) => {
+                let saturated = res.items.len() >= 80;
+                apply_live_programs(&mut live_channels, &res.items, &min_start);
+                if saturated && live_channels.iter().any(|c| c.next_program.is_none()) {
+                    enrich_live_channels_with_next(
+                        state,
+                        base,
+                        &uid,
+                        &auth_header,
+                        &mut live_channels,
+                    )
+                    .await;
+                }
+            }
+            Err(err) => {
+                tracing::debug!(error = %err, "Best-effort concurrent LiveTv/Programs lookup failed");
+            }
+        }
     }
 
     let library = match counts_res {
@@ -734,7 +779,7 @@ pub async fn fetch_home(state: &AppState, auth: &AuthUser) -> ApiResult<MediaHom
         })
         .unwrap_or_default();
 
-    Ok(MediaHomeResponse {
+    let response = MediaHomeResponse {
         jellyfin_online,
         jellyfin_server_name,
         jellyfin_version,
@@ -746,7 +791,15 @@ pub async fn fetch_home(state: &AppState, auth: &AuthUser) -> ApiResult<MediaHom
         recent_shows,
         live_channels,
         upcoming_drops,
-    })
+    };
+
+    if response.jellyfin_online && response.jellyfin_error.is_none() {
+        state
+            .media_home_cache
+            .set(&auth.session.user.id, response.clone());
+    }
+
+    Ok(response)
 }
 
 pub async fn search_items(
@@ -963,8 +1016,15 @@ async fn enrich_live_channels_with_next(
         }
     };
 
+    apply_live_programs(channels, &programs, &min_start);
+}
+
+fn apply_live_programs(channels: &mut [MediaItem], programs: &[JfProgram], min_start: &str) {
     for ch in channels.iter_mut() {
-        for prog in &programs {
+        if ch.next_program.is_some() {
+            continue;
+        }
+        for prog in programs {
             if prog.channel_id.as_deref() != Some(ch.id.as_str()) {
                 continue;
             }
@@ -983,7 +1043,7 @@ async fn enrich_live_channels_with_next(
                 ch.current_program_end.as_deref(),
             ) {
                 (Some(ps), Some(ce)) => ps >= ce,
-                (Some(ps), None) => !same_as_current && ps > min_start.as_str(),
+                (Some(ps), None) => !same_as_current && ps > min_start,
                 _ => !same_as_current,
             };
             if is_after_current && !same_as_current {
@@ -1118,7 +1178,8 @@ async fn build_image_proxy_response(resp: reqwest::Response) -> ApiResult<Respon
         )));
     }
 
-    if let Some(len) = resp.content_length() {
+    let content_length = resp.content_length();
+    if let Some(len) = content_length {
         if len as usize > MAX_IMAGE_BYTES {
             return Err(ApiError::PayloadTooLarge("Upstream image too large".into()));
         }
@@ -1150,29 +1211,41 @@ async fn build_image_proxy_response(resp: reqwest::Response) -> ApiResult<Respon
         }
     };
 
-    use futures::TryStreamExt;
-    let mut buf: Vec<u8> = Vec::new();
-    let mut stream = resp.bytes_stream();
-    while let Some(chunk) = stream.try_next().await.map_err(|err| {
-        tracing::warn!(error = %err, "Failed reading upstream image body");
-        ApiError::BadGateway("Failed to stream artwork from Jellyfin".into())
-    })? {
-        if buf.len().saturating_add(chunk.len()) > MAX_IMAGE_BYTES {
-            return Err(ApiError::PayloadTooLarge("Upstream image too large".into()));
+    use futures::StreamExt;
+    let mut seen: usize = 0;
+    let capped = resp.bytes_stream().map(move |chunk| match chunk {
+        Ok(bytes) => {
+            seen = seen.saturating_add(bytes.len());
+            if seen > MAX_IMAGE_BYTES {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "Upstream image exceeded maximum allowed size",
+                ))
+            } else {
+                Ok(bytes)
+            }
         }
-        buf.extend_from_slice(&chunk);
-    }
-    let bytes = bytes::Bytes::from(buf);
+        Err(err) => {
+            tracing::warn!(error = %err, "Failed streaming upstream image body");
+            Err(std::io::Error::other(
+                "Failed to stream artwork from Jellyfin",
+            ))
+        }
+    });
 
-    let mut response = (StatusCode::OK, bytes).into_response();
-    response
-        .headers_mut()
-        .insert(header::CONTENT_TYPE, HeaderValue::from_static(safe_mime));
-    response.headers_mut().insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("private, max-age=300"),
-    );
-    Ok(response)
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, HeaderValue::from_static(safe_mime))
+        .header(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, max-age=300"),
+        );
+    if let Some(len) = content_length {
+        builder = builder.header(header::CONTENT_LENGTH, len);
+    }
+    builder
+        .body(Body::from_stream(capped))
+        .map_err(|e| ApiError::Internal(format!("Failed to build image stream response: {e}")))
 }
 
 fn map_jf_item(

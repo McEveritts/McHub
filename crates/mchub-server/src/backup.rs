@@ -89,6 +89,32 @@ pub fn list_backups(config: &Config) -> ApiResult<BackupStatusResponse> {
     })
 }
 
+/// Computes how long to wait before the next scheduled SQLite backup based on the newest
+/// existing backup file's mtime. Returns `Duration::ZERO` when no backup exists or when the
+/// newest backup is already older than `backup_interval_hours`.
+pub fn next_backup_delay(config: &Config) -> std::time::Duration {
+    let interval_secs = config.backup_interval_hours.saturating_mul(3600).max(60);
+    let Ok(list) = list_backups(config) else {
+        return std::time::Duration::ZERO;
+    };
+    let Some(newest) = list.backups.first() else {
+        return std::time::Duration::ZERO;
+    };
+    let Ok(dt) = DateTime::parse_from_rfc3339(&newest.created_at) else {
+        return std::time::Duration::ZERO;
+    };
+    let elapsed_secs = (Utc::now() - dt.with_timezone(&Utc)).num_seconds();
+    if elapsed_secs < 0 {
+        return std::time::Duration::from_secs(interval_secs);
+    }
+    let elapsed = elapsed_secs as u64;
+    if elapsed >= interval_secs {
+        std::time::Duration::ZERO
+    } else {
+        std::time::Duration::from_secs(interval_secs - elapsed)
+    }
+}
+
 pub fn rotate_backups(dir: &Path, retain_count: usize) {
     let keep = retain_count.max(1);
     let files = scan_backup_files(dir);

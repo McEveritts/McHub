@@ -130,9 +130,16 @@ async fn list_issues(
         offset,
     };
 
-    let counts = state.db.issue_counts()?;
-    let (issues, total_matching, has_more) =
-        state.db.list_issues(&filter, &auth.session.user.id)?;
+    let db = state.db.clone();
+    let uid = auth.session.user.id.clone();
+    let (counts, issues, total_matching, has_more) =
+        tokio::task::spawn_blocking(move || -> ApiResult<_> {
+            let counts = db.issue_counts()?;
+            let (issues, total_matching, has_more) = db.list_issues(&filter, &uid)?;
+            Ok((counts, issues, total_matching, has_more))
+        })
+        .await
+        .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
 
     Ok(Json(IssueListResponse {
         counts,
@@ -257,11 +264,17 @@ async fn create_issue(
     });
 
     let alert = if issue.severity == IssueSeverity::Outage {
-        AlertEvent::OutageIssue(issue.clone())
+        if state.db.claim_outage_alert(&issue.id)? {
+            Some(AlertEvent::OutageIssue(issue.clone()))
+        } else {
+            None
+        }
     } else {
-        AlertEvent::NewIssue(issue.clone())
+        Some(AlertEvent::NewIssue(issue.clone()))
     };
-    webhooks::spawn_dispatch(Arc::clone(&state), alert);
+    if let Some(alert) = alert {
+        webhooks::spawn_dispatch(Arc::clone(&state), alert);
+    }
 
     Ok((StatusCode::CREATED, Json(issue)))
 }
@@ -325,19 +338,25 @@ async fn get_issue(
     auth: AuthUser,
     Path(id): Path<String>,
 ) -> ApiResult<Json<IssueDetailResponse>> {
-    let issue = state
-        .db
-        .get_issue(&id, &auth.session.user.id)?
-        .ok_or_else(|| ApiError::NotFound("Issue not found.".to_string()))?;
-
-    let comments = state.db.list_issue_comments(&id)?;
     let is_admin = auth.session.user.is_admin;
-
-    let playback_snapshot = if is_admin && issue.has_playback_snapshot {
-        state.db.get_issue_playback_snapshot(&id)?
-    } else {
-        None
-    };
+    let db = state.db.clone();
+    let uid = auth.session.user.id.clone();
+    let id_c = id.clone();
+    let (issue, comments, playback_snapshot) =
+        tokio::task::spawn_blocking(move || -> ApiResult<_> {
+            let issue = db
+                .get_issue(&id_c, &uid)?
+                .ok_or_else(|| ApiError::NotFound("Issue not found.".to_string()))?;
+            let comments = db.list_issue_comments(&id_c)?;
+            let playback_snapshot = if is_admin && issue.has_playback_snapshot {
+                db.get_issue_playback_snapshot(&id_c)?
+            } else {
+                None
+            };
+            Ok((issue, comments, playback_snapshot))
+        })
+        .await
+        .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
 
     let jellyfin_admin_url = if is_admin {
         issue
@@ -396,10 +415,20 @@ async fn update_issue(
             ));
         }
         if let Some(new_sev) = req.severity {
-            if new_sev != existing.severity && existing.status != IssueStatus::Open {
-                return Err(ApiError::Forbidden(
-                    "Severity can only be changed while the issue is open.".to_string(),
-                ));
+            if new_sev != existing.severity {
+                if existing.status != IssueStatus::Open {
+                    return Err(ApiError::Forbidden(
+                        "Severity can only be changed while the issue is open.".to_string(),
+                    ));
+                }
+                if let Err(wait_secs) = state
+                    .issue_severity_limiter
+                    .check_and_record(&auth.session.user.id)
+                {
+                    return Err(ApiError::TooManyRequests(format!(
+                        "Too many severity changes — please wait {wait_secs}s before updating severity again."
+                    )));
+                }
             }
         }
         if let Some(new_status) = req.status {
@@ -514,7 +543,10 @@ async fn update_issue(
         );
     }
 
-    if updated.severity == IssueSeverity::Outage && existing.severity != IssueSeverity::Outage {
+    if updated.severity == IssueSeverity::Outage
+        && existing.severity != IssueSeverity::Outage
+        && state.db.claim_outage_alert(&updated.id)?
+    {
         webhooks::spawn_dispatch(Arc::clone(&state), AlertEvent::OutageIssue(updated.clone()));
     }
 
@@ -560,11 +592,22 @@ async fn delete_issue(
         ));
     }
 
-    let Some(old_screenshot) = state.db.delete_issue_returning_screenshot(&id)? else {
+    let db = state.db.clone();
+    let cfg = state.config.clone();
+    let id_c = id.clone();
+    let deleted = tokio::task::spawn_blocking(move || -> ApiResult<bool> {
+        let Some(old_screenshot) = db.delete_issue_returning_screenshot(&id_c)? else {
+            return Ok(false);
+        };
+        if let Some(ref rel_path) = old_screenshot {
+            attachments::delete_issue_screenshot_file(&cfg, rel_path);
+        }
+        Ok(true)
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
+    if !deleted {
         return Err(ApiError::NotFound("Issue not found.".to_string()));
-    };
-    if let Some(ref rel_path) = old_screenshot {
-        attachments::delete_issue_screenshot_file(&state.config, rel_path);
     }
 
     if auth.session.user.is_admin {
@@ -594,29 +637,32 @@ async fn vote_issue(
 ) -> ApiResult<Json<VoteResponse>> {
     auth::verify_csrf_origin(&state.config, &headers)?;
 
-    state
+    let target_id = state
         .db
-        .get_issue(&id, &auth.session.user.id)?
+        .resolve_canonical_issue_id(&id)?
         .ok_or_else(|| ApiError::NotFound("Issue not found.".to_string()))?;
 
-    let vote = state.db.toggle_issue_vote(&id, &auth.session.user.id)?;
+    let vote = state
+        .db
+        .toggle_issue_vote(&target_id, &auth.session.user.id)?;
     state.chat.broadcast(WsServerEvent::IssueVoted {
-        issue_id: id.clone(),
+        issue_id: target_id.clone(),
         vote_count: vote.vote_count,
         actor_id: auth.session.user.id.clone(),
         actor_voted: vote.viewer_voted,
         counts: state.db.issue_counts()?,
     });
     let threshold = state.config.alert_vote_threshold;
+    let has_channels = !state.config.configured_alert_channels().is_empty();
     if vote.viewer_voted
         && vote.vote_count >= threshold
-        && state.db.claim_vote_threshold_alert(&id, threshold)?
+        && state
+            .db
+            .claim_vote_threshold_alert(&target_id, threshold, has_channels)?
+        && has_channels
     {
-        if let Ok(Some(issue)) = state.db.get_issue(&id, &auth.session.user.id) {
-            webhooks::spawn_dispatch(
-                Arc::clone(&state),
-                AlertEvent::VoteThreshold { issue, threshold },
-            );
+        if let Ok(Some(issue)) = state.db.get_issue(&target_id, &auth.session.user.id) {
+            webhooks::spawn_vote_threshold_dispatch(Arc::clone(&state), issue, threshold);
         }
     }
     Ok(Json(vote))
@@ -636,10 +682,25 @@ pub async fn upload_screenshot(
         .get_issue(&id, &auth.session.user.id)?
         .ok_or_else(|| ApiError::NotFound("Issue not found.".to_string()))?;
 
-    if !auth.session.user.is_admin && existing.reporter.id != auth.session.user.id {
-        return Err(ApiError::Forbidden(
-            "Only the reporter or an administrator can attach a screenshot.".to_string(),
-        ));
+    if !auth.session.user.is_admin {
+        if existing.reporter.id != auth.session.user.id {
+            return Err(ApiError::Forbidden(
+                "Only the reporter or an administrator can attach a screenshot.".to_string(),
+            ));
+        }
+        if existing.status != IssueStatus::Open {
+            return Err(ApiError::Forbidden(
+                "Screenshots can only be updated while the issue is open.".to_string(),
+            ));
+        }
+        if let Err(wait_secs) = state
+            .screenshot_limiter
+            .check_and_record(&auth.session.user.id)
+        {
+            return Err(ApiError::TooManyRequests(format!(
+                "Too many screenshot uploads — please wait {wait_secs}s before uploading another."
+            )));
+        }
     }
 
     if body.len() > MAX_SCREENSHOT_BYTES {
@@ -649,40 +710,54 @@ pub async fn upload_screenshot(
         )));
     }
 
-    let sanitized = attachments::sanitize_screenshot(&body)?;
-    let stored_name = attachments::save_issue_screenshot(&state.config, &id, &sanitized)?;
-    let previous = match state.db.set_issue_screenshot(
-        &id,
-        &stored_name,
-        sanitized.content_type,
-        sanitized.bytes.len() as i64,
-    ) {
-        Ok(prev) => prev,
-        Err(err) => {
-            attachments::delete_issue_screenshot_file(&state.config, &stored_name);
-            return Err(err);
-        }
-    };
-    if let Some(ref old_name) = previous {
-        if old_name != &stored_name {
-            attachments::delete_issue_screenshot_file(&state.config, old_name);
-        }
-    }
-
-    let issue = state
-        .db
-        .get_issue(&id, &auth.session.user.id)?
-        .ok_or_else(|| ApiError::NotFound("Issue not found.".to_string()))?;
+    let db = state.db.clone();
+    let cfg = state.config.clone();
+    let uid = auth.session.user.id.clone();
+    let id_c = id.clone();
+    let (issue, counts, content_type, byte_len) =
+        tokio::task::spawn_blocking(move || -> ApiResult<_> {
+            let sanitized = attachments::sanitize_screenshot(&body)?;
+            let stored_name = attachments::save_issue_screenshot(&cfg, &id_c, &sanitized)?;
+            let previous = match db.set_issue_screenshot(
+                &id_c,
+                &stored_name,
+                sanitized.content_type,
+                sanitized.bytes.len() as i64,
+            ) {
+                Ok(prev) => prev,
+                Err(err) => {
+                    attachments::delete_issue_screenshot_file(&cfg, &stored_name);
+                    return Err(err);
+                }
+            };
+            if let Some(ref old_name) = previous {
+                if old_name != &stored_name {
+                    attachments::delete_issue_screenshot_file(&cfg, old_name);
+                }
+            }
+            let issue = db
+                .get_issue(&id_c, &uid)?
+                .ok_or_else(|| ApiError::NotFound("Issue not found.".to_string()))?;
+            let counts = db.issue_counts()?;
+            Ok((
+                issue,
+                counts,
+                sanitized.content_type.to_string(),
+                sanitized.bytes.len(),
+            ))
+        })
+        .await
+        .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
 
     state.chat.broadcast(WsServerEvent::IssueUpdated {
         issue: issue.clone(),
-        counts: state.db.issue_counts()?,
+        counts,
     });
 
     Ok(Json(ScreenshotUploadResponse {
         issue,
-        content_type: sanitized.content_type.to_string(),
-        bytes: sanitized.bytes.len(),
+        content_type,
+        bytes: byte_len,
     }))
 }
 
@@ -691,13 +766,20 @@ pub async fn get_screenshot(
     _auth: AuthUser,
     Path(id): Path<String>,
 ) -> ApiResult<Response> {
-    let Some((stored_name, mime, _bytes)) = state.db.get_issue_screenshot_meta(&id)? else {
-        return Err(ApiError::NotFound(
-            "No screenshot attached to this issue.".into(),
-        ));
-    };
+    let db = state.db.clone();
+    let cfg = state.config.clone();
+    let (mime, data) = tokio::task::spawn_blocking(move || -> ApiResult<_> {
+        let Some((stored_name, mime, _bytes)) = db.get_issue_screenshot_meta(&id)? else {
+            return Err(ApiError::NotFound(
+                "No screenshot attached to this issue.".into(),
+            ));
+        };
+        let data = attachments::read_issue_screenshot(&cfg, &stored_name)?;
+        Ok((mime, data))
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
 
-    let data = attachments::read_issue_screenshot(&state.config, &stored_name)?;
     let mime_val = HeaderValue::from_str(&mime)
         .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
 
@@ -736,30 +818,51 @@ pub async fn delete_screenshot(
         .db
         .get_issue(&id, &auth.session.user.id)?
         .ok_or_else(|| ApiError::NotFound("Issue not found.".to_string()))?;
-    if !auth.session.user.is_admin && existing.reporter.id != auth.session.user.id {
-        return Err(ApiError::Forbidden(
-            "You do not have permission to remove this screenshot.".to_string(),
-        ));
+    if !auth.session.user.is_admin {
+        if existing.reporter.id != auth.session.user.id {
+            return Err(ApiError::Forbidden(
+                "You do not have permission to remove this screenshot.".to_string(),
+            ));
+        }
+        if existing.status != IssueStatus::Open {
+            return Err(ApiError::Forbidden(
+                "Screenshots can only be removed while the issue is open.".to_string(),
+            ));
+        }
     }
 
-    if let Some(old_name) = state.db.clear_issue_screenshot(&id)? {
-        attachments::delete_issue_screenshot_file(&state.config, &old_name);
-        if auth.session.user.is_admin {
-            let _ = state.db.record_audit(
-                Some(&auth.session.user),
-                "screenshot_deleted",
-                "issue",
-                &id,
-                &format!("Removed screenshot from [{}]", existing.summary),
-                None,
-            );
+    let db = state.db.clone();
+    let cfg = state.config.clone();
+    let user = auth.session.user.clone();
+    let summary = existing.summary.clone();
+    let id_c = id.clone();
+    let updated = tokio::task::spawn_blocking(move || -> ApiResult<_> {
+        if let Some(old_name) = db.clear_issue_screenshot(&id_c)? {
+            attachments::delete_issue_screenshot_file(&cfg, &old_name);
+            if user.is_admin {
+                let _ = db.record_audit(
+                    Some(&user),
+                    "screenshot_deleted",
+                    "issue",
+                    &id_c,
+                    &format!("Removed screenshot from [{summary}]"),
+                    None,
+                );
+            }
+            if let Some(issue) = db.get_issue(&id_c, &user.id)? {
+                let counts = db.issue_counts()?;
+                return Ok(Some((issue, counts)));
+            }
         }
-        if let Some(issue) = state.db.get_issue(&id, &auth.session.user.id)? {
-            state.chat.broadcast(WsServerEvent::IssueUpdated {
-                issue,
-                counts: state.db.issue_counts()?,
-            });
-        }
+        Ok(None)
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
+
+    if let Some((issue, counts)) = updated {
+        state
+            .chat
+            .broadcast(WsServerEvent::IssueUpdated { issue, counts });
     }
 
     Ok(Json(serde_json::json!({ "ok": true })))
@@ -828,17 +931,17 @@ async fn merge_issue(
     );
 
     let threshold = state.config.alert_vote_threshold;
+    let has_channels = !state.config.configured_alert_channels().is_empty();
     if merged.target.vote_count >= threshold
         && state
             .db
-            .claim_vote_threshold_alert(&merged.target.id, threshold)?
+            .claim_vote_threshold_alert(&merged.target.id, threshold, has_channels)?
+        && has_channels
     {
-        webhooks::spawn_dispatch(
+        webhooks::spawn_vote_threshold_dispatch(
             Arc::clone(&state),
-            AlertEvent::VoteThreshold {
-                issue: merged.target.clone(),
-                threshold,
-            },
+            merged.target.clone(),
+            threshold,
         );
     }
 
