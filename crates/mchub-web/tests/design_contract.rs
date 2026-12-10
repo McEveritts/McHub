@@ -380,12 +380,33 @@ fn css_forbids_layout_antipatterns() {
             }
 
             if p == "font-size" {
+                // Root font size is 15px (`html { font-size: var(--af-ts-base); }`),
+                // so any `rem`/`em` value below 0.8 computes below the 12px floor.
+                const ROOT_FONT_PX: f32 = 15.0;
                 let clean = v.trim_end_matches("!important").trim();
                 if let Some(num_str) = clean.strip_suffix("px") {
                     if let Ok(px) = num_str.trim().parse::<f32>() {
                         assert!(
                             px >= 12.0,
                             "forbidden sub-12px `font-size: {val}` in `{}`",
+                            rule.selector
+                        );
+                    }
+                } else if let Some(num_str) = clean.strip_suffix("rem") {
+                    if let Ok(rem) = num_str.trim().parse::<f32>() {
+                        let px = rem * ROOT_FONT_PX;
+                        assert!(
+                            px >= 12.0,
+                            "forbidden sub-12px `font-size: {val}` ({px:.2}px at {ROOT_FONT_PX}px root) in `{}`",
+                            rule.selector
+                        );
+                    }
+                } else if let Some(num_str) = clean.strip_suffix("em") {
+                    if let Ok(em) = num_str.trim().parse::<f32>() {
+                        let px = em * ROOT_FONT_PX;
+                        assert!(
+                            px >= 12.0,
+                            "forbidden sub-12px `font-size: {val}` ({px:.2}px at {ROOT_FONT_PX}px root) in `{}`",
                             rule.selector
                         );
                     }

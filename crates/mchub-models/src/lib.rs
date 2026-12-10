@@ -632,7 +632,7 @@ impl Default for UserWorkspaceState {
             issues_mine_only: false,
             issues_search_query: String::new(),
             issues_detail_id: None,
-            follow_live_devices: true,
+            follow_live_devices: false,
             updated_at: String::new(),
         }
     }

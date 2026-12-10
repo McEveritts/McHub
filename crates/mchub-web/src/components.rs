@@ -20,6 +20,7 @@ pub fn Chip(
     #[prop(optional, into)] tone: String,
     #[prop(optional)] small: bool,
     #[prop(optional)] xs: bool,
+    #[prop(optional, into)] class: String,
     children: Children,
 ) -> impl IntoView {
     let mut cls = String::from("af-v2-chip");
@@ -28,6 +29,10 @@ pub fn Chip(
     }
     if xs {
         cls.push_str(" af-v2-chip--xs");
+    }
+    if !class.is_empty() {
+        cls.push(' ');
+        cls.push_str(&class);
     }
     let tone_attr = (!tone.is_empty()).then_some(tone);
     view! {
@@ -282,8 +287,9 @@ pub fn PosterThumb(
 
 /// Bare instance host (`hub.example.com`) derived from the configured public URL,
 /// falling back to the browser location while config is still loading.
-/// Local loopback addresses (`127.0.0.1`, `localhost`) are replaced with `"Family Media Hub"`.
-pub fn instance_host_label(public_url: Option<&str>) -> String {
+/// Returns `(label, is_hostname)` so prose fallbacks (`"Family Media Hub"`) use
+/// UI sans-serif instead of monospace.
+pub fn instance_host_info(public_url: Option<&str>) -> (String, bool) {
     let from_cfg = public_url
         .map(|raw| {
             let trimmed = raw.trim();
@@ -311,11 +317,16 @@ pub fn instance_host_label(public_url: Option<&str>) -> String {
                 || lower.starts_with("0.0.0.0")
                 || lower.starts_with("[::1]")
             {
-                "Family Media Hub".to_string()
+                ("Family Media Hub".to_string(), false)
             } else {
-                h
+                (h, true)
             }
         }
-        None => "Family Media Hub".to_string(),
+        None => ("Family Media Hub".to_string(), false),
     }
+}
+
+/// Bare instance host label string helper.
+pub fn instance_host_label(public_url: Option<&str>) -> String {
+    instance_host_info(public_url).0
 }

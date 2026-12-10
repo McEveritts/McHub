@@ -541,7 +541,7 @@ pub fn AnnouncementModal() -> impl IntoView {
 #[component]
 pub fn NotificationBell() -> impl IntoView {
     let ctx = crate::app();
-    let open = RwSignal::new(false);
+    let open = ctx.notif_popover_open;
 
     let keydown_handle = window_event_listener(leptos::ev::keydown, move |ev| {
         if ev.key() == "Escape" && open.try_get_untracked().unwrap_or(false) {
@@ -706,8 +706,17 @@ pub fn NotificationBell() -> impl IntoView {
 }
 
 #[component]
-pub fn AnnouncementBanner() -> impl IntoView {
+pub fn AnnouncementBanner(
+    #[prop(optional)] pinned_only: bool,
+    #[prop(optional)] inline_only: bool,
+) -> impl IntoView {
     let ctx = crate::app();
+    let expanded = RwSignal::new(false);
+    let last_ann_id = RwSignal::new(String::new());
+    let is_admin = Memo::new(move |_| {
+        ctx.session
+            .with(|s| s.as_ref().is_some_and(|x| x.user.is_admin))
+    });
 
     let dismiss = move |id: String| {
         ctx.announcements.update(|list| {
@@ -715,7 +724,27 @@ pub fn AnnouncementBanner() -> impl IntoView {
                 a.dismissed = true;
             }
         });
+
+        let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancelled_for_undo = std::sync::Arc::clone(&cancelled);
+        let id_for_undo = id.clone();
+        let undo_cb = Callback::new(move |_| {
+            cancelled_for_undo.store(true, std::sync::atomic::Ordering::SeqCst);
+            ctx.announcements.update(|list| {
+                if let Some(a) = list.iter_mut().find(|a| a.id == id_for_undo) {
+                    a.dismissed = false;
+                }
+            });
+            ctx.toast.set(None);
+        });
+
+        ctx.show_toast_with_action("accent", "Announcement hidden.", "Undo", undo_cb, 5_000);
+
         spawn_local(async move {
+            gloo_timers::future::TimeoutFuture::new(5_050).await;
+            if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
             let url = format!("/api/hub/announcements/{id}/dismiss");
             let _ = api_post_empty::<serde_json::Value>(&url).await;
         });
@@ -723,41 +752,89 @@ pub fn AnnouncementBanner() -> impl IntoView {
 
     view! {
         {move || {
+            let route_full_bleed = ctx.route.get().is_full_bleed();
             let visible = ctx
                 .announcements
                 .get()
                 .into_iter()
                 .find(|a| a.active && !a.dismissed);
 
-            visible.map(|ann| {
+            visible.and_then(|ann| {
+                let is_critical = ann.tone == AnnouncementTone::Bad;
+                let should_pin = is_critical || route_full_bleed;
+                if pinned_only && !should_pin {
+                    return None;
+                }
+                if inline_only && should_pin {
+                    return None;
+                }
+                if last_ann_id.get_untracked() != ann.id {
+                    last_ann_id.set(ann.id.clone());
+                    expanded.set(false);
+                }
+
                 let id = ann.id.clone();
                 let tone = ann.tone.css_tone().to_string();
                 let icon = announcement_icon(ann.tone);
-                let is_admin = ctx.session.get().is_some_and(|s| s.user.is_admin);
-                view! {
-                    <div class="mh-announce-bar" data-tone=tone role="status">
+                let has_body = !ann.body.is_empty();
+                let body_text = ann.body.clone();
+                let title_text = ann.title.clone();
+
+                Some(view! {
+                    <div
+                        class=move || {
+                            if expanded.get() {
+                                "mh-announce-bar mh-announce-bar--expanded"
+                            } else {
+                                "mh-announce-bar"
+                            }
+                        }
+                        data-tone=tone
+                        role="status"
+                    >
                         <span class="mh-announce-icon">
                             <Icon name=icon class="af-icon--sm" />
                         </span>
-                        <div class="mh-announce-copy">
-                            <strong class="mh-announce-title">{ann.title}</strong>
-                            {(!ann.body.is_empty()).then(|| view! {
-                                <span class="mh-announce-body">{ann.body}</span>
-                            })}
-                        </div>
-                        <div class="mh-announce-actions">
-                            {is_admin.then(|| {
-                                view! {
-                                    <button
-                                        type="button"
-                                        class="af-v2-btn af-v2-btn--xs"
-                                        data-variant="ghost"
-                                        on:click=move |_| ctx.announcement_modal_open.set(true)
-                                    >
-                                        "Manage"
-                                    </button>
+                        <button
+                            type="button"
+                            class="mh-announce-toggle"
+                            aria-expanded=move || expanded.get().to_string()
+                            on:click=move |_| expanded.update(|v| *v = !*v)
+                        >
+                            <span class=move || {
+                                if expanded.get() {
+                                    "mh-announce-copy mh-announce-copy--expanded"
+                                } else {
+                                    "mh-announce-copy"
                                 }
+                            }>
+                                <strong class="mh-announce-title">{title_text}</strong>
+                                {has_body.then(|| view! {
+                                    " "
+                                    <span class="mh-announce-body">{body_text}</span>
+                                })}
+                            </span>
+                            {has_body.then(|| view! {
+                                <span class="mh-announce-more" aria-hidden="true">
+                                    {move || if expanded.get() { "Less" } else { "More" }}
+                                </span>
                             })}
+                        </button>
+                        <div class="mh-announce-actions">
+                            {move || {
+                                is_admin.get().then(|| {
+                                    view! {
+                                        <button
+                                            type="button"
+                                            class="af-v2-btn af-v2-btn--xs"
+                                            data-variant="ghost"
+                                            on:click=move |_| ctx.announcement_modal_open.set(true)
+                                        >
+                                            "Manage"
+                                        </button>
+                                    }
+                                })
+                            }}
                             <button
                                 type="button"
                                 class="af-v2-icon-btn af-v2-icon-btn--sm"
@@ -770,7 +847,7 @@ pub fn AnnouncementBanner() -> impl IntoView {
                             </button>
                         </div>
                     </div>
-                }
+                })
             })
         }}
     }

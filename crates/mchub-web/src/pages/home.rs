@@ -12,6 +12,37 @@ use crate::api::{
 };
 use crate::components::{Callout, Chip, Dot, EmptyState, KpiTile, PosterThumb};
 use crate::icons::{Icon, IconName};
+use crate::{read_storage, save_storage};
+
+fn time_of_day_greeting() -> &'static str {
+    let hour = js_sys::Date::new_0().get_hours();
+    if hour < 12 {
+        "Good morning"
+    } else if hour < 17 {
+        "Good afternoon"
+    } else {
+        "Good evening"
+    }
+}
+
+fn first_name_token(full: &str) -> String {
+    full.split_whitespace()
+        .next()
+        .map(str::to_string)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "there".to_string())
+}
+
+fn scroll_rail_by(rail_id: &str, direction: f64) {
+    let Some(el) = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.get_element_by_id(rail_id))
+    else {
+        return;
+    };
+    let step = ((f64::from(el.client_width()) * 0.8).max(240.0) * direction).round() as i32;
+    el.set_scroll_left(el.scroll_left().saturating_add(step));
+}
 
 fn format_item_meta(item: &MediaItem) -> String {
     if let Some(sub) = item.subtitle.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -104,7 +135,7 @@ fn draft_continuity_target(draft: &SyncedDraft) -> Option<(String, String)> {
 
 /// Clear, labeled card actions so every viewer immediately knows what each button does.
 #[component]
-fn CardActions(item: MediaItem) -> impl IntoView {
+fn CardActions(item: MediaItem, #[prop(optional)] show_watch: bool) -> impl IntoView {
     let ctx = crate::app();
     let jf_url = item.jellyfin_url.clone();
     let item_for_discuss = item.clone();
@@ -116,8 +147,8 @@ fn CardActions(item: MediaItem) -> impl IntoView {
 
     view! {
         <div class="mh-media-actions">
-            {jf_url.map(|url| {
-                view! {
+            {show_watch.then(|| match jf_url {
+                Some(url) => view! {
                     <a
                         class="mh-card-action mh-card-action--label"
                         href=url
@@ -130,6 +161,25 @@ fn CardActions(item: MediaItem) -> impl IntoView {
                         <span>"Watch"</span>
                     </a>
                 }
+                .into_any(),
+                None => view! {
+                    <button
+                        type="button"
+                        class="mh-card-action mh-card-action--label"
+                        aria-label=watch_aria.clone()
+                        title="Watch now"
+                        on:click=move |_| {
+                            ctx.show_toast(
+                                "accent",
+                                "Demo mode — connect a media server to launch playback.",
+                            );
+                        }
+                    >
+                        <Icon name=IconName::Play class="af-icon--sm" />
+                        <span>"Watch"</span>
+                    </button>
+                }
+                .into_any(),
             })}
             <button
                 type="button"
@@ -157,41 +207,53 @@ fn CardActions(item: MediaItem) -> impl IntoView {
 
 #[component]
 fn MediaCard(item: MediaItem, #[prop(optional)] wide: bool) -> impl IntoView {
+    let ctx = crate::app();
     let meta = format_item_meta(&item);
     let pct = item.played_percentage.map(|p| p.clamp(0.0, 100.0));
     let rating = item.community_rating.filter(|r| *r > 0.0);
     let title = item.title.clone();
     let title_attr = title.clone();
+    let watch_aria = format!("Watch {title}");
+    let jf_url = item.jellyfin_url.clone();
 
-    // Wide (continue watching) cards always show progress; poster cards reveal
-    // the community rating on hover / focus only.
-    let overlay = match (wide, pct, rating) {
-        (true, Some(p), _) => Some(
-            view! {
-                <span class="mh-poster-tag">{format!("{p:.0}%")}</span>
-                <span
-                    class="mh-poster-progress"
-                    role="progressbar"
-                    aria-label="Watched"
-                    aria-valuemin="0"
-                    aria-valuemax="100"
-                    aria-valuenow=format!("{p:.0}")
-                >
-                    <span class="mh-poster-progress-fill" style:width=format!("{p:.1}%")></span>
-                </span>
-            }
-            .into_any(),
-        ),
-        (false, _, Some(r)) => Some(
-            view! {
-                <span class="mh-poster-tag mh-poster-tag--hover">
-                    <Icon name=IconName::Star class="af-icon--sm" />
-                    {format!("{r:.1}")}
-                </span>
-            }
-            .into_any(),
-        ),
-        _ => None,
+    let play_cls = if wide {
+        "mh-poster-play mh-poster-play--always"
+    } else {
+        "mh-poster-play"
+    };
+
+    let overlay = view! {
+        <>
+            <span class=play_cls aria-hidden="true">
+                <Icon name=IconName::Play class="af-icon--sm" />
+            </span>
+            {match (wide, pct, rating) {
+                (true, Some(p), _) => view! {
+                    <>
+                        <span class="mh-poster-tag">{format!("{p:.0}%")}</span>
+                        <span
+                            class="mh-poster-progress"
+                            role="progressbar"
+                            aria-label="Watched"
+                            aria-valuemin="0"
+                            aria-valuemax="100"
+                            aria-valuenow=format!("{p:.0}")
+                        >
+                            <span class="mh-poster-progress-fill" style:width=format!("{p:.1}%")></span>
+                        </span>
+                    </>
+                }
+                .into_any(),
+                (false, _, Some(r)) => view! {
+                    <span class="mh-poster-tag">
+                        <Icon name=IconName::Star class="af-icon--sm" />
+                        {format!("{r:.1}")}
+                    </span>
+                }
+                .into_any(),
+                _ => ().into_any(),
+            }}
+        </>
     };
 
     let card_cls = if wide {
@@ -200,18 +262,47 @@ fn MediaCard(item: MediaItem, #[prop(optional)] wide: bool) -> impl IntoView {
         "mh-media-card"
     };
 
+    let launch_inner = view! {
+        <PosterThumb item=item.clone() wide=wide>{overlay}</PosterThumb>
+        <div class="mh-media-body">
+            <h3 class="mh-media-title" title=title_attr>{title}</h3>
+            <p class="mh-media-meta">{meta}</p>
+        </div>
+    };
+
     view! {
         <article class=card_cls>
-            {match overlay {
-                Some(ov) => view! { <PosterThumb item=item.clone() wide=wide>{ov}</PosterThumb> }
-                    .into_any(),
-                None => view! { <PosterThumb item=item.clone() wide=wide /> }.into_any(),
+            {match jf_url {
+                Some(url) => view! {
+                    <a
+                        class="mh-media-launch"
+                        href=url
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        aria-label=watch_aria
+                    >
+                        {launch_inner}
+                    </a>
+                }
+                .into_any(),
+                None => view! {
+                    <button
+                        type="button"
+                        class="mh-media-launch"
+                        aria-label=watch_aria
+                        on:click=move |_| {
+                            ctx.show_toast(
+                                "accent",
+                                "Demo mode — connect a media server to launch playback.",
+                            );
+                        }
+                    >
+                        {launch_inner}
+                    </button>
+                }
+                .into_any(),
             }}
-            <div class="mh-media-body">
-                <h3 class="mh-media-title" title=title_attr>{title}</h3>
-                <p class="mh-media-meta">{meta}</p>
-            </div>
-            <CardActions item=item />
+            <CardActions item=item show_watch=wide />
         </article>
     }
 }
@@ -281,7 +372,7 @@ fn LiveChannelCard(item: MediaItem) -> impl IntoView {
                     }
                 })}
             </div>
-            <CardActions item=item />
+            <CardActions item=item show_watch=true />
         </article>
     }
 }
@@ -293,6 +384,12 @@ fn UpcomingDropCard(drop_item: UpcomingDrop) -> impl IntoView {
         _ => IconName::Tv,
     };
     let when_label = fmt_upcoming_date(&drop_item.release_date);
+    let is_soon = when_label == "Today" || when_label == "Tomorrow";
+    let when_cls = if is_soon {
+        "mh-upcoming-when mh-upcoming-when--soon"
+    } else {
+        "mh-upcoming-when"
+    };
     let title = drop_item.title.clone();
     let title_attr = title.clone();
     let status_chip = if drop_item.available {
@@ -300,13 +397,13 @@ fn UpcomingDropCard(drop_item: UpcomingDrop) -> impl IntoView {
     } else if drop_item.monitored {
         ("accent", "Auto-adding")
     } else {
-        ("idle", "Coming soon")
+        ("idle", "Scheduled")
     };
 
     view! {
         <article class="af-v2-card mh-upcoming-card">
             <div class="mh-upcoming-head">
-                <span class="mh-upcoming-when">
+                <span class=when_cls>
                     <Icon name=icon class="af-icon--sm" />
                     <span>{when_label}</span>
                 </span>
@@ -318,7 +415,7 @@ fn UpcomingDropCard(drop_item: UpcomingDrop) -> impl IntoView {
     }
 }
 
-/// Poster-shaped skeleton shelf used while the library loads.
+/// Composite bordered media-card skeleton shelf used while the library loads.
 #[component]
 fn ShelfSkeleton(#[prop(optional)] wide: bool, count: usize) -> impl IntoView {
     let grid = if wide {
@@ -326,46 +423,121 @@ fn ShelfSkeleton(#[prop(optional)] wide: bool, count: usize) -> impl IntoView {
     } else {
         "mh-media-grid"
     };
-    let shape = if wide {
-        "af-v2-skeleton mh-skeleton-card mh-skeleton-card--wide"
+    let poster_cls = if wide {
+        "af-v2-skeleton mh-skeleton-poster mh-skeleton-poster--wide"
     } else {
-        "af-v2-skeleton mh-skeleton-card"
+        "af-v2-skeleton mh-skeleton-poster"
     };
     view! {
         <div class=grid aria-hidden="true">
-            {(0..count).map(|_| view! { <div class=shape></div> }).collect_view()}
+            {(0..count)
+                .map(|_| {
+                    view! {
+                        <div class="mh-media-card mh-skeleton-shell">
+                            <div class=poster_cls></div>
+                            <div class="mh-skeleton-body">
+                                <span class="af-v2-skeleton mh-skeleton-bar mh-skeleton-bar--title"></span>
+                                <span class="af-v2-skeleton mh-skeleton-bar mh-skeleton-bar--meta"></span>
+                            </div>
+                            <div class="mh-skeleton-foot">
+                                <span class="af-v2-skeleton mh-skeleton-pill"></span>
+                                <span class="af-v2-skeleton mh-skeleton-pill"></span>
+                            </div>
+                        </div>
+                    }
+                })
+                .collect_view()}
         </div>
     }
 }
 
-/// Section heading with an inline quiet tabular count and optional link action.
+/// Live TV card skeleton strip used during initial Home load.
+#[component]
+fn LiveSkeleton(count: usize) -> impl IntoView {
+    view! {
+        <div class="mh-live-grid" aria-hidden="true">
+            {(0..count)
+                .map(|_| {
+                    view! {
+                        <div class="mh-live-card mh-skeleton-shell">
+                            <div class="mh-skeleton-body">
+                                <span class="af-v2-skeleton mh-skeleton-bar mh-skeleton-bar--meta"></span>
+                                <span class="af-v2-skeleton mh-skeleton-bar mh-skeleton-bar--title"></span>
+                                <span class="af-v2-skeleton mh-skeleton-bar mh-skeleton-bar--meta"></span>
+                            </div>
+                            <div class="mh-skeleton-foot">
+                                <span class="af-v2-skeleton mh-skeleton-pill"></span>
+                                <span class="af-v2-skeleton mh-skeleton-pill"></span>
+                            </div>
+                        </div>
+                    }
+                })
+                .collect_view()}
+        </div>
+    }
+}
+
+/// Section heading with an inline quiet tabular count, optional rail arrows, and optional link action.
 #[component]
 fn ShelfHead(
     #[prop(into)] title: String,
-    count: usize,
+    #[prop(optional)] count: Option<usize>,
+    #[prop(optional, into)] meta: String,
+    #[prop(optional)] rail_id: Option<&'static str>,
     #[prop(optional, into)] link_label: String,
     #[prop(optional)] link_icon: Option<IconName>,
     #[prop(optional)] on_link: Option<Callback<()>>,
 ) -> impl IntoView {
+    let title_for_prev = title.clone();
+    let title_for_next = title.clone();
     view! {
         <div class="af-v2-section-head">
             <h2 class="af-v2-section-title">
                 {title}
-                <span class="af-v2-section-count">{count}</span>
+                {count.map(|c| view! { <span class="af-v2-section-count">{c}</span> })}
+                {(!meta.is_empty()).then(|| view! { <span class="af-v2-section-meta">{meta}</span> })}
             </h2>
-            {on_link.map(|cb| {
-                view! {
-                    <button
-                        type="button"
-                        class="af-v2-section-link"
-                        on:click=move |_| cb.run(())
-                    >
-                        {link_icon.map(|i| view! { <Icon name=i class="af-icon--sm" /> })}
-                        <span>{link_label.clone()}</span>
-                        <Icon name=IconName::ChevronRight class="af-icon--sm" />
-                    </button>
-                }
-            })}
+            <div class="af-v2-section-actions">
+                {rail_id.map(|rid| {
+                    let prev_aria = format!("Scroll {title_for_prev} left");
+                    let next_aria = format!("Scroll {title_for_next} right");
+                    view! {
+                        <div class="mh-rail-nav">
+                            <button
+                                type="button"
+                                class="af-v2-icon-btn af-v2-icon-btn--sm mh-rail-btn"
+                                data-variant="ghost"
+                                aria-label=prev_aria
+                                on:click=move |_| scroll_rail_by(rid, -1.0)
+                            >
+                                <Icon name=IconName::ChevronLeft class="af-icon--sm" />
+                            </button>
+                            <button
+                                type="button"
+                                class="af-v2-icon-btn af-v2-icon-btn--sm mh-rail-btn"
+                                data-variant="ghost"
+                                aria-label=next_aria
+                                on:click=move |_| scroll_rail_by(rid, 1.0)
+                            >
+                                <Icon name=IconName::ChevronRight class="af-icon--sm" />
+                            </button>
+                        </div>
+                    }
+                })}
+                {on_link.map(|cb| {
+                    view! {
+                        <button
+                            type="button"
+                            class="af-v2-section-link"
+                            on:click=move |_| cb.run(())
+                        >
+                            {link_icon.map(|i| view! { <Icon name=i class="af-icon--sm" /> })}
+                            <span>{link_label.clone()}</span>
+                            <Icon name=IconName::ChevronRight class="af-icon--sm" />
+                        </button>
+                    }
+                })}
+            </div>
         </div>
     }
 }
@@ -379,6 +551,23 @@ pub fn HomePage() -> impl IntoView {
     let loading = RwSignal::new(true);
     let load_error = RwSignal::new(None::<String>);
     let home_seq = RwSignal::new(0u64);
+    let last_refreshed = RwSignal::new(None::<String>);
+
+    // Fine-grained KPI count signals so WS chat/issue updates never rebuild the 5 media shelves (P-03).
+    let total_messages_count = RwSignal::new(0u64);
+    let open_issues_count = RwSignal::new(0u64);
+    let investigating_issues_count = RwSignal::new(0u64);
+    let resolved_issues_count = RwSignal::new(0u64);
+
+    let onboarding_key = ctx
+        .session
+        .with_untracked(|s| {
+            s.as_ref()
+                .map(|sess| format!("mchub_onboarding_dismissed_{}", sess.user.id))
+        })
+        .unwrap_or_else(|| "mchub_onboarding_dismissed".to_string());
+    let onboarding_dismissed = RwSignal::new(read_storage(&onboarding_key).as_deref() == Some("1"));
+    let onboarding_key_store = StoredValue::new(onboarding_key);
 
     let search_query = RwSignal::new(initial_ws.home_search_query.clone());
     let search_kind = RwSignal::new(initial_ws.home_search_kind.clone());
@@ -433,8 +622,17 @@ pub fn HomePage() -> impl IntoView {
                     let active_issues =
                         (data.counts.open_issues + data.counts.investigating_issues) as i64;
                     let _ = ctx.open_issues_count.try_set(active_issues);
+                    let _ = total_messages_count.try_set(data.counts.total_messages);
+                    let _ = open_issues_count.try_set(data.counts.open_issues);
+                    let _ = investigating_issues_count.try_set(data.counts.investigating_issues);
+                    let _ = resolved_issues_count.try_set(data.counts.resolved_issues);
                     let _ = home_data.try_set(Some(data));
                     let _ = loading.try_set(false);
+                    if seq > 1 {
+                        let now = js_sys::Date::new_0();
+                        let stamp = format!("{:02}:{:02}", now.get_hours(), now.get_minutes());
+                        let _ = last_refreshed.try_set(Some(format!("Updated {stamp}")));
+                    }
                 }
                 Err(err) => {
                     let _ = load_error.try_set(Some(err.message));
@@ -546,21 +744,13 @@ pub fn HomePage() -> impl IntoView {
             }
             WsServerEvent::MessageCreated { message } => {
                 if message.parent_id.is_none() {
-                    home_data.try_update(|opt| {
-                        if let Some(d) = opt {
-                            d.counts.total_messages = d.counts.total_messages.saturating_add(1);
-                        }
-                    });
+                    let _ = total_messages_count.try_update(|c| *c = c.saturating_add(1));
                 }
             }
             WsServerEvent::MessageDeleted {
                 parent_id: None, ..
             } => {
-                home_data.try_update(|opt| {
-                    if let Some(d) = opt {
-                        d.counts.total_messages = d.counts.total_messages.saturating_sub(1);
-                    }
-                });
+                let _ = total_messages_count.try_update(|c| *c = c.saturating_sub(1));
             }
             WsServerEvent::IssueCreated { counts, .. }
             | WsServerEvent::IssueUpdated { counts, .. }
@@ -568,13 +758,9 @@ pub fn HomePage() -> impl IntoView {
             | WsServerEvent::IssueMerged { counts, .. } => {
                 let active = (counts.open + counts.investigating).max(0);
                 let _ = ctx.open_issues_count.try_set(active);
-                home_data.try_update(|opt| {
-                    if let Some(d) = opt {
-                        d.counts.open_issues = counts.open.max(0) as u64;
-                        d.counts.investigating_issues = counts.investigating.max(0) as u64;
-                        d.counts.resolved_issues = counts.resolved.max(0) as u64;
-                    }
-                });
+                let _ = open_issues_count.try_set(counts.open.max(0) as u64);
+                let _ = investigating_issues_count.try_set(counts.investigating.max(0) as u64);
+                let _ = resolved_issues_count.try_set(counts.resolved.max(0) as u64);
             }
             _ => {}
         }
@@ -701,12 +887,7 @@ pub fn HomePage() -> impl IntoView {
         }
     });
 
-    let chat_val = Signal::derive(move || {
-        home_data
-            .get()
-            .map(|d| d.counts.total_messages.to_string())
-            .unwrap_or_else(|| "0".to_string())
-    });
+    let chat_val = Signal::derive(move || total_messages_count.get().to_string());
 
     // Prefer live WebSocket presence; fall back to the snapshot while disconnected.
     let chat_meta = Signal::derive(move || {
@@ -718,7 +899,7 @@ pub fn HomePage() -> impl IntoView {
                 .unwrap_or_else(|| ctx.online_users.with(|u| u.len() as u64))
         };
         if online <= 1 {
-            "Tap to join show talk".to_string()
+            "Join the show talk".to_string()
         } else {
             format!("{online} people online")
         }
@@ -727,19 +908,23 @@ pub fn HomePage() -> impl IntoView {
     let chat_tone = Signal::derive(|| "accent".to_string());
 
     let issues_val = Signal::derive(move || {
-        home_data
-            .get()
-            .map(|d| (d.counts.open_issues + d.counts.investigating_issues).to_string())
-            .unwrap_or_else(|| ctx.open_issues_count.get().max(0).to_string())
+        let _ = resolved_issues_count.get();
+        let active = open_issues_count.get() + investigating_issues_count.get();
+        if home_data.with(Option::is_some) {
+            active.to_string()
+        } else {
+            ctx.open_issues_count.get().max(0).to_string()
+        }
     });
 
     let issues_meta = Signal::derive(|| "Report buffering or subtitle issues".to_string());
 
     let issues_tone = Signal::derive(move || {
-        let active = home_data
-            .get()
-            .map(|d| d.counts.open_issues + d.counts.investigating_issues)
-            .unwrap_or_else(|| ctx.open_issues_count.get().max(0) as u64);
+        let active = if home_data.with(Option::is_some) {
+            open_issues_count.get() + investigating_issues_count.get()
+        } else {
+            ctx.open_issues_count.get().max(0) as u64
+        };
         if active > 0 {
             "warn".to_string()
         } else {
@@ -749,7 +934,7 @@ pub fn HomePage() -> impl IntoView {
 
     let kind_filters: [(&'static str, &'static str); 4] = [
         ("", "All"),
-        (MediaKind::Series.as_str(), "TV"),
+        (MediaKind::Series.as_str(), "TV shows"),
         (MediaKind::Movie.as_str(), "Movies"),
         (MediaKind::LiveTv.as_str(), "Live TV"),
     ];
@@ -766,16 +951,53 @@ pub fn HomePage() -> impl IntoView {
         push_search_workspace(String::new(), kind);
     };
 
+    let reset_filter = move || {
+        search_kind.set(String::new());
+        let q = search_query.get_untracked();
+        push_search_workspace(q, String::new());
+    };
+
     view! {
         <section class="af-page mh-home" data-ui="v2">
             <header class="af-v2-page-head">
                 <div class="af-v2-page-head-copy">
                     <h1 class="af-v2-page-title">
-                        {move || format!("Welcome back, {}", display_name())}
+                        {move || format!("{}, {}", time_of_day_greeting(), first_name_token(&display_name()))}
                     </h1>
                     <p class="af-v2-lede">
                         "Pick up your shows, search the library, or ask for something new."
                     </p>
+                    {move || {
+                        home_data.with(|opt| {
+                            opt.as_ref().map(|d| {
+                                let tone = if d.jellyfin_online { "ok" } else { "warn" };
+                                let state = if d.jellyfin_online {
+                                    "Library online"
+                                } else {
+                                    "Library offline"
+                                };
+                                let summary = format!(
+                                    "{state} · {} movies · {} TV shows",
+                                    d.library.movies_count, d.library.series_count
+                                );
+                                view! {
+                                    <div class="mh-hero-status">
+                                        <Dot tone=tone />
+                                        <span>{summary}</span>
+                                        {move || {
+                                            last_refreshed.get().map(|stamp| {
+                                                view! {
+                                                    <span class="mh-hero-updated" aria-live="polite">
+                                                        {format!("· {stamp}")}
+                                                    </span>
+                                                }
+                                            })
+                                        }}
+                                    </div>
+                                }
+                            })
+                        })
+                    }}
                 </div>
                 <div class="af-v2-page-actions">
                     <button
@@ -785,16 +1007,32 @@ pub fn HomePage() -> impl IntoView {
                         disabled=move || loading.get()
                         on:click=move |_| fetch_home()
                     >
-                        <Icon name=IconName::RefreshCw class="af-icon--sm" />
+                        <span class=move || {
+                            if loading.get() {
+                                "mh-icon-spin"
+                            } else {
+                                ""
+                            }
+                        }>
+                            <Icon name=IconName::RefreshCw class="af-icon--sm" />
+                        </span>
                         <span>"Refresh"</span>
                     </button>
                     <button
                         type="button"
-                        class="af-v2-btn-primary"
+                        class="af-v2-btn"
                         on:click=move |_| ctx.navigate("/issues?new=1")
                     >
                         <Icon name=IconName::TriangleAlert class="af-icon--sm" />
                         <span>"Report a problem"</span>
+                    </button>
+                    <button
+                        type="button"
+                        class="af-v2-btn-primary"
+                        on:click=move |_| ctx.navigate("/seerr")
+                    >
+                        <Icon name=IconName::Compass class="af-icon--sm" />
+                        <span>"Request a title"</span>
                     </button>
                 </div>
             </header>
@@ -815,7 +1053,8 @@ pub fn HomePage() -> impl IntoView {
                             <div class="mh-continuity-actions">
                                 <button
                                     type="button"
-                                    class="af-v2-btn-primary af-v2-btn-primary--sm"
+                                    class="af-v2-btn af-v2-btn--sm"
+                                    data-tone="accent"
                                     on:click=move |_| {
                                         ctx.continuity_resume.set(None);
                                         if let Some(dk) = dk_resume.clone() {
@@ -842,6 +1081,130 @@ pub fn HomePage() -> impl IntoView {
                             </div>
                         </div>
                     }
+                })
+            }}
+
+            {move || {
+                if onboarding_dismissed.get() {
+                    return None;
+                }
+                let data = home_data.get()?;
+                if !data.continue_watching.is_empty() {
+                    return None;
+                }
+                let is_admin = ctx.session.with(|s| s.as_ref().is_some_and(|x| x.user.is_admin));
+                let seerr_ready = ctx.session.with(|s| s.as_ref().is_some_and(|x| x.seerr.connected));
+                let has_announcement = ctx.announcements.with(|list| list.iter().any(|a| a.active));
+                let dismiss_onboarding = move |_| {
+                    onboarding_dismissed.set(true);
+                    onboarding_key_store.with_value(|k| save_storage(k, "1"));
+                };
+
+                Some(view! {
+                    <section class="af-v2-panel af-v2-panel--pad mh-onboarding" aria-label="Getting started">
+                        <div class="mh-onboarding-head">
+                            <div class="mh-onboarding-copy">
+                                <h2 class="af-v2-section-title">
+                                    {if is_admin { "Hub readiness checklist" } else { "Welcome to McHub" }}
+                                </h2>
+                                <p class="af-v2-hint">
+                                    {if is_admin {
+                                        "Confirm your connected services so family members can jump right in."
+                                    } else {
+                                        "Three quick ways to get set up on your favorite screens."
+                                    }}
+                                </p>
+                            </div>
+                            <button
+                                type="button"
+                                class="af-v2-btn af-v2-btn--xs"
+                                data-variant="ghost"
+                                on:click=dismiss_onboarding
+                            >
+                                "Dismiss"
+                            </button>
+                        </div>
+                        {if is_admin {
+                            view! {
+                                <div class="mh-onboarding-grid">
+                                    <div class="mh-onboarding-step">
+                                        <Dot tone=if data.jellyfin_online { "ok" } else { "warn" } />
+                                        <span class="mh-onboarding-step-copy">
+                                            <strong>"Media library"</strong>
+                                            <span>{if data.jellyfin_online { "Connected and streaming" } else { "Check server connection" }}</span>
+                                        </span>
+                                    </div>
+                                    <button
+                                        type="button"
+                                        class="mh-onboarding-step mh-onboarding-step--btn"
+                                        on:click=move |_| ctx.navigate("/seerr")
+                                    >
+                                        <Dot tone=if seerr_ready { "ok" } else { "warn" } />
+                                        <span class="mh-onboarding-step-copy">
+                                            <strong>"Requests"</strong>
+                                            <span>{if seerr_ready { "Linked and ready" } else { "Connect Requests tab" }}</span>
+                                        </span>
+                                        <Icon name=IconName::ChevronRight class="af-icon--sm" />
+                                    </button>
+                                    <button
+                                        type="button"
+                                        class="mh-onboarding-step mh-onboarding-step--btn"
+                                        on:click=move |_| ctx.announcement_modal_open.set(true)
+                                    >
+                                        <Dot tone=if has_announcement { "ok" } else { "accent" } />
+                                        <span class="mh-onboarding-step-copy">
+                                            <strong>"Welcome banner"</strong>
+                                            <span>{if has_announcement { "Active announcement published" } else { "Publish a welcome note" }}</span>
+                                        </span>
+                                        <Icon name=IconName::ChevronRight class="af-icon--sm" />
+                                    </button>
+                                </div>
+                            }
+                            .into_any()
+                        } else {
+                            view! {
+                                <div class="mh-onboarding-grid">
+                                    <button
+                                        type="button"
+                                        class="mh-onboarding-step mh-onboarding-step--btn"
+                                        on:click=move |_| ctx.quick_connect_open.set(true)
+                                    >
+                                        <Icon name=IconName::Tv class="af-icon--sm" />
+                                        <span class="mh-onboarding-step-copy">
+                                            <strong>"1. Connect TV"</strong>
+                                            <span>"Sign in on your living room TV with a code"</span>
+                                        </span>
+                                        <Icon name=IconName::ChevronRight class="af-icon--sm" />
+                                    </button>
+                                    <button
+                                        type="button"
+                                        class="mh-onboarding-step mh-onboarding-step--btn"
+                                        on:click=move |_| ctx.navigate("/seerr")
+                                    >
+                                        <Icon name=IconName::Compass class="af-icon--sm" />
+                                        <span class="mh-onboarding-step-copy">
+                                            <strong>"2. Request a title"</strong>
+                                            <span>"Ask for movies or shows not in the library yet"</span>
+                                        </span>
+                                        <Icon name=IconName::ChevronRight class="af-icon--sm" />
+                                    </button>
+                                    <button
+                                        type="button"
+                                        class="mh-onboarding-step mh-onboarding-step--btn"
+                                        on:click=move |_| ctx.navigate("/discuss")
+                                    >
+                                        <Icon name=IconName::MessageSquare class="af-icon--sm" />
+                                        <span class="mh-onboarding-step-copy">
+                                            <strong>"3. Say hi or get help"</strong>
+                                            <span>"Join show talk or report playback issues"</span>
+                                        </span>
+                                        <Icon name=IconName::ChevronRight class="af-icon--sm" />
+                                    </button>
+                                </div>
+                            }
+                            .into_any()
+                        }}
+                    </section>
                 })
             }}
 
@@ -877,7 +1240,7 @@ pub fn HomePage() -> impl IntoView {
                             id="home-library-search"
                             type="search"
                             class="af-v2-input"
-                            placeholder="Search movies, shows, or channels"
+                            placeholder="Search library or Live TV"
                             aria-label="Search the media library"
                             autocomplete="off"
                             prop:value=move || search_query.get()
@@ -896,7 +1259,7 @@ pub fn HomePage() -> impl IntoView {
                             }
                         />
                         {move || {
-                            (!search_query.get().is_empty()).then(|| {
+                            if !search_query.get().is_empty() {
                                 view! {
                                     <button
                                         type="button"
@@ -908,10 +1271,16 @@ pub fn HomePage() -> impl IntoView {
                                         <Icon name=IconName::X class="af-icon--sm" />
                                     </button>
                                 }
-                            })
+                                .into_any()
+                            } else {
+                                view! {
+                                    <kbd class="af-v2-kbd mh-search-kbd" aria-hidden="true">"/"</kbd>
+                                }
+                                .into_any()
+                            }
                         }}
                     </div>
-                    <div class="af-v2-seg" role="group" aria-label="Filter library search">
+                    <div class="af-v2-seg" role="group" aria-label="Filter library by type">
                         {kind_filters
                             .into_iter()
                             .map(|(k, label)| {
@@ -952,7 +1321,8 @@ pub fn HomePage() -> impl IntoView {
                     if q.trim().is_empty() {
                         return ().into_any();
                     }
-                    let body = if search_loading.get() {
+                    let is_searching = search_loading.get();
+                    let body = if is_searching {
                         view! { <ShelfSkeleton count=6 /> }.into_any()
                     } else if let Some(err) = search_error.get() {
                         view! { <Callout tone="warn" title="Search error" body=err /> }.into_any()
@@ -965,6 +1335,13 @@ pub fn HomePage() -> impl IntoView {
                                     title="No matching titles"
                                     hint="Try another title or filter, or ask for it in Requests."
                                 >
+                                    <button
+                                        type="button"
+                                        class="af-v2-btn af-v2-btn--sm"
+                                        on:click=move |_| clear_search()
+                                    >
+                                        "Clear search"
+                                    </button>
                                     <button
                                         type="button"
                                         class="af-v2-btn af-v2-btn--sm"
@@ -988,10 +1365,26 @@ pub fn HomePage() -> impl IntoView {
                             .into_any()
                         }
                     };
-                    let count = if search_loading.get() { 0 } else { search_results.with(Vec::len) };
+                    let head = if is_searching {
+                        view! {
+                            <ShelfHead
+                                title=format!("Results for “{}”", q.trim())
+                                meta="Searching…"
+                            />
+                        }
+                        .into_any()
+                    } else {
+                        view! {
+                            <ShelfHead
+                                title=format!("Results for “{}”", q.trim())
+                                count=search_results.with(Vec::len)
+                            />
+                        }
+                        .into_any()
+                    };
                     view! {
                         <section class="af-v2-section mh-search-results" aria-live="polite">
-                            <ShelfHead title=format!("Results for “{}”", q.trim()) count=count />
+                            {head}
                             {body}
                         </section>
                     }
@@ -999,188 +1392,294 @@ pub fn HomePage() -> impl IntoView {
                 }}
             </div>
 
-            {move || {
-                if loading.get() && home_data.get().is_none() {
-                    return view! {
-                        <div class="af-v2-section" aria-busy="true">
-                            <div class="af-v2-section-head">
-                                <span class="af-v2-skeleton mh-skeleton-line"></span>
-                            </div>
-                            <ShelfSkeleton wide=true count=3 />
-                        </div>
-                        <div class="af-v2-section" aria-busy="true">
-                            <div class="af-v2-section-head">
-                                <span class="af-v2-skeleton mh-skeleton-line"></span>
-                            </div>
-                            <ShelfSkeleton count=6 />
-                        </div>
-                    }
-                    .into_any();
+            <div class=move || {
+                if search_query.get().trim().is_empty() {
+                    "mh-browse-shelves"
+                } else {
+                    "mh-browse-shelves mh-browse-shelves--under-search"
                 }
+            }>
+                {move || {
+                    if loading.get() && home_data.get().is_none() {
+                        return view! {
+                            <div class="af-v2-section" aria-busy="true">
+                                <div class="af-v2-section-head">
+                                    <span class="af-v2-skeleton mh-skeleton-line"></span>
+                                </div>
+                                <ShelfSkeleton wide=true count=3 />
+                            </div>
+                            <div class="af-v2-section" aria-busy="true">
+                                <div class="af-v2-section-head">
+                                    <span class="af-v2-skeleton mh-skeleton-line"></span>
+                                </div>
+                                <ShelfSkeleton count=6 />
+                            </div>
+                            <div class="af-v2-section" aria-busy="true">
+                                <div class="af-v2-section-head">
+                                    <span class="af-v2-skeleton mh-skeleton-line"></span>
+                                </div>
+                                <LiveSkeleton count=4 />
+                            </div>
+                        }
+                        .into_any();
+                    }
 
-                let Some(data) = home_data.get() else {
-                    return view! {
-                        <EmptyState
-                            icon=IconName::Film
-                            title="Library unavailable"
-                            hint="Could not load your shows and movies right now."
-                        >
-                            <button
-                                type="button"
-                                class="af-v2-btn af-v2-btn--sm"
-                                on:click=move |_| fetch_home()
+                    let Some(data) = home_data.get() else {
+                        return view! {
+                            <EmptyState
+                                icon=IconName::Film
+                                title="Library unavailable"
+                                hint="Could not load your shows and movies right now."
                             >
-                                "Try again"
-                            </button>
-                        </EmptyState>
+                                <button
+                                    type="button"
+                                    class="af-v2-btn af-v2-btn--sm"
+                                    on:click=move |_| fetch_home()
+                                >
+                                    "Try again"
+                                </button>
+                            </EmptyState>
+                        }
+                        .into_any();
+                    };
+
+                    let active_kind = search_kind.get();
+                    let is_filtered = !active_kind.is_empty();
+
+                    let cw_items: Vec<MediaItem> = match active_kind.as_str() {
+                        "movie" => data
+                            .continue_watching
+                            .into_iter()
+                            .filter(|i| i.kind == MediaKind::Movie)
+                            .collect(),
+                        "series" => data
+                            .continue_watching
+                            .into_iter()
+                            .filter(|i| matches!(i.kind, MediaKind::Series | MediaKind::Episode))
+                            .collect(),
+                        "live_tv" => data
+                            .continue_watching
+                            .into_iter()
+                            .filter(|i| i.kind == MediaKind::LiveTv)
+                            .collect(),
+                        _ => data.continue_watching,
+                    };
+
+                    let show_movies = active_kind.is_empty() || active_kind == "movie";
+                    let show_series = active_kind.is_empty() || active_kind == "series";
+                    let show_live = active_kind.is_empty() || active_kind == "live_tv";
+
+                    let upcoming_items: Vec<UpcomingDrop> = match active_kind.as_str() {
+                        "movie" => data
+                            .upcoming_drops
+                            .into_iter()
+                            .filter(|u| u.kind == MediaKind::Movie)
+                            .collect(),
+                        "series" => data
+                            .upcoming_drops
+                            .into_iter()
+                            .filter(|u| matches!(u.kind, MediaKind::Series | MediaKind::Episode))
+                            .collect(),
+                        "live_tv" => Vec::new(),
+                        _ => data.upcoming_drops,
+                    };
+
+                    let show_cw = !is_filtered || !cw_items.is_empty();
+                    let cw_count = cw_items.len();
+                    let movies_count = data.recent_movies.len();
+                    let shows_count = data.recent_shows.len();
+                    let live_count = data.live_channels.len();
+                    let upcoming_count = upcoming_items.len();
+
+                    let any_visible_items = !cw_items.is_empty()
+                        || (show_movies && !data.recent_movies.is_empty())
+                        || (show_series && !data.recent_shows.is_empty())
+                        || (show_live && !data.live_channels.is_empty())
+                        || !upcoming_items.is_empty();
+
+                    if is_filtered && !any_visible_items {
+                        return view! {
+                            <EmptyState
+                                icon=IconName::Filter
+                                title="Nothing matches this filter"
+                                hint="Try showing all library items or pick another type."
+                            >
+                                <button
+                                    type="button"
+                                    class="af-v2-btn af-v2-btn--sm"
+                                    on:click=move |_| reset_filter()
+                                >
+                                    "Show all"
+                                </button>
+                            </EmptyState>
+                        }
+                        .into_any();
                     }
-                    .into_any();
-                };
 
-                let cw_count = data.continue_watching.len();
-                let upcoming_count = data.upcoming_drops.len();
-                let movies_count = data.recent_movies.len();
-                let shows_count = data.recent_shows.len();
-                let live_count = data.live_channels.len();
+                    view! {
+                        <>
+                            {show_cw.then(|| {
+                                view! {
+                                    <section class="af-v2-section">
+                                        <ShelfHead
+                                            title="Continue watching"
+                                            count=cw_count
+                                            rail_id="shelf-rail-cw"
+                                        />
+                                        {if cw_items.is_empty() {
+                                            view! {
+                                                <EmptyState
+                                                    icon=IconName::Play
+                                                    title="Nothing in progress"
+                                                    hint="Movies and shows you start watching appear here."
+                                                />
+                                            }
+                                            .into_any()
+                                        } else {
+                                            view! {
+                                                <div id="shelf-rail-cw" class="mh-media-grid mh-media-grid--wide mh-shelf-rail-wide">
+                                                    {cw_items
+                                                        .into_iter()
+                                                        .map(|item| view! { <MediaCard item=item wide=true /> })
+                                                        .collect_view()}
+                                                </div>
+                                            }
+                                            .into_any()
+                                        }}
+                                    </section>
+                                }
+                            })}
 
-                view! {
-                    <>
-                        <section class="af-v2-section">
-                            <ShelfHead title="Continue watching" count=cw_count />
-                            {if data.continue_watching.is_empty() {
+                            {show_movies.then(|| {
                                 view! {
-                                    <EmptyState
-                                        icon=IconName::Play
-                                        title="Nothing in progress"
-                                        hint="Movies and shows you start watching appear here."
-                                    />
+                                    <section class="af-v2-section">
+                                        <ShelfHead
+                                            title="Recently added movies"
+                                            count=movies_count
+                                            rail_id="shelf-rail-movies"
+                                            link_label="Request a title"
+                                            link_icon=IconName::Compass
+                                            on_link=go_seerr
+                                        />
+                                        {if data.recent_movies.is_empty() {
+                                            view! {
+                                                <EmptyState
+                                                    icon=IconName::Film
+                                                    title="No recent movies"
+                                                    hint="New movies added to the library will show up here."
+                                                />
+                                            }
+                                            .into_any()
+                                        } else {
+                                            view! {
+                                                <div id="shelf-rail-movies" class="mh-shelf-rail mh-shelf-rail--posters">
+                                                    {data
+                                                        .recent_movies
+                                                        .into_iter()
+                                                        .map(|item| view! { <MediaCard item=item /> })
+                                                        .collect_view()}
+                                                </div>
+                                            }
+                                            .into_any()
+                                        }}
+                                    </section>
                                 }
-                                .into_any()
-                            } else {
-                                view! {
-                                    <div class="mh-media-grid mh-media-grid--wide">
-                                        {data
-                                            .continue_watching
-                                            .into_iter()
-                                            .map(|item| view! { <MediaCard item=item wide=true /> })
-                                            .collect_view()}
-                                    </div>
-                                }
-                                .into_any()
-                            }}
-                        </section>
+                            })}
 
-                        <section class="af-v2-section">
-                            <ShelfHead
-                                title="Recently added movies"
-                                count=movies_count
-                                link_label="Request a title"
-                                link_icon=IconName::Compass
-                                on_link=go_seerr
-                            />
-                            {if data.recent_movies.is_empty() {
+                            {show_series.then(|| {
                                 view! {
-                                    <EmptyState
-                                        icon=IconName::Film
-                                        title="No recent movies"
-                                        hint="New movies added to the library will show up here."
-                                    />
+                                    <section class="af-v2-section">
+                                        <ShelfHead
+                                            title="Recently added TV shows"
+                                            count=shows_count
+                                            rail_id="shelf-rail-shows"
+                                        />
+                                        {if data.recent_shows.is_empty() {
+                                            view! {
+                                                <EmptyState
+                                                    icon=IconName::Tv
+                                                    title="No recent TV shows"
+                                                    hint="New series added to the library will show up here."
+                                                />
+                                            }
+                                            .into_any()
+                                        } else {
+                                            view! {
+                                                <div id="shelf-rail-shows" class="mh-shelf-rail mh-shelf-rail--posters">
+                                                    {data
+                                                        .recent_shows
+                                                        .into_iter()
+                                                        .map(|item| view! { <MediaCard item=item /> })
+                                                        .collect_view()}
+                                                </div>
+                                            }
+                                            .into_any()
+                                        }}
+                                    </section>
                                 }
-                                .into_any()
-                            } else {
-                                view! {
-                                    <div class="mh-media-grid">
-                                        {data
-                                            .recent_movies
-                                            .into_iter()
-                                            .map(|item| view! { <MediaCard item=item /> })
-                                            .collect_view()}
-                                    </div>
-                                }
-                                .into_any()
-                            }}
-                        </section>
+                            })}
 
-                        <section class="af-v2-section">
-                            <ShelfHead title="Recently added TV shows" count=shows_count />
-                            {if data.recent_shows.is_empty() {
+                            {show_live.then(|| {
                                 view! {
-                                    <EmptyState
-                                        icon=IconName::Tv
-                                        title="No recent TV shows"
-                                        hint="New series added to the library will show up here."
-                                    />
+                                    <section class="af-v2-section">
+                                        <ShelfHead
+                                            title="Live TV"
+                                            count=live_count
+                                            rail_id="shelf-rail-live"
+                                            link_label="Live TV chat"
+                                            link_icon=IconName::MessageSquare
+                                            on_link=go_live
+                                        />
+                                        {if data.live_channels.is_empty() {
+                                            view! {
+                                                <EmptyState
+                                                    icon=IconName::Radio
+                                                    title="No Live TV channels"
+                                                    hint="Available Live TV channels will appear here."
+                                                />
+                                            }
+                                            .into_any()
+                                        } else {
+                                            view! {
+                                                <div id="shelf-rail-live" class="mh-live-grid mh-shelf-rail-live">
+                                                    {data
+                                                        .live_channels
+                                                        .into_iter()
+                                                        .map(|item| view! { <LiveChannelCard item=item /> })
+                                                        .collect_view()}
+                                                </div>
+                                            }
+                                            .into_any()
+                                        }}
+                                    </section>
                                 }
-                                .into_any()
-                            } else {
-                                view! {
-                                    <div class="mh-media-grid">
-                                        {data
-                                            .recent_shows
-                                            .into_iter()
-                                            .map(|item| view! { <MediaCard item=item /> })
-                                            .collect_view()}
-                                    </div>
-                                }
-                                .into_any()
-                            }}
-                        </section>
+                            })}
 
-                        <section class="af-v2-section">
-                            <ShelfHead
-                                title="Live TV"
-                                count=live_count
-                                link_label="Live TV chat"
-                                link_icon=IconName::MessageSquare
-                                on_link=go_live
-                            />
-                            {if data.live_channels.is_empty() {
+                            {(!upcoming_items.is_empty()).then(|| {
                                 view! {
-                                    <EmptyState
-                                        icon=IconName::Radio
-                                        title="No Live TV channels"
-                                        hint="Available Live TV channels will appear here."
-                                    />
+                                    <section class="af-v2-section">
+                                        <ShelfHead
+                                            title="Coming soon"
+                                            count=upcoming_count
+                                            rail_id="shelf-rail-upcoming"
+                                            link_label="Request a title"
+                                            link_icon=IconName::Compass
+                                            on_link=go_seerr
+                                        />
+                                        <div id="shelf-rail-upcoming" class="mh-shelf-rail mh-shelf-rail--upcoming">
+                                            {upcoming_items
+                                                .into_iter()
+                                                .map(|drop_item| view! { <UpcomingDropCard drop_item=drop_item /> })
+                                                .collect_view()}
+                                        </div>
+                                    </section>
                                 }
-                                .into_any()
-                            } else {
-                                view! {
-                                    <div class="mh-live-grid">
-                                        {data
-                                            .live_channels
-                                            .into_iter()
-                                            .map(|item| view! { <LiveChannelCard item=item /> })
-                                            .collect_view()}
-                                    </div>
-                                }
-                                .into_any()
-                            }}
-                        </section>
-
-                        {(!data.upcoming_drops.is_empty()).then(|| {
-                            view! {
-                                <section class="af-v2-section">
-                                    <ShelfHead
-                                        title="Coming soon"
-                                        count=upcoming_count
-                                        link_label="Request a title"
-                                        link_icon=IconName::Compass
-                                        on_link=go_seerr
-                                    />
-                                    <div class="mh-upcoming-strip">
-                                        {data
-                                            .upcoming_drops
-                                            .into_iter()
-                                            .map(|drop_item| view! { <UpcomingDropCard drop_item=drop_item /> })
-                                            .collect_view()}
-                                    </div>
-                                </section>
-                            }
-                        })}
-                    </>
-                }
-                .into_any()
-            }}
+                            })}
+                        </>
+                    }
+                    .into_any()
+                }}
+            </div>
 
             <section class="af-v2-section" aria-label="Quick overview">
                 <div class="af-v2-section-head">
@@ -1205,6 +1704,7 @@ pub fn HomePage() -> impl IntoView {
                     <KpiTile
                         label="Community chat"
                         value=chat_val
+                        unit="messages"
                         meta=chat_meta
                         tone=chat_tone
                         on_click=go_discuss
@@ -1212,6 +1712,7 @@ pub fn HomePage() -> impl IntoView {
                     <KpiTile
                         label="Help & Fixes"
                         value=issues_val
+                        unit="open"
                         meta=issues_meta
                         tone=issues_tone
                         on_click=go_issues

@@ -189,7 +189,7 @@ pub async fn authenticate(
 
         let Some((id, uname, display, is_admin)) = matched else {
             return Err(ApiError::Unauthorized(
-                "Invalid Jellyfin username or password".into(),
+                "Incorrect username or password. Check your media account and try again.".into(),
             ));
         };
 
@@ -232,7 +232,7 @@ pub async fn authenticate(
     let status = resp.status();
     if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
         return Err(ApiError::Unauthorized(
-            "Invalid Jellyfin username or password".into(),
+            "Incorrect username or password. Check your media account and try again.".into(),
         ));
     }
     if !status.is_success() {
@@ -1670,11 +1670,69 @@ fn demo_art_seed(id: &str) -> u64 {
     })
 }
 
-/// Flat geometric motif drawn inside a 300×300 local box.
+/// Deterministic collision-free (palette, motif) pairing for demo catalog shelves,
+/// falling back to stable FNV-1a hashes for any other ID.
+fn demo_art_pair(id: &str) -> (usize, u64) {
+    match id {
+        "demo-ep-severance-s2e4" => (0, 0),
+        "demo-ep-silo-s2e6" => (1, 3),
+        "demo-ep-shogun-s1e8" => (2, 4),
+        "demo-movie-dune2" => (2, 0),
+        "demo-movie-arrival" => (4, 2),
+        "demo-movie-wildrobot" => (6, 3),
+        "demo-movie-interstellar" => (0, 5),
+        "demo-movie-conclave" => (3, 1),
+        "demo-movie-blade2049" => (5, 4),
+        "demo-show-severance" => (0, 1),
+        "demo-show-silo" => (1, 5),
+        "demo-show-andor" => (3, 4),
+        "demo-show-shogun" => (2, 3),
+        "demo-show-slowhorses" => (4, 2),
+        "demo-show-fallout" => (6, 0),
+        "demo-live-espn" => (3, 4),
+        "demo-live-cbs" => (4, 2),
+        "demo-live-nbcsn" => (6, 5),
+        "demo-live-bbc" => (0, 1),
+        _ => {
+            let seed = demo_art_seed(id);
+            let p = usize::try_from(seed % DEMO_PALETTES.len() as u64).unwrap_or(0);
+            (p, (seed >> 8) % 6)
+        }
+    }
+}
+
+fn demo_monogram(title: &str) -> String {
+    let words: Vec<&str> = title
+        .split_whitespace()
+        .filter(|w| !matches!(w.to_ascii_lowercase().as_str(), "the" | "a" | "an" | "of"))
+        .collect();
+    let mut out = String::new();
+    for w in words.iter().take(2) {
+        if let Some(ch) = w.chars().find(|c| c.is_alphanumeric()) {
+            for uc in ch.to_uppercase() {
+                out.push(uc);
+            }
+        }
+    }
+    if out.is_empty() {
+        for ch in title.chars().filter(|c| c.is_alphanumeric()).take(2) {
+            for uc in ch.to_uppercase() {
+                out.push(uc);
+            }
+        }
+    }
+    if out.is_empty() {
+        "MH".to_string()
+    } else {
+        out
+    }
+}
+
+/// Flat geometric motif drawn inside a 300×300 local box (6 distinct motifs).
 fn demo_motif_svg(variant: u64, accent: &str, deep: &str, mid: &str) -> String {
     let base = DEMO_SVG_BASE;
-    match variant % 3 {
-        // Horizon: banded setting sun over layered ground planes.
+    match variant % 6 {
+        // 0. Horizon: banded setting sun over layered ground planes.
         0 => format!(
             r##"<rect width="300" height="300" fill="{base}"/>
     <circle cx="176" cy="156" r="84" fill="{accent}" fill-opacity="0.9"/>
@@ -1684,11 +1742,9 @@ fn demo_motif_svg(variant: u64, accent: &str, deep: &str, mid: &str) -> String {
     <rect x="80" y="215" width="200" height="7" fill="{base}"/>
     <rect y="232" width="300" height="68" fill="{deep}"/>
     <rect y="232" width="300" height="1" fill="{accent}" fill-opacity="0.55"/>
-    <rect y="258" width="300" height="42" fill="{mid}" fill-opacity="0.7"/>
-    <rect x="24" y="40" width="44" height="2" fill="{accent}" fill-opacity="0.35"/>
-    <rect x="24" y="48" width="26" height="2" fill="{accent}" fill-opacity="0.2"/>"##
+    <rect y="258" width="300" height="42" fill="{mid}" fill-opacity="0.7"/>"##
         ),
-        // Monolith: architectural slabs on a reflective floor line.
+        // 1. Monolith: architectural slabs on a reflective floor line.
         1 => format!(
             r##"<rect width="300" height="300" fill="{base}"/>
     <rect x="14" y="104" width="42" height="136" fill="{mid}"/>
@@ -1701,44 +1757,79 @@ fn demo_motif_svg(variant: u64, accent: &str, deep: &str, mid: &str) -> String {
     <rect x="146" y="246" width="38" height="44" fill="{accent}" fill-opacity="0.16"/>
     <rect y="252" width="300" height="48" fill="{deep}" fill-opacity="0.45"/>"##
         ),
-        // Aperture: concentric lens rings with a crosshair register.
-        _ => format!(
+        // 2. Aperture: concentric lens rings with a crosshair register.
+        2 => format!(
             r##"<rect width="300" height="300" fill="{base}"/>
     <rect y="149.5" width="300" height="1" fill="{accent}" fill-opacity="0.18"/>
     <rect x="149.5" width="1" height="300" fill="{accent}" fill-opacity="0.18"/>
-    <circle cx="150" cy="150" r="138" fill="none" stroke="{accent}" stroke-opacity="0.16" stroke-width="1"/>
-    <circle cx="150" cy="150" r="108" fill="{deep}" stroke="{accent}" stroke-opacity="0.3" stroke-width="1.5"/>
-    <circle cx="150" cy="150" r="76" fill="{mid}" stroke="{accent}" stroke-opacity="0.5" stroke-width="2"/>
-    <circle cx="150" cy="150" r="44" fill="{deep}"/>
-    <circle cx="150" cy="150" r="20" fill="{accent}" fill-opacity="0.92"/>
-    <rect x="226" y="32" width="48" height="2" fill="{accent}" fill-opacity="0.4"/>
-    <rect x="248" y="40" width="26" height="2" fill="{accent}" fill-opacity="0.24"/>"##
+    <circle cx="150" cy="150" r="136" fill="none" stroke="{accent}" stroke-opacity="0.16" stroke-width="1"/>
+    <circle cx="150" cy="150" r="106" fill="{deep}" stroke="{accent}" stroke-opacity="0.3" stroke-width="1.5"/>
+    <circle cx="150" cy="150" r="74" fill="{mid}" stroke="{accent}" stroke-opacity="0.5" stroke-width="2"/>
+    <circle cx="150" cy="150" r="42" fill="{deep}"/>
+    <circle cx="150" cy="150" r="18" fill="{accent}" fill-opacity="0.92"/>"##
+        ),
+        // 3. Archway: nested flat architectural portals.
+        3 => format!(
+            r##"<rect width="300" height="300" fill="{base}"/>
+    <path d="M 30 300 V 140 A 120 120 0 0 1 270 140 V 300 Z" fill="{deep}"/>
+    <path d="M 66 300 V 146 A 84 84 0 0 1 234 146 V 300 Z" fill="{mid}"/>
+    <path d="M 104 300 V 156 A 46 46 0 0 1 196 156 V 300 Z" fill="{base}"/>
+    <circle cx="150" cy="154" r="24" fill="{accent}" fill-opacity="0.9"/>
+    <rect x="30" y="256" width="240" height="1" fill="{accent}" fill-opacity="0.45"/>"##
+        ),
+        // 4. Diagonal Slats: kinetic architectural louvers.
+        4 => format!(
+            r##"<rect width="300" height="300" fill="{base}"/>
+    <polygon points="0,240 160,0 208,0 48,240" fill="{deep}"/>
+    <polygon points="56,300 228,42 268,42 96,300" fill="{mid}"/>
+    <polygon points="132,300 282,76 300,76 300,118 178,300" fill="{accent}" fill-opacity="0.88"/>
+    <polygon points="212,300 300,168 300,214 242,300" fill="{deep}"/>
+    <rect x="24" y="264" width="112" height="2" fill="{accent}" fill-opacity="0.45"/>"##
+        ),
+        // 5. Concentric Grid: precision orbital square lattice.
+        _ => format!(
+            r##"<rect width="300" height="300" fill="{base}"/>
+    <rect x="24" y="24" width="252" height="252" fill="{deep}" stroke="{accent}" stroke-opacity="0.22" stroke-width="1"/>
+    <rect x="60" y="60" width="180" height="180" fill="{mid}" stroke="{accent}" stroke-opacity="0.38" stroke-width="1.5"/>
+    <rect x="96" y="96" width="108" height="108" fill="{base}" stroke="{accent}" stroke-opacity="0.55" stroke-width="1.5"/>
+    <rect x="126" y="126" width="48" height="48" fill="{accent}" fill-opacity="0.9"/>
+    <rect x="24" y="149.5" width="72" height="1" fill="{accent}" fill-opacity="0.35"/>
+    <rect x="204" y="149.5" width="72" height="1" fill="{accent}" fill-opacity="0.35"/>"##
         ),
     }
 }
 
 /// Renders strictly flat (zero gradients, zero filters) AetherFlow editorial demo
-/// artwork: a full-bleed per-item geometric motif, subtle architectural frame,
-/// and a single clean corner badge without duplicating card title/subtitle text.
+/// artwork: a full-bleed per-item geometric motif, clean typographic monogram + year,
+/// and a single crisp corner badge without wireframe bars or duplicated episode text.
 fn render_demo_poster_svg(item: &MediaItem) -> String {
-    let seed = demo_art_seed(&item.id);
-    let palette_idx = usize::try_from(seed % DEMO_PALETTES.len() as u64).unwrap_or(0);
+    let (palette_idx, motif_variant) = demo_art_pair(&item.id);
     let (accent, deep, mid) = DEMO_PALETTES[palette_idx];
-    let motif = demo_motif_svg(seed >> 8, accent, deep, mid);
+    let motif = demo_motif_svg(motif_variant, accent, deep, mid);
     let base = DEMO_SVG_BASE;
     let font = DEMO_SVG_FONT;
     let accessible_title = xml_escape(&item.title);
     let is_live = item.kind == MediaKind::LiveTv;
 
-    let badge_raw = match (item.kind, item.season_number, item.episode_number) {
-        (MediaKind::Episode, Some(s), Some(e)) => format!("S{s:02} E{e:02}"),
-        (MediaKind::LiveTv, _, _) => item
+    let monogram_src = item.series_name.as_deref().unwrap_or(&item.title);
+    let monogram = xml_escape(&demo_monogram(monogram_src));
+    let meta_stamp = xml_escape(
+        &item
+            .year
+            .map(|y| y.to_string())
+            .or_else(|| item.channel_number.as_ref().map(|c| format!("CH {c}")))
+            .unwrap_or_else(|| item.kind.label().to_uppercase()),
+    );
+
+    let badge_raw = match item.kind {
+        MediaKind::Episode => "HDR".to_string(),
+        MediaKind::LiveTv => item
             .channel_number
             .as_ref()
             .map(|c| format!("CH {c}"))
             .unwrap_or_else(|| "LIVE".to_string()),
-        (MediaKind::Movie, _, _) => "4K".to_string(),
-        (MediaKind::Series, _, _) => "SERIES".to_string(),
+        MediaKind::Movie => "4K".to_string(),
+        MediaKind::Series => "SERIES".to_string(),
         _ => "HD".to_string(),
     };
     let badge = xml_escape(&badge_raw);
@@ -1767,14 +1858,11 @@ fn render_demo_poster_svg(item: &MediaItem) -> String {
             r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}">
   <title>{accessible_title}</title>
   <rect width="{w}" height="{h}" fill="{base}"/>
-  <rect x="0" y="0" width="220" height="{h}" fill="{deep}" fill-opacity="0.45"/>
-  <rect x="220" y="24" width="1" height="312" fill="{accent}" fill-opacity="0.18"/>
-  <rect x="36" y="72" width="44" height="3" fill="{accent}"/>
-  <rect x="36" y="86" width="128" height="2" fill="{accent}" fill-opacity="0.22"/>
-  <rect x="36" y="96" width="84" height="2" fill="{accent}" fill-opacity="0.14"/>
-  <rect x="36" y="276" width="144" height="1" fill="{accent}" fill-opacity="0.24"/>
-  <rect x="36" y="290" width="52" height="10" rx="2" fill="{mid}" fill-opacity="0.8"/>
-  <rect x="96" y="290" width="28" height="10" rx="2" fill="{accent}" fill-opacity="0.42"/>
+  <rect x="0" y="0" width="224" height="{h}" fill="{deep}" fill-opacity="0.5"/>
+  <rect x="224" y="24" width="1" height="312" fill="{accent}" fill-opacity="0.2"/>
+  <text x="36" y="216" fill="{accent}" fill-opacity="0.92" font-family="{font}" font-size="68" font-weight="600" letter-spacing="-0.03em">{monogram}</text>
+  <rect x="36" y="240" width="44" height="2" fill="{accent}" fill-opacity="0.55"/>
+  <text x="36" y="268" fill="#cbd5e1" fill-opacity="0.72" font-family="{font}" font-size="14" font-weight="500" letter-spacing="0.12em">{meta_stamp}</text>
   <g transform="translate(274 20) scale(1.0667)">
     {motif}
   </g>
@@ -1797,13 +1885,9 @@ fn render_demo_poster_svg(item: &MediaItem) -> String {
   <g transform="translate(24 56) scale(1.04)">
     {motif}
   </g>
-  <rect x="28" y="408" width="36" height="3" fill="{accent}"/>
-  <rect x="28" y="424" width="168" height="2" fill="{accent}" fill-opacity="0.25"/>
-  <rect x="28" y="436" width="112" height="2" fill="{accent}" fill-opacity="0.14"/>
-  <rect x="28" y="476" width="304" height="1" fill="{accent}" fill-opacity="0.18"/>
-  <rect x="28" y="492" width="68" height="10" rx="2" fill="{mid}" fill-opacity="0.85"/>
-  <rect x="106" y="492" width="34" height="10" rx="2" fill="{accent}" fill-opacity="0.45"/>
-  <circle cx="320" cy="497" r="5" fill="{accent}" fill-opacity="0.72"/>
+  <text x="28" y="468" fill="{accent}" fill-opacity="0.92" font-family="{font}" font-size="56" font-weight="600" letter-spacing="-0.03em">{monogram}</text>
+  <text x="332" y="464" text-anchor="end" fill="#cbd5e1" fill-opacity="0.72" font-family="{font}" font-size="15" font-weight="500" letter-spacing="0.1em">{meta_stamp}</text>
+  <rect x="28" y="492" width="48" height="2" fill="{accent}" fill-opacity="0.55"/>
   <rect x="12.5" y="12.5" width="335" height="515" rx="6" fill="none" stroke="{accent}" stroke-opacity="0.22"/>
   <rect x="{badge_x}.5" y="{badge_y}.5" width="{badge_w}" height="24" rx="4" fill="{base}" fill-opacity="0.92" stroke="{accent}" stroke-opacity="0.5"/>
   <text x="{badge_tx}" y="41" text-anchor="middle" fill="{accent}" font-family="{font}" font-size="11" font-weight="600" letter-spacing="0.1em">{badge}</text>
@@ -2431,6 +2515,22 @@ mod demo_svg_tests {
     #[test]
     fn demo_artwork_is_strictly_flat_and_escaped() {
         let catalog = demo_catalog(None);
+        for shelf in [
+            &catalog.continue_watching,
+            &catalog.recent_movies,
+            &catalog.recent_shows,
+            &catalog.live_channels,
+        ] {
+            for pair in shelf.windows(2) {
+                assert_ne!(
+                    demo_art_pair(&pair[0].id),
+                    demo_art_pair(&pair[1].id),
+                    "adjacent duplicate demo artwork between {} and {}",
+                    pair[0].id,
+                    pair[1].id
+                );
+            }
+        }
         let mut items = Vec::new();
         items.extend(catalog.continue_watching);
         items.extend(catalog.recent_movies);
@@ -2446,8 +2546,18 @@ mod demo_svg_tests {
             ] {
                 assert!(!svg.contains(forbidden), "{} contains {forbidden}", item.id);
             }
-            // Only the single corner badge renders visible <text>; title is never duplicated.
-            assert_eq!(svg.matches("<text ").count(), 1, "{}", item.id);
+            // Corner badge, monogram, and year stamp render concise <text>; full title is never duplicated outside <title>.
+            assert!(
+                svg.matches("<text ").count() <= 3,
+                "unexpected <text> count for {}",
+                item.id
+            );
+            let after_title = svg.split("</title>").nth(1).unwrap_or("");
+            assert!(
+                !after_title.contains(&item.title),
+                "title duplicated in SVG body for {}",
+                item.id
+            );
         }
         let mut hostile = items[0].clone();
         hostile.title = "<b>\"Rock & Roll\"</b>".to_string();

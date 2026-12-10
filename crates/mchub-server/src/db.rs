@@ -400,7 +400,7 @@ impl Db {
                 issues_mine_only INTEGER NOT NULL DEFAULT 0,
                 issues_search_query TEXT NOT NULL DEFAULT '',
                 issues_detail_id TEXT,
-                follow_live_devices INTEGER NOT NULL DEFAULT 1,
+                follow_live_devices INTEGER NOT NULL DEFAULT 0,
                 updated_at TEXT NOT NULL
             );
 
