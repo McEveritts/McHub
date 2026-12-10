@@ -75,11 +75,14 @@ pub enum IconName {
     BarChart2,
     VolumeX,
     BellRing,
+    ImagePlus,
+    TvMinimalPlay,
+    Flame,
 }
 
 impl IconName {
     /// Complete list of icons for design-system contract checks.
-    pub const ALL: [IconName; 67] = [
+    pub const ALL: [IconName; 70] = [
         IconName::Home,
         IconName::Compass,
         IconName::MessageSquare,
@@ -147,6 +150,9 @@ impl IconName {
         IconName::BarChart2,
         IconName::VolumeX,
         IconName::BellRing,
+        IconName::ImagePlus,
+        IconName::TvMinimalPlay,
+        IconName::Flame,
     ];
 
     /// SVG path geometry on a 24×24 viewBox.
@@ -438,6 +444,21 @@ impl IconName {
                 "M22 8c0-2.3-.8-4.3-2-6",
                 "M4 2C2.8 3.7 2 5.7 2 8",
                 "M3.262 15.326A1 1 0 0 0 4 17h16a1 1 0 0 0 .74-1.673C19.41 13.956 18 12.499 18 8A6 6 0 0 0 6 8c0 4.499-1.411 5.956-2.738 7.326",
+            ],
+            IconName::ImagePlus => &[
+                "M16 5h6",
+                "M19 2v6",
+                "M21 11.5V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h7.5",
+                "m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21",
+                "M9 9m-2 0a2 2 0 1 0 4 0a2 2 0 1 0-4 0",
+            ],
+            IconName::TvMinimalPlay => &[
+                "M10 7.75a.75.75 0 0 1 1.142-.638l3.664 2.249a.75.75 0 0 1 0 1.278l-3.664 2.25a.75.75 0 0 1-1.142-.64z",
+                "M7 21h10",
+                "M4 3h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z",
+            ],
+            IconName::Flame => &[
+                "M8.5 14.5A2.5 2.5 0 0 0 11 12c0-1.38-.5-2-1-3-1.072-2.143-.224-4.054 2-6 .5 2.5 2 4.9 4 6.5 2 1.6 3 3.5 3 5.5a7 7 0 1 1-14 0c0-1.153.433-2.294 1-3a2.5 2.5 0 0 0 2.5 2.5z",
             ],
         }
     }

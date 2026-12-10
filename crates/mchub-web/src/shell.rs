@@ -854,6 +854,7 @@ fn AuthenticatedShell() -> impl IntoView {
 
     view! {
         <div class="af-shell" data-ui="v2">
+            <a class="af-skip-link" href="#main-content">"Skip to content"</a>
             <aside
                 class=move || {
                     if ctx.sidebar_expanded.get() {
@@ -997,9 +998,16 @@ fn AuthenticatedShell() -> impl IntoView {
                                 aria-expanded=move || devices_open.get().to_string()
                                 aria-label=move || {
                                     if ctx.ws_connected.get() {
-                                        "Connected devices"
+                                        let online_count = ctx
+                                            .connected_devices
+                                            .with(|list| list.iter().filter(|d| d.online).count());
+                                        if online_count > 1 {
+                                            format!("Connected devices: synced, {online_count} online")
+                                        } else {
+                                            "Connected devices: synced".to_string()
+                                        }
                                     } else {
-                                        "Connected devices (reconnecting)"
+                                        "Connected devices: reconnecting".to_string()
                                     }
                                 }
                                 title=move || {
@@ -1643,13 +1651,17 @@ fn AuthenticatedShell() -> impl IntoView {
 
                 <modals::AnnouncementBanner pinned_only=true />
 
-                <main class=move || {
-                    if ctx.route.get().is_full_bleed() {
-                        "af-main-scroll af-main-scroll--locked af-v2-scroll"
-                    } else {
-                        "af-main-scroll af-v2-scroll"
+                <main
+                    id="main-content"
+                    tabindex="-1"
+                    class=move || {
+                        if ctx.route.get().is_full_bleed() {
+                            "af-main-scroll af-main-scroll--locked af-v2-scroll"
+                        } else {
+                            "af-main-scroll af-v2-scroll"
+                        }
                     }
-                }>
+                >
                     <modals::AnnouncementBanner inline_only=true />
                     {move || match ctx.route.get() {
                         Route::Home => view! { <pages::home::HomePage /> }.into_any(),

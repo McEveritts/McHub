@@ -1,4 +1,4 @@
-use gloo_events::EventListener;
+use gloo_events::{EventListener, EventListenerOptions};
 use gloo_timers::future::TimeoutFuture;
 use leptos::prelude::*;
 use mchub_models::{
@@ -11,10 +11,13 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::api::{
     api_delete, api_get, api_post, api_post_empty, clean_display_name, fmt_date_time,
-    fmt_relative_time, humanize_transcode_reason,
+    fmt_relative_time, focus_by_id, humanize_transcode_reason,
 };
 use crate::components::{Callout, Chip, EmptyState, KpiTile};
 use crate::icons::{Icon, IconName};
+
+const OPS_DRAWER_ID: &str = "admin-ops-drawer";
+const OPS_CLOSE_ID: &str = "admin-ops-close";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OpsTab {
@@ -24,11 +27,190 @@ enum OpsTab {
     Backups,
 }
 
+impl OpsTab {
+    const ALL: [OpsTab; 4] = [
+        OpsTab::Pulse,
+        OpsTab::Insights,
+        OpsTab::Moderation,
+        OpsTab::Backups,
+    ];
+
+    fn tab_id(self) -> &'static str {
+        match self {
+            OpsTab::Pulse => "ops-tab-pulse",
+            OpsTab::Insights => "ops-tab-insights",
+            OpsTab::Moderation => "ops-tab-moderation",
+            OpsTab::Backups => "ops-tab-backups",
+        }
+    }
+
+    fn panel_id(self) -> &'static str {
+        match self {
+            OpsTab::Pulse => "ops-panel-pulse",
+            OpsTab::Insights => "ops-panel-insights",
+            OpsTab::Moderation => "ops-panel-moderation",
+            OpsTab::Backups => "ops-panel-backups",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            OpsTab::Pulse => "Pulse",
+            OpsTab::Insights => "Insights",
+            OpsTab::Moderation => "Moderation",
+            OpsTab::Backups => "Backups",
+        }
+    }
+
+    fn icon(self) -> IconName {
+        match self {
+            OpsTab::Pulse => IconName::Activity,
+            OpsTab::Insights => IconName::BarChart2,
+            OpsTab::Moderation => IconName::VolumeX,
+            OpsTab::Backups => IconName::Database,
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            OpsTab::Pulse => 0,
+            OpsTab::Insights => 1,
+            OpsTab::Moderation => 2,
+            OpsTab::Backups => 3,
+        }
+    }
+}
+
+fn audit_action_label(slug: &str) -> String {
+    match slug.trim() {
+        "issue_updated" => "Report updated".to_string(),
+        "issue_deleted" => "Report deleted".to_string(),
+        "issue_merged" => "Report merged".to_string(),
+        "screenshot_deleted" => "Photo removed".to_string(),
+        "metadata_refreshed" => "Metadata refreshed".to_string(),
+        "backup_created" => "Backup created".to_string(),
+        "user_muted" => "Member timed out".to_string(),
+        "user_unmuted" => "Timeout removed".to_string(),
+        "message_pinned" => "Message pinned".to_string(),
+        "message_unpinned" => "Message unpinned".to_string(),
+        "message_deleted" => "Message deleted".to_string(),
+        "alert_test_sent" => "Test alert sent".to_string(),
+        other => {
+            let spaced = other.replace('_', " ");
+            let mut chars = spaced.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                None => "Action".to_string(),
+            }
+        }
+    }
+}
+
+fn humanize_audit_summary(raw: &str) -> String {
+    raw.replace("(Unwatchable)", "(Can't watch)")
+        .replace(" KiB", " KB")
+        .replace("in Discuss", "in Chat")
+}
+
+fn collect_focusable_elements(root: &web_sys::Node, out: &mut Vec<web_sys::HtmlElement>) {
+    let mut child = root.first_child();
+    while let Some(node) = child {
+        if let Ok(el) = node.clone().dyn_into::<web_sys::Element>() {
+            let tag = el.tag_name();
+            let is_disabled = el.has_attribute("disabled")
+                || el.get_attribute("aria-disabled").as_deref() == Some("true");
+            let tabindex = el.get_attribute("tabindex");
+            let natively_focusable = matches!(
+                tag.as_str(),
+                "BUTTON" | "INPUT" | "SELECT" | "TEXTAREA" | "SUMMARY"
+            ) || (tag == "A" && el.has_attribute("href"));
+            let explicit_focusable = tabindex
+                .as_deref()
+                .and_then(|v| v.trim().parse::<i32>().ok())
+                .is_some_and(|n| n >= 0);
+            let negative_tabindex = tabindex.as_deref().map(str::trim) == Some("-1");
+            if !is_disabled && !negative_tabindex && (natively_focusable || explicit_focusable) {
+                let rect = el.get_bounding_client_rect();
+                if rect.width() > 0.0 && rect.height() > 0.0 {
+                    if let Ok(html) = el.clone().dyn_into::<web_sys::HtmlElement>() {
+                        out.push(html);
+                    }
+                }
+            }
+            // Skip collapsed <details> contents beyond its <summary>.
+            if tag == "DETAILS" && !el.has_attribute("open") {
+                let mut inner = node.first_child();
+                while let Some(sub) = inner {
+                    if let Ok(sub_el) = sub.clone().dyn_into::<web_sys::Element>() {
+                        if sub_el.tag_name() == "SUMMARY" {
+                            let rect = sub_el.get_bounding_client_rect();
+                            if rect.width() > 0.0 && rect.height() > 0.0 {
+                                if let Ok(html) = sub_el.dyn_into::<web_sys::HtmlElement>() {
+                                    out.push(html);
+                                }
+                            }
+                            break;
+                        }
+                    }
+                    inner = sub.next_sibling();
+                }
+            } else {
+                collect_focusable_elements(&node, out);
+            }
+        }
+        child = node.next_sibling();
+    }
+}
+
+fn trap_ops_tab(ev: &web_sys::KeyboardEvent) {
+    if ev.key() != "Tab" {
+        return;
+    }
+    let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
+        return;
+    };
+    let Some(drawer) = doc.get_element_by_id(OPS_DRAWER_ID) else {
+        return;
+    };
+    let mut focusables = Vec::new();
+    collect_focusable_elements(drawer.as_ref(), &mut focusables);
+    if focusables.is_empty() {
+        ev.prevent_default();
+        if let Ok(html) = drawer.dyn_into::<web_sys::HtmlElement>() {
+            let _ = html.focus();
+        }
+        return;
+    }
+    let active = doc.active_element();
+    let active_idx = active.as_ref().and_then(|act| {
+        let act_node: &web_sys::Node = act.as_ref();
+        focusables.iter().position(|el| {
+            let el_node: &web_sys::Node = el.as_ref();
+            el_node == act_node
+        })
+    });
+    if ev.shift_key() {
+        if active_idx.is_none() || active_idx == Some(0) {
+            ev.prevent_default();
+            if let Some(last) = focusables.last() {
+                let _ = last.focus();
+            }
+        }
+    } else if active_idx.is_none() || active_idx == Some(focusables.len() - 1) {
+        ev.prevent_default();
+        if let Some(first) = focusables.first() {
+            let _ = first.focus();
+        }
+    }
+}
+
 #[component]
 pub fn AdminOpsDrawer(open: RwSignal<bool>) -> impl IntoView {
     let ctx = crate::app();
     let active_tab = RwSignal::new(OpsTab::Pulse);
     let backdrop_pressed = StoredValue::new(false);
+    let opener_el = StoredValue::new_local(None::<web_sys::HtmlElement>);
+    let opener_id = StoredValue::new(String::new());
 
     // Live Pulse state
     let pulse_data = RwSignal::new(None::<AdminLivePulseResponse>);
@@ -201,17 +383,74 @@ pub fn AdminOpsDrawer(open: RwSignal<bool>) -> impl IntoView {
         }
     });
 
-    // Global Escape close while Ops drawer is open.
-    if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
-        let listener = EventListener::new(&doc, "keydown", move |ev| {
-            let Some(ke) = ev.dyn_ref::<web_sys::KeyboardEvent>() else {
-                return;
-            };
-            if ke.key() == "Escape" && open.try_get_untracked().unwrap_or(false) {
-                ke.prevent_default();
-                open.try_set(false);
+    // Manage dialog focus on open/close: move focus into drawer and restore to opener.
+    Effect::new(move |prev: Option<bool>| {
+        let is_open = open.get();
+        if is_open && prev != Some(true) {
+            if let Some(active) = web_sys::window()
+                .and_then(|w| w.document())
+                .and_then(|d| d.active_element())
+            {
+                let inside_drawer = active
+                    .closest(&format!("#{OPS_DRAWER_ID}"))
+                    .ok()
+                    .flatten()
+                    .is_some();
+                if !inside_drawer {
+                    opener_id.set_value(active.id());
+                    opener_el.set_value(active.dyn_into::<web_sys::HtmlElement>().ok());
+                }
             }
-        });
+            spawn_local(async move {
+                TimeoutFuture::new(0).await;
+                if open.try_get_untracked().unwrap_or(false) {
+                    focus_by_id(OPS_CLOSE_ID);
+                }
+            });
+        } else if !is_open && prev == Some(true) {
+            let saved_el = opener_el.try_get_value().flatten();
+            let saved_id = opener_id.try_get_value().unwrap_or_default();
+            opener_el.try_set_value(None);
+            opener_id.try_set_value(String::new());
+            spawn_local(async move {
+                TimeoutFuture::new(0).await;
+                if let Some(el) = saved_el {
+                    if el.is_connected() && el.get_bounding_client_rect().width() > 0.0 {
+                        let _ = el.focus();
+                        return;
+                    }
+                }
+                if !saved_id.is_empty() {
+                    focus_by_id(&saved_id);
+                } else {
+                    focus_by_id("header-admin-ops-btn");
+                }
+            });
+        }
+        is_open
+    });
+
+    // Global Escape close & modal focus trap while Ops drawer is open (non-passive so preventDefault is legal).
+    if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+        let listener = EventListener::new_with_options(
+            &doc,
+            "keydown",
+            EventListenerOptions::enable_prevent_default(),
+            move |ev| {
+                let Some(ke) = ev.dyn_ref::<web_sys::KeyboardEvent>() else {
+                    return;
+                };
+                if !open.try_get_untracked().unwrap_or(false) {
+                    return;
+                }
+                if ke.key() == "Escape" {
+                    ke.prevent_default();
+                    open.try_set(false);
+                } else if ke.key() == "Tab" {
+                    trap_ops_tab(ke);
+                }
+            },
+        );
         let listener_holder = StoredValue::new_local(Some(listener));
         on_cleanup(move || {
             listener_holder.set_value(None);
@@ -244,7 +483,7 @@ pub fn AdminOpsDrawer(open: RwSignal<bool>) -> impl IntoView {
                     mute_reason.try_set(String::new());
                     ctx.show_toast(
                         "ok",
-                        format!("Timed out {} in Discuss", created.user.display_name),
+                        format!("Timed out {} in Chat", created.user.display_name),
                     );
                     load_moderation();
                 }
@@ -364,53 +603,73 @@ pub fn AdminOpsDrawer(open: RwSignal<bool>) -> impl IntoView {
                     </div>
 
                     <div class="mh-ops-tabs" role="tablist" aria-label="Operations sections">
-                        {[
-                            (OpsTab::Pulse, "Live pulse", IconName::Activity),
-                            (OpsTab::Insights, "Insights", IconName::BarChart2),
-                            (OpsTab::Moderation, "Moderation", IconName::VolumeX),
-                            (OpsTab::Backups, "Backups & Alerts", IconName::Database),
-                        ]
-                        .into_iter()
-                        .map(|(tab, label, icon)| {
-                            view! {
-                                <button
-                                    type="button"
-                                    role="tab"
-                                    class=move || {
-                                        if active_tab.get() == tab {
-                                            "mh-ops-tab mh-ops-tab--active"
-                                        } else {
-                                            "mh-ops-tab"
+                        {OpsTab::ALL
+                            .into_iter()
+                            .map(|tab| {
+                                view! {
+                                    <button
+                                        id=tab.tab_id()
+                                        type="button"
+                                        role="tab"
+                                        aria-controls=tab.panel_id()
+                                        tabindex=move || if active_tab.get() == tab { "0" } else { "-1" }
+                                        class=move || {
+                                            if active_tab.get() == tab {
+                                                "mh-ops-tab mh-ops-tab--active"
+                                            } else {
+                                                "mh-ops-tab"
+                                            }
                                         }
-                                    }
-                                    aria-selected=move || (active_tab.get() == tab).to_string()
-                                    on:click=move |_| active_tab.set(tab)
-                                >
-                                    <Icon name=icon class="af-icon--sm" />
-                                    <span>{label}</span>
-                                </button>
-                            }
-                        })
-                        .collect_view()}
+                                        aria-selected=move || (active_tab.get() == tab).to_string()
+                                        on:click=move |_| active_tab.set(tab)
+                                        on:keydown=move |ev: leptos::ev::KeyboardEvent| {
+                                            let cur = tab.index();
+                                            let next_tab = match ev.key().as_str() {
+                                                "ArrowRight" => Some(OpsTab::ALL[(cur + 1) % OpsTab::ALL.len()]),
+                                                "ArrowLeft" => Some(OpsTab::ALL[(cur + OpsTab::ALL.len() - 1) % OpsTab::ALL.len()]),
+                                                "Home" => Some(OpsTab::ALL[0]),
+                                                "End" => Some(OpsTab::ALL[OpsTab::ALL.len() - 1]),
+                                                _ => None,
+                                            };
+                                            if let Some(target) = next_tab {
+                                                ev.prevent_default();
+                                                active_tab.set(target);
+                                                focus_by_id(target.tab_id());
+                                            }
+                                        }
+                                    >
+                                        <Icon name=tab.icon() class="af-icon--sm" />
+                                        <span>{tab.label()}</span>
+                                    </button>
+                                }
+                            })
+                            .collect_view()}
                     </div>
 
                     <div class="mh-dialog-body mh-ops-body">
                         {move || match active_tab.get() {
                             OpsTab::Pulse => view! {
-                                <div class="mh-ops-panel">
+                                <div
+                                    id=OpsTab::Pulse.panel_id()
+                                    class="mh-ops-panel"
+                                    role="tabpanel"
+                                    aria-labelledby=OpsTab::Pulse.tab_id()
+                                    tabindex="0"
+                                >
                                     <div class="mh-ops-bar">
                                         <span class="mh-ops-caption">
                                             {move || {
                                                 pulse_data.with(|p| match p {
                                                     Some(data) if data.demo_mode => "Demo pulse · auto-refreshes every 10s".to_string(),
                                                     Some(data) => format!("Updated {} · auto-refreshes every 10s", fmt_relative_time(&data.fetched_at)),
-                                                    None => "Querying Jellyfin sessions...".to_string(),
+                                                    None => "Checking active streams...".to_string(),
                                                 })
                                             }}
                                         </span>
                                         <button
                                             type="button"
                                             class="af-v2-btn af-v2-btn--sm"
+                                            data-variant="ghost"
                                             disabled=move || pulse_loading.get()
                                             on:click=move |_| load_pulse(false)
                                         >
@@ -425,7 +684,18 @@ pub fn AdminOpsDrawer(open: RwSignal<bool>) -> impl IntoView {
 
                                     {move || {
                                         let Some(p) = pulse_data.get() else {
-                                            return view! { <div class="af-v2-empty"><p class="af-v2-empty-hint">"Loading active sessions..."</p></div> }.into_any();
+                                            return view! {
+                                                <div class="mh-ops-skeleton" aria-busy="true" aria-label="Loading active streams">
+                                                    <div class="mh-ops-kpis">
+                                                        {(0..4).map(|_| view! { <div class="af-v2-skeleton mh-skeleton--tile" /> }).collect_view()}
+                                                    </div>
+                                                    <div class="mh-pulse-list">
+                                                        <div class="af-v2-skeleton mh-skeleton--row" />
+                                                        <div class="af-v2-skeleton mh-skeleton--row" />
+                                                    </div>
+                                                </div>
+                                            }
+                                            .into_any();
                                         };
                                         let active_s = Signal::derive(move || pulse_data.get().map(|d| d.active_streams.to_string()).unwrap_or_default());
                                         let direct_s = Signal::derive(move || pulse_data.get().map(|d| d.direct_play_count.to_string()).unwrap_or_default());
@@ -438,7 +708,7 @@ pub fn AdminOpsDrawer(open: RwSignal<bool>) -> impl IntoView {
                                             }).unwrap_or_default()
                                         });
                                         let tuner_caption = match (p.active_tuners, p.total_tuners) {
-                                            (Some(_), Some(_)) => "Active / total tuners",
+                                            (Some(_), Some(_)) => "Tuners in use",
                                             (Some(_), None) => "Active Live TV feeds",
                                             _ => "Live TV idle",
                                         };
@@ -448,9 +718,9 @@ pub fn AdminOpsDrawer(open: RwSignal<bool>) -> impl IntoView {
                                         } else {
                                             "Playing now".to_string()
                                         };
-                                        let direct_meta = format!("+ {} direct stream", p.direct_stream_count);
+                                        let direct_meta = format!("{} direct stream", p.direct_stream_count);
                                         let trans_meta = if p.transcode_count > 0 {
-                                            "Check CPU/tone-map".to_string()
+                                            "Check server load".to_string()
                                         } else {
                                             "No active transcodes".to_string()
                                         };
@@ -502,17 +772,16 @@ pub fn AdminOpsDrawer(open: RwSignal<bool>) -> impl IntoView {
                                                                         <div class="mh-pulse-badges">
                                                                             <Chip tone=method_tone xs=true>{s.play_method.label()}</Chip>
                                                                             {s.is_live.then(|| view! { <Chip tone="accent" xs=true>"Live TV"</Chip> })}
-                                                                            {s.is_paused.then(|| view! { <Chip tone="neutral" xs=true>"Paused"</Chip> })}
+                                                                            {s.is_paused.then(|| view! { <Chip tone="warn" xs=true>"Paused"</Chip> })}
                                                                             {s.subtitle_burn_in.then(|| view! { <Chip tone="bad" xs=true>"Sub burn-in"</Chip> })}
                                                                         </div>
                                                                     </div>
                                                                     <div class="mh-pulse-stream-meta">
                                                                         <span>{s.username}</span>
-                                                                        <span aria-hidden="true">"·"</span>
-                                                                        <span>{format!("{} · {}", s.client_name, s.device_name)}</span>
-                                                                        {codecs.map(|c| view! { <> <span aria-hidden="true">"·"</span><span>{c}</span> </> })}
-                                                                        {bitrate.map(|b| view! { <> <span aria-hidden="true">"·"</span><span>{b}</span> </> })}
-                                                                        {s.position_label.map(|pos| view! { <> <span aria-hidden="true">"·"</span><span>{pos}</span> </> })}
+                                                                        <span>{format!("{} ({})", s.client_name, s.device_name)}</span>
+                                                                        {codecs.map(|c| view! { <span>{c}</span> })}
+                                                                        {bitrate.map(|b| view! { <span>{b}</span> })}
+                                                                        {s.position_label.map(|pos| view! { <span>{pos}</span> })}
                                                                     </div>
                                                                     {(!s.transcode_reasons.is_empty()).then(|| {
                                                                         let reasons: Vec<String> = s
@@ -539,7 +808,13 @@ pub fn AdminOpsDrawer(open: RwSignal<bool>) -> impl IntoView {
                             }.into_any(),
 
                             OpsTab::Insights => view! {
-                                <div class="mh-ops-panel">
+                                <div
+                                    id=OpsTab::Insights.panel_id()
+                                    class="mh-ops-panel"
+                                    role="tabpanel"
+                                    aria-labelledby=OpsTab::Insights.tab_id()
+                                    tabindex="0"
+                                >
                                     <div class="mh-ops-bar">
                                         <span class="mh-ops-caption">"Platform & symptom hotspots"</span>
                                         <div class="af-v2-seg" role="group" aria-label="Insights window">
@@ -548,6 +823,7 @@ pub fn AdminOpsDrawer(open: RwSignal<bool>) -> impl IntoView {
                                                     <button
                                                         type="button"
                                                         class=move || if insights_days.get() == days { "af-v2-seg-btn af-v2-seg-btn--active" } else { "af-v2-seg-btn" }
+                                                        aria-pressed=move || (insights_days.get() == days).to_string()
                                                         on:click=move |_| {
                                                             insights_days.set(days);
                                                             load_insights(days);
@@ -566,7 +842,22 @@ pub fn AdminOpsDrawer(open: RwSignal<bool>) -> impl IntoView {
 
                                     {move || {
                                         let Some(ins) = insights_data.get() else {
-                                            return view! { <div class="af-v2-empty"><p class="af-v2-empty-hint">{if insights_loading.get() { "Loading report breakdown..." } else { "Select a window above." }}</p></div> }.into_any();
+                                            return if insights_loading.get() {
+                                                view! {
+                                                    <div class="mh-ops-skeleton" aria-busy="true" aria-label="Loading report breakdown">
+                                                        <div class="mh-ops-kpis">
+                                                            {(0..4).map(|_| view! { <div class="af-v2-skeleton mh-skeleton--tile" /> }).collect_view()}
+                                                        </div>
+                                                        <div class="mh-pulse-list">
+                                                            <div class="af-v2-skeleton mh-skeleton--row" />
+                                                            <div class="af-v2-skeleton mh-skeleton--row" />
+                                                        </div>
+                                                    </div>
+                                                }
+                                                .into_any()
+                                            } else {
+                                                view! { <div class="af-v2-empty"><p class="af-v2-empty-hint">"Select a window above."</p></div> }.into_any()
+                                            };
                                         };
                                         view! {
                                             <>
@@ -670,13 +961,19 @@ pub fn AdminOpsDrawer(open: RwSignal<bool>) -> impl IntoView {
                             }.into_any(),
 
                             OpsTab::Moderation => view! {
-                                <div class="mh-ops-panel">
+                                <div
+                                    id=OpsTab::Moderation.panel_id()
+                                    class="mh-ops-panel"
+                                    role="tabpanel"
+                                    aria-labelledby=OpsTab::Moderation.tab_id()
+                                    tabindex="0"
+                                >
                                     {move || mod_error.get().map(|err| view! {
                                         <Callout tone="bad" title="Moderation error" body=err />
                                     })}
 
                                     <section class="mh-ops-card">
-                                        <h4 class="mh-ops-card-title">"Timeout user in Discuss"</h4>
+                                        <h4 class="mh-ops-card-title">"Timeout member in Chat"</h4>
                                         <form class="mh-ops-form" on:submit=apply_mute>
                                             <div class="af-v2-field-row">
                                                 <div class="af-v2-field">
@@ -746,7 +1043,15 @@ pub fn AdminOpsDrawer(open: RwSignal<bool>) -> impl IntoView {
                                     <section class="mh-ops-card">
                                         <div class="mh-ops-bar">
                                             <h4 class="mh-ops-card-title">"Active timeouts"</h4>
-                                            <button type="button" class="af-v2-btn af-v2-btn--xs" data-variant="ghost" disabled=move || mod_loading.get() on:click=move |_| load_moderation()>
+                                            <button
+                                                type="button"
+                                                class="af-v2-icon-btn"
+                                                data-variant="ghost"
+                                                aria-label="Refresh timeouts"
+                                                title="Refresh timeouts"
+                                                disabled=move || mod_loading.get()
+                                                on:click=move |_| load_moderation()
+                                            >
                                                 <Icon name=IconName::RefreshCw class="af-icon--sm" />
                                             </button>
                                         </div>
@@ -792,13 +1097,18 @@ pub fn AdminOpsDrawer(open: RwSignal<bool>) -> impl IntoView {
                                                 view! {
                                                     <div class="mh-ops-list">
                                                         {entries.into_iter().map(|entry| {
+                                                            let raw_action = entry.action.clone();
+                                                            let action_label = audit_action_label(&entry.action);
+                                                            let summary = humanize_audit_summary(&entry.summary);
                                                             view! {
                                                                 <div class="mh-audit-row">
                                                                     <div class="mh-audit-head">
-                                                                        <Chip tone="neutral" xs=true>{entry.action}</Chip>
+                                                                        <span title=raw_action>
+                                                                            <Chip tone="neutral" xs=true>{action_label}</Chip>
+                                                                        </span>
                                                                         <span class="mh-muted">{format!("{} · {}", entry.actor_name, fmt_relative_time(&entry.created_at))}</span>
                                                                     </div>
-                                                                    <div class="mh-audit-summary">{entry.summary}</div>
+                                                                    <div class="mh-audit-summary">{summary}</div>
                                                                 </div>
                                                             }
                                                         }).collect_view()}
@@ -811,7 +1121,13 @@ pub fn AdminOpsDrawer(open: RwSignal<bool>) -> impl IntoView {
                             }.into_any(),
 
                             OpsTab::Backups => view! {
-                                <div class="mh-ops-panel">
+                                <div
+                                    id=OpsTab::Backups.panel_id()
+                                    class="mh-ops-panel"
+                                    role="tabpanel"
+                                    aria-labelledby=OpsTab::Backups.tab_id()
+                                    tabindex="0"
+                                >
                                     {move || ops_error.get().map(|err| view! {
                                         <Callout tone="bad" title="Operations request failed" body=err />
                                     })}
@@ -895,40 +1211,65 @@ pub fn AdminOpsDrawer(open: RwSignal<bool>) -> impl IntoView {
                                             </button>
                                         </div>
 
-                                        {move || backups_data.get().map(|b| view! {
-                                            <>
-                                                <p class="af-v2-hint">
-                                                    {format!(
-                                                        "{} · every {}h · keeping newest {} in {}",
-                                                        if b.enabled { "Automatic" } else { "Manual only" },
-                                                        b.interval_hours,
-                                                        b.retain_count,
-                                                        b.backup_dir
-                                                    )}
-                                                </p>
-                                                {if b.backups.is_empty() {
-                                                    view! { <p class="af-v2-hint">"No backups saved yet. Click Run backup now to create a snapshot."</p> }.into_any()
-                                                } else {
-                                                    view! {
-                                                        <div class="mh-ops-list">
-                                                            {b.backups.into_iter().map(|f| {
-                                                                let size_label = if f.bytes >= 1_048_576 {
-                                                                    format!("{:.1} MB", f.bytes as f64 / 1_048_576.0)
-                                                                } else {
-                                                                    format!("{} KB", (f.bytes / 1024).max(1))
-                                                                };
-                                                                view! {
-                                                                    <div class="mh-ops-list-row">
-                                                                        <code>{f.filename}</code>
-                                                                        <span class="mh-muted">{format!("{size_label} · {}", fmt_date_time(&f.created_at))}</span>
-                                                                    </div>
-                                                                }
-                                                            }).collect_view()}
-                                                        </div>
-                                                    }.into_any()
-                                                }}
-                                            </>
-                                        })}
+                                        {move || {
+                                            let Some(b) = backups_data.get() else {
+                                                return ops_loading.get().then(|| view! {
+                                                    <div class="mh-ops-list" aria-busy="true" aria-label="Loading backups">
+                                                        <div class="af-v2-skeleton mh-skeleton--row" />
+                                                        <div class="af-v2-skeleton mh-skeleton--row" />
+                                                    </div>
+                                                }).into_any();
+                                            };
+                                            let backup_dir = b.backup_dir.clone();
+                                            let sample_file = b
+                                                .backups
+                                                .first()
+                                                .map(|f| f.filename.clone())
+                                                .unwrap_or_else(|| "mchub-backup-YYYYMMDD-HHMMSS.sqlite".to_string());
+                                            view! {
+                                                <>
+                                                    <p class="af-v2-hint">
+                                                        {format!(
+                                                            "{} · every {}h · keeping newest {}. Restores are performed from the server host.",
+                                                            if b.enabled { "Automatic" } else { "Manual only" },
+                                                            b.interval_hours,
+                                                            b.retain_count,
+                                                        )}
+                                                    </p>
+                                                    {if b.backups.is_empty() {
+                                                        view! { <p class="af-v2-hint">"No backups saved yet. Click Run backup now to create a snapshot."</p> }.into_any()
+                                                    } else {
+                                                        view! {
+                                                            <div class="mh-ops-list">
+                                                                {b.backups.into_iter().map(|f| {
+                                                                    let size_label = if f.bytes >= 1_048_576 {
+                                                                        format!("{:.1} MB", f.bytes as f64 / 1_048_576.0)
+                                                                    } else {
+                                                                        format!("{} KB", (f.bytes / 1024).max(1))
+                                                                    };
+                                                                    view! {
+                                                                        <div class="mh-ops-list-row">
+                                                                            <code class="mh-ops-filename">{f.filename}</code>
+                                                                            <span class="mh-muted">{format!("{size_label} · {}", fmt_date_time(&f.created_at))}</span>
+                                                                        </div>
+                                                                    }
+                                                                }).collect_view()}
+                                                            </div>
+                                                        }.into_any()
+                                                    }}
+                                                    <details class="mh-ops-details">
+                                                        <summary class="mh-ops-details-summary">"Where backups are stored"</summary>
+                                                        <code class="mh-ops-path">{backup_dir.clone()}</code>
+                                                    </details>
+                                                    <details class="mh-ops-details">
+                                                        <summary class="mh-ops-details-summary">"How to restore a backup"</summary>
+                                                        <p class="af-v2-hint">"Stop McHub, replace the database file with a snapshot, then start McHub again:"</p>
+                                                        <code class="mh-ops-path">{format!("cp {backup_dir}/{sample_file} /path/to/mchub/mchub.db")}</code>
+                                                    </details>
+                                                </>
+                                            }
+                                            .into_any()
+                                        }}
                                     </section>
                                 </div>
                             }.into_any(),
