@@ -289,21 +289,33 @@ async fn s15_s19_demo_guard_live_override_prevention_and_privacy_cleanup() {
         "demo users must not be seeded when JELLYFIN_URL is configured"
     );
 
-    // Pure demo mode must not contain personal names or homelab hardware strings.
+    // Pure demo mode must seed only neutral placeholder accounts and hardware-agnostic audit copy.
     let srv_demo = spawn_server(true, |_| {}).await;
     let demo_users = srv_demo.state.db.list_users().unwrap();
+    let mut display_names: Vec<&str> = demo_users.iter().map(|u| u.display_name.as_str()).collect();
+    display_names.sort_unstable();
+    assert_eq!(
+        display_names,
+        vec!["Alex Rivera", "Sam Chen", "Taylor (Admin)"],
+        "demo users must match the exact neutral placeholder set"
+    );
     let admin_user = demo_users
         .iter()
         .find(|u| u.username == "admin")
         .expect("demo admin exists");
     assert_eq!(admin_user.display_name, "Taylor (Admin)");
-    for u in &demo_users {
-        assert!(!u.display_name.to_ascii_lowercase().contains("homelab-owner"));
-    }
+
     let audit = srv_demo.state.db.list_audit_entries(50).unwrap();
+    assert!(!audit.is_empty(), "demo audit log should be seeded");
     for entry in &audit {
-        assert!(!entry.summary.to_ascii_lowercase().contains("intel arc"));
-        assert!(!entry.actor_name.to_ascii_lowercase().contains("homelab-owner"));
+        assert_eq!(
+            entry.actor_name, "Taylor (Admin)",
+            "seeded audit actor must be the neutral demo admin"
+        );
+        assert!(
+            !entry.summary.to_ascii_lowercase().contains("intel arc"),
+            "seeded audit summary must not reference specific host GPU hardware"
+        );
     }
 }
 

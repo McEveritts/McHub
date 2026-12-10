@@ -1011,10 +1011,10 @@ pub fn HomePage() -> impl IntoView {
                         })
                     }}
                 </div>
-                <div class="af-v2-page-actions">
+                <div class="af-v2-page-actions mh-home-actions">
                     <button
                         type="button"
-                        class="af-v2-btn"
+                        class="af-v2-btn mh-home-refresh-btn"
                         data-variant="ghost"
                         disabled=move || loading.get()
                         on:click=move |_| fetch_home()

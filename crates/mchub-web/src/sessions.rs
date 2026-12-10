@@ -376,55 +376,57 @@ pub fn SessionsModal(open: RwSignal<bool>) -> impl IntoView {
 
                                             view! {
                                                 <div class=row_cls>
-                                                    <span class="mh-session-icon" aria-hidden="true">
-                                                        <Icon name=icon class="af-icon--sm" />
-                                                    </span>
-                                                    <div class="mh-session-copy">
+                                                    <div class="mh-session-head">
+                                                        <span class="mh-session-icon" aria-hidden="true">
+                                                            <Icon name=icon class="af-icon--sm" />
+                                                        </span>
                                                         <div class="mh-session-title-row">
                                                             <span class="mh-session-label">{s.device_label}</span>
                                                             {s.is_current.then(|| view! {
                                                                 <Chip tone="accent" xs=true>"This device"</Chip>
                                                             })}
                                                         </div>
+                                                        {(!s.is_current).then(|| {
+                                                            view! {
+                                                                <div class="mh-session-actions">
+                                                                    <button
+                                                                        type="button"
+                                                                        class="af-v2-btn af-v2-btn--sm mh-session-revoke-btn"
+                                                                        data-variant="ghost"
+                                                                        data-tone="bad"
+                                                                        aria-label=revoke_aria
+                                                                        disabled=move || {
+                                                                            revoking_others.get()
+                                                                                || revoking_id.get().is_some()
+                                                                        }
+                                                                        on:click=move |_| {
+                                                                            revoke_one(
+                                                                                sess_id.clone(),
+                                                                                label_for_revoke.clone(),
+                                                                            );
+                                                                        }
+                                                                    >
+                                                                        <Icon name=IconName::LogOut class="af-icon--sm" />
+                                                                        <span>
+                                                                            {move || {
+                                                                                if revoking_id.get().as_deref()
+                                                                                    == Some(sess_id_for_busy.as_str())
+                                                                                {
+                                                                                    "Signing out…"
+                                                                                } else {
+                                                                                    "Sign out"
+                                                                                }
+                                                                            }}
+                                                                        </span>
+                                                                    </button>
+                                                                </div>
+                                                            }
+                                                        })}
+                                                    </div>
+                                                    <div class="mh-session-details">
                                                         <div class="mh-session-meta">{activity_line}</div>
                                                         <div class="mh-session-dates">{dates_line}</div>
                                                     </div>
-                                                    {(!s.is_current).then(|| {
-                                                        view! {
-                                                            <div class="mh-session-actions">
-                                                                <button
-                                                                    type="button"
-                                                                    class="af-v2-btn af-v2-btn--sm"
-                                                                    data-variant="ghost"
-                                                                    data-tone="bad"
-                                                                    aria-label=revoke_aria
-                                                                    disabled=move || {
-                                                                        revoking_others.get()
-                                                                            || revoking_id.get().is_some()
-                                                                    }
-                                                                    on:click=move |_| {
-                                                                        revoke_one(
-                                                                            sess_id.clone(),
-                                                                            label_for_revoke.clone(),
-                                                                        );
-                                                                    }
-                                                                >
-                                                                    <Icon name=IconName::LogOut class="af-icon--sm" />
-                                                                    <span>
-                                                                        {move || {
-                                                                            if revoking_id.get().as_deref()
-                                                                                == Some(sess_id_for_busy.as_str())
-                                                                            {
-                                                                                "Signing out…"
-                                                                            } else {
-                                                                                "Sign out"
-                                                                            }
-                                                                        }}
-                                                                    </span>
-                                                                </button>
-                                                            </div>
-                                                        }
-                                                    })}
                                                 </div>
                                             }
                                         })

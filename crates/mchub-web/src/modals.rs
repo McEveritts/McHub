@@ -968,7 +968,7 @@ pub fn AnnouncementBanner(
                                     view! {
                                         <button
                                             type="button"
-                                            class="af-v2-btn af-v2-btn--xs"
+                                            class="af-v2-btn af-v2-btn--xs mh-announce-manage"
                                             data-variant="ghost"
                                             on:click=move |_| ctx.announcement_modal_open.set(true)
                                         >
@@ -979,7 +979,7 @@ pub fn AnnouncementBanner(
                             }}
                             <button
                                 type="button"
-                                class="af-v2-icon-btn af-v2-icon-btn--sm"
+                                class="af-v2-icon-btn af-v2-icon-btn--sm mh-announce-dismiss"
                                 data-variant="ghost"
                                 aria-label="Dismiss announcement"
                                 title="Dismiss"

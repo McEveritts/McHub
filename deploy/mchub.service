@@ -19,7 +19,7 @@
 
 [Unit]
 Description=McHub — Self-hosted Jellyfin Community Hub
-Documentation=https://github.com/OWNER/mchub
+Documentation=https://github.com/McEveritts/McHub
 After=network-online.target
 Wants=network-online.target
 
