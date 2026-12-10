@@ -306,20 +306,21 @@ fn migration_v4_to_v5_upgrades_cleanly_and_backfills_last_seen_at() {
         db.schema_version().expect("schema version"),
         LATEST_SCHEMA_VERSION
     );
-    assert_eq!(LATEST_SCHEMA_VERSION, 5);
+    assert!(LATEST_SCHEMA_VERSION >= 5);
 
-    // Pre-migration backup should have been written before migrating v4 -> v5.
+    // Pre-migration backup should have been written before migrating v4 -> LATEST_SCHEMA_VERSION.
     let backup_dir = data_dir.join("backups");
+    let expected_prefix = format!("pre-migration-v4-to-v{LATEST_SCHEMA_VERSION}-");
     let pre_mig_files: Vec<String> = std::fs::read_dir(&backup_dir)
         .expect("read backups dir")
         .flatten()
         .map(|e| e.file_name().to_string_lossy().to_string())
-        .filter(|n| n.starts_with("pre-migration-v4-to-v5-") && n.ends_with(".sqlite"))
+        .filter(|n| n.starts_with(&expected_prefix) && n.ends_with(".sqlite"))
         .collect();
     assert_eq!(
         pre_mig_files.len(),
         1,
-        "expected one pre-migration-v4-to-v5 backup, got {pre_mig_files:?}"
+        "expected one {expected_prefix}* backup, got {pre_mig_files:?}"
     );
 
     // Existing v4 session has last_seen_at backfilled from created_at and null UA/ip_prefix.

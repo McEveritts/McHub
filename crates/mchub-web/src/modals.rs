@@ -23,6 +23,7 @@ fn notification_icon(kind: NotificationKind) -> IconName {
         NotificationKind::ThreadReply => IconName::CornerDownRight,
         NotificationKind::Mention => IconName::Users,
         NotificationKind::SeerrAvailable => IconName::Sparkles,
+        NotificationKind::Moderation => IconName::ShieldCheck,
     }
 }
 

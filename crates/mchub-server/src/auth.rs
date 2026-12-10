@@ -89,6 +89,16 @@ pub fn load_auth_user(state: &AppState, headers: &HeaderMap) -> ApiResult<AuthUs
         .get_session(&token_hash)?
         .ok_or_else(|| ApiError::Unauthorized("Session expired or invalid".into()))?;
 
+    if let Some(ban) = state.db.get_active_ban(&session.user.id)? {
+        let _ = state.db.delete_session(&token_hash);
+        state.session_validation_cache.invalidate(&token_hash);
+        state.session_last_seen_throttle.invalidate(&token_hash);
+        state.chat.disconnect_user_sessions(&session.user.id);
+        return Err(ApiError::Forbidden(crate::moderation::format_ban_message(
+            &ban,
+        )));
+    }
+
     let jf_access_token = match state.crypto.decrypt_str_checked(&session.jf_token_enc) {
         Ok((tok, used_legacy)) => {
             if used_legacy {
@@ -391,6 +401,17 @@ async fn login_handler(
         jf.is_admin,
         jf.primary_image_tag.as_deref(),
     )?;
+
+    let db_for_ban = state.db.clone();
+    let uid_for_ban = user.id.clone();
+    if let Some(ban) = tokio::task::spawn_blocking(move || db_for_ban.get_active_ban(&uid_for_ban))
+        .await
+        .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??
+    {
+        return Err(ApiError::Forbidden(crate::moderation::format_ban_message(
+            &ban,
+        )));
+    }
 
     let (seerr_cookies_enc, seerr_username, seerr_email, seerr_last_error) =
         if state.config.jellyseerr_url.is_some() {

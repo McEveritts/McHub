@@ -78,11 +78,13 @@ pub enum IconName {
     ImagePlus,
     TvMinimalPlay,
     Flame,
+    Flag,
+    Ban,
 }
 
 impl IconName {
     /// Complete list of icons for design-system contract checks.
-    pub const ALL: [IconName; 70] = [
+    pub const ALL: [IconName; 72] = [
         IconName::Home,
         IconName::Compass,
         IconName::MessageSquare,
@@ -153,6 +155,8 @@ impl IconName {
         IconName::ImagePlus,
         IconName::TvMinimalPlay,
         IconName::Flame,
+        IconName::Flag,
+        IconName::Ban,
     ];
 
     /// SVG path geometry on a 24×24 viewBox.
@@ -459,6 +463,14 @@ impl IconName {
             ],
             IconName::Flame => &[
                 "M8.5 14.5A2.5 2.5 0 0 0 11 12c0-1.38-.5-2-1-3-1.072-2.143-.224-4.054 2-6 .5 2.5 2 4.9 4 6.5 2 1.6 3 3.5 3 5.5a7 7 0 1 1-14 0c0-1.153.433-2.294 1-3a2.5 2.5 0 0 0 2.5 2.5z",
+            ],
+            IconName::Flag => &[
+                "M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z",
+                "M4 22v-7",
+            ],
+            IconName::Ban => &[
+                "M12 2a10 10 0 1 0 0 20 10 10 0 1 0 0-20z",
+                "m4.9 4.9 14.2 14.2",
             ],
         }
     }

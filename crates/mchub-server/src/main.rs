@@ -42,10 +42,14 @@ async fn main() -> anyhow::Result<()> {
                 _ = prune_interval.tick() => {
                     let db = pruner_state.db.clone();
                     let res = tokio::task::spawn_blocking(move || {
-                        (db.prune_expired_sessions(), db.prune_expired_mutes())
+                        (
+                            db.prune_expired_sessions(),
+                            db.prune_expired_mutes(),
+                            db.prune_expired_bans(),
+                        )
                     })
                     .await;
-                    if let Ok((sess_res, mute_res)) = res {
+                    if let Ok((sess_res, mute_res, ban_res)) = res {
                         match sess_res {
                             Ok(n) if n > 0 => tracing::debug!(pruned = n, "Pruned expired sessions"),
                             Ok(_) => {}
@@ -55,6 +59,11 @@ async fn main() -> anyhow::Result<()> {
                             Ok(n) if n > 0 => tracing::debug!(pruned = n, "Pruned expired mutes"),
                             Ok(_) => {}
                             Err(err) => tracing::warn!(error = %err, "Failed to prune expired mutes"),
+                        }
+                        match ban_res {
+                            Ok(n) if n > 0 => tracing::debug!(pruned = n, "Pruned expired bans"),
+                            Ok(_) => {}
+                            Err(err) => tracing::warn!(error = %err, "Failed to prune expired bans"),
                         }
                     }
                 }

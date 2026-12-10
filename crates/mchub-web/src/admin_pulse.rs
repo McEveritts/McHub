@@ -2,9 +2,11 @@ use gloo_events::{EventListener, EventListenerOptions};
 use gloo_timers::future::TimeoutFuture;
 use leptos::prelude::*;
 use mchub_models::{
-    AdminAuditEntry, AdminLivePulseResponse, AlertTestResponse, BackupFileInfo,
-    BackupStatusResponse, CreateMuteRequest, OpsStatusResponse, PlayMethodKind,
-    UsageInsightsResponse, UserMute, UserSummary, MAX_MUTE_REASON_CHARS,
+    AdminAuditEntry, AdminLivePulseResponse, AdminMessageReport, AdminReportsResponse,
+    AlertTestResponse, BackupFileInfo, BackupStatusResponse, CreateBanRequest, CreateMuteRequest,
+    OpsStatusResponse, PlayMethodKind, PurgeUserMessagesResponse, ReportResolveAction,
+    ReportStatus, ResolveMessageReportRequest, ResolveMessageReportResponse, UsageInsightsResponse,
+    UserBan, UserMute, UserSummary, WsServerEvent, MAX_BAN_REASON_CHARS, MAX_MUTE_REASON_CHARS,
 };
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
@@ -92,6 +94,10 @@ fn audit_action_label(slug: &str) -> String {
         "backup_downloaded" => "Backup downloaded".to_string(),
         "user_muted" => "Member timed out".to_string(),
         "user_unmuted" => "Timeout removed".to_string(),
+        "user_banned" => "Account suspended".to_string(),
+        "user_unbanned" => "Suspension lifted".to_string(),
+        "user_messages_purged" => "Messages purged".to_string(),
+        "report_resolved" => "Report reviewed".to_string(),
         "message_pinned" => "Message pinned".to_string(),
         "message_unpinned" => "Message unpinned".to_string(),
         "message_deleted" => "Message deleted".to_string(),
@@ -228,6 +234,13 @@ pub fn AdminOpsDrawer(open: RwSignal<bool>) -> impl IntoView {
     // Moderation & Audit state
     let users_list = RwSignal::new(Vec::<UserSummary>::new());
     let mutes_list = RwSignal::new(Vec::<UserMute>::new());
+    let bans_list = RwSignal::new(Vec::<UserBan>::new());
+    let reports_status = RwSignal::new(ReportStatus::Open);
+    let reports_list = RwSignal::new(Vec::<AdminMessageReport>::new());
+    let resolving_report_id = RwSignal::new(None::<String>);
+    let report_suspend_id = RwSignal::new(None::<String>);
+    let report_suspend_hours = RwSignal::new("24".to_string());
+    let report_suspend_reason = RwSignal::new(String::new());
     let audit_list = RwSignal::new(Vec::<AdminAuditEntry>::new());
     let mod_loading = RwSignal::new(false);
     let mod_error = RwSignal::new(None::<String>);
@@ -235,6 +248,12 @@ pub fn AdminOpsDrawer(open: RwSignal<bool>) -> impl IntoView {
     let mute_minutes = RwSignal::new(60i64);
     let mute_reason = RwSignal::new(String::new());
     let mute_saving = RwSignal::new(false);
+    let ban_user_id = RwSignal::new(String::new());
+    let ban_hours = RwSignal::new("24".to_string());
+    let ban_reason = RwSignal::new(String::new());
+    let ban_saving = RwSignal::new(false);
+    let confirm_purge = RwSignal::new(false);
+    let purging_user = RwSignal::new(false);
 
     // Backups & Alerts state
     let backups_data = RwSignal::new(None::<BackupStatusResponse>);
@@ -287,10 +306,14 @@ pub fn AdminOpsDrawer(open: RwSignal<bool>) -> impl IntoView {
     let load_moderation = move || {
         mod_loading.try_set(true);
         mod_error.try_set(None);
+        let status_param = reports_status.get_untracked().as_str();
+        let reports_url = format!("/api/hub/admin/reports?status={status_param}&limit=50");
         spawn_local(async move {
-            let (u_res, m_res, a_res) = futures::join!(
+            let (u_res, m_res, b_res, r_res, a_res) = futures::join!(
                 api_get::<Vec<UserSummary>>("/api/hub/admin/users"),
                 api_get::<Vec<UserMute>>("/api/hub/admin/mutes"),
+                api_get::<Vec<UserBan>>("/api/hub/admin/bans"),
+                api_get::<AdminReportsResponse>(&reports_url),
                 api_get::<Vec<AdminAuditEntry>>("/api/hub/admin/audit?limit=40"),
             );
             let _ = mod_loading.try_set(false);
@@ -298,7 +321,7 @@ pub fn AdminOpsDrawer(open: RwSignal<bool>) -> impl IntoView {
                 Ok(list) => {
                     let first_target = list
                         .iter()
-                        .find(|u| !u.is_admin)
+                        .find(|u| !u.is_admin && u.id != "system-mchub-bot")
                         .map(|u| u.id.clone())
                         .unwrap_or_default();
                     if mute_user_id
@@ -306,7 +329,14 @@ pub fn AdminOpsDrawer(open: RwSignal<bool>) -> impl IntoView {
                         .is_some_and(|v| v.is_empty())
                         && !first_target.is_empty()
                     {
-                        mute_user_id.try_set(first_target);
+                        mute_user_id.try_set(first_target.clone());
+                    }
+                    if ban_user_id
+                        .try_get_untracked()
+                        .is_some_and(|v| v.is_empty())
+                        && !first_target.is_empty()
+                    {
+                        ban_user_id.try_set(first_target);
                     }
                     users_list.try_set(list);
                 }
@@ -317,11 +347,32 @@ pub fn AdminOpsDrawer(open: RwSignal<bool>) -> impl IntoView {
             if let Ok(mutes) = m_res {
                 mutes_list.try_set(mutes);
             }
+            if let Ok(bans) = b_res {
+                bans_list.try_set(bans);
+            }
+            if let Ok(rep) = r_res {
+                let _ = ctx.open_reports_count.try_set(rep.open_count);
+                reports_list.try_set(rep.reports);
+            }
             if let Ok(audit) = a_res {
                 audit_list.try_set(audit);
             }
         });
     };
+
+    // Keep open Moderation queue synchronized live when new reports arrive or resolve.
+    Effect::new(move |_| {
+        let should_reload = ctx.ws_event.with(|ev| {
+            matches!(
+                ev,
+                Some((_, WsServerEvent::ModerationReportsUpdated { .. }))
+            )
+        });
+        if should_reload && open.get_untracked() && active_tab.get_untracked() == OpsTab::Moderation
+        {
+            load_moderation();
+        }
+    });
 
     let load_backups_and_ops = move || {
         ops_loading.try_set(true);
@@ -497,7 +548,7 @@ pub fn AdminOpsDrawer(open: RwSignal<bool>) -> impl IntoView {
 
     let remove_mute = move |uid: String| {
         spawn_local(async move {
-            let url = format!("/api/hub/admin/mutes/{uid}");
+            let url = format!("/api/hub/admin/mutes/{}", encode_uri_component(&uid));
             match api_delete::<serde_json::Value>(&url).await {
                 Ok(_) => {
                     ctx.show_toast("ok", "Chat timeout removed");
@@ -505,6 +556,160 @@ pub fn AdminOpsDrawer(open: RwSignal<bool>) -> impl IntoView {
                 }
                 Err(err) => {
                     ctx.show_toast("bad", err.message);
+                }
+            }
+        });
+    };
+
+    let resolve_report = move |report_id: String,
+                               action: ReportResolveAction,
+                               mute_hours: Option<i64>| {
+        if resolving_report_id.get_untracked().is_some() {
+            return;
+        }
+        resolving_report_id.set(Some(report_id.clone()));
+        mod_error.set(None);
+        spawn_local(async move {
+            let url = format!(
+                "/api/hub/admin/reports/{}/resolve",
+                encode_uri_component(&report_id)
+            );
+            let req = ResolveMessageReportRequest { action, mute_hours };
+            let res =
+                api_post::<ResolveMessageReportRequest, ResolveMessageReportResponse>(&url, &req)
+                    .await;
+            let _ = resolving_report_id.try_set(None);
+            match res {
+                Ok(done) => {
+                    let _ = ctx.open_reports_count.try_set(done.open_count);
+                    let _ = report_suspend_id.try_set(None);
+                    let toast_msg = match action {
+                        ReportResolveAction::Dismiss => "Report dismissed.",
+                        ReportResolveAction::DeleteMessage => {
+                            "Message deleted and report resolved."
+                        }
+                        ReportResolveAction::MuteAuthor => "Author timed out and report resolved.",
+                    };
+                    ctx.show_toast("ok", toast_msg);
+                    load_moderation();
+                }
+                Err(err) => {
+                    mod_error.try_set(Some(err.message));
+                }
+            }
+        });
+    };
+
+    let submit_ban_for =
+        move |target_uid: String, hours_raw: String, reason_raw: String, clear_main_form: bool| {
+            if ban_saving.get_untracked() {
+                return;
+            }
+            if target_uid.trim().is_empty() {
+                mod_error.set(Some("Select a member to suspend.".to_string()));
+                return;
+            }
+            let clean_reason = reason_raw.trim().to_string();
+            if clean_reason.is_empty() {
+                mod_error.set(Some(
+                    "Enter a reason for suspending this account.".to_string(),
+                ));
+                return;
+            }
+            let hours = if hours_raw.trim().is_empty() {
+                None
+            } else {
+                hours_raw.trim().parse::<i64>().ok()
+            };
+            let req = CreateBanRequest {
+                user_id: target_uid,
+                reason: clean_reason,
+                hours,
+            };
+            ban_saving.set(true);
+            mod_error.set(None);
+            spawn_local(async move {
+                let res = api_post::<CreateBanRequest, UserBan>("/api/hub/admin/bans", &req).await;
+                let _ = ban_saving.try_set(false);
+                match res {
+                    Ok(created) => {
+                        if clear_main_form {
+                            let _ = ban_reason.try_set(String::new());
+                        }
+                        let _ = report_suspend_id.try_set(None);
+                        let _ = report_suspend_reason.try_set(String::new());
+                        ctx.show_toast(
+                            "ok",
+                            format!(
+                                "Suspended {}",
+                                clean_display_name(&created.user.display_name)
+                            ),
+                        );
+                        load_moderation();
+                    }
+                    Err(err) => {
+                        mod_error.try_set(Some(err.message));
+                    }
+                }
+            });
+        };
+
+    let apply_ban = move |ev: leptos::ev::SubmitEvent| {
+        ev.prevent_default();
+        submit_ban_for(
+            ban_user_id.get_untracked(),
+            ban_hours.get_untracked(),
+            ban_reason.get_untracked(),
+            true,
+        );
+    };
+
+    let remove_ban = move |uid: String| {
+        spawn_local(async move {
+            let url = format!("/api/hub/admin/bans/{}", encode_uri_component(&uid));
+            match api_delete::<serde_json::Value>(&url).await {
+                Ok(_) => {
+                    ctx.show_toast("ok", "Account suspension lifted.");
+                    load_moderation();
+                }
+                Err(err) => {
+                    ctx.show_toast("bad", err.message);
+                }
+            }
+        });
+    };
+
+    let purge_selected_user_messages = move |_| {
+        if purging_user.get_untracked() {
+            return;
+        }
+        let target_uid = ban_user_id.get_untracked();
+        if target_uid.trim().is_empty() {
+            mod_error.set(Some("Select a member first.".to_string()));
+            return;
+        }
+        purging_user.set(true);
+        mod_error.set(None);
+        spawn_local(async move {
+            let url = format!(
+                "/api/hub/admin/users/{}/purge-messages",
+                encode_uri_component(&target_uid)
+            );
+            let res = api_post_empty::<PurgeUserMessagesResponse>(&url).await;
+            let _ = purging_user.try_set(false);
+            let _ = confirm_purge.try_set(false);
+            match res {
+                Ok(done) => {
+                    let msg = match done.deleted_count {
+                        0 => "No chat messages found to delete for that member.".to_string(),
+                        1 => "Deleted 1 chat message.".to_string(),
+                        n => format!("Deleted {n} chat messages."),
+                    };
+                    ctx.show_toast("ok", msg);
+                    load_moderation();
+                }
+                Err(err) => {
+                    mod_error.try_set(Some(err.message));
                 }
             }
         });
@@ -641,6 +846,17 @@ pub fn AdminOpsDrawer(open: RwSignal<bool>) -> impl IntoView {
                                     >
                                         <Icon name=tab.icon() class="af-icon--sm" />
                                         <span>{tab.label()}</span>
+                                        {(tab == OpsTab::Moderation).then(move || {
+                                            let count = ctx.open_reports_count.get();
+                                            (count > 0).then(|| view! {
+                                                <span
+                                                    class="mh-ops-tab-badge"
+                                                    aria-label=format!("{count} open reports")
+                                                >
+                                                    {if count > 99 { "99+".to_string() } else { count.to_string() }}
+                                                </span>
+                                            })
+                                        })}
                                     </button>
                                 }
                             })
@@ -974,71 +1190,493 @@ pub fn AdminOpsDrawer(open: RwSignal<bool>) -> impl IntoView {
                                     })}
 
                                     <section class="mh-ops-card">
-                                        <h4 class="mh-ops-card-title">"Timeout member in Chat"</h4>
-                                        <form class="mh-ops-form" on:submit=apply_mute>
-                                            <div class="af-v2-field-row">
-                                                <div class="af-v2-field">
-                                                    <label class="af-v2-label" for="ops-mute-user">"Member"</label>
-                                                    <select
-                                                        id="ops-mute-user"
-                                                        class="af-v2-select"
-                                                        prop:value=move || mute_user_id.get()
-                                                        on:change=move |ev| mute_user_id.set(event_target_value(&ev))
-                                                    >
-                                                        {move || {
-                                                            let members: Vec<UserSummary> = users_list.get().into_iter().filter(|u| !u.is_admin).collect();
-                                                            if members.is_empty() {
-                                                                view! { <option value="">"No non-admin members"</option> }.into_any()
+                                        <div class="mh-ops-bar">
+                                            <h4 class="mh-ops-card-title">"Reported messages"</h4>
+                                            <div class="mh-ops-bar-actions">
+                                                <div class="af-v2-seg" role="group" aria-label="Report queue filter">
+                                                    <button
+                                                        type="button"
+                                                        class=move || {
+                                                            if reports_status.get() == ReportStatus::Open {
+                                                                "af-v2-seg-btn af-v2-seg-btn--active"
                                                             } else {
-                                                                 members.into_iter().map(|u| {
-                                                                    view! { <option value=u.id>{format!("{} (@{})", clean_display_name(&u.display_name), u.username)}</option> }
-                                                                }).collect_view().into_any()
-                                                            }
-                                                        }}
-                                                    </select>
-                                                </div>
-                                                <div class="af-v2-field">
-                                                    <label class="af-v2-label" for="ops-mute-duration">"Duration"</label>
-                                                    <select
-                                                        id="ops-mute-duration"
-                                                        class="af-v2-select"
-                                                        prop:value=move || mute_minutes.get().to_string()
-                                                        on:change=move |ev| {
-                                                            if let Ok(mins) = event_target_value(&ev).parse::<i64>() {
-                                                                mute_minutes.set(mins);
+                                                                "af-v2-seg-btn"
                                                             }
                                                         }
+                                                        aria-pressed=move || (reports_status.get() == ReportStatus::Open).to_string()
+                                                        on:click=move |_| {
+                                                            reports_status.set(ReportStatus::Open);
+                                                            report_suspend_id.set(None);
+                                                            load_moderation();
+                                                        }
                                                     >
-                                                        <option value="15">"15 minutes"</option>
-                                                        <option value="60">"1 hour"</option>
-                                                        <option value="1440">"24 hours"</option>
-                                                        <option value="10080">"7 days"</option>
-                                                    </select>
+                                                        {move || {
+                                                            let c = ctx.open_reports_count.get();
+                                                            if c > 0 {
+                                                                format!("Open ({c})")
+                                                            } else {
+                                                                "Open".to_string()
+                                                            }
+                                                        }}
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        class=move || {
+                                                            if reports_status.get() == ReportStatus::Resolved {
+                                                                "af-v2-seg-btn af-v2-seg-btn--active"
+                                                            } else {
+                                                                "af-v2-seg-btn"
+                                                            }
+                                                        }
+                                                        aria-pressed=move || (reports_status.get() == ReportStatus::Resolved).to_string()
+                                                        on:click=move |_| {
+                                                            reports_status.set(ReportStatus::Resolved);
+                                                            report_suspend_id.set(None);
+                                                            load_moderation();
+                                                        }
+                                                    >
+                                                        "Resolved"
+                                                    </button>
                                                 </div>
-                                            </div>
-                                            <div class="af-v2-field">
-                                                <label class="af-v2-label" for="ops-mute-reason">"Reason (optional)"</label>
-                                                <input
-                                                    id="ops-mute-reason"
-                                                    type="text"
-                                                    class="af-v2-input"
-                                                    maxlength=MAX_MUTE_REASON_CHARS as i64
-                                                    placeholder="e.g. Unmarked spoilers in #movies"
-                                                    prop:value=move || mute_reason.get()
-                                                    on:input=move |ev| mute_reason.set(event_target_value(&ev))
-                                                />
-                                            </div>
-                                            <div class="af-v2-toolbar-group">
                                                 <button
-                                                    type="submit"
-                                                    class="af-v2-btn-primary af-v2-btn-primary--sm"
-                                                    disabled=move || mute_saving.get()
+                                                    type="button"
+                                                    class="af-v2-icon-btn"
+                                                    data-variant="ghost"
+                                                    aria-label="Refresh reports"
+                                                    title="Refresh reports"
+                                                    disabled=move || mod_loading.get()
+                                                    on:click=move |_| load_moderation()
                                                 >
-                                                    <Icon name=IconName::VolumeX class="af-icon--sm" />
-                                                    <span>{move || if mute_saving.get() { "Applying..." } else { "Apply timeout" }}</span>
+                                                    <Icon name=IconName::RefreshCw class="af-icon--sm" />
                                                 </button>
                                             </div>
-                                        </form>
+                                        </div>
+
+                                        {move || {
+                                            let items = reports_list.get();
+                                            if items.is_empty() {
+                                                let hint = if reports_status.get() == ReportStatus::Open {
+                                                    "No open message reports right now."
+                                                } else {
+                                                    "No resolved message reports yet."
+                                                };
+                                                view! { <p class="af-v2-hint">{hint}</p> }.into_any()
+                                            } else {
+                                                view! {
+                                                    <div class="mh-ops-list">
+                                                        {items.into_iter().map(|rep| {
+                                                            let rep_id = rep.id.clone();
+                                                            let rep_id_dismiss = rep.id.clone();
+                                                            let rep_id_del = rep.id.clone();
+                                                            let rep_id_mute = rep.id.clone();
+                                                            let rep_id_susp_toggle = rep.id.clone();
+                                                            let rep_id_susp_check = rep.id.clone();
+                                                            let author_id = rep.author.id.clone();
+                                                            let author_name = clean_display_name(&rep.author.display_name);
+                                                            let author_is_admin = rep.author.is_admin;
+                                                            let channel_slug = rep.channel_slug.clone();
+                                                            let channel_for_reason = rep.channel_slug.clone();
+                                                            let reporter_label = if rep.reporter_count == 1 {
+                                                                "1 report".to_string()
+                                                            } else {
+                                                                format!("{} reports", rep.reporter_count)
+                                                            };
+                                                            let is_open_item = rep.status == ReportStatus::Open;
+                                                            let message_deleted = rep.message_deleted;
+                                                            view! {
+                                                                <article class="mh-report-card">
+                                                                    <div class="mh-report-card-head">
+                                                                        <div class="mh-report-card-meta">
+                                                                            <Chip tone="accent" xs=true>{format!("#{channel_slug}")}</Chip>
+                                                                            <strong>{author_name}</strong>
+                                                                            <span class="mh-muted">{format!("(@{}) · {}", rep.author.username, fmt_relative_time(&rep.created_at))}</span>
+                                                                        </div>
+                                                                        <div class="mh-report-card-badges">
+                                                                            <Chip tone="warn" xs=true>{reporter_label}</Chip>
+                                                                            {rep.reasons.into_iter().map(|reason| {
+                                                                                view! { <Chip tone="neutral" xs=true>{reason.label()}</Chip> }
+                                                                            }).collect_view()}
+                                                                            {message_deleted.then(|| view! { <Chip tone="bad" xs=true>"Deleted"</Chip> })}
+                                                                            {rep.resolution_action.map(|act| view! { <Chip tone="ok" xs=true>{act.label()}</Chip> })}
+                                                                        </div>
+                                                                    </div>
+
+                                                                    <blockquote class="mh-report-excerpt">{rep.message_excerpt}</blockquote>
+
+                                                                    {(!rep.notes.is_empty()).then(|| view! {
+                                                                        <ul class="mh-report-notes">
+                                                                            {rep.notes.into_iter().map(|n| view! { <li>{n}</li> }).collect_view()}
+                                                                        </ul>
+                                                                    })}
+
+                                                                    {if is_open_item {
+                                                                        let rep_id_busy = rep_id.clone();
+                                                                        view! {
+                                                                            <div class="mh-report-actions">
+                                                                                <button
+                                                                                    type="button"
+                                                                                    class="af-v2-btn af-v2-btn--xs"
+                                                                                    data-variant="ghost"
+                                                                                    disabled=move || resolving_report_id.get().is_some()
+                                                                                    on:click=move |_| resolve_report(rep_id_dismiss.clone(), ReportResolveAction::Dismiss, None)
+                                                                                >
+                                                                                    "Dismiss"
+                                                                                </button>
+                                                                                {(!message_deleted).then(|| view! {
+                                                                                    <button
+                                                                                        type="button"
+                                                                                        class="af-v2-btn af-v2-btn--xs"
+                                                                                        data-tone="bad"
+                                                                                        disabled=move || resolving_report_id.get().is_some()
+                                                                                        on:click=move |_| resolve_report(rep_id_del.clone(), ReportResolveAction::DeleteMessage, None)
+                                                                                    >
+                                                                                        <Icon name=IconName::Trash2 class="af-icon--sm" />
+                                                                                        <span>"Delete message"</span>
+                                                                                    </button>
+                                                                                })}
+                                                                                {(!author_is_admin).then(|| {
+                                                                                    let default_reason = format!("Reported message in #{channel_for_reason}");
+                                                                                    view! {
+                                                                                        <button
+                                                                                            type="button"
+                                                                                            class="af-v2-btn af-v2-btn--xs"
+                                                                                            data-tone="warn"
+                                                                                            disabled=move || resolving_report_id.get().is_some()
+                                                                                            on:click=move |_| resolve_report(rep_id_mute.clone(), ReportResolveAction::MuteAuthor, Some(24))
+                                                                                        >
+                                                                                            <Icon name=IconName::VolumeX class="af-icon--sm" />
+                                                                                            <span>"Timeout 24h"</span>
+                                                                                        </button>
+                                                                                        <button
+                                                                                            type="button"
+                                                                                            class="af-v2-btn af-v2-btn--xs"
+                                                                                            data-tone="bad"
+                                                                                            disabled=move || resolving_report_id.get().is_some() || ban_saving.get()
+                                                                                            on:click=move |_| {
+                                                                                                if report_suspend_id.get_untracked().as_deref() == Some(rep_id_susp_toggle.as_str()) {
+                                                                                                    report_suspend_id.set(None);
+                                                                                                } else {
+                                                                                                    report_suspend_hours.set("24".to_string());
+                                                                                                    report_suspend_reason.set(default_reason.clone());
+                                                                                                    report_suspend_id.set(Some(rep_id_susp_toggle.clone()));
+                                                                                                }
+                                                                                            }
+                                                                                        >
+                                                                                            <Icon name=IconName::Ban class="af-icon--sm" />
+                                                                                            <span>"Suspend"</span>
+                                                                                        </button>
+                                                                                    }
+                                                                                })}
+                                                                            </div>
+                                                                            {move || {
+                                                                                let is_suspending = report_suspend_id.get().as_deref() == Some(rep_id_susp_check.as_str());
+                                                                                let uid_for_ban = author_id.clone();
+                                                                                let dur_id = format!("report-susp-dur-{rep_id_busy}");
+                                                                                let dur_for = dur_id.clone();
+                                                                                let reason_id = format!("report-susp-reason-{rep_id_busy}");
+                                                                                let reason_for = reason_id.clone();
+                                                                                is_suspending.then(move || view! {
+                                                                                    <div class="mh-report-suspend-box">
+                                                                                        <div class="af-v2-field-row">
+                                                                                            <div class="af-v2-field">
+                                                                                                <label class="af-v2-label" for=dur_for>"Suspension length"</label>
+                                                                                                <select
+                                                                                                    id=dur_id
+                                                                                                    class="af-v2-select"
+                                                                                                    prop:value=move || report_suspend_hours.get()
+                                                                                                    on:change=move |ev| report_suspend_hours.set(event_target_value(&ev))
+                                                                                                >
+                                                                                                    <option value="24">"24 hours"</option>
+                                                                                                    <option value="168">"7 days"</option>
+                                                                                                    <option value="720">"30 days"</option>
+                                                                                                    <option value="">"Permanent"</option>
+                                                                                                </select>
+                                                                                            </div>
+                                                                                            <div class="af-v2-field">
+                                                                                                <label class="af-v2-label" for=reason_for>"Reason"</label>
+                                                                                                <input
+                                                                                                    id=reason_id
+                                                                                                    type="text"
+                                                                                                    class="af-v2-input"
+                                                                                                    maxlength=MAX_BAN_REASON_CHARS as i64
+                                                                                                    prop:value=move || report_suspend_reason.get()
+                                                                                                    on:input=move |ev| report_suspend_reason.set(event_target_value(&ev))
+                                                                                                />
+                                                                                            </div>
+                                                                                        </div>
+                                                                                        <div class="mh-report-actions">
+                                                                                            <button
+                                                                                                type="button"
+                                                                                                class="af-v2-btn af-v2-btn--xs"
+                                                                                                data-tone="bad"
+                                                                                                disabled=move || ban_saving.get()
+                                                                                                on:click=move |_| {
+                                                                                                    submit_ban_for(
+                                                                                                        uid_for_ban.clone(),
+                                                                                                        report_suspend_hours.get_untracked(),
+                                                                                                        report_suspend_reason.get_untracked(),
+                                                                                                        false,
+                                                                                                    );
+                                                                                                }
+                                                                                            >
+                                                                                                {move || if ban_saving.get() { "Suspending..." } else { "Confirm suspend" }}
+                                                                                            </button>
+                                                                                            <button
+                                                                                                type="button"
+                                                                                                class="af-v2-btn af-v2-btn--xs"
+                                                                                                data-variant="ghost"
+                                                                                                on:click=move |_| report_suspend_id.set(None)
+                                                                                            >
+                                                                                                "Cancel"
+                                                                                            </button>
+                                                                                        </div>
+                                                                                    </div>
+                                                                                })
+                                                                            }}
+                                                                        }.into_any()
+                                                                    } else {
+                                                                        let resolved_meta = match (rep.resolved_by, rep.resolved_at) {
+                                                                            (Some(by), Some(at)) => format!(
+                                                                                "Reviewed by {} · {}",
+                                                                                clean_display_name(&by.display_name),
+                                                                                fmt_relative_time(&at)
+                                                                            ),
+                                                                            (None, Some(at)) => format!("Reviewed {}", fmt_relative_time(&at)),
+                                                                            _ => "Reviewed".to_string(),
+                                                                        };
+                                                                        view! {
+                                                                            <div class="mh-ops-subtext">{resolved_meta}</div>
+                                                                        }.into_any()
+                                                                    }}
+                                                                </article>
+                                                            }
+                                                        }).collect_view()}
+                                                    </div>
+                                                }.into_any()
+                                            }
+                                        }}
+                                    </section>
+
+                                    <div class="mh-ops-two-col">
+                                        <section class="mh-ops-card">
+                                            <h4 class="mh-ops-card-title">"Timeout member in Chat"</h4>
+                                            <form class="mh-ops-form" on:submit=apply_mute>
+                                                <div class="af-v2-field-row">
+                                                    <div class="af-v2-field">
+                                                        <label class="af-v2-label" for="ops-mute-user">"Member"</label>
+                                                        <select
+                                                            id="ops-mute-user"
+                                                            class="af-v2-select"
+                                                            prop:value=move || mute_user_id.get()
+                                                            on:change=move |ev| mute_user_id.set(event_target_value(&ev))
+                                                        >
+                                                            {move || {
+                                                                let members: Vec<UserSummary> = users_list
+                                                                    .get()
+                                                                    .into_iter()
+                                                                    .filter(|u| !u.is_admin && u.id != "system-mchub-bot")
+                                                                    .collect();
+                                                                if members.is_empty() {
+                                                                    view! { <option value="">"No non-admin members"</option> }.into_any()
+                                                                } else {
+                                                                    members.into_iter().map(|u| {
+                                                                        view! { <option value=u.id>{format!("{} (@{})", clean_display_name(&u.display_name), u.username)}</option> }
+                                                                    }).collect_view().into_any()
+                                                                }
+                                                            }}
+                                                        </select>
+                                                    </div>
+                                                    <div class="af-v2-field">
+                                                        <label class="af-v2-label" for="ops-mute-duration">"Duration"</label>
+                                                        <select
+                                                            id="ops-mute-duration"
+                                                            class="af-v2-select"
+                                                            prop:value=move || mute_minutes.get().to_string()
+                                                            on:change=move |ev| {
+                                                                if let Ok(mins) = event_target_value(&ev).parse::<i64>() {
+                                                                    mute_minutes.set(mins);
+                                                                }
+                                                            }
+                                                        >
+                                                            <option value="15">"15 minutes"</option>
+                                                            <option value="60">"1 hour"</option>
+                                                            <option value="1440">"24 hours"</option>
+                                                            <option value="10080">"7 days"</option>
+                                                        </select>
+                                                    </div>
+                                                </div>
+                                                <div class="af-v2-field">
+                                                    <label class="af-v2-label" for="ops-mute-reason">"Reason (optional)"</label>
+                                                    <input
+                                                        id="ops-mute-reason"
+                                                        type="text"
+                                                        class="af-v2-input"
+                                                        maxlength=MAX_MUTE_REASON_CHARS as i64
+                                                        placeholder="e.g. Unmarked spoilers in #movies"
+                                                        prop:value=move || mute_reason.get()
+                                                        on:input=move |ev| mute_reason.set(event_target_value(&ev))
+                                                    />
+                                                </div>
+                                                <div class="af-v2-toolbar-group">
+                                                    <button
+                                                        type="submit"
+                                                        class="af-v2-btn-primary af-v2-btn-primary--sm"
+                                                        disabled=move || mute_saving.get()
+                                                    >
+                                                        <Icon name=IconName::VolumeX class="af-icon--sm" />
+                                                        <span>{move || if mute_saving.get() { "Applying..." } else { "Apply timeout" }}</span>
+                                                    </button>
+                                                </div>
+                                            </form>
+                                        </section>
+
+                                        <section class="mh-ops-card">
+                                            <h4 class="mh-ops-card-title">"Suspend account"</h4>
+                                            <form class="mh-ops-form" on:submit=apply_ban>
+                                                <div class="af-v2-field-row">
+                                                    <div class="af-v2-field">
+                                                        <label class="af-v2-label" for="ops-ban-user">"Member"</label>
+                                                        <select
+                                                            id="ops-ban-user"
+                                                            class="af-v2-select"
+                                                            prop:value=move || ban_user_id.get()
+                                                            on:change=move |ev| {
+                                                                ban_user_id.set(event_target_value(&ev));
+                                                                confirm_purge.set(false);
+                                                            }
+                                                        >
+                                                            {move || {
+                                                                let members: Vec<UserSummary> = users_list
+                                                                    .get()
+                                                                    .into_iter()
+                                                                    .filter(|u| !u.is_admin && u.id != "system-mchub-bot")
+                                                                    .collect();
+                                                                if members.is_empty() {
+                                                                    view! { <option value="">"No non-admin members"</option> }.into_any()
+                                                                } else {
+                                                                    members.into_iter().map(|u| {
+                                                                        view! { <option value=u.id>{format!("{} (@{})", clean_display_name(&u.display_name), u.username)}</option> }
+                                                                    }).collect_view().into_any()
+                                                                }
+                                                            }}
+                                                        </select>
+                                                    </div>
+                                                    <div class="af-v2-field">
+                                                        <label class="af-v2-label" for="ops-ban-duration">"Duration"</label>
+                                                        <select
+                                                            id="ops-ban-duration"
+                                                            class="af-v2-select"
+                                                            prop:value=move || ban_hours.get()
+                                                            on:change=move |ev| ban_hours.set(event_target_value(&ev))
+                                                        >
+                                                            <option value="24">"24 hours"</option>
+                                                            <option value="168">"7 days"</option>
+                                                            <option value="720">"30 days"</option>
+                                                            <option value="">"Permanent"</option>
+                                                        </select>
+                                                    </div>
+                                                </div>
+                                                <div class="af-v2-field">
+                                                    <label class="af-v2-label" for="ops-ban-reason">"Reason"</label>
+                                                    <input
+                                                        id="ops-ban-reason"
+                                                        type="text"
+                                                        class="af-v2-input"
+                                                        maxlength=MAX_BAN_REASON_CHARS as i64
+                                                        placeholder="e.g. Repeated harassment after warning"
+                                                        prop:value=move || ban_reason.get()
+                                                        on:input=move |ev| ban_reason.set(event_target_value(&ev))
+                                                    />
+                                                </div>
+                                                <div class="mh-report-actions">
+                                                    <button
+                                                        type="submit"
+                                                        class="af-v2-btn af-v2-btn--sm"
+                                                        data-tone="bad"
+                                                        disabled=move || ban_saving.get()
+                                                    >
+                                                        <Icon name=IconName::Ban class="af-icon--sm" />
+                                                        <span>{move || if ban_saving.get() { "Suspending..." } else { "Suspend" }}</span>
+                                                    </button>
+                                                    {move || {
+                                                        if confirm_purge.get() {
+                                                            view! {
+                                                                <button
+                                                                    type="button"
+                                                                    class="af-v2-btn af-v2-btn--sm"
+                                                                    data-tone="bad"
+                                                                    disabled=move || purging_user.get()
+                                                                    on:click=purge_selected_user_messages
+                                                                >
+                                                                    {move || if purging_user.get() { "Purging..." } else { "Confirm purge" }}
+                                                                </button>
+                                                                <button
+                                                                    type="button"
+                                                                    class="af-v2-btn af-v2-btn--sm"
+                                                                    data-variant="ghost"
+                                                                    on:click=move |_| confirm_purge.set(false)
+                                                                >
+                                                                    "Cancel"
+                                                                </button>
+                                                            }.into_any()
+                                                        } else {
+                                                            view! {
+                                                                <button
+                                                                    type="button"
+                                                                    class="af-v2-btn af-v2-btn--sm"
+                                                                    data-variant="ghost"
+                                                                    disabled=move || purging_user.get() || ban_user_id.with(|u| u.is_empty())
+                                                                    on:click=move |_| confirm_purge.set(true)
+                                                                >
+                                                                    <Icon name=IconName::Trash2 class="af-icon--sm" />
+                                                                    <span>"Purge messages"</span>
+                                                                </button>
+                                                            }.into_any()
+                                                        }
+                                                    }}
+                                                </div>
+                                            </form>
+                                        </section>
+                                    </div>
+
+                                    <section class="mh-ops-card">
+                                        <div class="mh-ops-bar">
+                                            <h4 class="mh-ops-card-title">"Suspended accounts"</h4>
+                                        </div>
+                                        {move || {
+                                            let bans = bans_list.get();
+                                            if bans.is_empty() {
+                                                view! { <p class="af-v2-hint">"No accounts are currently suspended."</p> }.into_any()
+                                            } else {
+                                                view! {
+                                                    <div class="mh-ops-list">
+                                                        {bans.into_iter().map(|b| {
+                                                            let uid = b.user.id.clone();
+                                                            let expiry_label = match b.banned_until.as_deref() {
+                                                                Some(until) => format!("until {}", fmt_date_time(until)),
+                                                                None => "permanent".to_string(),
+                                                            };
+                                                            view! {
+                                                                <div class="mh-ops-list-row">
+                                                                    <div>
+                                                                        <strong>{clean_display_name(&b.user.display_name)}</strong>
+                                                                        <span class="mh-muted">{format!(" (@{}) · {expiry_label}", b.user.username)}</span>
+                                                                        <div class="mh-ops-subtext">{b.reason}</div>
+                                                                    </div>
+                                                                    <button
+                                                                        type="button"
+                                                                        class="af-v2-btn af-v2-btn--xs"
+                                                                        on:click=move |_| remove_ban(uid.clone())
+                                                                    >
+                                                                        "Unban"
+                                                                    </button>
+                                                                </div>
+                                                            }
+                                                        }).collect_view()}
+                                                    </div>
+                                                }.into_any()
+                                            }
+                                        }}
                                     </section>
 
                                     <section class="mh-ops-card">

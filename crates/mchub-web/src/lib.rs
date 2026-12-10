@@ -6,6 +6,7 @@ pub mod components;
 pub mod icons;
 pub mod modals;
 pub mod pages;
+pub mod report_modal;
 pub mod sessions;
 pub mod shell;
 
@@ -16,10 +17,11 @@ use gloo_events::EventListener;
 use gloo_timers::future::TimeoutFuture;
 use leptos::prelude::*;
 use mchub_models::{
-    Announcement, AnnouncementsResponse, ChannelsResponse, ConnectedDevice, DeviceFormFactor,
-    IssueListResponse, MediaItem, MediaKind, MediaRef, NotificationItem, NotificationsResponse,
-    PublicConfig, SessionResponse, SyncSnapshotResponse, SyncedDraft, UpdateWorkspaceStateRequest,
-    UpsertDraftRequest, UserSummary, UserWorkspaceState, WsClientEvent, WsServerEvent,
+    AdminReportsResponse, Announcement, AnnouncementsResponse, ChannelsResponse, ConnectedDevice,
+    DeviceFormFactor, IssueListResponse, MediaItem, MediaKind, MediaRef, NotificationItem,
+    NotificationsResponse, PublicConfig, SessionResponse, SyncSnapshotResponse, SyncedDraft,
+    UpdateWorkspaceStateRequest, UpsertDraftRequest, UserSummary, UserWorkspaceState,
+    WsClientEvent, WsServerEvent,
 };
 use wasm_bindgen_futures::spawn_local;
 
@@ -484,6 +486,7 @@ pub struct AppContext {
     pub ws_event: RwSignal<Option<(u64, WsServerEvent)>>,
     pub online_users: RwSignal<Vec<UserSummary>>,
     pub open_issues_count: RwSignal<i64>,
+    pub open_reports_count: RwSignal<i64>,
     pub announcements: RwSignal<Vec<Announcement>>,
     pub notifications: RwSignal<Vec<NotificationItem>>,
     pub unread_notifications: RwSignal<i64>,
@@ -557,6 +560,7 @@ impl AppContext {
         let _ = self.ws_connected.try_set(false);
         let _ = self.online_users.try_set(Vec::new());
         let _ = self.open_issues_count.try_set(0);
+        let _ = self.open_reports_count.try_set(0);
         let _ = self.announcements.try_set(Vec::new());
         let _ = self.notifications.try_set(Vec::new());
         let _ = self.unread_notifications.try_set(0);
@@ -1112,6 +1116,20 @@ impl AppContext {
             if let Ok(snap) = sync_res {
                 ctx.apply_sync_snapshot(snap, is_initial_boot);
             }
+            let is_admin = ctx
+                .session
+                .try_get_untracked()
+                .flatten()
+                .is_some_and(|s| s.user.is_admin);
+            if is_admin {
+                if let Ok(rep) = api::api_get::<AdminReportsResponse>(
+                    "/api/hub/admin/reports?status=open&limit=1",
+                )
+                .await
+                {
+                    let _ = ctx.open_reports_count.try_set(rep.open_count);
+                }
+            }
         });
     }
 
@@ -1227,6 +1245,7 @@ pub fn App() -> impl IntoView {
         ws_event: RwSignal::new(None),
         online_users: RwSignal::new(Vec::new()),
         open_issues_count: RwSignal::new(0),
+        open_reports_count: RwSignal::new(0),
         announcements: RwSignal::new(Vec::new()),
         notifications: RwSignal::new(Vec::new()),
         unread_notifications: RwSignal::new(0),
