@@ -52,15 +52,16 @@ fn sanitize_header_part(raw: &str) -> String {
 
 pub fn build_auth_header(device_id: &str, token: Option<&str>) -> String {
     let dev = sanitize_header_part(device_id);
+    let ver = env!("CARGO_PKG_VERSION");
     match token {
         Some(tok) if !tok.is_empty() => {
             let safe_tok = sanitize_header_part(tok);
             format!(
-                r#"MediaBrowser Client="McHub", Device="McHub Web", DeviceId="{dev}", Version="0.1.0", Token="{safe_tok}""#
+                r#"MediaBrowser Client="McHub", Device="McHub Web", DeviceId="{dev}", Version="{ver}", Token="{safe_tok}""#
             )
         }
         _ => format!(
-            r#"MediaBrowser Client="McHub", Device="McHub Web", DeviceId="{dev}", Version="0.1.0""#
+            r#"MediaBrowser Client="McHub", Device="McHub Web", DeviceId="{dev}", Version="{ver}""#
         ),
     }
 }

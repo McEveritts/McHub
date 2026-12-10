@@ -4,6 +4,8 @@ All notable changes to **McHub** are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-09
+
 ### Added
 - **Self-service session management**: Added `GET /api/hub/auth/sessions`, `DELETE /api/hub/auth/sessions/:id`, and `POST /api/hub/auth/sessions/revoke-others` (CSRF-checked, opaque public session IDs, `Cache-Control: no-store`) with SQLite schema migration v5 (throttled `last_seen_at`, User-Agent device labels, `/24` or `/48` truncated IP prefixes), instant WebSocket disconnection (close code `4001`) on revocation and logout, and a **Signed-in sessions** dialog in the account menu.
 - **Admin backup downloads**: Added `GET /api/hub/admin/backups/:name/download` (strictly validated against listed backups, symlink/traversal-safe, streamed with `Content-Disposition: attachment` and `Cache-Control: no-store`, audited as `backup_downloaded`) with per-row **Download** links in Admin Operations → Backups.
