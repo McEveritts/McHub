@@ -79,6 +79,6 @@ EXPOSE 8080
 USER 10001:10001
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD ["curl", "-fsS", "http://127.0.0.1:8080/api/hub/health"]
+    CMD ["curl", "-fsS", "http://127.0.0.1:8080/api/hub/ready"]
 
 ENTRYPOINT ["/app/mchub-server"]

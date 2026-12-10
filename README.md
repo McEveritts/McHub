@@ -39,8 +39,8 @@
    ```bash
    docker compose up -d
    ```
-   [`docker-compose.yml`](docker-compose.yml) maps `127.0.0.1:8080:8080` by default, mounts a persistent named volume at `/data`, runs as non-root UID `10001` with a read-only root filesystem, and health-checks `/api/hub/health`.
-3. Put a TLS-terminating reverse proxy ([`deploy/Caddyfile.example`](deploy/Caddyfile.example) or [`deploy/nginx.conf.example`](deploy/nginx.conf.example)) in front of `127.0.0.1:8080`, then set `MCHUB_TRUST_PROXY=true` in `.env` and restart (`docker compose up -d`).
+   [`docker-compose.yml`](docker-compose.yml) maps `127.0.0.1:8080:8080` by default, mounts a persistent named volume at `/data`, runs as non-root UID `10001` with a read-only root filesystem, and health-checks `/api/hub/ready`.
+3. Put a TLS-terminating reverse proxy ([`deploy/Caddyfile.example`](deploy/Caddyfile.example) or [`deploy/nginx.conf.example`](deploy/nginx.conf.example)) in front of `127.0.0.1:8080`, then set `MCHUB_TRUST_PROXY=true` in `.env` (and add your proxy IP or Docker bridge subnet to `MCHUB_TRUSTED_PROXIES` if the proxy connects from a non-loopback address) and restart (`docker compose up -d`).
 
 > **Note:** Inside Docker, `docker-compose.yml` overrides `MCHUB_BIND=0.0.0.0:8080`, `MCHUB_DATA_DIR=/data`, and `MCHUB_DIST_DIR=/app/dist` so the host loopback port mapping works seamlessly with `.env.example`.
 
@@ -53,10 +53,10 @@ Prerequisites: Rust stable with `wasm32-unknown-unknown`, [`trunk`](https://trun
 ```
 
 Open `http://127.0.0.1:8080` and sign in with a demo account:
-- Member: `alex` / `demo` (or `sam` / `demo`)
-- Administrator: `admin` / `admin`
+- Members: `alex` / `demo` (`Alex Rivera`), `sam` / `demo` (`Sam Chen`)
+- Administrator: `admin` / `admin` (display name `Taylor (Admin)`)
 
-Demo mode ships a deterministic Jellyfin catalog, flat poster placeholders, seeded `#tv`/`#movies`/`#live-tv` discussions, sample issue reports, and a built-in preview at `/seerr-proxy/` showing the logged-in user. **Never enable `MCHUB_DEMO_MODE=true` on a public deployment.**
+Demo mode ships a deterministic Jellyfin catalog, flat poster placeholders, seeded `#tv`/`#movies`/`#live-tv` discussions, sample issue reports, and a built-in preview at `/seerr-proxy/` showing the logged-in user. McHub refuses to start with `MCHUB_DEMO_MODE=true` on any non-loopback `MCHUB_BIND` address unless `MCHUB_DEMO_ALLOW_PUBLIC=true` is also set. **Never enable demo mode on a production deployment.**
 
 ### Option 3: Bare-metal Linux with `systemd`
 
@@ -81,7 +81,7 @@ Demo mode ships a deterministic Jellyfin catalog, flat poster placeholders, seed
    sudo systemctl enable --now mchub
    sudo systemctl status mchub
    ```
-5. Front `127.0.0.1:8080` with Caddy ([`deploy/Caddyfile.example`](deploy/Caddyfile.example)) or Nginx ([`deploy/nginx.conf.example`](deploy/nginx.conf.example)) for HTTPS at `https://hub.example.com`, and set `MCHUB_TRUST_PROXY=true` in `/etc/mchub/mchub.env`.
+5. Front `127.0.0.1:8080` with Caddy ([`deploy/Caddyfile.example`](deploy/Caddyfile.example)) or Nginx ([`deploy/nginx.conf.example`](deploy/nginx.conf.example)) for HTTPS at `https://hub.example.com`, and set `MCHUB_TRUST_PROXY=true` in `/etc/mchub/mchub.env` (`MCHUB_TRUSTED_PROXIES` defaults to `127.0.0.0/8,::1/128`, which already matches a local reverse proxy).
 
 ## Configuration Reference
 
@@ -91,14 +91,16 @@ McHub loads environment variables from the process environment and an optional `
 
 | Variable | Description | Default | Secret |
 | :--- | :--- | :--- | :--- |
-| `MCHUB_BIND` | Socket address and port to listen on. Use `127.0.0.1:8080` behind a local reverse proxy; Docker sets `0.0.0.0:8080`. | `0.0.0.0:8080` (`.env.example`: `127.0.0.1:8080`) | No |
-| `MCHUB_PUBLIC_URL` | External `http`/`https` origin used for CSRF checks, `Secure` cookies, and outbound alert links (e.g. `https://hub.example.com`). Always set explicitly in production. | Set explicitly | No |
-| `MCHUB_DATA_DIR` | Directory for `mchub.sqlite`, auto-generated `master.key`, `uploads/issues/`, and `backups/`. | `./data` (Docker: `/data`) | No |
+| `MCHUB_BIND` | Socket address and port to listen on. Keep `127.0.0.1:8080` behind a local reverse proxy; Docker sets `0.0.0.0:8080` inside the container. | `127.0.0.1:8080` (Docker: `0.0.0.0:8080`) | No |
+| `MCHUB_PUBLIC_URL` | External `http`/`https` origin used for CSRF checks, `Secure` cookies, CSP `connect-src`, and outbound alert links (e.g. `https://hub.example.com`). Logs a startup warning if unset; always set explicitly behind HTTPS. | `http://<bind>` (`0.0.0.0` / `::` maps to `localhost`) | No |
+| `MCHUB_DATA_DIR` | Directory for `mchub.sqlite`, auto-generated `master.key`, `uploads/issues/`, and `backups/`. Tightened to `0700` on Unix. | `./data` (Docker: `/data`) | No |
 | `MCHUB_DIST_DIR` | Directory containing the compiled WASM frontend (`trunk build --release`). | `./dist` (Docker: `/app/dist`) | No |
-| `MCHUB_SESSION_SECRET` | Optional 64-char hex key (`openssl rand -hex 32`) for the AES-256-GCM token vault. If omitted, McHub generates `$MCHUB_DATA_DIR/master.key` (`0600`). | Auto-generated `master.key` | **Yes** |
+| `MCHUB_SESSION_SECRET` | Optional AES-256-GCM token vault key. Accepts **exactly 64 hex chars** (32 raw bytes, e.g. `openssl rand -hex 32`) **or** a **passphrase >= 32 chars** (derived via HKDF-SHA256; legacy SHA-256 ciphertexts still decrypt and re-encrypt transparently). Shorter values fail startup. If omitted, McHub generates `$MCHUB_DATA_DIR/master.key` (`0600`). | Auto-generated `master.key` | **Yes** |
 | `MCHUB_SESSION_TTL_HOURS` | Session cookie lifetime in hours (clamped `1..=720`). | `168` (7 days) | No |
-| `MCHUB_TRUST_PROXY` | Honor `X-Forwarded-Proto`, `X-Forwarded-Host`, `X-Real-IP`, and `X-Forwarded-For`. Enable **only** when reachable exclusively through your own reverse proxy. | `false` | No |
-| `MCHUB_DEMO_MODE` | Opt-in mock mode without live Jellyfin/Jellyseerr (`alex`/`demo`, `sam`/`demo`, `admin`/`admin`). Keep `false` in production. | `false` | No |
+| `MCHUB_TRUST_PROXY` | Honor `X-Forwarded-Proto`, `X-Forwarded-Host`, `X-Real-IP`, `X-Forwarded-For`, and `Forwarded` headers **only** when the direct peer IP matches `MCHUB_TRUSTED_PROXIES` (headers from untrusted peers are stripped). Enable only behind your own reverse proxy. | `false` | No |
+| `MCHUB_TRUSTED_PROXIES` | Comma-separated IP addresses or CIDRs (IPv4/IPv6) trusted as reverse proxies when `MCHUB_TRUST_PROXY=true`. Ignored when `MCHUB_TRUST_PROXY=false`. | `127.0.0.0/8,::1/128` | No |
+| `MCHUB_DEMO_MODE` | Opt-in mock mode without live Jellyfin/Jellyseerr (`alex`/`demo`, `sam`/`demo`, `admin`/`admin` as `"Taylor (Admin)"`). Refuses non-loopback binds unless `MCHUB_DEMO_ALLOW_PUBLIC=true`. Keep `false` in production. | `false` | No |
+| `MCHUB_DEMO_ALLOW_PUBLIC` | Explicitly allows `MCHUB_DEMO_MODE=true` to start on a non-loopback `MCHUB_BIND` address (logs a warning). Leave `false` in production. | `false` | No |
 | `RUST_LOG` | `tracing_subscriber` log filter expression. | `mchub_server=info,tower_http=info` | No |
 
 ### Upstream Media Services
@@ -119,9 +121,24 @@ McHub loads environment variables from the process environment and an optional `
 
 | Variable | Description | Default | Secret |
 | :--- | :--- | :--- | :--- |
-| `MCHUB_SEERR_WEBHOOK_SECRET` | Shared secret for `POST /api/hub/webhooks/seerr` (sent via `X-McHub-Webhook-Secret` or `Authorization: Bearer`). Endpoint fails closed (`503`) when unset. | — (disabled) | **Yes** |
-| `MCHUB_INGEST_WEBHOOK_SECRET` | Shared secret for batched "Just Added" posts at `POST /api/hub/webhooks/just-added` (Jellyfin Webhook Plugin, Sonarr, Radarr). Endpoint fails closed (`503`) when unset. | — (disabled) | **Yes** |
+| `MCHUB_SEERR_WEBHOOK_SECRET` | Shared secret for `POST /api/hub/webhooks/seerr`. Send via `X-McHub-Secret`, `X-McHub-Webhook-Secret`, `Authorization: Bearer <secret>`, or HTTP Basic password (`?secret=` query parameter is rejected). Endpoint fails closed (`503`) when unset and is rate-limited per IP. | — (disabled) | **Yes** |
+| `MCHUB_INGEST_WEBHOOK_SECRET` | Shared secret for batched "Just Added" posts at `POST /api/hub/webhooks/just-added` (Jellyfin Webhook Plugin, Sonarr, Radarr). Accepts the same header/Basic auth methods as above (`?secret=` is rejected), fails closed (`503`) when unset, and is rate-limited per IP. | — (disabled) | **Yes** |
 | `MCHUB_INGEST_DEBOUNCE_SECS` | Debounce window in seconds before flushing batched "Just Added" Library Bot posts (clamped `1..=300`). | `12` | No |
+
+#### Configuring Inbound Webhooks
+
+Both `POST /api/hub/webhooks/seerr` and `POST /api/hub/webhooks/just-added` verify the configured secret in constant time and reject `?secret=` query strings (`401 Unauthorized`) so secrets are never written into reverse-proxy access logs. Both endpoints enforce per-IP sliding-window rate limits (`60` requests / `60s` and `10` failed auth attempts / `60s`).
+
+Send the secret using **any one** of:
+- `X-McHub-Secret: <secret>` header
+- `X-McHub-Webhook-Secret: <secret>` header
+- `Authorization: Bearer <secret>` header
+- HTTP Basic authentication password (`Authorization: Basic ...`, username ignored)
+
+Quick setup for common media services:
+- **Jellyseerr / Seerr** (`POST https://hub.example.com/api/hub/webhooks/seerr`): Under **Settings → Notifications → Webhook**, set **Webhook URL** to `https://hub.example.com/api/hub/webhooks/seerr` and **Authorization Header** to `Bearer <MCHUB_SEERR_WEBHOOK_SECRET>`.
+- **Jellyfin Webhook Plugin** (`POST https://hub.example.com/api/hub/webhooks/just-added`): Add a **Generic Destination** pointing to `https://hub.example.com/api/hub/webhooks/just-added`, enable **Item Added** for Movies and Episodes, and add a custom request header `X-McHub-Webhook-Secret` (or `X-McHub-Secret`) set to `<MCHUB_INGEST_WEBHOOK_SECRET>`.
+- **Sonarr & Radarr** (`POST https://hub.example.com/api/hub/webhooks/just-added`): Under **Settings → Connect → Add → Webhook**, set **URL** to `https://hub.example.com/api/hub/webhooks/just-added`, **Method** to `POST`, enable **On Import** / **On File Import** (or **On Download**), enter any placeholder **Username** (e.g. `mchub`), and paste `<MCHUB_INGEST_WEBHOOK_SECRET>` into the **Password** field (Sonarr/Radarr sends HTTP Basic auth, which McHub verifies against `MCHUB_INGEST_WEBHOOK_SECRET`).
 
 ### Outbound Admin Alert Webhooks
 
@@ -154,11 +171,20 @@ Alerts fire on new issues, `Outage` severity reports, and when an issue's `Me to
 | `MCHUB_BACKUP_INTERVAL_HOURS` | Hours between scheduled backups (clamped `1..=168`). | `6` | No |
 | `MCHUB_BACKUP_RETAIN_COUNT` | Number of most recent backup files kept before pruning older ones (clamped `1..=365`). | `14` | No |
 
+### Health & Readiness Probes
+
+McHub exposes two unauthenticated probe endpoints for container orchestrators, load balancers, and monitoring:
+
+- **`GET /api/hub/health` (Liveness)** — Lightweight process check that does not touch SQLite or disk. Returns `200 OK` with `{"status":"ok","demo_mode":false}`. Use this for liveness probes that only need to confirm the HTTP server loop is alive.
+- **`GET /api/hub/ready` (Readiness)** — Verifies SQLite connectivity (`SELECT 1`) and confirms `$MCHUB_DIST_DIR/index.html` is present on disk. Returns `200 OK` with `{"status":"ready","checks":{"database":"ok","frontend":"ok"}}` when ready, or `503 Service Unavailable` with `{"status":"not_ready","reason":"...","checks":{...}}` when degraded. [`Dockerfile`](Dockerfile), [`docker-compose.yml`](docker-compose.yml), and [`docs/marketplace/listing.json`](docs/marketplace/listing.json) use `/api/hub/ready` for readiness/health checks.
+
 ## Backup & Restore
 
 ### How backups work
 
-When `MCHUB_BACKUP_ENABLED=true` (the default), McHub creates consistent online snapshots using SQLite's `VACUUM INTO` into `$MCHUB_DATA_DIR/backups/mchub-backup-<YYYYMMDD-HHMMSS>-<id>.sqlite` (directory mode `0700`, files mode `0600`) on startup if none exist, every `MCHUB_BACKUP_INTERVAL_HOURS`, and on demand from the Admin Operations drawer (`POST /api/hub/admin/backups/run`).
+When `MCHUB_BACKUP_ENABLED=true` (the default), McHub creates consistent online snapshots using SQLite's `VACUUM INTO` into `$MCHUB_DATA_DIR/backups/mchub-backup-<YYYYMMDD-HHMMSS>-<id>.sqlite` (directory mode `0700`, files mode `0600`). On startup, McHub checks the newest existing backup's timestamp and either runs immediately (if none exist or it is older than `MCHUB_BACKUP_INTERVAL_HOURS`) or waits the remaining interval so rapid restarts do not starve or duplicate backups. You can also trigger backups on demand from the Admin Operations drawer (`POST /api/hub/admin/backups/run`).
+
+In addition, before applying any SQLite schema upgrade on an existing database, McHub automatically writes a pre-migration snapshot to `$MCHUB_DATA_DIR/backups/pre-migration-v<from>-to-v<to>-<YYYYMMDD-HHMMSS>-<id>.sqlite` (`0600`). Scheduled backup rotation (`MCHUB_BACKUP_RETAIN_COUNT`) only prunes `mchub-backup-*.sqlite` files, leaving `pre-migration-*.sqlite` snapshots intact for rollback.
 
 For complete disaster recovery, also back up off-host:
 - `$MCHUB_DATA_DIR/master.key` (if you do not set `MCHUB_SESSION_SECRET` — without the key, active encrypted session tokens are invalidated and users simply sign in again)
@@ -166,6 +192,8 @@ For complete disaster recovery, also back up off-host:
 - Your `.env` / `/etc/mchub/mchub.env` configuration file
 
 ### Restoring a SQLite backup
+
+Use this same procedure to restore either a scheduled backup (`mchub-backup-*.sqlite`) or a pre-migration snapshot (`pre-migration-v<from>-to-v<to>-*.sqlite`) when rolling back a binary upgrade:
 
 1. **Stop the McHub server** cleanly so no writes are in flight:
    ```bash
@@ -180,28 +208,37 @@ For complete disaster recovery, also back up off-host:
    cp "$DATA_DIR/mchub.sqlite" "$DATA_DIR/mchub.sqlite.pre-restore"
    rm -f "$DATA_DIR/mchub.sqlite-wal" "$DATA_DIR/mchub.sqlite-shm"
    ```
-3. **Replace `mchub.sqlite` with the chosen backup** and preserve strict ownership and `0600` permissions:
+3. **Replace `mchub.sqlite` with the chosen snapshot** (for a rollback, pick the matching `pre-migration-v<from>-to-v<to>-*.sqlite` file and revert to the previous binary/image) and preserve strict ownership and `0600` permissions:
    ```bash
    cp "$DATA_DIR/backups/mchub-backup-YYYYMMDD-HHMMSS-xxxxxx.sqlite" "$DATA_DIR/mchub.sqlite"
+   # Or for an upgrade rollback:
+   # cp "$DATA_DIR/backups/pre-migration-v<from>-to-v<to>-YYYYMMDD-HHMMSS-xxxxxx.sqlite" "$DATA_DIR/mchub.sqlite"
    chmod 0600 "$DATA_DIR/mchub.sqlite"
    # On systemd, ensure ownership matches the service user:
    sudo chown mchub:mchub "$DATA_DIR/mchub.sqlite"
    ```
-4. **Start McHub** and verify `/api/hub/health` returns `{"status":"ok",...}`:
+4. **Start McHub** and verify `/api/hub/ready` returns `200` `{"status":"ready",...}`:
    ```bash
    sudo systemctl start mchub
    # or: docker compose start mchub
-   curl -fsS http://127.0.0.1:8080/api/hub/health
+   curl -fsS http://127.0.0.1:8080/api/hub/ready
    ```
 
 ## Upgrading
 
+SQLite schema changes are versioned with `PRAGMA user_version` (current latest: **`4`**) and run automatically on startup inside a transaction:
+
+- **Automatic pre-migration backup**: Before migrating an existing database, McHub automatically writes a consistent `VACUUM INTO` snapshot to `$MCHUB_DATA_DIR/backups/pre-migration-v<from>-to-v<to>-<YYYYMMDD-HHMMSS>-<id>.sqlite` (`0600`).
+- **Downgrades are refused**: If `mchub.sqlite` has a `PRAGMA user_version` newer than the binary supports, `mchub-server` refuses to start rather than corrupting data. To roll back to an older McHub release, restore the corresponding `pre-migration-*.sqlite` snapshot using the [Restoring a SQLite backup](#restoring-a-sqlite-backup) steps above before starting the older binary/image.
+
+Upgrade steps:
+
 1. Review [`CHANGELOG.md`](CHANGELOG.md) for any breaking configuration or deployment changes.
-2. Trigger an on-demand SQLite backup from the **Admin Operations** drawer (or copy `$MCHUB_DATA_DIR/mchub.sqlite` after stopping McHub).
+2. (Optional) Trigger an on-demand SQLite backup from the **Admin Operations** drawer before upgrading — McHub will also create an automatic `pre-migration-*.sqlite` backup if a schema migration runs.
 3. Update **both** `mchub-server` and `./dist/` together so the frontend bundle matches the server API contract:
    - **Docker Compose**: pull or rebuild the image and recreate the container (`docker compose pull && docker compose up -d`, or `docker compose up -d --build`). Your `/data` named volume is preserved automatically.
    - **systemd / tarball**: stop `mchub`, replace `/opt/mchub/mchub-server` and `/opt/mchub/dist`, and start `mchub`.
-4. Verify `GET /api/hub/health` and check logs (`journalctl -u mchub -n 50` or `docker compose logs --tail 50 mchub`).
+4. Verify `GET /api/hub/ready` returns `200` and check logs (`journalctl -u mchub -n 50` or `docker compose logs --tail 50 mchub`).
 
 ## Verification & Development
 
@@ -224,12 +261,14 @@ See [`CONTRIBUTING.md`](CONTRIBUTING.md) for toolchain setup and the enforced Ae
 
 ## Security notes
 
-- **Fail closed**: When `MCHUB_DEMO_MODE=false` (the default) and `JELLYFIN_URL` is unset or unreachable, login fails closed (`503`/`502`).
-- **Encrypted upstream credentials**: Plaintext passwords are used strictly in-memory during sign-in and immediately discarded. Upstream Jellyfin tokens and Jellyseerr cookies are encrypted at rest with AES-256-GCM (random 96-bit nonce per write).
-- **Route separation & cookie vaulting**: McHub APIs live under `/api/hub/*`, keeping them separate from Jellyseerr's `/api/v1/*` and `/_next/*` routes. McHub's session cookie is never forwarded upstream, and upstream `Set-Cookie` headers are absorbed server-side into the encrypted session vault. Because `/seerr-proxy/` serves Jellyseerr under McHub's origin, only proxy a Jellyseerr instance you operate and trust.
-- **CSRF & CSWSH protection**: State-changing `/api/hub/*` routes and `/api/hub/ws` upgrades validate `Origin`/`Referer` against the request `Host` / `MCHUB_PUBLIC_URL`.
-- **Rate limiting**: Login, Quick Connect, Seerr connect, chat posting, and issue reporting enforce bounded sliding-window rate limits.
-- **Strict CSP**: McHub serves `style-src 'self'`, `script-src 'self' 'wasm-unsafe-eval'`, and `frame-ancestors 'none'` (while `/seerr-proxy/*` sets `frame-ancestors 'self'` for embedding in the `/seerr` tab).
+- **Fail closed & Demo Mode guard**: When `MCHUB_DEMO_MODE=false` (the default) and `JELLYFIN_URL` is unset or unreachable, login fails closed (`503`/`502`). `MCHUB_DEMO_MODE=true` refuses to start on any non-loopback `MCHUB_BIND` unless `MCHUB_DEMO_ALLOW_PUBLIC=true` is explicitly set.
+- **Encrypted upstream credentials & strict permissions**: Plaintext passwords are used strictly in-memory during sign-in and immediately discarded. Upstream Jellyfin tokens and Jellyseerr cookies are encrypted at rest with AES-256-GCM (random 96-bit nonce per write) using either a 64-hex key, an HKDF-SHA256 key derived from a >=32-character passphrase (legacy SHA-256 ciphertexts decrypt and re-encrypt transparently), or an auto-generated `$MCHUB_DATA_DIR/master.key`. On Unix, `$MCHUB_DATA_DIR` (plus `backups/` and `uploads/issues/`) is tightened to `0700`, and `mchub.sqlite` (`-wal`/`-shm`), `master.key`, backups, and screenshots are tightened to `0600`.
+- **Trusted-proxy CIDR handling**: When `MCHUB_TRUST_PROXY=true`, McHub honors `X-Forwarded-*`, `X-Real-IP`, and `Forwarded` headers **only** from direct peers matching `MCHUB_TRUSTED_PROXIES` (default `127.0.0.0/8,::1/128`), strips those headers on requests from any untrusted peer, and walks `X-Forwarded-For` right-to-left to select the right-most untrusted client hop.
+- **Periodic Jellyfin session revalidation**: Active sessions are revalidated against Jellyfin `/Users/Me` every 15 minutes (on `/api/hub/auth/me`, WebSocket upgrades, and `/api/hub/admin/*`), immediately revoking disabled/expired Jellyfin sessions and syncing administrator role changes. Operations that use `JELLYFIN_API_KEY` force a fresh revalidation of the caller's own token first so a revoked user or demoted admin can never be masked by the service key.
+- **Route separation, cookie vaulting & cache isolation**: McHub APIs live under `/api/hub/*`, keeping them separate from Jellyseerr's `/api/v1/*` and `/_next/*` routes. McHub's session cookie is never forwarded upstream, upstream `Set-Cookie` headers are absorbed server-side into the encrypted session vault, and authenticated proxied Seerr responses send `Cache-Control: private, no-store` (except content-hashed `/_next/static/*` assets) so private SSR HTML and API JSON are never cached by shared proxies. Because `/seerr-proxy/` serves Jellyseerr under McHub's origin, only proxy a Jellyseerr instance you operate and trust.
+- **CSRF & CSWSH protection**: State-changing `/api/hub/*` routes, mutating `/seerr-proxy/*` requests, and `/api/hub/ws` upgrades validate `Origin`/`Referer` against `MCHUB_PUBLIC_URL` and the request `Host` (plus `X-Forwarded-Host` from trusted proxies).
+- **Multi-bucket rate limiting**: Login, Seerr connect, and Quick Connect enforce three independent sliding-window buckets — per IP, per IP+account, and per account across IPs — with per-IP distinct-account caps and fail-closed eviction protection so active lockouts cannot be flushed. Inbound webhooks enforce per-IP request and auth-failure limits; chat send/edit (plus active mute checks), issue creation, reporter severity changes, and screenshot uploads enforce per-user limits.
+- **Strict CSP**: McHub serves `style-src 'self'`, `script-src 'self' 'wasm-unsafe-eval'`, `frame-ancestors 'none'`, and origin-scoped `connect-src 'self' ws(s)://<public_origin>` (no bare `ws:`/`wss:` wildcards). `/seerr-proxy/*` sets `frame-ancestors 'self'` for embedding in the `/seerr` tab.
 
 To report a security issue privately, see [`SECURITY.md`](SECURITY.md).
 

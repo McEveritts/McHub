@@ -42,7 +42,8 @@
   ],
   "healthcheck": {
     "protocol": "http",
-    "path": "/api/hub/health",
+    "path": "/api/hub/ready",
+    "liveness_path": "/api/hub/health",
     "port": 8080,
     "interval_seconds": 30,
     "timeout_seconds": 5,
@@ -103,14 +104,21 @@
       "required": false,
       "secret": false,
       "default": "false",
-      "description": "Set to true only when McHub is reachable exclusively behind a trusted TLS reverse proxy that overwrites forwarding headers."
+      "description": "Set to true only when McHub is reachable exclusively behind a trusted TLS reverse proxy whose peer IP matches MCHUB_TRUSTED_PROXIES."
+    },
+    {
+      "name": "MCHUB_TRUSTED_PROXIES",
+      "required": false,
+      "secret": false,
+      "default": "127.0.0.0/8,::1/128",
+      "description": "Comma-separated IP addresses or CIDRs trusted as reverse proxies when MCHUB_TRUST_PROXY=true. Add your proxy IP or Docker bridge subnet when proxying across containers."
     },
     {
       "name": "MCHUB_SESSION_SECRET",
       "required": false,
       "secret": true,
       "default": "",
-      "description": "Optional 64-char hex AES-256-GCM key for encrypting stored Jellyfin/Jellyseerr session tokens. Auto-generated in /data/master.key if omitted."
+      "description": "Optional 64-char hex key (32 raw bytes) or >=32-char passphrase (HKDF-SHA256) for encrypting stored Jellyfin/Jellyseerr session tokens. Auto-generated in /data/master.key (0600) if omitted."
     },
     {
       "name": "MCHUB_SESSION_TTL_HOURS",
@@ -124,14 +132,14 @@
       "required": false,
       "secret": true,
       "default": "",
-      "description": "Shared secret enabling POST /api/hub/webhooks/seerr notifications."
+      "description": "Shared secret enabling POST /api/hub/webhooks/seerr notifications (sent via X-McHub-Secret, X-McHub-Webhook-Secret, Authorization: Bearer, or HTTP Basic password; ?secret= is rejected)."
     },
     {
       "name": "MCHUB_INGEST_WEBHOOK_SECRET",
       "required": false,
       "secret": true,
       "default": "",
-      "description": "Shared secret enabling batched Just Added Library Bot posts at POST /api/hub/webhooks/just-added."
+      "description": "Shared secret enabling batched Just Added Library Bot posts at POST /api/hub/webhooks/just-added (sent via X-McHub-Secret, X-McHub-Webhook-Secret, Authorization: Bearer, or HTTP Basic password; ?secret= is rejected)."
     },
     {
       "name": "SONARR_URL",
