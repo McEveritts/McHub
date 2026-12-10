@@ -87,8 +87,10 @@ pub fn SeerrPage() -> impl IntoView {
         });
     };
 
-    let fetch_status = move || {
-        loading_status.set(true);
+    let fetch_status = move |show_loading: bool| {
+        if show_loading {
+            loading_status.set(true);
+        }
         spawn_local(async move {
             if let Ok(st) = api_get::<SeerrStatus>("/api/hub/seerr/status?verify=true").await {
                 if status.try_set(Some(st.clone())).is_none() {
@@ -99,7 +101,19 @@ pub fn SeerrPage() -> impl IntoView {
         });
     };
 
-    fetch_status();
+    fetch_status(true);
+
+    // Re-verify Seerr status silently on WebSocket reconnect / 4000 resync without reloading the iframe.
+    let initial_resync_epoch = ctx.resync_epoch.get_untracked();
+    let last_resync_epoch = RwSignal::new(initial_resync_epoch);
+    Effect::new(move |_| {
+        let epoch = ctx.resync_epoch.get();
+        if epoch == last_resync_epoch.get_untracked() {
+            return;
+        }
+        last_resync_epoch.set(epoch);
+        fetch_status(false);
+    });
 
     let current_status = move || status.get().or_else(|| ctx.session.get().map(|s| s.seerr));
     let is_admin = move || ctx.session.get().is_some_and(|s| s.user.is_admin);
@@ -643,7 +657,7 @@ pub fn SeerrPage() -> impl IntoView {
                     Stage::NotSetUp => {
                         if is_admin() {
                             const SEERR_ENV_EXAMPLE: &str =
-                                "MCHUB_JELLYSEERR_URL=http://localhost:5055";
+                                "JELLYSEERR_URL=http://localhost:5055";
                             view! {
                                 <div class="mh-seerr-state">
                                     <Callout

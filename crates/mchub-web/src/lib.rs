@@ -9,7 +9,8 @@ pub mod pages;
 pub mod sessions;
 pub mod shell;
 
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
 
 use gloo_events::EventListener;
 use gloo_timers::future::TimeoutFuture;
@@ -117,6 +118,356 @@ pub struct ToastItem {
     pub on_action: Option<Callback<()>>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PendingDraftOp {
+    Upsert {
+        payload_json: String,
+        device_id: String,
+        device_label: String,
+    },
+    Clear {
+        device_id: String,
+        device_label: String,
+    },
+}
+
+/// Tracks unacknowledged local workspace patches and draft edits so writes sent into a
+/// half-open or disconnected socket are preserved across `SyncSnapshot` and replayed on reconnect.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PendingSyncQueue {
+    workspace_patch: Option<UpdateWorkspaceStateRequest>,
+    drafts: HashMap<String, PendingDraftOp>,
+}
+
+fn merge_workspace_patch(
+    base: &mut UpdateWorkspaceStateRequest,
+    next: UpdateWorkspaceStateRequest,
+) {
+    base.device_id = next.device_id;
+    base.device_label = next.device_label;
+    base.form_factor = next.form_factor;
+    if next.last_path.is_some() {
+        base.last_path = next.last_path;
+    }
+    if next.last_activity_summary.is_some() {
+        base.last_activity_summary = next.last_activity_summary;
+    }
+    if next.theme.is_some() {
+        base.theme = next.theme;
+    }
+    if next.text_size.is_some() {
+        base.text_size = next.text_size;
+    }
+    if next.home_search_query.is_some() {
+        base.home_search_query = next.home_search_query;
+    }
+    if next.home_search_kind.is_some() {
+        base.home_search_kind = next.home_search_kind;
+    }
+    if next.discuss_channel.is_some() {
+        base.discuss_channel = next.discuss_channel;
+    }
+    if next.discuss_thread_id.is_some() {
+        base.discuss_thread_id = next.discuss_thread_id;
+    }
+    if next.issues_status_filter.is_some() {
+        base.issues_status_filter = next.issues_status_filter;
+    }
+    if next.issues_media_filter.is_some() {
+        base.issues_media_filter = next.issues_media_filter;
+    }
+    if next.issues_platform_filter.is_some() {
+        base.issues_platform_filter = next.issues_platform_filter;
+    }
+    if next.issues_sort.is_some() {
+        base.issues_sort = next.issues_sort;
+    }
+    if next.issues_mine_only.is_some() {
+        base.issues_mine_only = next.issues_mine_only;
+    }
+    if next.issues_search_query.is_some() {
+        base.issues_search_query = next.issues_search_query;
+    }
+    if next.issues_detail_id.is_some() {
+        base.issues_detail_id = next.issues_detail_id;
+    }
+    if next.follow_live_devices.is_some() {
+        base.follow_live_devices = next.follow_live_devices;
+    }
+}
+
+fn workspace_state_matches_patch(
+    state: &UserWorkspaceState,
+    patch: &UpdateWorkspaceStateRequest,
+) -> bool {
+    patch
+        .last_path
+        .as_deref()
+        .is_none_or(|v| state.last_path == v)
+        && patch
+            .last_activity_summary
+            .as_deref()
+            .is_none_or(|v| state.last_activity_summary == v)
+        && patch.theme.as_deref().is_none_or(|v| state.theme == v)
+        && patch
+            .text_size
+            .as_deref()
+            .is_none_or(|v| state.text_size == v)
+        && patch
+            .home_search_query
+            .as_deref()
+            .is_none_or(|v| state.home_search_query == v)
+        && patch
+            .home_search_kind
+            .as_deref()
+            .is_none_or(|v| state.home_search_kind == v)
+        && patch
+            .discuss_channel
+            .as_deref()
+            .is_none_or(|v| state.discuss_channel == v)
+        && patch
+            .discuss_thread_id
+            .as_ref()
+            .is_none_or(|v| &state.discuss_thread_id == v)
+        && patch
+            .issues_status_filter
+            .as_deref()
+            .is_none_or(|v| state.issues_status_filter == v)
+        && patch
+            .issues_media_filter
+            .as_deref()
+            .is_none_or(|v| state.issues_media_filter == v)
+        && patch
+            .issues_platform_filter
+            .as_deref()
+            .is_none_or(|v| state.issues_platform_filter == v)
+        && patch
+            .issues_sort
+            .as_deref()
+            .is_none_or(|v| state.issues_sort == v)
+        && patch
+            .issues_mine_only
+            .is_none_or(|v| state.issues_mine_only == v)
+        && patch
+            .issues_search_query
+            .as_deref()
+            .is_none_or(|v| state.issues_search_query == v)
+        && patch
+            .issues_detail_id
+            .as_ref()
+            .is_none_or(|v| &state.issues_detail_id == v)
+        && patch
+            .follow_live_devices
+            .is_none_or(|v| state.follow_live_devices == v)
+}
+
+impl PendingSyncQueue {
+    pub(crate) fn record_workspace_patch(&mut self, patch: UpdateWorkspaceStateRequest) {
+        match self.workspace_patch.as_mut() {
+            Some(existing) => merge_workspace_patch(existing, patch),
+            None => self.workspace_patch = Some(patch),
+        }
+    }
+
+    pub(crate) fn ack_workspace_synced(
+        &mut self,
+        state: &UserWorkspaceState,
+        origin_device_id: &str,
+        local_device_id: &str,
+    ) {
+        if origin_device_id != local_device_id {
+            return;
+        }
+        if self
+            .workspace_patch
+            .as_ref()
+            .is_some_and(|p| workspace_state_matches_patch(state, p))
+        {
+            self.workspace_patch = None;
+        }
+    }
+
+    pub(crate) fn ack_workspace_http(&mut self, state: &UserWorkspaceState) {
+        if self
+            .workspace_patch
+            .as_ref()
+            .is_some_and(|p| workspace_state_matches_patch(state, p))
+        {
+            self.workspace_patch = None;
+        }
+    }
+
+    pub(crate) fn has_pending_theme(&self) -> bool {
+        self.workspace_patch
+            .as_ref()
+            .is_some_and(|p| p.theme.is_some())
+    }
+
+    pub(crate) fn has_pending_text_size(&self) -> bool {
+        self.workspace_patch
+            .as_ref()
+            .is_some_and(|p| p.text_size.is_some())
+    }
+
+    pub(crate) fn has_pending_follow_live(&self) -> bool {
+        self.workspace_patch
+            .as_ref()
+            .is_some_and(|p| p.follow_live_devices.is_some())
+    }
+
+    pub(crate) fn record_draft_upsert(
+        &mut self,
+        scope: String,
+        payload_json: String,
+        device_id: String,
+        device_label: String,
+    ) {
+        self.drafts.insert(
+            scope,
+            PendingDraftOp::Upsert {
+                payload_json,
+                device_id,
+                device_label,
+            },
+        );
+    }
+
+    pub(crate) fn record_draft_clear(
+        &mut self,
+        scope: String,
+        device_id: String,
+        device_label: String,
+    ) {
+        self.drafts.insert(
+            scope,
+            PendingDraftOp::Clear {
+                device_id,
+                device_label,
+            },
+        );
+    }
+
+    pub(crate) fn ack_draft_synced(&mut self, draft: &SyncedDraft, local_device_id: &str) {
+        if draft.updated_by_device_id != local_device_id {
+            return;
+        }
+        let matches = matches!(
+            self.drafts.get(&draft.scope),
+            Some(PendingDraftOp::Upsert { payload_json, .. }) if payload_json == &draft.payload_json
+        );
+        if matches {
+            self.drafts.remove(&draft.scope);
+        }
+    }
+
+    pub(crate) fn ack_draft_cleared(
+        &mut self,
+        scope: &str,
+        origin_device_id: &str,
+        local_device_id: &str,
+    ) {
+        if origin_device_id != local_device_id {
+            return;
+        }
+        if matches!(self.drafts.get(scope), Some(PendingDraftOp::Clear { .. })) {
+            self.drafts.remove(scope);
+        }
+    }
+
+    pub(crate) fn ack_draft_upsert_http(&mut self, scope: &str, sent_payload: &str) {
+        let matches = matches!(
+            self.drafts.get(scope),
+            Some(PendingDraftOp::Upsert { payload_json, .. }) if payload_json == sent_payload
+        );
+        if matches {
+            self.drafts.remove(scope);
+        }
+    }
+
+    pub(crate) fn ack_draft_clear_http(&mut self, scope: &str) {
+        if matches!(self.drafts.get(scope), Some(PendingDraftOp::Clear { .. })) {
+            self.drafts.remove(scope);
+        }
+    }
+
+    pub(crate) fn events_to_replay(&self) -> Vec<WsClientEvent> {
+        let mut events = Vec::with_capacity(self.drafts.len() + 1);
+        if let Some(patch) = &self.workspace_patch {
+            events.push(WsClientEvent::SyncWorkspace {
+                patch: patch.clone(),
+            });
+        }
+        let mut scopes: Vec<&String> = self.drafts.keys().collect();
+        scopes.sort();
+        for scope in scopes {
+            if let Some(op) = self.drafts.get(scope) {
+                match op {
+                    PendingDraftOp::Upsert {
+                        payload_json,
+                        device_id,
+                        device_label,
+                    } => events.push(WsClientEvent::SyncDraft {
+                        scope: scope.clone(),
+                        payload_json: payload_json.clone(),
+                        device_id: device_id.clone(),
+                        device_label: device_label.clone(),
+                    }),
+                    PendingDraftOp::Clear {
+                        device_id,
+                        device_label,
+                    } => events.push(WsClientEvent::ClearDraft {
+                        scope: scope.clone(),
+                        device_id: device_id.clone(),
+                        device_label: device_label.clone(),
+                    }),
+                }
+            }
+        }
+        events
+    }
+
+    pub(crate) fn overlay_draft_map(
+        &self,
+        map: &mut HashMap<String, SyncedDraft>,
+        existing_local: &HashMap<String, SyncedDraft>,
+    ) {
+        for (scope, op) in &self.drafts {
+            match op {
+                PendingDraftOp::Upsert {
+                    payload_json,
+                    device_id,
+                    device_label,
+                } => {
+                    let preserved =
+                        existing_local
+                            .get(scope)
+                            .cloned()
+                            .unwrap_or_else(|| SyncedDraft {
+                                scope: scope.clone(),
+                                payload_json: payload_json.clone(),
+                                updated_by_device_id: device_id.clone(),
+                                updated_by_device_label: device_label.clone(),
+                                revision: map
+                                    .get(scope)
+                                    .map(|d| d.revision.saturating_add(1))
+                                    .unwrap_or(1),
+                                updated_at: String::new(),
+                            });
+                    map.insert(scope.clone(), preserved);
+                }
+                PendingDraftOp::Clear { .. } => {
+                    map.remove(scope);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.workspace_patch = None;
+        self.drafts.clear();
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct AppContext {
     pub route: RwSignal<Route>,
@@ -128,8 +479,9 @@ pub struct AppContext {
     pub text_size: RwSignal<String>,
     pub sidebar_expanded: RwSignal<bool>,
     pub ws_connected: RwSignal<bool>,
+    pub resync_epoch: RwSignal<u64>,
+    pub session_expired_notice: RwSignal<Option<String>>,
     pub ws_event: RwSignal<Option<(u64, WsServerEvent)>>,
-    pub ws_outbound: RwSignal<Option<(u64, WsClientEvent)>>,
     pub online_users: RwSignal<Vec<UserSummary>>,
     pub open_issues_count: RwSignal<i64>,
     pub announcements: RwSignal<Vec<Announcement>>,
@@ -154,6 +506,8 @@ pub struct AppContext {
     suppress_route_sync: RwSignal<bool>,
     toast_seq: RwSignal<u64>,
     ws_out_seq: RwSignal<u64>,
+    ws_outbound_queue: StoredValue<RefCell<VecDeque<WsClientEvent>>, LocalStorage>,
+    pending_sync: StoredValue<RefCell<PendingSyncQueue>, LocalStorage>,
 }
 
 impl AppContext {
@@ -191,19 +545,82 @@ impl AppContext {
         self.device_id.get_value()
     }
 
+    pub fn bump_resync_epoch(&self) {
+        let _ = self
+            .resync_epoch
+            .try_update(|epoch| *epoch = epoch.wrapping_add(1));
+    }
+
+    pub fn clear_session_state(&self) {
+        let _ = self.session.try_set(None);
+        let _ = self.auth_loading.try_set(false);
+        let _ = self.ws_connected.try_set(false);
+        let _ = self.online_users.try_set(Vec::new());
+        let _ = self.open_issues_count.try_set(0);
+        let _ = self.announcements.try_set(Vec::new());
+        let _ = self.notifications.try_set(Vec::new());
+        let _ = self.unread_notifications.try_set(0);
+        let _ = self.unread_chat_count.try_set(0);
+        let _ = self.quick_connect_open.try_set(false);
+        let _ = self.announcement_modal_open.try_set(false);
+        let _ = self.notif_popover_open.try_set(false);
+        let _ = self.workspace_state.try_set(UserWorkspaceState::default());
+        let _ = self.synced_drafts.try_set(HashMap::new());
+        let _ = self.connected_devices.try_set(Vec::new());
+        let _ = self.last_remote_sync_label.try_set(None);
+        let _ = self.continuity_resume.try_set(None);
+        let _ = self
+            .ws_outbound_queue
+            .try_with_value(|q| q.borrow_mut().clear());
+        let _ = self.pending_sync.try_with_value(|q| q.borrow_mut().clear());
+    }
+
+    pub fn handle_session_expired(&self) {
+        if self.session.try_get_untracked().flatten().is_none() {
+            return;
+        }
+        if self.route.try_get_untracked() == Some(Route::Login) {
+            self.clear_session_state();
+            return;
+        }
+
+        let current = self
+            .path
+            .try_get_untracked()
+            .unwrap_or_else(|| "/".to_string());
+        let safe_target = api::safe_return_to(&current);
+        let login_url = if safe_target == "/" {
+            "/login".to_string()
+        } else {
+            format!(
+                "/login?returnTo={}",
+                api::encode_uri_component(&safe_target)
+            )
+        };
+
+        let _ = self.toast.try_set(None);
+        let _ = self.session_expired_notice.try_set(Some(
+            "Your session ended. Please sign in again.".to_string(),
+        ));
+        self.clear_session_state();
+        api::replace_url(&login_url);
+        let _ = self.path.try_set(login_url);
+        let _ = self.route.try_set(Route::Login);
+    }
+
     pub fn refresh_session(&self) {
         let ctx = *self;
         spawn_local(async move {
             match api::api_get::<SessionResponse>("/api/hub/auth/me").await {
                 Ok(sess) => {
-                    ctx.session.set(Some(sess));
+                    let _ = ctx.session.try_set(Some(sess));
                 }
                 Err(err) if err.status == 401 => {
-                    ctx.session.set(None);
+                    ctx.handle_session_expired();
                 }
                 Err(_) => {}
             }
-            ctx.auth_loading.set(false);
+            let _ = ctx.auth_loading.try_set(false);
         });
     }
 
@@ -262,6 +679,9 @@ impl AppContext {
         if self.session.get_untracked().is_none() {
             return;
         }
+        let _ = self
+            .pending_sync
+            .try_with_value(|q| q.borrow_mut().record_workspace_patch(patch.clone()));
         if self.ws_connected.get_untracked() {
             self.send_ws(WsClientEvent::SyncWorkspace { patch });
         } else {
@@ -270,7 +690,10 @@ impl AppContext {
                 if let Ok(state) =
                     api::api_put::<_, UserWorkspaceState>("/api/hub/sync/state", &patch).await
                 {
-                    ctx.workspace_state.set(state);
+                    let _ = ctx
+                        .pending_sync
+                        .try_with_value(|q| q.borrow_mut().ack_workspace_http(&state));
+                    let _ = ctx.workspace_state.try_set(state);
                 }
             });
         }
@@ -310,6 +733,15 @@ impl AppContext {
             return;
         }
 
+        let _ = self.pending_sync.try_with_value(|q| {
+            q.borrow_mut().record_draft_upsert(
+                scope_owned.clone(),
+                payload_json.clone(),
+                device_id.clone(),
+                device_label.clone(),
+            )
+        });
+
         if self.ws_connected.get_untracked() {
             self.send_ws(WsClientEvent::SyncDraft {
                 scope: scope_owned,
@@ -318,6 +750,9 @@ impl AppContext {
                 device_label,
             });
         } else {
+            let ctx = *self;
+            let sent_scope = scope_owned.clone();
+            let sent_payload = payload_json.clone();
             let req = UpsertDraftRequest {
                 scope: scope_owned,
                 payload_json,
@@ -325,7 +760,15 @@ impl AppContext {
                 device_label,
             };
             spawn_local(async move {
-                let _ = api::api_put::<_, serde_json::Value>("/api/hub/sync/drafts", &req).await;
+                if api::api_put::<_, serde_json::Value>("/api/hub/sync/drafts", &req)
+                    .await
+                    .is_ok()
+                {
+                    let _ = ctx.pending_sync.try_with_value(|q| {
+                        q.borrow_mut()
+                            .ack_draft_upsert_http(&sent_scope, &sent_payload)
+                    });
+                }
             });
         }
     }
@@ -342,6 +785,14 @@ impl AppContext {
 
         let device_id = self.local_device_id();
         let device_label = self.device_label.get_untracked();
+        let _ = self.pending_sync.try_with_value(|q| {
+            q.borrow_mut().record_draft_clear(
+                scope_owned.clone(),
+                device_id.clone(),
+                device_label.clone(),
+            )
+        });
+
         if self.ws_connected.get_untracked() {
             self.send_ws(WsClientEvent::ClearDraft {
                 scope: scope_owned,
@@ -349,6 +800,8 @@ impl AppContext {
                 device_label,
             });
         } else {
+            let ctx = *self;
+            let sent_scope = scope_owned.clone();
             let url = format!(
                 "/api/hub/sync/drafts/{}?device_id={}&device_label={}",
                 api::encode_uri_component(&scope_owned),
@@ -356,9 +809,52 @@ impl AppContext {
                 api::encode_uri_component(&device_label),
             );
             spawn_local(async move {
-                let _ = api::api_delete::<serde_json::Value>(&url).await;
+                if api::api_delete::<serde_json::Value>(&url).await.is_ok() {
+                    let _ = ctx
+                        .pending_sync
+                        .try_with_value(|q| q.borrow_mut().ack_draft_clear_http(&sent_scope));
+                }
             });
         }
+    }
+
+    pub(crate) fn pending_sync_events(&self) -> Vec<WsClientEvent> {
+        self.pending_sync
+            .try_with_value(|q| q.borrow().events_to_replay())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn ack_workspace_synced(&self, state: &UserWorkspaceState, origin_device_id: &str) {
+        let local_id = self.local_device_id();
+        let _ = self.pending_sync.try_with_value(|q| {
+            q.borrow_mut()
+                .ack_workspace_synced(state, origin_device_id, &local_id)
+        });
+    }
+
+    pub(crate) fn ack_draft_synced(&self, draft: &SyncedDraft) {
+        let local_id = self.local_device_id();
+        let _ = self
+            .pending_sync
+            .try_with_value(|q| q.borrow_mut().ack_draft_synced(draft, &local_id));
+    }
+
+    pub(crate) fn ack_draft_cleared(&self, scope: &str, origin_device_id: &str) {
+        let local_id = self.local_device_id();
+        let _ = self.pending_sync.try_with_value(|q| {
+            q.borrow_mut()
+                .ack_draft_cleared(scope, origin_device_id, &local_id)
+        });
+    }
+
+    pub(crate) fn ws_out_seq(&self) -> RwSignal<u64> {
+        self.ws_out_seq
+    }
+
+    pub(crate) fn take_ws_outbound(&self) -> Vec<WsClientEvent> {
+        self.ws_outbound_queue
+            .try_with_value(|q| q.borrow_mut().drain(..).collect())
+            .unwrap_or_default()
     }
 
     pub fn get_synced_draft(&self, scope: &str) -> Option<SyncedDraft> {
@@ -395,17 +891,33 @@ impl AppContext {
         for draft in snap.drafts {
             draft_map.insert(draft.scope.clone(), draft);
         }
+        let existing_local = self.synced_drafts.get_untracked();
+        let (pending_theme, pending_text_size, pending_follow) = self
+            .pending_sync
+            .try_with_value(|q| {
+                let guard = q.borrow();
+                guard.overlay_draft_map(&mut draft_map, &existing_local);
+                (
+                    guard.has_pending_theme(),
+                    guard.has_pending_text_size(),
+                    guard.has_pending_follow_live(),
+                )
+            })
+            .unwrap_or((false, false, false));
+
         self.synced_drafts.set(draft_map);
         self.connected_devices.set(snap.devices);
-        self.follow_live_devices.set(state.follow_live_devices);
+        if !pending_follow {
+            self.follow_live_devices.set(state.follow_live_devices);
+        }
 
         if state.revision > 0 {
-            if state.theme == "light" || state.theme == "dark" {
+            if !pending_theme && (state.theme == "light" || state.theme == "dark") {
                 apply_theme_to_dom(&state.theme);
                 save_storage(THEME_STORAGE_KEY, &state.theme);
                 self.theme.set(state.theme.clone());
             }
-            if state.text_size == "normal" || state.text_size == "large" {
+            if !pending_text_size && (state.text_size == "normal" || state.text_size == "large") {
                 apply_text_size_to_dom(&state.text_size);
                 save_storage(TEXT_SIZE_STORAGE_KEY, &state.text_size);
                 self.text_size.set(state.text_size.clone());
@@ -473,6 +985,16 @@ impl AppContext {
         on_action: Option<Callback<()>>,
         duration_ms: u32,
     ) {
+        // Avoid flashing a raw 401 error toast over the friendly session-ended banner on /login.
+        if tone == "bad"
+            && self.route.try_get_untracked() == Some(Route::Login)
+            && self
+                .session_expired_notice
+                .try_with_untracked(Option::is_some)
+                .unwrap_or(false)
+        {
+            return;
+        }
         let seq = self.toast_seq.get_untracked().wrapping_add(1);
         self.toast_seq.set(seq);
         self.toast.set(Some(ToastItem {
@@ -493,9 +1015,11 @@ impl AppContext {
     }
 
     pub fn send_ws(&self, event: WsClientEvent) {
+        let _ = self
+            .ws_outbound_queue
+            .try_with_value(|q| q.borrow_mut().push_back(event));
         let seq = self.ws_out_seq.get_untracked().wrapping_add(1);
         self.ws_out_seq.set(seq);
-        self.ws_outbound.set(Some((seq, event)));
     }
 
     pub fn open_discuss_with_media(&self, item: &MediaItem) {
@@ -538,6 +1062,14 @@ impl AppContext {
     }
 
     pub fn hydrate_hub_chrome(&self) {
+        self.hydrate_hub_chrome_inner(true);
+    }
+
+    pub fn resync_hub_chrome(&self) {
+        self.hydrate_hub_chrome_inner(false);
+    }
+
+    fn hydrate_hub_chrome_inner(&self, is_initial_boot: bool) {
         let ctx = *self;
         spawn_local(async move {
             let (ann_res, notif_res, chan_res, iss_res, sync_res) = futures::future::join5(
@@ -549,26 +1081,36 @@ impl AppContext {
             )
             .await;
 
+            if ctx.session.try_get_untracked().flatten().is_none() {
+                return;
+            }
             if let Ok(ann) = ann_res {
-                ctx.announcements.set(ann.announcements);
+                let _ = ctx.announcements.try_set(ann.announcements);
             }
             if let Ok(notif) = notif_res {
-                ctx.unread_notifications.set(notif.unread_count);
-                ctx.notifications.set(notif.notifications);
+                let _ = ctx.unread_notifications.try_set(notif.unread_count);
+                let _ = ctx.notifications.try_set(notif.notifications);
             }
             if let Ok(chans) = chan_res {
                 let total_unread: i64 = chans.channels.iter().map(|c| c.unread_count.max(0)).sum();
-                ctx.unread_chat_count.set(total_unread);
-                if ctx.online_users.get_untracked().is_empty() && !chans.online.is_empty() {
-                    ctx.online_users.set(chans.online);
+                let _ = ctx.unread_chat_count.try_set(total_unread);
+                if (!is_initial_boot
+                    || ctx
+                        .online_users
+                        .try_get_untracked()
+                        .is_some_and(|u| u.is_empty()))
+                    && !chans.online.is_empty()
+                {
+                    let _ = ctx.online_users.try_set(chans.online);
                 }
             }
             if let Ok(list) = iss_res {
-                ctx.open_issues_count
-                    .set(list.counts.open + list.counts.investigating);
+                let _ = ctx
+                    .open_issues_count
+                    .try_set(list.counts.open + list.counts.investigating);
             }
             if let Ok(snap) = sync_res {
-                ctx.apply_sync_snapshot(snap, true);
+                ctx.apply_sync_snapshot(snap, is_initial_boot);
             }
         });
     }
@@ -577,22 +1119,8 @@ impl AppContext {
         let ctx = *self;
         spawn_local(async move {
             let _ = api::api_post_empty::<serde_json::Value>("/api/hub/auth/logout").await;
-            ctx.session.set(None);
-            ctx.ws_connected.set(false);
-            ctx.online_users.set(Vec::new());
-            ctx.open_issues_count.set(0);
-            ctx.announcements.set(Vec::new());
-            ctx.notifications.set(Vec::new());
-            ctx.unread_notifications.set(0);
-            ctx.unread_chat_count.set(0);
-            ctx.quick_connect_open.set(false);
-            ctx.announcement_modal_open.set(false);
-            ctx.notif_popover_open.set(false);
-            ctx.workspace_state.set(UserWorkspaceState::default());
-            ctx.synced_drafts.set(HashMap::new());
-            ctx.connected_devices.set(Vec::new());
-            ctx.last_remote_sync_label.set(None);
-            ctx.continuity_resume.set(None);
+            ctx.session_expired_notice.set(None);
+            ctx.clear_session_state();
             ctx.navigate("/login");
             ctx.show_toast("ok", "Signed out.");
         });
@@ -694,8 +1222,9 @@ pub fn App() -> impl IntoView {
         text_size: RwSignal::new(initial_text_size),
         sidebar_expanded: RwSignal::new(initial_sidebar),
         ws_connected: RwSignal::new(false),
+        resync_epoch: RwSignal::new(0),
+        session_expired_notice: RwSignal::new(None),
         ws_event: RwSignal::new(None),
-        ws_outbound: RwSignal::new(None),
         online_users: RwSignal::new(Vec::new()),
         open_issues_count: RwSignal::new(0),
         announcements: RwSignal::new(Vec::new()),
@@ -720,9 +1249,15 @@ pub fn App() -> impl IntoView {
         suppress_route_sync: RwSignal::new(false),
         toast_seq: RwSignal::new(0),
         ws_out_seq: RwSignal::new(0),
+        ws_outbound_queue: StoredValue::new_local(RefCell::new(VecDeque::new())),
+        pending_sync: StoredValue::new_local(RefCell::new(PendingSyncQueue::default())),
     };
 
     provide_context(ctx);
+    api::set_unauthorized_handler(move || {
+        ctx.handle_session_expired();
+    });
+    on_cleanup(api::clear_unauthorized_handler);
 
     // Persist sidebar expansion preference.
     Effect::new(move |_| {
@@ -772,4 +1307,127 @@ pub fn App() -> impl IntoView {
     });
 
     view! { <shell::AppShell /> }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_sync_queue_merges_workspace_patches_and_acks_on_match() {
+        let mut q = PendingSyncQueue::default();
+
+        let mut p1 = UpdateWorkspaceStateRequest {
+            device_id: "dev-1".to_string(),
+            device_label: "Laptop".to_string(),
+            form_factor: DeviceFormFactor::Desktop,
+            ..Default::default()
+        };
+        p1.theme = Some("light".to_string());
+        q.record_workspace_patch(p1);
+
+        let mut p2 = UpdateWorkspaceStateRequest {
+            device_id: "dev-1".to_string(),
+            device_label: "Laptop".to_string(),
+            form_factor: DeviceFormFactor::Desktop,
+            ..Default::default()
+        };
+        p2.last_path = Some("/discuss?channel=movies".to_string());
+        q.record_workspace_patch(p2);
+
+        let replay = q.events_to_replay();
+        assert_eq!(replay.len(), 1);
+        match &replay[0] {
+            WsClientEvent::SyncWorkspace { patch } => {
+                assert_eq!(patch.theme.as_deref(), Some("light"));
+                assert_eq!(patch.last_path.as_deref(), Some("/discuss?channel=movies"));
+            }
+            other => panic!("expected SyncWorkspace, got {other:?}"),
+        }
+
+        // Partial echo (older state) must NOT clear the queue.
+        let mut stale = UserWorkspaceState::default();
+        stale.theme = "light".to_string();
+        stale.last_path = "/".to_string();
+        q.ack_workspace_synced(&stale, "dev-1", "dev-1");
+        assert_eq!(q.events_to_replay().len(), 1);
+
+        // Echo from another device must NOT clear our pending patch.
+        let mut remote = stale.clone();
+        remote.last_path = "/discuss?channel=movies".to_string();
+        q.ack_workspace_synced(&remote, "dev-other", "dev-1");
+        assert_eq!(q.events_to_replay().len(), 1);
+
+        // Matching echo from our own device clears the pending patch.
+        q.ack_workspace_synced(&remote, "dev-1", "dev-1");
+        assert!(q.events_to_replay().is_empty());
+    }
+
+    #[test]
+    fn pending_sync_queue_preserves_and_replays_drafts_across_snapshot() {
+        let mut q = PendingSyncQueue::default();
+        q.record_draft_upsert(
+            "chat:tv".to_string(),
+            r#"{"body":"unsent half-open text"}"#.to_string(),
+            "dev-1".to_string(),
+            "Phone".to_string(),
+        );
+        q.record_draft_clear(
+            "chat:movies".to_string(),
+            "dev-1".to_string(),
+            "Phone".to_string(),
+        );
+
+        // Older server snapshot tries to restore stale drafts; overlay protects local edits.
+        let mut server_map = HashMap::new();
+        server_map.insert(
+            "chat:tv".to_string(),
+            SyncedDraft {
+                scope: "chat:tv".to_string(),
+                payload_json: r#"{"body":"old text"}"#.to_string(),
+                updated_by_device_id: "dev-1".to_string(),
+                updated_by_device_label: "Phone".to_string(),
+                revision: 2,
+                updated_at: "2026-12-09T00:00:00Z".to_string(),
+            },
+        );
+        server_map.insert(
+            "chat:movies".to_string(),
+            SyncedDraft {
+                scope: "chat:movies".to_string(),
+                payload_json: r#"{"body":"should stay cleared"}"#.to_string(),
+                updated_by_device_id: "dev-1".to_string(),
+                updated_by_device_label: "Phone".to_string(),
+                revision: 1,
+                updated_at: "2026-12-09T00:00:00Z".to_string(),
+            },
+        );
+        let mut local_map = HashMap::new();
+        local_map.insert(
+            "chat:tv".to_string(),
+            SyncedDraft {
+                scope: "chat:tv".to_string(),
+                payload_json: r#"{"body":"unsent half-open text"}"#.to_string(),
+                updated_by_device_id: "dev-1".to_string(),
+                updated_by_device_label: "Phone".to_string(),
+                revision: 3,
+                updated_at: "2026-12-09T00:01:00Z".to_string(),
+            },
+        );
+        q.overlay_draft_map(&mut server_map, &local_map);
+        assert_eq!(
+            server_map["chat:tv"].payload_json,
+            r#"{"body":"unsent half-open text"}"#
+        );
+        assert!(!server_map.contains_key("chat:movies"));
+
+        // Replay produces both operations in deterministic order.
+        let replay = q.events_to_replay();
+        assert_eq!(replay.len(), 2);
+
+        // Ack draft upsert & clear.
+        q.ack_draft_synced(&local_map["chat:tv"], "dev-1");
+        q.ack_draft_cleared("chat:movies", "dev-1", "dev-1");
+        assert!(q.events_to_replay().is_empty());
+    }
 }

@@ -4620,6 +4620,17 @@ html[data-theme="light"] .af-v2-seg {
   flex-shrink: 0;
 }
 
+.mh-thread-load-earlier {
+  margin-top: 4px;
+}
+
+.mh-thread-limit-note {
+  align-self: center;
+  padding: 4px 8px 6px;
+  font-size: 12px;
+  color: var(--af-v2-fg-faint);
+}
+
 .mh-thread-replies {
   flex: 1 1 auto;
   min-height: 0;
