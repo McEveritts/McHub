@@ -8119,7 +8119,7 @@ html[data-theme="light"] .mh-pulse-stream {
 
   .mh-ops-tabs {
     display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-columns: repeat(5, minmax(0, 1fr));
     gap: 4px;
     padding: 6px 12px;
   }
@@ -8376,6 +8376,20 @@ html[data-theme="light"] .mh-pulse-stream {
 @media (max-width: 439px) {
   .af-login-demo-actions {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  /* Five Admin Operations tabs: size each to its label so "Moderation" fits on a 344px cover screen */
+  .mh-ops-tabs {
+    display: flex;
+    flex-wrap: nowrap;
+    gap: 2px;
+    padding: 6px 8px;
+  }
+
+  .mh-ops-tab {
+    flex: 1 1 auto;
+    min-width: 48px;
+    padding: 6px 2px;
   }
 
   .mh-guide-jump-chips {
