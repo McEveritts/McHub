@@ -4,6 +4,9 @@ All notable changes to **McHub** are documented in this file.
 
 ## [Unreleased]
 
+### Packaging & Docs
+- **Prebuilt release container images**: Added runtime-only [`Dockerfile.release`](Dockerfile.release) and updated `.github/workflows/release.yml` so the multi-arch GHCR `container` job reuses the cross-compiled `x86_64` and `aarch64` release binaries and WASM `dist/` bundle instead of compiling Rust under QEMU, enforces a `<= GLIBC_2.36` symbol-version guard in `build-linux`, smoke-tests both `linux/amd64` and `linux/arm64` images against `/api/hub/ready` before pushing, and supports `workflow_dispatch` tag republishing.
+
 ## [0.1.4] - 2026-12-09
 
 ### Added

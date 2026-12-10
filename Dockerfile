@@ -51,6 +51,7 @@ RUN cargo build --release --locked -p mchub-server
 
 # ---------------------------------------------------------------------------
 # Stage 3: Minimal non-root runtime image.
+# NOTE: Keep this runtime stage in sync with `Dockerfile.release`.
 # ---------------------------------------------------------------------------
 FROM debian:bookworm-slim AS runtime
 

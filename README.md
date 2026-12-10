@@ -176,7 +176,7 @@ Alerts fire on new issues, `Outage` severity reports, and when an issue's `Me to
 McHub exposes two unauthenticated probe endpoints for container orchestrators, load balancers, and monitoring:
 
 - **`GET /api/hub/health` (Liveness)** — Lightweight process check that does not touch SQLite or disk. Returns `200 OK` with `{"status":"ok","demo_mode":false}`. Use this for liveness probes that only need to confirm the HTTP server loop is alive.
-- **`GET /api/hub/ready` (Readiness)** — Verifies SQLite connectivity (`SELECT 1`) and confirms `$MCHUB_DIST_DIR/index.html` is present on disk. Returns `200 OK` with `{"status":"ready","checks":{"database":"ok","frontend":"ok"}}` when ready, or `503 Service Unavailable` with `{"status":"not_ready","reason":"...","checks":{...}}` when degraded. [`Dockerfile`](Dockerfile), [`docker-compose.yml`](docker-compose.yml), and [`docs/marketplace/listing.json`](docs/marketplace/listing.json) use `/api/hub/ready` for readiness/health checks.
+- **`GET /api/hub/ready` (Readiness)** — Verifies SQLite connectivity (`SELECT 1`) and confirms `$MCHUB_DIST_DIR/index.html` is present on disk. Returns `200 OK` with `{"status":"ready","checks":{"database":"ok","frontend":"ok"}}` when ready, or `503 Service Unavailable` with `{"status":"not_ready","reason":"...","checks":{...}}` when degraded. [`Dockerfile`](Dockerfile), [`Dockerfile.release`](Dockerfile.release), [`docker-compose.yml`](docker-compose.yml), and [`docs/marketplace/listing.json`](docs/marketplace/listing.json) use `/api/hub/ready` for readiness/health checks.
 
 ## Backup & Restore
 

@@ -4,6 +4,12 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to rebuild and republish (e.g. v0.1.4)"
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -11,6 +17,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   TRUNK_VERSION: "v0.22.2"
+  RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
 
 jobs:
   frontend:
@@ -19,6 +26,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
 
       - name: Install Rust stable with wasm32 target
         uses: dtolnay/rust-toolchain@stable
@@ -67,6 +76,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
 
       - name: Install Rust stable for ${{ matrix.target }}
         uses: dtolnay/rust-toolchain@stable
@@ -97,17 +108,44 @@ jobs:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
         run: cargo build --release --locked -p mchub-server --target "${{ matrix.target }}"
 
+      - name: Check glibc symbol version compatibility (<= 2.36)
+        shell: bash
+        env:
+          MAX_GLIBC: "2.36"
+        run: |
+          set -euo pipefail
+          BIN="target/${{ matrix.target }}/release/mchub-server"
+          VER_INFO="$(readelf -V -W "${BIN}")"
+          FOUND_GLIBC="$(
+            printf '%s\n' "${VER_INFO}" \
+              | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' \
+              | sed 's/^GLIBC_//' \
+              | sort -Vu \
+              | tail -n1 \
+              || true
+          )"
+          if [[ -z "${FOUND_GLIBC}" ]]; then
+            echo "::error::Could not determine required GLIBC symbol versions for ${BIN}"
+            exit 1
+          fi
+          echo "Highest required GLIBC version for ${{ matrix.target }}: ${FOUND_GLIBC} (max allowed: ${MAX_GLIBC})"
+          HIGHEST="$(printf '%s\n%s\n' "${MAX_GLIBC}" "${FOUND_GLIBC}" | sort -V | tail -n1)"
+          if [[ "${HIGHEST}" != "${MAX_GLIBC}" ]]; then
+            echo "::error::${BIN} requires GLIBC_${FOUND_GLIBC}, which exceeds debian:bookworm-slim max GLIBC_${MAX_GLIBC}"
+            exit 1
+          fi
+
       - name: Package release tarball
         shell: bash
         run: |
           set -euo pipefail
-          TAG="${GITHUB_REF_NAME}"
+          TAG="${RELEASE_TAG}"
           PKG="mchub-${TAG}-linux-${{ matrix.arch }}"
           mkdir -p "release-out/${PKG}"
           cp "target/${{ matrix.target }}/release/mchub-server" "release-out/${PKG}/mchub-server"
           chmod 0755 "release-out/${PKG}/mchub-server"
-          cp -r dist "release-out/${PKG}/dist"
-          cp -r deploy "release-out/${PKG}/deploy"
+          cp -R dist "release-out/${PKG}/dist"
+          cp -R deploy "release-out/${PKG}/deploy"
           cp LICENSE README.md .env.example "release-out/${PKG}/"
           mkdir -p artifacts
           tar -czf "artifacts/${PKG}.tar.gz" -C release-out "${PKG}"
@@ -138,12 +176,13 @@ jobs:
         run: |
           set -euo pipefail
           cd release-assets
-          sha256sum *.tar.gz > sha256sums.txt
+          sha256sum -- *.tar.gz > sha256sums.txt
           cat sha256sums.txt
 
-      - name: Create GitHub Release
+      - name: Create or update GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ env.RELEASE_TAG }}
           generate_release_notes: true
           files: |
             release-assets/*.tar.gz
@@ -151,7 +190,7 @@ jobs:
 
   container:
     name: Build & Push Multi-Arch Container
-    needs: frontend
+    needs: build-linux
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -159,12 +198,127 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: Ensure Dockerfile.release is available for older tags
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! -f Dockerfile.release ]]; then
+            git fetch --no-tags --depth=1 origin "${GITHUB_SHA}"
+            git checkout "${GITHUB_SHA}" -- Dockerfile.release
+          fi
+
+      - name: Download release tarballs
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: release-tarballs/
+          merge-multiple: true
+
+      - name: Prepare container build context
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${RELEASE_TAG}"
+          X86_PKG="mchub-${TAG}-linux-x86_64"
+          ARM_PKG="mchub-${TAG}-linux-aarch64"
+          rm -rf docker-context unpack
+          mkdir -p docker-context/amd64 docker-context/arm64 unpack
+          tar -xzf "release-tarballs/${X86_PKG}.tar.gz" -C unpack
+          tar -xzf "release-tarballs/${ARM_PKG}.tar.gz" -C unpack
+          cp "unpack/${X86_PKG}/mchub-server" docker-context/amd64/mchub-server
+          cp "unpack/${ARM_PKG}/mchub-server" docker-context/arm64/mchub-server
+          chmod 0755 docker-context/amd64/mchub-server docker-context/arm64/mchub-server
+          cp -R "unpack/${X86_PKG}/dist" docker-context/dist
+          test -x docker-context/amd64/mchub-server
+          test -x docker-context/arm64/mchub-server
+          test -f docker-context/dist/index.html
+          rm -rf unpack
+          ls -la docker-context docker-context/amd64 docker-context/arm64
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
+
+      - name: Build amd64 image for smoke test
+        uses: docker/build-push-action@v6
+        with:
+          context: docker-context
+          file: Dockerfile.release
+          platforms: linux/amd64
+          load: true
+          tags: mchub-smoke:amd64
+          cache-from: type=gha
+
+      - name: Build arm64 image for smoke test
+        uses: docker/build-push-action@v6
+        with:
+          context: docker-context
+          file: Dockerfile.release
+          platforms: linux/arm64
+          load: true
+          tags: mchub-smoke:arm64
+          cache-from: type=gha
+
+      - name: Smoke test amd64 and arm64 images
+        shell: bash
+        run: |
+          set -euo pipefail
+          READY_BODY="$(mktemp)"
+          cleanup() {
+            docker rm -f mchub-smoke-amd64 mchub-smoke-arm64 >/dev/null 2>&1 || true
+            rm -f "${READY_BODY}"
+          }
+          trap cleanup EXIT
+
+          smoke_test() {
+            local arch="$1"
+            local port="$2"
+            local name="mchub-smoke-${arch}"
+            local image="mchub-smoke:${arch}"
+            local deadline=$((SECONDS + 90))
+            local status
+
+            docker rm -f "${name}" >/dev/null 2>&1 || true
+            # Default non-demo mode starts with the image's own ENV (0.0.0.0:8080,
+            # /data, /app/dist), auto-generates /data/master.key, and answers
+            # /api/hub/ready without requiring Jellyfin or MCHUB_DEMO_ALLOW_PUBLIC.
+            docker run -d \
+              --name "${name}" \
+              --platform "linux/${arch}" \
+              -p "127.0.0.1:${port}:8080" \
+              -e MCHUB_BACKUP_ENABLED=false \
+              "${image}"
+
+            while (( SECONDS < deadline )); do
+              status="$(curl -sS -o "${READY_BODY}" -w '%{http_code}' "http://127.0.0.1:${port}/api/hub/ready" 2>/dev/null || echo 000)"
+              if [[ "${status}" == "200" ]]; then
+                echo "Smoke test passed for linux/${arch} (HTTP 200): $(cat "${READY_BODY}")"
+                docker rm -f "${name}" >/dev/null 2>&1 || true
+                return 0
+              fi
+              if [[ "$(docker inspect -f '{{.State.Running}}' "${name}" 2>/dev/null || echo false)" != "true" ]]; then
+                echo "::error::Container ${name} (linux/${arch}) exited before becoming ready"
+                docker logs "${name}" || true
+                docker rm -f "${name}" >/dev/null 2>&1 || true
+                return 1
+              fi
+              sleep 2
+            done
+
+            echo "::error::Timed out waiting for linux/${arch} container /api/hub/ready (last HTTP status: ${status:-none})"
+            docker logs "${name}" || true
+            docker rm -f "${name}" >/dev/null 2>&1 || true
+            return 1
+          }
+
+          smoke_test amd64 18080
+          smoke_test arm64 18081
 
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@v3
@@ -181,13 +335,14 @@ jobs:
           flavor: |
             latest=auto
           tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{version}},value=${{ env.RELEASE_TAG }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ env.RELEASE_TAG }}
 
       - name: Build and push multi-arch OCI image
         uses: docker/build-push-action@v6
         with:
-          context: .
+          context: docker-context
+          file: Dockerfile.release
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
