@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use mchub_models::{BackupFileInfo, BackupStatusResponse, UserSummary};
@@ -87,6 +87,45 @@ pub fn list_backups(config: &Config) -> ApiResult<BackupStatusResponse> {
         backup_dir: dir.display().to_string(),
         backups,
     })
+}
+
+/// Strictly resolves a backup filename against `list_backups`, rejecting any path traversal,
+/// unlisted file, or symlink escaping the backup directory.
+pub fn resolve_backup_for_download(
+    config: &Config,
+    requested_name: &str,
+) -> ApiResult<(PathBuf, BackupFileInfo)> {
+    let listed = list_backups(config)?;
+    let info = listed
+        .backups
+        .into_iter()
+        .find(|b| b.filename == requested_name)
+        .ok_or_else(|| ApiError::NotFound("Backup not found".into()))?;
+
+    if !info
+        .filename
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(ApiError::NotFound("Backup not found".into()));
+    }
+
+    let dir = config.backup_dir();
+    let canonical_dir = fs::canonicalize(&dir)
+        .map_err(|_| ApiError::NotFound("Backup directory not found".into()))?;
+    let candidate = dir.join(&info.filename);
+    let sym_meta = fs::symlink_metadata(&candidate)
+        .map_err(|_| ApiError::NotFound("Backup not found".into()))?;
+    if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
+        return Err(ApiError::NotFound("Backup not found".into()));
+    }
+    let canonical_file =
+        fs::canonicalize(&candidate).map_err(|_| ApiError::NotFound("Backup not found".into()))?;
+    if !canonical_file.starts_with(&canonical_dir) {
+        return Err(ApiError::NotFound("Backup not found".into()));
+    }
+
+    Ok((canonical_file, info))
 }
 
 /// Computes how long to wait before the next scheduled SQLite backup based on the newest

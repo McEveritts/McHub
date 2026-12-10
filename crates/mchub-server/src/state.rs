@@ -303,6 +303,61 @@ impl SessionValidationCache {
     }
 }
 
+/// Bounded in-memory throttle preventing `sessions.last_seen_at` writes on every HTTP request.
+#[derive(Clone, Default)]
+pub struct SessionLastSeenThrottle {
+    entries: Arc<Mutex<HashMap<String, Instant>>>,
+}
+
+impl SessionLastSeenThrottle {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns `true` if `token_hash` has not been touched within `interval` and records
+    /// the current timestamp.
+    pub fn should_touch(&self, token_hash: &str, interval: Duration) -> bool {
+        let now = Instant::now();
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(last) = guard.get(token_hash) {
+            if now.duration_since(*last) < interval {
+                return false;
+            }
+        }
+        if guard.len() >= MAX_SESSION_VALIDATION_CACHE && !guard.contains_key(token_hash) {
+            if let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, ts)| **ts)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            }
+        }
+        guard.insert(token_hash.to_string(), now);
+        true
+    }
+
+    pub fn mark_touched(&self, token_hash: &str) {
+        let now = Instant::now();
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= MAX_SESSION_VALIDATION_CACHE && !guard.contains_key(token_hash) {
+            if let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, ts)| **ts)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            }
+        }
+        guard.insert(token_hash.to_string(), now);
+    }
+
+    pub fn invalidate(&self, token_hash: &str) {
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(token_hash);
+    }
+}
+
 type UpcomingEntry = (Instant, Vec<mchub_models::UpcomingDrop>);
 
 #[derive(Clone, Default)]
@@ -472,6 +527,7 @@ pub struct AppState {
     pub snapshot_cache: PlaybackSnapshotCache,
     pub upcoming_cache: UpcomingCache,
     pub session_validation_cache: SessionValidationCache,
+    pub session_last_seen_throttle: SessionLastSeenThrottle,
     pub media_home_cache: MediaHomeCache,
     pub just_added_batcher: Arc<crate::ingest::JustAddedBatcher>,
 }
@@ -561,6 +617,7 @@ impl AppState {
             snapshot_cache: PlaybackSnapshotCache::new(),
             upcoming_cache: UpcomingCache::new(),
             session_validation_cache: SessionValidationCache::new(),
+            session_last_seen_throttle: SessionLastSeenThrottle::new(),
             media_home_cache: MediaHomeCache::new(),
             just_added_batcher,
         }))

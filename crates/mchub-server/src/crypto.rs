@@ -115,6 +115,17 @@ impl Crypto {
         hasher.update(token.as_bytes());
         hex::encode(hasher.finalize())
     }
+
+    /// Derives a deterministic, one-way, opaque public session identifier from a stored
+    /// `token_hash` so API clients can reference and revoke sessions without ever seeing
+    /// either the raw session token or the internal database key.
+    pub fn session_public_id(token_hash: &str) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(b"mchub-session-public-id-v1:");
+        hasher.update(token_hash.as_bytes());
+        let digest = hasher.finalize();
+        hex::encode(&digest[..16])
+    }
 }
 
 fn derive_keys_from_secret(secret: &str) -> anyhow::Result<([u8; 32], Option<[u8; 32]>)> {
