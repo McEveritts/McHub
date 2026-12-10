@@ -5,7 +5,7 @@ use mchub_models::{IssueListResponse, LoginRequest, SessionResponse};
 use wasm_bindgen_futures::spawn_local;
 
 use crate::api::{api_get, api_post, query_param, safe_return_to};
-use crate::components::{instance_host_label, Callout};
+use crate::components::{instance_host_info, Callout};
 use crate::icons::{Icon, IconName};
 
 #[component]
@@ -100,7 +100,7 @@ pub fn LoginPage() -> impl IntoView {
     let show_password = RwSignal::new(false);
     let instance_host = Memo::new(move |_| {
         ctx.config
-            .with(|c| instance_host_label(c.as_ref().map(|cfg| cfg.public_url.as_str())))
+            .with(|c| instance_host_info(c.as_ref().map(|cfg| cfg.public_url.as_str())))
     });
 
     view! {
@@ -131,7 +131,6 @@ pub fn LoginPage() -> impl IntoView {
                 <button
                     type="button"
                     class="af-v2-icon-btn"
-                    data-variant="ghost"
                     aria-pressed=move || ctx.is_light().to_string()
                     aria-label="Light theme"
                     title=move || {
@@ -291,13 +290,19 @@ pub fn LoginPage() -> impl IntoView {
                 }}
 
                 <footer class="af-login-foot">
-                    <span class="af-login-host">
+                    <span class=move || {
+                        if instance_host.get().1 {
+                            "af-login-host af-login-host--mono"
+                        } else {
+                            "af-login-host"
+                        }
+                    }>
                         <Icon name=IconName::Globe class="af-icon--sm" />
-                        <span>{move || instance_host.get()}</span>
+                        <span>{move || instance_host.get().0}</span>
                     </span>
                     <span class="af-login-assure">
                         <Icon name=IconName::Lock class="af-icon--sm" />
-                        <span>"Checked directly with your media server — never saved here"</span>
+                        <span>"Checked directly with your media server — never saved here."</span>
                     </span>
                 </footer>
             </main>

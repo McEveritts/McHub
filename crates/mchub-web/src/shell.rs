@@ -2,12 +2,14 @@
 //! multi-device sync client, and toast host.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use gloo_timers::future::TimeoutFuture;
 use leptos::prelude::*;
 use mchub_models::{
-    ChannelsResponse, DeviceFormFactor, NotificationKind, WsClientEvent, WsServerEvent,
+    ChannelsResponse, ConnectedDevice, DeviceFormFactor, NotificationKind, WsClientEvent,
+    WsServerEvent,
 };
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
@@ -15,15 +17,79 @@ use wasm_bindgen_futures::spawn_local;
 use web_sys::{CloseEvent, ErrorEvent, MessageEvent, WebSocket};
 
 use crate::api::{
-    clean_display_name, detect_device_profile, encode_uri_component, event_within, replace_url,
-    safe_return_to, ws_endpoint,
+    clean_display_name, detect_device_profile, encode_uri_component, event_within,
+    fmt_relative_time, focus_by_id, replace_url, safe_return_to, ws_endpoint,
 };
-use crate::components::{instance_host_label, Avatar, Chip, Dot};
+use crate::components::{instance_host_info, Avatar, Chip, Dot};
 use crate::icons::{Icon, IconName};
-use crate::{modals, pages, AppContext, Route};
+use crate::{modals, pages, read_storage, save_storage, AppContext, Route};
 
 const RECONNECT_BACKOFF_MS: [u32; 5] = [1_000, 2_000, 4_000, 8_000, 15_000];
 const WS_PING_INTERVAL_MS: u32 = 25_000;
+const PRUNED_DEVICES_STORAGE_KEY: &str = "mchub_pruned_devices";
+
+fn load_pruned_devices() -> HashMap<String, String> {
+    read_storage(PRUNED_DEVICES_STORAGE_KEY)
+        .and_then(|raw| serde_json::from_str::<HashMap<String, String>>(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_pruned_devices(map: &HashMap<String, String>) {
+    if let Ok(json) = serde_json::to_string(map) {
+        save_storage(PRUNED_DEVICES_STORAGE_KEY, &json);
+    }
+}
+
+fn is_text_input_focused() -> bool {
+    let Some(active) = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.active_element())
+    else {
+        return false;
+    };
+    let tag = active.tag_name().to_ascii_uppercase();
+    if matches!(tag.as_str(), "INPUT" | "TEXTAREA" | "SELECT") {
+        return true;
+    }
+    active
+        .get_attribute("contenteditable")
+        .is_some_and(|v| v != "false")
+}
+
+fn is_editing_form_or_modal(ctx: AppContext) -> bool {
+    if is_text_input_focused() {
+        return true;
+    }
+    if ctx.quick_connect_open.get_untracked() || ctx.announcement_modal_open.get_untracked() {
+        return true;
+    }
+    let path = ctx.path.get_untracked();
+    if path.contains("new=1") {
+        return true;
+    }
+    web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.query_selector(".mh-backdrop, .mh-drawer").ok().flatten())
+        .is_some()
+}
+
+fn focus_page_search() {
+    let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
+        return;
+    };
+    if let Some(el) = doc.get_element_by_id("home-library-search") {
+        if let Ok(html) = el.dyn_into::<web_sys::HtmlElement>() {
+            let _ = html.focus();
+            return;
+        }
+    }
+    if let Ok(Some(el)) = doc.query_selector("main input[type='search'], main .af-v2-search input")
+    {
+        if let Ok(html) = el.dyn_into::<web_sys::HtmlElement>() {
+            let _ = html.focus();
+        }
+    }
+}
 
 struct WsClosures {
     _onopen: Closure<dyn FnMut()>,
@@ -270,7 +336,8 @@ fn connect_ws(state: Rc<RefCell<WsManagerState>>, ctx: AppContext, gen: u64, att
                         && remote_path != "/login"
                         && !remote_path.starts_with("/login?")
                     {
-                        if ctx.follow_live_devices.get_untracked() {
+                        if ctx.follow_live_devices.get_untracked() && !is_editing_form_or_modal(ctx)
+                        {
                             ctx.continuity_resume.set(None);
                             ctx.navigate_without_sync(remote_path);
                         } else {
@@ -492,19 +559,32 @@ fn ToastHost() -> impl IntoView {
     view! {
         <div class="af-toast-host" aria-live="polite" aria-atomic="true">
             {move || {
-                ctx.toast.get().map(|(tone, msg)| {
-                    let icon = match tone.as_str() {
+                ctx.toast.get().map(|item| {
+                    let icon = match item.tone.as_str() {
                         "ok" => IconName::Check,
                         "warn" => IconName::TriangleAlert,
                         "bad" => IconName::CircleAlert,
                         _ => IconName::Info,
                     };
+                    let action = item.action_label.zip(item.on_action);
                     view! {
-                        <div class="af-toast" data-tone=tone role="status">
+                        <div class="af-toast" data-tone=item.tone role="status">
                             <span class="af-v2-callout-icon">
                                 <Icon name=icon class="af-icon--sm" />
                             </span>
-                            <span class="af-toast-msg">{msg}</span>
+                            <span class="af-toast-msg">{item.message}</span>
+                            {action.map(|(label, cb)| {
+                                view! {
+                                    <button
+                                        type="button"
+                                        class="af-v2-btn af-v2-btn--xs"
+                                        data-tone="accent"
+                                        on:click=move |_| cb.run(())
+                                    >
+                                        {label}
+                                    </button>
+                                }
+                            })}
                             <button
                                 type="button"
                                 class="af-v2-icon-btn af-v2-icon-btn--sm"
@@ -528,6 +608,18 @@ fn AuthenticatedShell() -> impl IntoView {
     let ops_drawer_open = RwSignal::new(false);
     let devices_open = RwSignal::new(false);
     let account_open = RwSignal::new(false);
+    let signout_confirm = RwSignal::new(false);
+    let pruned_devices = RwSignal::new(load_pruned_devices());
+    let show_offline_strip = RwSignal::new(false);
+    let offline_timer_seq = RwSignal::new(0u64);
+
+    // Fine-grained session memos so Seerr status updates never remount Account menu or AdminOpsDrawer (P-12).
+    let is_admin_memo = Memo::new(move |_| {
+        ctx.session
+            .with(|s| s.as_ref().is_some_and(|x| x.user.is_admin))
+    });
+    let session_user_memo =
+        Memo::new(move |_| ctx.session.with(|s| s.as_ref().map(|x| x.user.clone())));
 
     // Track dual-segment foldables (`data-fold="dual"`) and refresh device profile on resize.
     update_fold_dom_and_profile(ctx);
@@ -536,15 +628,88 @@ fn AuthenticatedShell() -> impl IntoView {
     });
     on_cleanup(move || resize_handle.remove());
 
-    // Close header popovers on Escape or outside pointerdown.
+    // Keep all three header popovers mutually exclusive even under keyboard activation (V-NEON-30).
+    Effect::new(move |_| {
+        if ctx.notif_popover_open.get() {
+            devices_open.set(false);
+            account_open.set(false);
+            signout_confirm.set(false);
+        }
+    });
+
+    // Reset sign-out confirmation whenever the account popover closes.
+    Effect::new(move |_| {
+        if !account_open.get() {
+            signout_confirm.set(false);
+        }
+    });
+
+    // Show slim offline/reconnecting strip if WS remains disconnected for > 3s (V-NEON-36).
+    Effect::new(move |_| {
+        let connected = ctx.ws_connected.get();
+        let seq = offline_timer_seq.get_untracked().wrapping_add(1);
+        offline_timer_seq.set(seq);
+        if connected {
+            let was_showing = show_offline_strip.get_untracked();
+            show_offline_strip.set(false);
+            if was_showing {
+                ctx.show_toast("ok", "Back online.");
+            }
+        } else {
+            spawn_local(async move {
+                TimeoutFuture::new(3_000).await;
+                if offline_timer_seq.try_get_untracked() == Some(seq)
+                    && !ctx.ws_connected.try_get_untracked().unwrap_or(true)
+                    && ctx.session.try_get_untracked().flatten().is_some()
+                {
+                    let _ = show_offline_strip.try_set(true);
+                }
+            });
+        }
+    });
+
+    // Close header popovers on Escape (restoring trigger focus) + global quick-search shortcuts (V-NEON-30, V-NEON-34).
     let keydown_handle = window_event_listener(leptos::ev::keydown, move |ev| {
-        if ev.key() == "Escape" {
+        let key = ev.key();
+        if key == "Escape" {
             if devices_open.try_get_untracked().unwrap_or(false) {
                 devices_open.set(false);
+                focus_by_id("header-sync-btn");
+                return;
             }
             if account_open.try_get_untracked().unwrap_or(false) {
                 account_open.set(false);
+                focus_by_id("header-account-btn");
+                return;
             }
+            return;
+        }
+
+        if (ev.meta_key() || ev.ctrl_key()) && !ev.alt_key() && key.eq_ignore_ascii_case("k") {
+            ev.prevent_default();
+            devices_open.set(false);
+            account_open.set(false);
+            ctx.notif_popover_open.set(false);
+            if ctx.route.get_untracked() != Route::Home {
+                ctx.navigate("/");
+                spawn_local(async move {
+                    TimeoutFuture::new(40).await;
+                    focus_by_id("home-library-search");
+                });
+            } else {
+                focus_by_id("home-library-search");
+            }
+            return;
+        }
+
+        if key == "/"
+            && !ev.meta_key()
+            && !ev.ctrl_key()
+            && !ev.alt_key()
+            && !is_text_input_focused()
+        {
+            ev.prevent_default();
+            focus_page_search();
         }
     });
     on_cleanup(move || keydown_handle.remove());
@@ -610,12 +775,21 @@ fn AuthenticatedShell() -> impl IntoView {
 
     let instance_host = Memo::new(move |_| {
         ctx.config
-            .with(|c| instance_host_label(c.as_ref().map(|cfg| cfg.public_url.as_str())))
+            .with(|c| instance_host_info(c.as_ref().map(|cfg| cfg.public_url.as_str())))
     });
 
-    // Sidebar rail row: a flush edge-to-edge button with one 2px selection bar.
+    let retry_ws_reconnect = move |_| {
+        ws_state.with_value(|st| {
+            close_active_socket(st);
+            let gen = st.borrow().generation;
+            connect_ws(Rc::clone(st), ctx, gen, 0);
+        });
+    };
+
+    // Sidebar rail row: flush edge-to-edge button with accent selection bar.
     let nav_row = move |target: Route, path: &'static str, icon: IconName, extra: &'static str| {
         let label = target.title();
+        let short_label = target.short_title();
         view! {
             <button
                 type="button"
@@ -644,7 +818,8 @@ fn AuthenticatedShell() -> impl IntoView {
                 <span class="af-nav-icon">
                     <Icon name=icon />
                 </span>
-                <span class="af-nav-label">{label}</span>
+                <span class="af-nav-label af-nav-label--full">{label}</span>
+                <span class="af-nav-label af-nav-label--short" aria-hidden="true">{short_label}</span>
                 {(target == Route::Discuss).then(|| {
                     view! {
                         {move || {
@@ -706,7 +881,15 @@ fn AuthenticatedShell() -> impl IntoView {
                         />
                         <span class="af-logo-copy">
                             <span class="af-logo-title">"McHub"</span>
-                            <span class="af-logo-sub">{move || instance_host.get()}</span>
+                            <span class=move || {
+                                if instance_host.get().1 {
+                                    "af-logo-sub af-logo-sub--mono"
+                                } else {
+                                    "af-logo-sub"
+                                }
+                            }>
+                                {move || instance_host.get().0}
+                            </span>
                         </span>
                     </button>
                 </div>
@@ -741,21 +924,53 @@ fn AuthenticatedShell() -> impl IntoView {
                         on:click=toggle_sidebar
                     >
                         <span class="af-nav-icon">
-                            <Icon name=IconName::PanelLeft />
+                            {move || {
+                                if ctx.sidebar_expanded.get() {
+                                    view! { <Icon name=IconName::PanelLeft /> }.into_any()
+                                } else {
+                                    view! { <Icon name=IconName::ChevronRight /> }.into_any()
+                                }
+                            }}
                         </span>
-                        <span class="af-nav-label">"Collapse"</span>
+                        <span class="af-nav-label">
+                            {move || if ctx.sidebar_expanded.get() { "Collapse" } else { "Expand" }}
+                        </span>
                     </button>
                     <button
                         type="button"
                         class="af-nav-button"
-                        aria-label="Sign out"
-                        title="Sign out"
-                        on:click=move |_| ctx.logout()
+                        aria-pressed=move || ctx.is_light().to_string()
+                        aria-label=move || {
+                            if ctx.is_light() {
+                                "Switch to dark mode"
+                            } else {
+                                "Switch to light mode"
+                            }
+                        }
+                        title=move || {
+                            if ctx.is_light() {
+                                "Switch to dark mode"
+                            } else {
+                                "Switch to light mode"
+                            }
+                        }
+                        on:click=move |_| ctx.toggle_theme()
                     >
                         <span class="af-nav-icon">
-                            <Icon name=IconName::LogOut />
+                            {move || {
+                                if ctx.is_light() {
+                                    view! { <Icon name=IconName::Sun /> }.into_any()
+                                } else {
+                                    view! { <Icon name=IconName::Moon /> }.into_any()
+                                }
+                            }}
                         </span>
-                        <span class="af-nav-label">"Sign out"</span>
+                        <span class="af-nav-label af-nav-label--full">
+                            {move || if ctx.is_light() { "Light mode" } else { "Dark mode" }}
+                        </span>
+                        <span class="af-nav-label af-nav-label--short" aria-hidden="true">
+                            {move || if ctx.is_light() { "Light" } else { "Dark" }}
+                        </span>
                     </button>
                 </div>
             </aside>
@@ -775,10 +990,18 @@ fn AuthenticatedShell() -> impl IntoView {
                     <div class="af-header-actions">
                         <div class="mh-pop-wrap af-header-sync-wrap">
                             <button
+                                id="header-sync-btn"
                                 type="button"
                                 class="af-header-sync-btn"
                                 aria-haspopup="dialog"
                                 aria-expanded=move || devices_open.get().to_string()
+                                aria-label=move || {
+                                    if ctx.ws_connected.get() {
+                                        "Connected devices"
+                                    } else {
+                                        "Connected devices (reconnecting)"
+                                    }
+                                }
                                 title=move || {
                                     if ctx.ws_connected.get() {
                                         "Connected devices and live sync"
@@ -788,6 +1011,7 @@ fn AuthenticatedShell() -> impl IntoView {
                                 }
                                 on:click=move |_| {
                                     account_open.set(false);
+                                    ctx.notif_popover_open.set(false);
                                     devices_open.update(|v| *v = !*v);
                                 }
                             >
@@ -803,12 +1027,14 @@ fn AuthenticatedShell() -> impl IntoView {
                                         };
                                         view! {
                                             <Dot tone="ok" />
+                                            <Icon name=IconName::Smartphone class="af-icon--sm af-header-sync-icon" />
                                             <span class="af-header-btn-label">{label}</span>
                                         }
                                         .into_any()
                                     } else {
                                         view! {
                                             <Dot tone="warn" />
+                                            <Icon name=IconName::Smartphone class="af-icon--sm af-header-sync-icon" />
                                             <span class="af-header-btn-label">"Reconnecting"</span>
                                         }
                                         .into_any()
@@ -835,11 +1061,12 @@ fn AuthenticatedShell() -> impl IntoView {
                                         }}
                                     </div>
 
-                                    <div class="mh-devices-list">
+                                    <div class="mh-devices-list af-v2-scroll">
                                         {move || {
                                             let local_id = ctx.local_device_id();
                                             let current_path = ctx.path.get();
                                             let devices = ctx.connected_devices.get();
+                                            let pruned = pruned_devices.get();
 
                                             if devices.is_empty() {
                                                 let my_label = ctx.device_label.get();
@@ -865,69 +1092,216 @@ fn AuthenticatedShell() -> impl IntoView {
                                                 .into_any();
                                             }
 
-                                            devices
-                                                .into_iter()
-                                                .map(|dev| {
-                                                    let is_self = dev.device_id == local_id;
-                                                    let row_cls = if is_self {
-                                                        "mh-device-row mh-device-row--self"
-                                                    } else {
-                                                        "mh-device-row"
-                                                    };
-                                                    let icon = device_icon(dev.form_factor);
-                                                    let summary = if dev.active_summary.trim().is_empty() {
-                                                        Route::from_path(&dev.active_path).title().to_string()
-                                                    } else {
-                                                        dev.active_summary.clone()
-                                                    };
-                                                    let jump_path = (!is_self
-                                                        && !dev.active_path.is_empty()
-                                                        && dev.active_path != current_path
-                                                        && dev.active_path != "/login")
-                                                        .then(|| dev.active_path.clone());
-                                                    let status_tone = if dev.online { "ok" } else { "neutral" };
-                                                    let status_text = if dev.online {
-                                                        summary
-                                                    } else {
-                                                        format!("Offline · {summary}")
-                                                    };
+                                            let mut online_list: Vec<ConnectedDevice> = Vec::new();
+                                            let mut offline_list: Vec<ConnectedDevice> = Vec::new();
+                                            for dev in devices {
+                                                let is_self = dev.device_id == local_id;
+                                                if dev.online || is_self {
+                                                    online_list.push(dev);
+                                                } else if pruned.get(&dev.device_id)
+                                                    != Some(&dev.last_seen_at)
+                                                {
+                                                    offline_list.push(dev);
+                                                }
+                                            }
+                                            online_list.sort_by(|a, b| {
+                                                let a_self = a.device_id == local_id;
+                                                let b_self = b.device_id == local_id;
+                                                b_self
+                                                    .cmp(&a_self)
+                                                    .then_with(|| b.last_seen_at.cmp(&a.last_seen_at))
+                                            });
+                                            offline_list.sort_by(|a, b| {
+                                                b.last_seen_at.cmp(&a.last_seen_at)
+                                            });
 
-                                                    view! {
-                                                        <div class=row_cls>
-                                                            <span class="mh-device-icon">
-                                                                <Icon name=icon class="af-icon--sm" />
-                                                            </span>
-                                                            <div class="mh-device-copy">
-                                                                <div class="mh-device-name">
-                                                                    <span>{dev.device_label}</span>
-                                                                    {is_self.then(|| view! {
-                                                                        <Chip tone="accent" xs=true>"This device"</Chip>
-                                                                    })}
-                                                                </div>
-                                                                <div class="mh-device-meta">
-                                                                    <Dot tone=status_tone />
-                                                                    <span>{status_text}</span>
-                                                                </div>
+                                            let render_online_row = |dev: ConnectedDevice| {
+                                                let is_self = dev.device_id == local_id;
+                                                let row_cls = if is_self {
+                                                    "mh-device-row mh-device-row--self"
+                                                } else {
+                                                    "mh-device-row"
+                                                };
+                                                let icon = device_icon(dev.form_factor);
+                                                let summary = if dev.active_summary.trim().is_empty() {
+                                                    Route::from_path(&dev.active_path).title().to_string()
+                                                } else {
+                                                    dev.active_summary.clone()
+                                                };
+                                                let jump_path = (!is_self
+                                                    && !dev.active_path.is_empty()
+                                                    && dev.active_path != current_path
+                                                    && dev.active_path != "/login")
+                                                    .then(|| dev.active_path.clone());
+                                                let status_tone = if dev.online || is_self {
+                                                    "ok"
+                                                } else {
+                                                    "neutral"
+                                                };
+
+                                                view! {
+                                                    <div class=row_cls>
+                                                        <span class="mh-device-icon">
+                                                            <Icon name=icon class="af-icon--sm" />
+                                                        </span>
+                                                        <div class="mh-device-copy">
+                                                            <div class="mh-device-name">
+                                                                <span>{dev.device_label}</span>
+                                                                {is_self.then(|| view! {
+                                                                    <Chip tone="accent" xs=true>"This device"</Chip>
+                                                                })}
                                                             </div>
-                                                            {jump_path.map(|target| {
-                                                                view! {
-                                                                    <button
-                                                                        type="button"
-                                                                        class="af-v2-btn af-v2-btn--xs"
-                                                                        on:click=move |_| {
-                                                                            devices_open.set(false);
-                                                                            ctx.navigate(&target);
-                                                                        }
-                                                                    >
-                                                                        "Jump here"
-                                                                    </button>
-                                                                }
-                                                            })}
+                                                            <div class="mh-device-meta">
+                                                                <Dot tone=status_tone />
+                                                                <span>{summary}</span>
+                                                            </div>
                                                         </div>
-                                                    }
+                                                        {jump_path.map(|target| {
+                                                            view! {
+                                                                <button
+                                                                    type="button"
+                                                                    class="af-v2-btn af-v2-btn--xs"
+                                                                    on:click=move |_| {
+                                                                        devices_open.set(false);
+                                                                        ctx.navigate(&target);
+                                                                    }
+                                                                >
+                                                                    "Jump here"
+                                                                </button>
+                                                            }
+                                                        })}
+                                                    </div>
+                                                }
+                                            };
+
+                                            let offline_count = offline_list.len();
+                                            let offline_ids_for_clear: Vec<(String, String)> =
+                                                offline_list
+                                                    .iter()
+                                                    .map(|d| (d.device_id.clone(), d.last_seen_at.clone()))
+                                                    .collect();
+                                            let latest_jumpable_offline_id = offline_list
+                                                .iter()
+                                                .find(|d| {
+                                                    !d.active_path.is_empty()
+                                                        && d.active_path != "/"
+                                                        && d.active_path != current_path
+                                                        && d.active_path != "/login"
                                                 })
-                                                .collect_view()
-                                                .into_any()
+                                                .map(|d| d.device_id.clone());
+
+                                            view! {
+                                                <>
+                                                    {online_list
+                                                        .into_iter()
+                                                        .map(render_online_row)
+                                                        .collect_view()}
+                                                    {(offline_count > 0).then(|| {
+                                                        let clear_entries = offline_ids_for_clear.clone();
+                                                        view! {
+                                                            <details class="mh-devices-offline">
+                                                                <summary class="mh-devices-offline-summary">
+                                                                    <Icon name=IconName::ChevronRight class="af-icon--sm mh-devices-offline-chev" />
+                                                                    <span>{format!("Offline sessions ({offline_count})")}</span>
+                                                                </summary>
+                                                                <div class="mh-devices-offline-body">
+                                                                    <div class="mh-devices-offline-bar">
+                                                                        <span class="mh-devices-sub">"Previous browser sessions"</span>
+                                                                        <button
+                                                                            type="button"
+                                                                            class="af-v2-btn af-v2-btn--xs"
+                                                                            data-variant="ghost"
+                                                                            on:click=move |_| {
+                                                                                pruned_devices.update(|map| {
+                                                                                    for (id, seen) in &clear_entries {
+                                                                                        map.insert(id.clone(), seen.clone());
+                                                                                    }
+                                                                                    save_pruned_devices(map);
+                                                                                });
+                                                                            }
+                                                                        >
+                                                                            "Clear offline"
+                                                                        </button>
+                                                                    </div>
+                                                                    {offline_list
+                                                                        .into_iter()
+                                                                        .map(|dev| {
+                                                                            let icon = device_icon(dev.form_factor);
+                                                                            let summary = if dev.active_summary.trim().is_empty() {
+                                                                                Route::from_path(&dev.active_path).title().to_string()
+                                                                            } else {
+                                                                                dev.active_summary.clone()
+                                                                            };
+                                                                            let rel = fmt_relative_time(&dev.last_seen_at);
+                                                                            let status_text = if rel == "—" {
+                                                                                format!("Offline · {summary}")
+                                                                            } else {
+                                                                                format!("Offline · {rel} · {summary}")
+                                                                            };
+                                                                            let jump_path = (latest_jumpable_offline_id
+                                                                                .as_deref()
+                                                                                == Some(dev.device_id.as_str()))
+                                                                                .then(|| dev.active_path.clone());
+                                                                            let remove_id = dev.device_id.clone();
+                                                                            let remove_seen = dev.last_seen_at.clone();
+                                                                            let remove_aria = format!("Remove {}", dev.device_label);
+
+                                                                            view! {
+                                                                                <div class="mh-device-row">
+                                                                                    <span class="mh-device-icon">
+                                                                                        <Icon name=icon class="af-icon--sm" />
+                                                                                    </span>
+                                                                                    <div class="mh-device-copy">
+                                                                                        <div class="mh-device-name">
+                                                                                            <span>{dev.device_label}</span>
+                                                                                        </div>
+                                                                                        <div class="mh-device-meta">
+                                                                                            <Dot tone="neutral" />
+                                                                                            <span>{status_text}</span>
+                                                                                        </div>
+                                                                                    </div>
+                                                                                    <div class="mh-device-row-actions">
+                                                                                        {jump_path.map(|target| {
+                                                                                            view! {
+                                                                                                <button
+                                                                                                    type="button"
+                                                                                                    class="af-v2-btn af-v2-btn--xs"
+                                                                                                    on:click=move |_| {
+                                                                                                        devices_open.set(false);
+                                                                                                        ctx.navigate(&target);
+                                                                                                    }
+                                                                                                >
+                                                                                                    "Jump here"
+                                                                                                </button>
+                                                                                            }
+                                                                                        })}
+                                                                                        <button
+                                                                                            type="button"
+                                                                                            class="af-v2-icon-btn af-v2-icon-btn--sm"
+                                                                                            data-variant="ghost"
+                                                                                            aria-label=remove_aria
+                                                                                            title="Remove offline session"
+                                                                                            on:click=move |_| {
+                                                                                                pruned_devices.update(|map| {
+                                                                                                    map.insert(remove_id.clone(), remove_seen.clone());
+                                                                                                    save_pruned_devices(map);
+                                                                                                });
+                                                                                            }
+                                                                                        >
+                                                                                            <Icon name=IconName::X class="af-icon--sm" />
+                                                                                        </button>
+                                                                                    </div>
+                                                                                </div>
+                                                                            }
+                                                                        })
+                                                                        .collect_view()}
+                                                                </div>
+                                                            </details>
+                                                        }
+                                                    })}
+                                                </>
+                                            }
+                                            .into_any()
                                         }}
                                     </div>
 
@@ -961,11 +1335,12 @@ fn AuthenticatedShell() -> impl IntoView {
                         <button
                             type="button"
                             class="af-header-qc-btn"
-                            aria-label="Connect a TV"
-                            title="Connect a TV with a 6-digit code"
+                            aria-label="Connect TV"
+                            title="Connect TV with a 6-digit code"
                             on:click=move |_| {
                                 devices_open.set(false);
                                 account_open.set(false);
+                                ctx.notif_popover_open.set(false);
                                 ctx.quick_connect_open.set(true);
                             }
                         >
@@ -997,47 +1372,46 @@ fn AuthenticatedShell() -> impl IntoView {
                         </button>
 
                         {move || {
-                            ctx.session
-                                .get()
-                                .is_some_and(|s| s.user.is_admin)
-                                .then(|| {
-                                    view! {
-                                        <button
-                                            id="header-admin-ops-btn"
-                                            type="button"
-                                            class="af-header-admin-btn"
-                                            aria-label="Admin Operations"
-                                            title="Server Operations & Pulse"
-                                            on:click=move |_| {
-                                                devices_open.set(false);
-                                                account_open.set(false);
-                                                ops_drawer_open.set(true);
-                                            }
-                                        >
-                                            <Icon name=IconName::Activity class="af-icon--sm" />
-                                            <span class="af-header-btn-label">"Admin"</span>
-                                        </button>
-                                    }
-                                })
+                            is_admin_memo.get().then(|| {
+                                view! {
+                                    <button
+                                        id="header-admin-ops-btn"
+                                        type="button"
+                                        class="af-header-admin-btn"
+                                        aria-label="Admin Operations"
+                                        title="Admin Operations"
+                                        on:click=move |_| {
+                                            devices_open.set(false);
+                                            account_open.set(false);
+                                            ctx.notif_popover_open.set(false);
+                                            ops_drawer_open.set(true);
+                                        }
+                                    >
+                                        <Icon name=IconName::Activity class="af-icon--sm" />
+                                        <span class="af-header-btn-label">"Operations"</span>
+                                    </button>
+                                }
+                            })
                         }}
 
                         <modals::NotificationBell />
 
                         <div class="mh-pop-wrap af-header-account-wrap">
                             {move || {
-                                ctx.session.get().map(|sess| {
-                                    let raw_name = if !sess.user.display_name.trim().is_empty() {
-                                        sess.user.display_name.clone()
+                                session_user_memo.get().map(|user| {
+                                    let raw_name = if !user.display_name.trim().is_empty() {
+                                        user.display_name.clone()
                                     } else {
-                                        sess.user.username.clone()
+                                        user.username.clone()
                                     };
                                     let display_name = clean_display_name(&raw_name);
-                                    let username = sess.user.username.clone();
-                                    let is_admin = sess.user.is_admin;
+                                    let username = user.username.clone();
+                                    let is_admin = user.is_admin;
                                     let menu_name = display_name.clone();
 
                                     view! {
                                         <button
+                                            id="header-account-btn"
                                             type="button"
                                             class="af-header-account-btn"
                                             aria-haspopup="menu"
@@ -1045,10 +1419,11 @@ fn AuthenticatedShell() -> impl IntoView {
                                             aria-label="Account and display settings"
                                             on:click=move |_| {
                                                 devices_open.set(false);
+                                                ctx.notif_popover_open.set(false);
                                                 account_open.update(|v| *v = !*v);
                                             }
                                         >
-                                            <Avatar user=sess.user size="sm" />
+                                            <Avatar user=user size="sm" />
                                             <span class="af-user-name">{display_name}</span>
                                             {is_admin.then(|| view! {
                                                 <Chip tone="accent" xs=true>"Admin"</Chip>
@@ -1069,41 +1444,78 @@ fn AuthenticatedShell() -> impl IntoView {
                                                     </span>
                                                 </div>
 
+                                                {is_admin.then(|| {
+                                                    view! {
+                                                        <button
+                                                            type="button"
+                                                            class="mh-menu-item"
+                                                            role="menuitem"
+                                                            on:click=move |_| {
+                                                                account_open.set(false);
+                                                                ops_drawer_open.set(true);
+                                                            }
+                                                        >
+                                                            <Icon name=IconName::Activity class="af-icon--sm" />
+                                                            <span>"Admin Operations"</span>
+                                                        </button>
+                                                        <button
+                                                            type="button"
+                                                            class="mh-menu-item"
+                                                            role="menuitem"
+                                                            on:click=move |_| {
+                                                                account_open.set(false);
+                                                                ctx.announcement_modal_open.set(true);
+                                                            }
+                                                        >
+                                                            <Icon name=IconName::Megaphone class="af-icon--sm" />
+                                                            <span>"Announcements"</span>
+                                                        </button>
+                                                        <div class="mh-menu-divider" role="separator"></div>
+                                                    }
+                                                })}
+
                                                 <button
                                                     type="button"
                                                     class="mh-menu-item"
-                                                    role="menuitem"
+                                                    role="menuitemcheckbox"
+                                                    aria-checked=move || ctx.is_large_text().to_string()
                                                     on:click=move |_| ctx.toggle_text_size()
                                                 >
                                                     <Icon name=IconName::SlidersHorizontal class="af-icon--sm" />
-                                                    <span>
-                                                        {move || {
-                                                            if ctx.is_large_text() {
-                                                                "Text size: Larger"
-                                                            } else {
-                                                                "Text size: Standard"
-                                                            }
-                                                        }}
-                                                    </span>
+                                                    <span>"Text size"</span>
+                                                    {move || {
+                                                        if ctx.is_large_text() {
+                                                            view! {
+                                                                <Chip tone="accent" xs=true class="mh-menu-value">"Larger"</Chip>
+                                                            }.into_any()
+                                                        } else {
+                                                            view! {
+                                                                <Chip xs=true class="mh-menu-value">"Standard"</Chip>
+                                                            }.into_any()
+                                                        }
+                                                    }}
                                                 </button>
 
                                                 <button
                                                     type="button"
                                                     class="mh-menu-item"
-                                                    role="menuitem"
+                                                    role="menuitemcheckbox"
+                                                    aria-checked=move || ctx.is_light().to_string()
                                                     on:click=move |_| ctx.toggle_theme()
                                                 >
                                                     {move || {
                                                         if ctx.is_light() {
                                                             view! {
-                                                                <Icon name=IconName::Moon class="af-icon--sm" />
-                                                                <span>"Theme: Light"</span>
+                                                                <Icon name=IconName::Sun class="af-icon--sm" />
+                                                                <span>"Theme"</span>
+                                                                <Chip xs=true class="mh-menu-value">"Light"</Chip>
                                                             }
                                                             .into_any()
                                                         } else {
                                                             view! {
-                                                                <Icon name=IconName::Sun class="af-icon--sm" />
-                                                                <span>"Theme: Dark"</span>
+                                                                <Icon name=IconName::Moon class="af-icon--sm" />
+                                                                <span>"Theme"</span>
+                                                                <Chip xs=true class="mh-menu-value">"Dark"</Chip>
                                                             }
                                                             .into_any()
                                                         }
@@ -1113,22 +1525,26 @@ fn AuthenticatedShell() -> impl IntoView {
                                                 <button
                                                     type="button"
                                                     class="mh-menu-item"
-                                                    role="menuitem"
+                                                    role="menuitemcheckbox"
+                                                    aria-checked=move || ctx.follow_live_devices.get().to_string()
                                                     on:click=move |_| {
                                                         let next = !ctx.follow_live_devices.get_untracked();
                                                         ctx.set_follow_live_devices(next);
                                                     }
                                                 >
                                                     <Icon name=IconName::Smartphone class="af-icon--sm" />
-                                                    <span>
-                                                        {move || {
-                                                            if ctx.follow_live_devices.get() {
-                                                                "Live device sync: On"
-                                                            } else {
-                                                                "Live device sync: Off"
-                                                            }
-                                                        }}
-                                                    </span>
+                                                    <span>"Live device mirror"</span>
+                                                    {move || {
+                                                        if ctx.follow_live_devices.get() {
+                                                            view! {
+                                                                <Chip tone="ok" xs=true class="mh-menu-value">"On"</Chip>
+                                                            }.into_any()
+                                                        } else {
+                                                            view! {
+                                                                <Chip xs=true class="mh-menu-value">"Off"</Chip>
+                                                            }.into_any()
+                                                        }
+                                                    }}
                                                 </button>
 
                                                 <button
@@ -1141,7 +1557,7 @@ fn AuthenticatedShell() -> impl IntoView {
                                                     }
                                                 >
                                                     <Icon name=IconName::Tv class="af-icon--sm" />
-                                                    <span>"Connect a TV"</span>
+                                                    <span>"Connect TV"</span>
                                                 </button>
 
                                                 <button
@@ -1157,36 +1573,6 @@ fn AuthenticatedShell() -> impl IntoView {
                                                     <span>"TV & App Setup"</span>
                                                 </button>
 
-                                                {is_admin.then(|| {
-                                                    view! {
-                                                        <div class="mh-menu-divider" role="separator"></div>
-                                                        <button
-                                                            type="button"
-                                                            class="mh-menu-item"
-                                                            role="menuitem"
-                                                            on:click=move |_| {
-                                                                account_open.set(false);
-                                                                ops_drawer_open.set(true);
-                                                            }
-                                                        >
-                                                            <Icon name=IconName::Activity class="af-icon--sm" />
-                                                            <span>"Server Operations & Pulse"</span>
-                                                        </button>
-                                                        <button
-                                                            type="button"
-                                                            class="mh-menu-item"
-                                                            role="menuitem"
-                                                            on:click=move |_| {
-                                                                account_open.set(false);
-                                                                ctx.announcement_modal_open.set(true);
-                                                            }
-                                                        >
-                                                            <Icon name=IconName::Megaphone class="af-icon--sm" />
-                                                            <span>"Announcements"</span>
-                                                        </button>
-                                                    }
-                                                })}
-
                                                 <div class="mh-menu-divider" role="separator"></div>
 
                                                 <button
@@ -1195,12 +1581,25 @@ fn AuthenticatedShell() -> impl IntoView {
                                                     data-tone="bad"
                                                     role="menuitem"
                                                     on:click=move |_| {
-                                                        account_open.set(false);
-                                                        ctx.logout();
+                                                        if signout_confirm.get_untracked() {
+                                                            signout_confirm.set(false);
+                                                            account_open.set(false);
+                                                            ctx.logout();
+                                                        } else {
+                                                            signout_confirm.set(true);
+                                                        }
                                                     }
                                                 >
                                                     <Icon name=IconName::LogOut class="af-icon--sm" />
-                                                    <span>"Sign out"</span>
+                                                    <span>
+                                                        {move || {
+                                                            if signout_confirm.get() {
+                                                                "Tap again to sign out"
+                                                            } else {
+                                                                "Sign out"
+                                                            }
+                                                        }}
+                                                    </span>
                                                 </button>
                                             </div>
                                         </Show>
@@ -1211,7 +1610,38 @@ fn AuthenticatedShell() -> impl IntoView {
                     </div>
                 </header>
 
-                <modals::AnnouncementBanner />
+                <Show when=move || {
+                    devices_open.get() || account_open.get() || ctx.notif_popover_open.get()
+                }>
+                    <div
+                        class="mh-pop-scrim"
+                        aria-hidden="true"
+                        on:click=move |_| {
+                            devices_open.set(false);
+                            account_open.set(false);
+                            ctx.notif_popover_open.set(false);
+                        }
+                    ></div>
+                </Show>
+
+                <Show when=move || show_offline_strip.get()>
+                    <div class="mh-offline-strip" role="status" aria-live="polite">
+                        <span class="mh-offline-strip-copy">
+                            <Dot tone="warn" />
+                            <span>"Reconnecting to live updates…"</span>
+                        </span>
+                        <button
+                            type="button"
+                            class="af-v2-btn af-v2-btn--xs"
+                            data-variant="ghost"
+                            on:click=retry_ws_reconnect
+                        >
+                            "Retry"
+                        </button>
+                    </div>
+                </Show>
+
+                <modals::AnnouncementBanner pinned_only=true />
 
                 <main class=move || {
                     if ctx.route.get().is_full_bleed() {
@@ -1220,6 +1650,7 @@ fn AuthenticatedShell() -> impl IntoView {
                         "af-main-scroll af-v2-scroll"
                     }
                 }>
+                    <modals::AnnouncementBanner inline_only=true />
                     {move || match ctx.route.get() {
                         Route::Home => view! { <pages::home::HomePage /> }.into_any(),
                         Route::Seerr => view! { <pages::seerr::SeerrPage /> }.into_any(),
@@ -1350,9 +1781,8 @@ fn AuthenticatedShell() -> impl IntoView {
             <modals::QuickConnectModal />
             <modals::AnnouncementModal />
             {move || {
-                ctx.session
+                is_admin_memo
                     .get()
-                    .is_some_and(|s| s.user.is_admin)
                     .then(|| view! { <crate::admin_pulse::AdminOpsDrawer open=ops_drawer_open /> })
             }}
         </div>
@@ -1419,7 +1849,10 @@ fn AuthGuard() -> impl IntoView {
                             height="32"
                         />
                         <div class="af-v2-empty-title">"Loading McHub"</div>
-                        <p class="af-v2-empty-hint">"Checking your session..."</p>
+                        <p class="af-v2-empty-hint mh-auth-loading-row">
+                            <span class="mh-spinner" aria-hidden="true"></span>
+                            <span>"Checking your session…"</span>
+                        </p>
                     </div>
                 </div>
             }

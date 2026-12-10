@@ -108,6 +108,14 @@ pub struct PendingIssueDraft {
     pub media_detail: Option<String>,
 }
 
+#[derive(Clone)]
+pub struct ToastItem {
+    pub tone: String,
+    pub message: String,
+    pub action_label: Option<String>,
+    pub on_action: Option<Callback<()>>,
+}
+
 #[derive(Clone, Copy)]
 pub struct AppContext {
     pub route: RwSignal<Route>,
@@ -129,9 +137,10 @@ pub struct AppContext {
     pub unread_chat_count: RwSignal<i64>,
     pub quick_connect_open: RwSignal<bool>,
     pub announcement_modal_open: RwSignal<bool>,
+    pub notif_popover_open: RwSignal<bool>,
     pub discuss_draft: RwSignal<Option<PendingDiscussDraft>>,
     pub issue_draft: RwSignal<Option<PendingIssueDraft>>,
-    pub toast: RwSignal<Option<(String, String)>>,
+    pub toast: RwSignal<Option<ToastItem>>,
     pub device_id: StoredValue<String>,
     pub device_label: RwSignal<String>,
     pub device_form_factor: RwSignal<DeviceFormFactor>,
@@ -435,14 +444,47 @@ impl AppContext {
     }
 
     pub fn show_toast(&self, tone: &str, message: impl Into<String>) {
+        self.show_toast_inner(tone, message.into(), None, None, TOAST_DURATION_MS);
+    }
+
+    pub fn show_toast_with_action(
+        &self,
+        tone: &str,
+        message: impl Into<String>,
+        action_label: impl Into<String>,
+        on_action: Callback<()>,
+        duration_ms: u32,
+    ) {
+        self.show_toast_inner(
+            tone,
+            message.into(),
+            Some(action_label.into()),
+            Some(on_action),
+            duration_ms,
+        );
+    }
+
+    fn show_toast_inner(
+        &self,
+        tone: &str,
+        message: String,
+        action_label: Option<String>,
+        on_action: Option<Callback<()>>,
+        duration_ms: u32,
+    ) {
         let seq = self.toast_seq.get_untracked().wrapping_add(1);
         self.toast_seq.set(seq);
-        self.toast.set(Some((tone.to_string(), message.into())));
+        self.toast.set(Some(ToastItem {
+            tone: tone.to_string(),
+            message,
+            action_label,
+            on_action,
+        }));
 
         let toast = self.toast;
         let toast_seq = self.toast_seq;
         spawn_local(async move {
-            TimeoutFuture::new(TOAST_DURATION_MS).await;
+            TimeoutFuture::new(duration_ms).await;
             if toast_seq.get_untracked() == seq {
                 toast.set(None);
             }
@@ -544,6 +586,7 @@ impl AppContext {
             ctx.unread_chat_count.set(0);
             ctx.quick_connect_open.set(false);
             ctx.announcement_modal_open.set(false);
+            ctx.notif_popover_open.set(false);
             ctx.workspace_state.set(UserWorkspaceState::default());
             ctx.synced_drafts.set(HashMap::new());
             ctx.connected_devices.set(Vec::new());
@@ -559,7 +602,7 @@ pub fn app() -> AppContext {
     expect_context::<AppContext>()
 }
 
-fn read_storage(key: &str) -> Option<String> {
+pub(crate) fn read_storage(key: &str) -> Option<String> {
     web_sys::window()?
         .local_storage()
         .ok()
@@ -660,6 +703,7 @@ pub fn App() -> impl IntoView {
         unread_chat_count: RwSignal::new(0),
         quick_connect_open: RwSignal::new(false),
         announcement_modal_open: RwSignal::new(false),
+        notif_popover_open: RwSignal::new(false),
         discuss_draft: RwSignal::new(None),
         issue_draft: RwSignal::new(None),
         toast: RwSignal::new(None),
@@ -669,7 +713,7 @@ pub fn App() -> impl IntoView {
         workspace_state: RwSignal::new(UserWorkspaceState::default()),
         synced_drafts: RwSignal::new(HashMap::new()),
         connected_devices: RwSignal::new(Vec::new()),
-        follow_live_devices: RwSignal::new(true),
+        follow_live_devices: RwSignal::new(false),
         last_remote_sync_label: RwSignal::new(None),
         continuity_resume: RwSignal::new(None),
         suppress_route_sync: RwSignal::new(false),
