@@ -7,6 +7,7 @@ use wasm_bindgen_futures::spawn_local;
 use crate::api::{api_get, api_post, query_param, safe_return_to};
 use crate::components::{instance_host_info, Callout};
 use crate::icons::{Icon, IconName};
+use crate::Route;
 
 #[component]
 pub fn LoginPage() -> impl IntoView {
@@ -16,13 +17,20 @@ pub fn LoginPage() -> impl IntoView {
     let password = RwSignal::new(String::new());
     let submitting = RwSignal::new(false);
     let error_msg = RwSignal::new(None::<String>);
+    // Capture `returnTo` while on `/login` so setting `ctx.session` cannot race with navigation.
+    let return_to = StoredValue::new(
+        query_param("returnTo")
+            .map(|raw| safe_return_to(&raw))
+            .unwrap_or_else(|| "/".to_string()),
+    );
 
     // Redirect immediately if a session is already active.
     Effect::new(move |_| {
-        if !ctx.auth_loading.get() && ctx.session.get().is_some() {
-            let target = query_param("returnTo")
-                .map(|raw| safe_return_to(&raw))
-                .unwrap_or_else(|| "/".to_string());
+        if !ctx.auth_loading.get()
+            && ctx.session.get().is_some()
+            && ctx.route.get_untracked() == Route::Login
+        {
+            let target = return_to.get_value();
             ctx.navigate(&target);
         }
     });
@@ -51,6 +59,8 @@ pub fn LoginPage() -> impl IntoView {
                 Ok(sess) => {
                     let _ = password.try_set(String::new());
                     let seerr_warn = sess.seerr.configured && !sess.seerr.connected;
+                    let target = return_to.try_get_value().unwrap_or_else(|| "/".to_string());
+                    ctx.session_expired_notice.set(None);
                     ctx.session.set(Some(sess));
                     ctx.auth_loading.set(false);
                     let _ = submitting.try_set(false);
@@ -65,10 +75,9 @@ pub fn LoginPage() -> impl IntoView {
                         }
                     });
 
-                    let target = query_param("returnTo")
-                        .map(|raw| safe_return_to(&raw))
-                        .unwrap_or_else(|| "/".to_string());
-                    ctx.navigate(&target);
+                    if ctx.route.get_untracked() == Route::Login {
+                        ctx.navigate(&target);
+                    }
 
                     if seerr_warn {
                         ctx.show_toast(
@@ -170,15 +179,29 @@ pub fn LoginPage() -> impl IntoView {
                 </header>
 
                 {move || {
-                    error_msg.get().map(|err| {
-                        view! {
-                            <Callout
-                                tone="bad"
-                                title="Unable to sign in"
-                                body=err
-                            />
-                        }
-                    })
+                    if let Some(err) = error_msg.get() {
+                        Some(
+                            view! {
+                                <Callout
+                                    tone="bad"
+                                    title="Unable to sign in"
+                                    body=err
+                                />
+                            }
+                            .into_any(),
+                        )
+                    } else {
+                        ctx.session_expired_notice.get().map(|notice| {
+                            view! {
+                                <Callout
+                                    tone="warn"
+                                    title="Session ended"
+                                    body=notice
+                                />
+                            }
+                            .into_any()
+                        })
+                    }
                 }}
 
                 <form class="af-login-form" on:submit=submit>

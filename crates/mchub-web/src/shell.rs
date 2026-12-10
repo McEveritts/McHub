@@ -8,8 +8,8 @@ use std::rc::Rc;
 use gloo_timers::future::TimeoutFuture;
 use leptos::prelude::*;
 use mchub_models::{
-    ChannelsResponse, ConnectedDevice, DeviceFormFactor, NotificationKind, WsClientEvent,
-    WsServerEvent,
+    ChannelsResponse, ConnectedDevice, DeviceFormFactor, NotificationKind, SessionResponse,
+    WsClientEvent, WsServerEvent,
 };
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
@@ -26,7 +26,13 @@ use crate::{modals, pages, read_storage, save_storage, AppContext, Route};
 
 const RECONNECT_BACKOFF_MS: [u32; 5] = [1_000, 2_000, 4_000, 8_000, 15_000];
 const WS_PING_INTERVAL_MS: u32 = 25_000;
+const WS_PONG_TIMEOUT_MS: f64 = (WS_PING_INTERVAL_MS as f64) * 2.0;
+const WS_CLOSE_RESYNC_CODE: u16 = 4000;
 const PRUNED_DEVICES_STORAGE_KEY: &str = "mchub_pruned_devices";
+
+fn pong_deadline_exceeded(last_pong_ms: f64, now_ms: f64) -> bool {
+    now_ms - last_pong_ms >= WS_PONG_TIMEOUT_MS
+}
 
 fn load_pruned_devices() -> HashMap<String, String> {
     read_storage(PRUNED_DEVICES_STORAGE_KEY)
@@ -103,6 +109,9 @@ struct WsManagerState {
     socket_id: u64,
     reconnect_attempt: usize,
     in_seq: u64,
+    has_connected_once: bool,
+    last_pong_ms: f64,
+    session_probe_in_flight: bool,
     socket: Option<WebSocket>,
     closures: Option<WsClosures>,
 }
@@ -114,6 +123,9 @@ impl WsManagerState {
             socket_id: 0,
             reconnect_attempt: 0,
             in_seq: 0,
+            has_connected_once: false,
+            last_pong_ms: 0.0,
+            session_probe_in_flight: false,
             socket: None,
             closures: None,
         }
@@ -158,12 +170,16 @@ fn update_fold_dom_and_profile(ctx: AppContext) {
     }
 }
 
-fn close_active_socket(state: &Rc<RefCell<WsManagerState>>) {
+fn close_active_socket(state: &Rc<RefCell<WsManagerState>>, reset_session_history: bool) {
     let (socket, closures) = {
         let mut guard = state.borrow_mut();
         guard.generation = guard.generation.wrapping_add(1);
         guard.socket_id = guard.socket_id.wrapping_add(1);
         guard.reconnect_attempt = 0;
+        if reset_session_history {
+            guard.has_connected_once = false;
+            guard.session_probe_in_flight = false;
+        }
         (guard.socket.take(), guard.closures.take())
     };
     if let Some(ws) = socket {
@@ -174,6 +190,43 @@ fn close_active_socket(state: &Rc<RefCell<WsManagerState>>) {
         let _ = ws.close();
     }
     drop(closures);
+}
+
+fn probe_session_on_ws_close(state: Rc<RefCell<WsManagerState>>, ctx: AppContext, gen: u64) {
+    let should_probe = {
+        let mut guard = state.borrow_mut();
+        if guard.generation != gen || guard.session_probe_in_flight {
+            false
+        } else {
+            guard.session_probe_in_flight = true;
+            true
+        }
+    };
+    if !should_probe {
+        return;
+    }
+
+    spawn_local(async move {
+        let res = crate::api::api_get::<SessionResponse>("/api/hub/auth/me").await;
+        {
+            let mut guard = state.borrow_mut();
+            guard.session_probe_in_flight = false;
+        }
+        match res {
+            Ok(sess) => {
+                if state.borrow().generation == gen
+                    && ctx.session.try_get_untracked().flatten().is_some()
+                {
+                    let _ = ctx.session.try_set(Some(sess));
+                }
+            }
+            Err(err) if err.status == 401 => {
+                close_active_socket(&state, true);
+                ctx.handle_session_expired();
+            }
+            Err(_) => {}
+        }
+    });
 }
 
 fn schedule_reconnect(
@@ -189,22 +242,54 @@ fn schedule_reconnect(
             let guard = state.borrow();
             guard.generation == gen
         };
-        if still_active && ctx.session.get_untracked().is_some() {
+        if still_active && ctx.session.try_get_untracked().flatten().is_some() {
             connect_ws(state, ctx, gen, attempt.saturating_add(1));
         }
     });
 }
 
-fn start_ping_loop(state: Rc<RefCell<WsManagerState>>, gen: u64, socket_id: u64) {
+fn force_dead_socket_reconnect(
+    state: Rc<RefCell<WsManagerState>>,
+    ctx: AppContext,
+    gen: u64,
+    socket_id: u64,
+) {
+    let (prev_ws, prev_closures, next_attempt) = {
+        let mut guard = state.borrow_mut();
+        if guard.generation != gen || guard.socket_id != socket_id {
+            return;
+        }
+        guard.socket_id = guard.socket_id.wrapping_add(1);
+        let cur = guard.reconnect_attempt;
+        guard.reconnect_attempt = cur.saturating_add(1);
+        (guard.socket.take(), guard.closures.take(), cur)
+    };
+    if let Some(sock) = prev_ws {
+        sock.set_onopen(None);
+        sock.set_onmessage(None);
+        sock.set_onerror(None);
+        sock.set_onclose(None);
+        let _ = sock.close();
+    }
+    drop(prev_closures);
+
+    let _ = ctx.ws_connected.try_set(false);
+    if ctx.session.try_get_untracked().flatten().is_some() {
+        probe_session_on_ws_close(Rc::clone(&state), ctx, gen);
+        schedule_reconnect(state, ctx, gen, next_attempt);
+    }
+}
+
+fn start_ping_loop(state: Rc<RefCell<WsManagerState>>, ctx: AppContext, gen: u64, socket_id: u64) {
     spawn_local(async move {
         loop {
             TimeoutFuture::new(WS_PING_INTERVAL_MS).await;
-            let ws_opt = {
+            let (ws_opt, last_pong_ms) = {
                 let guard = state.borrow();
                 if guard.generation != gen || guard.socket_id != socket_id {
                     return;
                 }
-                guard.socket.clone()
+                (guard.socket.clone(), guard.last_pong_ms)
             };
             let Some(ws) = ws_opt else {
                 return;
@@ -212,8 +297,15 @@ fn start_ping_loop(state: Rc<RefCell<WsManagerState>>, gen: u64, socket_id: u64)
             if ws.ready_state() != WebSocket::OPEN {
                 return;
             }
+            if pong_deadline_exceeded(last_pong_ms, js_sys::Date::now()) {
+                force_dead_socket_reconnect(state, ctx, gen, socket_id);
+                return;
+            }
             if let Ok(payload) = serde_json::to_string(&WsClientEvent::Ping) {
-                let _ = ws.send_with_str(&payload);
+                if ws.send_with_str(&payload).is_err() {
+                    force_dead_socket_reconnect(state, ctx, gen, socket_id);
+                    return;
+                }
             }
         }
     });
@@ -256,13 +348,16 @@ fn connect_ws(state: Rc<RefCell<WsManagerState>>, ctx: AppContext, gen: u64, att
 
     let state_open = Rc::clone(&state);
     let onopen = Closure::<dyn FnMut()>::new(move || {
-        let active_ws = {
+        let (active_ws, is_reconnect) = {
             let mut guard = state_open.borrow_mut();
             if guard.generation == gen && guard.socket_id == socket_id {
+                let reconnect = guard.has_connected_once || attempt > 0;
+                guard.has_connected_once = true;
                 guard.reconnect_attempt = 0;
-                guard.socket.clone()
+                guard.last_pong_ms = js_sys::Date::now();
+                (guard.socket.clone(), reconnect)
             } else {
-                None
+                (None, false)
             }
         };
         let Some(open_ws) = active_ws else {
@@ -281,9 +376,25 @@ fn connect_ws(state: Rc<RefCell<WsManagerState>>, ctx: AppContext, gen: u64, att
             if let Ok(payload) = serde_json::to_string(&hello) {
                 let _ = open_ws.send_with_str(&payload);
             }
+            // Replay any unacknowledged workspace patches or drafts that may have been
+            // written to a half-open or disconnected socket.
+            for evt in ctx.pending_sync_events() {
+                if let Ok(payload) = serde_json::to_string(&evt) {
+                    let _ = open_ws.send_with_str(&payload);
+                }
+            }
+            for evt in ctx.take_ws_outbound() {
+                if let Ok(payload) = serde_json::to_string(&evt) {
+                    let _ = open_ws.send_with_str(&payload);
+                }
+            }
         }
 
-        start_ping_loop(Rc::clone(&state_open), gen, socket_id);
+        if is_reconnect {
+            ctx.bump_resync_epoch();
+        }
+
+        start_ping_loop(Rc::clone(&state_open), ctx, gen, socket_id);
     });
 
     let state_msg = Rc::clone(&state);
@@ -305,6 +416,12 @@ fn connect_ws(state: Rc<RefCell<WsManagerState>>, ctx: AppContext, gen: u64, att
         };
 
         match &parsed {
+            WsServerEvent::Pong => {
+                let mut guard = state_msg.borrow_mut();
+                if guard.generation == gen && guard.socket_id == socket_id {
+                    guard.last_pong_ms = js_sys::Date::now();
+                }
+            }
             WsServerEvent::Ready { online, .. } | WsServerEvent::Presence { online } => {
                 ctx.online_users.set(online.clone());
             }
@@ -319,6 +436,7 @@ fn connect_ws(state: Rc<RefCell<WsManagerState>>, ctx: AppContext, gen: u64, att
                 origin_device_id,
                 origin_device_label,
             } => {
+                ctx.ack_workspace_synced(state, origin_device_id);
                 ctx.workspace_state.set(state.clone());
                 ctx.follow_live_devices.set(state.follow_live_devices);
 
@@ -361,6 +479,7 @@ fn connect_ws(state: Rc<RefCell<WsManagerState>>, ctx: AppContext, gen: u64, att
                 }
             }
             WsServerEvent::DraftSynced { draft } => {
+                ctx.ack_draft_synced(draft);
                 let d = draft.clone();
                 let is_remote = d.updated_by_device_id != ctx.local_device_id();
                 let label = d.updated_by_device_label.clone();
@@ -371,7 +490,12 @@ fn connect_ws(state: Rc<RefCell<WsManagerState>>, ctx: AppContext, gen: u64, att
                     ctx.last_remote_sync_label.set(Some(label));
                 }
             }
-            WsServerEvent::DraftCleared { scope, .. } => {
+            WsServerEvent::DraftCleared {
+                scope,
+                origin_device_id,
+                ..
+            } => {
+                ctx.ack_draft_cleared(scope, origin_device_id);
                 let target = scope.clone();
                 ctx.synced_drafts.update(|map| {
                     map.remove(&target);
@@ -486,13 +610,18 @@ fn connect_ws(state: Rc<RefCell<WsManagerState>>, ctx: AppContext, gen: u64, att
     });
 
     let state_close = Rc::clone(&state);
-    let onclose = Closure::<dyn FnMut(CloseEvent)>::new(move |_ev: CloseEvent| {
+    let onclose = Closure::<dyn FnMut(CloseEvent)>::new(move |ev: CloseEvent| {
+        let is_resync_close = ev.code() == WS_CLOSE_RESYNC_CODE;
         let (next_attempt, prev_ws, prev_closures) = {
             let mut guard = state_close.borrow_mut();
             if guard.generation != gen || guard.socket_id != socket_id {
                 (None, None, None)
             } else {
-                let cur = guard.reconnect_attempt;
+                let cur = if is_resync_close {
+                    0
+                } else {
+                    guard.reconnect_attempt
+                };
                 guard.reconnect_attempt = cur.saturating_add(1);
                 (Some(cur), guard.socket.take(), guard.closures.take())
             }
@@ -506,8 +635,13 @@ fn connect_ws(state: Rc<RefCell<WsManagerState>>, ctx: AppContext, gen: u64, att
         drop(prev_closures);
 
         if let Some(backoff_attempt) = next_attempt {
-            ctx.ws_connected.set(false);
-            if ctx.session.get_untracked().is_some() {
+            let _ = ctx.ws_connected.try_set(false);
+            if ctx.session.try_get_untracked().flatten().is_some() {
+                if is_resync_close {
+                    ctx.bump_resync_epoch();
+                } else {
+                    probe_session_on_ws_close(Rc::clone(&state_close), ctx, gen);
+                }
                 schedule_reconnect(Rc::clone(&state_close), ctx, gen, backoff_attempt);
             }
         }
@@ -735,11 +869,11 @@ fn AuthenticatedShell() -> impl IntoView {
         let user_id = active_user_id.get();
         ws_state.with_value(|st| {
             if user_id.is_some() {
-                close_active_socket(st);
+                close_active_socket(st, true);
                 let gen = st.borrow().generation;
                 connect_ws(Rc::clone(st), ctx, gen, 0);
             } else {
-                close_active_socket(st);
+                close_active_socket(st, true);
                 ctx.ws_connected.set(false);
             }
         });
@@ -748,16 +882,37 @@ fn AuthenticatedShell() -> impl IntoView {
         }
     });
 
-    // Forward outbound client WS events published via `ctx.send_ws(...)`.
+    // Re-hydrate notifications, announcements, unread counts, and session/Seerr status on WS resync.
+    let initial_resync_epoch = ctx.resync_epoch.get_untracked();
+    let last_resync_epoch = RwSignal::new(initial_resync_epoch);
     Effect::new(move |_| {
-        let Some((_, evt)) = ctx.ws_outbound.get() else {
+        let epoch = ctx.resync_epoch.get();
+        if epoch == last_resync_epoch.get_untracked() {
             return;
-        };
+        }
+        last_resync_epoch.set(epoch);
+        if ctx.session.get_untracked().is_some() {
+            ctx.refresh_session();
+            ctx.resync_hub_chrome();
+        }
+    });
+
+    // Forward queued outbound client WS events published via `ctx.send_ws(...)`.
+    Effect::new(move |_| {
+        let _ = ctx.ws_out_seq().get();
+        let events = ctx.take_ws_outbound();
+        if events.is_empty() {
+            return;
+        }
         let ws_opt = ws_state.with_value(|st| st.borrow().socket.clone());
         if let Some(ws) = ws_opt {
             if ws.ready_state() == WebSocket::OPEN {
-                if let Ok(json) = serde_json::to_string(&evt) {
-                    let _ = ws.send_with_str(&json);
+                for evt in events {
+                    if let Ok(json) = serde_json::to_string(&evt) {
+                        if ws.send_with_str(&json).is_err() {
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -765,7 +920,7 @@ fn AuthenticatedShell() -> impl IntoView {
 
     // Cleanly disconnect when the shell unmounts.
     on_cleanup(move || {
-        ws_state.with_value(close_active_socket);
+        ws_state.with_value(|st| close_active_socket(st, true));
         ctx.ws_connected.set(false);
     });
 
@@ -780,7 +935,7 @@ fn AuthenticatedShell() -> impl IntoView {
 
     let retry_ws_reconnect = move |_| {
         ws_state.with_value(|st| {
-            close_active_socket(st);
+            close_active_socket(st, false);
             let gen = st.borrow().generation;
             connect_ws(Rc::clone(st), ctx, gen, 0);
         });
@@ -1888,5 +2043,25 @@ pub fn AppShell() -> impl IntoView {
     view! {
         <AuthGuard />
         <ToastHost />
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{pong_deadline_exceeded, WS_PING_INTERVAL_MS, WS_PONG_TIMEOUT_MS};
+
+    #[test]
+    fn pong_deadline_triggers_at_two_ping_intervals() {
+        let t0 = 1_000_000.0;
+        assert!(!pong_deadline_exceeded(
+            t0,
+            t0 + f64::from(WS_PING_INTERVAL_MS)
+        ));
+        assert!(!pong_deadline_exceeded(t0, t0 + WS_PONG_TIMEOUT_MS - 1.0));
+        assert!(pong_deadline_exceeded(t0, t0 + WS_PONG_TIMEOUT_MS));
+        assert!(pong_deadline_exceeded(
+            t0,
+            t0 + WS_PONG_TIMEOUT_MS + 5_000.0
+        ));
     }
 }

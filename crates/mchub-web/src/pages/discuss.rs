@@ -32,9 +32,26 @@ const NEAR_BOTTOM_PX: i32 = 80;
 const ACTIVE_TYPING_GUARD_MS: f64 = 2_500.0;
 /// Maximum number of top-level messages rendered simultaneously in the DOM stream.
 const MAX_DOM_MESSAGES: usize = 240;
+/// Initial number of replies requested when opening a thread; expands on demand up to 250.
+const INITIAL_THREAD_REPLY_LIMIT: usize = 50;
+/// Maximum number of replies the server returns per thread request.
+const MAX_THREAD_REPLY_LIMIT: usize = 250;
 const TAG_MEDIA_BTN_ID: &str = "discuss-tag-media-btn";
 const PICKER_SEARCH_ID: &str = "discuss-picker-search";
 const RAIL_TOGGLE_BTN_ID: &str = "discuss-rail-toggle";
+
+fn next_thread_limit(current: usize) -> usize {
+    current
+        .saturating_mul(2)
+        .clamp(INITIAL_THREAD_REPLY_LIMIT, MAX_THREAD_REPLY_LIMIT)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ThreadFetchMode {
+    Initial,
+    LoadEarlier,
+    Resync,
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 struct ChatComposerDraft {
@@ -475,6 +492,7 @@ pub fn DiscussPage() -> impl IntoView {
     let pinned = RwSignal::new(Vec::<ChatMessage>::new());
     let pinned_open = RwSignal::new(false);
     let has_more = RwSignal::new(false);
+    let next_before = RwSignal::new(None::<String>);
     let has_newer_truncated = RwSignal::new(false);
     let loading_messages = RwSignal::new(true);
     let loading_more = RwSignal::new(false);
@@ -528,7 +546,11 @@ pub fn DiscussPage() -> impl IntoView {
     let active_thread_id = RwSignal::new(None::<String>);
     let thread_root = RwSignal::new(None::<ChatMessage>);
     let thread_replies = RwSignal::new(Vec::<ChatMessage>::new());
+    let thread_has_more = RwSignal::new(false);
+    let thread_limit = RwSignal::new(INITIAL_THREAD_REPLY_LIMIT);
     let thread_loading = RwSignal::new(false);
+    let thread_loading_more = RwSignal::new(false);
+    let thread_seq = RwSignal::new(0u64);
     let reply_body = RwSignal::new(String::new());
     let reply_sending = RwSignal::new(false);
 
@@ -601,6 +623,14 @@ pub fn DiscussPage() -> impl IntoView {
         });
     };
 
+    let thread_near_bottom = move || {
+        thread_replies_ref
+            .try_get_untracked()
+            .flatten()
+            .map(|el| el.scroll_height() - el.scroll_top() - el.client_height() <= NEAR_BOTTOM_PX)
+            .unwrap_or(true)
+    };
+
     let scroll_thread_bottom = move || {
         spawn_local(async move {
             TimeoutFuture::new(20).await;
@@ -659,7 +689,10 @@ pub fn DiscussPage() -> impl IntoView {
     };
 
     let fetch_messages = move |slug: String, q: String, scroll_to_end: bool| {
-        let seq = load_seq.get_untracked().wrapping_add(1);
+        let Some(prev_seq) = load_seq.try_get_untracked() else {
+            return;
+        };
+        let seq = prev_seq.wrapping_add(1);
         load_seq.set(seq);
         loading_messages.set(true);
         chat_error.set(None);
@@ -677,6 +710,17 @@ pub fn DiscussPage() -> impl IntoView {
             }
             match res {
                 Ok(resp) => {
+                    let prev_scroll_top = if !scroll_to_end {
+                        stream_ref
+                            .try_get_untracked()
+                            .flatten()
+                            .map(|el| el.scroll_top())
+                    } else {
+                        None
+                    };
+                    let prev_newest_id = messages
+                        .try_with_untracked(|list| list.last().map(|m| m.id.clone()))
+                        .flatten();
                     let prev_unread = channels
                         .try_with_untracked(|list| {
                             list.iter()
@@ -706,6 +750,7 @@ pub fn DiscussPage() -> impl IntoView {
                     messages.try_set(resp.messages);
                     pinned.try_set(resp.pinned);
                     has_more.try_set(resp.has_more);
+                    next_before.try_set(resp.next_before);
                     has_newer_truncated.try_set(false);
                     loading_messages.try_set(false);
                     if let Some(jump_id) = pending_jump_id.try_get_untracked().flatten() {
@@ -715,6 +760,20 @@ pub fn DiscussPage() -> impl IntoView {
                         scroll_stream_bottom();
                         if is_unfiltered {
                             mark_channel_read(slug, newest_id);
+                        }
+                    } else {
+                        if prev_newest_id.is_some()
+                            && newest_id.is_some()
+                            && prev_newest_id != newest_id
+                        {
+                            let _ = has_new_messages.try_set(true);
+                        }
+                        if let Some(saved_top) = prev_scroll_top {
+                            request_animation_frame(move || {
+                                if let Some(el) = stream_ref.try_get_untracked().flatten() {
+                                    el.set_scroll_top(saved_top);
+                                }
+                            });
                         }
                     }
                 }
@@ -730,11 +789,10 @@ pub fn DiscussPage() -> impl IntoView {
         if loading_more.get_untracked() {
             return;
         }
-        let Some(oldest_iso) = messages
-            .get_untracked()
-            .first()
-            .map(|m| m.created_at.clone())
-        else {
+        let Some(cursor) = next_before.get_untracked().or_else(|| {
+            messages
+                .with_untracked(|list| list.first().map(|m| format!("{}|{}", m.created_at, m.id)))
+        }) else {
             return;
         };
         let slug = active_channel.get_untracked();
@@ -745,7 +803,7 @@ pub fn DiscussPage() -> impl IntoView {
         spawn_local(async move {
             let mut url = format!(
                 "/api/hub/chat/channels/{slug}/messages?limit=60&before={}",
-                encode_uri_component(&oldest_iso)
+                encode_uri_component(&cursor)
             );
             if !q.trim().is_empty() {
                 url.push_str("&q=");
@@ -769,6 +827,7 @@ pub fn DiscussPage() -> impl IntoView {
                         .map(|el| (el.scroll_height(), el.scroll_top()))
                         .unwrap_or((0, 0));
                     has_more.try_set(resp.has_more);
+                    next_before.try_set(resp.next_before);
                     let mut trimmed_tail = false;
                     messages.try_update(|existing| {
                         let mut merged = resp.messages;
@@ -948,6 +1007,9 @@ pub fn DiscussPage() -> impl IntoView {
             return;
         }
         active_thread_id.set(None);
+        thread_has_more.set(false);
+        thread_limit.set(INITIAL_THREAD_REPLY_LIMIT);
+        thread_loading_more.set(false);
         reply_draft_notice.set(None);
         if sync_ws {
             sync_discuss_workspace(active_channel.get_untracked(), None);
@@ -956,12 +1018,96 @@ pub fn DiscussPage() -> impl IntoView {
 
     let close_thread = move || close_thread_inner(true);
 
+    let fetch_thread = move |message_id: String, limit: usize, mode: ThreadFetchMode| {
+        let Some(prev_seq) = thread_seq.try_get_untracked() else {
+            return;
+        };
+        let seq = prev_seq.wrapping_add(1);
+        thread_seq.set(seq);
+        let eff_limit = limit.clamp(1, MAX_THREAD_REPLY_LIMIT);
+        match mode {
+            ThreadFetchMode::Initial => {
+                thread_loading.set(true);
+                thread_loading_more.set(false);
+            }
+            ThreadFetchMode::LoadEarlier => {
+                thread_loading_more.set(true);
+            }
+            ThreadFetchMode::Resync => {}
+        }
+        let was_near_bottom = mode == ThreadFetchMode::Resync && thread_near_bottom();
+
+        spawn_local(async move {
+            let url = format!("/api/hub/chat/messages/{message_id}/thread?limit={eff_limit}");
+            let res = api_get::<ThreadResponse>(&url).await;
+            if thread_seq.try_get_untracked() != Some(seq)
+                || active_thread_id.try_get_untracked().flatten().as_deref()
+                    != Some(message_id.as_str())
+            {
+                return;
+            }
+            match res {
+                Ok(resp) => {
+                    let (prev_height, prev_top) = thread_replies_ref
+                        .try_get_untracked()
+                        .flatten()
+                        .map(|el| (el.scroll_height(), el.scroll_top()))
+                        .unwrap_or((0, 0));
+                    thread_root.try_set(Some(resp.root));
+                    thread_replies.try_set(resp.replies);
+                    thread_has_more.try_set(resp.has_more);
+                    thread_limit.try_set(eff_limit);
+                    thread_loading.try_set(false);
+                    thread_loading_more.try_set(false);
+                    match mode {
+                        ThreadFetchMode::Initial => scroll_thread_bottom(),
+                        ThreadFetchMode::LoadEarlier => {
+                            request_animation_frame(move || {
+                                if let Some(el) = thread_replies_ref.try_get_untracked().flatten() {
+                                    el.set_scroll_top(
+                                        prev_top + (el.scroll_height() - prev_height),
+                                    );
+                                }
+                            });
+                        }
+                        ThreadFetchMode::Resync => {
+                            if was_near_bottom {
+                                scroll_thread_bottom();
+                            } else {
+                                request_animation_frame(move || {
+                                    if let Some(el) =
+                                        thread_replies_ref.try_get_untracked().flatten()
+                                    {
+                                        el.set_scroll_top(prev_top);
+                                    }
+                                });
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    thread_loading.try_set(false);
+                    thread_loading_more.try_set(false);
+                    if mode != ThreadFetchMode::Resync {
+                        ctx.show_toast("bad", err.message);
+                    } else if err.status == 404 {
+                        active_thread_id.try_set(None);
+                        thread_root.try_set(None);
+                        thread_replies.try_set(Vec::new());
+                        thread_has_more.try_set(false);
+                    }
+                }
+            }
+        });
+    };
+
     let open_thread_inner = move |message_id: String, sync_ws: bool| {
         rail_open.set(false);
         menu_open_id.set(None);
         active_thread_id.set(Some(message_id.clone()));
-        thread_loading.set(true);
         thread_replies.set(Vec::new());
+        thread_has_more.set(false);
+        thread_limit.set(INITIAL_THREAD_REPLY_LIMIT);
         hydrate_reply_draft(&message_id);
         if sync_ws {
             sync_discuss_workspace(active_channel.get_untracked(), Some(message_id.clone()));
@@ -978,30 +1124,29 @@ pub fn DiscussPage() -> impl IntoView {
             });
         thread_root.set(local);
 
-        spawn_local(async move {
-            let url = format!("/api/hub/chat/messages/{message_id}/thread");
-            let res = api_get::<ThreadResponse>(&url).await;
-            if active_thread_id.try_get_untracked().flatten().as_deref()
-                != Some(message_id.as_str())
-            {
-                return;
-            }
-            match res {
-                Ok(resp) => {
-                    thread_root.try_set(Some(resp.root));
-                    thread_replies.try_set(resp.replies);
-                    thread_loading.try_set(false);
-                    scroll_thread_bottom();
-                }
-                Err(err) => {
-                    thread_loading.try_set(false);
-                    ctx.show_toast("bad", err.message);
-                }
-            }
-        });
+        fetch_thread(
+            message_id,
+            INITIAL_THREAD_REPLY_LIMIT,
+            ThreadFetchMode::Initial,
+        );
     };
 
     let open_thread = move |message_id: String| open_thread_inner(message_id, true);
+
+    let load_earlier_thread_replies = move |_| {
+        if thread_loading_more.get_untracked() || thread_loading.get_untracked() {
+            return;
+        }
+        let Some(tid) = active_thread_id.get_untracked() else {
+            return;
+        };
+        let current = thread_limit.get_untracked();
+        if current >= MAX_THREAD_REPLY_LIMIT {
+            return;
+        }
+        let next_limit = next_thread_limit(current);
+        fetch_thread(tid, next_limit, ThreadFetchMode::LoadEarlier);
+    };
 
     fetch_channels();
     fetch_mention_users();
@@ -1067,6 +1212,9 @@ pub fn DiscussPage() -> impl IntoView {
             active_thread_id.set(None);
             thread_root.set(None);
             thread_replies.set(Vec::new());
+            thread_has_more.set(false);
+            thread_limit.set(INITIAL_THREAD_REPLY_LIMIT);
+            thread_loading_more.set(false);
             reply_draft_notice.set(None);
         }
         editing_id.set(None);
@@ -1074,6 +1222,7 @@ pub fn DiscussPage() -> impl IntoView {
         confirm_mute.set(None);
         menu_open_id.set(None);
         has_new_messages.set(false);
+        next_before.set(None);
         has_newer_truncated.set(false);
         pending_jump_id.set(None);
         highlight_msg_id.set(None);
@@ -1088,6 +1237,29 @@ pub fn DiscussPage() -> impl IntoView {
             channel: slug.clone(),
         });
         fetch_messages(slug, String::new(), true);
+    });
+
+    // Re-fetch current channel, unread counts, and any open thread on WS reconnect / 4000 resync.
+    let initial_resync_epoch = ctx.resync_epoch.get_untracked();
+    let last_resync_epoch = RwSignal::new(initial_resync_epoch);
+    Effect::new(move |_| {
+        let epoch = ctx.resync_epoch.get();
+        if epoch == last_resync_epoch.get_untracked() {
+            return;
+        }
+        last_resync_epoch.set(epoch);
+        let slug = active_channel.get_untracked();
+        let q = search_query.get_untracked();
+        let follow = stream_near_bottom();
+        fetch_channels();
+        ctx.send_ws(WsClientEvent::Subscribe {
+            channel: slug.clone(),
+        });
+        fetch_messages(slug, q, follow);
+        if let Some(tid) = active_thread_id.get_untracked() {
+            let limit = thread_limit.get_untracked();
+            fetch_thread(tid, limit, ThreadFetchMode::Resync);
+        }
     });
 
     // Real-time WebSocket event handling. Start from the current sequence so a
@@ -1147,6 +1319,10 @@ pub fn DiscussPage() -> impl IntoView {
                             });
                             if trimmed_oldest {
                                 has_more.set(true);
+                                let cursor = messages.with_untracked(|list| {
+                                    list.first().map(|m| format!("{}|{}", m.created_at, m.id))
+                                });
+                                next_before.set(cursor);
                             }
                             if inserted {
                                 if follow {
@@ -3922,16 +4098,55 @@ pub fn DiscussPage() -> impl IntoView {
 
                                 <div class="mh-thread-divider">
                                     {move || {
-                                        let n = thread_replies.with(|r| r.len());
-                                        if thread_loading.get() && n == 0 {
+                                        let loaded = thread_replies.with(|r| r.len());
+                                        let total = thread_root
+                                            .with(|opt| opt.as_ref().map(|r| r.reply_count).unwrap_or(0))
+                                            .max(loaded as i64);
+                                        if thread_loading.get() && loaded == 0 {
                                             "Loading replies…".to_string()
-                                        } else if n == 0 {
+                                        } else if loaded == 0 {
                                             "No replies yet".to_string()
+                                        } else if thread_has_more.get() && total > loaded as i64 {
+                                            format!("Showing {loaded} of {total} replies")
                                         } else {
-                                            reply_count_label(n as i64)
+                                            reply_count_label(total)
                                         }
                                     }}
                                 </div>
+
+                                {move || {
+                                    thread_has_more.get().then(|| {
+                                        if thread_limit.get() < MAX_THREAD_REPLY_LIMIT {
+                                            view! {
+                                                <button
+                                                    type="button"
+                                                    class="af-v2-btn af-v2-btn--sm mh-load-earlier mh-thread-load-earlier"
+                                                    data-variant="ghost"
+                                                    disabled=move || thread_loading_more.get()
+                                                    on:click=load_earlier_thread_replies
+                                                >
+                                                    {move || {
+                                                        if thread_loading_more.get() {
+                                                            "Loading earlier replies…"
+                                                        } else {
+                                                            "Show earlier replies"
+                                                        }
+                                                    }}
+                                                </button>
+                                            }
+                                            .into_any()
+                                        } else {
+                                            view! {
+                                                <div class="mh-thread-limit-note" role="note">
+                                                    {format!(
+                                                        "Showing the latest {MAX_THREAD_REPLY_LIMIT} replies"
+                                                    )}
+                                                </div>
+                                            }
+                                            .into_any()
+                                        }
+                                    })
+                                }}
 
                                 <For
                                     each=move || thread_replies.get()
@@ -4057,5 +4272,19 @@ pub fn DiscussPage() -> impl IntoView {
                 })
             }}
         </section>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{next_thread_limit, INITIAL_THREAD_REPLY_LIMIT, MAX_THREAD_REPLY_LIMIT};
+
+    #[test]
+    fn thread_limit_steps_up_to_server_cap() {
+        assert_eq!(next_thread_limit(0), INITIAL_THREAD_REPLY_LIMIT);
+        assert_eq!(next_thread_limit(50), 100);
+        assert_eq!(next_thread_limit(100), 200);
+        assert_eq!(next_thread_limit(200), MAX_THREAD_REPLY_LIMIT);
+        assert_eq!(next_thread_limit(250), MAX_THREAD_REPLY_LIMIT);
     }
 }

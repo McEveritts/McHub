@@ -1385,6 +1385,21 @@ pub fn IssuesPage() -> impl IntoView {
         fetch_issues(false);
     });
 
+    // Re-fetch issue list and any open report detail on WS reconnect / 4000 resync.
+    let initial_resync_epoch = ctx.resync_epoch.get_untracked();
+    let last_resync_epoch = RwSignal::new(initial_resync_epoch);
+    Effect::new(move |_| {
+        let epoch = ctx.resync_epoch.get();
+        if epoch == last_resync_epoch.get_untracked() {
+            return;
+        }
+        last_resync_epoch.set(epoch);
+        fetch_issues(false);
+        if let Some(id) = detail_id.get_untracked() {
+            load_detail(id);
+        }
+    });
+
     // Scroll duplicate-report suggestion card into view on narrow screens when it appears.
     Effect::new(move |prev_non_empty: Option<bool>| {
         let non_empty = duplicate_matches.with(|m| !m.is_empty());

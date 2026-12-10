@@ -696,6 +696,18 @@ pub fn HomePage() -> impl IntoView {
         trigger_search(initial_ws.home_search_query, initial_ws.home_search_kind);
     }
 
+    // Re-fetch Home shelves & overview counts after WebSocket reconnect or lag resync.
+    let initial_resync_epoch = ctx.resync_epoch.get_untracked();
+    let last_resync_epoch = RwSignal::new(initial_resync_epoch);
+    Effect::new(move |_| {
+        let epoch = ctx.resync_epoch.get();
+        if epoch == last_resync_epoch.get_untracked() {
+            return;
+        }
+        last_resync_epoch.set(epoch);
+        fetch_home();
+    });
+
     // Live WebSocket synchronization for search continuity and real-time overview counts.
     let initial_ws_seq = ctx
         .ws_event

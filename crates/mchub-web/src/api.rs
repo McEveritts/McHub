@@ -1,5 +1,8 @@
 //! HTTP fetch client, URL routing helpers, WebSocket URL builder, and date/text formatting.
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use mchub_models::ApiErrorResponse;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -32,6 +35,60 @@ impl ApiErr {
             code: "network_error".to_string(),
             message: msg.into(),
         }
+    }
+}
+
+thread_local! {
+    static UNAUTHORIZED_HOOK: RefCell<Option<Rc<dyn Fn()>>> = RefCell::new(None);
+}
+
+/// Register a centralized callback invoked whenever an authenticated API request returns HTTP 401.
+pub fn set_unauthorized_handler(handler: impl Fn() + 'static) {
+    UNAUTHORIZED_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Rc::new(handler));
+    });
+}
+
+/// Clear the centralized HTTP 401 handler (called on root unmount).
+pub fn clear_unauthorized_handler() {
+    UNAUTHORIZED_HOOK.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+}
+
+pub(crate) fn should_notify_unauthorized(path: &str, status: u16, message: &str) -> bool {
+    if status != 401 {
+        return false;
+    }
+    let path_only = path.split('?').next().unwrap_or(path);
+    if matches!(
+        path_only,
+        "/api/hub/auth/login"
+            | "/api/hub/auth/logout"
+            | "/api/hub/config"
+            | "/api/hub/health"
+            | "/api/hub/ready"
+    ) {
+        return false;
+    }
+    // Wrong Jellyseerr credentials also return 401; only expire the McHub session when
+    // the error comes from McHub's own session extractor.
+    if path_only == "/api/hub/seerr/connect" {
+        return matches!(
+            message,
+            "Authentication required" | "Session expired or invalid" | "Session invalid"
+        );
+    }
+    true
+}
+
+fn notify_if_unauthorized(path: &str, status: u16, message: &str) {
+    if !should_notify_unauthorized(path, status, message) {
+        return;
+    }
+    let hook = UNAUTHORIZED_HOOK.with(|slot| slot.borrow().clone());
+    if let Some(cb) = hook {
+        cb();
     }
 }
 
@@ -79,29 +136,32 @@ async fn request_json<T: DeserializeOwned>(
     let text = text_val.as_string().unwrap_or_default();
 
     if !resp.ok() {
-        if let Ok(parsed) = serde_json::from_str::<ApiErrorResponse>(&text) {
-            return Err(ApiErr {
+        let err = if let Ok(parsed) = serde_json::from_str::<ApiErrorResponse>(&text) {
+            ApiErr {
                 status,
                 code: parsed.code,
                 message: parsed.error,
-            });
-        }
-        let trimmed = text.trim();
-        let fallback = if !trimmed.is_empty()
-            && !trimmed.starts_with('<')
-            && !trimmed.starts_with('{')
-            && !trimmed.starts_with('[')
-            && trimmed.len() <= 240
-        {
-            trimmed.to_string()
+            }
         } else {
-            format!("Something went wrong ({status}). Try again.")
+            let trimmed = text.trim();
+            let fallback = if !trimmed.is_empty()
+                && !trimmed.starts_with('<')
+                && !trimmed.starts_with('{')
+                && !trimmed.starts_with('[')
+                && trimmed.len() <= 240
+            {
+                trimmed.to_string()
+            } else {
+                format!("Something went wrong ({status}). Try again.")
+            };
+            ApiErr {
+                status,
+                code: format!("http_{status}"),
+                message: fallback,
+            }
         };
-        return Err(ApiErr {
-            status,
-            code: format!("http_{status}"),
-            message: fallback,
-        });
+        notify_if_unauthorized(path, status, &err.message);
+        return Err(err);
     }
 
     serde_json::from_str::<T>(&text).map_err(|err| ApiErr {
@@ -195,18 +255,21 @@ pub async fn api_post_binary<T: DeserializeOwned>(
     let text = text_val.as_string().unwrap_or_default();
 
     if !resp.ok() {
-        if let Ok(parsed) = serde_json::from_str::<ApiErrorResponse>(&text) {
-            return Err(ApiErr {
+        let err = if let Ok(parsed) = serde_json::from_str::<ApiErrorResponse>(&text) {
+            ApiErr {
                 status,
                 code: parsed.code,
                 message: parsed.error,
-            });
-        }
-        return Err(ApiErr {
-            status,
-            code: format!("http_{status}"),
-            message: format!("Upload failed ({status})"),
-        });
+            }
+        } else {
+            ApiErr {
+                status,
+                code: format!("http_{status}"),
+                message: format!("Upload failed ({status})"),
+            }
+        };
+        notify_if_unauthorized(path, status, &err.message);
+        return Err(err);
     }
 
     serde_json::from_str::<T>(&text).map_err(|err| ApiErr {
@@ -789,4 +852,60 @@ pub async fn copy_to_clipboard(text: &str) -> bool {
         .unwrap_or(false);
     ta.remove();
     copied
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_notify_unauthorized;
+
+    #[test]
+    fn unauthorized_filter_exempts_public_and_login_endpoints() {
+        assert!(!should_notify_unauthorized(
+            "/api/hub/auth/login",
+            401,
+            "Incorrect username or password."
+        ));
+        assert!(!should_notify_unauthorized(
+            "/api/hub/auth/logout",
+            401,
+            "Session expired or invalid"
+        ));
+        assert!(!should_notify_unauthorized("/api/hub/config", 401, "nope"));
+        assert!(!should_notify_unauthorized("/api/hub/health", 401, "nope"));
+        assert!(!should_notify_unauthorized("/api/hub/ready", 401, "nope"));
+        assert!(!should_notify_unauthorized(
+            "/api/hub/seerr/connect",
+            401,
+            "Invalid Jellyseerr password"
+        ));
+        assert!(should_notify_unauthorized(
+            "/api/hub/seerr/connect",
+            401,
+            "Session expired or invalid"
+        ));
+    }
+
+    #[test]
+    fn unauthorized_filter_catches_protected_endpoints_with_401_only() {
+        assert!(should_notify_unauthorized(
+            "/api/hub/auth/me",
+            401,
+            "Session expired or invalid"
+        ));
+        assert!(should_notify_unauthorized(
+            "/api/hub/chat/channels/tv/messages?limit=60",
+            401,
+            "Authentication required"
+        ));
+        assert!(!should_notify_unauthorized(
+            "/api/hub/chat/channels/tv/messages?limit=60",
+            403,
+            "Forbidden"
+        ));
+        assert!(!should_notify_unauthorized(
+            "/api/hub/issues",
+            500,
+            "Internal error"
+        ));
+    }
 }
