@@ -22,6 +22,7 @@ use crate::api::{
 };
 use crate::components::{Avatar, Callout, Chip, Dot, EmptyState, MediaTagChip};
 use crate::icons::{Icon, IconName};
+use crate::report_modal::{ReportMessageModal, ReportMessageTarget};
 
 /// Consecutive messages from one author within this window collapse into a
 /// compact group (no repeated avatar / header).
@@ -535,6 +536,8 @@ pub fn DiscussPage() -> impl IntoView {
     let confirm_delete_id = RwSignal::new(None::<String>);
     // Pending moderation confirmation: (msg_id, user_id, display_name, minutes)
     let confirm_mute = RwSignal::new(None::<(String, String, String, i64)>);
+    // Report message modal target
+    let report_modal_target = RwSignal::new(None::<ReportMessageTarget>);
     // Recent admin timeout with one-click undo: (seq, user_id, display_name, minutes)
     let recent_mute = RwSignal::new(None::<(u64, String, String, i64)>);
     let mute_seq = RwSignal::new(0u64);
@@ -2398,7 +2401,8 @@ pub fn DiscussPage() -> impl IntoView {
                                pin_state: Option<bool>,
                                can_delete: bool,
                                show_reply: bool,
-                               mute_target: Option<(String, String)>| {
+                               mute_target: Option<(String, String)>,
+                               report_author: Option<String>| {
         let timeout_member = move |uid: String, display_name: String, mins: i64| {
             confirm_mute.set(None);
             spawn_local(async move {
@@ -2514,7 +2518,11 @@ pub fn DiscussPage() -> impl IntoView {
                     let del_id = id.clone();
                     let mute_msg_id = id.clone();
                     let mute_outer = mute_target.clone();
-                    let has_mod_actions = mute_outer.is_some() || can_delete;
+                    let report_msg_id = id.clone();
+                    let report_excerpt = body.clone();
+                    let report_author_outer = report_author.clone();
+                    let has_mod_actions =
+                        report_author_outer.is_some() || mute_outer.is_some() || can_delete;
                     view! {
                         <div class="mh-reaction-wrap">
                             <button
@@ -2621,6 +2629,9 @@ pub fn DiscussPage() -> impl IntoView {
                                                 let del_id = del_id.clone();
                                                 let mute_mid = mute_msg_id.clone();
                                                 let mute_info = mute_outer.clone();
+                                                let rep_mid = report_msg_id.clone();
+                                                let rep_excerpt = report_excerpt.clone();
+                                                let rep_author = report_author_outer.clone();
                                                 view! {
                                                     <div
                                                         id=menu_dom_id.clone()
@@ -2697,6 +2708,32 @@ pub fn DiscussPage() -> impl IntoView {
                                                         })}
                                                         {has_mod_actions.then(|| {
                                                             view! { <div class="mh-menu-divider" role="separator"></div> }
+                                                        })}
+                                                        {rep_author.map(|author_name| {
+                                                            let target_mid = rep_mid.clone();
+                                                            let target_excerpt = rep_excerpt.clone();
+                                                            view! {
+                                                                <button
+                                                                    type="button"
+                                                                    class="mh-menu-item"
+                                                                    role="menuitem"
+                                                                    data-tone="warn"
+                                                                    on:click=move |_| {
+                                                                        menu_open_id.set(None);
+                                                                        confirm_delete_id.set(None);
+                                                                        confirm_mute.set(None);
+                                                                        editing_id.set(None);
+                                                                        report_modal_target.set(Some(ReportMessageTarget {
+                                                                            message_id: target_mid.clone(),
+                                                                            author_name: author_name.clone(),
+                                                                            excerpt: target_excerpt.clone(),
+                                                                        }));
+                                                                    }
+                                                                >
+                                                                    <Icon name=IconName::Flag class="af-icon--sm" />
+                                                                    <span>"Report message"</span>
+                                                                </button>
+                                                            }
                                                         })}
                                                         {mute_info.map(|(uid, dname)| {
                                                             let m15 = mute_mid.clone();
@@ -3040,7 +3077,16 @@ pub fn DiscussPage() -> impl IntoView {
                         }
                     })}
                 </div>
-                {render_actions(id, msg.body.clone(), can_edit, pin_state, can_delete, !in_thread, mute_target)}
+                {render_actions(
+                    id,
+                    msg.body.clone(),
+                    can_edit,
+                    pin_state,
+                    can_delete,
+                    !in_thread,
+                    mute_target,
+                    (!can_edit).then(|| msg.author.display_name.clone()),
+                )}
             </article>
         }
         .into_any()
@@ -4271,6 +4317,7 @@ pub fn DiscussPage() -> impl IntoView {
                     }
                 })
             }}
+            <ReportMessageModal target=report_modal_target />
         </section>
     }
 }

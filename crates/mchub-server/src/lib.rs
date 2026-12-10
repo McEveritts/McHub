@@ -12,6 +12,7 @@ pub mod ingest;
 pub mod issues;
 pub mod jellyfin;
 pub mod media;
+pub mod moderation;
 pub mod notifications;
 pub mod seerr;
 pub mod state;

@@ -18,6 +18,8 @@ pub const MAX_ANNOUNCEMENT_TITLE_CHARS: usize = 140;
 pub const MAX_ANNOUNCEMENT_BODY_CHARS: usize = 600;
 pub const MAX_SCREENSHOT_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_MUTE_REASON_CHARS: usize = 240;
+pub const MAX_BAN_REASON_CHARS: usize = 240;
+pub const MAX_REPORT_NOTE_CHARS: usize = 500;
 pub const DEFAULT_CHAT_PAGE_LIMIT: i64 = 60;
 pub const MAX_CHAT_PAGE_LIMIT: i64 = 150;
 pub const DEFAULT_ISSUE_PAGE_LIMIT: i64 = 50;
@@ -886,6 +888,7 @@ pub enum NotificationKind {
     ThreadReply,
     Mention,
     SeerrAvailable,
+    Moderation,
 }
 
 impl NotificationKind {
@@ -896,6 +899,7 @@ impl NotificationKind {
             NotificationKind::ThreadReply => "thread_reply",
             NotificationKind::Mention => "mention",
             NotificationKind::SeerrAvailable => "seerr_available",
+            NotificationKind::Moderation => "moderation",
         }
     }
 
@@ -906,6 +910,7 @@ impl NotificationKind {
             "thread_reply" => Some(NotificationKind::ThreadReply),
             "mention" => Some(NotificationKind::Mention),
             "seerr_available" => Some(NotificationKind::SeerrAvailable),
+            "moderation" => Some(NotificationKind::Moderation),
             _ => None,
         }
     }
@@ -917,6 +922,7 @@ impl NotificationKind {
             NotificationKind::ThreadReply => "Thread reply",
             NotificationKind::Mention => "Mention",
             NotificationKind::SeerrAvailable => "Request update",
+            NotificationKind::Moderation => "Moderation",
         }
     }
 }
@@ -1057,6 +1063,9 @@ pub enum WsServerEvent {
     },
     DevicesUpdated {
         devices: Vec<ConnectedDevice>,
+    },
+    ModerationReportsUpdated {
+        open_count: i64,
     },
 }
 
@@ -1539,6 +1548,202 @@ pub struct CreateMuteRequest {
     pub duration_minutes: i64,
     #[serde(default)]
     pub reason: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReportReason {
+    Spam,
+    Harassment,
+    Spoiler,
+    OffTopic,
+    Other,
+}
+
+impl ReportReason {
+    pub const ALL: [ReportReason; 5] = [
+        ReportReason::Spam,
+        ReportReason::Harassment,
+        ReportReason::Spoiler,
+        ReportReason::OffTopic,
+        ReportReason::Other,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ReportReason::Spam => "spam",
+            ReportReason::Harassment => "harassment",
+            ReportReason::Spoiler => "spoiler",
+            ReportReason::OffTopic => "off_topic",
+            ReportReason::Other => "other",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "spam" => Some(ReportReason::Spam),
+            "harassment" => Some(ReportReason::Harassment),
+            "spoiler" => Some(ReportReason::Spoiler),
+            "off_topic" => Some(ReportReason::OffTopic),
+            "other" => Some(ReportReason::Other),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ReportReason::Spam => "Spam",
+            ReportReason::Harassment => "Harassment",
+            ReportReason::Spoiler => "Unmarked spoiler",
+            ReportReason::OffTopic => "Off-topic",
+            ReportReason::Other => "Other",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReportStatus {
+    Open,
+    Resolved,
+}
+
+impl ReportStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ReportStatus::Open => "open",
+            ReportStatus::Resolved => "resolved",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "open" => Some(ReportStatus::Open),
+            "resolved" => Some(ReportStatus::Resolved),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReportResolveAction {
+    Dismiss,
+    DeleteMessage,
+    MuteAuthor,
+}
+
+impl ReportResolveAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ReportResolveAction::Dismiss => "dismiss",
+            ReportResolveAction::DeleteMessage => "delete_message",
+            ReportResolveAction::MuteAuthor => "mute_author",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "dismiss" => Some(ReportResolveAction::Dismiss),
+            "delete_message" => Some(ReportResolveAction::DeleteMessage),
+            "mute_author" => Some(ReportResolveAction::MuteAuthor),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ReportResolveAction::Dismiss => "Dismissed",
+            ReportResolveAction::DeleteMessage => "Message deleted",
+            ReportResolveAction::MuteAuthor => "Author timed out",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CreateMessageReportRequest {
+    pub reason: ReportReason,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MessageReportResponse {
+    pub id: String,
+    pub message_id: String,
+    pub reason: ReportReason,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    pub status: ReportStatus,
+    pub created_at: String,
+    pub already_reported: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AdminMessageReport {
+    pub id: String,
+    pub message_id: String,
+    pub channel_slug: String,
+    pub message_excerpt: String,
+    pub message_deleted: bool,
+    pub author: UserSummary,
+    pub reporter_count: i64,
+    pub reasons: Vec<ReportReason>,
+    #[serde(default)]
+    pub notes: Vec<String>,
+    pub status: ReportStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution_action: Option<ReportResolveAction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_by: Option<UserSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_at: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AdminReportsResponse {
+    pub open_count: i64,
+    pub reports: Vec<AdminMessageReport>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ResolveMessageReportRequest {
+    pub action: ReportResolveAction,
+    #[serde(default)]
+    pub mute_hours: Option<i64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ResolveMessageReportResponse {
+    pub resolved_count: usize,
+    pub message_id: String,
+    pub action: ReportResolveAction,
+    pub open_count: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UserBan {
+    pub user: UserSummary,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub banned_until: Option<String>,
+    pub banned_by: UserSummary,
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CreateBanRequest {
+    pub user_id: String,
+    pub reason: String,
+    #[serde(default)]
+    pub hours: Option<i64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PurgeUserMessagesResponse {
+    pub user_id: String,
+    pub deleted_count: usize,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

@@ -52,6 +52,7 @@ const WS_CLOSE_SESSION_REVOKED_CODE: u16 = 4001;
 
 struct UserConnEntry {
     session_hash: String,
+    is_admin: bool,
     tx: broadcast::Sender<WsServerEvent>,
     close_tx: watch::Sender<bool>,
 }
@@ -302,11 +303,43 @@ impl ChatHub {
         }
     }
 
+    /// Immediately disconnects every WebSocket connection belonging to `user_id`
+    /// with close code 4001 (used on account suspension).
+    pub fn disconnect_user_sessions(&self, user_id: &str) {
+        let closers: Vec<watch::Sender<bool>> = {
+            let guard = self.user_conns.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .get(user_id)
+                .map(|conns| conns.values().map(|entry| entry.close_tx.clone()).collect())
+                .unwrap_or_default()
+        };
+        for tx in closers {
+            let _ = tx.send(true);
+        }
+    }
+
+    /// Sends a real-time event exclusively to currently connected administrator sockets.
+    pub fn send_to_admins(&self, event: WsServerEvent) {
+        let senders: Vec<broadcast::Sender<WsServerEvent>> = {
+            let guard = self.user_conns.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .values()
+                .flat_map(|conns| conns.values())
+                .filter(|entry| entry.is_admin)
+                .map(|entry| entry.tx.clone())
+                .collect()
+        };
+        for tx in senders {
+            let _ = tx.send(event.clone());
+        }
+    }
+
     fn register_user_channel(
         &self,
         user_id: &str,
         conn_id: u64,
         session_hash: String,
+        is_admin: bool,
     ) -> (
         UserConnGuard,
         broadcast::Receiver<WsServerEvent>,
@@ -320,6 +353,7 @@ impl ChatHub {
                 conn_id,
                 UserConnEntry {
                     session_hash,
+                    is_admin,
                     tx,
                     close_tx,
                 },
@@ -516,6 +550,10 @@ pub fn api_router() -> Router<Arc<AppState>> {
         .route("/messages/:id", patch(edit_message).delete(delete_message))
         .route("/messages/:id/pin", patch(pin_message))
         .route("/messages/:id/reactions", post(toggle_reaction))
+        .route(
+            "/messages/:id/report",
+            post(crate::moderation::report_message),
+        )
 }
 
 async fn list_chat_users(
@@ -671,17 +709,7 @@ async fn send_message(
         return Err(ApiError::NotFound(format!("Unknown channel '{slug}'")));
     }
 
-    if let Some(mute) = state.db.get_active_mute(&auth.session.user.id)? {
-        let reason_part = mute
-            .reason
-            .as_deref()
-            .map(|r| format!(" ({r})"))
-            .unwrap_or_default();
-        return Err(ApiError::Forbidden(format!(
-            "You are timed out from chat until {}{reason_part}.",
-            mute.muted_until
-        )));
-    }
+    crate::moderation::ensure_not_muted(&state, &auth.session.user).await?;
 
     if !auth.session.user.is_admin {
         if let Err(wait_secs) = state.chat_limiter.check_and_record(&auth.session.user.id) {
@@ -921,17 +949,7 @@ async fn edit_message(
 ) -> ApiResult<Json<mchub_models::ChatMessage>> {
     auth::verify_csrf_origin(&state.config, &headers)?;
 
-    if let Some(mute) = state.db.get_active_mute(&auth.session.user.id)? {
-        let reason_part = mute
-            .reason
-            .as_deref()
-            .map(|r| format!(" ({r})"))
-            .unwrap_or_default();
-        return Err(ApiError::Forbidden(format!(
-            "You are timed out from chat until {}{reason_part}.",
-            mute.muted_until
-        )));
-    }
+    crate::moderation::ensure_not_muted(&state, &auth.session.user).await?;
 
     if !auth.session.user.is_admin {
         if let Err(wait_secs) = state.chat_limiter.check_and_record(&auth.session.user.id) {
@@ -1048,6 +1066,7 @@ async fn toggle_reaction(
     Json(req): Json<ToggleReactionRequest>,
 ) -> ApiResult<Json<MessageReactionsResponse>> {
     auth::verify_csrf_origin(&state.config, &headers)?;
+    crate::moderation::ensure_not_muted(&state, &auth.session.user).await?;
 
     let reaction = req.reaction.trim();
     if !is_valid_reaction(reaction) {
@@ -1147,10 +1166,12 @@ async fn handle_ws(state: Arc<AppState>, auth: AuthUser, mut socket: WebSocket) 
     let uid = auth.session.user.id.clone();
     let conn_id = state.chat.next_connection_id();
     let (_presence_guard, online) = state.chat.register_connection(auth.session.user.clone());
-    let (_user_conn_guard, mut user_rx, mut close_rx) =
-        state
-            .chat
-            .register_user_channel(&uid, conn_id, auth.session.token_hash.clone());
+    let (_user_conn_guard, mut user_rx, mut close_rx) = state.chat.register_user_channel(
+        &uid,
+        conn_id,
+        auth.session.token_hash.clone(),
+        auth.session.user.is_admin,
+    );
     let _device_guard = DevicePresenceGuard {
         user_id: uid.clone(),
         conn_id,
@@ -1617,11 +1638,26 @@ async fn handle_ws(state: Arc<AppState>, auth: AuthUser, mut socket: WebSocket) 
             _ = keepalive.tick() => {
                 let db = state.db.clone();
                 let token_hash = auth.session.token_hash.clone();
-                let valid = tokio::task::spawn_blocking(move || db.get_session(&token_hash))
-                    .await
-                    .is_ok_and(|res| matches!(res, Ok(Some(_))));
+                let uid_check = uid.clone();
+                let valid = tokio::task::spawn_blocking(move || -> ApiResult<bool> {
+                    if db.get_session(&token_hash)?.is_none() {
+                        return Ok(false);
+                    }
+                    if db.get_active_ban(&uid_check)?.is_some() {
+                        let _ = db.delete_session(&token_hash);
+                        return Ok(false);
+                    }
+                    Ok(true)
+                })
+                .await
+                .is_ok_and(|res| matches!(res, Ok(true)));
                 if !valid {
-                    let _ = socket.send(Message::Close(None)).await;
+                    let _ = socket
+                        .send(Message::Close(Some(CloseFrame {
+                            code: WS_CLOSE_SESSION_REVOKED_CODE,
+                            reason: Cow::Borrowed("session_revoked"),
+                        })))
+                        .await;
                     break;
                 }
                 if socket.send(Message::Ping(Vec::new())).await.is_err() {

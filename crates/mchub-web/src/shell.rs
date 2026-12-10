@@ -599,6 +599,9 @@ fn connect_ws(state: Rc<RefCell<WsManagerState>>, ctx: AppContext, gen: u64, att
                     }
                 });
             }
+            WsServerEvent::ModerationReportsUpdated { open_count } => {
+                ctx.open_reports_count.set(*open_count);
+            }
             _ => {}
         }
 
@@ -1553,6 +1556,17 @@ fn AuthenticatedShell() -> impl IntoView {
                                     >
                                         <Icon name=IconName::Activity class="af-icon--sm" />
                                         <span class="af-header-btn-label">"Operations"</span>
+                                        {move || {
+                                            let count = ctx.open_reports_count.get();
+                                            (count > 0).then(|| view! {
+                                                <span
+                                                    class="mh-ops-header-badge"
+                                                    aria-label=format!("{count} open moderation reports")
+                                                >
+                                                    {if count > 99 { "99+".to_string() } else { count.to_string() }}
+                                                </span>
+                                            })
+                                        }}
                                     </button>
                                 }
                             })

@@ -6706,6 +6706,187 @@ html[data-theme="light"] .mh-pulse-stream {
   color: var(--af-v2-fg-body);
 }
 
+/* Moderation: live report badges, reports queue, and report-message modal */
+.mh-ops-tab-badge,
+.mh-ops-header-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: var(--af-radius-control);
+  background: var(--af-v2-bad-tint);
+  color: var(--af-v2-bad-fg);
+  border: 1px solid var(--af-v2-bad-hairline);
+  font-size: var(--af-ts-xs);
+  font-weight: 600;
+  line-height: 1;
+}
+
+.mh-ops-bar-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.mh-report-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-radius: var(--af-radius-sm);
+  background: var(--af-v2-surface-1);
+  border: 1px solid var(--af-v2-border-default);
+}
+
+.mh-report-card-head {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.mh-report-card-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: var(--af-ts-sm);
+  color: var(--af-fg-primary);
+}
+
+.mh-report-card-badges {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.mh-report-excerpt {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: var(--af-radius-control);
+  border-left: 3px solid var(--af-v2-border-strong);
+  background: var(--af-v2-surface-sunken);
+  color: var(--af-v2-fg-body);
+  font-size: var(--af-ts-sm);
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.mh-report-notes {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: var(--af-ts-xs);
+  color: var(--af-fg-secondary);
+}
+
+.mh-report-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.mh-report-suspend-box {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--af-radius-sm);
+  background: var(--af-v2-bad-soft);
+  border: 1px solid var(--af-v2-bad-hairline);
+}
+
+.mh-report-modal {
+  max-width: 480px;
+  width: min(480px, calc(100vw - 24px));
+}
+
+.mh-report-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.mh-report-quote {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: var(--af-radius-sm);
+  background: var(--af-v2-surface-sunken);
+  border: 1px solid var(--af-v2-border-subtle);
+}
+
+.mh-report-quote-author {
+  font-size: var(--af-ts-xs);
+  font-weight: 600;
+  color: var(--af-fg-secondary);
+}
+
+.mh-report-quote-body {
+  margin: 0;
+  font-size: var(--af-ts-sm);
+  color: var(--af-v2-fg-body);
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+.mh-report-reasons {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.mh-report-radio-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.mh-report-radio-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  padding: 8px 12px;
+  border-radius: var(--af-radius-sm);
+  border: 1px solid var(--af-v2-border-default);
+  background: var(--af-v2-surface-2);
+  color: var(--af-fg-primary);
+  font-size: var(--af-ts-sm);
+  cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.mh-report-radio-row:hover {
+  border-color: var(--af-v2-border-strong);
+  background: var(--af-v2-surface-3);
+}
+
+.mh-report-radio-row input[type="radio"] {
+  width: 18px;
+  height: 18px;
+  accent-color: var(--af-v2-accent);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.mh-report-char-count {
+  font-size: var(--af-ts-xs);
+  color: var(--af-fg-muted);
+  text-align: right;
+}
+
 .mh-muted {
   color: var(--af-fg-muted);
 }
@@ -8260,6 +8441,10 @@ html[data-theme="light"] .mh-pulse-stream {
 
   .mh-msg-actions .mh-card-action {
     min-width: 48px;
+    min-height: 48px;
+  }
+
+  .mh-report-radio-row {
     min-height: 48px;
   }
 }

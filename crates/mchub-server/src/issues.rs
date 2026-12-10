@@ -168,6 +168,7 @@ async fn create_issue(
     Json(req): Json<CreateIssueRequest>,
 ) -> ApiResult<(StatusCode, Json<IssueSummary>)> {
     auth::verify_csrf_origin(&state.config, &headers)?;
+    crate::moderation::ensure_not_muted(&state, &auth.session.user).await?;
 
     if !auth.session.user.is_admin {
         if let Err(wait_secs) = state.issue_limiter.check_and_record(&auth.session.user.id) {
@@ -676,6 +677,7 @@ pub async fn upload_screenshot(
     body: Bytes,
 ) -> ApiResult<Json<ScreenshotUploadResponse>> {
     auth::verify_csrf_origin(&state.config, &headers)?;
+    crate::moderation::ensure_not_muted(&state, &auth.session.user).await?;
 
     let existing = state
         .db
@@ -999,6 +1001,7 @@ async fn create_comment(
     Json(req): Json<CreateIssueCommentRequest>,
 ) -> ApiResult<(StatusCode, Json<IssueComment>)> {
     auth::verify_csrf_origin(&state.config, &headers)?;
+    crate::moderation::ensure_not_muted(&state, &auth.session.user).await?;
 
     let issue = state
         .db

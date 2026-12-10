@@ -43,8 +43,22 @@ pub fn api_router() -> Router<Arc<AppState>> {
         .route("/insights", get(get_usage_insights))
         .route("/audit", get(get_audit_log))
         .route("/users", get(list_admin_users))
+        .route(
+            "/users/:id/purge-messages",
+            post(crate::moderation::purge_user_messages),
+        )
         .route("/mutes", get(list_mutes).post(create_mute))
         .route("/mutes/:user_id", delete(delete_mute))
+        .route("/reports", get(crate::moderation::list_reports))
+        .route(
+            "/reports/:id/resolve",
+            post(crate::moderation::resolve_report),
+        )
+        .route(
+            "/bans",
+            get(crate::moderation::list_bans).post(crate::moderation::create_ban),
+        )
+        .route("/bans/:user_id", delete(crate::moderation::delete_ban))
         .route("/backups", get(get_backups))
         .route("/backups/run", post(trigger_backup))
         .route("/backups/:name/download", get(download_backup))
@@ -52,7 +66,10 @@ pub fn api_router() -> Router<Arc<AppState>> {
         .route("/alerts/test", post(trigger_test_alert))
 }
 
-async fn require_admin_revalidated(state: &AppState, auth: &mut AuthUser) -> ApiResult<()> {
+pub(crate) async fn require_admin_revalidated(
+    state: &AppState,
+    auth: &mut AuthUser,
+) -> ApiResult<()> {
     jellyfin::revalidate_session(state, auth, false).await?;
     if !auth.session.user.is_admin {
         return Err(ApiError::Forbidden("Admin privileges required".into()));

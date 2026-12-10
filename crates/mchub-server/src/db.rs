@@ -2,16 +2,18 @@ use crate::error::{ApiError, ApiResult};
 use anyhow::Context;
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use mchub_models::{
-    is_safe_device_id, is_valid_channel_slug, is_valid_draft_scope, AdminAuditEntry, Announcement,
-    AnnouncementTone, ChannelSummary, ChatMessage, ConnectedDevice, CreateIssueRequest,
-    DeviceFormFactor, HubCounts, IssueComment, IssueCounts, IssueSeverity, IssueStatus,
-    IssueSummary, LabelCountRow, MarkChannelReadResponse, MediaKind, MediaRef, MergeIssueResponse,
-    MessageReactionsResponse, NotificationItem, NotificationKind, Platform, PlatformInsightRow,
-    PlayMethodKind, PlaybackSnapshot, ReactionSummary, SyncedDraft, UpdateWorkspaceStateRequest,
-    UpsertDraftRequest, UsageInsightsResponse, UserMute, UserSummary, UserWorkspaceState,
-    VoteResponse, DEFAULT_CHANNELS, DEFAULT_CHAT_PAGE_LIMIT, DEFAULT_ISSUE_PAGE_LIMIT,
-    MAX_ACTIVITY_SUMMARY_CHARS, MAX_CHAT_PAGE_LIMIT, MAX_DEVICE_LABEL_CHARS, MAX_DRAFT_JSON_CHARS,
-    MAX_ISSUE_PAGE_LIMIT, MAX_SEARCH_QUERY_CHARS, MAX_SYNC_PATH_CHARS, REACTION_CHOICES,
+    is_safe_device_id, is_valid_channel_slug, is_valid_draft_scope, AdminAuditEntry,
+    AdminMessageReport, Announcement, AnnouncementTone, ChannelSummary, ChatMessage,
+    ConnectedDevice, CreateIssueRequest, DeviceFormFactor, HubCounts, IssueComment, IssueCounts,
+    IssueSeverity, IssueStatus, IssueSummary, LabelCountRow, MarkChannelReadResponse, MediaKind,
+    MediaRef, MergeIssueResponse, MessageReactionsResponse, MessageReportResponse,
+    NotificationItem, NotificationKind, Platform, PlatformInsightRow, PlayMethodKind,
+    PlaybackSnapshot, ReactionSummary, ReportReason, ReportResolveAction, ReportStatus,
+    SyncedDraft, UpdateWorkspaceStateRequest, UpsertDraftRequest, UsageInsightsResponse, UserBan,
+    UserMute, UserSummary, UserWorkspaceState, VoteResponse, DEFAULT_CHANNELS,
+    DEFAULT_CHAT_PAGE_LIMIT, DEFAULT_ISSUE_PAGE_LIMIT, MAX_ACTIVITY_SUMMARY_CHARS,
+    MAX_CHAT_PAGE_LIMIT, MAX_DEVICE_LABEL_CHARS, MAX_DRAFT_JSON_CHARS, MAX_ISSUE_PAGE_LIMIT,
+    MAX_SEARCH_QUERY_CHARS, MAX_SYNC_PATH_CHARS, REACTION_CHOICES,
 };
 use r2d2::{CustomizeConnection, Pool, PooledConnection};
 use r2d2_sqlite::SqliteConnectionManager;
@@ -106,7 +108,16 @@ impl std::fmt::Debug for UserSessionRow {
     }
 }
 
-pub const LATEST_SCHEMA_VERSION: i64 = 5;
+#[derive(Clone, Debug)]
+pub struct OpenReportBatch {
+    pub message_id: String,
+    pub channel_slug: String,
+    pub author: UserSummary,
+    pub reporter_ids: Vec<String>,
+    pub open_report_count: usize,
+}
+
+pub const LATEST_SCHEMA_VERSION: i64 = 6;
 
 #[cfg(unix)]
 pub fn tighten_dir_permissions(dir: &Path) {
@@ -375,6 +386,11 @@ impl Db {
                 apply_migration_v5(&tx)?;
                 tx.execute_batch("PRAGMA user_version = 5;")
                     .context("Failed to set PRAGMA user_version = 5")?;
+            }
+            if current_version < 6 {
+                apply_migration_moderation(&tx)?;
+                tx.execute_batch("PRAGMA user_version = 6;")
+                    .context("Failed to set PRAGMA user_version = 6")?;
             }
 
             tx.commit()
@@ -1359,6 +1375,46 @@ impl Db {
         Ok(removed)
     }
 
+    /// Deletes every session for `user_id` (e.g. on account suspension) and returns the
+    /// removed session rows so callers can invalidate caches, disconnect WebSockets, and notify Jellyfin.
+    pub fn delete_all_user_sessions(&self, user_id: &str) -> ApiResult<Vec<UserSessionRow>> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        let removed: Vec<UserSessionRow> = {
+            let mut stmt = tx.prepare(
+                "SELECT
+                    token_hash,
+                    jf_token_enc,
+                    jf_device_id,
+                    created_at,
+                    COALESCE(last_seen_at, created_at) AS last_seen_at,
+                    expires_at,
+                    user_agent,
+                    ip_prefix
+                 FROM sessions
+                 WHERE user_id = ?1",
+            )?;
+            let mapped = stmt
+                .query_map(params![user_id], |row| {
+                    Ok(UserSessionRow {
+                        token_hash: row.get(0)?,
+                        jf_token_enc: row.get(1)?,
+                        jf_device_id: row.get(2)?,
+                        created_at: row.get(3)?,
+                        last_seen_at: row.get(4)?,
+                        expires_at: row.get(5)?,
+                        user_agent: row.get(6)?,
+                        ip_prefix: row.get(7)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            mapped
+        };
+        tx.execute("DELETE FROM sessions WHERE user_id = ?1", params![user_id])?;
+        tx.commit()?;
+        Ok(removed)
+    }
+
     pub fn prune_expired_sessions(&self) -> ApiResult<usize> {
         let conn = self.conn()?;
         let now = now_iso();
@@ -1852,6 +1908,25 @@ impl Db {
         let conn = self.conn()?;
         let changed = conn.execute("DELETE FROM chat_messages WHERE id = ?1", params![id])?;
         Ok(changed > 0)
+    }
+
+    /// Lists all chat messages authored by `user_id`, with thread replies ordered before
+    /// top-level messages so per-message deletion counts and broadcasts every authored message.
+    pub fn list_user_messages_for_purge(
+        &self,
+        user_id: &str,
+    ) -> ApiResult<Vec<(String, String, Option<String>)>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, channel_slug, parent_id
+             FROM chat_messages
+             WHERE user_id = ?1
+             ORDER BY CASE WHEN parent_id IS NULL THEN 1 ELSE 0 END ASC, created_at ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![user_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     pub fn toggle_reaction(
@@ -3187,6 +3262,399 @@ impl Db {
         Ok(changed)
     }
 
+    // ---- Message Reports & Account Suspensions (Bans) ----
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_message_report(
+        &self,
+        message_id: &str,
+        channel_slug: &str,
+        author_id: &str,
+        message_excerpt: &str,
+        reporter_id: &str,
+        reason: ReportReason,
+        note: Option<&str>,
+    ) -> ApiResult<MessageReportResponse> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+
+        let existing: Option<(String, String, Option<String>, String)> = tx
+            .query_row(
+                "SELECT id, reason, note, created_at
+                 FROM message_reports
+                 WHERE message_id = ?1 AND reporter_id = ?2 AND status = 'open'",
+                params![message_id, reporter_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+
+        if let Some((id, existing_reason, existing_note, created_at)) = existing {
+            return Ok(MessageReportResponse {
+                id,
+                message_id: message_id.to_string(),
+                reason: ReportReason::parse(&existing_reason).unwrap_or(reason),
+                note: existing_note,
+                status: ReportStatus::Open,
+                created_at,
+                already_reported: true,
+            });
+        }
+
+        let id = uuid::Uuid::new_v4().to_string();
+        let now = now_iso();
+        let clean_note = note.map(str::trim).filter(|s| !s.is_empty());
+        tx.execute(
+            "INSERT INTO message_reports
+                (id, message_id, channel_slug, author_id, message_excerpt, reporter_id, reason, note, status, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'open', ?9)",
+            params![
+                id,
+                message_id,
+                channel_slug,
+                author_id,
+                message_excerpt,
+                reporter_id,
+                reason.as_str(),
+                clean_note,
+                now,
+            ],
+        )?;
+        tx.commit()?;
+
+        Ok(MessageReportResponse {
+            id,
+            message_id: message_id.to_string(),
+            reason,
+            note: clean_note.map(str::to_string),
+            status: ReportStatus::Open,
+            created_at: now,
+            already_reported: false,
+        })
+    }
+
+    pub fn count_open_report_targets(&self) -> ApiResult<i64> {
+        let conn = self.conn()?;
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(DISTINCT message_id) FROM message_reports WHERE status = 'open'",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(count)
+    }
+
+    pub fn list_admin_reports(
+        &self,
+        status: ReportStatus,
+        limit: i64,
+    ) -> ApiResult<Vec<AdminMessageReport>> {
+        let conn = self.conn()?;
+        let order_clause = match status {
+            ReportStatus::Open => "r.created_at DESC",
+            ReportStatus::Resolved => {
+                "COALESCE(r.resolved_at, r.created_at) DESC, r.created_at DESC"
+            }
+        };
+        let sql = format!(
+            "SELECT
+                r.id,
+                r.message_id,
+                r.channel_slug,
+                r.message_excerpt,
+                (m.id IS NULL) AS message_deleted,
+                au.id, au.username, au.display_name, au.is_admin, au.primary_image_tag,
+                r.reason,
+                r.note,
+                r.status,
+                r.resolution_action,
+                ru.id, ru.username, ru.display_name, ru.is_admin, ru.primary_image_tag,
+                r.resolved_at,
+                r.created_at
+             FROM message_reports r
+             JOIN users au ON au.id = r.author_id
+             LEFT JOIN users ru ON ru.id = r.resolved_by
+             LEFT JOIN chat_messages m ON m.id = r.message_id
+             WHERE r.status = ?1
+             ORDER BY {order_clause}
+             LIMIT ?2"
+        );
+        let row_limit = (limit.clamp(1, 200) * 5).min(1000);
+        let mut stmt = conn.prepare(&sql)?;
+        struct RawReportRow {
+            id: String,
+            message_id: String,
+            channel_slug: String,
+            message_excerpt: String,
+            message_deleted: bool,
+            author: UserSummary,
+            reason: ReportReason,
+            note: Option<String>,
+            status: ReportStatus,
+            resolution_action: Option<ReportResolveAction>,
+            resolved_by: Option<UserSummary>,
+            resolved_at: Option<String>,
+            created_at: String,
+        }
+        let raw_rows = stmt
+            .query_map(params![status.as_str(), row_limit], |row| {
+                let author = build_user_summary(
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get::<_, i64>(8)? != 0,
+                    row.get(9)?,
+                );
+                let reason_raw: String = row.get(10)?;
+                let status_raw: String = row.get(12)?;
+                let action_raw: Option<String> = row.get(13)?;
+                let resolved_by_id: Option<String> = row.get(14)?;
+                let resolved_by = match resolved_by_id {
+                    Some(uid) => Some(build_user_summary(
+                        uid,
+                        row.get::<_, Option<String>>(15)?.unwrap_or_default(),
+                        row.get::<_, Option<String>>(16)?.unwrap_or_default(),
+                        row.get::<_, Option<i64>>(17)?.unwrap_or(0) != 0,
+                        row.get(18)?,
+                    )),
+                    None => None,
+                };
+                Ok(RawReportRow {
+                    id: row.get(0)?,
+                    message_id: row.get(1)?,
+                    channel_slug: row.get(2)?,
+                    message_excerpt: row.get(3)?,
+                    message_deleted: row.get::<_, i64>(4)? != 0,
+                    author,
+                    reason: ReportReason::parse(&reason_raw).unwrap_or(ReportReason::Other),
+                    note: row.get(11)?,
+                    status: ReportStatus::parse(&status_raw).unwrap_or(status),
+                    resolution_action: action_raw.as_deref().and_then(ReportResolveAction::parse),
+                    resolved_by,
+                    resolved_at: row.get(19)?,
+                    created_at: row.get(20)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut grouped: Vec<AdminMessageReport> = Vec::new();
+        let mut group_idx: HashMap<(String, Option<String>), usize> = HashMap::new();
+        let cap = limit.clamp(1, 200) as usize;
+
+        for row in raw_rows {
+            let key = match status {
+                ReportStatus::Open => (row.message_id.clone(), None),
+                ReportStatus::Resolved => (row.message_id.clone(), row.resolved_at.clone()),
+            };
+            if let Some(&idx) = group_idx.get(&key) {
+                let entry = &mut grouped[idx];
+                entry.reporter_count += 1;
+                if !entry.reasons.contains(&row.reason) {
+                    entry.reasons.push(row.reason);
+                }
+                if let Some(note) = row.note {
+                    if !note.trim().is_empty() && !entry.notes.contains(&note) {
+                        entry.notes.push(note);
+                    }
+                }
+            } else {
+                if grouped.len() >= cap {
+                    continue;
+                }
+                let mut notes = Vec::new();
+                if let Some(note) = row.note {
+                    if !note.trim().is_empty() {
+                        notes.push(note);
+                    }
+                }
+                let idx = grouped.len();
+                grouped.push(AdminMessageReport {
+                    id: row.id,
+                    message_id: row.message_id,
+                    channel_slug: row.channel_slug,
+                    message_excerpt: row.message_excerpt,
+                    message_deleted: row.message_deleted,
+                    author: row.author,
+                    reporter_count: 1,
+                    reasons: vec![row.reason],
+                    notes,
+                    status: row.status,
+                    resolution_action: row.resolution_action,
+                    resolved_by: row.resolved_by,
+                    resolved_at: row.resolved_at,
+                    created_at: row.created_at,
+                });
+                group_idx.insert(key, idx);
+            }
+        }
+
+        Ok(grouped)
+    }
+
+    pub fn get_open_report_batch_by_report_id(
+        &self,
+        report_id: &str,
+    ) -> ApiResult<Option<OpenReportBatch>> {
+        let conn = self.conn()?;
+        let row: Option<(String, String, String, UserSummary)> = conn
+            .query_row(
+                "SELECT
+                    r.message_id,
+                    r.channel_slug,
+                    r.status,
+                    au.id, au.username, au.display_name, au.is_admin, au.primary_image_tag
+                 FROM message_reports r
+                 JOIN users au ON au.id = r.author_id
+                 WHERE r.id = ?1",
+                params![report_id],
+                |r| {
+                    let author = build_user_summary(
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get::<_, i64>(6)? != 0,
+                        r.get(7)?,
+                    );
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, author))
+                },
+            )
+            .optional()?;
+
+        let Some((message_id, channel_slug, status, author)) = row else {
+            return Ok(None);
+        };
+        if status != "open" {
+            return Err(ApiError::Conflict(
+                "This report has already been resolved.".into(),
+            ));
+        }
+
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT reporter_id
+             FROM message_reports
+             WHERE message_id = ?1 AND status = 'open'",
+        )?;
+        let reporter_ids: Vec<String> = stmt
+            .query_map(params![message_id], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let open_report_count = reporter_ids.len();
+
+        Ok(Some(OpenReportBatch {
+            message_id,
+            channel_slug,
+            author,
+            reporter_ids,
+            open_report_count,
+        }))
+    }
+
+    pub fn resolve_open_reports_for_message(
+        &self,
+        message_id: &str,
+        action: ReportResolveAction,
+        resolved_by: &str,
+    ) -> ApiResult<usize> {
+        let conn = self.conn()?;
+        let now = now_iso();
+        let changed = conn.execute(
+            "UPDATE message_reports
+             SET status = 'resolved',
+                 resolution_action = ?1,
+                 resolved_by = ?2,
+                 resolved_at = ?3
+             WHERE message_id = ?4 AND status = 'open'",
+            params![action.as_str(), resolved_by, now, message_id],
+        )?;
+        Ok(changed)
+    }
+
+    pub fn get_active_ban(&self, user_id: &str) -> ApiResult<Option<UserBan>> {
+        let conn = self.conn()?;
+        let row = conn
+            .query_row(
+                "SELECT
+                    u.id, u.username, u.display_name, u.is_admin, u.primary_image_tag,
+                    b.reason, b.banned_until,
+                    bb.id, bb.username, bb.display_name, bb.is_admin, bb.primary_image_tag,
+                    b.created_at
+                 FROM user_bans b
+                 JOIN users u ON u.id = b.user_id
+                 LEFT JOIN users bb ON bb.id = b.banned_by
+                 WHERE b.user_id = ?1",
+                params![user_id],
+                map_user_ban_row,
+            )
+            .optional()?;
+        if let Some(ref ban) = row {
+            if ban.banned_until.as_deref().is_some_and(is_expired) {
+                let _ = conn.execute("DELETE FROM user_bans WHERE user_id = ?1", params![user_id]);
+                return Ok(None);
+            }
+        }
+        Ok(row)
+    }
+
+    pub fn list_active_bans(&self) -> ApiResult<Vec<UserBan>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT
+                u.id, u.username, u.display_name, u.is_admin, u.primary_image_tag,
+                b.reason, b.banned_until,
+                bb.id, bb.username, bb.display_name, bb.is_admin, bb.primary_image_tag,
+                b.created_at
+             FROM user_bans b
+             JOIN users u ON u.id = b.user_id
+             LEFT JOIN users bb ON bb.id = b.banned_by
+             ORDER BY b.created_at DESC",
+        )?;
+        let rows = stmt
+            .query_map([], map_user_ban_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows
+            .into_iter()
+            .filter(|b| !b.banned_until.as_deref().is_some_and(is_expired))
+            .collect())
+    }
+
+    pub fn upsert_user_ban(
+        &self,
+        user_id: &str,
+        reason: &str,
+        banned_until: Option<&str>,
+        banned_by: &str,
+    ) -> ApiResult<UserBan> {
+        let conn = self.conn()?;
+        let now = now_iso();
+        let clean_reason = reason.trim();
+        conn.execute(
+            "INSERT INTO user_bans (user_id, reason, banned_until, banned_by, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(user_id) DO UPDATE SET
+                reason = excluded.reason,
+                banned_until = excluded.banned_until,
+                banned_by = excluded.banned_by,
+                created_at = excluded.created_at",
+            params![user_id, clean_reason, banned_until, banned_by, now],
+        )?;
+        drop(conn);
+        self.get_active_ban(user_id)?
+            .ok_or_else(|| ApiError::Internal("Inserted ban could not be loaded".into()))
+    }
+
+    pub fn delete_user_ban(&self, user_id: &str) -> ApiResult<bool> {
+        let conn = self.conn()?;
+        let changed = conn.execute("DELETE FROM user_bans WHERE user_id = ?1", params![user_id])?;
+        Ok(changed > 0)
+    }
+
+    pub fn prune_expired_bans(&self) -> ApiResult<usize> {
+        let conn = self.conn()?;
+        let now = now_iso();
+        let changed = conn.execute(
+            "DELETE FROM user_bans WHERE banned_until IS NOT NULL AND banned_until <= ?1",
+            params![now],
+        )?;
+        Ok(changed)
+    }
+
     pub fn record_audit(
         &self,
         actor: Option<&UserSummary>,
@@ -4277,6 +4745,48 @@ fn apply_migration_v5(conn: &Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn apply_migration_moderation(conn: &Connection) -> anyhow::Result<()> {
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS message_reports (
+            id TEXT PRIMARY KEY,
+            message_id TEXT NOT NULL,
+            channel_slug TEXT NOT NULL,
+            author_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            message_excerpt TEXT NOT NULL,
+            reporter_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            reason TEXT NOT NULL,
+            note TEXT,
+            status TEXT NOT NULL DEFAULT 'open',
+            resolution_action TEXT,
+            resolved_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+            resolved_at TEXT,
+            created_at TEXT NOT NULL
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_message_reports_open_unique
+            ON message_reports(message_id, reporter_id)
+            WHERE status = 'open';
+        CREATE INDEX IF NOT EXISTS idx_message_reports_status_created
+            ON message_reports(status, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_message_reports_message_status
+            ON message_reports(message_id, status);
+
+        CREATE TABLE IF NOT EXISTS user_bans (
+            user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+            reason TEXT NOT NULL,
+            banned_until TEXT,
+            banned_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_user_bans_until
+            ON user_bans(banned_until)
+            WHERE banned_until IS NOT NULL;
+        ",
+    )
+    .context("Failed to apply moderation schema migration (message_reports, user_bans)")?;
+    Ok(())
+}
+
 fn ensure_column(
     conn: &Connection,
     table: &str,
@@ -4617,6 +5127,39 @@ fn map_user_mute_row(row: &Row<'_>) -> rusqlite::Result<UserMute> {
         muted_until: row.get(5)?,
         reason: row.get(6)?,
         muted_by,
+        created_at: row.get(12)?,
+    })
+}
+
+fn map_user_ban_row(row: &Row<'_>) -> rusqlite::Result<UserBan> {
+    let user = build_user_summary(
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get::<_, i64>(3)? != 0,
+        row.get(4)?,
+    );
+    let banned_by = match row.get::<_, Option<String>>(7)? {
+        Some(uid) => build_user_summary(
+            uid,
+            row.get::<_, Option<String>>(8)?.unwrap_or_default(),
+            row.get::<_, Option<String>>(9)?.unwrap_or_default(),
+            row.get::<_, Option<i64>>(10)?.unwrap_or(0) != 0,
+            row.get(11)?,
+        ),
+        None => build_user_summary(
+            "system".to_string(),
+            "admin".to_string(),
+            "Administrator".to_string(),
+            true,
+            None,
+        ),
+    };
+    Ok(UserBan {
+        user,
+        reason: row.get(5)?,
+        banned_until: row.get(6)?,
+        banned_by,
         created_at: row.get(12)?,
     })
 }
