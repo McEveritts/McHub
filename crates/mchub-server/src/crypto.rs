@@ -3,8 +3,8 @@ use aes_gcm::{Aes256Gcm, Key, Nonce};
 use anyhow::{anyhow, bail, Context};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use rand::rngs::OsRng;
-use rand::RngCore;
+use rand::rngs::SysRng;
+use rand::TryRng;
 use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -59,7 +59,9 @@ impl Crypto {
 
     pub fn encrypt_str(&self, plaintext: &str) -> anyhow::Result<Vec<u8>> {
         let mut nonce_bytes = [0u8; NONCE_LEN];
-        OsRng.fill_bytes(&mut nonce_bytes);
+        SysRng
+            .try_fill_bytes(&mut nonce_bytes)
+            .map_err(|e| anyhow!("OS CSPRNG failed to generate AES-GCM nonce: {e}"))?;
         let nonce = Nonce::from_slice(&nonce_bytes);
 
         let ciphertext = self
@@ -106,7 +108,9 @@ impl Crypto {
 
     pub fn generate_session_token() -> String {
         let mut bytes = [0u8; 32];
-        OsRng.fill_bytes(&mut bytes);
+        SysRng
+            .try_fill_bytes(&mut bytes)
+            .expect("OS CSPRNG failed to generate session token");
         URL_SAFE_NO_PAD.encode(bytes)
     }
 
@@ -234,7 +238,9 @@ fn load_or_create_master_key(key_path: &Path) -> anyhow::Result<[u8; 32]> {
     }
 
     let mut key = [0u8; 32];
-    OsRng.fill_bytes(&mut key);
+    SysRng
+        .try_fill_bytes(&mut key)
+        .map_err(|e| anyhow!("OS CSPRNG failed to generate master key: {e}"))?;
     let encoded = format!("{}\n", hex::encode(key));
 
     let parent = key_path
@@ -448,7 +454,10 @@ mod tests {
             "b93ef15870bdc1780f961ed092b92a9a51d4e491913f9233466d5441b2f3d249"
         );
         assert_eq!(
-            hex::encode(hmac_sha256(b"mchub-kat-hmac-key", b"mchub-kat-hmac-message")),
+            hex::encode(hmac_sha256(
+                b"mchub-kat-hmac-key",
+                b"mchub-kat-hmac-message"
+            )),
             "6cbdf81cca7d2e676180cec9159eaec34db1e6093100eb530600564d769613be"
         );
         assert_eq!(
@@ -456,11 +465,7 @@ mod tests {
             "1ceb78c84c66ea68eb602428205650e07da07db395d570d0f6c5839f6d8bb3a2"
         );
         assert_eq!(
-            hex::encode(hkdf_sha256_32(
-                HKDF_SALT_V2,
-                pass.as_bytes(),
-                HKDF_INFO_V2
-            )),
+            hex::encode(hkdf_sha256_32(HKDF_SALT_V2, pass.as_bytes(), HKDF_INFO_V2)),
             "e6c90aedea1f7215bb0ed96bd0d0e9cfe62e0ac8e58771cc718340774211c9b2"
         );
         assert_eq!(

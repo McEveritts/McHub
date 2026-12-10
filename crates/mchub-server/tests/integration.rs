@@ -3035,7 +3035,7 @@ async fn multi_device_realtime_sync_continuity_and_issue_ws_broadcasts() {
         active_summary: "Home".to_string(),
     })
     .expect("serialize DeviceHello A");
-    ws_a.send(WsMsg::Text(hello_a))
+    ws_a.send(WsMsg::Text(hello_a.into()))
         .await
         .expect("send DeviceHello A");
 
@@ -3053,7 +3053,7 @@ async fn multi_device_realtime_sync_continuity_and_issue_ws_broadcasts() {
         active_summary: "Home".to_string(),
     })
     .expect("serialize DeviceHello B");
-    ws_b.send(WsMsg::Text(hello_b))
+    ws_b.send(WsMsg::Text(hello_b.into()))
         .await
         .expect("send DeviceHello B");
 
@@ -3087,7 +3087,7 @@ async fn multi_device_realtime_sync_continuity_and_issue_ws_broadcasts() {
         },
     })
     .expect("serialize SyncWorkspace");
-    ws_a.send(WsMsg::Text(sync_ws_msg))
+    ws_a.send(WsMsg::Text(sync_ws_msg.into()))
         .await
         .expect("send SyncWorkspace");
 
@@ -3119,7 +3119,7 @@ async fn multi_device_realtime_sync_continuity_and_issue_ws_broadcasts() {
         device_label: "iPhone".to_string(),
     })
     .expect("serialize SyncDraft");
-    ws_a.send(WsMsg::Text(sync_draft_msg))
+    ws_a.send(WsMsg::Text(sync_draft_msg.into()))
         .await
         .expect("send SyncDraft");
 

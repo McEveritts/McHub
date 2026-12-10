@@ -571,7 +571,9 @@ async fn session_lifecycle_list_revoke_one_revoke_others_ws_disconnect_and_isola
     // Verify ws_a is still alive by sending a client Ping event.
     use futures::SinkExt;
     ws_a.send(WsMsg::Text(
-        serde_json::to_string(&mchub_models::WsClientEvent::Ping).unwrap(),
+        serde_json::to_string(&mchub_models::WsClientEvent::Ping)
+            .unwrap()
+            .into(),
     ))
     .await
     .expect("send ping on surviving ws_a");
