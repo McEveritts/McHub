@@ -9,68 +9,297 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const MAX_KEYS: usize = 4096;
+const DEFAULT_MAX_ACCOUNTS_PER_IP: usize = 32;
+const MAX_SESSION_VALIDATION_CACHE: usize = 8192;
 
-#[derive(Clone)]
-pub struct LoginRateLimiter {
+struct SlidingWindowBucket {
     max_attempts: usize,
     window: Duration,
-    entries: Arc<Mutex<HashMap<String, VecDeque<Instant>>>>,
+    max_keys: usize,
+    entries: HashMap<String, VecDeque<Instant>>,
 }
 
-impl LoginRateLimiter {
-    pub fn new(max_attempts: usize, window: Duration) -> Self {
+impl SlidingWindowBucket {
+    fn new(max_attempts: usize, window: Duration, max_keys: usize) -> Self {
         Self {
             max_attempts: max_attempts.max(1),
             window,
-            entries: Arc::new(Mutex::new(HashMap::new())),
+            max_keys: max_keys.max(1),
+            entries: HashMap::new(),
         }
     }
 
-    pub fn check_and_record(&self, key: &str) -> Result<(), u64> {
-        let now = Instant::now();
-        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-
-        if guard.len() >= MAX_KEYS && !guard.contains_key(key) {
-            guard.retain(|_, timestamps| {
-                while let Some(&front) = timestamps.front() {
-                    if now.duration_since(front) >= self.window {
-                        timestamps.pop_front();
-                    } else {
-                        break;
-                    }
-                }
-                !timestamps.is_empty()
-            });
-
-            if guard.len() >= MAX_KEYS {
-                if let Some(oldest_key) = guard
-                    .iter()
-                    .min_by_key(|(_, q)| q.back().copied().unwrap_or(now))
-                    .map(|(k, _)| k.clone())
-                {
-                    guard.remove(&oldest_key);
-                }
-            }
-        }
-
-        let queue = guard.entry(key.to_string()).or_default();
+    fn prune_queue(window: Duration, queue: &mut VecDeque<Instant>, now: Instant) {
         while let Some(&front) = queue.front() {
-            if now.duration_since(front) >= self.window {
+            if now.duration_since(front) >= window {
                 queue.pop_front();
             } else {
                 break;
             }
         }
+    }
 
-        if queue.len() >= self.max_attempts {
-            let oldest = *queue.front().unwrap_or(&now);
-            let remaining = self.window.saturating_sub(now.duration_since(oldest));
-            let retry_after = remaining.as_secs().max(1);
-            return Err(retry_after);
+    fn prune_all_expired(&mut self, now: Instant) {
+        let window = self.window;
+        self.entries.retain(|_, timestamps| {
+            Self::prune_queue(window, timestamps, now);
+            !timestamps.is_empty()
+        });
+    }
+
+    fn retry_after_for_queue(window: Duration, queue: &VecDeque<Instant>, now: Instant) -> u64 {
+        let oldest = *queue.front().unwrap_or(&now);
+        let remaining = window.saturating_sub(now.duration_since(oldest));
+        remaining.as_secs().max(1)
+    }
+
+    /// Checks whether `key` is currently allowed (or can be inserted without evicting
+    /// any currently-blocking entry). Does not record an attempt.
+    fn check_only(&mut self, key: &str, now: Instant) -> Result<(), u64> {
+        let window = self.window;
+        let max_attempts = self.max_attempts;
+        if let Some(queue) = self.entries.get_mut(key) {
+            Self::prune_queue(window, queue, now);
+            if queue.len() >= max_attempts {
+                return Err(Self::retry_after_for_queue(window, queue, now));
+            }
+            return Ok(());
         }
 
-        queue.push_back(now);
+        if self.entries.len() >= self.max_keys {
+            self.prune_all_expired(now);
+            if self.entries.len() >= self.max_keys {
+                // Only evict non-blocking entries; NEVER evict an entry currently blocking.
+                let evictable = self
+                    .entries
+                    .iter()
+                    .filter(|(_, q)| q.len() < max_attempts)
+                    .min_by_key(|(_, q)| q.back().copied().unwrap_or(now))
+                    .map(|(k, _)| k.clone());
+                if let Some(victim) = evictable {
+                    self.entries.remove(&victim);
+                } else {
+                    let wait = self
+                        .entries
+                        .values()
+                        .map(|q| Self::retry_after_for_queue(window, q, now))
+                        .min()
+                        .unwrap_or_else(|| window.as_secs().max(1));
+                    return Err(wait);
+                }
+            }
+        }
+
         Ok(())
+    }
+
+    fn record(&mut self, key: &str, now: Instant) {
+        let window = self.window;
+        let queue = self.entries.entry(key.to_string()).or_default();
+        Self::prune_queue(window, queue, now);
+        queue.push_back(now);
+    }
+
+    fn check_and_record(&mut self, key: &str, now: Instant) -> Result<(), u64> {
+        self.check_only(key, now)?;
+        self.record(key, now);
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+pub struct LoginRateLimiter {
+    bucket: Arc<Mutex<SlidingWindowBucket>>,
+}
+
+impl LoginRateLimiter {
+    pub fn new(max_attempts: usize, window: Duration) -> Self {
+        Self::with_max_keys(max_attempts, window, MAX_KEYS)
+    }
+
+    pub fn with_max_keys(max_attempts: usize, window: Duration, max_keys: usize) -> Self {
+        Self {
+            bucket: Arc::new(Mutex::new(SlidingWindowBucket::new(
+                max_attempts,
+                window,
+                max_keys,
+            ))),
+        }
+    }
+
+    pub fn check_only(&self, key: &str) -> Result<(), u64> {
+        let now = Instant::now();
+        let mut guard = self.bucket.lock().unwrap_or_else(|e| e.into_inner());
+        guard.check_only(key, now)
+    }
+
+    pub fn record(&self, key: &str) {
+        let now = Instant::now();
+        let mut guard = self.bucket.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = guard.check_and_record(key, now);
+    }
+
+    pub fn check_and_record(&self, key: &str) -> Result<(), u64> {
+        let now = Instant::now();
+        let mut guard = self.bucket.lock().unwrap_or_else(|e| e.into_inner());
+        guard.check_and_record(key, now)
+    }
+}
+
+struct AuthRateLimiterInner {
+    per_ip: SlidingWindowBucket,
+    per_ip_account: SlidingWindowBucket,
+    per_account: SlidingWindowBucket,
+    ip_accounts: HashMap<String, HashMap<String, Instant>>,
+    max_accounts_per_ip: usize,
+}
+
+/// Multi-bucket authentication rate limiter isolating per-IP, per-(IP, account),
+/// and per-account (across IPs) sliding windows while capping distinct account keys
+/// per IP so a single source cannot evict active lockouts.
+#[derive(Clone)]
+pub struct AuthRateLimiter {
+    inner: Arc<Mutex<AuthRateLimiterInner>>,
+}
+
+impl AuthRateLimiter {
+    pub fn new(
+        per_ip_max: usize,
+        per_ip_window: Duration,
+        per_ip_account_max: usize,
+        per_ip_account_window: Duration,
+        per_account_max: usize,
+        per_account_window: Duration,
+    ) -> Self {
+        Self::with_limits(
+            per_ip_max,
+            per_ip_window,
+            per_ip_account_max,
+            per_ip_account_window,
+            per_account_max,
+            per_account_window,
+            MAX_KEYS,
+            DEFAULT_MAX_ACCOUNTS_PER_IP,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_limits(
+        per_ip_max: usize,
+        per_ip_window: Duration,
+        per_ip_account_max: usize,
+        per_ip_account_window: Duration,
+        per_account_max: usize,
+        per_account_window: Duration,
+        max_keys: usize,
+        max_accounts_per_ip: usize,
+    ) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(AuthRateLimiterInner {
+                per_ip: SlidingWindowBucket::new(per_ip_max, per_ip_window, max_keys),
+                per_ip_account: SlidingWindowBucket::new(
+                    per_ip_account_max,
+                    per_ip_account_window,
+                    max_keys,
+                ),
+                per_account: SlidingWindowBucket::new(
+                    per_account_max,
+                    per_account_window,
+                    max_keys,
+                ),
+                ip_accounts: HashMap::new(),
+                max_accounts_per_ip: max_accounts_per_ip.max(1),
+            })),
+        }
+    }
+
+    pub fn check_and_record(&self, ip: &str, account: &str) -> Result<(), u64> {
+        let now = Instant::now();
+        let norm_ip = ip.trim();
+        let norm_account = account.trim().to_ascii_lowercase();
+        let pair_key = format!("{norm_ip}\0{norm_account}");
+
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let pair_window = guard.per_ip_account.window;
+        let max_accounts_per_ip = guard.max_accounts_per_ip;
+
+        // 1. Check per-(IP, account) distinct-key cardinality cap so one IP cannot flood maps.
+        if let Some(accounts) = guard.ip_accounts.get_mut(norm_ip) {
+            accounts.retain(|_, ts| now.duration_since(*ts) < pair_window);
+            if !accounts.contains_key(&norm_account) && accounts.len() >= max_accounts_per_ip {
+                let oldest = accounts.values().copied().min().unwrap_or(now);
+                let remaining = pair_window.saturating_sub(now.duration_since(oldest));
+                return Err(remaining.as_secs().max(1));
+            }
+        }
+
+        // 2. Check all three independent buckets before mutating any of them.
+        guard.per_ip.check_only(norm_ip, now)?;
+        guard.per_ip_account.check_only(&pair_key, now)?;
+        guard.per_account.check_only(&norm_account, now)?;
+
+        // 3. All checks passed; record across all buckets and per-IP account set.
+        guard.per_ip.record(norm_ip, now);
+        guard.per_ip_account.record(&pair_key, now);
+        guard.per_account.record(&norm_account, now);
+
+        if guard.ip_accounts.len() >= guard.per_ip.max_keys
+            && !guard.ip_accounts.contains_key(norm_ip)
+        {
+            guard.ip_accounts.retain(|_, map| {
+                map.retain(|_, ts| now.duration_since(*ts) < pair_window);
+                !map.is_empty()
+            });
+        }
+        guard
+            .ip_accounts
+            .entry(norm_ip.to_string())
+            .or_default()
+            .insert(norm_account, now);
+
+        Ok(())
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct SessionValidationCache {
+    entries: Arc<Mutex<HashMap<String, Instant>>>,
+}
+
+impl SessionValidationCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn mark_validated(&self, token_hash: &str) {
+        self.set_last_validated(token_hash, Instant::now());
+    }
+
+    pub fn set_last_validated(&self, token_hash: &str, at: Instant) {
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= MAX_SESSION_VALIDATION_CACHE && !guard.contains_key(token_hash) {
+            if let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, ts)| **ts)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            }
+        }
+        guard.insert(token_hash.to_string(), at);
+    }
+
+    pub fn needs_revalidation(&self, token_hash: &str, ttl: Duration) -> bool {
+        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.get(token_hash) {
+            Some(last) => last.elapsed() >= ttl,
+            None => true,
+        }
+    }
+
+    pub fn invalidate(&self, token_hash: &str) {
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(token_hash);
     }
 }
 
@@ -174,27 +403,35 @@ pub struct AppState {
     pub http: reqwest::Client,
     pub proxy_http: reqwest::Client,
     pub chat: ChatHub,
-    pub login_limiter: LoginRateLimiter,
+    pub login_limiter: AuthRateLimiter,
+    pub seerr_connect_limiter: AuthRateLimiter,
+    pub quick_connect_limiter: AuthRateLimiter,
+    pub webhook_limiter: LoginRateLimiter,
+    pub webhook_auth_fail_limiter: LoginRateLimiter,
     pub chat_limiter: LoginRateLimiter,
     pub issue_limiter: LoginRateLimiter,
     pub snapshot_cache: PlaybackSnapshotCache,
     pub upcoming_cache: UpcomingCache,
+    pub session_validation_cache: SessionValidationCache,
     pub just_added_batcher: Arc<crate::ingest::JustAddedBatcher>,
 }
 
 impl AppState {
     pub fn new(config: Config) -> anyhow::Result<Arc<Self>> {
+        config.validate_demo_guard()?;
+
         fs::create_dir_all(&config.data_dir).with_context(|| {
             format!(
                 "Failed to create data directory {}",
                 config.data_dir.display()
             )
         })?;
+        crate::crypto::tighten_dir_permissions(&config.data_dir);
 
         let crypto = Crypto::from_config(&config.data_dir, config.session_secret.as_deref())?;
         let db_path = config.data_dir.join("mchub.sqlite");
         let db = Db::open(&db_path)?;
-        if config.demo_mode {
+        if config.demo_mode && config.jellyfin_url.is_none() {
             db.seed_demo_data()?;
         }
 
@@ -231,12 +468,131 @@ impl AppState {
             http,
             proxy_http,
             chat: ChatHub::new(),
-            login_limiter: LoginRateLimiter::new(10, Duration::from_secs(60)),
+            login_limiter: AuthRateLimiter::new(
+                20,
+                Duration::from_secs(60),
+                10,
+                Duration::from_secs(60),
+                30,
+                Duration::from_secs(300),
+            ),
+            seerr_connect_limiter: AuthRateLimiter::new(
+                20,
+                Duration::from_secs(60),
+                10,
+                Duration::from_secs(60),
+                30,
+                Duration::from_secs(300),
+            ),
+            quick_connect_limiter: AuthRateLimiter::new(
+                15,
+                Duration::from_secs(60),
+                6,
+                Duration::from_secs(60),
+                15,
+                Duration::from_secs(300),
+            ),
+            webhook_limiter: LoginRateLimiter::new(60, Duration::from_secs(60)),
+            webhook_auth_fail_limiter: LoginRateLimiter::new(10, Duration::from_secs(60)),
             chat_limiter,
             issue_limiter,
             snapshot_cache: PlaybackSnapshotCache::new(),
             upcoming_cache: UpcomingCache::new(),
+            session_validation_cache: SessionValidationCache::new(),
             just_added_batcher,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocking_entries_are_never_evicted_when_bucket_full() {
+        let limiter = LoginRateLimiter::with_max_keys(2, Duration::from_secs(60), 2);
+        assert!(limiter.check_and_record("victim-1").is_ok());
+        assert!(limiter.check_and_record("victim-1").is_ok());
+        assert!(limiter.check_and_record("victim-1").is_err());
+
+        assert!(limiter.check_and_record("victim-2").is_ok());
+        assert!(limiter.check_and_record("victim-2").is_ok());
+        assert!(limiter.check_and_record("victim-2").is_err());
+
+        // Bucket is full of blocking entries; a new key must fail closed and NOT evict victim-1.
+        assert!(limiter.check_and_record("attacker-3").is_err());
+        assert!(limiter.check_and_record("victim-1").is_err());
+        assert!(limiter.check_and_record("victim-2").is_err());
+    }
+
+    #[test]
+    fn single_ip_cannot_flush_admin_lockout_via_dummy_usernames() {
+        let limiter = AuthRateLimiter::with_limits(
+            100,
+            Duration::from_secs(60),
+            3,
+            Duration::from_secs(60),
+            20,
+            Duration::from_secs(300),
+            8,
+            4,
+        );
+
+        for _ in 0..3 {
+            assert!(limiter.check_and_record("203.0.113.10", "admin").is_ok());
+        }
+        assert!(limiter.check_and_record("203.0.113.10", "admin").is_err());
+
+        // Spray many distinct dummy usernames from the same IP.
+        for i in 0..50 {
+            let _ = limiter.check_and_record("203.0.113.10", &format!("dummy-{i}"));
+        }
+
+        // Original admin lockout must remain intact.
+        assert!(limiter.check_and_record("203.0.113.10", "admin").is_err());
+        // Another innocent IP + user is still unaffected.
+        assert!(limiter.check_and_record("198.51.100.7", "alex").is_ok());
+    }
+
+    #[test]
+    fn distributed_attempts_hit_per_account_bucket() {
+        let limiter = AuthRateLimiter::with_limits(
+            10,
+            Duration::from_secs(60),
+            5,
+            Duration::from_secs(60),
+            6,
+            Duration::from_secs(300),
+            64,
+            16,
+        );
+
+        for i in 0..6 {
+            let ip = format!("198.51.100.{}", i + 1);
+            assert!(limiter.check_and_record(&ip, "Admin").is_ok());
+        }
+        // 7th distinct IP targeting same account hits per-account lockout.
+        assert!(limiter.check_and_record("198.51.100.99", "admin").is_err());
+    }
+
+    #[test]
+    fn per_ip_limit_stops_password_spraying() {
+        let limiter = AuthRateLimiter::with_limits(
+            4,
+            Duration::from_secs(60),
+            3,
+            Duration::from_secs(60),
+            20,
+            Duration::from_secs(300),
+            64,
+            32,
+        );
+
+        for i in 0..4 {
+            assert!(limiter
+                .check_and_record("203.0.113.5", &format!("user{i}"))
+                .is_ok());
+        }
+        assert!(limiter.check_and_record("203.0.113.5", "user4").is_err());
     }
 }

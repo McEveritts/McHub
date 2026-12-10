@@ -385,7 +385,7 @@ async fn post_json_checked(req: reqwest::RequestBuilder) -> Result<(), String> {
     let resp = req
         .send()
         .await
-        .map_err(|e| format!("request failed: {e}"))?;
+        .map_err(|e| format!("request failed: {}", e.without_url()))?;
     let status = resp.status();
     if !status.is_success() {
         return Err(format!("HTTP {}", status.as_u16()));

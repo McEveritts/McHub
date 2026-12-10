@@ -367,8 +367,8 @@ fn sanitize_webp(raw: &[u8]) -> ApiResult<SanitizedScreenshot> {
                 if data.len() < 10 {
                     return Err(ApiError::BadRequest("Invalid VP8X WebP header".into()));
                 }
-                // Clear EXIF (0x08) and XMP (0x04) metadata flags.
-                data[0] &= !(0x08 | 0x04);
+                // Clear ICCP (0x20), EXIF (0x08), and XMP (0x04) metadata flags.
+                data[0] &= !(0x20 | 0x08 | 0x04);
                 let w = 1 + (data[4] as u32 | ((data[5] as u32) << 8) | ((data[6] as u32) << 16));
                 let h = 1 + (data[7] as u32 | ((data[8] as u32) << 8) | ((data[9] as u32) << 16));
                 validate_dimensions(w, h)?;
@@ -405,11 +405,19 @@ fn sanitize_webp(raw: &[u8]) -> ApiResult<SanitizedScreenshot> {
                 saw_image = true;
                 chunks.push((fourcc, data));
             }
-            b"EXIF" | b"XMP " => {
-                // Strip embedded metadata chunks.
+            b"ALPH" | b"ANIM" => {
+                chunks.push((fourcc, data));
+            }
+            b"ANMF" => {
+                if data.len() < 16 {
+                    return Err(ApiError::BadRequest("Invalid ANMF WebP frame".into()));
+                }
+                saw_image = true;
+                chunks.push((fourcc, data));
             }
             _ => {
-                chunks.push((fourcc, data));
+                // Allowlist-only sanitizer: drop all metadata and unrecognized chunks
+                // (EXIF, XMP, ICCP, LIST/INFO, JUMB, lowercase variants, custom chunks).
             }
         }
     }

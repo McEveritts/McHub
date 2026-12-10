@@ -1,12 +1,14 @@
 use std::collections::HashSet;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::{
-    extract::{Path, Query, State},
+    extract::{ConnectInfo, Path, Query, State},
     http::{header, HeaderMap, StatusCode},
     routing::{get, post},
     Json, Router,
 };
+use base64::Engine as _;
 use mchub_models::{
     NotificationKind, NotificationReadResponse, NotificationsResponse, WsServerEvent,
 };
@@ -156,8 +158,21 @@ async fn mark_all_read(
 pub async fn seerr_webhook_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    remote: Option<ConnectInfo<SocketAddr>>,
     Json(payload): Json<SeerrWebhookPayload>,
 ) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
+    let ip = auth::client_ip_key(&state.config, &headers, remote.map(|c| c.0));
+    if let Err(retry_secs) = state.webhook_limiter.check_and_record(&ip) {
+        return Err(ApiError::TooManyRequests(format!(
+            "Too many webhook requests. Wait {retry_secs}s and try again."
+        )));
+    }
+    if let Err(retry_secs) = state.webhook_auth_fail_limiter.check_only(&ip) {
+        return Err(ApiError::TooManyRequests(format!(
+            "Too many failed webhook authentication attempts. Wait {retry_secs}s and try again."
+        )));
+    }
+
     let expected = state
         .config
         .seerr_webhook_secret
@@ -166,11 +181,15 @@ pub async fn seerr_webhook_handler(
             ApiError::ServiceUnavailable("Seerr webhook ingestion is not configured.".to_string())
         })?;
 
-    let provided = extract_webhook_secret(&headers).ok_or_else(|| {
-        ApiError::Unauthorized("Missing webhook authentication secret.".to_string())
-    })?;
+    let Some(provided) = extract_webhook_secret(&headers) else {
+        state.webhook_auth_fail_limiter.record(&ip);
+        return Err(ApiError::Unauthorized(
+            "Missing webhook authentication secret.".to_string(),
+        ));
+    };
 
-    if !constant_time_eq(provided, expected) {
+    if !constant_time_eq(&provided, expected) {
+        state.webhook_auth_fail_limiter.record(&ip);
         return Err(ApiError::Unauthorized(
             "Invalid webhook secret.".to_string(),
         ));
@@ -261,14 +280,13 @@ pub async fn seerr_webhook_handler(
     ))
 }
 
-pub(crate) fn extract_webhook_secret(headers: &HeaderMap) -> Option<&str> {
-    if let Some(raw) = headers
-        .get("x-mchub-webhook-secret")
-        .and_then(|v| v.to_str().ok())
-    {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed);
+pub(crate) fn extract_webhook_secret(headers: &HeaderMap) -> Option<String> {
+    for header_name in ["x-mchub-secret", "x-mchub-webhook-secret"] {
+        if let Some(raw) = headers.get(header_name).and_then(|v| v.to_str().ok()) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
         }
     }
 
@@ -277,13 +295,25 @@ pub(crate) fn extract_webhook_secret(headers: &HeaderMap) -> Option<&str> {
         .and_then(|v| v.to_str().ok())
     {
         let trimmed = auth_val.trim();
-        if let Some(token) = trimmed
-            .strip_prefix("Bearer ")
-            .or_else(|| trimmed.strip_prefix("bearer "))
-        {
-            let clean = token.trim();
-            if !clean.is_empty() {
-                return Some(clean);
+        if let Some((scheme, rest)) = trimmed.split_once(' ') {
+            if scheme.eq_ignore_ascii_case("bearer") {
+                let clean = rest.trim();
+                if !clean.is_empty() {
+                    return Some(clean.to_string());
+                }
+            } else if scheme.eq_ignore_ascii_case("basic") {
+                let encoded = rest.trim();
+                if let Ok(decoded_bytes) = base64::engine::general_purpose::STANDARD.decode(encoded)
+                {
+                    if let Ok(decoded) = String::from_utf8(decoded_bytes) {
+                        if let Some((_user, pass)) = decoded.split_once(':') {
+                            let clean = pass.trim();
+                            if !clean.is_empty() {
+                                return Some(clean.to_string());
+                            }
+                        }
+                    }
+                }
             }
         }
     }

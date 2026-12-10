@@ -743,6 +743,26 @@ async fn edit_message(
 ) -> ApiResult<Json<mchub_models::ChatMessage>> {
     auth::verify_csrf_origin(&state.config, &headers)?;
 
+    if let Some(mute) = state.db.get_active_mute(&auth.session.user.id)? {
+        let reason_part = mute
+            .reason
+            .as_deref()
+            .map(|r| format!(" ({r})"))
+            .unwrap_or_default();
+        return Err(ApiError::Forbidden(format!(
+            "You are timed out from chat until {}{reason_part}.",
+            mute.muted_until
+        )));
+    }
+
+    if !auth.session.user.is_admin {
+        if let Err(wait_secs) = state.chat_limiter.check_and_record(&auth.session.user.id) {
+            return Err(ApiError::TooManyRequests(format!(
+                "Slow down — wait {wait_secs}s before editing another message."
+            )));
+        }
+    }
+
     let existing = state
         .db
         .get_message(&id)?
@@ -924,15 +944,17 @@ async fn delete_message(
 pub async fn ws_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    remote: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
-    let auth = auth::load_auth_user(&state, &headers)?;
+    let mut auth = auth::load_auth_user(&state, &headers)?;
     if headers.get(header::ORIGIN).is_none() {
         return Err(ApiError::Forbidden(
             "WebSocket upgrade requires a valid same-origin Origin header.".to_string(),
         ));
     }
-    auth::verify_csrf_origin(&state.config, &headers)?;
+    auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.map(|c| c.0))?;
+    crate::jellyfin::revalidate_session(&state, &mut auth, false).await?;
 
     Ok(ws
         .max_message_size(MAX_WS_TEXT_BYTES * 2)

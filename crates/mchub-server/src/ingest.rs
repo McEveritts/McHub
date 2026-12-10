@@ -1,27 +1,28 @@
 use std::collections::{BTreeSet, HashMap};
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::{
-    extract::{Query, State},
+    extract::{ConnectInfo, State},
     http::{HeaderMap, StatusCode},
     Json,
 };
-use mchub_models::{MediaKind, MediaRef, WsServerEvent};
-use serde::Deserialize;
+use mchub_models::{is_safe_media_id, MediaKind, MediaRef, WsServerEvent};
 use serde_json::{json, Value};
 use tracing::{info, warn};
 
 use crate::{
+    auth,
     error::{ApiError, ApiResult},
     notifications,
     state::AppState,
 };
 
-#[derive(Debug, Deserialize)]
-pub struct WebhookSecretQuery {
-    secret: Option<String>,
-}
+const MAX_INGEST_TITLE_CHARS: usize = 256;
+const MAX_INGEST_EPISODES_PER_REQUEST: usize = 50;
+const MAX_PENDING_BATCHES: usize = 256;
+const MAX_EPISODES_PER_BATCH: usize = 200;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct BatchKey {
@@ -78,7 +79,7 @@ impl JustAddedBatcher {
         if items.is_empty() {
             return;
         }
-        let mut touched: Vec<(BatchKey, u64)> = Vec::new();
+        let mut touched: HashMap<BatchKey, u64> = HashMap::new();
         {
             let mut gen_guard = self.next_gen.lock().unwrap_or_else(|e| e.into_inner());
             let mut map = self.batches.lock().unwrap_or_else(|e| e.into_inner());
@@ -97,6 +98,13 @@ impl JustAddedBatcher {
                             channel_slug: "movies".to_string(),
                             group_key: title.to_ascii_lowercase(),
                         };
+                        if !map.contains_key(&key) && map.len() >= MAX_PENDING_BATCHES {
+                            warn!(
+                                max_batches = MAX_PENDING_BATCHES,
+                                "Dropping Just Added batch item because pending batch cap was reached"
+                            );
+                            continue;
+                        }
                         map.insert(
                             key.clone(),
                             PendingBatch {
@@ -108,7 +116,7 @@ impl JustAddedBatcher {
                                 },
                             },
                         );
-                        touched.push((key, gen));
+                        touched.insert(key, gen);
                     }
                     IngestedMediaEvent::Episode {
                         series_title,
@@ -138,9 +146,10 @@ impl JustAddedBatcher {
                                     if existing_item.is_none() && item_id.is_some() {
                                         *existing_item = item_id;
                                     }
-                                    if !episodes
-                                        .iter()
-                                        .any(|e| e.season == season && e.episode == episode)
+                                    if episodes.len() < MAX_EPISODES_PER_BATCH
+                                        && !episodes
+                                            .iter()
+                                            .any(|e| e.season == season && e.episode == episode)
                                     {
                                         episodes.push(EpisodeAdded {
                                             season,
@@ -151,6 +160,13 @@ impl JustAddedBatcher {
                                 }
                             }
                             None => {
+                                if map.len() >= MAX_PENDING_BATCHES {
+                                    warn!(
+                                        max_batches = MAX_PENDING_BATCHES,
+                                        "Dropping Just Added batch item because pending batch cap was reached"
+                                    );
+                                    continue;
+                                }
                                 map.insert(
                                     key.clone(),
                                     PendingBatch {
@@ -170,7 +186,7 @@ impl JustAddedBatcher {
                                 );
                             }
                         }
-                        touched.push((key, gen));
+                        touched.insert(key, gen);
                     }
                 }
             }
@@ -350,7 +366,7 @@ pub fn parse_ingest_payload(raw: &Value) -> Result<(Vec<IngestedMediaEvent>, boo
         }
 
         if let Some(series) = raw.get("series") {
-            let series_title = non_empty_str(series.get("title"))
+            let series_title = bounded_non_empty_str(series.get("title"), "series.title")?
                 .ok_or_else(|| "Sonarr payload missing series.title".to_string())?;
             let series_year = series
                 .get("year")
@@ -358,6 +374,11 @@ pub fn parse_ingest_payload(raw: &Value) -> Result<(Vec<IngestedMediaEvent>, boo
                 .map(|y| y as u32);
             let mut events = Vec::new();
             if let Some(episodes) = raw.get("episodes").and_then(|v| v.as_array()) {
+                if episodes.len() > MAX_INGEST_EPISODES_PER_REQUEST {
+                    return Err(format!(
+                        "Sonarr payload exceeds maximum {MAX_INGEST_EPISODES_PER_REQUEST} episodes per request"
+                    ));
+                }
                 for ep in episodes {
                     let season =
                         ep.get("seasonNumber").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
@@ -365,7 +386,7 @@ pub fn parse_ingest_payload(raw: &Value) -> Result<(Vec<IngestedMediaEvent>, boo
                         .get("episodeNumber")
                         .and_then(|v| v.as_u64())
                         .unwrap_or(1) as u32;
-                    let ep_title = non_empty_str(ep.get("title"));
+                    let ep_title = bounded_non_empty_str(ep.get("title"), "episodes[].title")?;
                     events.push(IngestedMediaEvent::Episode {
                         series_title: series_title.clone(),
                         season,
@@ -390,7 +411,7 @@ pub fn parse_ingest_payload(raw: &Value) -> Result<(Vec<IngestedMediaEvent>, boo
         }
 
         if let Some(movie) = raw.get("movie") {
-            let title = non_empty_str(movie.get("title"))
+            let title = bounded_non_empty_str(movie.get("title"), "movie.title")?
                 .ok_or_else(|| "Radarr payload missing movie.title".to_string())?;
             let year = movie.get("year").and_then(|v| v.as_u64()).map(|y| y as u32);
             return Ok((
@@ -416,7 +437,7 @@ pub fn parse_ingest_payload(raw: &Value) -> Result<(Vec<IngestedMediaEvent>, boo
             }
         }
         let item_type = non_empty_str(raw.get("ItemType")).unwrap_or_default();
-        let item_id = non_empty_str(raw.get("ItemId"));
+        let item_id = validate_optional_item_id(non_empty_str(raw.get("ItemId")))?;
         let year = raw
             .get("Year")
             .or_else(|| raw.get("ProductionYear"))
@@ -424,7 +445,7 @@ pub fn parse_ingest_payload(raw: &Value) -> Result<(Vec<IngestedMediaEvent>, boo
             .map(|y| y as u32);
 
         if item_type.eq_ignore_ascii_case("Movie") {
-            let title = non_empty_str(raw.get("Name"))
+            let title = bounded_non_empty_str(raw.get("Name"), "Name")?
                 .ok_or_else(|| "Jellyfin webhook Movie missing Name".to_string())?;
             return Ok((
                 vec![IngestedMediaEvent::Movie {
@@ -435,9 +456,11 @@ pub fn parse_ingest_payload(raw: &Value) -> Result<(Vec<IngestedMediaEvent>, boo
                 false,
             ));
         }
-        if item_type.eq_ignore_ascii_case("Episode") || raw.get("SeriesName").is_some() {
-            let series_title = non_empty_str(raw.get("SeriesName"))
-                .or_else(|| non_empty_str(raw.get("Name")))
+        if item_type.eq_ignore_ascii_case("Episode")
+            || (item_type.is_empty() && raw.get("SeriesName").is_some())
+        {
+            let series_title = bounded_non_empty_str(raw.get("SeriesName"), "SeriesName")?
+                .or(bounded_non_empty_str(raw.get("Name"), "Name")?)
                 .ok_or_else(|| "Jellyfin webhook Episode missing SeriesName".to_string())?;
             let season = raw
                 .get("SeasonNumber")
@@ -449,7 +472,8 @@ pub fn parse_ingest_payload(raw: &Value) -> Result<(Vec<IngestedMediaEvent>, boo
                 .or_else(|| raw.get("IndexNumber"))
                 .and_then(|v| v.as_u64())
                 .unwrap_or(1) as u32;
-            let episode_title = non_empty_str(raw.get("Name")).filter(|n| n != &series_title);
+            let episode_title =
+                bounded_non_empty_str(raw.get("Name"), "Name")?.filter(|n| n != &series_title);
             return Ok((
                 vec![IngestedMediaEvent::Episode {
                     series_title,
@@ -469,9 +493,9 @@ pub fn parse_ingest_payload(raw: &Value) -> Result<(Vec<IngestedMediaEvent>, boo
     let kind = non_empty_str(raw.get("kind"))
         .unwrap_or_else(|| "movie".to_string())
         .to_ascii_lowercase();
-    let title = non_empty_str(raw.get("title"));
-    let series_title = non_empty_str(raw.get("series_title"));
-    let item_id = non_empty_str(raw.get("item_id"));
+    let title = bounded_non_empty_str(raw.get("title"), "title")?;
+    let series_title = bounded_non_empty_str(raw.get("series_title"), "series_title")?;
+    let item_id = validate_optional_item_id(non_empty_str(raw.get("item_id")))?;
     let year = raw.get("year").and_then(|v| v.as_u64()).map(|y| y as u32);
 
     if matches!(kind.as_str(), "series" | "episode" | "tv") || series_title.is_some() {
@@ -512,12 +536,44 @@ fn non_empty_str(v: Option<&Value>) -> Option<String> {
         .map(str::to_string)
 }
 
+fn bounded_non_empty_str(v: Option<&Value>, field: &str) -> Result<Option<String>, String> {
+    let Some(val) = non_empty_str(v) else {
+        return Ok(None);
+    };
+    if val.chars().count() > MAX_INGEST_TITLE_CHARS {
+        return Err(format!(
+            "Ingest field '{field}' exceeds {MAX_INGEST_TITLE_CHARS} characters"
+        ));
+    }
+    Ok(Some(val))
+}
+
+fn validate_optional_item_id(raw: Option<String>) -> Result<Option<String>, String> {
+    match raw {
+        Some(id) if is_safe_media_id(&id) => Ok(Some(id)),
+        Some(_) => Err("Invalid media item_id in ingest payload".to_string()),
+        None => Ok(None),
+    }
+}
+
 pub async fn just_added_webhook_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Query(query): Query<WebhookSecretQuery>,
+    remote: Option<ConnectInfo<SocketAddr>>,
     Json(payload): Json<Value>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
+    let ip = auth::client_ip_key(&state.config, &headers, remote.map(|c| c.0));
+    if let Err(retry_secs) = state.webhook_limiter.check_and_record(&ip) {
+        return Err(ApiError::TooManyRequests(format!(
+            "Too many webhook requests. Wait {retry_secs}s and try again."
+        )));
+    }
+    if let Err(retry_secs) = state.webhook_auth_fail_limiter.check_only(&ip) {
+        return Err(ApiError::TooManyRequests(format!(
+            "Too many failed webhook authentication attempts. Wait {retry_secs}s and try again."
+        )));
+    }
+
     let expected = state
         .config
         .ingest_webhook_secret
@@ -526,17 +582,13 @@ pub async fn just_added_webhook_handler(
             ApiError::ServiceUnavailable("MCHUB_INGEST_WEBHOOK_SECRET is not configured".into())
         })?;
 
-    let provided = notifications::extract_webhook_secret(&headers)
-        .or_else(|| {
-            query
-                .secret
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
-        .ok_or_else(|| ApiError::Unauthorized("Missing webhook secret".into()))?;
+    let Some(provided) = notifications::extract_webhook_secret(&headers) else {
+        state.webhook_auth_fail_limiter.record(&ip);
+        return Err(ApiError::Unauthorized("Missing webhook secret".into()));
+    };
 
-    if !notifications::constant_time_eq(provided, expected) {
+    if !notifications::constant_time_eq(&provided, expected) {
+        state.webhook_auth_fail_limiter.record(&ip);
         return Err(ApiError::Unauthorized("Invalid webhook secret".into()));
     }
 
@@ -628,5 +680,51 @@ mod tests {
         });
         let (jf_events, _) = parse_ingest_payload(&jf).expect("jf parse");
         assert_eq!(jf_events.len(), 1);
+    }
+
+    #[test]
+    fn ignores_jellyfin_season_and_series_items_with_series_name() {
+        let season_payload = json!({
+            "NotificationType": "ItemAdded",
+            "ItemType": "Season",
+            "SeriesName": "Andor",
+            "Name": "Season 2",
+            "IndexNumber": 2
+        });
+        let (events, ignored) = parse_ingest_payload(&season_payload).expect("season ignored");
+        assert!(ignored);
+        assert!(events.is_empty());
+
+        let series_payload = json!({
+            "NotificationType": "ItemAdded",
+            "ItemType": "Series",
+            "SeriesName": "Andor",
+            "Name": "Andor"
+        });
+        let (events, ignored) = parse_ingest_payload(&series_payload).expect("series ignored");
+        assert!(ignored);
+        assert!(events.is_empty());
+    }
+
+    #[test]
+    fn enforces_ingest_item_id_episode_count_and_title_bounds() {
+        let bad_id = json!({
+            "NotificationType": "ItemAdded",
+            "ItemType": "Movie",
+            "Name": "Inception",
+            "ItemId": "../../etc/passwd"
+        });
+        assert!(parse_ingest_payload(&bad_id).is_err());
+
+        let too_many_eps = json!({
+            "eventType": "Download",
+            "series": { "title": "Long Show", "year": 2020 },
+            "episodes": (1..=51).map(|n| json!({ "seasonNumber": 1, "episodeNumber": n })).collect::<Vec<_>>()
+        });
+        assert!(parse_ingest_payload(&too_many_eps).is_err());
+
+        let long_title = "A".repeat(MAX_INGEST_TITLE_CHARS + 1);
+        let bad_title = json!({ "kind": "movie", "title": long_title });
+        assert!(parse_ingest_payload(&bad_title).is_err());
     }
 }

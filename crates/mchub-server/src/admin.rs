@@ -48,7 +48,8 @@ pub fn api_router() -> Router<Arc<AppState>> {
         .route("/alerts/test", post(trigger_test_alert))
 }
 
-fn require_admin(auth: &AuthUser) -> ApiResult<()> {
+async fn require_admin_revalidated(state: &AppState, auth: &mut AuthUser) -> ApiResult<()> {
+    jellyfin::revalidate_session(state, auth, false).await?;
     if !auth.session.user.is_admin {
         return Err(ApiError::Forbidden("Admin privileges required".into()));
     }
@@ -57,19 +58,19 @@ fn require_admin(auth: &AuthUser) -> ApiResult<()> {
 
 async fn get_live_pulse(
     State(state): State<Arc<AppState>>,
-    auth: AuthUser,
+    mut auth: AuthUser,
 ) -> ApiResult<Json<AdminLivePulseResponse>> {
-    require_admin(&auth)?;
-    let pulse = jellyfin::fetch_admin_pulse(&state, &auth).await;
+    require_admin_revalidated(&state, &mut auth).await?;
+    let pulse = jellyfin::fetch_admin_pulse(&state, &auth).await?;
     Ok(Json(pulse))
 }
 
 async fn get_usage_insights(
     State(state): State<Arc<AppState>>,
-    auth: AuthUser,
+    mut auth: AuthUser,
     Query(query): Query<InsightsQuery>,
 ) -> ApiResult<Json<UsageInsightsResponse>> {
-    require_admin(&auth)?;
+    require_admin_revalidated(&state, &mut auth).await?;
     let days = query.days.unwrap_or(30).clamp(1, 365);
     let insights = state.db.usage_insights(days)?;
     Ok(Json(insights))
@@ -77,10 +78,10 @@ async fn get_usage_insights(
 
 async fn get_audit_log(
     State(state): State<Arc<AppState>>,
-    auth: AuthUser,
+    mut auth: AuthUser,
     Query(query): Query<AuditQuery>,
 ) -> ApiResult<Json<Vec<AdminAuditEntry>>> {
-    require_admin(&auth)?;
+    require_admin_revalidated(&state, &mut auth).await?;
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
     let entries = state.db.list_audit_entries(limit)?;
     Ok(Json(entries))
@@ -88,29 +89,29 @@ async fn get_audit_log(
 
 async fn list_admin_users(
     State(state): State<Arc<AppState>>,
-    auth: AuthUser,
+    mut auth: AuthUser,
 ) -> ApiResult<Json<Vec<UserSummary>>> {
-    require_admin(&auth)?;
+    require_admin_revalidated(&state, &mut auth).await?;
     let users = state.db.list_users()?;
     Ok(Json(users))
 }
 
 async fn list_mutes(
     State(state): State<Arc<AppState>>,
-    auth: AuthUser,
+    mut auth: AuthUser,
 ) -> ApiResult<Json<Vec<UserMute>>> {
-    require_admin(&auth)?;
+    require_admin_revalidated(&state, &mut auth).await?;
     let mutes = state.db.list_active_mutes()?;
     Ok(Json(mutes))
 }
 
 async fn create_mute(
     State(state): State<Arc<AppState>>,
-    auth: AuthUser,
+    mut auth: AuthUser,
     headers: HeaderMap,
     Json(req): Json<CreateMuteRequest>,
 ) -> ApiResult<Json<UserMute>> {
-    require_admin(&auth)?;
+    require_admin_revalidated(&state, &mut auth).await?;
     auth::verify_csrf_origin(&state.config, &headers)?;
 
     let target_id = req.user_id.trim();
@@ -175,11 +176,11 @@ async fn create_mute(
 
 async fn delete_mute(
     State(state): State<Arc<AppState>>,
-    auth: AuthUser,
+    mut auth: AuthUser,
     headers: HeaderMap,
     Path(user_id): Path<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    require_admin(&auth)?;
+    require_admin_revalidated(&state, &mut auth).await?;
     auth::verify_csrf_origin(&state.config, &headers)?;
 
     let removed = state.db.delete_user_mute(user_id.trim())?;
@@ -201,18 +202,18 @@ async fn delete_mute(
 
 async fn get_backups(
     State(state): State<Arc<AppState>>,
-    auth: AuthUser,
+    mut auth: AuthUser,
 ) -> ApiResult<Json<BackupStatusResponse>> {
-    require_admin(&auth)?;
+    require_admin_revalidated(&state, &mut auth).await?;
     Ok(Json(backup::list_backups(&state.config)?))
 }
 
 async fn trigger_backup(
     State(state): State<Arc<AppState>>,
-    auth: AuthUser,
+    mut auth: AuthUser,
     headers: HeaderMap,
 ) -> ApiResult<Json<BackupFileInfo>> {
-    require_admin(&auth)?;
+    require_admin_revalidated(&state, &mut auth).await?;
     auth::verify_csrf_origin(&state.config, &headers)?;
 
     let info = backup::run_backup(&state, Some(&auth.session.user))?;
@@ -221,9 +222,9 @@ async fn trigger_backup(
 
 async fn get_ops_status(
     State(state): State<Arc<AppState>>,
-    auth: AuthUser,
+    mut auth: AuthUser,
 ) -> ApiResult<Json<OpsStatusResponse>> {
-    require_admin(&auth)?;
+    require_admin_revalidated(&state, &mut auth).await?;
     let backups = backup::list_backups(&state.config)?;
     let recent_ingest_posts = state.db.count_recent_ingest_posts(7).unwrap_or(0);
     Ok(Json(OpsStatusResponse {
@@ -242,10 +243,10 @@ async fn get_ops_status(
 
 async fn trigger_test_alert(
     State(state): State<Arc<AppState>>,
-    auth: AuthUser,
+    mut auth: AuthUser,
     headers: HeaderMap,
 ) -> ApiResult<Json<AlertTestResponse>> {
-    require_admin(&auth)?;
+    require_admin_revalidated(&state, &mut auth).await?;
     auth::verify_csrf_origin(&state.config, &headers)?;
 
     let res = webhooks::dispatch_all(
