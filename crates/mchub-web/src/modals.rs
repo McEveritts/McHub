@@ -7,6 +7,7 @@ use mchub_models::{
     NotificationReadResponse, QuickConnectAuthorizeRequest, QuickConnectAuthorizeResponse,
     QuickConnectStatus, MAX_ANNOUNCEMENT_BODY_CHARS, MAX_ANNOUNCEMENT_TITLE_CHARS,
 };
+use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::api::{
@@ -34,6 +35,90 @@ fn announcement_icon(tone: AnnouncementTone) -> IconName {
     }
 }
 
+fn is_focusable(el: &web_sys::Element) -> bool {
+    if el.get_attribute("disabled").is_some()
+        || el.get_attribute("aria-hidden").as_deref() == Some("true")
+    {
+        return false;
+    }
+    if let Some(ti) = el.get_attribute("tabindex") {
+        return ti.trim() != "-1";
+    }
+    let tag = el.tag_name();
+    tag.eq_ignore_ascii_case("button")
+        || tag.eq_ignore_ascii_case("input")
+        || tag.eq_ignore_ascii_case("select")
+        || tag.eq_ignore_ascii_case("textarea")
+        || (tag.eq_ignore_ascii_case("a") && el.get_attribute("href").is_some())
+}
+
+fn collect_focusables(root: &web_sys::Element, out: &mut Vec<web_sys::HtmlElement>) {
+    let mut child = root.first_element_child();
+    while let Some(el) = child {
+        if is_focusable(&el) {
+            if let Ok(html_el) = el.clone().dyn_into::<web_sys::HtmlElement>() {
+                if html_el.offset_parent().is_some()
+                    || html_el.get_bounding_client_rect().width() > 0.0
+                {
+                    out.push(html_el);
+                }
+            }
+        }
+        collect_focusables(&el, out);
+        child = el.next_element_sibling();
+    }
+}
+
+fn active_html_element() -> Option<web_sys::HtmlElement> {
+    web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.active_element())
+        .and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok())
+}
+
+fn restore_focus(trigger: StoredValue<Option<web_sys::HtmlElement>, LocalStorage>) {
+    if let Some(Some(el)) = trigger.try_get_value() {
+        if el.is_connected() {
+            let _ = el.focus();
+        }
+    }
+    let _ = trigger.try_set_value(None);
+}
+
+fn trap_dialog_focus(ev: &leptos::ev::KeyboardEvent, dialog: &web_sys::Element) {
+    if ev.key() != "Tab" {
+        return;
+    }
+    let mut focusables = Vec::new();
+    collect_focusables(dialog, &mut focusables);
+    let (Some(first), Some(last)) = (focusables.first(), focusables.last()) else {
+        return;
+    };
+    let active = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.active_element());
+    let active_in_dialog = active
+        .as_ref()
+        .is_some_and(|el| dialog.contains(Some(el.as_ref())));
+
+    if !active_in_dialog {
+        ev.prevent_default();
+        let target = if ev.shift_key() { last } else { first };
+        let _ = target.focus();
+        return;
+    }
+
+    if ev.shift_key() {
+        if active.as_deref() == Some(first.as_ref()) {
+            ev.prevent_default();
+            let _ = last.focus();
+        }
+    } else if active.as_deref() == Some(last.as_ref()) {
+        ev.prevent_default();
+        let _ = first.focus();
+    }
+}
+
 #[component]
 pub fn QuickConnectModal() -> impl IntoView {
     let ctx = crate::app();
@@ -44,10 +129,13 @@ pub fn QuickConnectModal() -> impl IntoView {
     let submitting = RwSignal::new(false);
     let result_msg = RwSignal::new(None::<(String, String)>);
     let backdrop_pressed = StoredValue::new(false);
+    let dialog_ref = NodeRef::<leptos::html::Div>::new();
+    let trigger_el = StoredValue::new_local(None::<web_sys::HtmlElement>);
 
     Effect::new(move |prev: Option<bool>| {
         let open = ctx.quick_connect_open.get();
         if open && prev != Some(true) {
+            trigger_el.set_value(active_html_element());
             code.set(String::new());
             result_msg.set(None);
             status_loading.set(true);
@@ -65,6 +153,8 @@ pub fn QuickConnectModal() -> impl IntoView {
                     focus_by_id("qc-code-input");
                 }
             });
+        } else if !open && prev == Some(true) {
+            restore_focus(trigger_el);
         }
         open
     });
@@ -132,10 +222,16 @@ pub fn QuickConnectModal() -> impl IntoView {
                 }
             >
                 <div
+                    node_ref=dialog_ref
                     class="mh-modal"
                     role="dialog"
                     aria-modal="true"
                     aria-labelledby="qc-modal-title"
+                    on:keydown=move |ev| {
+                        if let Some(el) = dialog_ref.get_untracked() {
+                            trap_dialog_focus(&ev, el.as_ref());
+                        }
+                    }
                 >
                     <div class="mh-dialog-head">
                         <div class="mh-dialog-head-copy">
@@ -217,7 +313,7 @@ pub fn QuickConnectModal() -> impl IntoView {
                                 data-variant="ghost"
                                 on:click=move |_| ctx.quick_connect_open.set(false)
                             >
-                                "Close"
+                                "Cancel"
                             </button>
                             <button
                                 type="submit"
@@ -225,6 +321,9 @@ pub fn QuickConnectModal() -> impl IntoView {
                                 disabled=move || {
                                     submitting.get()
                                         || status_info.get().is_some_and(|st| !st.enabled)
+                                        || code.with(|c| {
+                                            c.chars().filter(|ch| ch.is_ascii_digit()).count() < 6
+                                        })
                                 }
                             >
                                 <Icon name=IconName::Tv class="af-icon--sm" />
@@ -257,10 +356,13 @@ pub fn AnnouncementModal() -> impl IntoView {
     let submitting = RwSignal::new(false);
     let form_error = RwSignal::new(None::<String>);
     let backdrop_pressed = StoredValue::new(false);
+    let dialog_ref = NodeRef::<leptos::html::Div>::new();
+    let trigger_el = StoredValue::new_local(None::<web_sys::HtmlElement>);
 
     Effect::new(move |prev: Option<bool>| {
         let open = ctx.announcement_modal_open.get();
         if open && prev != Some(true) {
+            trigger_el.set_value(active_html_element());
             form_error.set(None);
             spawn_local(async move {
                 TimeoutFuture::new(0).await;
@@ -272,6 +374,8 @@ pub fn AnnouncementModal() -> impl IntoView {
                     focus_by_id("ann-title-input");
                 }
             });
+        } else if !open && prev == Some(true) {
+            restore_focus(trigger_el);
         }
         open
     });
@@ -367,10 +471,16 @@ pub fn AnnouncementModal() -> impl IntoView {
                 }
             >
                 <div
+                    node_ref=dialog_ref
                     class="mh-modal"
                     role="dialog"
                     aria-modal="true"
                     aria-labelledby="ann-modal-title"
+                    on:keydown=move |ev| {
+                        if let Some(el) = dialog_ref.get_untracked() {
+                            trap_dialog_focus(&ev, el.as_ref());
+                        }
+                    }
                 >
                     <div class="mh-dialog-head">
                         <div class="mh-dialog-head-copy">
@@ -428,51 +538,49 @@ pub fn AnnouncementModal() -> impl IntoView {
                                 />
                             </div>
 
-                            <div class="af-v2-field-row">
-                                <div class="af-v2-field">
-                                    <span class="af-v2-label">"Banner tone"</span>
-                                    <div class="af-v2-seg" role="group" aria-label="Announcement tone">
-                                        {AnnouncementTone::ALL
-                                            .into_iter()
-                                            .map(|t| {
-                                                view! {
-                                                    <button
-                                                        type="button"
-                                                        class=move || {
-                                                            if tone.get() == t {
-                                                                "af-v2-seg-btn af-v2-seg-btn--active"
-                                                            } else {
-                                                                "af-v2-seg-btn"
-                                                            }
+                            <div class="af-v2-field">
+                                <span class="af-v2-label">"Banner tone"</span>
+                                <div class="af-v2-seg" role="group" aria-label="Announcement tone">
+                                    {AnnouncementTone::ALL
+                                        .into_iter()
+                                        .map(|t| {
+                                            view! {
+                                                <button
+                                                    type="button"
+                                                    class=move || {
+                                                        if tone.get() == t {
+                                                            "af-v2-seg-btn af-v2-seg-btn--active"
+                                                        } else {
+                                                            "af-v2-seg-btn"
                                                         }
-                                                        aria-pressed=move || (tone.get() == t).to_string()
-                                                        on:click=move |_| tone.set(t)
-                                                    >
-                                                        {t.label()}
-                                                    </button>
-                                                }
-                                            })
-                                            .collect_view()}
-                                    </div>
+                                                    }
+                                                    aria-pressed=move || (tone.get() == t).to_string()
+                                                    on:click=move |_| tone.set(t)
+                                                >
+                                                    {t.label()}
+                                                </button>
+                                            }
+                                        })
+                                        .collect_view()}
                                 </div>
+                            </div>
 
-                                <div class="af-v2-field">
-                                    <label class="af-v2-label" for="ann-expire-select">
-                                        "Auto-expire"
-                                    </label>
-                                    <select
-                                        id="ann-expire-select"
-                                        class="af-v2-select"
-                                        prop:value=move || expires_hours.get()
-                                        on:change=move |ev| expires_hours.set(event_target_value(&ev))
-                                    >
-                                        <option value="">"No expiry"</option>
-                                        <option value="2">"In 2 hours"</option>
-                                        <option value="6">"In 6 hours"</option>
-                                        <option value="24">"In 24 hours"</option>
-                                        <option value="72">"In 3 days"</option>
-                                    </select>
-                                </div>
+                            <div class="af-v2-field">
+                                <label class="af-v2-label" for="ann-expire-select">
+                                    "Auto-expire"
+                                </label>
+                                <select
+                                    id="ann-expire-select"
+                                    class="af-v2-select"
+                                    prop:value=move || expires_hours.get()
+                                    on:change=move |ev| expires_hours.set(event_target_value(&ev))
+                                >
+                                    <option value="">"No expiry"</option>
+                                    <option value="2">"In 2 hours"</option>
+                                    <option value="6">"In 6 hours"</option>
+                                    <option value="24">"In 24 hours"</option>
+                                    <option value="72">"In 3 days"</option>
+                                </select>
                             </div>
 
                             {move || {
@@ -518,12 +626,14 @@ pub fn AnnouncementModal() -> impl IntoView {
                                 data-variant="ghost"
                                 on:click=move |_| ctx.announcement_modal_open.set(false)
                             >
-                                "Close"
+                                "Cancel"
                             </button>
                             <button
                                 type="submit"
                                 class="af-v2-btn-primary"
-                                disabled=move || submitting.get()
+                                disabled=move || {
+                                    submitting.get() || title.with(|t| t.trim().is_empty())
+                                }
                             >
                                 <Icon name=IconName::Megaphone class="af-icon--sm" />
                                 <span>
@@ -542,6 +652,32 @@ pub fn AnnouncementModal() -> impl IntoView {
 pub fn NotificationBell() -> impl IntoView {
     let ctx = crate::app();
     let open = RwSignal::new(false);
+    let popover_ref = NodeRef::<leptos::html::Div>::new();
+
+    Effect::new(move |prev: Option<bool>| {
+        let is_open = open.get();
+        if is_open && prev != Some(true) {
+            spawn_local(async move {
+                TimeoutFuture::new(0).await;
+                if !open.try_get_untracked().unwrap_or(false) {
+                    return;
+                }
+                if let Some(pop) = popover_ref.try_get_untracked().flatten() {
+                    let target = pop
+                        .query_selector(".mh-notif-item, .mh-notif-head button")
+                        .ok()
+                        .flatten()
+                        .and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok());
+                    if let Some(el) = target {
+                        let _ = el.focus();
+                    } else {
+                        let _ = pop.focus();
+                    }
+                }
+            });
+        }
+        is_open
+    });
 
     let keydown_handle = window_event_listener(leptos::ev::keydown, move |ev| {
         if ev.key() == "Escape" && open.try_get_untracked().unwrap_or(false) {
@@ -631,7 +767,13 @@ pub fn NotificationBell() -> impl IntoView {
             </button>
 
             <Show when=move || open.get()>
-                <div class="mh-popover mh-notif-popover" role="dialog" aria-label="Notifications">
+                <div
+                    node_ref=popover_ref
+                    tabindex="-1"
+                    class="mh-popover mh-notif-popover"
+                    role="dialog"
+                    aria-label="Notifications"
+                >
                     <div class="mh-notif-head">
                         <span class="mh-notif-head-title">"Notifications"</span>
                         {move || {
@@ -658,7 +800,7 @@ pub fn NotificationBell() -> impl IntoView {
                                     <EmptyState
                                         icon=IconName::Bell
                                         title="All caught up"
-                                        hint="Issue updates, @mentions, and Seerr alerts appear here."
+                                        hint="Help & Fixes updates, @mentions, and new movie or show alerts appear here."
                                     />
                                 }
                                 .into_any();

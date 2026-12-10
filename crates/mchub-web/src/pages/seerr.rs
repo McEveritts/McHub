@@ -4,7 +4,7 @@ use mchub_models::{SeerrAuthType, SeerrConnectRequest, SeerrStatus, WsServerEven
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 
-use crate::api::{api_get, api_post, api_post_empty, event_within, focus_by_id};
+use crate::api::{api_get, api_post, api_post_empty, copy_to_clipboard, event_within, focus_by_id};
 use crate::components::{Callout, Dot};
 use crate::icons::{Icon, IconName};
 
@@ -45,6 +45,8 @@ pub fn SeerrPage() -> impl IntoView {
     let loading_status = RwSignal::new(true);
     let frame_nonce = RwSignal::new(0u64);
     let iframe_loaded = RwSignal::new(false);
+    let frame_slow = RwSignal::new(false);
+    let frame_load_seq = RwSignal::new(0u64);
     let frame_ref = NodeRef::<leptos::html::Iframe>::new();
     let more_open = RwSignal::new(false);
 
@@ -115,11 +117,31 @@ pub fn SeerrPage() -> impl IntoView {
         }
     });
 
-    // A freshly created iframe has not loaded yet.
+    // A freshly created iframe has not loaded yet; surface recovery actions if it stalls.
     Effect::new(move |_| {
-        if stage.get() != Stage::Frame {
+        let current_stage = stage.get();
+        let _nonce = frame_nonce.get();
+        let loaded = iframe_loaded.get();
+        if current_stage != Stage::Frame {
             iframe_loaded.set(false);
+            frame_slow.set(false);
+            return;
         }
+        if loaded {
+            frame_slow.set(false);
+            return;
+        }
+        frame_slow.set(false);
+        let seq = frame_load_seq.get_untracked().wrapping_add(1);
+        frame_load_seq.set(seq);
+        spawn_local(async move {
+            TimeoutFuture::new(12_000).await;
+            if frame_load_seq.try_get_untracked() == Some(seq)
+                && !iframe_loaded.try_get_untracked().unwrap_or(true)
+            {
+                let _ = frame_slow.try_set(true);
+            }
+        });
     });
 
     let open_modal = move || {
@@ -231,7 +253,10 @@ pub fn SeerrPage() -> impl IntoView {
         if ev.key() != "Tab" {
             return;
         }
-        let last = if submitting.get_untracked() {
+        let submit_disabled = submitting.get_untracked()
+            || username_input.with_untracked(|u| u.trim().is_empty())
+            || password_input.with_untracked(|p| p.is_empty());
+        let last = if submit_disabled {
             MODAL_CANCEL_ID
         } else {
             MODAL_SUBMIT_ID
@@ -248,6 +273,7 @@ pub fn SeerrPage() -> impl IntoView {
 
     let reload_frame = move |_| {
         iframe_loaded.set(false);
+        frame_slow.set(false);
         let reloaded = frame_ref
             .get_untracked()
             .and_then(|el| el.content_window())
@@ -370,7 +396,11 @@ pub fn SeerrPage() -> impl IntoView {
                 "dark"
             };
             let sep = if base.contains('?') { '&' } else { '?' };
-            format!("{base}{sep}theme={theme}")
+            let mut url = format!("{base}{sep}theme={theme}");
+            if ctx.is_large_text() {
+                url.push_str("&text_size=large");
+            }
+            url
         } else {
             base
         }
@@ -426,12 +456,12 @@ pub fn SeerrPage() -> impl IntoView {
                             type="button"
                             class="af-v2-btn af-v2-btn--sm mh-seerr-action"
                             data-variant="ghost"
-                            aria-label="Reload"
-                            title="Reload"
+                            aria-label="Refresh"
+                            title="Refresh"
                             on:click=reload_frame
                         >
                             <Icon name=IconName::RefreshCw class="af-icon--sm" />
-                            <span class="mh-seerr-action-label">"Reload"</span>
+                            <span class="mh-seerr-action-label">"Refresh"</span>
                         </button>
                         <a
                             class="af-v2-btn af-v2-btn--sm mh-seerr-action"
@@ -529,12 +559,52 @@ pub fn SeerrPage() -> impl IntoView {
                             src=iframe_src
                             title="Movie and show requests"
                             referrerpolicy="same-origin"
-                            on:load=move |_| iframe_loaded.set(true)
+                            on:load=move |_| {
+                                iframe_loaded.set(true);
+                                frame_slow.set(false);
+                            }
                         />
                         <Show when=move || !iframe_loaded.get()>
                             <div class="mh-seerr-frame-loading" role="status">
-                                <span class="mh-spinner" aria-hidden="true"></span>
-                                <span>"Loading requests…"</span>
+                                <div class="mh-seerr-loading-row">
+                                    <span class="mh-spinner" aria-hidden="true"></span>
+                                    <span>
+                                        {move || {
+                                            if frame_slow.get() {
+                                                "Taking longer than usual…"
+                                            } else {
+                                                "Loading requests…"
+                                            }
+                                        }}
+                                    </span>
+                                </div>
+                                <Show when=move || frame_slow.get()>
+                                    <div class="mh-seerr-loading-slow">
+                                        <p class="mh-seerr-loading-hint">
+                                            "Your requests server hasn't responded yet. Try refreshing or opening it in a new tab."
+                                        </p>
+                                        <div class="mh-seerr-setup-actions">
+                                            <button
+                                                type="button"
+                                                class="af-v2-btn af-v2-btn--sm"
+                                                on:click=reload_frame
+                                            >
+                                                <Icon name=IconName::RefreshCw class="af-icon--sm" />
+                                                <span>"Refresh"</span>
+                                            </button>
+                                            <a
+                                                class="af-v2-btn af-v2-btn--sm"
+                                                data-variant="ghost"
+                                                href=open_tab_href
+                                                target="_blank"
+                                                rel="noopener noreferrer"
+                                            >
+                                                <Icon name=IconName::ExternalLink class="af-icon--sm" />
+                                                <span>"Open in new tab"</span>
+                                            </a>
+                                        </div>
+                                    </div>
+                                </Show>
                             </div>
                         </Show>
                     }
@@ -571,23 +641,72 @@ pub fn SeerrPage() -> impl IntoView {
                         .into_any()
                     }
                     Stage::NotSetUp => {
-                        let (title, body) = if is_admin() {
-                            (
-                                "Requests aren't set up yet",
-                                "Add your requests server address in the McHub server configuration, then restart McHub to enable movie and show requests here.",
-                            )
+                        if is_admin() {
+                            const SEERR_ENV_EXAMPLE: &str =
+                                "MCHUB_JELLYSEERR_URL=http://localhost:5055";
+                            view! {
+                                <div class="mh-seerr-state">
+                                    <Callout
+                                        tone="accent"
+                                        title="Requests aren't set up yet"
+                                        body="Point McHub at your Jellyseerr or Overseerr address in the server environment, then restart McHub to enable movie and show requests here."
+                                    >
+                                        <code class="mh-seerr-setup-snippet">{SEERR_ENV_EXAMPLE}</code>
+                                        <div class="mh-seerr-setup-actions">
+                                            <button
+                                                type="button"
+                                                class="af-v2-btn af-v2-btn--sm"
+                                                on:click=move |_| {
+                                                    spawn_local(async move {
+                                                        if copy_to_clipboard(SEERR_ENV_EXAMPLE).await {
+                                                            ctx.show_toast("ok", "Copied config example.");
+                                                        } else {
+                                                            ctx.show_toast("bad", "Could not copy config example.");
+                                                        }
+                                                    });
+                                                }
+                                            >
+                                                <Icon name=IconName::Copy class="af-icon--sm" />
+                                                <span>"Copy config example"</span>
+                                            </button>
+                                            <button
+                                                type="button"
+                                                class="af-v2-btn af-v2-btn--sm"
+                                                data-variant="ghost"
+                                                on:click=move |_| {
+                                                    if let Some(el) = web_sys::window()
+                                                        .and_then(|w| w.document())
+                                                        .and_then(|d| {
+                                                            d.get_element_by_id("header-admin-ops-btn")
+                                                        })
+                                                        .and_then(|e| {
+                                                            e.dyn_into::<web_sys::HtmlElement>().ok()
+                                                        })
+                                                    {
+                                                        el.click();
+                                                    }
+                                                }
+                                            >
+                                                <Icon name=IconName::Activity class="af-icon--sm" />
+                                                <span>"Open Server Operations"</span>
+                                            </button>
+                                        </div>
+                                    </Callout>
+                                </div>
+                            }
+                            .into_any()
                         } else {
-                            (
-                                "Requests aren't available yet",
-                                "Movie and show requests aren't enabled yet. Ask your host to turn them on.",
-                            )
-                        };
-                        view! {
-                            <div class="mh-seerr-state">
-                                <Callout tone="accent" title=title body=body />
-                            </div>
+                            view! {
+                                <div class="mh-seerr-state">
+                                    <Callout
+                                        tone="accent"
+                                        title="Requests aren't available yet"
+                                        body="Movie and show requests aren't enabled yet. Ask your host to turn them on."
+                                    />
+                                </div>
+                            }
+                            .into_any()
                         }
-                        .into_any()
                     }
                 }}
             </div>
@@ -811,7 +930,11 @@ pub fn SeerrPage() -> impl IntoView {
                                             id=MODAL_SUBMIT_ID
                                             type="submit"
                                             class="af-v2-btn-primary"
-                                            disabled=move || submitting.get()
+                                            disabled=move || {
+                                                submitting.get()
+                                                    || username_input.with(|u| u.trim().is_empty())
+                                                    || password_input.with(|p| p.is_empty())
+                                            }
                                         >
                                             <Icon name=IconName::Lock class="af-icon--sm" />
                                             <span>

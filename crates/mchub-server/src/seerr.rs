@@ -176,6 +176,14 @@ button, input { font: inherit; color: inherit; }
   border-left: 2px solid var(--af-v2-accent-rule);
   border-radius: 0;
 }
+html[data-embedded="true"] .seerr-demo-banner {
+  padding: 8px 12px;
+  gap: 6px;
+}
+html[data-embedded="true"] .seerr-demo-title,
+html[data-embedded="true"] .seerr-demo-user {
+  display: none;
+}
 .seerr-demo-brand { display: grid; gap: 2px; min-width: 0; }
 .seerr-demo-title {
   font-size: 18px;
@@ -222,11 +230,26 @@ button, input { font: inherit; color: inherit; }
   gap: 10px;
   min-width: 0;
 }
-.seerr-demo-search { flex: 1 1 260px; min-width: 0; }
+.seerr-demo-search {
+  position: relative;
+  display: block;
+  flex: 1 1 260px;
+  min-width: 0;
+}
+.seerr-demo-search-icon {
+  position: absolute;
+  left: 10px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 16px;
+  height: 16px;
+  color: var(--af-v2-fg-faint);
+  pointer-events: none;
+}
 .seerr-demo-search input {
   width: 100%;
   min-height: 36px;
-  padding: 8px 11px;
+  padding: 8px 11px 8px 34px;
   border: 1px solid var(--af-v2-border-strong);
   border-radius: var(--af-radius-sm);
   background-color: var(--af-v2-surface-1);
@@ -289,48 +312,46 @@ html[data-fold="dual"] .seerr-demo-grid {
 }
 .seerr-demo-card[hidden], .seerr-demo-empty[hidden] { display: none; }
 
-/* Flat geometric header band: tinted fill + two solid shapes, no gradients. */
+/* Flat media header band: semantic icon + kind badge + year/rating, no gradients. */
 .seerr-demo-band {
-  position: relative;
-  height: 72px;
-  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 48px;
+  padding: 0 14px;
   background-color: var(--af-v2-accent-soft);
+  border-bottom: 1px solid var(--af-v2-border-subtle);
+  color: var(--af-v2-accent-fg);
+  font-size: 12px;
+  font-weight: 500;
 }
-.seerr-demo-band::before,
-.seerr-demo-band::after {
-  content: "";
-  position: absolute;
-  opacity: 0.55;
+.seerr-demo-band-kind {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
 }
-.seerr-demo-band::before {
-  width: 64px;
-  height: 64px;
-  right: 24px;
-  top: -18px;
-  border-radius: 50%;
-  border: 2px solid var(--af-v2-accent-rule);
+.seerr-demo-band-year {
+  font-variant-numeric: tabular-nums;
+  color: var(--af-fg-secondary);
 }
-.seerr-demo-band::after {
-  width: 96px;
-  height: 14px;
-  left: 16px;
-  bottom: 14px;
-  border-radius: 4px;
-  background-color: var(--af-v2-accent-rule);
-  opacity: 0.28;
+.seerr-demo-band[data-hue="sky"] {
+  background-color: var(--af-v2-sky-soft);
+  color: var(--af-v2-sky-rule);
 }
-.seerr-demo-band[data-hue="sky"] { background-color: var(--af-v2-sky-soft); }
-.seerr-demo-band[data-hue="sky"]::before { border-color: var(--af-v2-sky-rule); }
-.seerr-demo-band[data-hue="sky"]::after { background-color: var(--af-v2-sky-rule); }
-.seerr-demo-band[data-hue="ok"] { background-color: var(--af-v2-ok-tint); }
-.seerr-demo-band[data-hue="ok"]::before { border-color: var(--af-v2-ok-rule); }
-.seerr-demo-band[data-hue="ok"]::after { background-color: var(--af-v2-ok-rule); }
-.seerr-demo-band[data-hue="warn"] { background-color: var(--af-v2-warn-soft); }
-.seerr-demo-band[data-hue="warn"]::before { border-color: var(--af-v2-warn-rule); }
-.seerr-demo-band[data-hue="warn"]::after { background-color: var(--af-v2-warn-rule); }
-.seerr-demo-band[data-hue="bad"] { background-color: var(--af-v2-bad-soft); }
-.seerr-demo-band[data-hue="bad"]::before { border-color: var(--af-v2-bad-rule); }
-.seerr-demo-band[data-hue="bad"]::after { background-color: var(--af-v2-bad-rule); }
+.seerr-demo-band[data-hue="ok"] {
+  background-color: var(--af-v2-ok-tint);
+  color: var(--af-v2-ok-fg);
+}
+.seerr-demo-band[data-hue="warn"] {
+  background-color: var(--af-v2-warn-soft);
+  color: var(--af-v2-warn-rule);
+}
+.seerr-demo-band[data-hue="bad"] {
+  background-color: var(--af-v2-bad-soft);
+  color: var(--af-v2-bad-rule);
+}
 
 .seerr-demo-body {
   display: grid;
@@ -399,6 +420,26 @@ html[data-fold="dual"] .seerr-demo-grid {
   border-radius: var(--af-radius-md);
 }
 
+html[data-text-size="large"] body { font-size: 16px; }
+html[data-text-size="large"] .seerr-demo-sub { font-size: 15px; }
+html[data-text-size="large"] .seerr-demo-head h2 { font-size: 17px; }
+html[data-text-size="large"] .seerr-demo-card-title { font-size: 17px; }
+html[data-text-size="large"] .seerr-demo-card-overview { font-size: 16px; }
+html[data-text-size="large"] .seerr-demo-card-meta,
+html[data-text-size="large"] .seerr-demo-band,
+html[data-text-size="large"] .seerr-demo-seg-btn,
+html[data-text-size="large"] .seerr-demo-btn,
+html[data-text-size="large"] .seerr-demo-search input { font-size: 14px; }
+html[data-text-size="large"] .seerr-demo-btn,
+html[data-text-size="large"] .seerr-demo-seg-btn,
+html[data-text-size="large"] .seerr-demo-search input { min-height: 44px; }
+
+@media (max-width: 599px) {
+  .seerr-demo-wrap {
+    padding-top: max(12px, env(safe-area-inset-top));
+    gap: 14px;
+  }
+}
 @media (pointer: coarse) {
   .seerr-demo-btn,
   .seerr-demo-seg-btn,
@@ -438,7 +479,15 @@ const DEMO_SEERR_JS: &str = r##"(function () {
     }
   }
 
-  // Mirror McHub's theme & fold posture live when embedded; fall back to ?theme= standalone.
+  function applyTextSize(sz) {
+    if (sz === "large") {
+      root.setAttribute("data-text-size", "large");
+    } else {
+      root.removeAttribute("data-text-size");
+    }
+  }
+
+  // Mirror McHub's theme, fold posture & text size live when embedded; fall back to query params standalone.
   var parentRoot = null;
   try {
     if (window.parent && window.parent !== window) {
@@ -449,9 +498,11 @@ const DEMO_SEERR_JS: &str = r##"(function () {
   }
 
   if (parentRoot) {
+    root.setAttribute("data-embedded", "true");
     try {
       applyTheme(parentRoot.getAttribute("data-theme"));
       applyFold(parentRoot.getAttribute("data-fold"));
+      applyTextSize(parentRoot.getAttribute("data-text-size"));
     } catch (_) {}
   } else {
     var match = /[?&]theme=(light|dark)(?:&|$)/.exec(window.location.search);
@@ -462,6 +513,8 @@ const DEMO_SEERR_JS: &str = r##"(function () {
     } else {
       applyTheme("dark");
     }
+    var szMatch = /[?&]text_size=(large|normal)(?:&|$)/.exec(window.location.search);
+    if (szMatch) applyTextSize(szMatch[1]);
   }
 
   var observer = null;
@@ -471,9 +524,10 @@ const DEMO_SEERR_JS: &str = r##"(function () {
         try {
           applyTheme(parentRoot.getAttribute("data-theme"));
           applyFold(parentRoot.getAttribute("data-fold"));
+          applyTextSize(parentRoot.getAttribute("data-text-size"));
         } catch (_) {}
       });
-      observer.observe(parentRoot, { attributes: true, attributeFilter: ["data-theme", "data-fold"] });
+      observer.observe(parentRoot, { attributes: true, attributeFilter: ["data-theme", "data-fold", "data-text-size"] });
     } catch (_) {
       observer = null;
     }
@@ -488,13 +542,24 @@ const DEMO_SEERR_JS: &str = r##"(function () {
   function init() {
     var filter = "all";
     var input = document.getElementById("seerr-demo-q");
+    var heading = document.getElementById("seerr-demo-trending");
     var empty = document.getElementById("seerr-demo-empty");
+    var reqTab = document.querySelector('[data-filter="requested"]');
     var cards = Array.prototype.slice.call(document.querySelectorAll("[data-demo-card]"));
     var segs = Array.prototype.slice.call(document.querySelectorAll("[data-filter]"));
 
     function isRequested(card) {
       var btn = card.querySelector("[data-demo-request]");
       return !!btn && btn.getAttribute("aria-pressed") === "true";
+    }
+
+    function updateRequestedCount() {
+      if (!reqTab) return;
+      var count = 0;
+      cards.forEach(function (card) {
+        if (isRequested(card)) count += 1;
+      });
+      reqTab.textContent = count > 0 ? "Requested (" + count + ")" : "Requested";
     }
 
     function applyFilter() {
@@ -508,7 +573,27 @@ const DEMO_SEERR_JS: &str = r##"(function () {
         card.hidden = !visible;
         if (visible) shown += 1;
       });
-      if (empty) empty.hidden = shown !== 0;
+      if (heading) {
+        if (q !== "") {
+          heading.textContent = "Search results";
+        } else if (filter === "requested") {
+          heading.textContent = "Your requests";
+        } else if (filter === "movie") {
+          heading.textContent = "Movies";
+        } else if (filter === "series") {
+          heading.textContent = "TV shows";
+        } else {
+          heading.textContent = "Trending now";
+        }
+      }
+      if (empty) {
+        if (filter === "requested" && q === "") {
+          empty.textContent = "You haven't requested any titles yet. Select Request on any movie or show to add it here.";
+        } else {
+          empty.textContent = "No titles match. Try another search or filter.";
+        }
+        empty.hidden = shown !== 0;
+      }
     }
 
     document.addEventListener("click", function (ev) {
@@ -518,7 +603,8 @@ const DEMO_SEERR_JS: &str = r##"(function () {
       if (btn) {
         var next = btn.getAttribute("aria-pressed") !== "true";
         btn.setAttribute("aria-pressed", next ? "true" : "false");
-        btn.textContent = next ? "Requested" : "Request";
+        btn.textContent = next ? "\u2713 Requested" : "Request";
+        updateRequestedCount();
         // Keep focus stable: only re-filter outside the Requested view.
         if (filter !== "requested") applyFilter();
         return;
@@ -534,6 +620,7 @@ const DEMO_SEERR_JS: &str = r##"(function () {
     });
 
     if (input) input.addEventListener("input", applyFilter);
+    updateRequestedCount();
     applyFilter();
   }
 
@@ -1177,7 +1264,7 @@ fn serve_demo_seerr(auth: &AuthUser, clean_path: &str) -> Response {
   <header class="seerr-demo-banner">
     <div class="seerr-demo-brand">
       <h1 class="seerr-demo-title">Request preview</h1>
-      <p class="seerr-demo-sub">Try requesting movies and shows. This is a preview, so nothing is sent.</p>
+      <p class="seerr-demo-sub">Preview mode &mdash; sample catalog; requests aren't sent.</p>
     </div>
     <div class="seerr-demo-user">
       <span class="seerr-demo-dot" aria-hidden="true"></span>
@@ -1191,6 +1278,7 @@ fn serve_demo_seerr(auth: &AuthUser, clean_path: &str) -> Response {
       <div class="seerr-demo-toolbar">
         <label class="seerr-demo-search">
           <span class="seerr-sr">Search titles</span>
+          <svg class="seerr-demo-search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
           <input id="seerr-demo-q" type="search" placeholder="Search titles" autocomplete="off" spellcheck="false">
         </label>
         <div class="seerr-demo-seg" role="group" aria-label="Filter titles">
@@ -1203,10 +1291,13 @@ fn serve_demo_seerr(auth: &AuthUser, clean_path: &str) -> Response {
     </div>
     <div class="seerr-demo-grid">
       <article class="seerr-demo-card" data-demo-card data-kind="series" data-search="severance">
-        <div class="seerr-demo-band" data-hue="accent" aria-hidden="true"></div>
+        <div class="seerr-demo-band" data-hue="accent">
+          <span class="seerr-demo-band-kind"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="20" height="15" x="2" y="7" rx="2" ry="2"/><polyline points="17 2 12 7 7 2"/></svg>Series</span>
+          <span class="seerr-demo-band-year">2022 &middot; TV-MA</span>
+        </div>
         <div class="seerr-demo-body">
           <h3 class="seerr-demo-card-title">Severance</h3>
-          <p class="seerr-demo-card-meta">2022 &middot; Series &middot; TV-MA</p>
+          <p class="seerr-demo-card-meta">Sci-Fi &middot; Drama</p>
           <p class="seerr-demo-card-overview">Office workers split their memories between work and home, until the line starts to blur.</p>
         </div>
         <div class="seerr-demo-card-foot">
@@ -1214,10 +1305,13 @@ fn serve_demo_seerr(auth: &AuthUser, clean_path: &str) -> Response {
         </div>
       </article>
       <article class="seerr-demo-card" data-demo-card data-kind="movie" data-search="dune: part two dune part two">
-        <div class="seerr-demo-band" data-hue="warn" aria-hidden="true"></div>
+        <div class="seerr-demo-band" data-hue="warn">
+          <span class="seerr-demo-band-kind"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M7 3v18"/><path d="M3 7.5h4"/><path d="M3 12h18"/><path d="M3 16.5h4"/><path d="M17 3v18"/><path d="M17 7.5h4"/><path d="M17 16.5h4"/></svg>Movie</span>
+          <span class="seerr-demo-band-year">2024 &middot; PG-13</span>
+        </div>
         <div class="seerr-demo-body">
           <h3 class="seerr-demo-card-title">Dune: Part Two</h3>
-          <p class="seerr-demo-card-meta">2024 &middot; Movie &middot; PG-13</p>
+          <p class="seerr-demo-card-meta">Sci-Fi &middot; Adventure</p>
           <p class="seerr-demo-card-overview">Paul Atreides joins the Fremen and faces a choice between love and the fate of the known universe.</p>
         </div>
         <div class="seerr-demo-card-foot">
@@ -1225,10 +1319,13 @@ fn serve_demo_seerr(auth: &AuthUser, clean_path: &str) -> Response {
         </div>
       </article>
       <article class="seerr-demo-card" data-demo-card data-kind="series" data-search="the bear">
-        <div class="seerr-demo-band" data-hue="bad" aria-hidden="true"></div>
+        <div class="seerr-demo-band" data-hue="bad">
+          <span class="seerr-demo-band-kind"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="20" height="15" x="2" y="7" rx="2" ry="2"/><polyline points="17 2 12 7 7 2"/></svg>Series</span>
+          <span class="seerr-demo-band-year">2022 &middot; TV-MA</span>
+        </div>
         <div class="seerr-demo-body">
           <h3 class="seerr-demo-card-title">The Bear</h3>
-          <p class="seerr-demo-card-meta">2022 &middot; Series &middot; TV-MA</p>
+          <p class="seerr-demo-card-meta">Drama &middot; Comedy</p>
           <p class="seerr-demo-card-overview">A fine-dining chef comes home to run his family's struggling Chicago sandwich shop.</p>
         </div>
         <div class="seerr-demo-card-foot">
@@ -1236,10 +1333,13 @@ fn serve_demo_seerr(auth: &AuthUser, clean_path: &str) -> Response {
         </div>
       </article>
       <article class="seerr-demo-card" data-demo-card data-kind="movie" data-search="arrival">
-        <div class="seerr-demo-band" data-hue="sky" aria-hidden="true"></div>
+        <div class="seerr-demo-band" data-hue="sky">
+          <span class="seerr-demo-band-kind"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M7 3v18"/><path d="M3 7.5h4"/><path d="M3 12h18"/><path d="M3 16.5h4"/><path d="M17 3v18"/><path d="M17 7.5h4"/><path d="M17 16.5h4"/></svg>Movie</span>
+          <span class="seerr-demo-band-year">2016 &middot; PG-13</span>
+        </div>
         <div class="seerr-demo-body">
           <h3 class="seerr-demo-card-title">Arrival</h3>
-          <p class="seerr-demo-card-meta">2016 &middot; Movie &middot; PG-13</p>
+          <p class="seerr-demo-card-meta">Sci-Fi &middot; Mystery</p>
           <p class="seerr-demo-card-overview">A linguist races to understand visitors whose language reshapes how she sees time.</p>
         </div>
         <div class="seerr-demo-card-foot">
@@ -1247,10 +1347,13 @@ fn serve_demo_seerr(auth: &AuthUser, clean_path: &str) -> Response {
         </div>
       </article>
       <article class="seerr-demo-card" data-demo-card data-kind="series" data-search="shōgun shogun">
-        <div class="seerr-demo-band" data-hue="ok" aria-hidden="true"></div>
+        <div class="seerr-demo-band" data-hue="ok">
+          <span class="seerr-demo-band-kind"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="20" height="15" x="2" y="7" rx="2" ry="2"/><polyline points="17 2 12 7 7 2"/></svg>Series</span>
+          <span class="seerr-demo-band-year">2024 &middot; TV-MA</span>
+        </div>
         <div class="seerr-demo-body">
           <h3 class="seerr-demo-card-title">Shōgun</h3>
-          <p class="seerr-demo-card-meta">2024 &middot; Series &middot; TV-MA</p>
+          <p class="seerr-demo-card-meta">Historical &middot; Drama</p>
           <p class="seerr-demo-card-overview">A shipwrecked English navigator is drawn into a power struggle in feudal Japan.</p>
         </div>
         <div class="seerr-demo-card-foot">
@@ -1258,10 +1361,13 @@ fn serve_demo_seerr(auth: &AuthUser, clean_path: &str) -> Response {
         </div>
       </article>
       <article class="seerr-demo-card" data-demo-card data-kind="movie" data-search="past lives">
-        <div class="seerr-demo-band" data-hue="accent" aria-hidden="true"></div>
+        <div class="seerr-demo-band" data-hue="accent">
+          <span class="seerr-demo-band-kind"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M7 3v18"/><path d="M3 7.5h4"/><path d="M3 12h18"/><path d="M3 16.5h4"/><path d="M17 3v18"/><path d="M17 7.5h4"/><path d="M17 16.5h4"/></svg>Movie</span>
+          <span class="seerr-demo-band-year">2023 &middot; PG-13</span>
+        </div>
         <div class="seerr-demo-body">
           <h3 class="seerr-demo-card-title">Past Lives</h3>
-          <p class="seerr-demo-card-meta">2023 &middot; Movie &middot; PG-13</p>
+          <p class="seerr-demo-card-meta">Drama &middot; Romance</p>
           <p class="seerr-demo-card-overview">Two childhood friends reconnect across decades and continents for a few fateful days.</p>
         </div>
         <div class="seerr-demo-card-foot">
