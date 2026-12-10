@@ -302,6 +302,19 @@ impl ChatHub {
         }
     }
 
+    pub fn disconnect_all_user_sessions(&self, user_id: &str) {
+        let closers: Vec<watch::Sender<bool>> = {
+            let guard = self.user_conns.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .get(user_id)
+                .map(|conns| conns.values().map(|entry| entry.close_tx.clone()).collect())
+                .unwrap_or_default()
+        };
+        for tx in closers {
+            let _ = tx.send(true);
+        }
+    }
+
     fn register_user_channel(
         &self,
         user_id: &str,

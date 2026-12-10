@@ -4,13 +4,15 @@ use std::sync::Arc;
 
 use axum::{
     extract::{ConnectInfo, Path, Query, State},
-    http::{header, HeaderMap, StatusCode},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
 use base64::Engine as _;
 use mchub_models::{
-    NotificationKind, NotificationReadResponse, NotificationsResponse, WsServerEvent,
+    NotificationKind, NotificationPrefsResponse, NotificationReadResponse, NotificationsResponse,
+    UpdateNotificationPrefsRequest, WsServerEvent,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -59,6 +61,20 @@ pub fn notify_user(
     link_path: &str,
     actor_id: Option<&str>,
 ) {
+    match state.db.is_notification_kind_enabled(user_id, kind) {
+        Ok(false) => return,
+        Ok(true) => {}
+        Err(err) => {
+            warn!(
+                error = %err,
+                user_id = %user_id,
+                kind = %kind.as_str(),
+                "Failed to read notification preference; skipping notification"
+            );
+            return;
+        }
+    }
+
     let clean_title = truncate_str(title.trim(), 160);
     let clean_body = truncate_str(body.trim(), 280);
     match state.db.create_notification(
@@ -83,8 +99,71 @@ pub fn notify_user(
 pub fn api_router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/", get(list_notifications))
+        .route(
+            "/prefs",
+            get(get_notification_prefs).put(update_notification_prefs),
+        )
         .route("/read-all", post(mark_all_read))
         .route("/:id/read", post(mark_one_read))
+}
+
+async fn get_notification_prefs(
+    State(state): State<Arc<AppState>>,
+    mut auth: AuthUser,
+) -> ApiResult<Response> {
+    crate::jellyfin::revalidate_session(&state, &mut auth, false).await?;
+
+    let db = state.db.clone();
+    let user_id = auth.session.user.id.clone();
+    let (prefs, updated_at) =
+        tokio::task::spawn_blocking(move || db.get_notification_prefs(&user_id))
+            .await
+            .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
+
+    let mut resp = (
+        StatusCode::OK,
+        Json(NotificationPrefsResponse { prefs, updated_at }),
+    )
+        .into_response();
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(resp)
+}
+
+async fn update_notification_prefs(
+    State(state): State<Arc<AppState>>,
+    mut auth: AuthUser,
+    headers: HeaderMap,
+    remote: Option<ConnectInfo<SocketAddr>>,
+    Json(req): Json<UpdateNotificationPrefsRequest>,
+) -> ApiResult<Response> {
+    let peer = remote.map(|c| c.0);
+    auth::verify_csrf_origin_for_peer(&state.config, &headers, peer)?;
+    crate::jellyfin::revalidate_session(&state, &mut auth, false).await?;
+
+    let db = state.db.clone();
+    let user_id = auth.session.user.id.clone();
+    let (prefs, updated_at) =
+        tokio::task::spawn_blocking(move || db.update_notification_prefs(&user_id, &req))
+            .await
+            .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
+
+    state.chat.send_to_user(
+        &auth.session.user.id,
+        WsServerEvent::NotificationPrefsUpdated { prefs },
+    );
+
+    let mut resp = (
+        StatusCode::OK,
+        Json(NotificationPrefsResponse {
+            prefs,
+            updated_at: Some(updated_at),
+        }),
+    )
+        .into_response();
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(resp)
 }
 
 async fn list_notifications(

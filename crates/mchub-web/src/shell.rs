@@ -575,6 +575,9 @@ fn connect_ws(state: Rc<RefCell<WsManagerState>>, ctx: AppContext, gen: u64, att
                 });
                 ctx.unread_notifications.set(*unread_count);
             }
+            WsServerEvent::NotificationPrefsUpdated { prefs } => {
+                ctx.notification_prefs.set(*prefs);
+            }
             WsServerEvent::MessageCreated { message } => {
                 if message.parent_id.is_none() {
                     let is_self = ctx
@@ -741,6 +744,8 @@ fn AuthenticatedShell() -> impl IntoView {
     let ws_state = StoredValue::new_local(Rc::new(RefCell::new(WsManagerState::new())));
     let ops_drawer_open = RwSignal::new(false);
     let sessions_modal_open = RwSignal::new(false);
+    let notif_settings_open = RwSignal::new(false);
+    let your_data_open = RwSignal::new(false);
     let devices_open = RwSignal::new(false);
     let account_open = RwSignal::new(false);
     let signout_confirm = RwSignal::new(false);
@@ -1751,6 +1756,34 @@ fn AuthenticatedShell() -> impl IntoView {
                                                     <span>"Signed-in sessions"</span>
                                                 </button>
 
+                                                <button
+                                                    id="account-notif-settings-btn"
+                                                    type="button"
+                                                    class="mh-menu-item"
+                                                    role="menuitem"
+                                                    on:click=move |_| {
+                                                        account_open.set(false);
+                                                        notif_settings_open.set(true);
+                                                    }
+                                                >
+                                                    <Icon name=IconName::BellRing class="af-icon--sm" />
+                                                    <span>"Notification settings"</span>
+                                                </button>
+
+                                                <button
+                                                    id="account-your-data-btn"
+                                                    type="button"
+                                                    class="mh-menu-item"
+                                                    role="menuitem"
+                                                    on:click=move |_| {
+                                                        account_open.set(false);
+                                                        your_data_open.set(true);
+                                                    }
+                                                >
+                                                    <Icon name=IconName::Database class="af-icon--sm" />
+                                                    <span>"Your data"</span>
+                                                </button>
+
                                                 <div class="mh-menu-divider" role="separator"></div>
 
                                                 <button
@@ -1963,6 +1996,8 @@ fn AuthenticatedShell() -> impl IntoView {
             <modals::QuickConnectModal />
             <modals::AnnouncementModal />
             <crate::sessions::SessionsModal open=sessions_modal_open />
+            <crate::account::NotificationSettingsModal open=notif_settings_open />
+            <crate::account::YourDataModal open=your_data_open />
             {move || {
                 is_admin_memo
                     .get()

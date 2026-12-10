@@ -37,6 +37,10 @@ async fn main() -> anyhow::Result<()> {
         prune_interval.tick().await;
         let mut alert_retry_interval = tokio::time::interval(Duration::from_secs(30));
         alert_retry_interval.tick().await;
+        let mut retention_interval = tokio::time::interval_at(
+            tokio::time::Instant::now() + Duration::from_secs(60),
+            Duration::from_secs(24 * 60 * 60),
+        );
         loop {
             tokio::select! {
                 _ = prune_interval.tick() => {
@@ -55,6 +59,29 @@ async fn main() -> anyhow::Result<()> {
                             Ok(n) if n > 0 => tracing::debug!(pruned = n, "Pruned expired mutes"),
                             Ok(_) => {}
                             Err(err) => tracing::warn!(error = %err, "Failed to prune expired mutes"),
+                        }
+                    }
+                }
+                _ = retention_interval.tick() => {
+                    let db = pruner_state.db.clone();
+                    let policy = mchub_server::db::RetentionPolicy::from_config(&pruner_state.config);
+                    match tokio::task::spawn_blocking(move || db.prune_retention(&policy)).await {
+                        Ok(Ok(summary)) => {
+                            tracing::info!(
+                                read_notifications = summary.read_notifications,
+                                unread_notifications = summary.unread_notifications,
+                                audit_entries = summary.audit_entries,
+                                drafts = summary.drafts,
+                                devices = summary.devices,
+                                total = summary.total(),
+                                "Daily retention pass complete"
+                            );
+                        }
+                        Ok(Err(err)) => {
+                            tracing::warn!(error = %err, "Daily retention pass failed");
+                        }
+                        Err(err) => {
+                            tracing::warn!(error = %err, "Daily retention task panicked");
                         }
                     }
                 }

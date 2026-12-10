@@ -889,6 +889,14 @@ pub enum NotificationKind {
 }
 
 impl NotificationKind {
+    pub const ALL: [NotificationKind; 5] = [
+        NotificationKind::Mention,
+        NotificationKind::ThreadReply,
+        NotificationKind::IssueStatus,
+        NotificationKind::IssueComment,
+        NotificationKind::SeerrAvailable,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             NotificationKind::IssueStatus => "issue_status",
@@ -943,6 +951,197 @@ pub struct NotificationsResponse {
 pub struct NotificationReadResponse {
     pub ok: bool,
     pub unread_count: i64,
+}
+
+fn default_notif_pref_enabled() -> bool {
+    true
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NotificationPrefs {
+    #[serde(default = "default_notif_pref_enabled")]
+    pub mention: bool,
+    #[serde(default = "default_notif_pref_enabled")]
+    pub thread_reply: bool,
+    #[serde(default = "default_notif_pref_enabled")]
+    pub issue_status: bool,
+    #[serde(default = "default_notif_pref_enabled")]
+    pub issue_comment: bool,
+    #[serde(default = "default_notif_pref_enabled")]
+    pub seerr_available: bool,
+}
+
+impl Default for NotificationPrefs {
+    fn default() -> Self {
+        Self {
+            mention: true,
+            thread_reply: true,
+            issue_status: true,
+            issue_comment: true,
+            seerr_available: true,
+        }
+    }
+}
+
+impl NotificationPrefs {
+    pub fn is_enabled(&self, kind: NotificationKind) -> bool {
+        match kind {
+            NotificationKind::Mention => self.mention,
+            NotificationKind::ThreadReply => self.thread_reply,
+            NotificationKind::IssueStatus => self.issue_status,
+            NotificationKind::IssueComment => self.issue_comment,
+            NotificationKind::SeerrAvailable => self.seerr_available,
+        }
+    }
+
+    pub fn set_kind(&mut self, kind: NotificationKind, enabled: bool) {
+        match kind {
+            NotificationKind::Mention => self.mention = enabled,
+            NotificationKind::ThreadReply => self.thread_reply = enabled,
+            NotificationKind::IssueStatus => self.issue_status = enabled,
+            NotificationKind::IssueComment => self.issue_comment = enabled,
+            NotificationKind::SeerrAvailable => self.seerr_available = enabled,
+        }
+    }
+
+    pub fn entries(&self) -> [(NotificationKind, bool); 5] {
+        [
+            (NotificationKind::Mention, self.mention),
+            (NotificationKind::ThreadReply, self.thread_reply),
+            (NotificationKind::IssueStatus, self.issue_status),
+            (NotificationKind::IssueComment, self.issue_comment),
+            (NotificationKind::SeerrAvailable, self.seerr_available),
+        ]
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NotificationPrefsResponse {
+    pub prefs: NotificationPrefs,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpdateNotificationPrefsRequest {
+    #[serde(default)]
+    pub mention: Option<bool>,
+    #[serde(default)]
+    pub thread_reply: Option<bool>,
+    #[serde(default)]
+    pub issue_status: Option<bool>,
+    #[serde(default)]
+    pub issue_comment: Option<bool>,
+    #[serde(default)]
+    pub seerr_available: Option<bool>,
+}
+
+impl UpdateNotificationPrefsRequest {
+    pub fn from_prefs(prefs: NotificationPrefs) -> Self {
+        Self {
+            mention: Some(prefs.mention),
+            thread_reply: Some(prefs.thread_reply),
+            issue_status: Some(prefs.issue_status),
+            issue_comment: Some(prefs.issue_comment),
+            seerr_available: Some(prefs.seerr_available),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AccountExportProfile {
+    pub id: String,
+    pub username: String,
+    pub display_name: String,
+    pub is_admin: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AccountExportChatMessage {
+    pub id: String,
+    pub channel_slug: String,
+    pub parent_id: Option<String>,
+    pub thread_title: Option<String>,
+    pub body: String,
+    pub media_ref: Option<MediaRef>,
+    pub pinned: bool,
+    pub created_at: String,
+    pub edited_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AccountExportReaction {
+    pub message_id: String,
+    pub reaction: String,
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AccountExportIssue {
+    pub id: String,
+    pub platform: Platform,
+    pub platform_details: Option<String>,
+    pub media_kind: MediaKind,
+    pub media_item_id: Option<String>,
+    pub media_title: String,
+    pub media_detail: Option<String>,
+    pub symptom: Option<String>,
+    pub summary: String,
+    pub description: String,
+    pub severity: IssueSeverity,
+    pub status: IssueStatus,
+    pub admin_note: Option<String>,
+    pub resolved_by: Option<String>,
+    pub merged_into_id: Option<String>,
+    pub has_screenshot: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AccountExportIssueComment {
+    pub id: String,
+    pub issue_id: String,
+    pub body: String,
+    pub is_status_note: bool,
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AccountExportIssueVote {
+    pub issue_id: String,
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AccountExport {
+    pub schema_version: u32,
+    pub exported_at: String,
+    pub profile: AccountExportProfile,
+    pub sessions: Vec<AuthSessionInfo>,
+    pub devices: Vec<ConnectedDevice>,
+    pub workspace_state: UserWorkspaceState,
+    pub drafts: Vec<SyncedDraft>,
+    pub chat_messages: Vec<AccountExportChatMessage>,
+    pub chat_reactions: Vec<AccountExportReaction>,
+    pub reported_issues: Vec<AccountExportIssue>,
+    pub issue_comments: Vec<AccountExportIssueComment>,
+    pub issue_votes: Vec<AccountExportIssueVote>,
+    pub notifications: Vec<NotificationItem>,
+    pub notification_prefs: NotificationPrefs,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeleteAccountDataRequest {
+    pub confirm_username: String,
+    pub password: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeleteAccountDataResponse {
+    pub ok: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -1057,6 +1256,9 @@ pub enum WsServerEvent {
     },
     DevicesUpdated {
         devices: Vec<ConnectedDevice>,
+    },
+    NotificationPrefsUpdated {
+        prefs: NotificationPrefs,
     },
 }
 
@@ -2947,6 +3149,15 @@ mod tests {
             },
             WsServerEvent::DevicesUpdated {
                 devices: snapshot.devices,
+            },
+            WsServerEvent::NotificationPrefsUpdated {
+                prefs: NotificationPrefs {
+                    mention: true,
+                    thread_reply: false,
+                    issue_status: true,
+                    issue_comment: false,
+                    seerr_available: true,
+                },
             },
         ];
 
