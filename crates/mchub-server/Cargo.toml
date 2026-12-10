@@ -43,4 +43,4 @@ rustls.workspace = true
 
 [dev-dependencies]
 tempfile = "3.14"
-tokio-tungstenite = "0.24"
+tokio-tungstenite = "0.30"

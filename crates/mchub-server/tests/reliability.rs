@@ -777,7 +777,7 @@ async fn ws_per_user_routing_lag_resync_close_4000_and_seerr_per_session_isolati
                 match frame {
                     Some(Ok(WsMsg::Close(Some(cf)))) => {
                         assert_eq!(cf.code, CloseCode::Library(4000));
-                        assert_eq!(cf.reason.as_ref(), "resync");
+                        assert_eq!(cf.reason, "resync");
                         break;
                     }
                     Some(Ok(WsMsg::Text(_))) | Some(Ok(WsMsg::Ping(_))) | Some(Ok(WsMsg::Pong(_))) => continue,

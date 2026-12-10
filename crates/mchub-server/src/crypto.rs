@@ -3,8 +3,8 @@ use aes_gcm::{Aes256Gcm, Key, Nonce};
 use anyhow::{anyhow, bail, Context};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use rand::rngs::OsRng;
-use rand::RngCore;
+use rand::rngs::SysRng;
+use rand::TryRng;
 use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -59,7 +59,9 @@ impl Crypto {
 
     pub fn encrypt_str(&self, plaintext: &str) -> anyhow::Result<Vec<u8>> {
         let mut nonce_bytes = [0u8; NONCE_LEN];
-        OsRng.fill_bytes(&mut nonce_bytes);
+        SysRng
+            .try_fill_bytes(&mut nonce_bytes)
+            .map_err(|e| anyhow!("OS CSPRNG failed to generate AES-GCM nonce: {e}"))?;
         let nonce = Nonce::from_slice(&nonce_bytes);
 
         let ciphertext = self
@@ -106,7 +108,9 @@ impl Crypto {
 
     pub fn generate_session_token() -> String {
         let mut bytes = [0u8; 32];
-        OsRng.fill_bytes(&mut bytes);
+        SysRng
+            .try_fill_bytes(&mut bytes)
+            .expect("OS CSPRNG failed to generate session token");
         URL_SAFE_NO_PAD.encode(bytes)
     }
 
@@ -234,7 +238,9 @@ fn load_or_create_master_key(key_path: &Path) -> anyhow::Result<[u8; 32]> {
     }
 
     let mut key = [0u8; 32];
-    OsRng.fill_bytes(&mut key);
+    SysRng
+        .try_fill_bytes(&mut key)
+        .map_err(|e| anyhow!("OS CSPRNG failed to generate master key: {e}"))?;
     let encoded = format!("{}\n", hex::encode(key));
 
     let parent = key_path
@@ -404,5 +410,67 @@ mod tests {
         let _crypto = Crypto::from_config(tmp.path(), None).expect("load existing key");
         let mode = fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn sha256_token_and_session_public_id_known_answers() {
+        let token_hash = Crypto::hash_token("mchub-kat-session-token-v014");
+        assert_eq!(
+            token_hash,
+            "7efc2a721f184eb9ad5e081a56d9aa81af66b3dd3213af4671207244b5a7e0b9"
+        );
+        assert_eq!(
+            Crypto::hash_token(""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            Crypto::session_public_id(&token_hash),
+            "98e0e26218ae7e2f4c16d1829d0f8127"
+        );
+        assert_eq!(
+            Crypto::session_public_id(
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            ),
+            "ef6f77c2649bcdcf6a091fa4d2c0237b"
+        );
+    }
+
+    #[test]
+    fn legacy_kdf_hmac_and_hkdf_known_answers() {
+        let pass = "my-existing-long-passphrase-from-v0-1-deployment";
+        let (primary_key, legacy_key) = derive_keys_from_secret(pass).unwrap();
+        let legacy_key = legacy_key.expect("passphrase derives legacy SHA-256 fallback key");
+
+        assert_eq!(
+            hex::encode(primary_key),
+            "e6c90aedea1f7215bb0ed96bd0d0e9cfe62e0ac8e58771cc718340774211c9b2"
+        );
+        assert_eq!(
+            hex::encode(legacy_key),
+            "b93ef15870bdc1780f961ed092b92a9a51d4e491913f9233466d5441b2f3d249"
+        );
+        assert_eq!(
+            hex::encode(derive_legacy_sha256_key(pass)),
+            "b93ef15870bdc1780f961ed092b92a9a51d4e491913f9233466d5441b2f3d249"
+        );
+        assert_eq!(
+            hex::encode(hmac_sha256(
+                b"mchub-kat-hmac-key",
+                b"mchub-kat-hmac-message"
+            )),
+            "6cbdf81cca7d2e676180cec9159eaec34db1e6093100eb530600564d769613be"
+        );
+        assert_eq!(
+            hex::encode(hmac_sha256(&[0x42u8; 80], b"mchub-kat-long-key-message")),
+            "1ceb78c84c66ea68eb602428205650e07da07db395d570d0f6c5839f6d8bb3a2"
+        );
+        assert_eq!(
+            hex::encode(hkdf_sha256_32(HKDF_SALT_V2, pass.as_bytes(), HKDF_INFO_V2)),
+            "e6c90aedea1f7215bb0ed96bd0d0e9cfe62e0ac8e58771cc718340774211c9b2"
+        );
+        assert_eq!(
+            hex::encode(hkdf_sha256_32(b"", b"empty-salt-ikm", b"empty-salt-info")),
+            "60622bcd255413b9e602ed945f07c5992e567a619596c692a82c184b99915e7a"
+        );
     }
 }
