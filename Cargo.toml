@@ -27,7 +27,7 @@ futures = "0.3"
 tokio = { version = "1.43", features = ["full"] }
 axum = { version = "0.7", features = ["ws", "macros"] }
 tower = { version = "0.5", features = ["util"] }
-tower-http = { version = "0.6", features = ["fs", "limit", "trace", "set-header"] }
+tower-http = { version = "0.6", features = ["fs", "limit", "trace", "set-header", "compression-gzip", "compression-br"] }
 rusqlite = { version = "0.41.1", features = ["bundled", "chrono", "fallible_uint"] }
 r2d2 = "0.8"
 r2d2_sqlite = "0.36"

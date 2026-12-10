@@ -481,6 +481,8 @@ pub struct ChannelMessagesResponse {
     pub pinned: Vec<ChatMessage>,
     pub has_more: bool,
     #[serde(default)]
+    pub next_before: Option<String>,
+    #[serde(default)]
     pub last_read_message_id: Option<String>,
     #[serde(default)]
     pub last_read_at: Option<String>,
@@ -490,6 +492,8 @@ pub struct ChannelMessagesResponse {
 pub struct ThreadResponse {
     pub root: ChatMessage,
     pub replies: Vec<ChatMessage>,
+    #[serde(default)]
+    pub has_more: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

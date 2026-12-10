@@ -225,6 +225,7 @@ fn publish_batch(state: &AppState, channel_slug: &str, payload: BatchPayload) {
     ) {
         Ok(msg) => {
             info!(channel = channel_slug, msg_id = %msg.id, "Posted batched Just Added update");
+            state.media_home_cache.invalidate_all();
             state
                 .chat
                 .broadcast(WsServerEvent::MessageCreated { message: msg });

@@ -31,6 +31,7 @@ use axum::{Json, Router};
 use mchub_models::PublicConfig;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use tower_http::compression::CompressionLayer;
 
 const HUB_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 const SEERR_PROXY_MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
@@ -40,6 +41,7 @@ const STRICT_CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eva
 pub fn build_router(state: Arc<AppState>) -> Router {
     let hub_api = Router::new()
         .route("/health", get(health_handler))
+        .route("/ready", get(ready_handler))
         .route("/config", get(config_handler))
         .merge(auth::router())
         .merge(media::router())
@@ -83,11 +85,16 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/images/*path", any(seerr::root_passthrough))
         .layer(DefaultBodyLimit::max(SEERR_PROXY_MAX_BODY_BYTES));
 
+    let static_fallback = Router::new()
+        .fallback(spa_fallback)
+        .layer(CompressionLayer::new().gzip(true).br(true))
+        .with_state(Arc::clone(&state));
+
     Router::new()
         .nest("/api/hub", hub_api)
         .merge(screenshot_routes)
         .merge(seerr_proxy)
-        .fallback(spa_fallback)
+        .fallback_service(static_fallback)
         .layer(middleware::from_fn(security_headers_middleware))
         .with_state(state)
 }
@@ -97,6 +104,59 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse
         "status": "ok",
         "demo_mode": state.config.demo_mode,
     }))
+}
+
+async fn ready_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let db = state.db.clone();
+    let db_check = tokio::task::spawn_blocking(move || db.ping())
+        .await
+        .map_err(|e| format!("blocking task failed: {e}"))
+        .and_then(|res| res.map_err(|e| format!("{e}")));
+
+    let index_path = state.config.dist_dir.join("index.html");
+    let frontend_ok = tokio::fs::metadata(&index_path)
+        .await
+        .is_ok_and(|m| m.is_file());
+
+    let mut reasons = Vec::new();
+    let db_status = match db_check {
+        Ok(()) => "ok".to_string(),
+        Err(err) => {
+            reasons.push(format!("database unavailable: {err}"));
+            format!("error: {err}")
+        }
+    };
+    let frontend_status = if frontend_ok {
+        "ok".to_string()
+    } else {
+        reasons.push("frontend bundle dist/index.html is missing".to_string());
+        "missing dist/index.html".to_string()
+    };
+
+    if reasons.is_empty() {
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "status": "ready",
+                "checks": {
+                    "database": db_status,
+                    "frontend": frontend_status,
+                }
+            })),
+        )
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "status": "not_ready",
+                "reason": reasons.join("; "),
+                "checks": {
+                    "database": db_status,
+                    "frontend": frontend_status,
+                }
+            })),
+        )
+    }
 }
 
 async fn config_handler(State(state): State<Arc<AppState>>) -> Json<PublicConfig> {
@@ -243,9 +303,16 @@ async fn try_serve_contained_file(
     let is_html = ext.as_deref() == Some("html");
     let is_sw = file_name == "sw.js";
     let is_manifest = ext.as_deref() == Some("webmanifest");
+    let is_no_cache_asset = is_html
+        || is_sw
+        || is_manifest
+        || file_name == "pwa-register.js"
+        || file_name == "seerr-bridge.js";
 
-    let cache_control = if is_html || is_sw {
+    let cache_control = if is_no_cache_asset {
         "no-cache"
+    } else if is_trunk_hashed_asset(file_name) {
+        "public, max-age=31536000, immutable"
     } else {
         "public, max-age=3600"
     };
@@ -281,4 +348,28 @@ async fn try_serve_contained_file(
     }
 
     builder.body(body).ok()
+}
+
+/// Returns true for content-hashed static bundles produced by Trunk and `finalize_dist.py`
+/// (e.g. `mchub-web-0123456789abcdef.js`, `mchub-web-0123456789abcdef_bg.wasm`,
+/// `mchub-0123456789abcdef.css`, `boot-0123456789abcdef.js`).
+fn is_trunk_hashed_asset(file_name: &str) -> bool {
+    let Some((stem, ext)) = file_name.rsplit_once('.') else {
+        return false;
+    };
+    let ext_lower = ext.to_ascii_lowercase();
+    if !matches!(ext_lower.as_str(), "js" | "wasm" | "css") {
+        return false;
+    }
+    let stem = if ext_lower == "wasm" {
+        stem.strip_suffix("_bg").unwrap_or(stem)
+    } else {
+        stem
+    };
+    let Some((prefix, hash)) = stem.rsplit_once('-') else {
+        return false;
+    };
+    !prefix.is_empty()
+        && (16..=64).contains(&hash.len())
+        && hash.bytes().all(|b| b.is_ascii_hexdigit())
 }

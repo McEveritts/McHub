@@ -60,6 +60,53 @@ pub struct IssueFilter {
     pub offset: i64,
 }
 
+pub const LATEST_SCHEMA_VERSION: i64 = 4;
+
+#[cfg(unix)]
+pub fn tighten_dir_permissions(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Err(err) = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)) {
+        tracing::warn!(
+            path = %dir.display(),
+            error = %err,
+            "Failed to restrict directory permissions to 0700"
+        );
+    }
+}
+
+#[cfg(not(unix))]
+pub fn tighten_dir_permissions(_dir: &Path) {}
+
+#[cfg(unix)]
+pub fn tighten_db_file_permissions(db_path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let base = db_path.as_os_str();
+    let mut wal = base.to_os_string();
+    wal.push("-wal");
+    let mut shm = base.to_os_string();
+    shm.push("-shm");
+    for candidate in [
+        db_path.to_path_buf(),
+        std::path::PathBuf::from(wal),
+        std::path::PathBuf::from(shm),
+    ] {
+        if candidate.exists() {
+            if let Err(err) =
+                std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o600))
+            {
+                tracing::warn!(
+                    path = %candidate.display(),
+                    error = %err,
+                    "Failed to restrict SQLite file permissions to 0600"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+pub fn tighten_db_file_permissions(_db_path: &Path) {}
+
 #[derive(Clone)]
 pub struct Db {
     pool: Pool<SqliteConnectionManager>,
@@ -72,47 +119,43 @@ SELECT
     c.description,
     c.icon,
     c.sort_order,
-    (SELECT COUNT(*) FROM chat_messages m WHERE m.channel_slug = c.slug) AS message_count,
+    COALESCE(cs.message_count, 0) AS message_count,
     (SELECT COUNT(*) FROM chat_messages r
      WHERE r.channel_slug = c.slug
        AND r.parent_id IS NULL
        AND (r.thread_title IS NOT NULL
             OR EXISTS(SELECT 1 FROM chat_messages ch WHERE ch.parent_id = r.id))) AS thread_count,
-    (SELECT MAX(m.created_at) FROM chat_messages m WHERE m.channel_slug = c.slug) AS last_message_at,
+    cs.last_message_at,
     (SELECT COUNT(*) FROM chat_messages m
      WHERE m.channel_slug = c.slug
        AND m.parent_id IS NULL
        AND m.user_id != ?1
        AND (
-           NOT EXISTS(
-               SELECT 1 FROM channel_read_state rs
-               WHERE rs.user_id = ?1 AND rs.channel_slug = c.slug
-           )
-           OR m.created_at > (
-               SELECT rs.last_read_at FROM channel_read_state rs
-               WHERE rs.user_id = ?1 AND rs.channel_slug = c.slug
-           )
+           rs.user_id IS NULL
+           OR m.created_at > rs.last_read_at
            OR (
-               m.created_at = (
-                   SELECT rs.last_read_at FROM channel_read_state rs
-                   WHERE rs.user_id = ?1 AND rs.channel_slug = c.slug
-               )
+               m.created_at = rs.last_read_at
                AND (
-                   (SELECT rs.last_read_message_id FROM channel_read_state rs
-                    WHERE rs.user_id = ?1 AND rs.channel_slug = c.slug) IS NULL
-                   OR m.rowid > COALESCE(
-                       (SELECT rm.rowid FROM chat_messages rm
-                        WHERE rm.id = (SELECT rs.last_read_message_id FROM channel_read_state rs
-                                       WHERE rs.user_id = ?1 AND rs.channel_slug = c.slug)),
-                       m.rowid
-                   )
+                   rs.last_read_message_id IS NULL
+                   OR m.rowid > COALESCE(rm.rowid, m.rowid)
                )
            )
        )
     ) AS unread_count,
-    (SELECT rs.last_read_message_id FROM channel_read_state rs
-     WHERE rs.user_id = ?1 AND rs.channel_slug = c.slug) AS last_read_message_id
+    rs.last_read_message_id
 FROM channels c
+LEFT JOIN (
+    SELECT
+        channel_slug,
+        COUNT(*) AS message_count,
+        MAX(created_at) AS last_message_at
+    FROM chat_messages
+    GROUP BY channel_slug
+) cs ON cs.channel_slug = c.slug
+LEFT JOIN channel_read_state rs
+    ON rs.user_id = ?1 AND rs.channel_slug = c.slug
+LEFT JOIN chat_messages rm
+    ON rm.id = rs.last_read_message_id
 ";
 
 const MESSAGE_SELECT: &str = "
@@ -177,7 +220,22 @@ impl Db {
                 std::fs::create_dir_all(parent).with_context(|| {
                     format!("Failed to create SQLite parent dir {}", parent.display())
                 })?;
+                tighten_dir_permissions(parent);
             }
+        }
+
+        #[cfg(unix)]
+        if !path.exists() {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(path)
+                .with_context(|| {
+                    format!("Failed to pre-create SQLite file at {}", path.display())
+                })?;
         }
 
         let manager = SqliteConnectionManager::file(path);
@@ -188,257 +246,94 @@ impl Db {
             .with_context(|| format!("Failed to open SQLite database at {}", path.display()))?;
 
         let db = Self { pool };
-        db.init_schema()?;
+        db.init_schema(path)?;
+        tighten_db_file_permissions(path);
         Ok(db)
+    }
+
+    pub fn schema_version(&self) -> ApiResult<i64> {
+        let conn = self.conn()?;
+        let ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        Ok(ver)
+    }
+
+    pub fn ping(&self) -> ApiResult<()> {
+        let conn = self.conn()?;
+        let one: i64 = conn.query_row("SELECT 1", [], |r| r.get(0))?;
+        if one != 1 {
+            return Err(ApiError::Internal(
+                "SQLite health check returned unexpected value".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn conn(&self) -> ApiResult<PooledConnection<SqliteConnectionManager>> {
         self.pool.get().map_err(ApiError::from)
     }
 
-    fn init_schema(&self) -> anyhow::Result<()> {
-        let conn = self
+    fn init_schema(&self, db_path: &Path) -> anyhow::Result<()> {
+        let mut conn = self
             .pool
             .get()
             .context("Failed to acquire SQLite connection for schema init")?;
 
-        conn.execute_batch(
-            "
-            CREATE TABLE IF NOT EXISTS users (
-                id TEXT PRIMARY KEY,
-                username TEXT NOT NULL,
-                display_name TEXT NOT NULL,
-                is_admin INTEGER NOT NULL DEFAULT 0,
-                primary_image_tag TEXT,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            );
+        let current_version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .context("Failed to read SQLite PRAGMA user_version")?;
 
-            CREATE TABLE IF NOT EXISTS sessions (
-                token_hash TEXT PRIMARY KEY,
-                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-                jf_token_enc BLOB NOT NULL,
-                jf_device_id TEXT NOT NULL,
-                seerr_cookies_enc BLOB,
-                seerr_username TEXT,
-                seerr_email TEXT,
-                seerr_last_error TEXT,
-                created_at TEXT NOT NULL,
-                expires_at TEXT NOT NULL
+        if current_version > LATEST_SCHEMA_VERSION {
+            anyhow::bail!(
+                "Database schema version {current_version} is newer than this binary supports ({LATEST_SCHEMA_VERSION}); refusing to downgrade"
             );
-            CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
-            CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
+        }
 
-            CREATE TABLE IF NOT EXISTS channels (
-                slug TEXT PRIMARY KEY,
-                name TEXT NOT NULL,
-                description TEXT NOT NULL,
-                icon TEXT NOT NULL,
-                sort_order INTEGER NOT NULL DEFAULT 0
+        if current_version < LATEST_SCHEMA_VERSION {
+            let existing_tables: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+                    [],
+                    |r| r.get(0),
+                )
+                .context("Failed to inspect existing SQLite tables")?;
+
+            if existing_tables > 0 {
+                take_pre_migration_backup(&conn, db_path, current_version, LATEST_SCHEMA_VERSION)?;
+            }
+
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .context("Failed to begin schema migration transaction")?;
+
+            if current_version < 1 {
+                apply_migration_v1(&tx)?;
+                tx.execute_batch("PRAGMA user_version = 1;")
+                    .context("Failed to set PRAGMA user_version = 1")?;
+            }
+            if current_version < 2 {
+                apply_migration_v2(&tx)?;
+                tx.execute_batch("PRAGMA user_version = 2;")
+                    .context("Failed to set PRAGMA user_version = 2")?;
+            }
+            if current_version < 3 {
+                apply_migration_v3(&tx)?;
+                tx.execute_batch("PRAGMA user_version = 3;")
+                    .context("Failed to set PRAGMA user_version = 3")?;
+            }
+            if current_version < 4 {
+                apply_migration_v4(&tx)?;
+                tx.execute_batch("PRAGMA user_version = 4;")
+                    .context("Failed to set PRAGMA user_version = 4")?;
+            }
+
+            tx.commit()
+                .context("Failed to commit schema migration transaction")?;
+            tracing::info!(
+                from_version = current_version,
+                to_version = LATEST_SCHEMA_VERSION,
+                "Applied SQLite schema migrations"
             );
-
-            CREATE TABLE IF NOT EXISTS chat_messages (
-                id TEXT PRIMARY KEY,
-                channel_slug TEXT NOT NULL REFERENCES channels(slug) ON DELETE CASCADE,
-                parent_id TEXT REFERENCES chat_messages(id) ON DELETE CASCADE,
-                thread_title TEXT,
-                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-                body TEXT NOT NULL,
-                media_ref_json TEXT,
-                pinned INTEGER NOT NULL DEFAULT 0,
-                created_at TEXT NOT NULL,
-                edited_at TEXT
-            );
-            CREATE INDEX IF NOT EXISTS idx_chat_messages_channel_created
-                ON chat_messages(channel_slug, parent_id, created_at DESC);
-            CREATE INDEX IF NOT EXISTS idx_chat_messages_parent
-                ON chat_messages(parent_id, created_at ASC);
-            CREATE INDEX IF NOT EXISTS idx_chat_messages_pinned
-                ON chat_messages(channel_slug, pinned, created_at DESC);
-
-            CREATE TABLE IF NOT EXISTS issues (
-                id TEXT PRIMARY KEY,
-                reporter_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-                platform TEXT NOT NULL,
-                platform_details TEXT,
-                media_kind TEXT NOT NULL,
-                media_item_id TEXT,
-                media_title TEXT NOT NULL,
-                media_detail TEXT,
-                symptom TEXT,
-                summary TEXT NOT NULL,
-                description TEXT NOT NULL,
-                severity TEXT NOT NULL DEFAULT 'normal',
-                status TEXT NOT NULL DEFAULT 'open',
-                admin_note TEXT,
-                resolved_by TEXT,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_issues_status_created
-                ON issues(status, created_at DESC);
-            CREATE INDEX IF NOT EXISTS idx_issues_reporter
-                ON issues(reporter_id);
-            CREATE INDEX IF NOT EXISTS idx_issues_updated
-                ON issues(updated_at DESC);
-
-            CREATE TABLE IF NOT EXISTS issue_votes (
-                issue_id TEXT NOT NULL REFERENCES issues(id) ON DELETE CASCADE,
-                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-                created_at TEXT NOT NULL,
-                PRIMARY KEY (issue_id, user_id)
-            );
-            CREATE INDEX IF NOT EXISTS idx_issue_votes_issue
-                ON issue_votes(issue_id);
-
-            CREATE TABLE IF NOT EXISTS issue_comments (
-                id TEXT PRIMARY KEY,
-                issue_id TEXT NOT NULL REFERENCES issues(id) ON DELETE CASCADE,
-                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-                body TEXT NOT NULL,
-                is_status_note INTEGER NOT NULL DEFAULT 0,
-                created_at TEXT NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_issue_comments_issue
-                ON issue_comments(issue_id, created_at ASC);
-
-            CREATE TABLE IF NOT EXISTS announcements (
-                id TEXT PRIMARY KEY,
-                title TEXT NOT NULL,
-                body TEXT NOT NULL DEFAULT '',
-                tone TEXT NOT NULL DEFAULT 'info',
-                author_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-                active INTEGER NOT NULL DEFAULT 1,
-                expires_at TEXT,
-                created_at TEXT NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_announcements_active_created
-                ON announcements(active, created_at DESC);
-
-            CREATE TABLE IF NOT EXISTS announcement_dismissals (
-                announcement_id TEXT NOT NULL REFERENCES announcements(id) ON DELETE CASCADE,
-                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-                dismissed_at TEXT NOT NULL,
-                PRIMARY KEY (announcement_id, user_id)
-            );
-
-            CREATE TABLE IF NOT EXISTS notifications (
-                id TEXT PRIMARY KEY,
-                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-                kind TEXT NOT NULL,
-                title TEXT NOT NULL,
-                body TEXT NOT NULL,
-                link_path TEXT NOT NULL,
-                actor_id TEXT REFERENCES users(id) ON DELETE SET NULL,
-                read_at TEXT,
-                created_at TEXT NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_notifications_user_created
-                ON notifications(user_id, created_at DESC);
-            CREATE INDEX IF NOT EXISTS idx_notifications_user_unread
-                ON notifications(user_id, read_at);
-
-            CREATE TABLE IF NOT EXISTS chat_reactions (
-                message_id TEXT NOT NULL REFERENCES chat_messages(id) ON DELETE CASCADE,
-                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-                reaction TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                PRIMARY KEY (message_id, user_id, reaction)
-            );
-            CREATE INDEX IF NOT EXISTS idx_chat_reactions_message
-                ON chat_reactions(message_id, reaction);
-
-            CREATE TABLE IF NOT EXISTS channel_read_state (
-                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-                channel_slug TEXT NOT NULL REFERENCES channels(slug) ON DELETE CASCADE,
-                last_read_message_id TEXT,
-                last_read_at TEXT NOT NULL,
-                PRIMARY KEY (user_id, channel_slug)
-            );
-
-            CREATE TABLE IF NOT EXISTS user_mutes (
-                user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
-                muted_until TEXT NOT NULL,
-                reason TEXT,
-                muted_by TEXT NOT NULL REFERENCES users(id),
-                created_at TEXT NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_user_mutes_until
-                ON user_mutes(muted_until);
-
-            CREATE TABLE IF NOT EXISTS admin_audit_log (
-                id TEXT PRIMARY KEY,
-                actor_id TEXT,
-                actor_name TEXT NOT NULL,
-                action TEXT NOT NULL,
-                target_type TEXT NOT NULL,
-                target_id TEXT NOT NULL,
-                summary TEXT NOT NULL,
-                metadata_json TEXT,
-                created_at TEXT NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_admin_audit_created
-                ON admin_audit_log(created_at DESC);
-
-            CREATE TABLE IF NOT EXISTS user_workspace_state (
-                user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
-                revision INTEGER NOT NULL DEFAULT 0,
-                last_path TEXT NOT NULL DEFAULT '/',
-                last_activity_summary TEXT NOT NULL DEFAULT 'Home',
-                last_device_id TEXT NOT NULL DEFAULT '',
-                last_device_label TEXT NOT NULL DEFAULT '',
-                theme TEXT NOT NULL DEFAULT 'dark',
-                text_size TEXT NOT NULL DEFAULT 'normal',
-                home_search_query TEXT NOT NULL DEFAULT '',
-                home_search_kind TEXT NOT NULL DEFAULT '',
-                discuss_channel TEXT NOT NULL DEFAULT 'tv',
-                discuss_thread_id TEXT,
-                issues_status_filter TEXT NOT NULL DEFAULT '',
-                issues_media_filter TEXT NOT NULL DEFAULT '',
-                issues_platform_filter TEXT NOT NULL DEFAULT '',
-                issues_sort TEXT NOT NULL DEFAULT 'newest',
-                issues_mine_only INTEGER NOT NULL DEFAULT 0,
-                issues_search_query TEXT NOT NULL DEFAULT '',
-                issues_detail_id TEXT,
-                follow_live_devices INTEGER NOT NULL DEFAULT 1,
-                updated_at TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS user_drafts (
-                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-                scope TEXT NOT NULL,
-                payload_json TEXT NOT NULL,
-                updated_by_device_id TEXT NOT NULL,
-                updated_by_device_label TEXT NOT NULL,
-                revision INTEGER NOT NULL DEFAULT 1,
-                updated_at TEXT NOT NULL,
-                PRIMARY KEY (user_id, scope)
-            );
-            CREATE INDEX IF NOT EXISTS idx_user_drafts_user_updated
-                ON user_drafts(user_id, updated_at DESC);
-
-            CREATE TABLE IF NOT EXISTS user_devices (
-                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-                device_id TEXT NOT NULL,
-                device_label TEXT NOT NULL,
-                form_factor TEXT NOT NULL DEFAULT 'unknown',
-                active_path TEXT NOT NULL DEFAULT '/',
-                active_summary TEXT NOT NULL DEFAULT 'Home',
-                last_seen_at TEXT NOT NULL,
-                PRIMARY KEY (user_id, device_id)
-            );
-            CREATE INDEX IF NOT EXISTS idx_user_devices_user_seen
-                ON user_devices(user_id, last_seen_at DESC);
-            ",
-        )
-        .context("Failed to initialize SQLite schema")?;
-
-        ensure_column(&conn, "issues", "playback_snapshot_json", "TEXT")?;
-        ensure_column(&conn, "issues", "screenshot_path", "TEXT")?;
-        ensure_column(&conn, "issues", "screenshot_mime", "TEXT")?;
-        ensure_column(&conn, "issues", "screenshot_bytes", "INTEGER")?;
-        ensure_column(&conn, "issues", "merged_into_id", "TEXT")?;
-        ensure_column(&conn, "issues", "alert_vote_notified_at", "TEXT")?;
+        }
 
         let now = now_iso();
         conn.execute(
@@ -1565,9 +1460,33 @@ impl Db {
         let mut sql = format!("{MESSAGE_SELECT} WHERE m.channel_slug = ? AND m.parent_id IS NULL");
         let mut params_vec: Vec<Value> = vec![Value::Text(slug.to_string())];
 
-        if let Some(before_ts) = before.map(str::trim).filter(|s| !s.is_empty()) {
-            sql.push_str(" AND m.created_at < ?");
-            params_vec.push(Value::Text(before_ts.to_string()));
+        if let Some(before_raw) = before.map(str::trim).filter(|s| !s.is_empty()) {
+            let (before_ts, before_id) = match before_raw.split_once('|') {
+                Some((ts, id)) if !ts.trim().is_empty() && !id.trim().is_empty() => {
+                    (ts.trim(), Some(id.trim()))
+                }
+                _ => (before_raw, None),
+            };
+            let tie_rowid: Option<i64> = match before_id {
+                Some(bid) => conn
+                    .query_row(
+                        "SELECT rowid FROM chat_messages
+                         WHERE id = ?1 AND channel_slug = ?2 AND parent_id IS NULL",
+                        params![bid, slug],
+                        |r| r.get(0),
+                    )
+                    .optional()?,
+                None => None,
+            };
+            if let Some(rowid) = tie_rowid {
+                sql.push_str(" AND (m.created_at < ? OR (m.created_at = ? AND m.rowid < ?))");
+                params_vec.push(Value::Text(before_ts.to_string()));
+                params_vec.push(Value::Text(before_ts.to_string()));
+                params_vec.push(Value::Integer(rowid));
+            } else {
+                sql.push_str(" AND m.created_at < ?");
+                params_vec.push(Value::Text(before_ts.to_string()));
+            }
         }
 
         if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
@@ -1628,7 +1547,11 @@ impl Db {
         Ok(msg)
     }
 
-    pub fn list_thread_replies(&self, root_id: &str, limit: i64) -> ApiResult<Vec<ChatMessage>> {
+    pub fn list_thread_replies(
+        &self,
+        root_id: &str,
+        limit: i64,
+    ) -> ApiResult<(Vec<ChatMessage>, bool)> {
         self.list_thread_replies_for_user(root_id, limit, "")
     }
 
@@ -1637,18 +1560,24 @@ impl Db {
         root_id: &str,
         limit: i64,
         viewer_id: &str,
-    ) -> ApiResult<Vec<ChatMessage>> {
+    ) -> ApiResult<(Vec<ChatMessage>, bool)> {
         let conn = self.conn()?;
         let eff_limit = if limit <= 0 { 200 } else { limit.clamp(1, 500) };
         let sql = format!(
-            "{MESSAGE_SELECT} WHERE m.parent_id = ?1 ORDER BY m.created_at ASC, m.rowid ASC LIMIT ?2"
+            "{MESSAGE_SELECT} WHERE m.parent_id = ?1 ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?2"
         );
         let mut stmt = conn.prepare(&sql)?;
         let mut rows = stmt
-            .query_map(params![root_id, eff_limit], map_message_row)?
+            .query_map(params![root_id, eff_limit + 1], map_message_row)?
             .collect::<Result<Vec<_>, _>>()?;
+        let has_more = (rows.len() as i64) > eff_limit;
+        if has_more {
+            rows.truncate(eff_limit as usize);
+        }
+        // Keep the newest `eff_limit` replies, displayed oldest -> newest.
+        rows.reverse();
         attach_reactions(&conn, &mut rows, viewer_id)?;
-        Ok(rows)
+        Ok((rows, has_more))
     }
 
     pub fn insert_message(
@@ -1663,7 +1592,29 @@ impl Db {
         let mut conn = self.conn()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let id = uuid::Uuid::new_v4().to_string();
-        let now = now_iso();
+        let mut now_dt = Utc::now();
+        if parent_id.is_none() {
+            // Keep top-level channel message timestamps strictly monotonic to the millisecond
+            // so legacy `?before=<created_at>` cursors cannot skip same-ms page-boundary ties.
+            let latest_ts: Option<String> = tx
+                .query_row(
+                    "SELECT MAX(created_at) FROM chat_messages
+                     WHERE channel_slug = ?1 AND parent_id IS NULL",
+                    params![channel_slug],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            if let Some(max_ts) = latest_ts {
+                if let Ok(parsed) = DateTime::parse_from_rfc3339(&max_ts) {
+                    let max_utc = parsed.with_timezone(&Utc);
+                    if now_dt <= max_utc {
+                        now_dt = max_utc + Duration::milliseconds(1);
+                    }
+                }
+            }
+        }
+        let now = now_dt.to_rfc3339_opts(SecondsFormat::Millis, true);
         let media_ref_json = match media_ref {
             Some(mr) => Some(serde_json::to_string(mr)?),
             None => None,
@@ -2144,18 +2095,149 @@ impl Db {
         }
     }
 
-    pub fn claim_vote_threshold_alert(&self, issue_id: &str, threshold: i64) -> ApiResult<bool> {
+    pub fn claim_outage_alert(&self, issue_id: &str) -> ApiResult<bool> {
         let conn = self.conn()?;
         let now = now_iso();
         let changed = conn.execute(
             "UPDATE issues
-             SET alert_vote_notified_at = ?1
+             SET alert_outage_notified_at = ?1
+             WHERE id = ?2
+               AND alert_outage_notified_at IS NULL",
+            params![now, issue_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn claim_vote_threshold_alert(
+        &self,
+        issue_id: &str,
+        threshold: i64,
+        mark_pending: bool,
+    ) -> ApiResult<bool> {
+        let conn = self.conn()?;
+        let now = now_iso();
+        let pending_flag = bool_to_i64(mark_pending);
+        let next_retry = if mark_pending {
+            Some(now.as_str())
+        } else {
+            None
+        };
+        let changed = conn.execute(
+            "UPDATE issues
+             SET alert_vote_notified_at = ?1,
+                 alert_vote_pending = ?4,
+                 alert_vote_attempts = 0,
+                 alert_vote_next_retry_at = ?5
              WHERE id = ?2
                AND alert_vote_notified_at IS NULL
                AND (SELECT COUNT(*) FROM issue_votes WHERE issue_id = ?2) >= ?3",
-            params![now, issue_id, threshold],
+            params![now, issue_id, threshold, pending_flag, next_retry],
         )?;
         Ok(changed > 0)
+    }
+
+    pub fn mark_vote_threshold_alert_sent(&self, issue_id: &str) -> ApiResult<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE issues
+             SET alert_vote_pending = 0,
+                 alert_vote_next_retry_at = NULL
+             WHERE id = ?1",
+            params![issue_id],
+        )?;
+        Ok(())
+    }
+
+    /// Records a failed vote-threshold alert delivery attempt with exponential backoff.
+    /// Returns `true` if the alert remains pending for a future retry, or `false` if max attempts
+    /// were reached and the outbox entry was retired.
+    pub fn record_vote_threshold_alert_failure(
+        &self,
+        issue_id: &str,
+        max_attempts: i64,
+    ) -> ApiResult<bool> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let current_attempts: Option<i64> = tx
+            .query_row(
+                "SELECT alert_vote_attempts FROM issues WHERE id = ?1 AND alert_vote_pending = 1",
+                params![issue_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(prev_attempts) = current_attempts else {
+            return Ok(false);
+        };
+        let next_attempts = prev_attempts + 1;
+        if next_attempts >= max_attempts {
+            tx.execute(
+                "UPDATE issues
+                 SET alert_vote_pending = 0,
+                     alert_vote_attempts = ?1,
+                     alert_vote_next_retry_at = NULL
+                 WHERE id = ?2",
+                params![next_attempts, issue_id],
+            )?;
+            tx.commit()?;
+            return Ok(false);
+        }
+        let backoff_secs = (30i64 << (next_attempts - 1).min(5)).min(900);
+        let next_retry_at = (Utc::now() + Duration::seconds(backoff_secs))
+            .to_rfc3339_opts(SecondsFormat::Millis, true);
+        tx.execute(
+            "UPDATE issues
+             SET alert_vote_attempts = ?1,
+                 alert_vote_next_retry_at = ?2
+             WHERE id = ?3",
+            params![next_attempts, next_retry_at, issue_id],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub fn list_due_vote_threshold_alerts(&self, limit: i64) -> ApiResult<Vec<String>> {
+        let conn = self.conn()?;
+        let now = now_iso();
+        let eff_limit = limit.clamp(1, 100);
+        let mut stmt = conn.prepare(
+            "SELECT id
+             FROM issues
+             WHERE alert_vote_pending = 1
+               AND (alert_vote_next_retry_at IS NULL OR alert_vote_next_retry_at <= ?1)
+             ORDER BY alert_vote_next_retry_at ASC, updated_at ASC
+             LIMIT ?2",
+        )?;
+        let ids = stmt
+            .query_map(params![now, eff_limit], |r| r.get(0))?
+            .collect::<Result<Vec<String>, _>>()?;
+        Ok(ids)
+    }
+
+    /// Resolves an issue ID through any `merged_into_id` chain to its canonical issue ID.
+    /// Returns `Ok(None)` if the starting issue (or its merge target) does not exist.
+    pub fn resolve_canonical_issue_id(&self, issue_id: &str) -> ApiResult<Option<String>> {
+        let conn = self.conn()?;
+        let mut current = issue_id.to_string();
+        for _ in 0..5 {
+            let row: Option<Option<String>> = conn
+                .query_row(
+                    "SELECT merged_into_id FROM issues WHERE id = ?1",
+                    params![current],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match row {
+                None => return Ok(None),
+                Some(None) => return Ok(Some(current)),
+                Some(Some(next_id)) => {
+                    if next_id == current {
+                        return Ok(Some(current));
+                    }
+                    current = next_id;
+                }
+            }
+        }
+        Ok(Some(current))
     }
 
     pub fn merge_issue(
@@ -2366,24 +2448,48 @@ impl Db {
             cur_resolved_by
         };
 
+        let reopened_episode = matches!(cur_status, IssueStatus::Resolved | IssueStatus::WontFix)
+            && matches!(next_status, IssueStatus::Open | IssueStatus::Investigating);
+
         let now = now_iso();
-        tx.execute(
-            "UPDATE issues
-             SET status = ?1,
-                 severity = ?2,
-                 admin_note = ?3,
-                 resolved_by = ?4,
-                 updated_at = ?5
-             WHERE id = ?6",
-            params![
-                next_status.as_str(),
-                next_sev.as_str(),
-                next_admin_note,
-                next_resolved_by,
-                now,
-                id,
-            ],
-        )?;
+        if reopened_episode {
+            tx.execute(
+                "UPDATE issues
+                 SET status = ?1,
+                     severity = ?2,
+                     admin_note = ?3,
+                     resolved_by = ?4,
+                     alert_outage_notified_at = NULL,
+                     updated_at = ?5
+                 WHERE id = ?6",
+                params![
+                    next_status.as_str(),
+                    next_sev.as_str(),
+                    next_admin_note,
+                    next_resolved_by,
+                    now,
+                    id,
+                ],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE issues
+                 SET status = ?1,
+                     severity = ?2,
+                     admin_note = ?3,
+                     resolved_by = ?4,
+                     updated_at = ?5
+                 WHERE id = ?6",
+                params![
+                    next_status.as_str(),
+                    next_sev.as_str(),
+                    next_admin_note,
+                    next_resolved_by,
+                    now,
+                    id,
+                ],
+            )?;
+        }
 
         if let Some(note_body) = status_note_body.map(str::trim).filter(|s| !s.is_empty()) {
             let comment_id = uuid::Uuid::new_v4().to_string();
@@ -3419,14 +3525,7 @@ impl Db {
 
         let mut conn = self.conn()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let existing_rev: Option<i64> = tx
-            .query_row(
-                "SELECT revision FROM user_drafts WHERE user_id = ?1 AND scope = ?2",
-                params![user_id, scope],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let next_rev = existing_rev.unwrap_or(0) + 1;
+        let next_rev = next_monotonic_draft_revision(&tx, user_id, scope)?;
 
         tx.execute(
             "INSERT INTO user_drafts (
@@ -3466,12 +3565,15 @@ impl Db {
         if !is_valid_draft_scope(scope) {
             return Err(ApiError::BadRequest("Invalid draft scope.".to_string()));
         }
-        let conn = self.conn()?;
-        conn.execute(
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let next_rev = next_monotonic_draft_revision(&tx, user_id, scope)?;
+        tx.execute(
             "DELETE FROM user_drafts WHERE user_id = ?1 AND scope = ?2",
             params![user_id, scope],
         )?;
-        Ok(Utc::now().timestamp_millis())
+        tx.commit()?;
+        Ok(next_rev)
     }
 
     pub fn vacuum_into(&self, dest: &Path) -> ApiResult<()> {
@@ -3602,6 +3704,400 @@ fn upsert_device_presence_conn(
            )",
         params![user_id],
     )?;
+    Ok(())
+}
+
+fn next_monotonic_draft_revision(
+    conn: &Connection,
+    user_id: &str,
+    scope: &str,
+) -> rusqlite::Result<i64> {
+    let draft_rev: Option<i64> = conn
+        .query_row(
+            "SELECT revision FROM user_drafts WHERE user_id = ?1 AND scope = ?2",
+            params![user_id, scope],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let tracked_rev: Option<i64> = conn
+        .query_row(
+            "SELECT revision FROM user_draft_revisions WHERE user_id = ?1 AND scope = ?2",
+            params![user_id, scope],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let next_rev = draft_rev.unwrap_or(0).max(tracked_rev.unwrap_or(0)) + 1;
+    conn.execute(
+        "INSERT INTO user_draft_revisions (user_id, scope, revision)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(user_id, scope) DO UPDATE SET
+             revision = excluded.revision",
+        params![user_id, scope, next_rev],
+    )?;
+    Ok(next_rev)
+}
+
+fn take_pre_migration_backup(
+    conn: &Connection,
+    db_path: &Path,
+    from_version: i64,
+    to_version: i64,
+) -> anyhow::Result<()> {
+    let parent = db_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let backups_dir = parent.join("backups");
+    std::fs::create_dir_all(&backups_dir).with_context(|| {
+        format!(
+            "Failed to create pre-migration backup directory {}",
+            backups_dir.display()
+        )
+    })?;
+    tighten_dir_permissions(&backups_dir);
+
+    let stamp = Utc::now().format("%Y%m%d-%H%M%S");
+    let short_id: String = uuid::Uuid::new_v4().to_string().chars().take(6).collect();
+    let filename =
+        format!("pre-migration-v{from_version}-to-v{to_version}-{stamp}-{short_id}.sqlite");
+    let tmp_path = backups_dir.join(format!("{filename}.tmp"));
+    let final_path = backups_dir.join(&filename);
+
+    if tmp_path.exists() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    let tmp_str = tmp_path
+        .to_str()
+        .context("Pre-migration backup path must be valid UTF-8")?;
+    if let Err(err) = conn.execute("VACUUM INTO ?1", params![tmp_str]) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err).context("Failed to create pre-migration VACUUM INTO backup");
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(err) =
+            std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))
+        {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err).context("Failed to restrict pre-migration backup permissions");
+        }
+    }
+
+    if let Err(err) = std::fs::rename(&tmp_path, &final_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err).context("Failed to finalize pre-migration SQLite backup");
+    }
+
+    tracing::info!(
+        from_version,
+        to_version,
+        backup = %final_path.display(),
+        "Created pre-migration SQLite backup"
+    );
+    Ok(())
+}
+
+fn apply_migration_v1(conn: &Connection) -> anyhow::Result<()> {
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS users (
+            id TEXT PRIMARY KEY,
+            username TEXT NOT NULL,
+            display_name TEXT NOT NULL,
+            is_admin INTEGER NOT NULL DEFAULT 0,
+            primary_image_tag TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS sessions (
+            token_hash TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            jf_token_enc BLOB NOT NULL,
+            jf_device_id TEXT NOT NULL,
+            seerr_cookies_enc BLOB,
+            seerr_username TEXT,
+            seerr_email TEXT,
+            seerr_last_error TEXT,
+            created_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
+        CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
+
+        CREATE TABLE IF NOT EXISTS channels (
+            slug TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            description TEXT NOT NULL,
+            icon TEXT NOT NULL,
+            sort_order INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS chat_messages (
+            id TEXT PRIMARY KEY,
+            channel_slug TEXT NOT NULL REFERENCES channels(slug) ON DELETE CASCADE,
+            parent_id TEXT REFERENCES chat_messages(id) ON DELETE CASCADE,
+            thread_title TEXT,
+            user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            body TEXT NOT NULL,
+            media_ref_json TEXT,
+            pinned INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            edited_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_chat_messages_channel_created
+            ON chat_messages(channel_slug, parent_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_chat_messages_parent
+            ON chat_messages(parent_id, created_at ASC);
+        CREATE INDEX IF NOT EXISTS idx_chat_messages_pinned
+            ON chat_messages(channel_slug, pinned, created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS issues (
+            id TEXT PRIMARY KEY,
+            reporter_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            platform TEXT NOT NULL,
+            platform_details TEXT,
+            media_kind TEXT NOT NULL,
+            media_item_id TEXT,
+            media_title TEXT NOT NULL,
+            media_detail TEXT,
+            symptom TEXT,
+            summary TEXT NOT NULL,
+            description TEXT NOT NULL,
+            severity TEXT NOT NULL DEFAULT 'normal',
+            status TEXT NOT NULL DEFAULT 'open',
+            admin_note TEXT,
+            resolved_by TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_issues_status_created
+            ON issues(status, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_issues_reporter
+            ON issues(reporter_id);
+        CREATE INDEX IF NOT EXISTS idx_issues_updated
+            ON issues(updated_at DESC);
+
+        CREATE TABLE IF NOT EXISTS issue_votes (
+            issue_id TEXT NOT NULL REFERENCES issues(id) ON DELETE CASCADE,
+            user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (issue_id, user_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_issue_votes_issue
+            ON issue_votes(issue_id);
+
+        CREATE TABLE IF NOT EXISTS issue_comments (
+            id TEXT PRIMARY KEY,
+            issue_id TEXT NOT NULL REFERENCES issues(id) ON DELETE CASCADE,
+            user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            body TEXT NOT NULL,
+            is_status_note INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_issue_comments_issue
+            ON issue_comments(issue_id, created_at ASC);
+
+        CREATE TABLE IF NOT EXISTS announcements (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            body TEXT NOT NULL DEFAULT '',
+            tone TEXT NOT NULL DEFAULT 'info',
+            author_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            active INTEGER NOT NULL DEFAULT 1,
+            expires_at TEXT,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_announcements_active_created
+            ON announcements(active, created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS announcement_dismissals (
+            announcement_id TEXT NOT NULL REFERENCES announcements(id) ON DELETE CASCADE,
+            user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            dismissed_at TEXT NOT NULL,
+            PRIMARY KEY (announcement_id, user_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS notifications (
+            id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            kind TEXT NOT NULL,
+            title TEXT NOT NULL,
+            body TEXT NOT NULL,
+            link_path TEXT NOT NULL,
+            actor_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+            read_at TEXT,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_notifications_user_created
+            ON notifications(user_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_notifications_user_unread
+            ON notifications(user_id, read_at);
+
+        CREATE TABLE IF NOT EXISTS chat_reactions (
+            message_id TEXT NOT NULL REFERENCES chat_messages(id) ON DELETE CASCADE,
+            user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            reaction TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (message_id, user_id, reaction)
+        );
+        CREATE INDEX IF NOT EXISTS idx_chat_reactions_message
+            ON chat_reactions(message_id, reaction);
+
+        CREATE TABLE IF NOT EXISTS channel_read_state (
+            user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            channel_slug TEXT NOT NULL REFERENCES channels(slug) ON DELETE CASCADE,
+            last_read_message_id TEXT,
+            last_read_at TEXT NOT NULL,
+            PRIMARY KEY (user_id, channel_slug)
+        );
+
+        CREATE TABLE IF NOT EXISTS user_mutes (
+            user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+            muted_until TEXT NOT NULL,
+            reason TEXT,
+            muted_by TEXT NOT NULL REFERENCES users(id),
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_user_mutes_until
+            ON user_mutes(muted_until);
+
+        CREATE TABLE IF NOT EXISTS admin_audit_log (
+            id TEXT PRIMARY KEY,
+            actor_id TEXT,
+            actor_name TEXT NOT NULL,
+            action TEXT NOT NULL,
+            target_type TEXT NOT NULL,
+            target_id TEXT NOT NULL,
+            summary TEXT NOT NULL,
+            metadata_json TEXT,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_admin_audit_created
+            ON admin_audit_log(created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS user_workspace_state (
+            user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+            revision INTEGER NOT NULL DEFAULT 0,
+            last_path TEXT NOT NULL DEFAULT '/',
+            last_activity_summary TEXT NOT NULL DEFAULT 'Home',
+            last_device_id TEXT NOT NULL DEFAULT '',
+            last_device_label TEXT NOT NULL DEFAULT '',
+            theme TEXT NOT NULL DEFAULT 'dark',
+            text_size TEXT NOT NULL DEFAULT 'normal',
+            home_search_query TEXT NOT NULL DEFAULT '',
+            home_search_kind TEXT NOT NULL DEFAULT '',
+            discuss_channel TEXT NOT NULL DEFAULT 'tv',
+            discuss_thread_id TEXT,
+            issues_status_filter TEXT NOT NULL DEFAULT '',
+            issues_media_filter TEXT NOT NULL DEFAULT '',
+            issues_platform_filter TEXT NOT NULL DEFAULT '',
+            issues_sort TEXT NOT NULL DEFAULT 'newest',
+            issues_mine_only INTEGER NOT NULL DEFAULT 0,
+            issues_search_query TEXT NOT NULL DEFAULT '',
+            issues_detail_id TEXT,
+            follow_live_devices INTEGER NOT NULL DEFAULT 1,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS user_drafts (
+            user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            scope TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            updated_by_device_id TEXT NOT NULL,
+            updated_by_device_label TEXT NOT NULL,
+            revision INTEGER NOT NULL DEFAULT 1,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (user_id, scope)
+        );
+        CREATE INDEX IF NOT EXISTS idx_user_drafts_user_updated
+            ON user_drafts(user_id, updated_at DESC);
+
+        CREATE TABLE IF NOT EXISTS user_devices (
+            user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            device_id TEXT NOT NULL,
+            device_label TEXT NOT NULL,
+            form_factor TEXT NOT NULL DEFAULT 'unknown',
+            active_path TEXT NOT NULL DEFAULT '/',
+            active_summary TEXT NOT NULL DEFAULT 'Home',
+            last_seen_at TEXT NOT NULL,
+            PRIMARY KEY (user_id, device_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_user_devices_user_seen
+            ON user_devices(user_id, last_seen_at DESC);
+        ",
+    )
+    .context("Failed to apply migration v1 baseline schema")?;
+
+    ensure_column(conn, "issues", "playback_snapshot_json", "TEXT")?;
+    ensure_column(conn, "issues", "screenshot_path", "TEXT")?;
+    ensure_column(conn, "issues", "screenshot_mime", "TEXT")?;
+    ensure_column(conn, "issues", "screenshot_bytes", "INTEGER")?;
+    ensure_column(conn, "issues", "merged_into_id", "TEXT")?;
+    ensure_column(conn, "issues", "alert_vote_notified_at", "TEXT")?;
+    Ok(())
+}
+
+fn apply_migration_v2(conn: &Connection) -> anyhow::Result<()> {
+    conn.execute_batch(
+        "
+        CREATE INDEX IF NOT EXISTS idx_issues_created
+            ON issues(created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_issues_media_item
+            ON issues(media_item_id);
+        CREATE INDEX IF NOT EXISTS idx_issues_merged_into
+            ON issues(merged_into_id);
+        CREATE INDEX IF NOT EXISTS idx_chat_messages_user_created
+            ON chat_messages(user_id, created_at DESC);
+        ",
+    )
+    .context("Failed to apply migration v2 performance indexes")?;
+    Ok(())
+}
+
+fn apply_migration_v3(conn: &Connection) -> anyhow::Result<()> {
+    ensure_column(conn, "issues", "alert_outage_notified_at", "TEXT")?;
+    ensure_column(
+        conn,
+        "issues",
+        "alert_vote_pending",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+    ensure_column(
+        conn,
+        "issues",
+        "alert_vote_attempts",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+    ensure_column(conn, "issues", "alert_vote_next_retry_at", "TEXT")?;
+    conn.execute_batch(
+        "
+        CREATE INDEX IF NOT EXISTS idx_issues_alert_vote_pending
+            ON issues(alert_vote_pending, alert_vote_next_retry_at)
+            WHERE alert_vote_pending = 1;
+        ",
+    )
+    .context("Failed to apply migration v3 alert reliability index")?;
+    Ok(())
+}
+
+fn apply_migration_v4(conn: &Connection) -> anyhow::Result<()> {
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS user_draft_revisions (
+            user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            scope TEXT NOT NULL,
+            revision INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (user_id, scope)
+        );
+        INSERT OR IGNORE INTO user_draft_revisions (user_id, scope, revision)
+        SELECT user_id, scope, revision FROM user_drafts;
+        ",
+    )
+    .context("Failed to apply migration v4 draft revisions table")?;
     Ok(())
 }
 

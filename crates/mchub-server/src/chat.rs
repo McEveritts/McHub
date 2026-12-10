@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -9,7 +10,7 @@ use std::{
 
 use axum::{
     extract::{
-        ws::{Message, WebSocket, WebSocketUpgrade},
+        ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade},
         Path, Query, State,
     },
     http::{header, HeaderMap, StatusCode},
@@ -44,16 +45,19 @@ const MAX_WS_TEXT_BYTES: usize = 24_576;
 const WS_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 const TYPING_THROTTLE_WINDOW: Duration = Duration::from_secs(2);
 const THREAD_REPLY_LIMIT: i64 = 250;
+const GLOBAL_BROADCAST_CAPACITY: usize = 512;
+const USER_CHANNEL_CAPACITY: usize = 128;
+const WS_CLOSE_RESYNC_CODE: u16 = 4000;
 
-#[derive(Clone, Debug)]
-struct WsEnvelope {
-    target_user_id: Option<String>,
-    event: WsServerEvent,
+struct UserConnEntry {
+    session_hash: String,
+    tx: broadcast::Sender<WsServerEvent>,
 }
 
 #[derive(Clone)]
 pub struct ChatHub {
-    tx: broadcast::Sender<WsEnvelope>,
+    tx: broadcast::Sender<WsServerEvent>,
+    user_conns: Arc<Mutex<HashMap<String, HashMap<u64, UserConnEntry>>>>,
     presence: Arc<Mutex<HashMap<String, (usize, UserSummary)>>>,
     devices: Arc<Mutex<HashMap<String, HashMap<u64, ConnectedDevice>>>>,
     next_conn_id: Arc<AtomicU64>,
@@ -67,9 +71,10 @@ impl Default for ChatHub {
 
 impl ChatHub {
     pub fn new() -> Self {
-        let (tx, _) = broadcast::channel(512);
+        let (tx, _) = broadcast::channel(GLOBAL_BROADCAST_CAPACITY);
         Self {
             tx,
+            user_conns: Arc::new(Mutex::new(HashMap::new())),
             presence: Arc::new(Mutex::new(HashMap::new())),
             devices: Arc::new(Mutex::new(HashMap::new())),
             next_conn_id: Arc::new(AtomicU64::new(1)),
@@ -222,17 +227,63 @@ impl ChatHub {
     }
 
     pub fn broadcast(&self, event: WsServerEvent) {
-        let _ = self.tx.send(WsEnvelope {
-            target_user_id: None,
-            event,
-        });
+        let _ = self.tx.send(event);
     }
 
     pub fn send_to_user(&self, user_id: &str, event: WsServerEvent) {
-        let _ = self.tx.send(WsEnvelope {
-            target_user_id: Some(user_id.to_string()),
-            event,
-        });
+        let senders: Vec<broadcast::Sender<WsServerEvent>> = {
+            let guard = self.user_conns.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .get(user_id)
+                .map(|conns| conns.values().map(|entry| entry.tx.clone()).collect())
+                .unwrap_or_default()
+        };
+        for tx in senders {
+            let _ = tx.send(event.clone());
+        }
+    }
+
+    pub fn send_to_session(&self, user_id: &str, session_hash: &str, event: WsServerEvent) {
+        let senders: Vec<broadcast::Sender<WsServerEvent>> = {
+            let guard = self.user_conns.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .get(user_id)
+                .map(|conns| {
+                    conns
+                        .values()
+                        .filter(|entry| entry.session_hash == session_hash)
+                        .map(|entry| entry.tx.clone())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        for tx in senders {
+            let _ = tx.send(event.clone());
+        }
+    }
+
+    fn register_user_channel(
+        &self,
+        user_id: &str,
+        conn_id: u64,
+        session_hash: String,
+    ) -> (UserConnGuard, broadcast::Receiver<WsServerEvent>) {
+        let (tx, rx) = broadcast::channel(USER_CHANNEL_CAPACITY);
+        {
+            let mut guard = self.user_conns.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .entry(user_id.to_string())
+                .or_default()
+                .insert(conn_id, UserConnEntry { session_hash, tx });
+        }
+        (
+            UserConnGuard {
+                user_id: user_id.to_string(),
+                conn_id,
+                hub: self.clone(),
+            },
+            rx,
+        )
     }
 
     fn register_connection(&self, user: UserSummary) -> (PresenceGuard, Vec<UserSummary>) {
@@ -311,6 +362,28 @@ impl Drop for PresenceGuard {
     }
 }
 
+struct UserConnGuard {
+    user_id: String,
+    conn_id: u64,
+    hub: ChatHub,
+}
+
+impl Drop for UserConnGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .hub
+            .user_conns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(conns) = guard.get_mut(&self.user_id) {
+            conns.remove(&self.conn_id);
+            if conns.is_empty() {
+                guard.remove(&self.user_id);
+            }
+        }
+    }
+}
+
 struct DevicePresenceGuard {
     user_id: String,
     conn_id: u64,
@@ -324,9 +397,17 @@ impl Drop for DevicePresenceGuard {
             .hub
             .unregister_device_connection(&self.user_id, self.conn_id)
         {
-            if let Ok(devices) = self.hub.merged_devices(&self.db, &self.user_id) {
-                self.hub
-                    .send_to_user(&self.user_id, WsServerEvent::DevicesUpdated { devices });
+            let hub = self.hub.clone();
+            let db = self.db.clone();
+            let user_id = self.user_id.clone();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(move || {
+                    if let Ok(devices) = hub.merged_devices(&db, &user_id) {
+                        hub.send_to_user(&user_id, WsServerEvent::DevicesUpdated { devices });
+                    }
+                });
+            } else if let Ok(devices) = hub.merged_devices(&db, &user_id) {
+                hub.send_to_user(&user_id, WsServerEvent::DevicesUpdated { devices });
             }
         }
     }
@@ -362,7 +443,13 @@ fn sanitize_ws_summary(raw: &str) -> String {
 #[derive(Debug, Deserialize)]
 struct MessagesQuery {
     before: Option<String>,
+    before_id: Option<String>,
     q: Option<String>,
+    limit: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ThreadQuery {
     limit: Option<i64>,
 }
 
@@ -393,7 +480,11 @@ async fn list_channels(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
 ) -> ApiResult<Json<ChannelsResponse>> {
-    let channels = state.db.list_channels_for_user(&auth.session.user.id)?;
+    let db = state.db.clone();
+    let uid = auth.session.user.id.clone();
+    let channels = tokio::task::spawn_blocking(move || db.list_channels_for_user(&uid))
+        .await
+        .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
     let online = state.chat.online_users();
     Ok(Json(ChannelsResponse { channels, online }))
 }
@@ -408,21 +499,26 @@ async fn list_channel_messages(
         return Err(ApiError::NotFound(format!("Unknown channel '{slug}'")));
     }
 
-    let channel = state
-        .db
-        .get_channel_for_user(&slug, &auth.session.user.id)?
-        .ok_or_else(|| ApiError::NotFound(format!("Channel '{slug}' not found")))?;
-
     let limit = params
         .limit
         .unwrap_or(DEFAULT_CHAT_PAGE_LIMIT)
         .clamp(1, MAX_CHAT_PAGE_LIMIT);
 
-    let before = params
+    let before_ts = params
         .before
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let before_id = params
+        .before_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let before: Option<String> = match (before_ts, before_id) {
+        (Some(ts), Some(bid)) if !ts.contains('|') => Some(format!("{ts}|{bid}")),
+        (Some(ts), _) => Some(ts.to_string()),
+        (None, _) => None,
+    };
 
     let query = match params.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(q) => {
@@ -431,23 +527,41 @@ async fn list_channel_messages(
                     "Search query exceeds {MAX_SEARCH_QUERY_CHARS} characters."
                 )));
             }
-            Some(q)
+            Some(q.to_string())
         }
         None => None,
     };
 
-    let (messages, pinned, has_more) = state.db.list_channel_messages_for_user(
-        &slug,
-        before,
-        query,
-        limit,
-        &auth.session.user.id,
-    )?;
+    let db = state.db.clone();
+    let uid = auth.session.user.id.clone();
+    let slug_owned = slug.clone();
+    let (channel, messages, pinned, has_more, read_state) =
+        tokio::task::spawn_blocking(move || -> ApiResult<_> {
+            let channel = db
+                .get_channel_for_user(&slug_owned, &uid)?
+                .ok_or_else(|| ApiError::NotFound(format!("Channel '{slug_owned}' not found")))?;
+            let (messages, pinned, has_more) = db.list_channel_messages_for_user(
+                &slug_owned,
+                before.as_deref(),
+                query.as_deref(),
+                limit,
+                &uid,
+            )?;
+            let read_state = db.get_channel_read_state(&uid, &slug_owned)?;
+            Ok((channel, messages, pinned, has_more, read_state))
+        })
+        .await
+        .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
 
-    let (last_read_message_id, last_read_at) = match state
-        .db
-        .get_channel_read_state(&auth.session.user.id, &slug)?
-    {
+    let next_before = if has_more {
+        messages
+            .first()
+            .map(|oldest| format!("{}|{}", oldest.created_at, oldest.id))
+    } else {
+        None
+    };
+
+    let (last_read_message_id, last_read_at) = match read_state {
         Some((mid, ts)) => (mid, Some(ts)),
         None => (None, None),
     };
@@ -457,6 +571,7 @@ async fn list_channel_messages(
         messages,
         pinned,
         has_more,
+        next_before,
         last_read_message_id,
         last_read_at,
     }))
@@ -715,23 +830,36 @@ async fn get_thread(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
     Path(id): Path<String>,
+    Query(params): Query<ThreadQuery>,
 ) -> ApiResult<Json<ThreadResponse>> {
-    let root = state
-        .db
-        .get_message_for_user(&id, &auth.session.user.id)?
-        .ok_or_else(|| ApiError::NotFound("Message not found.".to_string()))?;
+    let limit = params
+        .limit
+        .unwrap_or(THREAD_REPLY_LIMIT)
+        .clamp(1, THREAD_REPLY_LIMIT);
+    let db = state.db.clone();
+    let uid = auth.session.user.id.clone();
+    let (root, replies, has_more) = tokio::task::spawn_blocking(move || -> ApiResult<_> {
+        let root = db
+            .get_message_for_user(&id, &uid)?
+            .ok_or_else(|| ApiError::NotFound("Message not found.".to_string()))?;
 
-    if root.parent_id.is_some() {
-        return Err(ApiError::BadRequest(
-            "Message is a reply, not a thread root.".to_string(),
-        ));
-    }
+        if root.parent_id.is_some() {
+            return Err(ApiError::BadRequest(
+                "Message is a reply, not a thread root.".to_string(),
+            ));
+        }
 
-    let replies =
-        state
-            .db
-            .list_thread_replies_for_user(&id, THREAD_REPLY_LIMIT, &auth.session.user.id)?;
-    Ok(Json(ThreadResponse { root, replies }))
+        let (replies, has_more) = db.list_thread_replies_for_user(&id, limit, &uid)?;
+        Ok((root, replies, has_more))
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
+
+    Ok(Json(ThreadResponse {
+        root,
+        replies,
+        has_more,
+    }))
 }
 
 async fn edit_message(
@@ -926,13 +1054,16 @@ pub async fn ws_handler(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
-    let auth = auth::load_auth_user(&state, &headers)?;
     if headers.get(header::ORIGIN).is_none() {
         return Err(ApiError::Forbidden(
             "WebSocket upgrade requires a valid same-origin Origin header.".to_string(),
         ));
     }
     auth::verify_csrf_origin(&state.config, &headers)?;
+    let state_for_auth = Arc::clone(&state);
+    let auth = tokio::task::spawn_blocking(move || auth::load_auth_user(&state_for_auth, &headers))
+        .await
+        .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
 
     Ok(ws
         .max_message_size(MAX_WS_TEXT_BYTES * 2)
@@ -943,6 +1074,10 @@ async fn handle_ws(state: Arc<AppState>, auth: AuthUser, mut socket: WebSocket) 
     let uid = auth.session.user.id.clone();
     let conn_id = state.chat.next_connection_id();
     let (_presence_guard, online) = state.chat.register_connection(auth.session.user.clone());
+    let (_user_conn_guard, mut user_rx) =
+        state
+            .chat
+            .register_user_channel(&uid, conn_id, auth.session.token_hash.clone());
     let _device_guard = DevicePresenceGuard {
         user_id: uid.clone(),
         conn_id,
@@ -1037,15 +1172,25 @@ async fn handle_ws(state: Arc<AppState>, auth: AuthUser, mut socket: WebSocket) 
                                 let device_label = sanitize_ws_label(&device_label);
                                 let active_path = sanitize_ws_path(&active_path);
                                 let active_summary = sanitize_ws_summary(&active_summary);
-                                if let Err(err) = state.db.upsert_device_presence(
-                                    &uid,
-                                    &device_id,
-                                    &device_label,
-                                    form_factor,
-                                    &active_path,
-                                    &active_summary,
-                                ) {
-                                    warn!(error = %err, user_id = %uid, "Failed persisting DeviceHello");
+                                let db = state.db.clone();
+                                let uid_c = uid.clone();
+                                let did_c = device_id.clone();
+                                let dlabel_c = device_label.clone();
+                                let apath_c = active_path.clone();
+                                let asum_c = active_summary.clone();
+                                let upsert_res = tokio::task::spawn_blocking(move || {
+                                    db.upsert_device_presence(
+                                        &uid_c,
+                                        &did_c,
+                                        &dlabel_c,
+                                        form_factor,
+                                        &apath_c,
+                                        &asum_c,
+                                    )
+                                })
+                                .await;
+                                if !matches!(upsert_res, Ok(Ok(()))) {
+                                    warn!(user_id = %uid, "Failed persisting DeviceHello");
                                     let _ = send_ws_event(
                                         &mut socket,
                                         &WsServerEvent::Error {
@@ -1069,12 +1214,18 @@ async fn handle_ws(state: Arc<AppState>, auth: AuthUser, mut socket: WebSocket) 
                                         last_seen_at: now,
                                     },
                                 );
-                                match (
-                                    state.db.get_workspace_state(&uid),
-                                    state.db.list_user_drafts(&uid),
-                                    state.chat.merged_devices(&state.db, &uid),
-                                ) {
-                                    (Ok(ws_state), Ok(drafts), Ok(devices)) => {
+                                let db = state.db.clone();
+                                let chat = state.chat.clone();
+                                let uid_c = uid.clone();
+                                let snap_res = tokio::task::spawn_blocking(move || {
+                                    let ws_state = db.get_workspace_state(&uid_c)?;
+                                    let drafts = db.list_user_drafts(&uid_c)?;
+                                    let devices = chat.merged_devices(&db, &uid_c)?;
+                                    ApiResult::Ok((ws_state, drafts, devices))
+                                })
+                                .await;
+                                match snap_res {
+                                    Ok(Ok((ws_state, drafts, devices))) => {
                                         let snapshot = SyncSnapshotResponse {
                                             state: ws_state,
                                             drafts,
@@ -1115,18 +1266,28 @@ async fn handle_ws(state: Arc<AppState>, auth: AuthUser, mut socket: WebSocket) 
                                     .await;
                                     continue;
                                 }
-                                match state.db.update_workspace_state(&uid, &patch) {
-                                    Ok(ws_state) => {
-                                        state.chat.update_device_connection(
-                                            &uid,
-                                            conn_id,
-                                            &ws_state.last_device_id,
-                                            &ws_state.last_device_label,
-                                            patch.form_factor,
-                                            &ws_state.last_path,
-                                            &ws_state.last_activity_summary,
-                                            &ws_state.updated_at,
-                                        );
+                                let db = state.db.clone();
+                                let chat = state.chat.clone();
+                                let uid_c = uid.clone();
+                                let patch_form_factor = patch.form_factor;
+                                let sync_res = tokio::task::spawn_blocking(move || -> ApiResult<_> {
+                                    let ws_state = db.update_workspace_state(&uid_c, &patch)?;
+                                    chat.update_device_connection(
+                                        &uid_c,
+                                        conn_id,
+                                        &ws_state.last_device_id,
+                                        &ws_state.last_device_label,
+                                        patch_form_factor,
+                                        &ws_state.last_path,
+                                        &ws_state.last_activity_summary,
+                                        &ws_state.updated_at,
+                                    );
+                                    let devices = chat.merged_devices(&db, &uid_c).ok();
+                                    Ok((ws_state, devices))
+                                })
+                                .await;
+                                match sync_res {
+                                    Ok(Ok((ws_state, devices))) => {
                                         let origin_device_id = ws_state.last_device_id.clone();
                                         let origin_device_label = ws_state.last_device_label.clone();
                                         state.chat.send_to_user(
@@ -1137,15 +1298,15 @@ async fn handle_ws(state: Arc<AppState>, auth: AuthUser, mut socket: WebSocket) 
                                                 origin_device_label,
                                             },
                                         );
-                                        if let Ok(devices) = state.chat.merged_devices(&state.db, &uid) {
+                                        if let Some(devices) = devices {
                                             state.chat.send_to_user(
                                                 &uid,
                                                 WsServerEvent::DevicesUpdated { devices },
                                             );
                                         }
                                     }
-                                    Err(err) => {
-                                        warn!(error = %err, user_id = %uid, "Failed updating workspace state over WS");
+                                    _ => {
+                                        warn!(user_id = %uid, "Failed updating workspace state over WS");
                                         let _ = send_ws_event(
                                             &mut socket,
                                             &WsServerEvent::Error {
@@ -1179,8 +1340,15 @@ async fn handle_ws(state: Arc<AppState>, auth: AuthUser, mut socket: WebSocket) 
                                 }
                                 let device_label = sanitize_ws_label(&device_label);
                                 if payload_json.trim().is_empty() {
-                                    match state.db.delete_user_draft(&uid, &scope) {
-                                        Ok(revision) => {
+                                    let db = state.db.clone();
+                                    let uid_c = uid.clone();
+                                    let scope_c = scope.clone();
+                                    let del_res = tokio::task::spawn_blocking(move || {
+                                        db.delete_user_draft(&uid_c, &scope_c)
+                                    })
+                                    .await;
+                                    match del_res {
+                                        Ok(Ok(revision)) => {
                                             state.chat.send_to_user(
                                                 &uid,
                                                 WsServerEvent::DraftCleared {
@@ -1191,8 +1359,8 @@ async fn handle_ws(state: Arc<AppState>, auth: AuthUser, mut socket: WebSocket) 
                                                 },
                                             );
                                         }
-                                        Err(err) => {
-                                            warn!(error = %err, user_id = %uid, "Failed clearing draft over WS");
+                                        _ => {
+                                            warn!(user_id = %uid, "Failed clearing draft over WS");
                                             let _ = send_ws_event(
                                                 &mut socket,
                                                 &WsServerEvent::Error {
@@ -1209,14 +1377,20 @@ async fn handle_ws(state: Arc<AppState>, auth: AuthUser, mut socket: WebSocket) 
                                         device_id,
                                         device_label,
                                     };
-                                    match state.db.upsert_user_draft(&uid, &req) {
-                                        Ok(draft) => {
+                                    let db = state.db.clone();
+                                    let uid_c = uid.clone();
+                                    let upsert_res = tokio::task::spawn_blocking(move || {
+                                        db.upsert_user_draft(&uid_c, &req)
+                                    })
+                                    .await;
+                                    match upsert_res {
+                                        Ok(Ok(draft)) => {
                                             state
                                                 .chat
                                                 .send_to_user(&uid, WsServerEvent::DraftSynced { draft });
                                         }
-                                        Err(err) => {
-                                            warn!(error = %err, user_id = %uid, "Failed syncing draft over WS");
+                                        _ => {
+                                            warn!(user_id = %uid, "Failed syncing draft over WS");
                                             let _ = send_ws_event(
                                                 &mut socket,
                                                 &WsServerEvent::Error {
@@ -1246,8 +1420,15 @@ async fn handle_ws(state: Arc<AppState>, auth: AuthUser, mut socket: WebSocket) 
                                     continue;
                                 }
                                 let device_label = sanitize_ws_label(&device_label);
-                                match state.db.delete_user_draft(&uid, &scope) {
-                                    Ok(revision) => {
+                                let db = state.db.clone();
+                                let uid_c = uid.clone();
+                                let scope_c = scope.clone();
+                                let del_res = tokio::task::spawn_blocking(move || {
+                                    db.delete_user_draft(&uid_c, &scope_c)
+                                })
+                                .await;
+                                match del_res {
+                                    Ok(Ok(revision)) => {
                                         state.chat.send_to_user(
                                             &uid,
                                             WsServerEvent::DraftCleared {
@@ -1258,8 +1439,8 @@ async fn handle_ws(state: Arc<AppState>, auth: AuthUser, mut socket: WebSocket) 
                                             },
                                         );
                                     }
-                                    Err(err) => {
-                                        warn!(error = %err, user_id = %uid, "Failed clearing draft over WS");
+                                    _ => {
+                                        warn!(user_id = %uid, "Failed clearing draft over WS");
                                         let _ = send_ws_event(
                                             &mut socket,
                                             &WsServerEvent::Error {
@@ -1303,25 +1484,59 @@ async fn handle_ws(state: Arc<AppState>, auth: AuthUser, mut socket: WebSocket) 
             }
             ev = rx.recv() => {
                 match ev {
-                    Ok(env) => {
-                        if env
-                            .target_user_id
-                            .as_deref()
-                            .is_none_or(|uid| uid == auth.session.user.id)
-                            && send_ws_event(&mut socket, &env.event).await.is_err()
-                        {
+                    Ok(event) => {
+                        if send_ws_event(&mut socket, &event).await.is_err() {
                             break;
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                        warn!(skipped, user_id = %auth.session.user.id, "WebSocket broadcast consumer lagged");
-                        continue;
+                        warn!(
+                            skipped,
+                            user_id = %auth.session.user.id,
+                            "WebSocket global broadcast consumer lagged; closing for resync"
+                        );
+                        let _ = socket
+                            .send(Message::Close(Some(CloseFrame {
+                                code: WS_CLOSE_RESYNC_CODE,
+                                reason: Cow::Borrowed("resync"),
+                            })))
+                            .await;
+                        break;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            user_ev = user_rx.recv() => {
+                match user_ev {
+                    Ok(event) => {
+                        if send_ws_event(&mut socket, &event).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        warn!(
+                            skipped,
+                            user_id = %auth.session.user.id,
+                            "WebSocket user event consumer lagged; closing for resync"
+                        );
+                        let _ = socket
+                            .send(Message::Close(Some(CloseFrame {
+                                code: WS_CLOSE_RESYNC_CODE,
+                                reason: Cow::Borrowed("resync"),
+                            })))
+                            .await;
+                        break;
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
             _ = keepalive.tick() => {
-                if !matches!(state.db.get_session(&auth.session.token_hash), Ok(Some(_))) {
+                let db = state.db.clone();
+                let token_hash = auth.session.token_hash.clone();
+                let valid = tokio::task::spawn_blocking(move || db.get_session(&token_hash))
+                    .await
+                    .is_ok_and(|res| matches!(res, Ok(Some(_))));
+                if !valid {
                     let _ = socket.send(Message::Close(None)).await;
                     break;
                 }

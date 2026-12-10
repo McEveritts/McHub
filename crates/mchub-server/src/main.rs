@@ -33,20 +33,35 @@ async fn main() -> anyhow::Result<()> {
     let pruner_state = state.clone();
     let mut pruner_shutdown = shutdown_rx.clone();
     let pruner_handle = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(15 * 60));
-        interval.tick().await;
+        let mut prune_interval = tokio::time::interval(Duration::from_secs(15 * 60));
+        prune_interval.tick().await;
+        let mut alert_retry_interval = tokio::time::interval(Duration::from_secs(30));
+        alert_retry_interval.tick().await;
         loop {
             tokio::select! {
-                _ = interval.tick() => {
-                    match pruner_state.db.prune_expired_sessions() {
-                        Ok(n) if n > 0 => tracing::debug!(pruned = n, "Pruned expired sessions"),
-                        Ok(_) => {}
-                        Err(err) => tracing::warn!(error = %err, "Failed to prune expired sessions"),
+                _ = prune_interval.tick() => {
+                    let db = pruner_state.db.clone();
+                    let res = tokio::task::spawn_blocking(move || {
+                        (db.prune_expired_sessions(), db.prune_expired_mutes())
+                    })
+                    .await;
+                    if let Ok((sess_res, mute_res)) = res {
+                        match sess_res {
+                            Ok(n) if n > 0 => tracing::debug!(pruned = n, "Pruned expired sessions"),
+                            Ok(_) => {}
+                            Err(err) => tracing::warn!(error = %err, "Failed to prune expired sessions"),
+                        }
+                        match mute_res {
+                            Ok(n) if n > 0 => tracing::debug!(pruned = n, "Pruned expired mutes"),
+                            Ok(_) => {}
+                            Err(err) => tracing::warn!(error = %err, "Failed to prune expired mutes"),
+                        }
                     }
-                    match pruner_state.db.prune_expired_mutes() {
-                        Ok(n) if n > 0 => tracing::debug!(pruned = n, "Pruned expired mutes"),
-                        Ok(_) => {}
-                        Err(err) => tracing::warn!(error = %err, "Failed to prune expired mutes"),
+                }
+                _ = alert_retry_interval.tick() => {
+                    let delivered = mchub_server::webhooks::process_pending_vote_alerts(&pruner_state).await;
+                    if delivered > 0 {
+                        tracing::info!(delivered, "Delivered pending vote-threshold alerts");
                     }
                 }
                 _ = pruner_shutdown.changed() => {
@@ -62,12 +77,27 @@ async fn main() -> anyhow::Result<()> {
             let _ = shutdown_rx.changed().await;
             return;
         }
-        if mchub_server::backup::list_backups(&backup_state.config)
-            .is_ok_and(|list| list.backups.is_empty())
-        {
-            if let Err(err) = mchub_server::backup::run_backup(&backup_state, None) {
-                tracing::warn!(error = %err, "Initial SQLite backup failed");
+        let cfg_for_delay = backup_state.config.clone();
+        let initial_delay = tokio::task::spawn_blocking(move || {
+            mchub_server::backup::next_backup_delay(&cfg_for_delay)
+        })
+        .await
+        .unwrap_or(Duration::ZERO);
+        if !initial_delay.is_zero() {
+            tokio::select! {
+                _ = tokio::time::sleep(initial_delay) => {}
+                _ = shutdown_rx.changed() => return,
             }
+        }
+        let state_for_initial = backup_state.clone();
+        match tokio::task::spawn_blocking(move || {
+            mchub_server::backup::run_backup(&state_for_initial, None)
+        })
+        .await
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => tracing::warn!(error = %err, "Initial SQLite backup failed"),
+            Err(err) => tracing::warn!(error = %err, "Initial SQLite backup task failed"),
         }
         let secs = backup_state
             .config
@@ -79,8 +109,15 @@ async fn main() -> anyhow::Result<()> {
         loop {
             tokio::select! {
                 _ = interval.tick() => {
-                    if let Err(err) = mchub_server::backup::run_backup(&backup_state, None) {
-                        tracing::warn!(error = %err, "Scheduled SQLite backup failed");
+                    let state_for_run = backup_state.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        mchub_server::backup::run_backup(&state_for_run, None)
+                    })
+                    .await
+                    {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(err)) => tracing::warn!(error = %err, "Scheduled SQLite backup failed"),
+                        Err(err) => tracing::warn!(error = %err, "Scheduled SQLite backup task failed"),
                     }
                 }
                 _ = shutdown_rx.changed() => {
