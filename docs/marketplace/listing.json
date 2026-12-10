@@ -13,11 +13,11 @@
   ],
   "version": "0.1.4",
   "license": "MIT",
-  "repository": "https://github.com/OWNER/mchub",
-  "documentation_url": "https://github.com/OWNER/mchub#readme",
+  "repository": "https://github.com/McEveritts/McHub",
+  "documentation_url": "https://github.com/McEveritts/McHub#readme",
   "icon": "assets/icon.svg",
   "container": {
-    "image": "ghcr.io/OWNER/mchub:0.1.4",
+    "image": "ghcr.io/mceveritts/mchub:0.1.4",
     "architectures": [
       "linux/amd64",
       "linux/arm64"
