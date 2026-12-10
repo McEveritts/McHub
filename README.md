@@ -2,7 +2,7 @@
 
 # McHub
 
-**McHub** (`https://hub.x.x`) is a self-hosted Rust + WebAssembly community hub built around **Jellyfin** accounts, styled to match **AetherFlow UI v2 ("Softened A")** — flat fill-first surfaces, zero gradients/glass/page-shadows, self-hosted `AF Inter` variable typography, 24×24 Lucide stroke icons, strict CSP (`style-src 'self'`), and full dark/light theme parity.
+**McHub** (e.g., `https://hub.example.com`) is a self-hosted Rust + WebAssembly community hub built around **Jellyfin** accounts, styled to match **AetherFlow UI v2 ("Softened A")** — flat fill-first surfaces, zero gradients/glass/page-shadows, self-hosted `AF Inter` variable typography, 24×24 Lucide stroke icons, strict CSP (`style-src 'self'`), and full dark/light theme parity.
 
 ## Features
 
@@ -14,72 +14,196 @@
 - **Guided Help & Fixes (`/issues`) & Admin Operations** — Everyday problem reporting with device picker, live catalog autocomplete, active stream auto-detection, duplicate report suggestions, `Me too` confirmation voting, EXIF-stripped screenshot uploads, humanized transcode diagnostics, and an Admin Operations drawer (live stream pulse, device insights, moderation, webhook alerts, and rotating SQLite `VACUUM INTO` backups).
 - **TV & App Setup (`/guide`) & Connect a TV** — Step-by-step setup cards for Apple TV, Roku, Amazon Fire TV, Google TV & Android TV, iPhone & iPad, and Web Browser, with one-click watch address copy and 6-digit Jellyfin Quick Connect TV pairing.
 
+## Screenshots
+
+> *Screenshots (`docs/screenshots/`) are being prepared for the public launch and AetherFlow Marketplace listing — desktop dark/light, mobile bottom dock, and foldable dual-pane captures will appear here.*
+
 ## Workspace layout
 
 - [`crates/mchub-models`](crates/mchub-models) — Shared `serde` DTOs, validation bounds, and canonical enums compiled for both native and `wasm32-unknown-unknown`.
-- [`crates/mchub-server`](crates/mchub-server) — Axum 0.7 backend, bundled SQLite (`rusqlite` WAL), AES-256-GCM token vault, Jellyfin client, Jellyseerr SSO authenticating reverse proxy, WebSocket chat broker, and issue tracker API.
+- [`crates/mchub-server`](crates/mchub-server) — Axum 0.7 backend, bundled SQLite (`rusqlite` WAL), AES-256-GCM token vault, Jellyfin client, Jellyseerr SSO authenticating reverse proxy, WebSocket chat broker, sync engine, and issue tracker API.
 - [`crates/mchub-web`](crates/mchub-web) — Leptos 0.8 CSR WebAssembly SPA styled via [`styles/mchub.css`](styles/mchub.css).
-- [`deploy/`](deploy) — Example reverse-proxy configs for `https://hub.x.x` (Caddy and Nginx with WebSocket upgrade).
-- [`scripts/`](scripts) — `build.sh` (full WASM + native release build) and `dev.sh` (local runner with optional `--demo`).
+- [`deploy/`](deploy) — Hardened `systemd` unit ([`mchub.service`](deploy/mchub.service)) and reverse-proxy templates ([`Caddyfile.example`](deploy/Caddyfile.example), [`nginx.conf.example`](deploy/nginx.conf.example)).
+- [`scripts/`](scripts) — `build.sh` (full WASM + native release build), `dev.sh` (local runner with optional `--demo`), and `finalize_dist.py` (Trunk CSP post-build hook).
+- [`ARCHITECTURE.md`](ARCHITECTURE.md) — Complete HTTP/WebSocket API contract, module map, and AetherFlow UI v2 CSS vocabulary.
 
 ## Quickstart
 
-### 1. Build (WASM frontend + native server)
+### Option 1: Docker & Docker Compose (Recommended)
 
-Prerequisites: Rust stable with `wasm32-unknown-unknown` target and [`trunk`](https://trunkrs.dev/).
+1. Copy [`.env.example`](.env.example) to `.env` and set your `MCHUB_PUBLIC_URL`, `JELLYFIN_URL`, and optional `JELLYSEERR_URL`:
+   ```bash
+   cp .env.example .env
+   ```
+2. Build and start the container:
+   ```bash
+   docker compose up -d
+   ```
+   [`docker-compose.yml`](docker-compose.yml) maps `127.0.0.1:8080:8080` by default, mounts a persistent named volume at `/data`, runs as non-root UID `10001` with a read-only root filesystem, and health-checks `/api/hub/health`.
+3. Put a TLS-terminating reverse proxy ([`deploy/Caddyfile.example`](deploy/Caddyfile.example) or [`deploy/nginx.conf.example`](deploy/nginx.conf.example)) in front of `127.0.0.1:8080`, then set `MCHUB_TRUST_PROXY=true` in `.env` and restart (`docker compose up -d`).
 
-```bash
-./scripts/build.sh
-```
+> **Note:** Inside Docker, `docker-compose.yml` overrides `MCHUB_BIND=0.0.0.0:8080`, `MCHUB_DATA_DIR=/data`, and `MCHUB_DIST_DIR=/app/dist` so the host loopback port mapping works seamlessly with `.env.example`.
 
-This outputs:
-- `./dist/` — compiled Leptos WebAssembly bundle and static assets
-- `./target/release/mchub-server` — standalone native server binary (serves both APIs, proxy, WebSockets, and `./dist/`)
+### Option 2: Local first test from source (Demo Mode — no Jellyfin required)
 
-### 2. Local first test (Demo Mode — no Jellyfin required)
+Prerequisites: Rust stable with `wasm32-unknown-unknown`, [`trunk`](https://trunkrs.dev/), and Python 3.
 
 ```bash
 ./scripts/dev.sh --demo
 ```
 
-Open `http://127.0.0.1:8080` and sign in with either demo account:
-- Member: `alex` / `demo`
+Open `http://127.0.0.1:8080` and sign in with a demo account:
+- Member: `alex` / `demo` (or `sam` / `demo`)
 - Administrator: `admin` / `admin`
 
-Demo mode ships a deterministic Jellyfin catalog, flat poster placeholders, seeded `#tv`/`#movies`/`#live-tv` discussions, sample issue reports, and a built-in preview at `/seerr-proxy/` showing the logged-in user.
+Demo mode ships a deterministic Jellyfin catalog, flat poster placeholders, seeded `#tv`/`#movies`/`#live-tv` discussions, sample issue reports, and a built-in preview at `/seerr-proxy/` showing the logged-in user. **Never enable `MCHUB_DEMO_MODE=true` on a public deployment.**
 
-### 3. Connect live Jellyfin & Jellyseerr (`https://hub.x.x`)
+### Option 3: Bare-metal Linux with `systemd`
 
-Copy [`.env.example`](.env.example) to `.env` and fill in your upstream URLs:
+1. Build from source (`./scripts/build.sh`) or extract a release tarball from GitHub Releases.
+2. Create a dedicated system user and install the binary + `./dist` bundle:
+   ```bash
+   sudo useradd --system --home-dir /var/lib/mchub --shell /usr/sbin/nologin mchub
+   sudo install -d -m 0755 /opt/mchub
+   sudo install -m 0755 target/release/mchub-server /opt/mchub/mchub-server
+   sudo cp -r dist /opt/mchub/dist
+   ```
+3. Configure `/etc/mchub/mchub.env` (restrict permissions so secrets are not world-readable):
+   ```bash
+   sudo install -d -m 0750 -o root -g mchub /etc/mchub
+   sudo install -m 0640 -o root -g mchub .env.example /etc/mchub/mchub.env
+   ```
+   Edit `/etc/mchub/mchub.env` to set `MCHUB_DATA_DIR=/var/lib/mchub`, `MCHUB_DIST_DIR=/opt/mchub/dist`, `MCHUB_PUBLIC_URL`, `JELLYFIN_URL`, and any optional integrations. Keep `MCHUB_BIND=127.0.0.1:8080`.
+4. Install and start the hardened unit from [`deploy/mchub.service`](deploy/mchub.service):
+   ```bash
+   sudo install -m 0644 deploy/mchub.service /etc/systemd/system/mchub.service
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now mchub
+   sudo systemctl status mchub
+   ```
+5. Front `127.0.0.1:8080` with Caddy ([`deploy/Caddyfile.example`](deploy/Caddyfile.example)) or Nginx ([`deploy/nginx.conf.example`](deploy/nginx.conf.example)) for HTTPS at `https://hub.example.com`, and set `MCHUB_TRUST_PROXY=true` in `/etc/mchub/mchub.env`.
 
-```bash
-cp .env.example .env
-```
+## Configuration Reference
 
-Key environment variables:
+McHub loads environment variables from the process environment and an optional `.env` file in the working directory (`dotenvy`). Every environment variable read by `mchub-server` is listed below.
 
-| Variable | Description | Default |
-| :--- | :--- | :--- |
-| `MCHUB_BIND` | Listen address | `0.0.0.0:8080` |
-| `MCHUB_PUBLIC_URL` | External origin for CSRF checks & `Secure` cookies | `https://hub.x.x` |
-| `MCHUB_TRUST_PROXY` | Honor `X-Forwarded-Proto` / `X-Real-IP` behind Caddy/Nginx | `false` (set `true` behind TLS proxy) |
-| `MCHUB_DATA_DIR` | SQLite DB & auto-generated `master.key` (`0600`) directory | `./data` |
-| `MCHUB_DIST_DIR` | Built WASM frontend directory | `./dist` |
-| `MCHUB_SESSION_SECRET` | Optional 64-hex key or passphrase for AES-256-GCM vault | Auto-generated `master.key` |
-| `JELLYFIN_URL` | Server-reachable Jellyfin URL (e.g. `http://127.0.0.1:8096`) | — |
-| `JELLYFIN_PUBLIC_URL` | Browser-facing Jellyfin URL for watch links | `JELLYFIN_URL` |
-| `JELLYSEERR_URL` | Server-reachable Jellyseerr / Seerr URL (e.g. `http://127.0.0.1:5055`) | — |
-| `MCHUB_DEMO_MODE` | Opt-in mock mode for local testing (keep `false` in prod!) | `false` |
+### Core Server, Security & Sessions
 
-Run the server:
+| Variable | Description | Default | Secret |
+| :--- | :--- | :--- | :--- |
+| `MCHUB_BIND` | Socket address and port to listen on. Use `127.0.0.1:8080` behind a local reverse proxy; Docker sets `0.0.0.0:8080`. | `0.0.0.0:8080` (`.env.example`: `127.0.0.1:8080`) | No |
+| `MCHUB_PUBLIC_URL` | External `http`/`https` origin used for CSRF checks, `Secure` cookies, and outbound alert links (e.g. `https://hub.example.com`). Always set explicitly in production. | Set explicitly | No |
+| `MCHUB_DATA_DIR` | Directory for `mchub.sqlite`, auto-generated `master.key`, `uploads/issues/`, and `backups/`. | `./data` (Docker: `/data`) | No |
+| `MCHUB_DIST_DIR` | Directory containing the compiled WASM frontend (`trunk build --release`). | `./dist` (Docker: `/app/dist`) | No |
+| `MCHUB_SESSION_SECRET` | Optional 64-char hex key (`openssl rand -hex 32`) for the AES-256-GCM token vault. If omitted, McHub generates `$MCHUB_DATA_DIR/master.key` (`0600`). | Auto-generated `master.key` | **Yes** |
+| `MCHUB_SESSION_TTL_HOURS` | Session cookie lifetime in hours (clamped `1..=720`). | `168` (7 days) | No |
+| `MCHUB_TRUST_PROXY` | Honor `X-Forwarded-Proto`, `X-Forwarded-Host`, `X-Real-IP`, and `X-Forwarded-For`. Enable **only** when reachable exclusively through your own reverse proxy. | `false` | No |
+| `MCHUB_DEMO_MODE` | Opt-in mock mode without live Jellyfin/Jellyseerr (`alex`/`demo`, `sam`/`demo`, `admin`/`admin`). Keep `false` in production. | `false` | No |
+| `RUST_LOG` | `tracing_subscriber` log filter expression. | `mchub_server=info,tower_http=info` | No |
 
-```bash
-./target/release/mchub-server
-```
+### Upstream Media Services
 
-Put Caddy ([`deploy/Caddyfile.example`](deploy/Caddyfile.example)) or Nginx ([`deploy/nginx.conf.example`](deploy/nginx.conf.example)) in front of `127.0.0.1:8080` for TLS at `https://hub.x.x`.
+| Variable | Description | Default | Secret |
+| :--- | :--- | :--- | :--- |
+| `JELLYFIN_URL` | Server-reachable Jellyfin base URL (e.g. `http://127.0.0.1:8096`). Required when `MCHUB_DEMO_MODE=false`. | — | No |
+| `JELLYFIN_PUBLIC_URL` | Browser-facing Jellyfin URL for "Open in Jellyfin" links and TV Setup copy button (e.g. `https://watch.example.com`). | `JELLYFIN_URL` | No |
+| `JELLYFIN_API_KEY` | Jellyfin API key used for `/Sessions` playback diagnostics, live Admin Pulse, and metadata refresh. | — | **Yes** |
+| `JELLYSEERR_URL` | Server-reachable Jellyseerr / Seerr base URL (e.g. `http://127.0.0.1:5055`). | — | No |
+| `JELLYSEERR_PUBLIC_URL` | Optional browser-facing Jellyseerr URL hint (Requests UI is proxied same-origin via `/seerr-proxy/`). | — | No |
+| `SONARR_URL` | Optional Sonarr base URL for the Home "Coming soon" TV calendar strip. | — | No |
+| `SONARR_API_KEY` | Sonarr API key (required with `SONARR_URL`). | — | **Yes** |
+| `RADARR_URL` | Optional Radarr base URL for the Home "Coming soon" movie calendar strip. | — | No |
+| `RADARR_API_KEY` | Radarr API key (required with `RADARR_URL`). | — | **Yes** |
 
-## Verification
+### Inbound Webhooks
+
+| Variable | Description | Default | Secret |
+| :--- | :--- | :--- | :--- |
+| `MCHUB_SEERR_WEBHOOK_SECRET` | Shared secret for `POST /api/hub/webhooks/seerr` (sent via `X-McHub-Webhook-Secret` or `Authorization: Bearer`). Endpoint fails closed (`503`) when unset. | — (disabled) | **Yes** |
+| `MCHUB_INGEST_WEBHOOK_SECRET` | Shared secret for batched "Just Added" posts at `POST /api/hub/webhooks/just-added` (Jellyfin Webhook Plugin, Sonarr, Radarr). Endpoint fails closed (`503`) when unset. | — (disabled) | **Yes** |
+| `MCHUB_INGEST_DEBOUNCE_SECS` | Debounce window in seconds before flushing batched "Just Added" Library Bot posts (clamped `1..=300`). | `12` | No |
+
+### Outbound Admin Alert Webhooks
+
+Alerts fire on new issues, `Outage` severity reports, and when an issue's `Me too` votes reach `MCHUB_ALERT_VOTE_THRESHOLD`. Test configured channels from the Admin Operations drawer (`POST /api/hub/admin/alerts/test`).
+
+| Variable | Description | Default | Secret |
+| :--- | :--- | :--- | :--- |
+| `MCHUB_ALERT_DISCORD_WEBHOOK_URL` | Discord incoming webhook URL. | — | **Yes** |
+| `MCHUB_ALERT_NTFY_URL` | ntfy topic URL (use a long random topic on public `ntfy.sh` or a private self-hosted instance). | — | Semi-secret |
+| `MCHUB_ALERT_NTFY_TOKEN` | Optional Bearer token for authenticated ntfy servers. | — | **Yes** |
+| `MCHUB_ALERT_PUSHOVER_TOKEN` | Pushover application API token (requires `MCHUB_ALERT_PUSHOVER_USER`). | — | **Yes** |
+| `MCHUB_ALERT_PUSHOVER_USER` | Pushover user or group key. | — | **Yes** |
+| `MCHUB_PUSHOVER_API_URL` | Optional override for the Pushover API endpoint. | `https://api.pushover.net/1/messages.json` | No |
+| `MCHUB_ALERT_GOTIFY_URL` | Gotify base URL (requires `MCHUB_ALERT_GOTIFY_TOKEN`). | — | No |
+| `MCHUB_ALERT_GOTIFY_TOKEN` | Gotify application token (`X-Gotify-Key`). | — | **Yes** |
+| `MCHUB_ALERT_TELEGRAM_BOT_TOKEN` | Telegram Bot API token (requires `MCHUB_ALERT_TELEGRAM_CHAT_ID`). | — | **Yes** |
+| `MCHUB_ALERT_TELEGRAM_CHAT_ID` | Telegram target chat or channel ID. | — | No |
+| `MCHUB_TELEGRAM_API_BASE` | Optional override for the Telegram Bot API base URL. | `https://api.telegram.org` | No |
+| `MCHUB_ALERT_VOTE_THRESHOLD` | `Me too` vote count that triggers a one-shot vote-spike admin alert (clamped `2..=100`). | `3` | No |
+
+### Rate Limits & Scheduled Backups
+
+| Variable | Description | Default | Secret |
+| :--- | :--- | :--- | :--- |
+| `MCHUB_CHAT_RATE_LIMIT_MAX` | Max chat messages per non-admin user per window (clamped `1..=120`). | `8` | No |
+| `MCHUB_CHAT_RATE_LIMIT_WINDOW_SECS` | Chat rate-limit sliding window in seconds (clamped `1..=3600`). | `15` | No |
+| `MCHUB_ISSUE_RATE_LIMIT_MAX` | Max new issue reports per non-admin user per window (clamped `1..=100`). | `10` | No |
+| `MCHUB_ISSUE_RATE_LIMIT_WINDOW_SECS` | Issue creation rate-limit window in seconds (clamped `10..=86400`). | `600` | No |
+| `MCHUB_BACKUP_ENABLED` | Enable automatic online SQLite `VACUUM INTO` backups. | `true` | No |
+| `MCHUB_BACKUP_INTERVAL_HOURS` | Hours between scheduled backups (clamped `1..=168`). | `6` | No |
+| `MCHUB_BACKUP_RETAIN_COUNT` | Number of most recent backup files kept before pruning older ones (clamped `1..=365`). | `14` | No |
+
+## Backup & Restore
+
+### How backups work
+
+When `MCHUB_BACKUP_ENABLED=true` (the default), McHub creates consistent online snapshots using SQLite's `VACUUM INTO` into `$MCHUB_DATA_DIR/backups/mchub-backup-<YYYYMMDD-HHMMSS>-<id>.sqlite` (directory mode `0700`, files mode `0600`) on startup if none exist, every `MCHUB_BACKUP_INTERVAL_HOURS`, and on demand from the Admin Operations drawer (`POST /api/hub/admin/backups/run`).
+
+For complete disaster recovery, also back up off-host:
+- `$MCHUB_DATA_DIR/master.key` (if you do not set `MCHUB_SESSION_SECRET` — without the key, active encrypted session tokens are invalidated and users simply sign in again)
+- `$MCHUB_DATA_DIR/uploads/issues/` (sanitized screenshot attachments)
+- Your `.env` / `/etc/mchub/mchub.env` configuration file
+
+### Restoring a SQLite backup
+
+1. **Stop the McHub server** cleanly so no writes are in flight:
+   ```bash
+   # systemd:
+   sudo systemctl stop mchub
+   # or Docker Compose:
+   docker compose stop mchub
+   ```
+2. **Copy the current database aside** (safety fallback) and remove WAL/SHM sidecar files:
+   ```bash
+   DATA_DIR=/var/lib/mchub  # or your Docker volume mount / ./data
+   cp "$DATA_DIR/mchub.sqlite" "$DATA_DIR/mchub.sqlite.pre-restore"
+   rm -f "$DATA_DIR/mchub.sqlite-wal" "$DATA_DIR/mchub.sqlite-shm"
+   ```
+3. **Replace `mchub.sqlite` with the chosen backup** and preserve strict ownership and `0600` permissions:
+   ```bash
+   cp "$DATA_DIR/backups/mchub-backup-YYYYMMDD-HHMMSS-xxxxxx.sqlite" "$DATA_DIR/mchub.sqlite"
+   chmod 0600 "$DATA_DIR/mchub.sqlite"
+   # On systemd, ensure ownership matches the service user:
+   sudo chown mchub:mchub "$DATA_DIR/mchub.sqlite"
+   ```
+4. **Start McHub** and verify `/api/hub/health` returns `{"status":"ok",...}`:
+   ```bash
+   sudo systemctl start mchub
+   # or: docker compose start mchub
+   curl -fsS http://127.0.0.1:8080/api/hub/health
+   ```
+
+## Upgrading
+
+1. Review [`CHANGELOG.md`](CHANGELOG.md) for any breaking configuration or deployment changes.
+2. Trigger an on-demand SQLite backup from the **Admin Operations** drawer (or copy `$MCHUB_DATA_DIR/mchub.sqlite` after stopping McHub).
+3. Update **both** `mchub-server` and `./dist/` together so the frontend bundle matches the server API contract:
+   - **Docker Compose**: pull or rebuild the image and recreate the container (`docker compose pull && docker compose up -d`, or `docker compose up -d --build`). Your `/data` named volume is preserved automatically.
+   - **systemd / tarball**: stop `mchub`, replace `/opt/mchub/mchub-server` and `/opt/mchub/dist`, and start `mchub`.
+4. Verify `GET /api/hub/health` and check logs (`journalctl -u mchub -n 50` or `docker compose logs --tail 50 mchub`).
+
+## Verification & Development
 
 ```bash
 # Shared models + server unit & integration tests (incl. mock Jellyfin/Jellyseerr SSO proxy + WS)
@@ -88,21 +212,35 @@ cargo test
 # AetherFlow UI v2 static design-contract tests
 cargo test -p mchub-web --test design_contract
 
+# WASM compile check
+cargo check -p mchub-web --target wasm32-unknown-unknown
+
 # Lints & formatting
 cargo clippy --all-targets -- -D warnings
-cargo fmt --check
+cargo fmt --all -- --check
 ```
+
+See [`CONTRIBUTING.md`](CONTRIBUTING.md) for toolchain setup and the enforced AetherFlow UI v2 rules.
 
 ## Security notes
 
 - **Fail closed**: When `MCHUB_DEMO_MODE=false` (the default) and `JELLYFIN_URL` is unset or unreachable, login fails closed (`503`/`502`).
 - **Encrypted upstream credentials**: Plaintext passwords are used strictly in-memory during sign-in and immediately discarded. Upstream Jellyfin tokens and Jellyseerr cookies are encrypted at rest with AES-256-GCM (random 96-bit nonce per write).
-- **Same-origin isolation**: McHub APIs live under `/api/hub/*`, keeping them completely separate from Jellyseerr's `/api/v1/*` and `/_next/*` routes. McHub's session cookie is never forwarded upstream, and upstream `Set-Cookie` headers are absorbed server-side into the encrypted session vault.
+- **Route separation & cookie vaulting**: McHub APIs live under `/api/hub/*`, keeping them separate from Jellyseerr's `/api/v1/*` and `/_next/*` routes. McHub's session cookie is never forwarded upstream, and upstream `Set-Cookie` headers are absorbed server-side into the encrypted session vault. Because `/seerr-proxy/` serves Jellyseerr under McHub's origin, only proxy a Jellyseerr instance you operate and trust.
 - **CSRF & CSWSH protection**: State-changing `/api/hub/*` routes and `/api/hub/ws` upgrades validate `Origin`/`Referer` against the request `Host` / `MCHUB_PUBLIC_URL`.
-- **Rate limiting**: Login and Seerr connect endpoints enforce a bounded sliding-window rate limiter per client IP and normalized username.
-- **Strict CSP**: McHub serves `style-src 'self'`, `script-src 'self' 'wasm-unsafe-eval'`, and `frame-ancestors 'none'` (while `/seerr-proxy/*` sets `X-Frame-Options: SAMEORIGIN` and `frame-ancestors 'self'` for embedding in the `/seerr` tab).
+- **Rate limiting**: Login, Quick Connect, Seerr connect, chat posting, and issue reporting enforce bounded sliding-window rate limits.
+- **Strict CSP**: McHub serves `style-src 'self'`, `script-src 'self' 'wasm-unsafe-eval'`, and `frame-ancestors 'none'` (while `/seerr-proxy/*` sets `frame-ancestors 'self'` for embedding in the `/seerr` tab).
+
+To report a security issue privately, see [`SECURITY.md`](SECURITY.md).
+
+## Community & License
+
+- **License**: [MIT](LICENSE)
+- **Security Policy**: [SECURITY.md](SECURITY.md)
+- **Contributing**: [CONTRIBUTING.md](CONTRIBUTING.md)
+- **Code of Conduct**: [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
 
 ## Third-party notices
 
-- Self-hosted **Inter** variable font (`public/fonts/LICENSE-Inter.txt`, SIL OFL 1.1).
-- 24×24 stroke icon geometry derived from **Lucide** (`public/LICENSE-Lucide.txt`, ISC / MIT).
+- Self-hosted **Inter** variable font ([`public/fonts/LICENSE-Inter.txt`](public/fonts/LICENSE-Inter.txt), SIL OFL 1.1).
+- 24×24 stroke icon geometry derived from **Lucide** ([`public/LICENSE-Lucide.txt`](public/LICENSE-Lucide.txt), ISC / MIT).

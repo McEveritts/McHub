@@ -1,10 +1,31 @@
-hub.x.x {
+# Example Caddy reverse proxy for McHub (replace hub.example.com with your domain).
+# Set MCHUB_BIND=127.0.0.1:8080 and MCHUB_TRUST_PROXY=true in .env when serving
+# McHub exclusively behind this proxy.
+
+hub.example.com {
     encode zstd gzip
 
+    # Matches McHub's 16 MiB Seerr proxy limit and 4 MiB screenshot upload limit.
+    request_body {
+        max_size 16MB
+    }
+
+    header {
+        # Enable HSTS once HTTPS is verified on your domain.
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        X-Content-Type-Options "nosniff"
+        Referrer-Policy "same-origin"
+        -Server
+    }
+
     reverse_proxy 127.0.0.1:8080 {
+        # Overwrite/strip client-supplied forwarding headers so McHub trusts only Caddy.
         header_up Host {host}
+        header_up X-Forwarded-Host {host}
         header_up X-Real-IP {remote_host}
         header_up X-Forwarded-Proto {scheme}
+        header_up -Forwarded
+        # Disable response buffering for WebSockets (/api/hub/ws) and streaming responses.
         flush_interval -1
     }
 }

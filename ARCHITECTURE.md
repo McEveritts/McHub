@@ -1,564 +1,189 @@
 # McHub Architecture & Shared Contracts
 
-**Public URL:** `https://hub.x.x`
+**Example Public URL:** `https://hub.example.com`
 **Stack:** Rust (Axum 0.7 + bundled SQLite `rusqlite` WAL + AES-256-GCM + `reqwest` rustls) + Leptos 0.8 CSR WebAssembly (`mchub-web`, built with `trunk`).
-**Design System:** AetherFlow UI v2 ("Softened A") — flat fill-first surfaces (`--af-bg-canvas`, `--af-v2-surface-1/2/3/sunken`), faint subtle edges (`--af-v2-border-subtle`), 3-step radius scale (`6px` / `8px` / `12px`, plus `0`, `4px`, `50%`), zero CSS gradients, zero `backdrop-filter`, zero `text-shadow`/`drop-shadow()`, overlay-only `box-shadow`, 2px left-rule callouts, one solid filled primary CTA per active view, strict CSP (`style-src 'self'`, zero inline `style="..."` in Rust templates), complete dark & light theme parity, `AF Inter` self-hosted variable font, 24×24 Lucide stroke icons, >=44px touch targets, reduced motion support.
+**Design System:** AetherFlow UI v2 ("Softened A") — flat fill-first surfaces (`--af-bg-canvas`, `--af-v2-surface-1/2/3/sunken`), faint subtle edges (`--af-v2-border-subtle`), 3-step radius scale (`6px` / `8px` / `12px`, plus `0`, `4px`, `50%`), zero CSS gradients, zero `backdrop-filter`, zero `text-shadow`/`drop-shadow()`, overlay-only `box-shadow`, 2px left-rule callouts, one solid filled primary CTA per active view, strict CSP (`style-src 'self'`, zero inline `style="..."` in Rust templates), complete dark & light theme parity, `AF Inter` self-hosted variable font, 24×24 Lucide stroke icons, >=44px/48px touch targets, foldable viewport-segment layouts, and reduced motion support.
 
 ---
 
-## 1. HTTP & WebSocket API Contract (`/api/hub/*`)
+## 1. HTTP & WebSocket API Contract
 
 All McHub backend endpoints live under `/api/hub/*` so Jellyseerr's `/api/v1/*` and `/_next/*` routes never collide.
 
-### Public & Auth
+- **Body limits**: `/api/hub/*` enforces a `2 MiB` default limit; `/api/hub/issues/:id/screenshot` enforces `MAX_SCREENSHOT_BYTES + 4096` (`4 MiB + 4 KiB`); `/seerr-proxy/*` and Seerr root passthroughs enforce `16 MiB`.
+- **CSRF / CSWSH protection**: State-changing `/api/hub/*` endpoints validate `Origin` / `Referer` against the request `Host` and `MCHUB_PUBLIC_URL`; `GET /api/hub/ws` enforces strict `Origin` matching. Inbound webhooks (`/api/hub/webhooks/*`) authenticate via shared secret instead of session cookies.
+- **Role guards**: Endpoints marked *(admin)* require `auth.session.user.is_admin == true` and return `403 Forbidden` otherwise.
+
+### Public & Auth (`lib.rs`, `auth.rs`)
 - `GET  /api/hub/health` -> `200 { "status": "ok", "demo_mode": bool }`
 - `GET  /api/hub/config` -> `200 PublicConfig`
 - `POST /api/hub/auth/login` (`LoginRequest`) -> `200 SessionResponse` + `Set-Cookie: mchub_session=<opaque>; HttpOnly; SameSite=Lax; Path=/[; Secure]; Max-Age=...`
-  - Authenticates with Jellyfin (`POST {JELLYFIN_URL}/Users/AuthenticateByName`). Never persists plaintext password.
-  - Best-effort parallel/follow-up SSO login against Jellyseerr (`POST {JELLYSEERR_URL}/api/v1/auth/jellyfin`) capturing `connect.sid` cookie jar into encrypted SQLite session (`seerr_cookies_enc`). Login still succeeds if Jellyseerr is down or unlinked (`seerr.connected = false`, `seerr.last_error = Some(...)`).
-  - Rate-limited by IP + lowercase username.
+  - Authenticates with Jellyfin (`POST {JELLYFIN_URL}/Users/AuthenticateByName`). Plaintext passwords are never persisted.
+  - Best-effort follow-up SSO login against Jellyseerr (`POST {JELLYSEERR_URL}/api/v1/auth/jellyfin`) capturing the `connect.sid` cookie jar into the encrypted SQLite session (`seerr_cookies_enc`). Login still succeeds if Jellyseerr is unreachable or unlinked (`seerr.connected = false`, `seerr.last_error = Some(...)`).
+  - Rate-limited via `AppState::login_limiter`.
 - `POST /api/hub/auth/logout` -> `200 { "ok": true }` (deletes session row, clears cookie, notifies Jellyfin best-effort).
 - `GET  /api/hub/auth/me` -> `200 SessionResponse` (or `401`).
 
-### Jellyfin Media (requires session)
-- `GET  /api/hub/media/home` -> `200 MediaHomeResponse`
+### Jellyfin Media & Quick Connect (`media.rs`, `jellyfin.rs`, `upcoming.rs`) — requires session
+- `GET  /api/hub/media/home` -> `200 MediaHomeResponse` (Continue Watching, Recently Added Movies & TV Shows, Live TV, hub counts)
 - `GET  /api/hub/media/search?q=<query>&kind=<movie|series|episode|live_tv>&limit=<1..30>` -> `200 MediaSearchResponse`
 - `GET  /api/hub/media/live` -> `200 Vec<MediaItem>`
-- `GET  /api/hub/media/image/:item_id` -> proxies Jellyfin item Primary/Backdrop image (`image/jpeg|png|webp|svg+xml` in demo mode). Validates `is_safe_media_id`.
+- `GET  /api/hub/media/upcoming` -> `200 Vec<UpcomingDrop>` (aggregated from Sonarr/Radarr calendars with 5-minute `UpcomingCache`, falling back to Jellyseerr or demo schedule)
+- `GET  /api/hub/media/image/:item_id?max_width=<u32>` -> proxies Jellyfin item Primary/Backdrop image (`image/jpeg|png|webp`, or `image/svg+xml` in demo mode). Validates `is_safe_media_id`.
 - `GET  /api/hub/users/:user_id/avatar` -> proxies Jellyfin user avatar (or `404` when absent). Validates `is_safe_media_id`.
+- `GET  /api/hub/jellyfin/quick-connect/status` -> `200 QuickConnectStatus`
+- `POST /api/hub/jellyfin/quick-connect/authorize` (`QuickConnectAuthorizeRequest`) -> `200 QuickConnectAuthorizeResponse` (CSRF-checked, rate-limited)
 
-### Jellyseerr SSO & Authenticating Same-Origin Reverse Proxy (requires session)
-- `GET  /api/hub/seerr/status` -> `200 SeerrStatus` (optionally probes `/api/v1/auth/me` when `?verify=true`)
-- `POST /api/hub/seerr/connect` (`SeerrConnectRequest`) -> `200 SeerrStatus` (authenticates via Jellyfin or Local endpoint, stores encrypted cookie jar on active session; rate-limited)
-- `POST /api/hub/seerr/disconnect` -> `200 SeerrStatus` (clears stored Seerr cookies on active session)
-- `ANY  /seerr-proxy` and `ANY /seerr-proxy/*path` -> authenticated reverse proxy to `JELLYSEERR_URL` injecting the caller's decrypted upstream `Cookie` header. Rewrites `Location`, captures refreshed `Set-Cookie` back into the encrypted session, removes `X-Frame-Options` / rewrites CSP `frame-ancestors 'self'`, rewrites HTML root-relative attributes and injects `<script src="/seerr-bridge.js"></script>` into `<head>` (external script, not inline). In `MCHUB_DEMO_MODE=true` (when no real `JELLYSEERR_URL` is configured or demo mode active), serves a clean built-in interactive demo Jellyseerr preview HTML page showing the currently logged-in Jellyfin user already signed in!
-- Root passthrough routes for Next.js assets/APIs (authenticated only; returns `401` if no session or `404` if Seerr unconfigured):
+### Jellyseerr SSO & Authenticating Reverse Proxy (`seerr.rs`) — requires session
+- `GET  /api/hub/seerr/status?verify=<bool>` -> `200 SeerrStatus` (optionally probes `/api/v1/auth/me` when `verify=true`)
+- `POST /api/hub/seerr/connect` (`SeerrConnectRequest`) -> `200 SeerrStatus` (authenticates via Jellyfin or Local endpoint, stores encrypted cookie jar on active session; CSRF-checked, rate-limited)
+- `POST /api/hub/seerr/disconnect` -> `200 SeerrStatus` (clears stored Seerr cookies on active session; CSRF-checked)
+- `ANY  /seerr-proxy`, `ANY /seerr-proxy/`, `ANY /seerr-proxy/*path` -> authenticated reverse proxy to `JELLYSEERR_URL` injecting the caller's decrypted upstream `Cookie` header. Rewrites `Location`, captures refreshed `Set-Cookie` headers back into the encrypted session, rewrites HTML root-relative attributes, and injects `<script src="/seerr-bridge.js"></script>` into `<head>` (external script, never inline). In `MCHUB_DEMO_MODE=true` without a live `JELLYSEERR_URL`, serves a built-in interactive demo Jellyseerr preview page showing the signed-in user.
+- Authenticated root passthrough routes for Jellyseerr's Next.js assets/APIs (returns `401` if unauthenticated or `404` if Seerr is unconfigured):
   - `ANY /_next/*path`
   - `ANY /api/v1/*path`
   - `ANY /imageproxy/*path`
   - `ANY /avatarproxy/*path`
   - `ANY /images/*path`
 
-### Chat / Discuss (requires session)
-- `GET    /api/hub/chat/channels` -> `200 ChannelsResponse`
+### Chat / Discuss (`chat.rs`) — requires session
+- `GET    /api/hub/chat/users` -> `200 Vec<UserSummary>` (for `@mention` autocomplete)
+- `GET    /api/hub/chat/channels` -> `200 ChannelsResponse` (channels with per-user unread counts + currently online users)
 - `GET    /api/hub/chat/channels/:slug/messages?before=<iso>&q=<search>&limit=<1..150>` -> `200 ChannelMessagesResponse` (top-level messages with `parent_id IS NULL`, plus pinned messages, ordered oldest-to-newest for display)
-- `POST   /api/hub/chat/channels/:slug/messages` (`SendMessageRequest`) -> `201 ChatMessage` (also broadcasts `WsServerEvent::MessageCreated`)
+- `POST   /api/hub/chat/channels/:slug/messages` (`SendMessageRequest`) -> `201 ChatMessage` (checks active mute & `chat_limiter`, notifies `@mentions` & thread participants, broadcasts `WsServerEvent::MessageCreated`)
+- `POST   /api/hub/chat/channels/:slug/read` (`MarkChannelReadRequest`) -> `200 ChannelReadResponse` (persists per-user read cursor, sends `WsServerEvent::ChannelReadUpdated` to user's devices)
 - `GET    /api/hub/chat/messages/:id/thread` -> `200 ThreadResponse`
 - `PATCH  /api/hub/chat/messages/:id` (`EditMessageRequest`) -> `200 ChatMessage` (author only; broadcasts `MessageUpdated`)
-- `PATCH  /api/hub/chat/messages/:id/pin` (`PinMessageRequest`) -> `200 ChatMessage` (admin only; broadcasts `MessageUpdated`)
-- `DELETE /api/hub/chat/messages/:id` -> `200 { "ok": true }` (author or admin; cascades replies; broadcasts `MessageDeleted`)
-- `GET    /api/hub/ws` -> WebSocket upgrade (requires session cookie + valid same-origin `Origin` header). Tracks online presence in `ChatHub`, emits `Ready`, broadcasts `Presence`, forwards `MessageCreated`/`MessageUpdated`/`MessageDeleted`/`Typing`, replies to `Ping` with `Pong`.
+- `DELETE /api/hub/chat/messages/:id` -> `200 { "ok": true }` (author or admin; cascades replies; records admin audit log when deleted by admin; broadcasts `MessageDeleted`)
+- `PATCH  /api/hub/chat/messages/:id/pin` (`PinMessageRequest`) -> `200 ChatMessage` *(admin)* (records audit entry; broadcasts `MessageUpdated`)
+- `POST   /api/hub/chat/messages/:id/reactions` (`ToggleReactionRequest`) -> `200 MessageReactionsResponse` (validates against `REACTION_CHOICES`; broadcasts `MessageReactionUpdated`)
 
-### Issues (requires session)
+### Multi-Device Continuity & Sync (`sync.rs`) — requires session
+- `GET    /api/hub/sync` -> `200 SyncSnapshotResponse` (persisted workspace state, synced drafts, and merged active/recent devices)
+- `PUT    /api/hub/sync/state` (`UpdateWorkspaceStateRequest`) -> `200 UserWorkspaceState` (updates theme, text size, active route, chat/issue filters, and live device metadata; emits `WorkspaceStateSynced` and `DevicesUpdated` to the user's connected sockets)
+- `PUT    /api/hub/sync/drafts` (`UpsertDraftRequest`) -> `200 SyncedDraft` (persists scoped draft payload up to `MAX_DRAFT_JSON_CHARS` and emits `DraftSynced` to the user's devices)
+- `DELETE /api/hub/sync/drafts/:scope?device_id=&device_label=` -> `200 { "ok": true, "scope": String, "revision": i64 }` (clears draft and emits `DraftCleared` to the user's devices)
+
+### Real-Time WebSocket (`chat.rs`) — requires session + same-origin `Origin`
+- `GET /api/hub/ws` -> WebSocket upgrade backed by `ChatHub`.
+  - **Client events (`WsClientEvent`)**: `Subscribe`, `Typing`, `Ping`, `DeviceHello`, `SyncWorkspace`, `SyncDraft`, `ClearDraft`.
+  - **Server events (`WsServerEvent`)**: `Ready`, `Presence`, `MessageCreated`, `MessageUpdated`, `MessageDeleted`, `MessageReactionUpdated`, `ChannelReadUpdated`, `AnnouncementCreated`, `AnnouncementRemoved`, `AnnouncementDismissed`, `NotificationCreated`, `NotificationsRead`, `Typing`, `Pong`, `Error`, `IssueCreated`, `IssueUpdated`, `IssueDeleted`, `IssueVoted`, `IssueCommentCreated`, `IssueMerged`, `SeerrStatusUpdated`, `SyncSnapshot`, `WorkspaceStateSynced`, `DraftSynced`, `DraftCleared`, `DevicesUpdated`.
+
+### Issues / Help & Fixes (`issues.rs`, `attachments.rs`, `webhooks.rs`) — requires session
 - `GET    /api/hub/issues?status=&media_kind=&platform=&severity=&q=&mine=<bool>&sort=<newest|votes|updated>&limit=&offset=` -> `200 IssueListResponse`
-- `POST   /api/hub/issues` (`CreateIssueRequest`) -> `201 IssueSummary`
+- `POST   /api/hub/issues` (`CreateIssueRequest`) -> `201 IssueSummary` (rate-limited via `issue_limiter`; consumes optional `PlaybackSnapshotCache` token; dispatches outbound admin alerts; broadcasts `IssueCreated`)
+- `GET    /api/hub/issues/playback-context` -> `200 PlaybackContextResponse` (queries active/recent Jellyfin playback session for the caller and caches a short-lived snapshot token)
+- `GET    /api/hub/issues/duplicates?item_id=&title=&kind=` -> `200 DuplicateCheckResponse` (suggests matching open/investigating reports)
 - `GET    /api/hub/issues/:id` -> `200 IssueDetailResponse`
-- `PATCH  /api/hub/issues/:id` (`UpdateIssueRequest`) -> `200 IssueSummary` (admin can change `status`, `severity`, `admin_note`; reporter can update `severity` while `open` or close own issue to `resolved` — adding an automatic `is_status_note` comment when status changes)
-- `DELETE /api/hub/issues/:id` -> `200 { "ok": true }` (reporter while open or admin)
-- `POST   /api/hub/issues/:id/vote` -> `200 VoteResponse` (toggles voter row atomically in transaction)
-- `POST   /api/hub/issues/:id/comments` (`CreateIssueCommentRequest`) -> `201 IssueComment`
+- `PATCH  /api/hub/issues/:id` (`UpdateIssueRequest`) -> `200 IssueSummary` (admin can update `status`, `severity`, `admin_note`; reporter can adjust `severity` while `open` or close own issue to `resolved`; auto-appends `is_status_note` comment on status changes; notifies watchers; broadcasts `IssueUpdated`)
+- `DELETE /api/hub/issues/:id` -> `200 { "ok": true }` (reporter while open, or admin; deletes attached screenshot file; broadcasts `IssueDeleted`)
+- `POST   /api/hub/issues/:id/vote` -> `200 VoteResponse` (atomically toggles `Me too` confirmation; triggers one-shot vote-threshold admin alert when `vote_count >= MCHUB_ALERT_VOTE_THRESHOLD`; broadcasts `IssueVoted`)
+- `POST   /api/hub/issues/:id/comments` (`CreateIssueCommentRequest`) -> `201 IssueComment` (notifies issue watchers & `@mentions`; broadcasts `IssueCommentCreated`)
+- `POST   /api/hub/issues/:id/merge` (`MergeIssueRequest`) -> `200 MergeIssueResponse` *(admin)* (merges duplicate ticket & votes into target, notifies watchers, records audit entry, broadcasts `IssueMerged`)
+- `POST   /api/hub/issues/:id/refresh-metadata` -> `200 RefreshMetadataResponse` *(admin)* (triggers Jellyfin metadata refresh for the issue's `media_item_id`, records audit entry)
+- `GET    /api/hub/issues/:id/screenshot` -> serves sanitized PNG/JPEG/WebP screenshot with `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, `Cache-Control: private, max-age=300`
+- `POST   /api/hub/issues/:id/screenshot` (raw image bytes, max `4 MiB`) -> `200 ScreenshotUploadResponse` (reporter or admin; validates magic bytes/dimensions and strips metadata via `attachments::sanitize_screenshot`; broadcasts `IssueUpdated`)
+- `DELETE /api/hub/issues/:id/screenshot` -> `200 { "ok": true }` (reporter or admin; removes file from disk; broadcasts `IssueUpdated`)
+
+### Announcements (`announcements.rs`) — requires session
+- `GET    /api/hub/announcements` -> `200 AnnouncementsResponse` (active, non-dismissed announcements for caller)
+- `POST   /api/hub/announcements` (`CreateAnnouncementRequest`) -> `201 Announcement` *(admin)* (optional `expires_in_hours` clamped `1..=720`; broadcasts `AnnouncementCreated`)
+- `DELETE /api/hub/announcements/:id` -> `200 { "ok": true }` *(admin)* (deactivates announcement; broadcasts `AnnouncementRemoved`)
+- `POST   /api/hub/announcements/:id/dismiss` -> `200 { "ok": true }` (dismisses for caller across all devices; sends `AnnouncementDismissed`)
+
+### Notifications (`notifications.rs`) — requires session
+- `GET  /api/hub/notifications?limit=<1..100>` -> `200 NotificationsResponse`
+- `POST /api/hub/notifications/read-all` -> `200 NotificationReadResponse` (sends `NotificationsRead` to user's devices)
+- `POST /api/hub/notifications/:id/read` -> `200 NotificationReadResponse` (sends `NotificationsRead` to user's devices)
+
+### Admin Operations (`admin.rs`, `backup.rs`, `webhooks.rs`) — requires admin session
+- `GET    /api/hub/admin/pulse` -> `200 AdminLivePulseResponse` (active Jellyfin sessions, transcodes, bandwidth)
+- `GET    /api/hub/admin/insights?days=<1..365>` -> `200 UsageInsightsResponse` (issue hotspots by device/title/symptom)
+- `GET    /api/hub/admin/audit?limit=<1..200>` -> `200 Vec<AdminAuditEntry>`
+- `GET    /api/hub/admin/users` -> `200 Vec<UserSummary>`
+- `GET    /api/hub/admin/mutes` -> `200 Vec<UserMute>` (active chat timeouts)
+- `POST   /api/hub/admin/mutes` (`CreateMuteRequest`) -> `200 UserMute` (cannot mute self or another admin; records audit entry)
+- `DELETE /api/hub/admin/mutes/:user_id` -> `200 { "unmuted": true }` (records audit entry)
+- `GET    /api/hub/admin/backups` -> `200 BackupStatusResponse`
+- `POST   /api/hub/admin/backups/run` -> `200 BackupFileInfo` (triggers online `VACUUM INTO` snapshot + rotation + audit entry)
+- `GET    /api/hub/admin/ops-status` -> `200 OpsStatusResponse` (configured alert channels, ingest status, rate limits, backup summary)
+- `POST   /api/hub/admin/alerts/test` -> `200 AlertTestResponse` (dispatches a test alert to all configured outbound webhook channels + audit entry)
+
+### Inbound Webhooks (`notifications.rs`, `ingest.rs`) — shared secret auth
+- `POST /api/hub/webhooks/seerr` (`SeerrWebhookPayload`) -> `200 { "ok": true, "notified": usize }`
+  - Fails closed (`503`) if `MCHUB_SEERR_WEBHOOK_SECRET` is unset. Authenticates via constant-time SHA-256 comparison of `X-McHub-Webhook-Secret` or `Authorization: Bearer <secret>`. Creates in-app `SeerrAvailable` notifications for the requester (or admins if unmatched).
+- `POST /api/hub/webhooks/just-added` (Jellyfin Webhook Plugin, Sonarr, or Radarr JSON payload) -> `202 { "ok": true, "queued": usize, "ignored": false }` (or `200 { "ok": true, "queued": 0, "ignored": true }`)
+  - Fails closed (`503`) if `MCHUB_INGEST_WEBHOOK_SECRET` is unset. Authenticates via `X-McHub-Webhook-Secret` or `Authorization: Bearer <secret>`. Debounces bursts (`MCHUB_INGEST_DEBOUNCE_SECS`) via `JustAddedBatcher` and posts grouped "Just Added" announcements into `#tv` and `#movies` as Library Bot.
 
 ---
 
-## 2. Backend Rust Internal Interfaces (`crates/mchub-server/src/`)
+## 2. Backend Module Map (`crates/mchub-server/src/`)
 
-### `error.rs`
-```rust
-#[derive(Debug, thiserror::Error)]
-pub enum ApiError {
-    BadRequest(String),
-    Unauthorized(String),
-    Forbidden(String),
-    NotFound(String),
-    Conflict(String),
-    TooManyRequests(String),
-    BadGateway(String),
-    ServiceUnavailable(String),
-    PayloadTooLarge(String),
-    Internal(String),
-}
-impl ApiError {
-    pub fn with_code(status: axum::http::StatusCode, code: &'static str, msg: impl Into<String>) -> Self; // optional helper if desired, variants suffice
-}
-pub type ApiResult<T> = Result<T, ApiError>;
-```
-All variants serialize as JSON `mchub_models::ApiErrorResponse { error, code }` with matching HTTP status code. Never return internal DB/crypto messages to callers on `Internal` (log server-side via `tracing::error!`, send generic message `"Internal server error"`).
-
-### `config.rs`
-```rust
-#[derive(Clone, Debug)]
-pub struct Config {
-    pub bind_addr: std::net::SocketAddr,
-    pub public_url: String,                 // trimmed no trailing slash, e.g. "https://hub.x.x"
-    pub public_origin: Option<String>,      // scheme://host[:port] lowercase
-    pub data_dir: std::path::PathBuf,
-    pub dist_dir: std::path::PathBuf,
-    pub session_secret: Option<String>,
-    pub session_ttl_hours: i64,
-    pub trust_proxy: bool,
-    pub jellyfin_url: Option<String>,       // trimmed no trailing slash, validated http/https
-    pub jellyfin_public_url: Option<String>,
-    pub jellyseerr_url: Option<String>,     // trimmed no trailing slash, validated http/https
-    pub jellyseerr_public_url: Option<String>,
-    pub demo_mode: bool,
-}
-impl Config {
-    pub fn from_env() -> anyhow::Result<Self>;
-    pub fn effective_jellyfin_public_url(&self) -> Option<&str>;
-    pub fn cookie_secure_default(&self) -> bool;
-}
-```
-
-### `crypto.rs`
-```rust
-#[derive(Clone)]
-pub struct Crypto { ... }
-impl Crypto {
-    pub fn from_config(data_dir: &std::path::Path, env_secret: Option<&str>) -> anyhow::Result<Self>;
-    pub fn from_key_bytes(key: [u8; 32]) -> Self;
-    pub fn encrypt_str(&self, plaintext: &str) -> anyhow::Result<Vec<u8>>;
-    pub fn decrypt_str(&self, blob: &[u8]) -> anyhow::Result<String>;
-    pub fn generate_session_token() -> String; // 32 CSPRNG bytes base64url no-pad
-    pub fn hash_token(token: &str) -> String;  // lowercase hex SHA-256
-}
-```
-
-### `db.rs`
-SQLite WAL pool (`r2d2::Pool<r2d2_sqlite::SqliteConnectionManager>`), `PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;`.
-```rust
-#[derive(Clone, Debug)]
-pub struct SessionRecord {
-    pub token_hash: String,
-    pub user: mchub_models::UserSummary,
-    pub jf_token_enc: Vec<u8>,
-    pub jf_device_id: String,
-    pub seerr_cookies_enc: Option<Vec<u8>>,
-    pub seerr_username: Option<String>,
-    pub seerr_email: Option<String>,
-    pub seerr_last_error: Option<String>,
-    pub expires_at: String,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct IssueFilter {
-    pub status: Option<mchub_models::IssueStatus>,
-    pub media_kind: Option<mchub_models::MediaKind>,
-    pub platform: Option<mchub_models::Platform>,
-    pub severity: Option<mchub_models::IssueSeverity>,
-    pub query: Option<String>,
-    pub reporter_id: Option<String>,
-    pub sort: String, // "newest" | "votes" | "updated"
-    pub limit: i64,
-    pub offset: i64,
-}
-
-#[derive(Clone)]
-pub struct Db { ... }
-impl Db {
-    pub fn open(path: &std::path::Path) -> anyhow::Result<Self>;
-    pub fn seed_demo_data(&self) -> anyhow::Result<()>; // idempotent, called only when demo_mode=true
-    // Users & sessions
-    pub fn upsert_user(&self, id: &str, username: &str, display_name: &str, is_admin: bool, primary_image_tag: Option<&str>) -> ApiResult<mchub_models::UserSummary>;
-    pub fn get_user(&self, id: &str) -> ApiResult<Option<mchub_models::UserSummary>>;
-    pub fn create_session(
-        &self,
-        token_hash: &str,
-        user_id: &str,
-        jf_token_enc: &[u8],
-        jf_device_id: &str,
-        seerr_cookies_enc: Option<&[u8]>,
-        seerr_username: Option<&str>,
-        seerr_email: Option<&str>,
-        seerr_last_error: Option<&str>,
-        expires_at: &str,
-    ) -> ApiResult<()>;
-    pub fn get_session(&self, token_hash: &str) -> ApiResult<Option<SessionRecord>>;
-    pub fn update_session_seerr(
-        &self,
-        token_hash: &str,
-        seerr_cookies_enc: Option<&[u8]>,
-        seerr_username: Option<&str>,
-        seerr_email: Option<&str>,
-        seerr_last_error: Option<&str>,
-    ) -> ApiResult<()>;
-    pub fn delete_session(&self, token_hash: &str) -> ApiResult<()>;
-    pub fn prune_expired_sessions(&self) -> ApiResult<usize>;
-    pub fn hub_counts(&self, online_users: u64) -> ApiResult<mchub_models::HubCounts>;
-
-    // Chat
-    pub fn list_channels(&self) -> ApiResult<Vec<mchub_models::ChannelSummary>>;
-    pub fn get_channel(&self, slug: &str) -> ApiResult<Option<mchub_models::ChannelSummary>>;
-    pub fn list_channel_messages(
-        &self,
-        slug: &str,
-        before: Option<&str>,
-        query: Option<&str>,
-        limit: i64,
-    ) -> ApiResult<(Vec<mchub_models::ChatMessage>, Vec<mchub_models::ChatMessage>, bool)>; // (messages, pinned, has_more)
-    pub fn get_message(&self, id: &str) -> ApiResult<Option<mchub_models::ChatMessage>>;
-    pub fn list_thread_replies(&self, root_id: &str, limit: i64) -> ApiResult<Vec<mchub_models::ChatMessage>>;
-    pub fn insert_message(
-        &self,
-        channel_slug: &str,
-        parent_id: Option<&str>,
-        thread_title: Option<&str>,
-        user_id: &str,
-        body: &str,
-        media_ref: Option<&mchub_models::MediaRef>,
-    ) -> ApiResult<mchub_models::ChatMessage>;
-    pub fn edit_message(&self, id: &str, body: &str) -> ApiResult<Option<mchub_models::ChatMessage>>;
-    pub fn set_message_pinned(&self, id: &str, pinned: bool) -> ApiResult<Option<mchub_models::ChatMessage>>;
-    pub fn delete_message(&self, id: &str) -> ApiResult<bool>;
-
-    // Issues
-    pub fn issue_counts(&self) -> ApiResult<mchub_models::IssueCounts>;
-    pub fn list_issues(&self, filter: &IssueFilter, viewer_id: &str) -> ApiResult<(Vec<mchub_models::IssueSummary>, i64, bool)>;
-    pub fn get_issue(&self, id: &str, viewer_id: &str) -> ApiResult<Option<mchub_models::IssueSummary>>;
-    pub fn create_issue(&self, reporter_id: &str, req: &mchub_models::CreateIssueRequest, summary: &str) -> ApiResult<mchub_models::IssueSummary>;
-    pub fn update_issue(
-        &self,
-        id: &str,
-        actor_id: &str,
-        actor_name: &str,
-        status: Option<mchub_models::IssueStatus>,
-        severity: Option<mchub_models::IssueSeverity>,
-        admin_note: Option<Option<&str>>,
-        status_note_body: Option<&str>,
-    ) -> ApiResult<Option<mchub_models::IssueSummary>>;
-    pub fn delete_issue(&self, id: &str) -> ApiResult<bool>;
-    pub fn toggle_issue_vote(&self, issue_id: &str, user_id: &str) -> ApiResult<mchub_models::VoteResponse>;
-    pub fn list_issue_comments(&self, issue_id: &str) -> ApiResult<Vec<mchub_models::IssueComment>>;
-    pub fn insert_issue_comment(&self, issue_id: &str, user_id: &str, body: &str, is_status_note: bool) -> ApiResult<mchub_models::IssueComment>;
-}
-```
-
-### `state.rs`
-```rust
-#[derive(Clone)]
-pub struct LoginRateLimiter { ... }
-impl LoginRateLimiter {
-    pub fn new(max_attempts: usize, window: std::time::Duration) -> Self;
-    pub fn check_and_record(&self, key: &str) -> Result<(), u64>; // Err(retry_after_secs)
-}
-
-pub struct AppState {
-    pub config: crate::config::Config,
-    pub db: crate::db::Db,
-    pub crypto: crate::crypto::Crypto,
-    pub http: reqwest::Client,       // general JSON/media client (15s timeout, no redirects)
-    pub proxy_http: reqwest::Client, // reverse proxy client (30s timeout, redirect::Policy::none())
-    pub chat: crate::chat::ChatHub,
-    pub login_limiter: LoginRateLimiter,
-}
-impl AppState {
-    pub fn new(config: crate::config::Config) -> anyhow::Result<std::sync::Arc<Self>>;
-}
-```
-
-### `auth.rs`
-```rust
-pub const SESSION_COOKIE_NAME: &str = "mchub_session";
-
-#[derive(Clone, Debug)]
-pub struct AuthUser {
-    pub session: crate::db::SessionRecord,
-    pub jf_access_token: String,
-    pub seerr_cookies: Option<String>,
-}
-// Implements `FromRequestParts<Arc<AppState>>` with Rejection = ApiError
-
-pub fn extract_session_token(headers: &axum::http::HeaderMap) -> Option<String>;
-pub fn load_auth_user(state: &crate::state::AppState, headers: &axum::http::HeaderMap) -> ApiResult<AuthUser>;
-pub fn request_is_secure(config: &crate::config::Config, headers: &axum::http::HeaderMap) -> bool;
-pub fn verify_csrf_origin(config: &crate::config::Config, headers: &axum::http::HeaderMap) -> ApiResult<()>;
-pub fn client_ip_key(config: &crate::config::Config, headers: &axum::http::HeaderMap, remote: Option<std::net::SocketAddr>) -> String;
-pub fn build_seerr_status(config: &crate::config::Config, session: &crate::db::SessionRecord) -> mchub_models::SeerrStatus;
-pub fn router() -> axum::Router<std::sync::Arc<crate::state::AppState>>;
-```
-
-### `seerr.rs` (owned by Worker 2 - Hydrogen)
-```rust
-#[derive(Clone, Debug)]
-pub struct SeerrAuthOutcome {
-    pub cookie_header: String,
-    pub username: Option<String>,
-    pub email: Option<String>,
-}
-
-pub async fn authenticate_with_jellyfin(
-    state: &crate::state::AppState,
-    username: &str,
-    password: &str,
-) -> Result<SeerrAuthOutcome, String>;
-
-pub async fn authenticate_local(
-    state: &crate::state::AppState,
-    email: &str,
-    password: &str,
-) -> Result<SeerrAuthOutcome, String>;
-
-pub fn api_router() -> axum::Router<std::sync::Arc<crate::state::AppState>>; // routes mounted under /api/hub/seerr: GET /status, POST /connect, POST /disconnect
-pub async fn proxy_root(
-    axum::extract::State(state): axum::extract::State<std::sync::Arc<crate::state::AppState>>,
-    req: axum::extract::Request,
-) -> axum::response::Response;
-pub async fn proxy_subpath(
-    axum::extract::State(state): axum::extract::State<std::sync::Arc<crate::state::AppState>>,
-    axum::extract::Path(path): axum::extract::Path<String>,
-    req: axum::extract::Request,
-) -> axum::response::Response;
-pub async fn root_passthrough(
-    axum::extract::State(state): axum::extract::State<std::sync::Arc<crate::state::AppState>>,
-    req: axum::extract::Request,
-) -> axum::response::Response;
-```
-
-### `chat.rs` (owned by Worker 2 - Hydrogen)
-```rust
-#[derive(Clone)]
-pub struct ChatHub { ... }
-impl Default for ChatHub { fn default() -> Self; }
-impl ChatHub {
-    pub fn new() -> Self;
-    pub fn online_users(&self) -> Vec<mchub_models::UserSummary>;
-    pub fn online_count(&self) -> u64;
-    pub fn broadcast(&self, event: mchub_models::WsServerEvent);
-}
-pub fn api_router() -> axum::Router<std::sync::Arc<crate::state::AppState>>; // mounted at /api/hub/chat: GET /channels, GET/POST /channels/:slug/messages, GET /messages/:id/thread, PATCH/DELETE /messages/:id, PATCH /messages/:id/pin
-pub async fn ws_handler(
-    axum::extract::State(state): axum::extract::State<std::sync::Arc<crate::state::AppState>>,
-    headers: axum::http::HeaderMap,
-    ws: axum::extract::ws::WebSocketUpgrade,
-) -> Result<axum::response::Response, crate::error::ApiError>;
-```
-
-### `issues.rs` (owned by Worker 2 - Hydrogen)
-```rust
-pub fn api_router() -> axum::Router<std::sync::Arc<crate::state::AppState>>; // mounted at /api/hub/issues: GET/POST /, GET/PATCH/DELETE /:id, POST /:id/vote, POST /:id/comments
-```
-
-### `lib.rs` (owned by Worker 1 - Neon)
-```rust
-pub mod auth;
-pub mod chat;
-pub mod config;
-pub mod crypto;
-pub mod db;
-pub mod error;
-pub mod issues;
-pub mod jellyfin;
-pub mod media;
-pub mod seerr;
-pub mod state;
-
-pub fn build_router(state: std::sync::Arc<state::AppState>) -> axum::Router;
-```
-Mounts:
-- `/api/hub` -> health, config, auth routes, media routes
-- `/api/hub/seerr` -> `seerr::api_router()`
-- `/api/hub/chat` -> `chat::api_router()`
-- `/api/hub/ws` -> `get(chat::ws_handler)`
-- `/api/hub/issues` -> `issues::api_router()`
-- `/seerr-proxy` -> `any(seerr::proxy_root)`
-- `/seerr-proxy/` -> `any(seerr::proxy_root)`
-- `/seerr-proxy/*path` -> `any(seerr::proxy_subpath)`
-- `/_next/*path`, `/api/v1/*path`, `/imageproxy/*path`, `/avatarproxy/*path`, `/images/*path` -> `any(seerr::root_passthrough)`
-- Fallback -> serves static files from `config.dist_dir` (and `index.html` for SPA client routes like `/`, `/seerr`, `/discuss`, `/issues`, `/login`) with strict CSP and security headers!
+| Module | Responsibility |
+| :--- | :--- |
+| `main.rs` | Loads `.env` (`dotenvy`), initializes `tracing-subscriber` (`RUST_LOG`) and `rustls` ring provider, builds `AppState`, spawns periodic session/mute pruner (15 min) and scheduled `VACUUM INTO` backup loop, serves Axum with `ConnectInfo<SocketAddr>`, and flushes pending `JustAddedBatcher` items on graceful `SIGINT`/`SIGTERM` shutdown. |
+| `lib.rs` | Declares all 20 server modules, wires `build_router(Arc<AppState>)`, applies route body limits and global `security_headers_middleware` (`X-Content-Type-Options`, `Referrer-Policy`, `Permissions-Policy`, `X-Frame-Options`, `STRICT_CSP`), and serves static assets + SPA fallback from `config.dist_dir`. |
+| `config.rs` | Parses and validates all `MCHUB_*`, `JELLYFIN_*`, `JELLYSEERR_*`, `SONARR_*`, and `RADARR_*` environment variables into `Config`, validates `http`/`https` URLs, derives `public_origin`, and builds `PublicConfig`. |
+| `error.rs` | `ApiError` enum and `ApiResult<T>` alias serializing as `mchub_models::ApiErrorResponse { error, code }`. Logs `Internal` errors server-side and returns a generic client message. |
+| `crypto.rs` | AES-256-GCM encryption/decryption with random 96-bit `OsRng` nonces per write, `master.key` (`0600`) persistence when `MCHUB_SESSION_SECRET` is unset, CSPRNG session token generation, and SHA-256 token hashing. |
+| `db.rs` | Bundled SQLite (`rusqlite` + `r2d2_sqlite`) in `WAL` mode (`foreign_keys = ON`, `busy_timeout = 5000`). Owns schema initialization, idempotent demo data seeding, and queries for users, sessions, chat channels/messages/reactions/read cursors, issues/votes/comments/merges, announcements, notifications, mutes, audit log, workspace continuity/drafts/devices, and `VACUUM INTO` snapshots. |
+| `state.rs` | `AppState` container holding `Config`, `Db`, `Crypto`, `reqwest` clients (`http` 15s + `proxy_http` 30s, no auto-redirects), `ChatHub`, sliding-window limiters (`login_limiter`, `chat_limiter`, `issue_limiter`), `PlaybackSnapshotCache` (15-min TTL), `UpcomingCache` (5-min TTL), and `JustAddedBatcher`. |
+| `auth.rs` | `AuthUser` Axum extractor (`mchub_session` cookie lookup + token decryption via `spawn_blocking`), login/logout/me handlers, CSRF `Origin`/`Referer` verification, forwarded-header helpers, and `SeerrStatus` builder. |
+| `jellyfin.rs` | Jellyfin REST client (`Users/AuthenticateByName`, library home/search/live TV, artwork/avatar proxy, Quick Connect status & authorization, `/Sessions` playback diagnostics, live Admin Pulse, item metadata refresh) plus deterministic Demo Mode fixtures. |
+| `media.rs` | Axum router for `/api/hub/media/*`, `/api/hub/users/:user_id/avatar`, and `/api/hub/jellyfin/quick-connect/*`. |
+| `seerr.rs` | Jellyseerr / Seerr SSO authentication (`authenticate_with_jellyfin`, `authenticate_local`), `/api/hub/seerr/*` API router, authenticated reverse proxy (`/seerr-proxy/*` and root passthroughs), cookie-jar rotation, HTML/Location rewriting, `/seerr-bridge.js` injection, and Demo Mode preview page. |
+| `chat.rs` | `ChatHub` WebSocket broker (presence tracking, live device registry, channel/global & user-targeted dispatch), `/api/hub/chat/*` REST router, and `GET /api/hub/ws` handler. |
+| `sync.rs` | `/api/hub/sync*` REST router for multi-device workspace continuity state and scoped unsent drafts. |
+| `issues.rs` | `/api/hub/issues*` REST router (CRUD, playback context, duplicate detection, voting, comments, duplicate merging, metadata refresh, and screenshot upload/download/delete). |
+| `attachments.rs` | Binary image validation & metadata sanitizer (`sanitize_screenshot` for PNG, JPEG, WebP up to `4 MiB` / `8192×8192`) and safe on-disk storage under `$MCHUB_DATA_DIR/uploads/issues/`. |
+| `announcements.rs` | `/api/hub/announcements*` REST router for admin-created banners and per-user dismissal synced across devices. |
+| `notifications.rs` | `/api/hub/notifications*` REST router, `notify_user` helper, shared webhook secret extraction & constant-time comparison, and `POST /api/hub/webhooks/seerr`. |
+| `admin.rs` | Admin-gated `/api/hub/admin/*` router (live pulse, usage insights, audit log, user list, chat mutes, backup listing/trigger, ops status, and outbound test alerts). |
+| `backup.rs` | Online SQLite `VACUUM INTO` snapshot creation (mode `0600` inside `0700` `$MCHUB_DATA_DIR/backups/`), listing, and count-based rotation (`MCHUB_BACKUP_RETAIN_COUNT`). |
+| `upcoming.rs` | Aggregates upcoming TV episodes and movie releases from Sonarr, Radarr, and Jellyseerr into `Vec<UpcomingDrop>` with in-memory TTL caching. |
+| `webhooks.rs` | Outbound admin alert formatter and async dispatcher supporting Discord, ntfy, Pushover, Gotify, and Telegram (`NewIssue`, `OutageIssue`, `VoteThreshold`, `TestAlert`). |
+| `ingest.rs` | `JustAddedBatcher` debouncer and `POST /api/hub/webhooks/just-added` handler parsing Jellyfin Webhook Plugin, Sonarr, and Radarr payloads into batched Library Bot posts. |
 
 ---
 
-## 3. Frontend Rust Internal Interfaces (`crates/mchub-web/src/`)
+## 3. Frontend Module Map (`crates/mchub-web/src/`)
 
-### `api.rs`
-```rust
-#[derive(Clone, Debug)]
-pub struct ApiErr {
-    pub status: u16,
-    pub code: String,
-    pub message: String,
-}
-impl std::fmt::Display for ApiErr { ... }
+| Module | Responsibility |
+| :--- | :--- |
+| `main.rs` | WASM entry point mounting the root Leptos `App` into `document.body`. |
+| `lib.rs` | `Route` enum (`Home`, `Seerr`, `Discuss`, `Issues`, `Guide`, `Login`), `AppContext` reactive signals (session, config, theme, `Aa` comfort text size, WebSocket event bus, announcements, notifications, unread counts, multi-device workspace sync, drafts, device registry, toasts), and browser History API routing. |
+| `api.rs` | Typed `fetch` helpers (`api_get`, `api_post`, `api_post_empty`, `api_put`, `api_patch`, `api_delete`), URL/query helpers (`safe_return_to`, `encode_uri_component`), WebSocket URL builder, relative/local time formatters, and transcode reason humanizer. |
+| `icons.rs` | `IconName` enum and `<Icon>` component rendering 24×24 Lucide-derived stroke SVGs (`stroke-width="1.75"`, `aria-hidden="true"`). |
+| `components.rs` | Shared AetherFlow UI v2 primitives (`Chip`, `Dot`, `Callout`, `EmptyState`, `Avatar`, `KpiTile`, `MediaTagChip`, `PosterThumb`). |
+| `shell.rs` | Application shell: desktop collapsible sidebar / foldable 80px rail / 5-tab mobile bottom dock, top header bar, live WS connection & device mirror manager, announcement banner strip, Account & Display Settings popover, notification inbox popover, and toast host. |
+| `modals.rs` | Shared modals including **Connect a TV** (6-digit Jellyfin Quick Connect pairing) and admin **Post Announcement** dialog. |
+| `admin_pulse.rs` | Slide-over **Admin Operations** drawer (Live Stream Pulse, Usage Insights, Audit Log, Chat Mutes, Backup Manager, Ops Status, and Test Alerts). |
+| `pages/login.rs` | Jellyfin sign-in screen (`/login`) with Demo Mode hints when enabled. |
+| `pages/home.rs` | Media-first Home hub (`/`) with library search, Continue Watching, Recently Added Movies & TV Shows, Live TV, Coming Soon strip, Continuity Resume bar, and Overview KPI tiles. |
+| `pages/seerr.rs` | Embedded Requests workspace (`/seerr`) hosting the same-origin `/seerr-proxy/` iframe, account link/unlink flow, and Demo Mode preview. |
+| `pages/discuss.rs` | Community Chat workspace (`/discuss`) with channel rail, presence list, pinned messages, spoiler blocks, `@mentions`, media tags, emoji reactions, unread dividers, typing indicators, draft sync, and 2-pane thread panel. |
+| `pages/issues.rs` | Guided Help & Fixes workspace (`/issues`) with device picker, catalog autocomplete, live playback auto-detection, duplicate suggestions, `Me too` voting, screenshot uploader, and detail/triage drawer. |
+| `pages/guide.rs` | TV & App Setup guide (`/guide`) with one-click watch address copy, Quick Connect launcher, and platform setup cards. |
 
-pub async fn api_get<T: serde::de::DeserializeOwned>(path: &str) -> Result<T, ApiErr>;
-pub async fn api_post<B: serde::Serialize, T: serde::de::DeserializeOwned>(path: &str, body: &B) -> Result<T, ApiErr>;
-pub async fn api_post_empty<T: serde::de::DeserializeOwned>(path: &str) -> Result<T, ApiErr>;
-pub async fn api_patch<B: serde::Serialize, T: serde::de::DeserializeOwned>(path: &str, body: &B) -> Result<T, ApiErr>;
-pub async fn api_delete<T: serde::de::DeserializeOwned>(path: &str) -> Result<T, ApiErr>;
-pub fn current_pathname() -> String;
-pub fn current_search() -> String;
-pub fn query_param(name: &str) -> Option<String>;
-pub fn push_url(path: &str);
-pub fn replace_url(path: &str);
-pub fn safe_return_to(raw: &str) -> String;
-pub fn encode_uri_component(raw: &str) -> String;
-pub fn ws_endpoint(path: &str) -> Option<String>;
-pub fn fmt_relative_time(iso: &str) -> String;
-pub fn fmt_short_time(iso: &str) -> String;
-pub fn fmt_date_time(iso: &str) -> String;
-pub fn initials(name: &str) -> String;
-```
-
-### `icons.rs`
-```rust
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum IconName {
-    Home, Compass, MessageSquare, CircleAlert,
-    Tv, Film, Radio, Hash,
-    Play, Search, Send, Plus, RefreshCw, ExternalLink,
-    Check, X, ChevronRight, ChevronLeft, ChevronDown,
-    PanelLeft, Sun, Moon, LogOut, Menu,
-    Pin, Trash2, Pencil, CornerDownRight, ThumbsUp,
-    Clock, Users, ShieldCheck, TriangleAlert, Info,
-    Sparkles, Lock, Link, Unlink,
-    Monitor, Smartphone, Laptop, Globe, Cast, HardDrive, SlidersHorizontal,
-    Tag, Star, Calendar, Filter, ArrowUp,
-}
-
-#[component]
-pub fn Icon(
-    name: IconName,
-    #[prop(optional, into)] class: String,
-) -> impl IntoView
-```
-Always renders `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" class=...>`.
-
-### `components.rs`
-```rust
-#[component]
-pub fn Chip(
-    #[prop(optional, into)] tone: String, // "" | "ok" | "warn" | "bad" | "accent" | "idle"
-    #[prop(optional)] small: bool,
-    #[prop(optional)] xs: bool,
-    children: Children,
-) -> impl IntoView
-
-#[component]
-pub fn Dot(
-    #[prop(optional, into)] tone: String, // "" | "ok" | "warn" | "bad" | "accent" | "idle"
-) -> impl IntoView
-
-#[component]
-pub fn Callout(
-    #[prop(into)] tone: String, // "accent" | "ok" | "warn" | "bad"
-    #[prop(into)] title: String,
-    #[prop(optional, into)] body: String,
-    #[prop(optional)] children: Option<Children>,
-) -> impl IntoView
-
-#[component]
-pub fn EmptyState(
-    icon: IconName,
-    #[prop(into)] title: String,
-    #[prop(into)] hint: String,
-    #[prop(optional)] children: Option<Children>,
-) -> impl IntoView
-
-#[component]
-pub fn Avatar(
-    user: mchub_models::UserSummary,
-    #[prop(optional)] size: &'static str, // "" | "sm" | "lg"
-) -> impl IntoView
-
-#[component]
-pub fn KpiTile(
-    #[prop(into)] label: String,
-    #[prop(into)] value: Signal<String>,
-    #[prop(optional, into)] unit: String,
-    #[prop(optional, into)] meta: Signal<String>,
-    #[prop(optional, into)] tone: Signal<String>,
-) -> impl IntoView
-
-#[component]
-pub fn MediaTagChip(
-    media: mchub_models::MediaRef,
-    #[prop(optional)] on_remove: Option<Callback<()>>,
-) -> impl IntoView
-
-#[component]
-pub fn PosterThumb(
-    item: mchub_models::MediaItem,
-    #[prop(optional)] wide: bool,
-) -> impl IntoView
-```
-
-### `lib.rs` (AppContext & Routing)
-```rust
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Route {
-    Home,
-    Seerr,
-    Discuss,
-    Issues,
-    Login,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PendingDiscussDraft {
-    pub channel: String,
-    pub media_ref: mchub_models::MediaRef,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PendingIssueDraft {
-    pub media_kind: mchub_models::MediaKind,
-    pub media_item_id: Option<String>,
-    pub media_title: String,
-    pub media_detail: Option<String>,
-}
-
-#[derive(Clone, Copy)]
-pub struct AppContext {
-    pub route: RwSignal<Route>,
-    pub path: RwSignal<String>,
-    pub config: RwSignal<Option<mchub_models::PublicConfig>>,
-    pub session: RwSignal<Option<mchub_models::SessionResponse>>,
-    pub auth_loading: RwSignal<bool>,
-    pub theme: RwSignal<String>, // "dark" | "light"
-    pub sidebar_expanded: RwSignal<bool>,
-    pub ws_connected: RwSignal<bool>,
-    pub ws_event: RwSignal<Option<(u64, mchub_models::WsServerEvent)>>,
-    pub ws_outbound: RwSignal<Option<(u64, mchub_models::WsClientEvent)>>,
-    pub online_users: RwSignal<Vec<mchub_models::UserSummary>>,
-    pub open_issues_count: RwSignal<i64>,
-    pub discuss_draft: RwSignal<Option<PendingDiscussDraft>>,
-    pub issue_draft: RwSignal<Option<PendingIssueDraft>>,
-    pub toast: RwSignal<Option<(String, String)>>, // (tone, message)
-}
-impl AppContext {
-    pub fn navigate(&self, path: &str);
-    pub fn refresh_session(&self);
-    pub fn toggle_theme(&self);
-    pub fn is_light(&self) -> bool;
-    pub fn show_toast(&self, tone: &str, message: impl Into<String>);
-    pub fn send_ws(&self, event: mchub_models::WsClientEvent);
-    pub fn open_discuss_with_media(&self, item: &mchub_models::MediaItem);
-    pub fn open_issue_with_media(&self, item: &mchub_models::MediaItem);
-    pub fn logout(&self);
-}
-pub fn app() -> AppContext;
-```
+### Shared Models (`crates/mchub-models/src/lib.rs`)
+Shared `serde` DTOs, validation bounds (`MAX_SCREENSHOT_BYTES`, `MAX_DRAFT_JSON_CHARS`, `MAX_MESSAGE_CHARS`, etc.), `REACTION_CHOICES`, `ADMIN_CANNED_REPLIES`, and canonical enums (`MediaKind`, `Platform`, `IssueStatus`, `IssueSeverity`, `AnnouncementTone`, `NotificationKind`, `DeviceFormFactor`, `WsClientEvent`, `WsServerEvent`) compiled for both native server and `wasm32-unknown-unknown`.
 
 ---
 
-## 4. Parallel Swarm Ownership Matrix (Zero File Overlap)
+## 4. Exact CSS Class Vocabulary (`styles/mchub.css`)
 
-| Agent | Model | Owned Files |
-| :--- | :--- | :--- |
-| Backend Core | `gemini-4-neon` | `crates/mchub-server/src/{config,error,crypto,state,db,jellyfin,auth,media,lib,main}.rs` |
-| Backend Features | `gemini-4-hydrogen` | `crates/mchub-server/src/{seerr,chat,issues}.rs`, `public/seerr-bridge.js`, `crates/mchub-server/tests/integration.rs` |
-| Frontend Core & CSS | `gemini-4-neon` | `styles/mchub.css`, `crates/mchub-web/src/{main,lib,api,icons,components,shell}.rs`, `crates/mchub-web/src/pages/{mod,login}.rs` |
-| Frontend Pages & Contract Tests | `gemini-4-hydrogen` | `crates/mchub-web/src/pages/{home,seerr,discuss,issues}.rs`, `crates/mchub-web/tests/design_contract.rs` |
+All styling obeys **AetherFlow UI v2 ("Softened A")** — mechanically verified by `crates/mchub-web/tests/design_contract.rs`:
+- Zero CSS gradients (`linear-gradient`, `radial-gradient`, `conic-gradient`), zero `backdrop-filter`, zero `text-shadow`, zero `filter: drop-shadow(...)`.
+- Overlay-only `box-shadow` (`none` or `var(--af-v2-shadow-popover)`).
+- Radius values strictly from `{0, 0px, 4px, 6px, 8px, 12px, 50%, var(--af-radius-sm|md|lg|control)}`.
+- Exact `--af-*` dark/light token parity between `:root` and `html[data-theme="light"]` (never `.light`).
+- Zero `overflow-x: hidden` on `html`/`body` (use `overflow-x: clip`), zero `display: ... !important`, zero `font-weight: 700`/`bold` (max `600`), all font sizes >= `12px`, `dl, dd { margin: 0; }` reset, and zero inline `style="..."` attributes in Rust templates.
+- Comfort typography (`data-text-size="large"`, `--af-ts-base`), `100dvh`, and dual-screen foldable media queries (`horizontal-viewport-segments: 2`, `vertical-viewport-segments: 2`).
 
----
-
-## 5. Exact CSS Class Vocabulary (`styles/mchub.css`)
-
-All styling obeys **AetherFlow UI v2 ("Softened A")** with zero CSS gradients, zero `backdrop-filter`, zero `text-shadow`, zero `filter: drop-shadow(...)`, overlay-only `box-shadow` (`var(--af-v2-shadow-popover)`), radius values strictly from `{0, 4px, 6px, 8px, 12px, 50%}`, zero `overflow-x: hidden` on `html`/`body`, zero `.light` selectors (always `html[data-theme="light"]`), zero `font-bold` (`font-weight: 700` avoided; max `600`), and zero inline `style="..."` attributes in Rust templates (single computed properties use Leptos `style:width=...` or `style=("--pct", ...)`). All font sizes >= `12px` (never `10px` or `11px`).
-
-### Shell & Chrome (owned by `shell.rs`)
+### Shell & Chrome (`shell.rs`)
 - `.af-shell`, `.af-sidebar`, `.af-sidebar-expanded`, `.af-logo-button`, `.af-sidebar-logo`, `.af-logo-mark`, `.af-logo-title`, `.af-logo-sub`, `.af-sidebar-nav`, `.af-sidebar-footer`
 - `.af-nav-button`, `.af-nav-active`, `.af-nav-icon`, `.af-nav-label`, `.af-nav-count`
-- `.af-nav-home`, `.af-nav-seerr`, `.af-nav-discuss`, `.af-nav-issues` (subtle icon hue matching AetherFlow rail)
+- `.af-nav-home`, `.af-nav-seerr`, `.af-nav-discuss`, `.af-nav-issues`, `.af-nav-guide`
 - `.af-shell-main`, `.af-header`, `.af-header-left`, `.af-header-heading`, `.af-header-title`, `.af-header-sub`, `.af-header-actions`, `.af-header-toggle`
 - `.af-connection`, `.af-connection-label`, `.af-user-pill`, `.af-user-name`
 - `.af-main-scroll`, `.af-main-scroll--locked` (for full-bleed `/seerr` and `/discuss` routes so inner frame/chat panes own scroll cleanly)
@@ -567,46 +192,24 @@ All styling obeys **AetherFlow UI v2 ("Softened A")** with zero CSS gradients, z
 - `.af-public-toolbar`, `.af-login-page`, `.af-login-panel`, `.af-login-brand`, `.af-login-title`, `.af-login-lede`, `.af-login-form`, `.af-login-foot`
 
 ### Shared UI v2 Primitives (`[data-ui="v2"]`)
-- Page root: `.af-page` (centered `max-width: 1680px; width: 100%; margin-inline: auto; padding: 20px var(--af-shell-gutter) 44px; display: grid; gap: 20px; align-content: start;`), `.af-page--full` (full height & width, `padding: 0; gap: 0; height: 100%; min-height: 0; max-width: none;`)
+- Page root: `.af-page`, `.af-page--full`
 - Page header: `.af-v2-page-head`, `.af-v2-page-head-copy`, `.af-v2-page-title` (24px / 600), `.af-v2-lede` (14px, muted), `.af-v2-page-actions`
 - Section header: `.af-v2-section`, `.af-v2-section-head`, `.af-v2-section-title` (15px / 600), `.af-v2-section-meta` (13px, faint, `tabular-nums`), `.af-v2-section-actions`
-- Containers: `.af-v2-panel` (`surface-1`, 1px `--af-v2-border-subtle`, `radius-lg`), `.af-v2-panel--pad`, `.af-v2-card` (`surface-1`, `radius-lg`, flat fill, hover `surface-2`)
-- KPI strip: `.af-v2-strip` (4-col desktop grid, 2x2 <= 1023px, `grid-auto-rows: 1fr`, `gap: 12px`), `.af-v2-tile`, `.af-v2-tile-label`, `.af-v2-tile-val-row`, `.af-v2-tile-value` (24px / 600 `tabular-nums`), `.af-v2-tile-unit`, `.af-v2-tile-meta`
-- Buttons:
-  - `.af-v2-btn` (borderless filled `surface-2`, hover `surface-3`, `radius-sm`, min-height 36px, weight 500, 13px; modifiers: `data-variant="ghost"`, `data-tone="accent"|"ok"|"warn"|"bad"`, `.af-v2-btn--sm`, `.af-v2-btn--xs`, `.af-v2-btn--lg`, `.af-v2-btn--block`, `.af-v2-btn--active`)
-  - `.af-v2-btn-primary` (ONLY solid filled CTA: `--af-v2-accent-strong`, hover `--af-v2-accent-strong-hover`, white text, `radius-sm`; modifiers: `.af-v2-btn-primary--sm`, `.af-v2-btn-primary--block`)
-  - `.af-v2-icon-btn` (square icon button, `surface-2` or transparent ghost, `radius-sm`; `.af-v2-icon-btn--sm`)
-- Chips & dots: `.af-v2-chip` (`data-tone="ok"|"warn"|"bad"|"accent"|"idle"`, `.af-v2-chip--sm`, `.af-v2-chip--xs`), `.af-v2-dot` (`data-tone="ok"|"warn"|"bad"|"accent"|"idle"`)
-- Callouts: `.af-v2-callout` (`data-tone="accent"|"ok"|"warn"|"bad"`, radius `0`, 2px left tone rule, tone-soft fill), `.af-v2-callout-icon`, `.af-v2-callout-content`, `.af-v2-callout-title`, `.af-v2-callout-body`, `.af-v2-callout-actions`
-- Forms: `.af-v2-field`, `.af-v2-label`, `.af-v2-hint`, `.af-v2-input` (filled, 1px transparent border resting, `border-color: var(--af-v2-accent)` on focus, `radius-sm`), `.af-v2-textarea`, `.af-v2-select`, `.af-v2-search`, `.af-v2-search-icon`, `.af-v2-field-row` (2-col responsive)
+- Containers: `.af-v2-panel`, `.af-v2-panel--pad`, `.af-v2-card`
+- KPI strip: `.af-v2-strip`, `.af-v2-tile`, `.af-v2-tile-label`, `.af-v2-tile-val-row`, `.af-v2-tile-value`, `.af-v2-tile-unit`, `.af-v2-tile-meta`
+- Buttons: `.af-v2-btn` (`data-variant="ghost"`, `data-tone="accent"|"ok"|"warn"|"bad"`, `--sm`, `--xs`, `--lg`, `--block`, `--active`), `.af-v2-btn-primary` (`--sm`, `--block`), `.af-v2-icon-btn` (`--sm`)
+- Chips & dots: `.af-v2-chip`, `.af-v2-dot` (`data-tone="ok"|"warn"|"bad"|"accent"|"idle"`)
+- Callouts: `.af-v2-callout`, `.af-v2-callout-icon`, `.af-v2-callout-content`, `.af-v2-callout-title`, `.af-v2-callout-body`, `.af-v2-callout-actions`
+- Forms: `.af-v2-field`, `.af-v2-label`, `.af-v2-hint`, `.af-v2-input`, `.af-v2-textarea`, `.af-v2-select`, `.af-v2-search`, `.af-v2-search-icon`, `.af-v2-field-row`
 - Toolbar & segmented switch: `.af-v2-toolbar`, `.af-v2-toolbar-group`, `.af-v2-toolbar-spacer`, `.af-v2-seg`, `.af-v2-seg-btn`, `.af-v2-seg-btn--active`
-- Meter: `.af-v2-meter` (height 4px track `--af-v2-track`, `radius-sm`), `.af-v2-meter-fill` (solid `--af-v2-accent` fill; set width with `style:width=...`)
-- Rows, facts, scroll, empty, avatar, skeleton: `.af-v2-rows`, `.af-v2-row`, `.af-v2-facts`, `.af-v2-fact`, `.af-v2-fact-label`, `.af-v2-fact-value`, `.af-v2-scroll`, `.af-v2-empty`, `.af-v2-empty-icon`, `.af-v2-empty-title`, `.af-v2-empty-hint`, `.af-v2-avatar` (`.af-v2-avatar--sm`, `.af-v2-avatar--lg`), `.af-v2-avatar-img`, `.af-v2-skeleton`
+- Meter: `.af-v2-meter`, `.af-v2-meter-fill`
+- Rows, facts, scroll, empty, avatar, skeleton: `.af-v2-rows`, `.af-v2-row`, `.af-v2-facts`, `.af-v2-fact`, `.af-v2-fact-label`, `.af-v2-fact-value`, `.af-v2-scroll`, `.af-v2-empty`, `.af-v2-empty-icon`, `.af-v2-empty-title`, `.af-v2-empty-hint`, `.af-v2-avatar` (`--sm`, `--lg`), `.af-v2-avatar-img`, `.af-v2-skeleton`
 - Media tag chip: `.mh-media-tag`, `.mh-media-tag-kind`, `.mh-media-tag-title`, `.mh-media-tag-remove`
-- Modal & slide-over Drawer: `.mh-backdrop`, `.mh-modal`, `.mh-drawer`, `.mh-dialog-head`, `.mh-dialog-title`, `.mh-dialog-sub`, `.mh-dialog-body`, `.mh-dialog-foot`
-- Popover panel (anchored relative wrapper): `.mh-pop-wrap`, `.mh-popover` (uses `var(--af-v2-surface-1)`/`var(--af-surface-overlay)`, 1px `var(--af-v2-border-default)`, `var(--af-v2-shadow-popover)`, `radius-md`)
+- Modal, Drawer & Popover: `.mh-backdrop`, `.mh-modal`, `.mh-drawer`, `.mh-dialog-head`, `.mh-dialog-title`, `.mh-dialog-sub`, `.mh-dialog-body`, `.mh-dialog-foot`, `.mh-pop-wrap`, `.mh-popover`
 - Icons: `.af-icon` (16px), `.af-icon--sm` (14px), `.af-icon--lg` (20px)
 
-### Home Page (`pages/home.rs`)
-- `.mh-home`, `.mh-search-bar`, `.mh-media-grid` (responsive poster grid `repeat(auto-fill, minmax(185px, 1fr))`), `.mh-media-grid--wide` (Continue Watching `repeat(auto-fill, minmax(280px, 1fr))`)
-- `.mh-media-card`, `.mh-poster` (2:3 aspect ratio, `radius-md`, flat `--af-v2-surface-sunken`), `.mh-poster--wide` (16:9 aspect ratio), `.mh-poster-img`, `.mh-poster-fallback`, `.mh-media-body`, `.mh-media-title`, `.mh-media-meta`, `.mh-media-actions`
-- `.mh-live-grid` (`repeat(auto-fill, minmax(250px, 1fr))`), `.mh-live-card`, `.mh-live-head`, `.mh-live-ch-num`, `.mh-live-name`, `.mh-live-prog`
-
-### Seerr Page (`pages/seerr.rs`)
-- `.mh-seerr`, `.mh-seerr-bar`, `.mh-seerr-bar-left`, `.mh-seerr-bar-right`, `.mh-seerr-title`, `.mh-seerr-stage`, `.mh-seerr-frame` (`width: 100%; height: 100%; border: 0; display: block; background: var(--af-bg-canvas);`), `.mh-seerr-state`
-
-### Discuss Page (`pages/discuss.rs` — FlowAI v2 split workspace)
-- `.mh-discuss`, `.mh-discuss--with-thread` (3-column grid: `252px minmax(0, 1fr) 360px`; default 2-column `252px minmax(0, 1fr)`)
-- `.mh-chan-rail`, `.mh-chan-rail--open` (mobile slide-over), `.mh-chan-rail-head`, `.mh-chan-group-label`, `.mh-chan-list`, `.mh-chan-item`, `.mh-chan-item--active` (2px `--af-v2-accent` left bar + `surface-2` fill), `.mh-chan-name`, `.mh-chan-desc`, `.mh-chan-count`
-- `.mh-presence`, `.mh-presence-list`, `.mh-presence-row`, `.mh-presence-name`
-- `.mh-chat-col`, `.mh-chat-head`, `.mh-chat-head-left`, `.mh-chat-head-title`, `.mh-chat-head-desc`, `.mh-chat-head-actions`, `.mh-chat-rail-btn`
-- `.mh-pinned-panel`, `.mh-pinned-item`
-- `.mh-chat-stream`, `.mh-msg`, `.mh-msg--pinned`, `.mh-msg-avatar`, `.mh-msg-main`, `.mh-msg-head`, `.mh-msg-author`, `.mh-msg-time`, `.mh-msg-edited`, `.mh-msg-thread-title`, `.mh-msg-body`, `.mh-msg-media`, `.mh-msg-foot`, `.mh-msg-thread-btn`, `.mh-msg-actions`, `.mh-msg-edit-box`
-- `.mh-typing-bar`, `.mh-composer-wrap`, `.mh-composer`, `.mh-composer-top`, `.mh-composer-thread-input`, `.mh-composer-input`, `.mh-composer-bar`, `.mh-composer-tools`, `.mh-composer-hint`
-- `.mh-picker-results`, `.mh-picker-item`, `.mh-picker-item-meta`
-- `.mh-thread-pane`, `.mh-thread-head`, `.mh-thread-root`, `.mh-thread-replies`, `.mh-thread-divider`
-
-### Issues Page (`pages/issues.rs`)
-- `.mh-issues`, `.mh-issue-list`, `.mh-issue-row`, `.mh-issue-vote`, `.mh-issue-vote--active`, `.mh-issue-vote-num`, `.mh-issue-main`, `.mh-issue-top`, `.mh-issue-title`, `.mh-issue-badges`, `.mh-issue-excerpt`, `.mh-issue-meta`, `.mh-issue-aside`
-- Guided Report Form: `.mh-platform-grid` (responsive clickable flat tiles `repeat(auto-fill, minmax(120px, 1fr))`), `.mh-platform-tile`, `.mh-platform-tile--active`, `.mh-symptom-grid`, `.mh-symptom-chip`, `.mh-symptom-chip--active`, `.mh-suggest-list`, `.mh-suggest-item`, `.mh-form-section`, `.mh-form-step-title`
-- Issue Detail Drawer: `.mh-detail-summary`, `.mh-detail-desc`, `.mh-triage-box`, `.mh-comments-list`, `.mh-comment`, `.mh-comment--system`, `.mh-comment-head`, `.mh-comment-body`, `.mh-comment-form`
+### Page Vocabularies
+- **Home (`pages/home.rs`)**: `.mh-home`, `.mh-search-bar`, `.mh-media-grid`, `.mh-media-grid--wide`, `.mh-media-card`, `.mh-poster`, `.mh-poster--wide`, `.mh-poster-img`, `.mh-poster-fallback`, `.mh-media-body`, `.mh-media-title`, `.mh-media-meta`, `.mh-media-actions`, `.mh-live-grid`, `.mh-live-card`, `.mh-live-head`, `.mh-live-ch-num`, `.mh-live-name`, `.mh-live-prog`
+- **Requests (`pages/seerr.rs`)**: `.mh-seerr`, `.mh-seerr-bar`, `.mh-seerr-bar-left`, `.mh-seerr-bar-right`, `.mh-seerr-title`, `.mh-seerr-stage`, `.mh-seerr-frame`, `.mh-seerr-state`
+- **Discuss (`pages/discuss.rs` — AetherFlow UI v2 split workspace)**: `.mh-discuss`, `.mh-discuss--with-thread`, `.mh-chan-rail`, `.mh-chan-rail--open`, `.mh-chan-rail-head`, `.mh-chan-group-label`, `.mh-chan-list`, `.mh-chan-item`, `.mh-chan-item--active`, `.mh-chan-name`, `.mh-chan-desc`, `.mh-chan-count`, `.mh-presence`, `.mh-presence-list`, `.mh-presence-row`, `.mh-presence-name`, `.mh-chat-col`, `.mh-chat-head`, `.mh-chat-head-left`, `.mh-chat-head-title`, `.mh-chat-head-desc`, `.mh-chat-head-actions`, `.mh-chat-rail-btn`, `.mh-pinned-panel`, `.mh-pinned-item`, `.mh-chat-stream`, `.mh-msg`, `.mh-msg--pinned`, `.mh-msg-avatar`, `.mh-msg-main`, `.mh-msg-head`, `.mh-msg-author`, `.mh-msg-time`, `.mh-msg-edited`, `.mh-msg-thread-title`, `.mh-msg-body`, `.mh-msg-media`, `.mh-msg-foot`, `.mh-msg-thread-btn`, `.mh-msg-actions`, `.mh-msg-edit-box`, `.mh-typing-bar`, `.mh-composer-wrap`, `.mh-composer`, `.mh-composer-top`, `.mh-composer-thread-input`, `.mh-composer-input`, `.mh-composer-bar`, `.mh-composer-tools`, `.mh-composer-hint`, `.mh-picker-results`, `.mh-picker-item`, `.mh-picker-item-meta`, `.mh-thread-pane`, `.mh-thread-head`, `.mh-thread-root`, `.mh-thread-replies`, `.mh-thread-divider`
+- **Help & Fixes (`pages/issues.rs`)**: `.mh-issues`, `.mh-issue-list`, `.mh-issue-row`, `.mh-issue-vote`, `.mh-issue-vote--active`, `.mh-issue-vote-num`, `.mh-issue-main`, `.mh-issue-top`, `.mh-issue-title`, `.mh-issue-badges`, `.mh-issue-excerpt`, `.mh-issue-meta`, `.mh-issue-aside`, `.mh-platform-grid`, `.mh-platform-tile`, `.mh-platform-tile--active`, `.mh-symptom-grid`, `.mh-symptom-chip`, `.mh-symptom-chip--active`, `.mh-suggest-list`, `.mh-suggest-item`, `.mh-form-section`, `.mh-form-step-title`, `.mh-detail-summary`, `.mh-detail-desc`, `.mh-triage-box`, `.mh-comments-list`, `.mh-comment`, `.mh-comment--system`, `.mh-comment-head`, `.mh-comment-body`, `.mh-comment-form`

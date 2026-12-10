@@ -1,0 +1,74 @@
+name: Bug report
+description: Report a reproducible bug or regression in McHub
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug!
+        **Security issues:** Please do **not** open a public issue for security vulnerabilities — use GitHub Security Advisories per `SECURITY.md`.
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: A clear, concise description of the bug.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: How can maintainers reproduce the issue?
+      placeholder: |
+        1. Navigate to '...'
+        2. Click '...'
+        3. Observe '...'
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What did you expect to happen instead?
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Authentication / Jellyfin SSO
+        - Home & Library Search
+        - Requests (Jellyseerr / Seerr proxy)
+        - Chat / WebSockets / Multi-device sync
+        - Help & Fixes / Admin Operations
+        - TV & App Setup / Quick Connect
+        - Packaging / Docker / systemd / Reverse proxy
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: McHub version or commit SHA
+      placeholder: "e.g. v0.1.0 or git rev-parse --short HEAD"
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Deployment & browser environment
+      description: Include OS/architecture, Docker vs systemd vs source, reverse proxy, Jellyfin/Jellyseerr versions, and browser/device (desktop, phone, foldable).
+      placeholder: |
+        - Deployment: Docker / systemd / local build
+        - Reverse proxy: Caddy / Nginx / none
+        - Jellyfin version:
+        - Jellyseerr / Seerr version:
+        - Browser / Device:
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant server logs or browser console output
+      description: Redact any hostnames, tokens, API keys, cookies, or personal information before pasting.
+      render: text

@@ -1,0 +1,102 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  TRUNK_VERSION: "v0.22.2"
+
+jobs:
+  lint-and-test:
+    name: Format, Clippy & Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run workspace tests (mchub-models + mchub-server)
+        run: cargo test --locked
+
+      - name: Run AetherFlow UI v2 design contract tests
+        run: cargo test --locked -p mchub-web --test design_contract
+
+  wasm-and-dist:
+    name: WASM Check & Trunk Release Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable with wasm32 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: wasm
+
+      - name: Check mchub-web for wasm32-unknown-unknown
+        run: cargo check --locked -p mchub-web --target wasm32-unknown-unknown
+
+      - name: Install Trunk (${{ env.TRUNK_VERSION }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://github.com/trunk-rs/trunk/releases/download/${TRUNK_VERSION}/trunk-x86_64-unknown-linux-gnu.tar.gz" \
+            | tar -xz -C "${HOME}/.cargo/bin"
+          trunk --version
+
+      - name: Build WASM frontend release bundle
+        run: |
+          trunk build --release
+          test -f dist/index.html
+
+      - name: Upload dist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mchub-dist
+          path: dist/
+          retention-days: 7
+
+  security-audit:
+    name: RustSec Dependency Audit
+    runs-on: ubuntu-latest
+    # Non-blocking so upstream unmaintained-crate warnings (e.g. transitive `paste`
+    # via `leptos`) do not break unrelated PRs while still surfacing every RustSec
+    # advisory in CI logs and step summaries. Flip to blocking once transitive
+    # warnings are resolved or allowlisted in deny.toml.
+    continue-on-error: true
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Audit Cargo.lock against RustSec Advisory DB
+        uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}

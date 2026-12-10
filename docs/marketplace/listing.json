@@ -1,0 +1,283 @@
+{
+  "draft": true,
+  "schema_version": "0.1-draft",
+  "name": "McHub",
+  "slug": "mchub",
+  "tagline": "Self-hosted Jellyfin community hub with pre-authenticated Requests, live chat, and guided playback issue tracking.",
+  "description": "McHub is a lightweight Rust and WebAssembly companion hub built around Jellyfin accounts. Members sign in once with their Jellyfin credentials to browse Continue Watching and Recently Added shelves, request movies and shows through a same-origin Jellyseerr/Seerr proxy, chat in real time with multi-device draft and workspace continuity, report playback problems with live diagnostics and EXIF-stripped screenshots, and pair TVs with Jellyfin Quick Connect.",
+  "categories": [
+    "media",
+    "community",
+    "jellyfin",
+    "self-hosted"
+  ],
+  "version": "0.1.0",
+  "license": "MIT",
+  "repository": "https://github.com/OWNER/mchub",
+  "documentation_url": "https://github.com/OWNER/mchub#readme",
+  "icon": "assets/icon.svg",
+  "container": {
+    "image": "ghcr.io/OWNER/mchub:0.1.0",
+    "architectures": [
+      "linux/amd64",
+      "linux/arm64"
+    ],
+    "run_as_uid": 10001,
+    "run_as_gid": 10001,
+    "read_only_root_fs": true
+  },
+  "ports": [
+    {
+      "container_port": 8080,
+      "protocol": "tcp",
+      "description": "HTTP and WebSocket (/api/hub/ws) web interface; front with a TLS reverse proxy."
+    }
+  ],
+  "volumes": [
+    {
+      "container_path": "/data",
+      "required": true,
+      "description": "Persistent SQLite database (mchub.sqlite), auto-generated master.key (0600), sanitized screenshot uploads, and scheduled VACUUM INTO backups."
+    }
+  ],
+  "healthcheck": {
+    "protocol": "http",
+    "path": "/api/hub/health",
+    "port": 8080,
+    "interval_seconds": 30,
+    "timeout_seconds": 5,
+    "start_period_seconds": 10,
+    "retries": 3
+  },
+  "resources": {
+    "min_cpu_millicores": 250,
+    "min_memory_mib": 128,
+    "recommended_memory_mib": 256,
+    "min_disk_mib": 256
+  },
+  "environment": [
+    {
+      "name": "MCHUB_PUBLIC_URL",
+      "required": true,
+      "secret": false,
+      "default": "https://hub.example.com",
+      "description": "External public URL used for CSRF origin checks, Secure session cookies, and outbound alert links."
+    },
+    {
+      "name": "JELLYFIN_URL",
+      "required": true,
+      "secret": false,
+      "default": "",
+      "description": "Server-reachable Jellyfin base URL (e.g. http://jellyfin:8096). Required unless MCHUB_DEMO_MODE=true."
+    },
+    {
+      "name": "JELLYFIN_PUBLIC_URL",
+      "required": false,
+      "secret": false,
+      "default": "",
+      "description": "Browser-facing Jellyfin URL for Open in Jellyfin links and TV Setup instructions (defaults to JELLYFIN_URL)."
+    },
+    {
+      "name": "JELLYFIN_API_KEY",
+      "required": false,
+      "secret": true,
+      "default": "",
+      "description": "Jellyfin API key for /Sessions playback diagnostics, live Admin Pulse, and metadata refreshes."
+    },
+    {
+      "name": "JELLYSEERR_URL",
+      "required": false,
+      "secret": false,
+      "default": "",
+      "description": "Server-reachable Jellyseerr / Seerr base URL for the embedded same-origin Requests tab."
+    },
+    {
+      "name": "JELLYSEERR_PUBLIC_URL",
+      "required": false,
+      "secret": false,
+      "default": "",
+      "description": "Optional browser-facing Jellyseerr URL hint."
+    },
+    {
+      "name": "MCHUB_TRUST_PROXY",
+      "required": false,
+      "secret": false,
+      "default": "false",
+      "description": "Set to true only when McHub is reachable exclusively behind a trusted TLS reverse proxy that overwrites forwarding headers."
+    },
+    {
+      "name": "MCHUB_SESSION_SECRET",
+      "required": false,
+      "secret": true,
+      "default": "",
+      "description": "Optional 64-char hex AES-256-GCM key for encrypting stored Jellyfin/Jellyseerr session tokens. Auto-generated in /data/master.key if omitted."
+    },
+    {
+      "name": "MCHUB_SESSION_TTL_HOURS",
+      "required": false,
+      "secret": false,
+      "default": "168",
+      "description": "Session lifetime in hours (1 to 720)."
+    },
+    {
+      "name": "MCHUB_SEERR_WEBHOOK_SECRET",
+      "required": false,
+      "secret": true,
+      "default": "",
+      "description": "Shared secret enabling POST /api/hub/webhooks/seerr notifications."
+    },
+    {
+      "name": "MCHUB_INGEST_WEBHOOK_SECRET",
+      "required": false,
+      "secret": true,
+      "default": "",
+      "description": "Shared secret enabling batched Just Added Library Bot posts at POST /api/hub/webhooks/just-added."
+    },
+    {
+      "name": "SONARR_URL",
+      "required": false,
+      "secret": false,
+      "default": "",
+      "description": "Optional Sonarr base URL for the Home Coming Soon TV strip."
+    },
+    {
+      "name": "SONARR_API_KEY",
+      "required": false,
+      "secret": true,
+      "default": "",
+      "description": "Sonarr API key (used with SONARR_URL)."
+    },
+    {
+      "name": "RADARR_URL",
+      "required": false,
+      "secret": false,
+      "default": "",
+      "description": "Optional Radarr base URL for the Home Coming Soon movie strip."
+    },
+    {
+      "name": "RADARR_API_KEY",
+      "required": false,
+      "secret": true,
+      "default": "",
+      "description": "Radarr API key (used with RADARR_URL)."
+    },
+    {
+      "name": "MCHUB_ALERT_DISCORD_WEBHOOK_URL",
+      "required": false,
+      "secret": true,
+      "default": "",
+      "description": "Optional Discord webhook URL for admin issue/outage alerts."
+    },
+    {
+      "name": "MCHUB_ALERT_NTFY_URL",
+      "required": false,
+      "secret": true,
+      "default": "",
+      "description": "Optional ntfy topic URL for admin issue/outage alerts."
+    },
+    {
+      "name": "MCHUB_ALERT_NTFY_TOKEN",
+      "required": false,
+      "secret": true,
+      "default": "",
+      "description": "Optional Bearer token for authenticated ntfy servers."
+    },
+    {
+      "name": "MCHUB_ALERT_PUSHOVER_TOKEN",
+      "required": false,
+      "secret": true,
+      "default": "",
+      "description": "Optional Pushover application API token."
+    },
+    {
+      "name": "MCHUB_ALERT_PUSHOVER_USER",
+      "required": false,
+      "secret": true,
+      "default": "",
+      "description": "Optional Pushover user/group key."
+    },
+    {
+      "name": "MCHUB_ALERT_GOTIFY_URL",
+      "required": false,
+      "secret": false,
+      "default": "",
+      "description": "Optional Gotify server base URL."
+    },
+    {
+      "name": "MCHUB_ALERT_GOTIFY_TOKEN",
+      "required": false,
+      "secret": true,
+      "default": "",
+      "description": "Optional Gotify application token."
+    },
+    {
+      "name": "MCHUB_ALERT_TELEGRAM_BOT_TOKEN",
+      "required": false,
+      "secret": true,
+      "default": "",
+      "description": "Optional Telegram bot token for admin alerts."
+    },
+    {
+      "name": "MCHUB_ALERT_TELEGRAM_CHAT_ID",
+      "required": false,
+      "secret": false,
+      "default": "",
+      "description": "Optional Telegram chat or channel ID for admin alerts."
+    },
+    {
+      "name": "MCHUB_BACKUP_ENABLED",
+      "required": false,
+      "secret": false,
+      "default": "true",
+      "description": "Enable scheduled online SQLite VACUUM INTO backups in /data/backups."
+    },
+    {
+      "name": "MCHUB_BACKUP_INTERVAL_HOURS",
+      "required": false,
+      "secret": false,
+      "default": "6",
+      "description": "Interval in hours between scheduled backups (1 to 168)."
+    },
+    {
+      "name": "MCHUB_BACKUP_RETAIN_COUNT",
+      "required": false,
+      "secret": false,
+      "default": "14",
+      "description": "Number of recent backup snapshots retained (1 to 365)."
+    },
+    {
+      "name": "RUST_LOG",
+      "required": false,
+      "secret": false,
+      "default": "mchub_server=info,tower_http=info",
+      "description": "Server log level filter."
+    }
+  ],
+  "screenshots": [
+    {
+      "path": "docs/screenshots/home-dark.png",
+      "caption": "Home hub with Continue Watching, Recently Added shelves, and Live TV (dark theme)",
+      "status": "placeholder"
+    },
+    {
+      "path": "docs/screenshots/home-light.png",
+      "caption": "Home hub in AetherFlow UI v2 light theme",
+      "status": "placeholder"
+    },
+    {
+      "path": "docs/screenshots/discuss-desktop.png",
+      "caption": "Community Chat with channels, media tags, reactions, and reply threads",
+      "status": "placeholder"
+    },
+    {
+      "path": "docs/screenshots/issues-desktop.png",
+      "caption": "Guided Help & Fixes workflow with device picker and Admin Operations drawer",
+      "status": "placeholder"
+    },
+    {
+      "path": "docs/screenshots/mobile-dock.png",
+      "caption": "Mobile & foldable layout with 5-tab bottom navigation dock",
+      "status": "placeholder"
+    }
+  ]
+}
