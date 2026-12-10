@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use gloo_events::EventListener;
 use gloo_timers::future::TimeoutFuture;
@@ -16,9 +16,9 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::api::{
-    api_delete, api_get, api_patch, api_post, encode_uri_component, event_within, fmt_date_time,
-    fmt_day_separator, fmt_relative_time, fmt_short_time, focus_by_id, iso_to_ms, local_day_key,
-    query_param,
+    api_delete, api_get, api_patch, api_post, copy_to_clipboard, encode_uri_component,
+    event_within, fmt_date_time, fmt_day_separator, fmt_relative_time, fmt_short_time, focus_by_id,
+    iso_to_ms, local_day_key, query_param,
 };
 use crate::components::{Avatar, Callout, Chip, Dot, EmptyState, MediaTagChip};
 use crate::icons::{Icon, IconName};
@@ -30,8 +30,11 @@ const GROUP_WINDOW_MS: f64 = 5.0 * 60.0 * 1000.0;
 const NEAR_BOTTOM_PX: i32 = 80;
 /// Active typing protection window (ms) before incoming remote drafts overwrite the textarea.
 const ACTIVE_TYPING_GUARD_MS: f64 = 2_500.0;
+/// Maximum number of top-level messages rendered simultaneously in the DOM stream.
+const MAX_DOM_MESSAGES: usize = 240;
 const TAG_MEDIA_BTN_ID: &str = "discuss-tag-media-btn";
 const PICKER_SEARCH_ID: &str = "discuss-picker-search";
+const RAIL_TOGGLE_BTN_ID: &str = "discuss-rail-toggle";
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 struct ChatComposerDraft {
@@ -172,6 +175,51 @@ impl StreamRow {
     }
 }
 
+/// Caches parsed local day keys, epoch ms, and formatted day headers per ISO timestamp
+/// so `build_rows` avoids O(N) `js_sys::Date` JS-WASM interop on every reactive update.
+#[derive(Default)]
+struct TimestampCache {
+    parsed: HashMap<String, (Option<i64>, Option<f64>)>,
+    day_labels: HashMap<i64, String>,
+}
+
+impl TimestampCache {
+    fn get_or_parse(&mut self, iso: &str) -> (Option<i64>, Option<f64>) {
+        if let Some(entry) = self.parsed.get(iso) {
+            return *entry;
+        }
+        if self.parsed.len() > 2048 {
+            self.parsed.clear();
+            self.day_labels.clear();
+        }
+        let val = (local_day_key(iso), iso_to_ms(iso));
+        self.parsed.insert(iso.to_string(), val);
+        val
+    }
+
+    fn day_label(&mut self, day_key: i64, iso: &str) -> String {
+        if let Some(label) = self.day_labels.get(&day_key) {
+            return label.clone();
+        }
+        let label = fmt_day_separator(iso);
+        self.day_labels.insert(day_key, label.clone());
+        label
+    }
+}
+
+/// Convert a UTF-16 code-unit offset (from `HTMLTextAreaElement::selectionStart/End`)
+/// to a valid UTF-8 byte index in `s`.
+fn utf16_to_byte_idx(s: &str, utf16_offset: usize) -> usize {
+    let mut seen = 0usize;
+    for (byte_idx, ch) in s.char_indices() {
+        if seen >= utf16_offset {
+            return byte_idx;
+        }
+        seen += ch.len_utf16();
+    }
+    s.len()
+}
+
 /// Interleave calendar-day separators, optional `"New"` unread divider, and
 /// mark compact same-author runs. Never places `"New"` immediately above a
 /// message authored by the current logged-in viewer.
@@ -179,6 +227,7 @@ fn build_rows(
     list: &[ChatMessage],
     unread_marker: Option<&(Option<String>, Option<String>)>,
     viewer_id: &str,
+    ts_cache: &mut TimestampCache,
 ) -> Vec<StreamRow> {
     let raw_divider_index: Option<usize> = unread_marker.and_then(|(last_id, last_ts)| {
         if let Some(target_id) = last_id {
@@ -211,18 +260,18 @@ fn build_rows(
     let mut rows = Vec::with_capacity(list.len() + 5);
     let mut prev: Option<(&ChatMessage, Option<i64>, Option<f64>)> = None;
     for (idx, msg) in list.iter().enumerate() {
-        let day = local_day_key(&msg.created_at);
-        let ts = iso_to_ms(&msg.created_at);
+        let (day, ts) = ts_cache.get_or_parse(&msg.created_at);
         let new_day = match prev {
             Some((_, prev_day, _)) => prev_day != day,
             None => true,
         };
         if new_day {
             if let Some(key) = day {
+                let label = ts_cache.day_label(key, &msg.created_at);
                 rows.push(StreamRow::Day {
                     key,
                     anchor: msg.id.clone(),
-                    label: fmt_day_separator(&msg.created_at),
+                    label,
                 });
             }
         }
@@ -301,7 +350,9 @@ fn render_rich_body(
             MessageSegment::Spoiler(secret) => {
                 let key_cls = format!("{msg_id}:{idx}");
                 let key_pressed = key_cls.clone();
+                let key_aria = key_cls.clone();
                 let key_title = key_cls.clone();
+                let key_body = key_cls.clone();
                 let key_click = key_cls.clone();
                 view! {
                     <button
@@ -317,6 +368,13 @@ fn render_rich_body(
                             revealed_spoilers
                                 .with(|s| s.contains(&key_pressed))
                                 .to_string()
+                        }
+                        aria-label=move || {
+                            if revealed_spoilers.with(|s| s.contains(&key_aria)) {
+                                "Hide spoiler"
+                            } else {
+                                "Reveal spoiler"
+                            }
                         }
                         title=move || {
                             if revealed_spoilers.with(|s| s.contains(&key_title)) {
@@ -334,7 +392,20 @@ fn render_rich_body(
                             });
                         }
                     >
-                        <span>{secret}</span>
+                        {move || {
+                            if revealed_spoilers.with(|s| s.contains(&key_body)) {
+                                view! { <span class="mh-spoiler-secret">{secret.clone()}</span> }
+                                    .into_any()
+                            } else {
+                                view! {
+                                    <span class="mh-spoiler-cue">
+                                        <Icon name=IconName::EyeOff class="af-icon--sm" />
+                                        <span>"Spoiler · show"</span>
+                                    </span>
+                                }
+                                .into_any()
+                            }
+                        }}
                     </button>
                 }
                 .into_any()
@@ -396,16 +467,22 @@ pub fn DiscussPage() -> impl IntoView {
     let reaction_picker_up = RwSignal::new(false);
     let mention_users = RwSignal::new(Vec::<UserSummary>::new());
     let mention_dismissed = RwSignal::new(false);
+    let mention_index = RwSignal::new(0usize);
     let rail_open = RwSignal::new(false);
+    let ts_cache = StoredValue::new(TimestampCache::default());
 
     let messages = RwSignal::new(Vec::<ChatMessage>::new());
     let pinned = RwSignal::new(Vec::<ChatMessage>::new());
     let pinned_open = RwSignal::new(false);
     let has_more = RwSignal::new(false);
+    let has_newer_truncated = RwSignal::new(false);
     let loading_messages = RwSignal::new(true);
     let loading_more = RwSignal::new(false);
     let chat_error = RwSignal::new(None::<String>);
     let has_new_messages = RwSignal::new(false);
+    let highlight_msg_id = RwSignal::new(None::<String>);
+    let highlight_seq = RwSignal::new(0u64);
+    let pending_jump_id = RwSignal::new(None::<String>);
 
     let search_query = RwSignal::new(String::new());
     let search_seq = RwSignal::new(0u64);
@@ -438,6 +515,11 @@ pub fn DiscussPage() -> impl IntoView {
     let editing_original = RwSignal::new(String::new());
     let saving_edit = RwSignal::new(false);
     let confirm_delete_id = RwSignal::new(None::<String>);
+    // Pending moderation confirmation: (msg_id, user_id, display_name, minutes)
+    let confirm_mute = RwSignal::new(None::<(String, String, String, i64)>);
+    // Recent admin timeout with one-click undo: (seq, user_id, display_name, minutes)
+    let recent_mute = RwSignal::new(None::<(u64, String, String, i64)>);
+    let mute_seq = RwSignal::new(0u64);
 
     // Typing indicators: (channel, parent_id, user, timestamp_ms)
     let typing_entries = RwSignal::new(Vec::<(String, Option<String>, UserSummary, f64)>::new());
@@ -528,6 +610,27 @@ pub fn DiscussPage() -> impl IntoView {
         });
     };
 
+    let scroll_and_highlight = move |msg_id: String| {
+        let seq = highlight_seq.get_untracked().wrapping_add(1);
+        highlight_seq.set(seq);
+        spawn_local(async move {
+            TimeoutFuture::new(30).await;
+            if let Some(el) = web_sys::window()
+                .and_then(|w| w.document())
+                .and_then(|d| d.get_element_by_id(&format!("chat-msg-{msg_id}")))
+            {
+                let opts = web_sys::ScrollIntoViewOptions::new();
+                opts.set_block(web_sys::ScrollLogicalPosition::Center);
+                el.scroll_into_view_with_scroll_into_view_options(&opts);
+            }
+            let _ = highlight_msg_id.try_set(Some(msg_id));
+            TimeoutFuture::new(1_800).await;
+            if highlight_seq.try_get_untracked() == Some(seq) {
+                let _ = highlight_msg_id.try_set(None);
+            }
+        });
+    };
+
     let fetch_channels = move || {
         spawn_local(async move {
             if let Ok(resp) = api_get::<ChannelsResponse>("/api/hub/chat/channels").await {
@@ -603,8 +706,12 @@ pub fn DiscussPage() -> impl IntoView {
                     messages.try_set(resp.messages);
                     pinned.try_set(resp.pinned);
                     has_more.try_set(resp.has_more);
+                    has_newer_truncated.try_set(false);
                     loading_messages.try_set(false);
-                    if scroll_to_end {
+                    if let Some(jump_id) = pending_jump_id.try_get_untracked().flatten() {
+                        let _ = pending_jump_id.try_set(None);
+                        scroll_and_highlight(jump_id);
+                    } else if scroll_to_end {
                         scroll_stream_bottom();
                         if is_unfiltered {
                             mark_channel_read(slug, newest_id);
@@ -662,6 +769,7 @@ pub fn DiscussPage() -> impl IntoView {
                         .map(|el| (el.scroll_height(), el.scroll_top()))
                         .unwrap_or((0, 0));
                     has_more.try_set(resp.has_more);
+                    let mut trimmed_tail = false;
                     messages.try_update(|existing| {
                         let mut merged = resp.messages;
                         for msg in existing.drain(..) {
@@ -669,8 +777,15 @@ pub fn DiscussPage() -> impl IntoView {
                                 merged.push(msg);
                             }
                         }
+                        if merged.len() > MAX_DOM_MESSAGES {
+                            merged.truncate(MAX_DOM_MESSAGES);
+                            trimmed_tail = true;
+                        }
                         *existing = merged;
                     });
+                    if trimmed_tail {
+                        has_newer_truncated.try_set(true);
+                    }
                     request_animation_frame(move || {
                         if let Some(el) = stream_ref.try_get_untracked().flatten() {
                             el.set_scroll_top(prev_top + (el.scroll_height() - prev_height));
@@ -956,9 +1071,17 @@ pub fn DiscussPage() -> impl IntoView {
         }
         editing_id.set(None);
         confirm_delete_id.set(None);
+        confirm_mute.set(None);
         menu_open_id.set(None);
         has_new_messages.set(false);
+        has_newer_truncated.set(false);
+        pending_jump_id.set(None);
+        highlight_msg_id.set(None);
         rail_open.set(false);
+        ts_cache.update_value(|cache| {
+            cache.parsed.clear();
+            cache.day_labels.clear();
+        });
 
         hydrate_main_draft(&slug);
         ctx.send_ws(WsClientEvent::Subscribe {
@@ -1005,32 +1128,46 @@ pub fn DiscussPage() -> impl IntoView {
                         sync_unread_chat_count();
                     }
                     if is_active && search_query.get_untracked().trim().is_empty() {
-                        let follow = stream_near_bottom() || from_self;
-                        let mut inserted = false;
-                        messages.update(|list| {
-                            if !list.iter().any(|m| m.id == message.id) {
-                                list.push(message.clone());
-                                inserted = true;
+                        if has_newer_truncated.get_untracked() {
+                            has_new_messages.set(true);
+                        } else {
+                            let follow = stream_near_bottom() || from_self;
+                            let mut inserted = false;
+                            let mut trimmed_oldest = false;
+                            messages.update(|list| {
+                                if !list.iter().any(|m| m.id == message.id) {
+                                    list.push(message.clone());
+                                    inserted = true;
+                                    if follow && list.len() > MAX_DOM_MESSAGES {
+                                        let excess = list.len() - MAX_DOM_MESSAGES;
+                                        list.drain(..excess);
+                                        trimmed_oldest = true;
+                                    }
+                                }
+                            });
+                            if trimmed_oldest {
+                                has_more.set(true);
                             }
-                        });
-                        if inserted {
-                            if follow {
-                                scroll_stream_bottom();
-                                mark_channel_read(
-                                    message.channel_slug.clone(),
-                                    Some(message.id.clone()),
-                                );
-                            } else {
-                                has_new_messages.set(true);
-                                if !from_self {
-                                    channels.update(|list| {
-                                        if let Some(ch) =
-                                            list.iter_mut().find(|c| c.slug == message.channel_slug)
-                                        {
-                                            ch.unread_count += 1;
-                                        }
-                                    });
-                                    sync_unread_chat_count();
+                            if inserted {
+                                if follow {
+                                    scroll_stream_bottom();
+                                    mark_channel_read(
+                                        message.channel_slug.clone(),
+                                        Some(message.id.clone()),
+                                    );
+                                } else {
+                                    has_new_messages.set(true);
+                                    if !from_self {
+                                        channels.update(|list| {
+                                            if let Some(ch) = list
+                                                .iter_mut()
+                                                .find(|c| c.slug == message.channel_slug)
+                                            {
+                                                ch.unread_count += 1;
+                                            }
+                                        });
+                                        sync_unread_chat_count();
+                                    }
                                 }
                             }
                         }
@@ -1391,6 +1528,9 @@ pub fn DiscussPage() -> impl IntoView {
         } else if let Some(id) = confirm_delete_id.try_get_untracked().flatten() {
             confirm_delete_id.set(None);
             focus_by_id(&format!("msg-more-{id}"));
+        } else if let Some((id, _, _, _)) = confirm_mute.try_get_untracked().flatten() {
+            confirm_mute.set(None);
+            focus_by_id(&format!("msg-more-{id}"));
         } else if let Some(id) = editing_id.try_get_untracked().flatten() {
             editing_id.set(None);
             focus_by_id(&format!("msg-more-{id}"));
@@ -1398,6 +1538,7 @@ pub fn DiscussPage() -> impl IntoView {
             close_thread();
         } else if rail_open.try_get_untracked().unwrap_or(false) {
             rail_open.set(false);
+            focus_by_id(RAIL_TOGGLE_BTN_ID);
         }
     });
     on_cleanup(move || keydown_handle.remove());
@@ -1709,6 +1850,7 @@ pub fn DiscussPage() -> impl IntoView {
                         thread_root.try_set(None);
                         thread_replies.try_set(Vec::new());
                     }
+                    ctx.show_toast("ok", "Message deleted.");
                 }
                 Err(err) => ctx.show_toast("bad", err.message),
             }
@@ -1801,7 +1943,7 @@ pub fn DiscussPage() -> impl IntoView {
         });
     };
 
-    // Arrow-key roving focus inside an open menu.
+    // Arrow-key roving focus inside an open menu (skipping separators).
     let menu_keydown = move |ev: leptos::ev::KeyboardEvent| {
         let key = ev.key();
         if key != "ArrowDown" && key != "ArrowUp" {
@@ -1814,12 +1956,57 @@ pub fn DiscussPage() -> impl IntoView {
         else {
             return;
         };
-        let next = if key == "ArrowDown" {
+        let mut next = if key == "ArrowDown" {
             current.next_element_sibling()
         } else {
             current.previous_element_sibling()
         };
-        if let Some(el) = next.and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok()) {
+        while let Some(sib) = next {
+            if sib.tag_name().eq_ignore_ascii_case("button") {
+                if let Ok(el) = sib.dyn_into::<web_sys::HtmlElement>() {
+                    let _ = el.focus();
+                }
+                break;
+            }
+            next = if key == "ArrowDown" {
+                sib.next_element_sibling()
+            } else {
+                sib.previous_element_sibling()
+            };
+        }
+    };
+
+    // Arrow-key roving focus inside the quick reaction picker.
+    let reaction_picker_keydown = move |ev: leptos::ev::KeyboardEvent| {
+        let key = ev.key();
+        if !matches!(
+            key.as_str(),
+            "ArrowRight" | "ArrowLeft" | "ArrowDown" | "ArrowUp"
+        ) {
+            return;
+        }
+        ev.prevent_default();
+        let Some(current) = web_sys::window()
+            .and_then(|w| w.document())
+            .and_then(|d| d.active_element())
+        else {
+            return;
+        };
+        let forward = matches!(key.as_str(), "ArrowRight" | "ArrowDown");
+        let target = if forward {
+            current.next_element_sibling().or_else(|| {
+                current
+                    .parent_element()
+                    .and_then(|p| p.first_element_child())
+            })
+        } else {
+            current.previous_element_sibling().or_else(|| {
+                current
+                    .parent_element()
+                    .and_then(|p| p.last_element_child())
+            })
+        };
+        if let Some(el) = target.and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok()) {
             let _ = el.focus();
         }
     };
@@ -1837,7 +2024,21 @@ pub fn DiscussPage() -> impl IntoView {
             .unwrap_or(0.0);
         let y = f64::from(ev.client_y());
         reaction_picker_up.set(y > 0.0 && viewport_h - y < 220.0);
-        reaction_picker_id.set(Some(id));
+        reaction_picker_id.set(Some(id.clone()));
+        spawn_local(async move {
+            TimeoutFuture::new(0).await;
+            if reaction_picker_id.try_get_untracked().flatten().as_deref() != Some(id.as_str()) {
+                return;
+            }
+            if let Some(first) = web_sys::window()
+                .and_then(|w| w.document())
+                .and_then(|d| d.get_element_by_id(&format!("msg-react-picker-{id}")))
+                .and_then(|p| p.first_element_child())
+                .and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok())
+            {
+                let _ = first.focus();
+            }
+        });
     };
 
     let toggle_reaction = move |message_id: String, reaction_key: String| {
@@ -1884,15 +2085,79 @@ pub fn DiscussPage() -> impl IntoView {
         });
     };
 
-    let insert_spoiler_snippet = move || {
-        composer_body.update(|b| {
-            if !b.is_empty() && !b.ends_with(char::is_whitespace) {
-                b.push(' ');
+    let insert_spoiler_into = move |textarea_id: &'static str, body_sig: RwSignal<String>| {
+        let current = body_sig.get_untracked();
+        let selection = web_sys::window()
+            .and_then(|w| w.document())
+            .and_then(|d| d.get_element_by_id(textarea_id))
+            .and_then(|el| el.dyn_into::<web_sys::HtmlTextAreaElement>().ok())
+            .and_then(|ta| {
+                let s = ta.selection_start().ok().flatten()? as usize;
+                let e = ta.selection_end().ok().flatten()? as usize;
+                Some((s, e))
+            });
+
+        let (next_body, sel_start_u16, sel_end_u16) = match selection {
+            Some((s_u16, e_u16)) if e_u16 > s_u16 => {
+                let s = utf16_to_byte_idx(&current, s_u16);
+                let e = utf16_to_byte_idx(&current, e_u16);
+                let wrapped = format!("{}||{}||{}", &current[..s], &current[s..e], &current[e..]);
+                let after = (e_u16 + 4) as u32;
+                (wrapped, after, after)
             }
-            b.push_str("||spoiler text||");
+            Some((s_u16, _)) => {
+                let s = utf16_to_byte_idx(&current, s_u16);
+                let prefix_space = if s > 0
+                    && !current[..s].ends_with(char::is_whitespace)
+                    && !current[..s].ends_with('(')
+                {
+                    " "
+                } else {
+                    ""
+                };
+                let snippet = format!("{prefix_space}||spoiler text||");
+                let inserted = format!("{}{snippet}{}", &current[..s], &current[s..]);
+                let hl_start = (s_u16 + prefix_space.len() + 2) as u32;
+                let hl_end = hl_start + "spoiler text".len() as u32;
+                (inserted, hl_start, hl_end)
+            }
+            None => {
+                let prefix_space = if !current.is_empty() && !current.ends_with(char::is_whitespace)
+                {
+                    " "
+                } else {
+                    ""
+                };
+                let base_u16 = current.encode_utf16().count();
+                let inserted = format!("{current}{prefix_space}||spoiler text||");
+                let hl_start = (base_u16 + prefix_space.len() + 2) as u32;
+                let hl_end = hl_start + "spoiler text".len() as u32;
+                (inserted, hl_start, hl_end)
+            }
+        };
+
+        body_sig.set(next_body);
+        spawn_local(async move {
+            TimeoutFuture::new(0).await;
+            if let Some(ta) = web_sys::window()
+                .and_then(|w| w.document())
+                .and_then(|d| d.get_element_by_id(textarea_id))
+                .and_then(|el| el.dyn_into::<web_sys::HtmlTextAreaElement>().ok())
+            {
+                let _ = ta.focus();
+                let _ = ta.set_selection_range(sel_start_u16, sel_end_u16);
+            }
         });
+    };
+
+    let insert_spoiler_snippet = move || {
+        insert_spoiler_into("discuss-composer-input", composer_body);
         schedule_main_draft_push();
-        focus_by_id("discuss-composer-input");
+    };
+
+    let insert_thread_spoiler_snippet = move || {
+        insert_spoiler_into("discuss-thread-reply", reply_body);
+        schedule_reply_draft_push();
     };
 
     let insert_mention = move |username: String| {
@@ -1902,8 +2167,53 @@ pub fn DiscussPage() -> impl IntoView {
             }
         });
         mention_dismissed.set(false);
+        mention_index.set(0);
         schedule_main_draft_push();
         focus_by_id("discuss-composer-input");
+    };
+
+    let current_mention_candidates = move |body: &str| -> Vec<UserSummary> {
+        let Some((_, q)) = active_mention_query(body) else {
+            return Vec::new();
+        };
+        let self_id = viewer_id_untracked();
+        mention_users
+            .get_untracked()
+            .into_iter()
+            .filter(|u| {
+                u.id != self_id
+                    && (q.is_empty()
+                        || u.username.to_ascii_lowercase().contains(&q)
+                        || u.display_name.to_ascii_lowercase().contains(&q))
+            })
+            .take(6)
+            .collect()
+    };
+
+    let jump_to_message = move |msg_id: String| {
+        pinned_open.set(false);
+        let was_searching = !search_query.get_untracked().trim().is_empty();
+        let in_stream = messages.with_untracked(|list| list.iter().any(|m| m.id == msg_id));
+        if was_searching || !in_stream {
+            if was_searching {
+                search_query.set(String::new());
+            }
+            pending_jump_id.set(Some(msg_id));
+            fetch_messages(active_channel.get_untracked(), String::new(), false);
+        } else {
+            scroll_and_highlight(msg_id);
+        }
+    };
+
+    let undo_recent_mute = move |uid: String, display_name: String| {
+        recent_mute.set(None);
+        spawn_local(async move {
+            let url = format!("/api/hub/admin/mutes/{}", encode_uri_component(&uid));
+            match api_delete::<serde_json::Value>(&url).await {
+                Ok(_) => ctx.show_toast("ok", format!("Timeout removed for {display_name}.")),
+                Err(err) => ctx.show_toast("bad", err.message),
+            }
+        });
     };
 
     let render_actions = move |id: String,
@@ -1913,11 +2223,11 @@ pub fn DiscussPage() -> impl IntoView {
                                can_delete: bool,
                                show_reply: bool,
                                mute_target: Option<(String, String)>| {
-        let has_menu = can_edit || pin_state.is_some() || can_delete || mute_target.is_some();
         let timeout_member = move |uid: String, display_name: String, mins: i64| {
+            confirm_mute.set(None);
             spawn_local(async move {
                 let req = mchub_models::CreateMuteRequest {
-                    user_id: uid,
+                    user_id: uid.clone(),
                     duration_minutes: mins,
                     reason: Some("Timed out from Discuss moderation menu".to_string()),
                 };
@@ -1928,7 +2238,20 @@ pub fn DiscussPage() -> impl IntoView {
                 .await
                 {
                     Ok(_) => {
+                        let seq = mute_seq.get_untracked().wrapping_add(1);
+                        mute_seq.set(seq);
+                        recent_mute.try_set(Some((seq, uid, display_name.clone(), mins)));
                         ctx.show_toast("ok", format!("Timed out {display_name} for {mins}m"));
+                        spawn_local(async move {
+                            TimeoutFuture::new(10_000).await;
+                            if recent_mute
+                                .try_get_untracked()
+                                .flatten()
+                                .is_some_and(|(s, _, _, _)| s == seq)
+                            {
+                                let _ = recent_mute.try_set(None);
+                            }
+                        });
                     }
                     Err(err) => {
                         ctx.show_toast("bad", err.message);
@@ -1966,6 +2289,41 @@ pub fn DiscussPage() -> impl IntoView {
                         }
                         .into_any();
                     }
+                    if let Some((mid, uid, dname, mins)) = confirm_mute.get() {
+                        if mid == id {
+                            let cancel_focus = id.clone();
+                            let label = if mins == 60 {
+                                "Confirm 1h timeout".to_string()
+                            } else {
+                                format!("Confirm {mins}m timeout")
+                            };
+                            return view! {
+                                <button
+                                    type="button"
+                                    class="af-v2-btn af-v2-btn--xs"
+                                    data-tone="warn"
+                                    on:click=move |_| {
+                                        timeout_member(uid.clone(), dname.clone(), mins)
+                                    }
+                                >
+                                    {label}
+                                </button>
+                                <button
+                                    id=format!("msg-mute-cancel-{id}")
+                                    type="button"
+                                    class="af-v2-btn af-v2-btn--xs"
+                                    data-variant="ghost"
+                                    on:click=move |_| {
+                                        confirm_mute.set(None);
+                                        focus_by_id(&format!("msg-more-{cancel_focus}"));
+                                    }
+                                >
+                                    "Cancel"
+                                </button>
+                            }
+                            .into_any();
+                        }
+                    }
                     let react_id = id.clone();
                     let react_check = id.clone();
                     let react_expanded = id.clone();
@@ -1973,11 +2331,14 @@ pub fn DiscussPage() -> impl IntoView {
                     let menu_id = id.clone();
                     let menu_check = id.clone();
                     let expanded_check = id.clone();
+                    let copy_body = body.clone();
                     let edit_id = id.clone();
                     let edit_body = body.clone();
                     let pin_id = id.clone();
                     let del_id = id.clone();
+                    let mute_msg_id = id.clone();
                     let mute_outer = mute_target.clone();
+                    let has_mod_actions = mute_outer.is_some() || can_delete;
                     view! {
                         <div class="mh-reaction-wrap">
                             <button
@@ -1999,13 +2360,20 @@ pub fn DiscussPage() -> impl IntoView {
                                 (reaction_picker_id.get().as_deref() == Some(react_check.as_str()))
                                     .then(|| {
                                         let picker_msg_id = react_check.clone();
+                                        let picker_dom_id = format!("msg-react-picker-{picker_msg_id}");
                                         let cls = if reaction_picker_up.get() {
                                             "mh-reaction-picker mh-reaction-picker--up"
                                         } else {
                                             "mh-reaction-picker"
                                         };
                                         view! {
-                                            <div class=cls role="menu" aria-label="Quick reactions">
+                                            <div
+                                                id=picker_dom_id
+                                                class=cls
+                                                role="menu"
+                                                aria-label="Quick reactions"
+                                                on:keydown=reaction_picker_keydown
+                                            >
                                                 {REACTION_CHOICES
                                                     .iter()
                                                     .map(|(key, emoji, label)| {
@@ -2047,7 +2415,7 @@ pub fn DiscussPage() -> impl IntoView {
                                 </button>
                             }
                         })}
-                        {has_menu.then(|| {
+                        {
                             let btn_id = format!("msg-more-{menu_id}");
                             let menu_dom_id = format!("msg-menu-{menu_id}");
                             view! {
@@ -2070,10 +2438,12 @@ pub fn DiscussPage() -> impl IntoView {
                                     {move || {
                                         (menu_open_id.get().as_deref() == Some(menu_check.as_str()))
                                             .then(|| {
+                                                let copy_text = copy_body.clone();
                                                 let edit_id = edit_id.clone();
                                                 let edit_body = edit_body.clone();
                                                 let pin_id = pin_id.clone();
                                                 let del_id = del_id.clone();
+                                                let mute_mid = mute_msg_id.clone();
                                                 let mute_info = mute_outer.clone();
                                                 view! {
                                                     <div
@@ -2089,6 +2459,25 @@ pub fn DiscussPage() -> impl IntoView {
                                                         aria-label="Message actions"
                                                         on:keydown=menu_keydown
                                                     >
+                                                        <button
+                                                            type="button"
+                                                            class="mh-menu-item"
+                                                            role="menuitem"
+                                                            on:click=move |_| {
+                                                                menu_open_id.set(None);
+                                                                let text = copy_text.clone();
+                                                                spawn_local(async move {
+                                                                    if copy_to_clipboard(&text).await {
+                                                                        ctx.show_toast("ok", "Copied message text.");
+                                                                    } else {
+                                                                        ctx.show_toast("bad", "Could not copy text.");
+                                                                    }
+                                                                });
+                                                            }
+                                                        >
+                                                            <Icon name=IconName::Copy class="af-icon--sm" />
+                                                            <span>"Copy text"</span>
+                                                        </button>
                                                         {can_edit.then(|| {
                                                             view! {
                                                                 <button
@@ -2098,6 +2487,7 @@ pub fn DiscussPage() -> impl IntoView {
                                                                     on:click=move |_| {
                                                                         menu_open_id.set(None);
                                                                         confirm_delete_id.set(None);
+                                                                        confirm_mute.set(None);
                                                                         editing_body.set(edit_body.clone());
                                                                         editing_original.set(edit_body.clone());
                                                                         editing_id.set(Some(edit_id.clone()));
@@ -2129,17 +2519,30 @@ pub fn DiscussPage() -> impl IntoView {
                                                                 </button>
                                                             }
                                                         })}
+                                                        {has_mod_actions.then(|| {
+                                                            view! { <div class="mh-menu-divider" role="separator"></div> }
+                                                        })}
                                                         {mute_info.map(|(uid, dname)| {
+                                                            let m15 = mute_mid.clone();
                                                             let u15 = uid.clone();
                                                             let n15 = dname.clone();
+                                                            let m60 = mute_mid.clone();
                                                             view! {
                                                                 <button
                                                                     type="button"
                                                                     class="mh-menu-item"
                                                                     role="menuitem"
+                                                                    data-tone="warn"
                                                                     on:click=move |_| {
                                                                         menu_open_id.set(None);
-                                                                        timeout_member(u15.clone(), n15.clone(), 15);
+                                                                        confirm_delete_id.set(None);
+                                                                        editing_id.set(None);
+                                                                        confirm_mute.set(Some((m15.clone(), u15.clone(), n15.clone(), 15)));
+                                                                        let target = format!("msg-mute-cancel-{m15}");
+                                                                        spawn_local(async move {
+                                                                            TimeoutFuture::new(0).await;
+                                                                            focus_by_id(&target);
+                                                                        });
                                                                     }
                                                                 >
                                                                     <Icon name=IconName::VolumeX class="af-icon--sm" />
@@ -2149,9 +2552,17 @@ pub fn DiscussPage() -> impl IntoView {
                                                                     type="button"
                                                                     class="mh-menu-item"
                                                                     role="menuitem"
+                                                                    data-tone="warn"
                                                                     on:click=move |_| {
                                                                         menu_open_id.set(None);
-                                                                        timeout_member(uid.clone(), dname.clone(), 60);
+                                                                        confirm_delete_id.set(None);
+                                                                        editing_id.set(None);
+                                                                        confirm_mute.set(Some((m60.clone(), uid.clone(), dname.clone(), 60)));
+                                                                        let target = format!("msg-mute-cancel-{m60}");
+                                                                        spawn_local(async move {
+                                                                            TimeoutFuture::new(0).await;
+                                                                            focus_by_id(&target);
+                                                                        });
                                                                     }
                                                                 >
                                                                     <Icon name=IconName::VolumeX class="af-icon--sm" />
@@ -2168,6 +2579,7 @@ pub fn DiscussPage() -> impl IntoView {
                                                                     data-tone="bad"
                                                                     on:click=move |_| {
                                                                         menu_open_id.set(None);
+                                                                        confirm_mute.set(None);
                                                                         editing_id.set(None);
                                                                         confirm_delete_id.set(Some(del_id.clone()));
                                                                         let target = format!("msg-del-cancel-{del_id}");
@@ -2188,7 +2600,7 @@ pub fn DiscussPage() -> impl IntoView {
                                     }}
                                 </div>
                             }
-                        })}
+                        }
                     }
                     .into_any()
                 }}
@@ -2219,7 +2631,7 @@ pub fn DiscussPage() -> impl IntoView {
                             prop:value=move || editing_body.get()
                             on:input=move |ev| editing_body.set(event_target_value(&ev))
                             on:keydown=move |ev: leptos::ev::KeyboardEvent| {
-                                if ev.key() == "Enter" && !ev.shift_key() {
+                                if ev.key() == "Enter" && !ev.shift_key() && !ev.is_composing() {
                                     ev.prevent_default();
                                     if can_save() {
                                         save_message_edit(key_save_id.clone());
@@ -2292,20 +2704,33 @@ pub fn DiscussPage() -> impl IntoView {
             if menu_open_id.get().as_deref() == Some(cls_id.as_str())
                 || reaction_picker_id.get().as_deref() == Some(cls_id.as_str())
                 || confirm_delete_id.get().as_deref() == Some(cls_id.as_str())
+                || confirm_mute
+                    .get()
+                    .as_ref()
+                    .is_some_and(|(mid, _, _, _)| mid == &cls_id)
             {
                 c.push_str(" mh-msg--active");
             }
+            if !in_thread && highlight_msg_id.get().as_deref() == Some(cls_id.as_str()) {
+                c.push_str(" mh-msg--highlight");
+            }
             c
+        };
+        let article_id = if in_thread {
+            format!("chat-reply-{id}")
+        } else {
+            format!("chat-msg-{id}")
         };
         let time_full = fmt_date_time(&msg.created_at);
         let edited = msg.edited_at.is_some();
         let avatar_size = if in_thread { "sm" } else { "" };
         let foot_id = id.clone();
+        let jump_ctx_id = id.clone();
         let reply_count = msg.reply_count;
         let last_reply = msg.last_reply_at.clone();
 
         view! {
-            <article class=cls>
+            <article id=article_id class=cls>
                 <div class="mh-msg-avatar">
                     {if compact {
                         view! {
@@ -2393,23 +2818,49 @@ pub fn DiscussPage() -> impl IntoView {
                         }
                     })}
 
-                    {(!in_thread && reply_count > 0).then(|| {
-                        let count_label = reply_count_label(reply_count);
-                        let full_label = match last_reply {
-                            Some(ts) => format!("{count_label} · last {}", fmt_relative_time(&ts)),
-                            None => count_label,
-                        };
-                        view! {
-                            <div class="mh-msg-foot">
-                                <button
-                                    type="button"
-                                    class="mh-msg-thread-btn"
-                                    on:click=move |_| open_thread(foot_id.clone())
-                                >
-                                    <Icon name=IconName::MessageSquare class="af-icon--sm" />
-                                    <span>{full_label}</span>
-                                </button>
-                            </div>
+                    {(!in_thread).then(|| {
+                        let foot_id = foot_id.clone();
+                        let jump_ctx_id = jump_ctx_id.clone();
+                        let last_reply = last_reply.clone();
+                        move || {
+                            let is_searching = !search_query.get().trim().is_empty();
+                            (reply_count > 0 || is_searching).then(|| {
+                                let count_label = reply_count_label(reply_count);
+                                let full_label = match last_reply.as_deref() {
+                                    Some(ts) => format!("{count_label} · last {}", fmt_relative_time(ts)),
+                                    None => count_label,
+                                };
+                                let foot_open = foot_id.clone();
+                                let jump_id = jump_ctx_id.clone();
+                                view! {
+                                    <div class="mh-msg-foot">
+                                        {(reply_count > 0).then(|| {
+                                            view! {
+                                                <button
+                                                    type="button"
+                                                    class="mh-msg-thread-btn"
+                                                    on:click=move |_| open_thread(foot_open.clone())
+                                                >
+                                                    <Icon name=IconName::MessageSquare class="af-icon--sm" />
+                                                    <span>{full_label}</span>
+                                                </button>
+                                            }
+                                        })}
+                                        {is_searching.then(|| {
+                                            view! {
+                                                <button
+                                                    type="button"
+                                                    class="af-v2-btn af-v2-btn--xs"
+                                                    data-variant="ghost"
+                                                    on:click=move |_| jump_to_message(jump_id.clone())
+                                                >
+                                                    "Jump to context"
+                                                </button>
+                                            }
+                                        })}
+                                    </div>
+                                }
+                            })
                         }
                     })}
                 </div>
@@ -2557,20 +3008,59 @@ pub fn DiscussPage() -> impl IntoView {
                 <header class="mh-chat-head">
                     <div class="mh-chat-head-left">
                         <button
+                            id=RAIL_TOGGLE_BTN_ID
                             type="button"
                             class="af-v2-icon-btn af-v2-icon-btn--sm mh-chat-rail-btn"
                             data-variant="ghost"
-                            aria-label="Open channels"
+                            aria-label=move || {
+                                let cur = active_channel.get();
+                                let other_unread: i64 = channels
+                                    .get()
+                                    .iter()
+                                    .filter(|c| c.slug != cur)
+                                    .map(|c| c.unread_count.max(0))
+                                    .sum();
+                                if other_unread > 0 {
+                                    format!("Open channels ({other_unread} unread in other channels)")
+                                } else {
+                                    "Open channels".to_string()
+                                }
+                            }
                             aria-expanded=move || rail_open.get().to_string()
                             on:click=move |_| {
                                 let opening = !rail_open.get_untracked();
                                 rail_open.set(opening);
                                 if opening {
                                     close_thread();
+                                    spawn_local(async move {
+                                        TimeoutFuture::new(50).await;
+                                        if !rail_open.try_get_untracked().unwrap_or(false) {
+                                            return;
+                                        }
+                                        if let Some(el) = web_sys::window()
+                                            .and_then(|w| w.document())
+                                            .and_then(|d| {
+                                                d.query_selector(".mh-chan-item--active").ok().flatten()
+                                            })
+                                            .and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok())
+                                        {
+                                            let _ = el.focus();
+                                        }
+                                    });
                                 }
                             }
                         >
                             <Icon name=IconName::PanelLeft class="af-icon--sm" />
+                            {move || {
+                                let cur = active_channel.get();
+                                let other_unread = channels
+                                    .get()
+                                    .iter()
+                                    .any(|c| c.slug != cur && c.unread_count > 0);
+                                other_unread.then(|| {
+                                    view! { <span class="mh-rail-unread-dot" aria-hidden="true"></span> }
+                                })
+                            }}
                         </button>
                         <div class="mh-chat-head-copy">
                             <h1 class="mh-chat-head-title">{current_channel_label}</h1>
@@ -2587,7 +3077,7 @@ pub fn DiscussPage() -> impl IntoView {
                                 id="discuss-channel-search"
                                 type="search"
                                 class="af-v2-input"
-                                placeholder="Search this channel"
+                                placeholder="Search messages"
                                 aria-label="Search channel messages"
                                 prop:value=move || search_query.get()
                                 on:input=move |ev| {
@@ -2625,7 +3115,7 @@ pub fn DiscussPage() -> impl IntoView {
                             on:click=move |_| pinned_open.update(|v| *v = !*v)
                         >
                             <Icon name=IconName::Pin class="af-icon--sm" />
-                            <span>"Pinned"</span>
+                            <span class="mh-chat-pinned-label">"Pinned"</span>
                             {move || {
                                 let count = pinned.with(|p| p.len());
                                 (count > 0).then(|| {
@@ -2657,7 +3147,19 @@ pub fn DiscussPage() -> impl IntoView {
                         let list = pinned.get();
                         let is_admin = viewer_is_admin();
                         view! {
-                            <div class="mh-pinned-panel">
+                            <div class="mh-pinned-panel" role="region" aria-label="Pinned messages">
+                                <div class="mh-pinned-head">
+                                    <span class="mh-pinned-head-title">"Pinned messages"</span>
+                                    <button
+                                        type="button"
+                                        class="af-v2-icon-btn af-v2-icon-btn--sm"
+                                        data-variant="ghost"
+                                        aria-label="Close pinned messages"
+                                        on:click=move |_| pinned_open.set(false)
+                                    >
+                                        <Icon name=IconName::X class="af-icon--sm" />
+                                    </button>
+                                </div>
                                 {if list.is_empty() {
                                     view! {
                                         <span class="af-v2-section-meta">
@@ -2668,6 +3170,7 @@ pub fn DiscussPage() -> impl IntoView {
                                 } else {
                                     list.into_iter()
                                         .map(|pm| {
+                                            let pm_id_jump = pm.id.clone();
                                             let pm_id_open = pm.id.clone();
                                             let pm_id_unpin = pm.id.clone();
                                             view! {
@@ -2679,20 +3182,43 @@ pub fn DiscussPage() -> impl IntoView {
                                                                 {fmt_relative_time(&pm.created_at)}
                                                             </span>
                                                         </div>
-                                                        {render_rich_body(
-                                                            &pm.id,
-                                                            &pm.body,
-                                                            revealed_spoilers,
-                                                            viewer_username_untracked().as_deref(),
-                                                            false,
-                                                        )}
+                                                        {pm.thread_title.clone().map(|t| {
+                                                            view! { <div class="mh-msg-thread-title">{t}</div> }
+                                                        })}
+                                                        <div class="mh-pinned-body">
+                                                            {render_rich_body(
+                                                                &pm.id,
+                                                                &pm.body,
+                                                                revealed_spoilers,
+                                                                viewer_username_untracked().as_deref(),
+                                                                false,
+                                                            )}
+                                                        </div>
+                                                        {pm.media_ref.clone().map(|media| {
+                                                            view! {
+                                                                <div class="mh-msg-media">
+                                                                    <MediaTagChip media=media />
+                                                                </div>
+                                                            }
+                                                        })}
                                                     </div>
                                                     <div class="af-v2-toolbar-group">
                                                         <button
                                                             type="button"
                                                             class="af-v2-btn af-v2-btn--xs"
                                                             data-variant="ghost"
-                                                            on:click=move |_| open_thread(pm_id_open.clone())
+                                                            on:click=move |_| jump_to_message(pm_id_jump.clone())
+                                                        >
+                                                            "Jump to message"
+                                                        </button>
+                                                        <button
+                                                            type="button"
+                                                            class="af-v2-btn af-v2-btn--xs"
+                                                            data-variant="ghost"
+                                                            on:click=move |_| {
+                                                                pinned_open.set(false);
+                                                                open_thread(pm_id_open.clone());
+                                                            }
                                                         >
                                                             "Open thread"
                                                         </button>
@@ -2789,7 +3315,7 @@ pub fn DiscussPage() -> impl IntoView {
 
                     {move || match stream_state.get() {
                         StreamState::Skeleton => view! {
-                            <div class="af-v2-rows">
+                            <div class="mh-chat-skeleton-list">
                                 {(0..4).map(|_| view! { <div class="af-v2-skeleton" /> }).collect_view()}
                             </div>
                         }
@@ -2819,7 +3345,13 @@ pub fn DiscussPage() -> impl IntoView {
                                         .then(|| unread_divider.get())
                                         .flatten();
                                     let self_id = viewer_id_untracked();
-                                    build_rows(&messages.get(), marker.as_ref(), &self_id)
+                                    messages.with(|list| {
+                                        let mut out = Vec::new();
+                                        ts_cache.update_value(|cache| {
+                                            out = build_rows(list, marker.as_ref(), &self_id, cache);
+                                        });
+                                        out
+                                    })
                                 }
                                 key=|row| row.key()
                                 children=move |row| match row {
@@ -2848,21 +3380,34 @@ pub fn DiscussPage() -> impl IntoView {
                 </div>
 
                 <div class="mh-new-msgs-anchor">
-                    <Show when=move || has_new_messages.get()>
+                    <Show when=move || has_new_messages.get() || has_newer_truncated.get()>
                         <button
                             type="button"
                             class="af-v2-btn af-v2-btn--sm mh-new-msgs"
                             data-tone="accent"
                             on:click=move |_| {
-                                scroll_stream_bottom();
                                 let slug = active_channel.get_untracked();
-                                let last_id =
-                                    messages.with_untracked(|m| m.last().map(|x| x.id.clone()));
-                                mark_channel_read(slug, last_id);
+                                if has_newer_truncated.get_untracked() {
+                                    has_new_messages.set(false);
+                                    fetch_messages(slug, search_query.get_untracked(), true);
+                                } else {
+                                    scroll_stream_bottom();
+                                    let last_id =
+                                        messages.with_untracked(|m| m.last().map(|x| x.id.clone()));
+                                    mark_channel_read(slug, last_id);
+                                }
                             }
                         >
                             <Icon name=IconName::ArrowDown class="af-icon--sm" />
-                            <span>"New messages"</span>
+                            <span>
+                                {move || {
+                                    if has_newer_truncated.get() && !has_new_messages.get() {
+                                        "Jump to latest"
+                                    } else {
+                                        "New messages"
+                                    }
+                                }}
+                            </span>
                         </button>
                     </Show>
                 </div>
@@ -2884,6 +3429,38 @@ pub fn DiscussPage() -> impl IntoView {
                 </div>
 
                 <div class="mh-composer-wrap">
+                    {move || {
+                        recent_mute.get().map(|(_, uid, dname, mins)| {
+                            let label = if mins == 60 {
+                                format!("Timed out {dname} for 1h.")
+                            } else {
+                                format!("Timed out {dname} for {mins}m.")
+                            };
+                            view! {
+                                <div class="mh-mute-undo-bar" role="status">
+                                    <span>{label}</span>
+                                    <div class="af-v2-toolbar-group">
+                                        <button
+                                            type="button"
+                                            class="af-v2-btn af-v2-btn--xs"
+                                            data-tone="warn"
+                                            on:click=move |_| undo_recent_mute(uid.clone(), dname.clone())
+                                        >
+                                            "Undo"
+                                        </button>
+                                        <button
+                                            type="button"
+                                            class="af-v2-btn af-v2-btn--xs"
+                                            data-variant="ghost"
+                                            on:click=move |_| recent_mute.set(None)
+                                        >
+                                            "Dismiss"
+                                        </button>
+                                    </div>
+                                </div>
+                            }
+                        })
+                    }}
                     {move || {
                         main_draft_notice.get().map(|(dev_label, pending_draft)| {
                             view! {
@@ -2971,6 +3548,7 @@ pub fn DiscussPage() -> impl IntoView {
                                 })
                                 .take(6)
                                 .collect();
+                            let count = candidates.len();
                             (!candidates.is_empty()).then(|| {
                                 view! {
                                     <div
@@ -2980,15 +3558,27 @@ pub fn DiscussPage() -> impl IntoView {
                                     >
                                         {candidates
                                             .into_iter()
-                                            .map(|u| {
+                                            .enumerate()
+                                            .map(|(i, u)| {
                                                 let uname = u.username.clone();
                                                 let handle = format!("@{}", u.username);
                                                 let display = u.display_name.clone();
                                                 view! {
                                                     <button
                                                         type="button"
-                                                        class="mh-mention-item"
+                                                        class=move || {
+                                                            let active = mention_index.get() % count == i;
+                                                            if active {
+                                                                "mh-mention-item mh-mention-item--active"
+                                                            } else {
+                                                                "mh-mention-item"
+                                                            }
+                                                        }
                                                         role="option"
+                                                        aria-selected=move || {
+                                                            (mention_index.get() % count == i).to_string()
+                                                        }
+                                                        on:mouseenter=move |_| mention_index.set(i)
                                                         on:click=move |_| {
                                                             insert_mention(uname.clone())
                                                         }
@@ -3015,16 +3605,49 @@ pub fn DiscussPage() -> impl IntoView {
                             prop:value=move || composer_body.get()
                             on:input=move |ev| {
                                 mention_dismissed.set(false);
+                                mention_index.set(0);
                                 composer_body.set(event_target_value(&ev));
                                 emit_typing(None);
                                 schedule_main_draft_push();
                             }
                             on:keydown=move |ev: leptos::ev::KeyboardEvent| {
-                                if ev.key() == "Enter" && !ev.shift_key()
-                                    && !composer_body.get_untracked().trim().is_empty() {
-                                        ev.prevent_default();
-                                        send_main_message();
+                                if ev.is_composing() {
+                                    return;
+                                }
+                                let key = ev.key();
+                                if !mention_dismissed.get_untracked() {
+                                    let body_now = composer_body.get_untracked();
+                                    let candidates = current_mention_candidates(&body_now);
+                                    if !candidates.is_empty() {
+                                        let len = candidates.len();
+                                        let cur = mention_index.get_untracked() % len;
+                                        match key.as_str() {
+                                            "ArrowDown" => {
+                                                ev.prevent_default();
+                                                mention_index.set((cur + 1) % len);
+                                                return;
+                                            }
+                                            "ArrowUp" => {
+                                                ev.prevent_default();
+                                                mention_index.set((cur + len - 1) % len);
+                                                return;
+                                            }
+                                            "Enter" | "Tab" => {
+                                                ev.prevent_default();
+                                                insert_mention(candidates[cur].username.clone());
+                                                return;
+                                            }
+                                            _ => {}
+                                        }
                                     }
+                                }
+                                if key == "Enter"
+                                    && !ev.shift_key()
+                                    && !composer_body.get_untracked().trim().is_empty()
+                                {
+                                    ev.prevent_default();
+                                    send_main_message();
+                                }
                             }
                         />
 
@@ -3043,7 +3666,8 @@ pub fn DiscussPage() -> impl IntoView {
                                         on:click=move |_| toggle_picker()
                                     >
                                         <Icon name=IconName::Tag class="af-icon--sm" />
-                                        <span>"Link show/movie"</span>
+                                        <span class="mh-tool-full">"Link show/movie"</span>
+                                        <span class="mh-tool-short" aria-hidden="true">"Tag"</span>
                                     </button>
 
                                     <Show when=move || picker_open.get()>
@@ -3151,7 +3775,8 @@ pub fn DiscussPage() -> impl IntoView {
                                     }
                                 >
                                     <Icon name=IconName::Hash class="af-icon--sm" />
-                                    <span>"Add headline"</span>
+                                    <span class="mh-tool-full">"Add headline"</span>
+                                    <span class="mh-tool-short" aria-hidden="true">"Topic"</span>
                                 </button>
 
                                 <button
@@ -3163,7 +3788,8 @@ pub fn DiscussPage() -> impl IntoView {
                                     on:click=move |_| insert_spoiler_snippet()
                                 >
                                     <Icon name=IconName::EyeOff class="af-icon--sm" />
-                                    <span>"Hide spoiler"</span>
+                                    <span class="mh-tool-full">"Hide spoiler"</span>
+                                    <span class="mh-tool-short" aria-hidden="true">"Spoiler"</span>
                                 </button>
 
                                 {move || {
@@ -3261,52 +3887,52 @@ pub fn DiscussPage() -> impl IntoView {
                                 </button>
                             </div>
 
-                            {move || {
-                                thread_root.get().map(|root| {
-                                    view! {
-                                        <div class="mh-thread-root">
-                                            <div class="mh-msg-head">
-                                                <Avatar user=root.author.clone() size="sm" />
-                                                <span class="mh-msg-author">{root.author.display_name.clone()}</span>
-                                                {root.author.is_admin.then(|| view! { <Chip tone="accent" xs=true>"Admin"</Chip> })}
-                                                <span class="mh-msg-time" title=fmt_date_time(&root.created_at)>
-                                                    {fmt_relative_time(&root.created_at)}
-                                                </span>
-                                                {root.edited_at.as_ref().map(|_| view! { <span class="mh-msg-edited">"(edited)"</span> })}
-                                            </div>
-                                            {render_rich_body(
-                                                &root.id,
-                                                &root.body,
-                                                revealed_spoilers,
-                                                viewer_username_untracked().as_deref(),
-                                                false,
-                                            )}
-                                            {root.media_ref.map(|media| {
-                                                view! {
-                                                    <div class="mh-msg-media">
-                                                        <MediaTagChip media=media />
-                                                    </div>
-                                                }
-                                            })}
-                                        </div>
-                                    }
-                                })
-                            }}
-
-                            <div class="mh-thread-divider">
-                                {move || {
-                                    let n = thread_replies.with(|r| r.len());
-                                    if thread_loading.get() && n == 0 {
-                                        "Loading replies…".to_string()
-                                    } else if n == 0 {
-                                        "No replies yet".to_string()
-                                    } else {
-                                        reply_count_label(n as i64)
-                                    }
-                                }}
-                            </div>
-
                             <div node_ref=thread_replies_ref class="mh-thread-replies af-v2-scroll">
+                                {move || {
+                                    thread_root.get().map(|root| {
+                                        view! {
+                                            <div class="mh-thread-root">
+                                                <div class="mh-msg-head">
+                                                    <Avatar user=root.author.clone() size="sm" />
+                                                    <span class="mh-msg-author">{root.author.display_name.clone()}</span>
+                                                    {root.author.is_admin.then(|| view! { <Chip tone="accent" xs=true>"Admin"</Chip> })}
+                                                    <span class="mh-msg-time" title=fmt_date_time(&root.created_at)>
+                                                        {fmt_relative_time(&root.created_at)}
+                                                    </span>
+                                                    {root.edited_at.as_ref().map(|_| view! { <span class="mh-msg-edited">"(edited)"</span> })}
+                                                </div>
+                                                {render_rich_body(
+                                                    &root.id,
+                                                    &root.body,
+                                                    revealed_spoilers,
+                                                    viewer_username_untracked().as_deref(),
+                                                    false,
+                                                )}
+                                                {root.media_ref.map(|media| {
+                                                    view! {
+                                                        <div class="mh-msg-media">
+                                                            <MediaTagChip media=media />
+                                                        </div>
+                                                    }
+                                                })}
+                                            </div>
+                                        }
+                                    })
+                                }}
+
+                                <div class="mh-thread-divider">
+                                    {move || {
+                                        let n = thread_replies.with(|r| r.len());
+                                        if thread_loading.get() && n == 0 {
+                                            "Loading replies…".to_string()
+                                        } else if n == 0 {
+                                            "No replies yet".to_string()
+                                        } else {
+                                            reply_count_label(n as i64)
+                                        }
+                                    }}
+                                </div>
+
                                 <For
                                     each=move || thread_replies.get()
                                     key=|r| {
@@ -3383,27 +4009,46 @@ pub fn DiscussPage() -> impl IntoView {
                                             schedule_reply_draft_push();
                                         }
                                         on:keydown=move |ev: leptos::ev::KeyboardEvent| {
-                                            if ev.key() == "Enter" && !ev.shift_key()
-                                                && !reply_body.get_untracked().trim().is_empty() {
-                                                    ev.prevent_default();
-                                                    send_thread_reply();
-                                                }
+                                            if ev.key() == "Enter"
+                                                && !ev.shift_key()
+                                                && !ev.is_composing()
+                                                && !reply_body.get_untracked().trim().is_empty()
+                                            {
+                                                ev.prevent_default();
+                                                send_thread_reply();
+                                            }
                                         }
                                     />
                                     <div class="mh-composer-bar">
-                                        <span class="mh-composer-hint">"Enter to reply"</span>
-                                        <button
-                                            type="button"
-                                            class="af-v2-btn af-v2-btn--sm"
-                                            data-tone="accent"
-                                            disabled=move || {
-                                                reply_sending.get() || reply_body.with(|b| b.trim().is_empty())
-                                            }
-                                            on:click=move |_| send_thread_reply()
-                                        >
-                                            <Icon name=IconName::Send class="af-icon--sm" />
-                                            <span>"Reply"</span>
-                                        </button>
+                                        <div class="mh-composer-tools">
+                                            <button
+                                                type="button"
+                                                class="af-v2-btn af-v2-btn--sm"
+                                                data-variant="ghost"
+                                                aria-label="Hide spoiler text"
+                                                title="Hide spoiler text"
+                                                on:click=move |_| insert_thread_spoiler_snippet()
+                                            >
+                                                <Icon name=IconName::EyeOff class="af-icon--sm" />
+                                                <span class="mh-tool-full">"Hide spoiler"</span>
+                                                <span class="mh-tool-short" aria-hidden="true">"Spoiler"</span>
+                                            </button>
+                                        </div>
+                                        <div class="af-v2-toolbar-group">
+                                            <span class="mh-composer-hint">"Enter to reply"</span>
+                                            <button
+                                                type="button"
+                                                class="af-v2-btn af-v2-btn--sm"
+                                                data-tone="accent"
+                                                disabled=move || {
+                                                    reply_sending.get() || reply_body.with(|b| b.trim().is_empty())
+                                                }
+                                                on:click=move |_| send_thread_reply()
+                                            >
+                                                <Icon name=IconName::Send class="af-icon--sm" />
+                                                <span>"Reply"</span>
+                                            </button>
+                                        </div>
                                     </div>
                                 </div>
                             </div>

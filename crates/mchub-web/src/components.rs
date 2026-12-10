@@ -213,25 +213,56 @@ pub fn MediaTagChip(
     };
 
     let title_attr = title_text.clone();
+    let search_title = media.title.clone();
 
-    view! {
-        <span class="mh-media-tag">
-            <Icon name=icon class="af-icon--sm" />
-            <span class="mh-media-tag-kind">{kind_label}</span>
-            <span class="mh-media-tag-title" title=title_attr>{title_text}</span>
-            {on_remove.map(|cb| {
-                view! {
-                    <button
-                        type="button"
-                        class="mh-media-tag-remove"
-                        aria-label="Remove tagged media"
-                        on:click=move |_| cb.run(())
-                    >
-                        <Icon name=IconName::X class="af-icon--sm" />
-                    </button>
-                }
-            })}
-        </span>
+    match on_remove {
+        Some(cb) => view! {
+            <span class="mh-media-tag">
+                <Icon name=icon class="af-icon--sm" />
+                <span class="mh-media-tag-kind">{kind_label}</span>
+                <span class="mh-media-tag-title" title=title_attr>{title_text}</span>
+                <button
+                    type="button"
+                    class="mh-media-tag-remove"
+                    aria-label="Remove tagged media"
+                    on:click=move |_| cb.run(())
+                >
+                    <Icon name=IconName::X class="af-icon--sm" />
+                </button>
+            </span>
+        }
+        .into_any(),
+        None => {
+            let ctx = crate::app();
+            let aria_label = format!("Find {title_text} in library");
+            view! {
+                <button
+                    type="button"
+                    class="mh-media-tag mh-media-tag--link"
+                    aria-label=aria_label
+                    title=format!("Search library for {}", search_title)
+                    on:click=move |_| {
+                        let q = search_title.clone();
+                        ctx.workspace_state.update(|ws| {
+                            ws.home_search_query = q.clone();
+                            ws.home_search_kind = "all".to_string();
+                        });
+                        let mut patch = ctx.new_workspace_patch();
+                        patch.home_search_query = Some(q.clone());
+                        patch.home_search_kind = Some("all".to_string());
+                        patch.last_path = Some("/".to_string());
+                        patch.last_activity_summary = Some(format!("Searching “{q}”"));
+                        ctx.push_workspace_patch(patch);
+                        ctx.navigate(&format!("/?q={}", crate::api::encode_uri_component(&q)));
+                    }
+                >
+                    <Icon name=icon class="af-icon--sm" />
+                    <span class="mh-media-tag-kind">{kind_label}</span>
+                    <span class="mh-media-tag-title" title=title_attr>{title_text}</span>
+                </button>
+            }
+            .into_any()
+        }
     }
 }
 
