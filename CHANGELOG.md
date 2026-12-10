@@ -4,6 +4,10 @@ All notable changes to **McHub** are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Self-service session management**: Added `GET /api/hub/auth/sessions`, `DELETE /api/hub/auth/sessions/:id`, and `POST /api/hub/auth/sessions/revoke-others` (CSRF-checked, opaque public session IDs, `Cache-Control: no-store`) with SQLite schema migration v5 (throttled `last_seen_at`, User-Agent device labels, `/24` or `/48` truncated IP prefixes), instant WebSocket disconnection (close code `4001`) on revocation and logout, and a **Signed-in sessions** dialog in the account menu.
+- **Admin backup downloads**: Added `GET /api/hub/admin/backups/:name/download` (strictly validated against listed backups, symlink/traversal-safe, streamed with `Content-Disposition: attachment` and `Cache-Control: no-store`, audited as `backup_downloaded`) with per-row **Download** links in Admin Operations → Backups.
+
 ### Security
 - **Multi-bucket authentication rate limiting (`AuthRateLimiter`)**: Replaced single-bucket auth limiters on login, Jellyseerr connect, and Quick Connect with three isolated sliding-window buckets (per IP, per IP+account, and per account across IPs), per-IP distinct-account caps, and fail-closed eviction protection so active lockouts cannot be flushed.
 - **Trusted-proxy CIDR enforcement**: Added `MCHUB_TRUSTED_PROXIES` (default `127.0.0.0/8,::1/128`), middleware that strips `X-Forwarded-*`, `X-Real-IP`, and `Forwarded` headers from untrusted peers, and right-to-left `X-Forwarded-For` parsing selecting the right-most untrusted hop.
@@ -14,7 +18,7 @@ All notable changes to **McHub** are documented in this file.
 - **Demo Mode guard & secret redaction**: Changed default `MCHUB_BIND` to `127.0.0.1:8080`, defaulted `MCHUB_PUBLIC_URL` to `http://<bind>` (mapping `0.0.0.0`/`::` to `localhost`) with a startup warning, refused non-loopback `MCHUB_DEMO_MODE=true` unless `MCHUB_DEMO_ALLOW_PUBLIC=true` is set, redacted secrets in `Debug` impls (`Config`, `AuthUser`, `SessionRecord`, login/Seerr requests), and stripped URLs/tokens from outbound webhook error logs.
 
 ### Reliability
-- **Versioned SQLite schema migrations (`PRAGMA user_version` v4)**: Replaced ad-hoc DDL checks with transactional versioned migrations, automatic pre-migration `VACUUM INTO` backups (`$MCHUB_DATA_DIR/backups/pre-migration-v<from>-to-v<to>-*.sqlite`), and startup downgrade refusal when a database is newer than the binary.
+- **Versioned SQLite schema migrations (`PRAGMA user_version` v5)**: Replaced ad-hoc DDL checks with transactional versioned migrations, automatic pre-migration `VACUUM INTO` backups (`$MCHUB_DATA_DIR/backups/pre-migration-v<from>-to-v<to>-*.sqlite`), and startup downgrade refusal when a database is newer than the binary.
 - **Readiness probe (`GET /api/hub/ready`)**: Added a dedicated readiness endpoint verifying SQLite connectivity (`SELECT 1`) and `$MCHUB_DIST_DIR/index.html` (`200 ready` / `503 not_ready`) while keeping `GET /api/hub/health` as a lightweight liveness probe.
 - **WebSocket fanout & lag recovery**: Added per-user WebSocket channels alongside global broadcast, made `SeerrStatusUpdated` strictly session-scoped (`token_hash`), and closed lagged WebSocket consumers with close code `4000` (`"resync"`) instead of silently dropping events.
 - **Chat pagination & draft monotonicity**: Added `ThreadResponse.has_more` with `?limit=` (default/max `250`) returning newest replies, composite tie-safe `ChannelMessagesResponse.next_before` (`<created_at>|<id>` / `before_id`), and `user_draft_revisions` for strictly monotonic draft revisions across clear/recreate cycles.
