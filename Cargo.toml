@@ -31,7 +31,7 @@ tower-http = { version = "0.7", features = ["fs", "limit", "trace", "set-header"
 rusqlite = { version = "0.41.1", features = ["bundled", "chrono", "fallible_uint"] }
 r2d2 = "0.8"
 r2d2_sqlite = "0.36"
-aes-gcm = "0.10"
+aes-gcm = "0.11"
 rand = "0.10"
 base64 = "0.23"
 hex = "0.4"
