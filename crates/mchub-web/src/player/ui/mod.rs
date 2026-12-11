@@ -572,6 +572,7 @@ pub fn PlayerSurface(controller: PlayerController) -> impl IntoView {
             data-panel-open=move || ui.active_panel.get().is_some().to_string()
             data-panel=move || ui.active_panel.get().map(PlayerPanel::attr)
             data-menu-open=move || ui.active_menu.get().is_some().to_string()
+            data-stats-open=move || (ui.stats_open.get() && !stage_takes_over.get()).to_string()
             data-card-open=move || stage_takes_over.get().to_string()
             data-fullscreen=move || controller.fullscreen.get().to_string()
             on:pointermove=on_root_pointer_move

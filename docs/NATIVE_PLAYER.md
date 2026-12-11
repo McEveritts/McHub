@@ -991,7 +991,8 @@ Files: `crates/mchub-web/src/player/ui/{mod.rs, controls.rs, seek_bar.rs, menus.
     and clear of a docked panel.
   - **Compact:** Chat keeps the video visible. In portrait a 16:9 video sits above the chat; in
     landscape the chat docks beside the video (`min(380px, 44vw)`). Episodes, Chapters, Channels,
-    and menus are modal sheets: bottom sheets with a drag-down grip in portrait, and full-height
+    and menus are modal sheets: bottom sheets with a drag-down grip in portrait (capped at 560 px
+    wide and centred from 600 px wide up, while Chat stays full-width docked), and full-height
     right sheets in short landscape.
 - Safe-area insets are respected.
 
@@ -1071,8 +1072,9 @@ Files: `crates/mchub-web/src/player/ui/{mod.rs, controls.rs, seek_bar.rs, menus.
   - **Skip button:** "Skip intro" / "Skip recap" / "Skip preview" / "Skip ad", bottom-right,
     focusable; `Enter` activates. During the credits, the Up Next card replaces it.
   - **Up Next card:** thumbnail, "Up next · S1 E3", title, a countdown ("Paused · N s left" while
-    paused), "Play now", and "Cancel". It is width-capped, and on short landscape the centre
-    transport moves aside. With autoplay off it shows no countdown.
+    paused), "Play now", and "Cancel". It is width-capped on short landscape and collapses to a
+    compact single-row bar above the dock in portrait Chat. With autoplay off it shows no
+    countdown.
   - **End card:** "Play now" (focused) for the next item, "Watch again", and "Back"; with no
     next item, "Watch again" (focused) and "Back". Cancelling Up Next only stops its countdown,
     so the end card still offers the next item.
@@ -1081,7 +1083,9 @@ Files: `crates/mchub-web/src/player/ui/{mod.rs, controls.rs, seek_bar.rs, menus.
     while the browser is offline. A recoverable error's card then says "You're offline" and
     retries once the connection returns; any other error keeps its own message.
   - **Stats panel** (top-left, monospace values, scrollable). It is hidden behind the resume,
-    end, and error cards, and polls the server only while visible. It shows:
+    end, and error cards, and polls the server only while visible. On compact layouts it stays
+    clear of transport controls (hiding the centre row in compact landscape so the dock's play
+    button takes over, and capping its height above the centre row in portrait). It shows:
     - engine and play method;
     - container and video/audio codecs;
     - resolution and decoded size;
@@ -1141,8 +1145,13 @@ Files: `crates/mchub-web/src/player/ui/{mod.rs, controls.rs, seek_bar.rs, menus.
     touch it never toggles fullscreen.
   - A tap that closes a menu or sheet doesn't also toggle playback.
   - In the compact layout, the top and bottom bars show icons only (`>= 44 px` tap targets),
-    skip back/forward and previous/next flank the centred play/pause button, Picture-in-picture
-    moves into Settings, and the volume slider and keycap hints are hidden.
+    Picture-in-picture moves into Settings, and the volume slider and keycap hints are hidden. In
+    compact portrait (without Chat), skip back/forward and previous/next flank the centred
+    play/pause button. In short landscape (`<= 520 px` tall), the centre transport row hides and
+    play/pause, skip back/forward, and the time readout move into a compact two-row dock (leaving
+    previous/next to the Episodes/Channels sheet; when Chat is open beside the video, lower-priority
+    dock controls hide so every `>= 44 px` target fits). In portrait Chat, the centre transport row
+    likewise hides and play/pause moves into the two-row dock so the 16:9 video stays unobstructed.
   - Home poster play badges are always visible on touch devices.
 - **Mouse:** clicking the empty stage toggles play/pause after 190 ms, so a double click toggles
   fullscreen instead. Hover styles apply only on hover-capable devices.
