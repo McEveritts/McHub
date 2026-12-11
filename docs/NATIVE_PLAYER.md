@@ -396,15 +396,17 @@ deserialization so omitted `position_ticks` or `is_paused` keep the handle's sto
 | `start` | `POST /Sessions/Playing` `PlaybackStartInfo` |
 | `progress`, `pause`, `unpause`, `seek`, `volume_change`, `audio_track_change`, `subtitle_track_change`, `rate_change` | `POST /Sessions/Playing/Progress` `PlaybackProgressInfo` |
 | `ping` | `POST /Sessions/Playing/Ping?playSessionId=` (query only; a body returns 400) |
-| `stop` | `POST /Sessions/Playing/Stopped` `PlaybackStopInfo { Failed }` (which releases one shared live-stream consumer reference and kills the transcode in 12.4), calling `POST /LiveStreams/Close?liveStreamId=` **only** as a fallback if `Stopped` fails (transport error or non-2xx); cancels and drops the handle. A 500 answer is retried once after 250 ms (see §5), and so is a proxy's 502/503 for a non-live handle; a timeout or transport error is not, because the upstream outcome is unknown. Live handles don't retry a 502/503, since a proxy error can hide a `Stopped` that already released the consumer reference; they keep the `Close` fallback. The report runs on a detached task that the handler awaits, so a client disconnecting mid-request can't cancel it after the handle has left the registry. |
+| `stop` | `POST /Sessions/Playing/Stopped` `PlaybackStopInfo { Failed }` (which releases one shared live-stream consumer reference and kills the transcode in 12.4), calling `POST /LiveStreams/Close?liveStreamId=` **only** as a fallback if `Stopped` fails (transport error or non-2xx); cancels and drops the handle. A 500 answer is retried once after 250 ms (see §5), and so is a proxy's 502/503; a timeout or transport error is not, because the upstream outcome is unknown. Live handles retry a 502/503 too: the request most likely never reached Jellyfin, and the `Close` fallback would release the same consumer reference without clearing Now Playing or stopping the encode (if a proxy error ever hides a `Stopped` that did land, either path releases twice). The report runs on a detached task that the handler awaits, so a client disconnecting mid-request can't cancel it after the handle has left the registry. |
 
 - **Report ordering per device:** all of a login's handles share one Jellyfin device id, so one
   Jellyfin session, and `Stopped` clears that session's Now Playing whatever item it names. The
   registry keeps a lock per device id: a stop holds it shared (including its retry), and
   `start` and the progress-type events take it exclusively before calling Jellyfin. The next
   item's `start` therefore lands after a stop that's still in flight, such as one waiting for
-  Jellyfin to kill the previous transcode. Each side waits at most 6 s, then reports anyway.
-  Pings don't take the lock.
+  Jellyfin to kill the previous transcode. Each side waits at most 6 s, then reports anyway, so
+  a stop whose `Stopped` and retry together take longer can still clear the next item's Now
+  Playing until that item's next progress report. The `Close` fallback runs after the lock is
+  released, since it doesn't touch Now Playing. Pings don't take the lock.
 - **`PlaybackStartInfo`/`PlaybackProgressInfo` fields:**
   - `ItemId`, `MediaSourceId`, `PlaySessionId`, `LiveStreamId`
   - `PlayMethod`: `DirectPlay`, `DirectStream`, or `Transcode`
@@ -1254,8 +1256,13 @@ The server-side snapshot work is in `crates/mchub-server/src/issues.rs` and
      - shows the diagnostics in a "Playback diagnostics attached from player" card and appends
        them to the description on submit;
      - offers a "Back to watching" link (and a toast action after submitting) that returns to
-       `/watch/{id}?t=<reported position>` (`?start=resume` when the position isn't known). It
-       replaces the report's history entry, so the player's Back doesn't reopen the report.
+       the item at the reported position (resuming when the position isn't known). The player
+       tags the report's history entry, so from that entry the link goes back to the player's
+       own entry and starts there; the history gains no duplicate player entry, and the
+       player's Back still leads where it did before the report. Anywhere else it replaces the
+       report's entry with `/watch/{id}?t=<position>` (or `?start=resume`), which is also the
+       link's address for opening in a new tab. Either way the player's Back never reopens the
+       report.
 
   The server makes `/api/hub/issues/playback-context` prefer the user's most recent native
   player handle, whether live or stopped within the last 10 minutes, over Jellyfin session

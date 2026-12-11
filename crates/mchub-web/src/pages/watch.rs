@@ -62,7 +62,12 @@ pub fn WatchPage() -> impl IntoView {
         if controller.requested_item_id.get_untracked().as_deref() == Some(id.as_str()) {
             return;
         }
-        let start = ctx.path.with_untracked(|path| watch_start_at(path));
+        // "Back to watching" from a report returns to this entry with the position kept aside.
+        let start = match ctx.take_watch_return_start(&id) {
+            Some(Some(secs)) if secs >= 1 => Some(StartAt::Seconds(secs as f64)),
+            Some(_) => Some(StartAt::Resume),
+            None => ctx.path.with_untracked(|path| watch_start_at(path)),
+        };
         controller.open(
             &id,
             OpenOptions {

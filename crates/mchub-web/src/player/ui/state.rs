@@ -133,6 +133,8 @@ pub struct UiState {
     menu_trigger_id: StoredValue<Option<String>>,
     panel_trigger_id: StoredValue<Option<String>>,
     shortcuts_trigger_id: StoredValue<Option<String>>,
+    /// Focus to restore after the shortcuts dialog when the element that had it has no id.
+    shortcuts_return_el: StoredValue<Option<HtmlElement>, LocalStorage>,
     pub root_ref: NodeRef<leptos::html::Div>,
 }
 
@@ -166,6 +168,7 @@ impl UiState {
             menu_trigger_id: StoredValue::new(None),
             panel_trigger_id: StoredValue::new(None),
             shortcuts_trigger_id: StoredValue::new(None),
+            shortcuts_return_el: StoredValue::new_local(None),
             root_ref,
         }
     }
@@ -404,6 +407,29 @@ impl UiState {
         }
     }
 
+    /// Open the keyboard shortcuts dialog from the keyboard. Closing it with the keyboard returns
+    /// focus to whatever had it: found by id, or kept as the element itself when it has none (a
+    /// list row or a Chat button in a docked panel).
+    pub fn open_shortcuts_from_focus(&self, controller: PlayerController) {
+        let doc = web_sys::window().and_then(|w| w.document());
+        let active = doc
+            .as_ref()
+            .and_then(|d| d.active_element())
+            .filter(|el| {
+                doc.as_ref()
+                    .and_then(|d| d.body())
+                    .is_none_or(|body| !body.is_same_node(Some(el.as_ref())))
+            })
+            .and_then(|el| el.dyn_into::<HtmlElement>().ok());
+        let id = active
+            .as_ref()
+            .map(|el| el.id())
+            .filter(|id| !id.is_empty());
+        self.open_shortcuts(id.as_deref(), controller);
+        let without_id = active.filter(|el| el.id().is_empty());
+        self.shortcuts_return_el.set_value(without_id);
+    }
+
     /// Open the keyboard shortcuts dialog (saving trigger focus if provided).
     ///
     /// An open menu or compact modal sheet closes first so two modal layers never stack; when
@@ -437,6 +463,7 @@ impl UiState {
             trigger = trigger.or(panel_trigger);
         }
         self.shortcuts_trigger_id.set_value(trigger);
+        self.shortcuts_return_el.set_value(None);
         let _ = self.shortcuts_open.try_set(true);
         self.bump_osd(controller);
     }
@@ -444,6 +471,7 @@ impl UiState {
     fn finish_close(
         &self,
         trigger_slot: StoredValue<Option<String>>,
+        return_el: Option<HtmlElement>,
         from_keyboard: bool,
         controller: Option<PlayerController>,
     ) {
@@ -453,6 +481,8 @@ impl UiState {
             let timer = Timeout::new(0, move || {
                 if let Some(id) = trigger.as_deref() {
                     crate::api::focus_by_id(id);
+                } else if let Some(el) = return_el.filter(|el| el.is_connected()) {
+                    let _ = el.focus();
                 }
                 // No trigger, or it's gone or hidden (behind a card): don't strand focus on <body>.
                 if focus_is_lost() {
@@ -478,7 +508,7 @@ impl UiState {
             return;
         }
         let _ = self.active_menu.try_set(None);
-        self.finish_close(self.menu_trigger_id, from_keyboard, controller);
+        self.finish_close(self.menu_trigger_id, None, from_keyboard, controller);
     }
 
     /// Close the active side/bottom panel.
@@ -487,7 +517,7 @@ impl UiState {
             return;
         }
         let _ = self.active_panel.try_set(None);
-        self.finish_close(self.panel_trigger_id, from_keyboard, controller);
+        self.finish_close(self.panel_trigger_id, None, from_keyboard, controller);
     }
 
     /// Close the keyboard shortcuts modal.
@@ -496,7 +526,16 @@ impl UiState {
             return;
         }
         let _ = self.shortcuts_open.try_set(false);
-        self.finish_close(self.shortcuts_trigger_id, from_keyboard, controller);
+        let return_el = self
+            .shortcuts_return_el
+            .try_update_value(|slot| slot.take())
+            .flatten();
+        self.finish_close(
+            self.shortcuts_trigger_id,
+            return_el,
+            from_keyboard,
+            controller,
+        );
     }
 
     /// Dismiss open modal overlays without pulling focus onto a control bar button.
@@ -506,6 +545,7 @@ impl UiState {
         let _ = self.shortcuts_open.try_set(false);
         self.menu_trigger_id.set_value(None);
         self.shortcuts_trigger_id.set_value(None);
+        self.shortcuts_return_el.set_value(None);
         if self.is_active_panel_modal_untracked() {
             let _ = self.active_panel.try_set(None);
             self.panel_trigger_id.set_value(None);
@@ -520,6 +560,7 @@ impl UiState {
         self.menu_trigger_id.set_value(None);
         self.panel_trigger_id.set_value(None);
         self.shortcuts_trigger_id.set_value(None);
+        self.shortcuts_return_el.set_value(None);
     }
 
     /// Show the seek-bar trickplay/chapter tooltip briefly after a keyboard seek.

@@ -190,6 +190,18 @@ fn read_watch_back_from_history() -> bool {
         .unwrap_or(false)
 }
 
+/// History state of a report entry that the player's "Report a problem" pushed, followed by the
+/// reported item id. The entry right behind it is that item's player.
+const REPORT_FROM_WATCH_STATE: &str = "mchub:report-from-watch:";
+
+fn report_from_watch_state(item_id: &str) -> String {
+    format!("{REPORT_FROM_WATCH_STATE}{item_id}")
+}
+
+fn current_history_state_string() -> Option<String> {
+    web_sys::window()?.history().ok()?.state().ok()?.as_string()
+}
+
 #[derive(Clone)]
 pub struct ToastItem {
     pub tone: String,
@@ -592,6 +604,9 @@ pub struct AppContext {
     /// True when the active `/watch` history entry was reached from an in-app non-watch,
     /// non-login route so the player's Back button can safely call `history.back()`.
     pub can_history_back_from_watch: RwSignal<bool>,
+    /// Where the player starts when "Back to watching" returns to its own history entry, whose
+    /// URL doesn't carry the position: the item id and whole seconds (`None` resumes).
+    watch_return_start: StoredValue<Option<(String, Option<u64>)>>,
     suppress_route_sync: RwSignal<bool>,
     toast_seq: RwSignal<u64>,
     ws_out_seq: RwSignal<u64>,
@@ -607,6 +622,7 @@ impl AppContext {
         let watch_back = compute_watch_back_eligible(prev_route, next_route, false, false);
         push_url_with_watch_back(normalized, watch_back);
         self.can_history_back_from_watch.set(watch_back);
+        self.watch_return_start.set_value(None);
         self.nav_is_remote
             .set(self.suppress_route_sync.get_untracked());
         self.path.set(normalized.to_string());
@@ -655,6 +671,49 @@ impl AppContext {
             patch.last_activity_summary = Some(next_route.title().to_string());
             self.push_workspace_patch(patch);
         }
+    }
+
+    /// Open the report page from the player for `item_id`, tagging the new history entry so
+    /// "Back to watching" can return to the player's entry instead of adding another one.
+    pub fn navigate_to_report_from_watch(&self, path: &str, item_id: Option<&str>) {
+        self.navigate(path);
+        let Some(item_id) = item_id else {
+            return;
+        };
+        if let Some(history) = web_sys::window().and_then(|w| w.history().ok()) {
+            let state = JsValue::from_str(&report_from_watch_state(item_id));
+            let _ = history.replace_state(&state, "");
+        }
+    }
+
+    /// Leave the report page for the player of `item_id` at `position_secs` (whole seconds;
+    /// `None` resumes). If this entry came from that player's "Report a problem", go back to the
+    /// player's own entry: the history gains no duplicate player entry and the player's Back
+    /// keeps its destination. Otherwise replace this entry with the player.
+    pub fn return_to_watch(&self, item_id: &str, position_secs: Option<u64>) {
+        let from_player =
+            current_history_state_string().is_some_and(|s| s == report_from_watch_state(item_id));
+        if from_player {
+            if let Some(history) = web_sys::window().and_then(|w| w.history().ok()) {
+                self.watch_return_start
+                    .set_value(Some((item_id.to_string(), position_secs)));
+                if history.back().is_ok() {
+                    return;
+                }
+                self.watch_return_start.set_value(None);
+            }
+        }
+        self.replace_path(&watch_return_path(item_id, position_secs));
+    }
+
+    /// The start "Back to watching" left for the player opening `item_id`: `Some(secs)` when it
+    /// returned to the player's own entry for this item. Clears it either way.
+    pub fn take_watch_return_start(&self, item_id: &str) -> Option<Option<u64>> {
+        let (id, position_secs) = self
+            .watch_return_start
+            .try_update_value(|slot| slot.take())
+            .flatten()?;
+        (id == item_id).then_some(position_secs)
     }
 
     pub(crate) fn navigate_without_sync(&self, path: &str) {
@@ -1415,6 +1474,7 @@ pub fn App() -> impl IntoView {
         continuity_resume: RwSignal::new(None),
         nav_is_remote: RwSignal::new(false),
         can_history_back_from_watch: RwSignal::new(initial_watch_back),
+        watch_return_start: StoredValue::new(None),
         suppress_route_sync: RwSignal::new(false),
         toast_seq: RwSignal::new(0),
         ws_out_seq: RwSignal::new(0),

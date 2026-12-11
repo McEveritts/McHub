@@ -1875,25 +1875,25 @@ pub fn report_problem(controller: PlayerController) {
         build_player_diagnostics(session.as_ref(), &stats, selected_audio, error.as_ref());
 
     let item = controller.item.get_untracked();
-    if let Some(resp) = item {
+    let draft = if let Some(resp) = item {
         let pos = controller.position_secs.get_untracked();
         let is_live = controller.is_live.get_untracked();
-        let draft = build_issue_draft(&resp, pos, is_live, session.is_some(), diagnostics);
-        ctx.issue_draft.set(Some(draft));
+        build_issue_draft(&resp, pos, is_live, session.is_some(), diagnostics)
     } else {
-        let req_id = controller.requested_item_id.get_untracked();
-        ctx.issue_draft.set(Some(PendingIssueDraft {
+        PendingIssueDraft {
             media_kind: MediaKind::General,
-            media_item_id: req_id,
+            media_item_id: controller.requested_item_id.get_untracked(),
             media_title: String::new(),
             media_detail: None,
             platform: Some(Platform::Web),
             from_native_player: true,
             diagnostics,
             return_position_secs: None,
-        }));
-    }
-    ctx.navigate("/issues?new=1");
+        }
+    };
+    let return_item_id = draft.media_item_id.clone();
+    ctx.issue_draft.set(Some(draft));
+    ctx.navigate_to_report_from_watch("/issues?new=1", return_item_id.as_deref());
 }
 
 #[cfg(test)]

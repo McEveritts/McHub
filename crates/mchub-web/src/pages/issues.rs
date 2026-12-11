@@ -1800,9 +1800,9 @@ pub fn IssuesPage() -> impl IntoView {
             }
             None => desc,
         };
-        let watch_return_path = return_watch_item_id
+        let watch_return = return_watch_item_id
             .get_untracked()
-            .map(|wid| crate::watch_return_path(&wid, return_watch_pos.get_untracked()));
+            .map(|wid| (wid, return_watch_pos.get_untracked()));
 
         let req = CreateIssueRequest {
             platform,
@@ -1879,12 +1879,12 @@ pub fn IssuesPage() -> impl IntoView {
                     fetch_issues(false);
                     if let Some(msg) = upload_warn {
                         ctx.show_toast("warn", format!("Reported, but photo upload failed: {msg}"));
-                    } else if let Some(path) = watch_return_path {
+                    } else if let Some((wid, pos)) = watch_return {
                         ctx.show_toast_with_action(
                             "ok",
                             "Reported. We'll update it here and notify you.",
                             "Back to watching",
-                            Callback::new(move |()| ctx.replace_path(&path)),
+                            Callback::new(move |()| ctx.return_to_watch(&wid, pos)),
                             8_000,
                         );
                     } else {
@@ -2803,13 +2803,11 @@ pub fn IssuesPage() -> impl IntoView {
                                         </p>
                                         {move || {
                                             return_watch_item_id.get().map(|wid| {
-                                                // Replace this entry so player Back doesn't
-                                                // reopen the report.
-                                                let href = crate::watch_return_path(
-                                                    &wid,
-                                                    return_watch_pos.get(),
-                                                );
-                                                let href_click = href.clone();
+                                                // Go back to the player's own entry (or replace
+                                                // this one) so player Back doesn't reopen the
+                                                // report; the href serves new-tab opens.
+                                                let pos = return_watch_pos.get();
+                                                let href = crate::watch_return_path(&wid, pos);
                                                 view! {
                                                     <a
                                                         href=href
@@ -2823,7 +2821,7 @@ pub fn IssuesPage() -> impl IntoView {
                                                                 && !ev.alt_key()
                                                             {
                                                                 ev.prevent_default();
-                                                                ctx.replace_path(&href_click);
+                                                                ctx.return_to_watch(&wid, pos);
                                                             }
                                                         }
                                                     >

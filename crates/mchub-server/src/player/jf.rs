@@ -56,7 +56,9 @@ pub const TEARDOWN_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// Pause before the single retry of a `Stopped` report that Jellyfin answered with a 5xx.
 const STOPPED_RETRY_DELAY: Duration = Duration::from_millis(250);
 /// Longest a session report waits for the per-device report lock
-/// ([`PlayerRegistry::device_report_lock`]) before going ahead unordered.
+/// ([`PlayerRegistry::device_report_lock`]) before going ahead unordered. A stop normally lands
+/// well within it; one whose `Stopped` and retry together take longer (Jellyfin answering slowly
+/// twice) can still clear the next item's Now Playing until that item's next progress report.
 const REPORT_ORDER_WAIT: Duration = Duration::from_secs(6);
 /// Maximum concurrent best-effort teardown requests per batch.
 pub const TEARDOWN_CONCURRENCY: usize = 8;
@@ -2497,10 +2499,11 @@ async fn close_live_streams_batch(
 /// internal "Broken pipe" when it writes `q` to an ffmpeg process that is exiting on its own (the
 /// stop races the end of a remux). It detaches the transcoding job before that write and skips
 /// its session update when the write throws, so the retry finds no job and clears Now Playing
-/// (releasing the live stream, which the failed attempt never reached). Non-live handles also
-/// retry 502/503 from a proxy; live handles don't, because a proxy error can hide a `Stopped`
-/// that already released its consumer reference, and those keep the `/LiveStreams/Close`
-/// fallback they had before.
+/// (releasing the live stream, which the failed attempt never reached). A 502/503 from a proxy is
+/// retried too, live handles included: the request most likely never reached Jellyfin, and the
+/// only alternative, the `/LiveStreams/Close` fallback, releases the same consumer reference
+/// without clearing Now Playing or stopping the encode. If a proxy error ever hides a `Stopped`
+/// that did land, either path releases twice.
 pub async fn report_stopped_and_close_ctx(ctx: &TeardownCtx, handle: &StreamHandle, failed: bool) {
     if handle.is_demo {
         return;
@@ -2511,7 +2514,7 @@ pub async fn report_stopped_and_close_ctx(ctx: &TeardownCtx, handle: &StreamHand
     // Shared hold: concurrent stops don't wait for each other, but the next `Start` or progress
     // report on this device waits until this stop (including its retry) has landed.
     let report_lock = ctx.player.device_report_lock(&handle.jf_device_id);
-    let _report_guard = tokio::time::timeout(REPORT_ORDER_WAIT, report_lock.read())
+    let report_guard = tokio::time::timeout(REPORT_ORDER_WAIT, report_lock.read())
         .await
         .ok();
     let auth_header = build_auth_header(&handle.jf_device_id, Some(&handle.jf_access_token));
@@ -2557,9 +2560,7 @@ pub async fn report_stopped_and_close_ctx(ctx: &TeardownCtx, handle: &StreamHand
                     attempt,
                     "Best-effort POST /Sessions/Playing/Stopped returned non-success"
                 );
-                if attempt == 0
-                    && stopped_status_is_retryable(status, handle.live_stream_id.is_some())
-                {
+                if attempt == 0 && stopped_status_is_retryable(status) {
                     tokio::time::sleep(STOPPED_RETRY_DELAY).await;
                     continue;
                 }
@@ -2574,6 +2575,8 @@ pub async fn report_stopped_and_close_ctx(ctx: &TeardownCtx, handle: &StreamHand
         }
     }
 
+    // Closing a live stream doesn't touch Now Playing, so the next report needn't wait for it.
+    drop(report_guard);
     if !stopped_ok {
         if let Some(ref lsid) = handle.live_stream_id {
             close_live_stream_raw(ctx, &handle.jf_device_id, &handle.jf_access_token, lsid).await;
@@ -2581,15 +2584,16 @@ pub async fn report_stopped_and_close_ctx(ctx: &TeardownCtx, handle: &StreamHand
     }
 }
 
-/// Whether a non-2xx `Stopped` answer means Jellyfin (or a proxy in front of it) failed before
-/// recording the stop, so one retry is safe. 504 is excluded: the upstream may have finished.
-/// Live handles retry only Jellyfin's own 500 (see [`report_stopped_and_close_ctx`]).
-fn stopped_status_is_retryable(status: StatusCode, live: bool) -> bool {
-    match status {
-        StatusCode::INTERNAL_SERVER_ERROR => true,
-        StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE => !live,
-        _ => false,
-    }
+/// Whether a non-2xx `Stopped` answer means Jellyfin (or a proxy in front of it) most likely
+/// failed before recording the stop, so one retry is worth it (see
+/// [`report_stopped_and_close_ctx`]). 504 is excluded: the upstream may have finished.
+fn stopped_status_is_retryable(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::INTERNAL_SERVER_ERROR
+            | StatusCode::BAD_GATEWAY
+            | StatusCode::SERVICE_UNAVAILABLE
+    )
 }
 
 /// Runs [`report_stopped_and_close_ctx`] with `AppState`'s HTTP client and Jellyfin URL on a
@@ -2625,30 +2629,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn stopped_retry_skips_proxy_errors_for_live_handles() {
-        assert!(stopped_status_is_retryable(
+    fn stopped_retry_covers_server_and_proxy_errors_only() {
+        for status in [
             StatusCode::INTERNAL_SERVER_ERROR,
-            false
-        ));
-        assert!(stopped_status_is_retryable(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            true
-        ));
-        assert!(stopped_status_is_retryable(StatusCode::BAD_GATEWAY, false));
-        assert!(stopped_status_is_retryable(
+            StatusCode::BAD_GATEWAY,
             StatusCode::SERVICE_UNAVAILABLE,
-            false
-        ));
-        assert!(!stopped_status_is_retryable(StatusCode::BAD_GATEWAY, true));
-        assert!(!stopped_status_is_retryable(
-            StatusCode::SERVICE_UNAVAILABLE,
-            true
-        ));
-        assert!(!stopped_status_is_retryable(
+        ] {
+            assert!(stopped_status_is_retryable(status), "{status}");
+        }
+        for status in [
             StatusCode::GATEWAY_TIMEOUT,
-            false
-        ));
-        assert!(!stopped_status_is_retryable(StatusCode::NOT_FOUND, false));
+            StatusCode::NOT_FOUND,
+            StatusCode::BAD_REQUEST,
+            StatusCode::UNAUTHORIZED,
+        ] {
+            assert!(!stopped_status_is_retryable(status), "{status}");
+        }
     }
 
     #[test]

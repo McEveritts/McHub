@@ -212,15 +212,6 @@ fn target_in_osd(ev: &KeyboardEvent) -> bool {
         .is_some()
 }
 
-/// The id of the focused element, if it has one.
-fn focused_element_id() -> Option<String> {
-    web_sys::window()
-        .and_then(|w| w.document())
-        .and_then(|d| d.active_element())
-        .map(|el| el.id())
-        .filter(|id| !id.is_empty())
-}
-
 fn nudge_subtitle_offset(controller: PlayerController, ui: UiState, delta_secs: f64) {
     let primary = controller.selected_subtitle.get_untracked();
     let secondary = controller.secondary_subtitle.get_untracked();
@@ -359,8 +350,7 @@ fn handle_keydown(controller: PlayerController, ui: UiState, ev: &KeyboardEvent)
             ui.close_shortcuts_for(true, Some(controller));
         } else {
             // Closing with the keyboard returns focus to whatever had it.
-            let trigger = focused_element_id();
-            ui.open_shortcuts(trigger.as_deref(), controller);
+            ui.open_shortcuts_from_focus(controller);
         }
         return;
     }
