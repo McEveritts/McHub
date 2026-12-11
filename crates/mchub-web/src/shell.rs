@@ -1895,6 +1895,7 @@ fn AuthenticatedShell() -> impl IntoView {
                         Route::Issues => view! { <pages::issues::IssuesPage /> }.into_any(),
                         Route::Guide => view! { <pages::guide::GuidePage /> }.into_any(),
                         Route::Login => view! { <pages::login::LoginPage /> }.into_any(),
+                        Route::Watch => view! { <pages::watch::WatchPage /> }.into_any(),
                     }}
                 </main>
             </div>

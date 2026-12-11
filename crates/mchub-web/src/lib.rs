@@ -7,6 +7,7 @@ pub mod components;
 pub mod icons;
 pub mod modals;
 pub mod pages;
+pub mod player;
 pub mod report_modal;
 pub mod sessions;
 pub mod shell;
@@ -40,6 +41,8 @@ pub enum Route {
     Issues,
     Guide,
     Login,
+    /// Native player at `/watch/{item_id}` (item id is read from `AppContext::path`).
+    Watch,
 }
 
 impl Route {
@@ -52,11 +55,13 @@ impl Route {
             "/issues" => Route::Issues,
             "/guide" => Route::Guide,
             "/login" => Route::Login,
+            "/watch" => Route::Watch,
             p if p.starts_with("/seerr/") => Route::Seerr,
             p if p.starts_with("/discuss/") => Route::Discuss,
             p if p.starts_with("/issues/") => Route::Issues,
             p if p.starts_with("/guide/") => Route::Guide,
             p if p.starts_with("/login/") => Route::Login,
+            p if p.starts_with("/watch/") => Route::Watch,
             _ => Route::Home,
         }
     }
@@ -69,6 +74,7 @@ impl Route {
             Route::Issues => "Help & Fixes",
             Route::Guide => "TV & App Setup",
             Route::Login => "Sign in",
+            Route::Watch => "Watching",
         }
     }
 
@@ -80,6 +86,7 @@ impl Route {
             Route::Issues => "Help",
             Route::Guide => "TV Setup",
             Route::Login => "Sign in",
+            Route::Watch => "Watch",
         }
     }
 
@@ -91,11 +98,17 @@ impl Route {
             Route::Issues => "Report playback problems and track fixes",
             Route::Guide => "Connect your TV, phone, or computer",
             Route::Login => "Sign in with your media account",
+            Route::Watch => "Play movies, shows, and live TV in McHub",
         }
     }
 
     pub fn is_full_bleed(self) -> bool {
-        matches!(self, Route::Seerr | Route::Discuss)
+        matches!(self, Route::Seerr | Route::Discuss | Route::Watch)
+    }
+
+    /// Routes that cover the whole viewport (no sidebar, header, or mobile nav).
+    pub fn is_immersive(self) -> bool {
+        matches!(self, Route::Watch)
     }
 }
 
@@ -509,6 +522,9 @@ pub struct AppContext {
     pub follow_live_devices: RwSignal<bool>,
     pub last_remote_sync_label: RwSignal<Option<String>>,
     pub continuity_resume: RwSignal<Option<(String, String, String)>>,
+    /// True when the latest navigation was applied from another device's synced route
+    /// (`follow_live_devices`), not from a gesture in this tab. The player must not autoplay then.
+    pub nav_is_remote: RwSignal<bool>,
     suppress_route_sync: RwSignal<bool>,
     toast_seq: RwSignal<u64>,
     ws_out_seq: RwSignal<u64>,
@@ -521,6 +537,8 @@ impl AppContext {
         let normalized = if path.is_empty() { "/" } else { path };
         let next_route = Route::from_path(normalized);
         api::push_url(normalized);
+        self.nav_is_remote
+            .set(self.suppress_route_sync.get_untracked());
         self.path.set(normalized.to_string());
         self.route.set(next_route);
 
@@ -528,6 +546,30 @@ impl AppContext {
             if resume_path == normalized {
                 self.continuity_resume.set(None);
             }
+        }
+
+        if self.session.get_untracked().is_some()
+            && !self.suppress_route_sync.get_untracked()
+            && next_route != Route::Login
+        {
+            let mut patch = self.new_workspace_patch();
+            patch.last_path = Some(normalized.to_string());
+            patch.last_activity_summary = Some(next_route.title().to_string());
+            self.push_workspace_patch(patch);
+        }
+    }
+
+    /// Replace the current history entry instead of pushing a new one (no extra Back step).
+    /// The route signal is only written when it changes, so the mounted page stays mounted;
+    /// the player uses this for in-place episode, version, and channel changes.
+    pub fn replace_path(&self, path: &str) {
+        let normalized = if path.is_empty() { "/" } else { path };
+        let next_route = Route::from_path(normalized);
+        api::replace_url(normalized);
+        self.nav_is_remote.set(false);
+        self.path.set(normalized.to_string());
+        if self.route.get_untracked() != next_route {
+            self.route.set(next_route);
         }
 
         if self.session.get_untracked().is_some()
@@ -1286,6 +1328,7 @@ pub fn App() -> impl IntoView {
         follow_live_devices: RwSignal::new(false),
         last_remote_sync_label: RwSignal::new(None),
         continuity_resume: RwSignal::new(None),
+        nav_is_remote: RwSignal::new(false),
         suppress_route_sync: RwSignal::new(false),
         toast_seq: RwSignal::new(0),
         ws_out_seq: RwSignal::new(0),
@@ -1310,6 +1353,7 @@ pub fn App() -> impl IntoView {
     if let Some(window) = web_sys::window() {
         let listener = EventListener::new(&window, "popstate", move |_| {
             let next_path = format!("{}{}", api::current_pathname(), api::current_search());
+            ctx.nav_is_remote.set(false);
             ctx.path.set(next_path.clone());
             ctx.route.set(Route::from_path(&next_path));
         });
@@ -1386,9 +1430,11 @@ mod tests {
         }
 
         // Partial echo (older state) must NOT clear the queue.
-        let mut stale = UserWorkspaceState::default();
-        stale.theme = "light".to_string();
-        stale.last_path = "/".to_string();
+        let stale = UserWorkspaceState {
+            theme: "light".to_string(),
+            last_path: "/".to_string(),
+            ..UserWorkspaceState::default()
+        };
         q.ack_workspace_synced(&stale, "dev-1", "dev-1");
         assert_eq!(q.events_to_replay().len(), 1);
 

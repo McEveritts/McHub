@@ -1,0 +1,1036 @@
+//! Preview engine: simulates playback so the player UI can be built and screenshotted without a
+//! server or real media. The real engine replaces every function here and deletes this file.
+//!
+//! Fixture ids (any other id plays the episode fixture):
+//! - `preview-ep-1` … `preview-ep-8`: episodes of a fictional show (ep 2 has a resume point).
+//! - `preview-movie`: a movie with chapters and no queue.
+//! - `preview-live`: a live TV channel (not seekable) with a channel guide in `episodes`.
+//! - `preview-error`: fails with a recoverable "no compatible stream" error.
+
+use std::cell::{Cell, RefCell};
+
+use gloo_timers::callback::{Interval, Timeout};
+use leptos::prelude::*;
+use mchub_models::{
+    secs_to_ticks, ticks_to_secs, MediaKind, MediaSegmentKind, PlayMethodKind, PlaybackServerStats,
+    PlaybackSession, PlaybackStream, PlayerAudioTrack, PlayerChapter, PlayerItem,
+    PlayerItemResponse, PlayerLiveInfo, PlayerMediaSegment, PlayerQueueEntry, PlayerServerPrefs,
+    PlayerSubtitleTrack, PlayerTranscodingInfo, PlayerVersion, PlayerVideoStream, SubtitleDelivery,
+    SubtitlePlaybackMode, SubtitleRenderer,
+};
+
+use super::controller::{
+    OpenOptions, PlaybackStats, PlayerController, PlayerDom, PlayerError, PlayerErrorCode,
+    PlayerLocalPrefs, PlayerStatus, QualityPreference, SegmentAction, StartAt, SubtitleCue,
+    UpNextReason, UpNextState,
+};
+
+const TICK_MS: u32 = 250;
+const SWITCH_MS: u32 = 700;
+const PREVIEW_LIVE_ID: &str = "preview-live";
+const PREVIEW_ERROR_ID: &str = "preview-error";
+const PREVIEW_MOVIE_ID: &str = "preview-movie";
+const UP_NEXT_LEAD_SECS: f64 = 25.0;
+
+const EPISODE_TITLES: [&str; 8] = [
+    "Pilot",
+    "Fog Signals",
+    "The Keeper's Log",
+    "Low Tide",
+    "Distress Call",
+    "Breakwater",
+    "Lantern Room",
+    "First Light",
+];
+
+const CUE_LINES: [&str; 6] = [
+    "Did you hear that? The horn's been going since midnight.",
+    "Nobody's sailed past the point in three days.",
+    "Then who keeps lighting the lamp?",
+    "Check the log again.\nEvery entry is in my handwriting.",
+    "We'll go up together. Bring the lantern.",
+    "[distant foghorn]",
+];
+
+const SECONDARY_CUE_LINES: [&str; 6] = [
+    "¿Oíste eso? La sirena suena desde medianoche.",
+    "Nadie ha pasado el cabo en tres días.",
+    "¿Entonces quién sigue encendiendo la lámpara?",
+    "Revisa el registro otra vez.\nCada entrada está escrita por mí.",
+    "Subiremos juntos. Trae la linterna.",
+    "[sirena a lo lejos]",
+];
+
+thread_local! {
+    static TICKER: RefCell<Option<Interval>> = const { RefCell::new(None) };
+    static SWITCH_TIMER: RefCell<Option<Timeout>> = const { RefCell::new(None) };
+    static DOM: RefCell<Option<PlayerDom>> = const { RefCell::new(None) };
+    static PENDING: RefCell<Option<OpenOptions>> = const { RefCell::new(None) };
+    static UP_NEXT_DISMISSED: Cell<bool> = const { Cell::new(false) };
+    static AUTO_SKIPPED: RefCell<Vec<i64>> = const { RefCell::new(Vec::new()) };
+    static BUFFER_START: Cell<f64> = const { Cell::new(0.0) };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Commands
+// ---------------------------------------------------------------------------------------------
+
+pub(super) fn attach(ctrl: PlayerController, dom: PlayerDom) {
+    ctrl.pip_supported.set(true);
+    DOM.with(|slot| *slot.borrow_mut() = Some(dom));
+}
+
+pub(super) fn open(ctrl: PlayerController, item_id: &str, opts: OpenOptions) {
+    stop_ticker();
+    reset_timeline(ctrl);
+    ctrl.requested_item_id.set(Some(item_id.to_string()));
+    ctrl.error.set(None);
+    ctrl.status.set(PlayerStatus::LoadingItem);
+    ctrl.item.set(None);
+
+    if item_id == PREVIEW_ERROR_ID {
+        ctrl.error.set(Some(PlayerError {
+            title: "This video can't play in this browser".into(),
+            detail: "McHub couldn't find a format your browser supports. Try again, or report the problem so an admin can look at it.".into(),
+            recoverable: true,
+            code: PlayerErrorCode::NoCompatibleStream,
+        }));
+        ctrl.status.set(PlayerStatus::Error);
+        return;
+    }
+
+    let item = fixture_item(item_id);
+    let has_resume = item.item.resume_position_ticks > 0;
+    let is_live = item.live.is_some();
+    ctrl.item.set(Some(item));
+    if let Some(source) = opts.media_source_id.clone() {
+        ctrl.selected_version.set(Some(source));
+    }
+
+    let user_initiated = opts.user_initiated;
+    let requested = opts.start;
+    PENDING.with(|slot| *slot.borrow_mut() = Some(opts));
+    match requested {
+        Some(at) if user_initiated => start(ctrl, at),
+        None if user_initiated && (!has_resume || is_live) => start(ctrl, StartAt::Beginning),
+        _ => ctrl.status.set(PlayerStatus::AwaitingStart),
+    }
+}
+
+pub(super) fn start(ctrl: PlayerController, at: StartAt) {
+    let Some(item) = ctrl.item.get_untracked() else {
+        return;
+    };
+    stop_ticker();
+    ctrl.error.set(None);
+    ctrl.status.set(PlayerStatus::Negotiating);
+
+    let start_secs = match at {
+        StartAt::Beginning => 0.0,
+        StartAt::Resume => ticks_to_secs(item.item.resume_position_ticks),
+        StartAt::Seconds(secs) => secs.max(0.0),
+    };
+    let pending = PENDING
+        .with(|slot| slot.borrow_mut().take())
+        .unwrap_or_default();
+    let session = fixture_session(
+        &item,
+        start_secs,
+        ctrl.selected_version.get_untracked(),
+        pending.audio_index,
+        pending.subtitle_index,
+    );
+
+    ctrl.is_live.set(session.is_live);
+    ctrl.duration_secs.set(
+        session
+            .runtime_ticks
+            .map(ticks_to_secs)
+            .filter(|_| !session.is_live),
+    );
+    ctrl.seekable.set(
+        session
+            .runtime_ticks
+            .filter(|_| session.can_seek)
+            .map(|ticks| (0.0, ticks_to_secs(ticks))),
+    );
+    ctrl.position_secs.set(start_secs);
+    BUFFER_START.with(|cell| cell.set(start_secs));
+    ctrl.selected_audio.set(session.selected_audio_index);
+    ctrl.selected_subtitle.set(session.selected_subtitle_index);
+    ctrl.selected_version
+        .set(Some(session.media_source_id.clone()));
+    ctrl.video_size.set(Some((1920, 1080)));
+    ctrl.stats.set(PlaybackStats {
+        engine: if session.is_live {
+            "hls.js".into()
+        } else {
+            "Direct".into()
+        },
+        video_resolution: Some((1920, 1080)),
+        current_level: session.is_live.then(|| "1920x1080 · 8.0 Mbps".to_string()),
+        bandwidth_estimate_bps: Some(42_000_000.0),
+        server: Some(PlaybackServerStats {
+            play_method: session.play_method,
+            transcoding: session.is_live.then(|| PlayerTranscodingInfo {
+                video_codec: Some("h264".into()),
+                audio_codec: Some("aac".into()),
+                container: Some("ts".into()),
+                is_video_direct: true,
+                is_audio_direct: false,
+                bitrate: Some(8_000_000),
+                framerate: Some(59.94),
+                completion_percentage: None,
+                width: Some(1920),
+                height: Some(1080),
+                audio_channels: Some(2),
+                hardware_acceleration: Some("vaapi".into()),
+                transcode_reasons: vec!["AudioCodecNotSupported".into()],
+            }),
+        }),
+        ..PlaybackStats::default()
+    });
+    ctrl.session.set(Some(session));
+    UP_NEXT_DISMISSED.with(|cell| cell.set(false));
+    AUTO_SKIPPED.with(|cell| cell.borrow_mut().clear());
+
+    ctrl.status.set(PlayerStatus::Playing);
+    start_ticker(ctrl);
+}
+
+pub(super) fn play_item(ctrl: PlayerController, item_id: &str, at: Option<StartAt>) {
+    if let Some(app) = use_context::<crate::AppContext>() {
+        app.replace_path(&format!("/watch/{item_id}"));
+    }
+    open(
+        ctrl,
+        item_id,
+        OpenOptions {
+            start: at,
+            user_initiated: true,
+            ..OpenOptions::default()
+        },
+    );
+}
+
+pub(super) fn play(ctrl: PlayerController) {
+    match ctrl.status.get_untracked() {
+        PlayerStatus::AwaitingStart => {
+            let has_resume = ctrl.item.with_untracked(|item| {
+                item.as_ref()
+                    .is_some_and(|i| i.item.resume_position_ticks > 0)
+            });
+            start(
+                ctrl,
+                if has_resume {
+                    StartAt::Resume
+                } else {
+                    StartAt::Beginning
+                },
+            );
+        }
+        PlayerStatus::Ended => {
+            seek_to(ctrl, 0.0);
+            ctrl.status.set(PlayerStatus::Playing);
+        }
+        PlayerStatus::Paused => ctrl.status.set(PlayerStatus::Playing),
+        _ => {}
+    }
+}
+
+pub(super) fn pause(ctrl: PlayerController) {
+    if matches!(
+        ctrl.status.get_untracked(),
+        PlayerStatus::Playing | PlayerStatus::Buffering
+    ) {
+        ctrl.status.set(PlayerStatus::Paused);
+    }
+}
+
+pub(super) fn seek_to(ctrl: PlayerController, secs: f64) {
+    let can_seek = ctrl
+        .session
+        .with_untracked(|s| s.as_ref().is_some_and(|s| s.can_seek));
+    if !can_seek || !secs.is_finite() {
+        return;
+    }
+    let max = ctrl.duration_secs.get_untracked().unwrap_or(f64::MAX);
+    let target = secs.clamp(0.0, max);
+    ctrl.seeking.set(true);
+    ctrl.position_secs.set(target);
+    BUFFER_START.with(|cell| cell.set(target));
+    if ctrl.status.get_untracked() == PlayerStatus::Ended && target < max {
+        ctrl.status.set(PlayerStatus::Paused);
+    }
+    if target < max - UP_NEXT_LEAD_SECS {
+        ctrl.up_next.set(None);
+    }
+    refresh_overlays(ctrl, target);
+    let timer = Timeout::new(300, move || {
+        let _ = ctrl.seeking.try_set(false);
+    });
+    timer.forget();
+}
+
+pub(super) fn frame_step(ctrl: PlayerController, forward: bool) {
+    if ctrl.status.get_untracked() != PlayerStatus::Paused {
+        return;
+    }
+    let step = if forward { 1.0 / 24.0 } else { -1.0 / 24.0 };
+    seek_to(ctrl, ctrl.position_secs.get_untracked() + step);
+}
+
+pub(super) fn set_volume(ctrl: PlayerController, volume: f64) {
+    let volume = if volume.is_finite() {
+        volume.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    ctrl.volume.set(volume);
+    if volume > 0.0 && ctrl.muted.get_untracked() {
+        ctrl.muted.set(false);
+    }
+    ctrl.prefs.update(|p| {
+        p.volume = volume;
+        p.muted = ctrl.muted.get_untracked();
+    });
+}
+
+pub(super) fn set_muted(ctrl: PlayerController, muted: bool) {
+    ctrl.muted.set(muted);
+    ctrl.prefs.update(|p| p.muted = muted);
+}
+
+pub(super) fn set_playback_rate(ctrl: PlayerController, rate: f64) {
+    if rate.is_finite() {
+        ctrl.playback_rate.set(rate.clamp(0.25, 4.0));
+    }
+}
+
+pub(super) fn select_audio(ctrl: PlayerController, index: i32) {
+    let exists = ctrl.session.with_untracked(|s| {
+        s.as_ref()
+            .is_some_and(|s| s.audio_tracks.iter().any(|t| t.index == index))
+    });
+    if exists && ctrl.selected_audio.get_untracked() != Some(index) {
+        ctrl.selected_audio.set(Some(index));
+        simulate_switch(ctrl);
+    }
+}
+
+pub(super) fn select_subtitle(ctrl: PlayerController, index: Option<i32>) {
+    let renderer = index.and_then(|idx| subtitle_renderer(ctrl, idx));
+    if index.is_some() && renderer.is_none() {
+        return;
+    }
+    ctrl.selected_subtitle.set(index);
+    if index.is_some() && ctrl.secondary_subtitle.get_untracked() == index {
+        ctrl.secondary_subtitle.set(None);
+    }
+    if renderer == Some(SubtitleRenderer::BurnIn) {
+        simulate_switch(ctrl);
+    }
+    refresh_overlays(ctrl, ctrl.position_secs.get_untracked());
+}
+
+pub(super) fn select_secondary_subtitle(ctrl: PlayerController, index: Option<i32>) {
+    if let Some(idx) = index {
+        if subtitle_renderer(ctrl, idx) != Some(SubtitleRenderer::Text)
+            || ctrl.selected_subtitle.get_untracked() == Some(idx)
+        {
+            return;
+        }
+    }
+    ctrl.secondary_subtitle.set(index);
+    refresh_overlays(ctrl, ctrl.position_secs.get_untracked());
+}
+
+pub(super) fn set_subtitle_offset(ctrl: PlayerController, secs: f64) {
+    if secs.is_finite() {
+        ctrl.subtitle_offset_secs
+            .set((secs.clamp(-30.0, 30.0) * 10.0).round() / 10.0);
+        refresh_overlays(ctrl, ctrl.position_secs.get_untracked());
+    }
+}
+
+pub(super) fn set_quality(ctrl: PlayerController, quality: QualityPreference) {
+    if ctrl.quality.get_untracked() != quality {
+        ctrl.quality.set(quality);
+        ctrl.prefs.update(|p| p.quality = quality);
+        simulate_switch(ctrl);
+    }
+}
+
+pub(super) fn select_version(ctrl: PlayerController, media_source_id: &str) {
+    if ctrl.selected_version.get_untracked().as_deref() != Some(media_source_id) {
+        ctrl.selected_version.set(Some(media_source_id.to_string()));
+        simulate_switch(ctrl);
+    }
+}
+
+pub(super) fn set_aspect(ctrl: PlayerController, aspect: super::controller::AspectMode) {
+    ctrl.aspect.set(aspect);
+    ctrl.prefs.update(|p| p.aspect = aspect);
+}
+
+pub(super) fn toggle_fullscreen(ctrl: PlayerController) {
+    let Some(document) = web_sys::window().and_then(|w| w.document()) else {
+        return;
+    };
+    if document.fullscreen_element().is_some() {
+        document.exit_fullscreen();
+        ctrl.fullscreen.set(false);
+        return;
+    }
+    let entered = DOM.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|dom| dom.root.request_fullscreen().is_ok())
+    });
+    ctrl.fullscreen
+        .set(entered || !ctrl.fullscreen.get_untracked());
+}
+
+pub(super) fn toggle_pip(ctrl: PlayerController) {
+    ctrl.pip.update(|pip| *pip = !*pip);
+}
+
+pub(super) fn show_airplay_picker(_ctrl: PlayerController) {}
+
+pub(super) fn skip_segment(ctrl: PlayerController) {
+    if let Some(segment) = ctrl.active_segment.get_untracked() {
+        ctrl.active_segment.set(None);
+        seek_to(ctrl, ticks_to_secs(segment.end_ticks));
+    }
+}
+
+pub(super) fn play_next(ctrl: PlayerController) {
+    let next = ctrl
+        .item
+        .with_untracked(|item| item.as_ref().and_then(|i| i.next.clone()));
+    if let Some(next) = next {
+        play_item(ctrl, &next.id, Some(StartAt::Beginning));
+    }
+}
+
+pub(super) fn play_previous(ctrl: PlayerController) {
+    if ctrl.position_secs.get_untracked() > 5.0 && !ctrl.is_live.get_untracked() {
+        seek_to(ctrl, 0.0);
+        return;
+    }
+    let previous = ctrl
+        .item
+        .with_untracked(|item| item.as_ref().and_then(|i| i.previous.clone()));
+    if let Some(previous) = previous {
+        play_item(ctrl, &previous.id, Some(StartAt::Beginning));
+    }
+}
+
+pub(super) fn cancel_up_next(ctrl: PlayerController) {
+    UP_NEXT_DISMISSED.with(|cell| cell.set(true));
+    ctrl.up_next.set(None);
+}
+
+pub(super) fn update_prefs(ctrl: PlayerController, next: PlayerLocalPrefs) {
+    ctrl.volume.set(next.volume.clamp(0.0, 1.0));
+    ctrl.muted.set(next.muted);
+    ctrl.quality.set(next.quality);
+    ctrl.aspect.set(next.aspect);
+    ctrl.prefs.set(next);
+}
+
+pub(super) fn retry(ctrl: PlayerController) {
+    if ctrl.item.with_untracked(Option::is_some) {
+        start(ctrl, StartAt::Seconds(ctrl.position_secs.get_untracked()));
+    } else if let Some(id) = ctrl.requested_item_id.get_untracked() {
+        let fallback = if id == PREVIEW_ERROR_ID {
+            "preview-ep-2".to_string()
+        } else {
+            id
+        };
+        open(
+            ctrl,
+            &fallback,
+            OpenOptions {
+                user_initiated: true,
+                ..OpenOptions::default()
+            },
+        );
+    }
+}
+
+pub(super) fn close(ctrl: PlayerController) {
+    stop_ticker();
+    SWITCH_TIMER.with(|slot| slot.borrow_mut().take());
+    DOM.with(|slot| slot.borrow_mut().take());
+    PENDING.with(|slot| slot.borrow_mut().take());
+    let _ = ctrl.status.try_set(PlayerStatus::Idle);
+    let _ = ctrl.session.try_set(None);
+    let _ = ctrl.up_next.try_set(None);
+    let _ = ctrl.requested_item_id.try_set(None);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Simulation
+// ---------------------------------------------------------------------------------------------
+
+fn reset_timeline(ctrl: PlayerController) {
+    ctrl.session.set(None);
+    ctrl.switching.set(false);
+    ctrl.position_secs.set(0.0);
+    ctrl.duration_secs.set(None);
+    ctrl.buffered.set(Vec::new());
+    ctrl.seekable.set(None);
+    ctrl.is_live.set(false);
+    ctrl.seeking.set(false);
+    ctrl.active_cues.set(Vec::new());
+    ctrl.secondary_cues.set(Vec::new());
+    ctrl.active_segment.set(None);
+    ctrl.up_next.set(None);
+    ctrl.selected_audio.set(None);
+    ctrl.selected_subtitle.set(None);
+    ctrl.secondary_subtitle.set(None);
+    ctrl.selected_version.set(None);
+}
+
+fn stop_ticker() {
+    TICKER.with(|slot| slot.borrow_mut().take());
+}
+
+fn start_ticker(ctrl: PlayerController) {
+    stop_ticker();
+    let interval = Interval::new(TICK_MS, move || tick(ctrl));
+    TICKER.with(|slot| *slot.borrow_mut() = Some(interval));
+}
+
+fn simulate_switch(ctrl: PlayerController) {
+    ctrl.switching.set(true);
+    let timer = Timeout::new(SWITCH_MS, move || {
+        let _ = ctrl.switching.try_set(false);
+    });
+    SWITCH_TIMER.with(|slot| *slot.borrow_mut() = Some(timer));
+}
+
+fn tick(ctrl: PlayerController) {
+    if ctrl.status.try_get_untracked() != Some(PlayerStatus::Playing)
+        || ctrl.switching.get_untracked()
+    {
+        return;
+    }
+    let rate = ctrl.playback_rate.get_untracked();
+    let mut position = ctrl.position_secs.get_untracked() + rate * f64::from(TICK_MS) / 1000.0;
+    let duration = ctrl.duration_secs.get_untracked();
+    if let Some(duration) = duration {
+        if position >= duration {
+            position = duration;
+            ctrl.position_secs.set(position);
+            on_ended(ctrl);
+            return;
+        }
+    }
+    ctrl.position_secs.set(position);
+
+    let buffer_start = BUFFER_START.with(Cell::get);
+    let buffer_end = duration.map_or(position + 30.0, |d| (position + 30.0).min(d));
+    ctrl.buffered
+        .set(vec![(buffer_start.min(position), buffer_end)]);
+    if ctrl.is_live.get_untracked() {
+        ctrl.seekable.set(None);
+    }
+    ctrl.stats.update(|stats| {
+        stats.buffer_ahead_secs = (buffer_end - position).max(0.0);
+        stats.total_frames = (position * 23.976) as u32;
+        stats.dropped_frames = (position / 600.0) as u32;
+    });
+    refresh_overlays(ctrl, position);
+}
+
+fn refresh_overlays(ctrl: PlayerController, position: f64) {
+    let offset = ctrl.subtitle_offset_secs.get_untracked();
+    let primary = ctrl.selected_subtitle.get_untracked();
+    let primary_is_text = primary
+        .and_then(|idx| subtitle_renderer(ctrl, idx))
+        .is_some_and(|r| r == SubtitleRenderer::Text);
+    ctrl.active_cues.set(if primary_is_text {
+        cues_at(position - offset, &CUE_LINES)
+    } else {
+        Vec::new()
+    });
+    ctrl.secondary_cues
+        .set(if ctrl.secondary_subtitle.get_untracked().is_some() {
+            cues_at(position - offset, &SECONDARY_CUE_LINES)
+        } else {
+            Vec::new()
+        });
+
+    let Some((segments, next, autoplay_server)) = ctrl.item.with_untracked(|item| {
+        item.as_ref().map(|i| {
+            (
+                i.segments.clone(),
+                i.next.clone(),
+                i.prefs.enable_next_episode_auto_play,
+            )
+        })
+    }) else {
+        return;
+    };
+    let prefs = ctrl.prefs.get_untracked();
+    let ticks = secs_to_ticks(position);
+    let current = segments
+        .iter()
+        .find(|s| s.start_ticks <= ticks && ticks < s.end_ticks)
+        .cloned();
+    let mut asking = None;
+    if let Some(segment) = current.clone() {
+        match prefs.segment_actions.for_kind(segment.kind) {
+            SegmentAction::Ask => asking = Some(segment),
+            SegmentAction::Skip => {
+                let first_time = AUTO_SKIPPED.with(|cell| {
+                    let mut skipped = cell.borrow_mut();
+                    if skipped.contains(&segment.start_ticks) {
+                        false
+                    } else {
+                        skipped.push(segment.start_ticks);
+                        true
+                    }
+                });
+                if first_time {
+                    seek_to(ctrl, ticks_to_secs(segment.end_ticks));
+                    return;
+                }
+            }
+            SegmentAction::Ignore => {}
+        }
+    }
+    if ctrl.active_segment.get_untracked() != asking {
+        ctrl.active_segment.set(asking);
+    }
+
+    let Some(next) = next else {
+        return;
+    };
+    if UP_NEXT_DISMISSED.with(Cell::get) {
+        return;
+    }
+    let duration = ctrl.duration_secs.get_untracked().unwrap_or(f64::MAX);
+    let in_outro = current
+        .as_ref()
+        .is_some_and(|s| s.kind == MediaSegmentKind::Outro);
+    let near_end = position >= duration - UP_NEXT_LEAD_SECS;
+    if in_outro || near_end {
+        let autoplay = prefs.autoplay_next.unwrap_or(autoplay_server);
+        let remaining = (duration - position).max(0.0).ceil() as u32;
+        ctrl.up_next.set(Some(UpNextState {
+            entry: next,
+            countdown_secs: autoplay.then_some(remaining),
+            reason: if in_outro {
+                UpNextReason::Outro
+            } else {
+                UpNextReason::NearEnd
+            },
+        }));
+    } else if ctrl.up_next.with_untracked(Option::is_some) {
+        ctrl.up_next.set(None);
+    }
+}
+
+fn on_ended(ctrl: PlayerController) {
+    stop_ticker();
+    ctrl.active_cues.set(Vec::new());
+    ctrl.secondary_cues.set(Vec::new());
+    ctrl.active_segment.set(None);
+    let (next, autoplay_server) = ctrl.item.with_untracked(|item| {
+        item.as_ref().map_or((None, false), |i| {
+            (i.next.clone(), i.prefs.enable_next_episode_auto_play)
+        })
+    });
+    let autoplay = ctrl
+        .prefs
+        .with_untracked(|p| p.autoplay_next)
+        .unwrap_or(autoplay_server);
+    match next {
+        Some(_) if autoplay && !UP_NEXT_DISMISSED.with(Cell::get) => play_next(ctrl),
+        Some(entry) if !UP_NEXT_DISMISSED.with(Cell::get) => {
+            ctrl.status.set(PlayerStatus::Ended);
+            ctrl.up_next.set(Some(UpNextState {
+                entry,
+                countdown_secs: None,
+                reason: UpNextReason::Ended,
+            }));
+        }
+        _ => ctrl.status.set(PlayerStatus::Ended),
+    }
+}
+
+fn subtitle_renderer(ctrl: PlayerController, index: i32) -> Option<SubtitleRenderer> {
+    ctrl.session.with_untracked(|s| {
+        s.as_ref()?
+            .subtitle_tracks
+            .iter()
+            .find(|t| t.index == index)
+            .map(|t| t.renderer)
+    })
+}
+
+fn cues_at(t: f64, lines: &[&str]) -> Vec<SubtitleCue> {
+    if t < 0.0 {
+        return Vec::new();
+    }
+    let slot = (t / 6.0).floor();
+    let within = t - slot * 6.0;
+    if within > 3.5 {
+        return Vec::new();
+    }
+    let idx = (slot as usize) % lines.len();
+    vec![SubtitleCue {
+        id: format!("cue-{slot}"),
+        text: lines[idx].to_string(),
+        start_secs: slot * 6.0,
+        end_secs: slot * 6.0 + 3.5,
+    }]
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fixtures
+// ---------------------------------------------------------------------------------------------
+
+fn fixture_item(item_id: &str) -> PlayerItemResponse {
+    match item_id {
+        PREVIEW_LIVE_ID => live_fixture(),
+        PREVIEW_MOVIE_ID => movie_fixture(),
+        _ => episode_fixture(item_id),
+    }
+}
+
+fn episode_entry(number: u32) -> PlayerQueueEntry {
+    let played = number == 1;
+    let resume = if number == 2 { secs_to_ticks(734.0) } else { 0 };
+    PlayerQueueEntry {
+        id: format!("preview-ep-{number}"),
+        title: EPISODE_TITLES[(number as usize - 1) % EPISODE_TITLES.len()].to_string(),
+        subtitle: Some(format!("S1 · E{number}")),
+        kind: MediaKind::Episode,
+        season_number: Some(1),
+        episode_number: Some(number),
+        image_url: None,
+        runtime_ticks: Some(secs_to_ticks(2550.0)),
+        resume_position_ticks: resume,
+        played,
+        played_percentage: (resume > 0).then_some(28.8),
+    }
+}
+
+fn episode_fixture(item_id: &str) -> PlayerItemResponse {
+    let number = item_id
+        .strip_prefix("preview-ep-")
+        .and_then(|n| n.parse::<u32>().ok())
+        .filter(|n| (1..=8).contains(n))
+        .unwrap_or(2);
+    let entry = episode_entry(number);
+    let runtime = 2550.0;
+    let episodes: Vec<PlayerQueueEntry> = (1..=8).map(episode_entry).collect();
+    PlayerItemResponse {
+        item: PlayerItem {
+            id: item_id.to_string(),
+            title: entry.title.clone(),
+            kind: MediaKind::Episode,
+            subtitle: Some(format!("Harbor Lights · S1 · E{number}")),
+            series_id: Some("preview-series".into()),
+            series_name: Some("Harbor Lights".into()),
+            season_id: Some("preview-season-1".into()),
+            season_number: Some(1),
+            episode_number: Some(number),
+            year: Some(2026),
+            overview: Some(
+                "A storm cuts the island off from the mainland, and the night keeper finds entries in the lighthouse log that nobody remembers writing."
+                    .into(),
+            ),
+            official_rating: Some("TV-14".into()),
+            community_rating: Some(8.1),
+            runtime_ticks: Some(secs_to_ticks(runtime)),
+            resume_position_ticks: entry.resume_position_ticks,
+            played: entry.played,
+            played_percentage: entry.played_percentage,
+            is_favorite: false,
+            image_url: None,
+            backdrop_url: None,
+            channel_number: None,
+        },
+        resolved_from: None,
+        prefs: PlayerServerPrefs {
+            audio_language: Some("eng".into()),
+            subtitle_language: Some("eng".into()),
+            subtitle_mode: SubtitlePlaybackMode::Default,
+            play_default_audio_track: true,
+            remember_audio_selections: true,
+            remember_subtitle_selections: true,
+            enable_next_episode_auto_play: true,
+        },
+        chapters: [
+            (0.0, "Cold open"),
+            (62.0, "Opening titles"),
+            (152.0, "The inspection"),
+            (1010.0, "Night shift"),
+            (1735.0, "Storm warning"),
+            (2460.0, "End credits"),
+        ]
+        .into_iter()
+        .map(|(start, name)| PlayerChapter {
+            start_ticks: secs_to_ticks(start),
+            name: name.to_string(),
+            image_url: None,
+        })
+        .collect(),
+        trickplay: None,
+        segments: vec![
+            PlayerMediaSegment {
+                kind: MediaSegmentKind::Intro,
+                start_ticks: secs_to_ticks(62.0),
+                end_ticks: secs_to_ticks(152.0),
+            },
+            PlayerMediaSegment {
+                kind: MediaSegmentKind::Outro,
+                start_ticks: secs_to_ticks(2460.0),
+                end_ticks: secs_to_ticks(runtime),
+            },
+        ],
+        versions: vec![
+            PlayerVersion {
+                media_source_id: "preview-src-1080".into(),
+                name: "1080p · HEVC HDR10".into(),
+            },
+            PlayerVersion {
+                media_source_id: "preview-src-2160".into(),
+                name: "4K · HEVC Dolby Vision".into(),
+            },
+        ],
+        previous: (number > 1).then(|| episode_entry(number - 1)),
+        next: (number < 8).then(|| episode_entry(number + 1)),
+        episodes,
+        live: None,
+    }
+}
+
+fn movie_fixture() -> PlayerItemResponse {
+    let runtime = 7440.0;
+    PlayerItemResponse {
+        item: PlayerItem {
+            id: PREVIEW_MOVIE_ID.into(),
+            title: "The Long Crossing".into(),
+            kind: MediaKind::Movie,
+            subtitle: Some("2025 · Drama".into()),
+            year: Some(2025),
+            overview: Some(
+                "Two strangers share the last ferry across a frozen strait and a secret neither meant to keep."
+                    .into(),
+            ),
+            official_rating: Some("PG-13".into()),
+            community_rating: Some(7.4),
+            runtime_ticks: Some(secs_to_ticks(runtime)),
+            ..PlayerItem::default()
+        },
+        chapters: (0..8)
+            .map(|i| PlayerChapter {
+                start_ticks: secs_to_ticks(f64::from(i) * 930.0),
+                name: format!("Chapter {}", i + 1),
+                image_url: None,
+            })
+            .collect(),
+        versions: vec![PlayerVersion {
+            media_source_id: "preview-src-movie".into(),
+            name: "1080p · H.264".into(),
+        }],
+        ..PlayerItemResponse::default()
+    }
+}
+
+fn live_fixture() -> PlayerItemResponse {
+    let channels: Vec<PlayerQueueEntry> = [
+        ("101", "McHub News", "Evening Bulletin"),
+        ("102", "Harbor Sports", "Coastal League Highlights"),
+        ("103", "Classic Cinema", "Night of the Comet"),
+        ("104", "Kids Zone", "Puzzle Pals"),
+    ]
+    .into_iter()
+    .map(|(number, name, program)| PlayerQueueEntry {
+        id: format!("preview-live-{number}"),
+        title: format!("{number} · {name}"),
+        subtitle: Some(program.to_string()),
+        kind: MediaKind::LiveTv,
+        ..PlayerQueueEntry::default()
+    })
+    .collect();
+    PlayerItemResponse {
+        item: PlayerItem {
+            id: PREVIEW_LIVE_ID.into(),
+            title: "McHub News".into(),
+            kind: MediaKind::LiveTv,
+            subtitle: Some("Evening Bulletin".into()),
+            channel_number: Some("101".into()),
+            ..PlayerItem::default()
+        },
+        live: Some(PlayerLiveInfo {
+            channel_id: PREVIEW_LIVE_ID.into(),
+            channel_name: "McHub News".into(),
+            channel_number: Some("101".into()),
+            program_title: Some("Evening Bulletin".into()),
+            program_start: Some("2026-12-11T18:00:00Z".into()),
+            program_end: Some("2026-12-11T19:00:00Z".into()),
+            next_program_title: Some("World Tonight".into()),
+            next_program_start: Some("2026-12-11T19:00:00Z".into()),
+        }),
+        next: channels.get(1).cloned(),
+        previous: channels.last().cloned(),
+        episodes: channels,
+        ..PlayerItemResponse::default()
+    }
+}
+
+fn fixture_session(
+    item: &PlayerItemResponse,
+    start_secs: f64,
+    media_source_id: Option<String>,
+    audio_index: Option<i32>,
+    subtitle_index: Option<i32>,
+) -> PlaybackSession {
+    let is_live = item.live.is_some();
+    let media_source_id = media_source_id
+        .or_else(|| item.versions.first().map(|v| v.media_source_id.clone()))
+        .unwrap_or_else(|| item.item.id.clone());
+    let audio_tracks = vec![
+        PlayerAudioTrack {
+            index: 1,
+            display_title: "English · Dolby Digital+ 5.1".into(),
+            language: Some("eng".into()),
+            codec: Some("eac3".into()),
+            channels: Some(6),
+            channel_layout: Some("5.1".into()),
+            bitrate: Some(640_000),
+            is_default: true,
+            ..PlayerAudioTrack::default()
+        },
+        PlayerAudioTrack {
+            index: 2,
+            display_title: "Japanese · AAC Stereo".into(),
+            language: Some("jpn".into()),
+            codec: Some("aac".into()),
+            channels: Some(2),
+            channel_layout: Some("stereo".into()),
+            bitrate: Some(192_000),
+            ..PlayerAudioTrack::default()
+        },
+        PlayerAudioTrack {
+            index: 3,
+            display_title: "Director's commentary · English · AAC Stereo".into(),
+            title: Some("Director's commentary".into()),
+            language: Some("eng".into()),
+            codec: Some("aac".into()),
+            channels: Some(2),
+            channel_layout: Some("stereo".into()),
+            bitrate: Some(128_000),
+            ..PlayerAudioTrack::default()
+        },
+    ];
+    let subtitle = |index: i32,
+                    display_title: &str,
+                    language: &str,
+                    codec: &str,
+                    renderer: SubtitleRenderer| PlayerSubtitleTrack {
+        index,
+        display_title: display_title.to_string(),
+        language: Some(language.to_string()),
+        codec: Some(codec.to_string()),
+        is_text: matches!(renderer, SubtitleRenderer::Text | SubtitleRenderer::Ass),
+        delivery: if renderer == SubtitleRenderer::BurnIn {
+            SubtitleDelivery::Encode
+        } else {
+            SubtitleDelivery::External
+        },
+        renderer,
+        ..PlayerSubtitleTrack::default()
+    };
+    let mut subtitle_tracks = vec![
+        subtitle(4, "English · SRT", "eng", "subrip", SubtitleRenderer::Text),
+        subtitle(
+            5,
+            "English SDH · SRT",
+            "eng",
+            "subrip",
+            SubtitleRenderer::Text,
+        ),
+        subtitle(
+            6,
+            "Japanese · Signs & Songs · ASS",
+            "jpn",
+            "ass",
+            SubtitleRenderer::Ass,
+        ),
+        subtitle(
+            7,
+            "English Forced · PGS",
+            "eng",
+            "pgssub",
+            SubtitleRenderer::Bitmap,
+        ),
+        subtitle(8, "Spanish · SRT", "spa", "subrip", SubtitleRenderer::Text),
+        subtitle(
+            9,
+            "Korean · DVD (burn-in)",
+            "kor",
+            "dvdsub",
+            SubtitleRenderer::BurnIn,
+        ),
+    ];
+    subtitle_tracks[1].is_hearing_impaired = true;
+    subtitle_tracks[3].is_forced = true;
+
+    PlaybackSession {
+        handle: "preview0000".into(),
+        item_id: item.item.id.clone(),
+        media_source_id,
+        play_method: if is_live {
+            PlayMethodKind::Transcode
+        } else {
+            PlayMethodKind::DirectPlay
+        },
+        stream: PlaybackStream::default(),
+        is_live,
+        can_seek: !is_live,
+        runtime_ticks: item.item.runtime_ticks,
+        start_position_ticks: secs_to_ticks(start_secs),
+        transcoding_offset_ticks: 0,
+        transcode_reasons: if is_live {
+            vec!["AudioCodecNotSupported".into()]
+        } else {
+            Vec::new()
+        },
+        container: Some(if is_live { "ts" } else { "mkv" }.into()),
+        bitrate: Some(8_400_000),
+        video: Some(PlayerVideoStream {
+            codec: Some("hevc".into()),
+            profile: Some("Main 10".into()),
+            level: Some(150.0),
+            width: Some(1920),
+            height: Some(1080),
+            bit_depth: Some(10),
+            frame_rate: Some(23.976),
+            bitrate: Some(7_800_000),
+            video_range: Some("HDR".into()),
+            video_range_type: Some("HDR10".into()),
+            display_title: Some("1080p · HEVC · HDR10".into()),
+        }),
+        selected_audio_index: audio_index
+            .filter(|idx| audio_tracks.iter().any(|t| t.index == *idx))
+            .or(Some(1)),
+        selected_subtitle_index: subtitle_index
+            .filter(|idx| subtitle_tracks.iter().any(|t| t.index == *idx)),
+        audio_tracks: if is_live {
+            audio_tracks.into_iter().take(1).collect()
+        } else {
+            audio_tracks
+        },
+        subtitle_tracks: if is_live { Vec::new() } else { subtitle_tracks },
+        fonts: Vec::new(),
+        max_streaming_bitrate: None,
+    }
+}

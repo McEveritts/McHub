@@ -1555,6 +1555,7 @@ name = "mchub-models"
 version = "0.1.7"
 dependencies = [
  "serde",
+ "serde_json",
 ]
 
 [[package]]

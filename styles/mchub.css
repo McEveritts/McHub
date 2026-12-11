@@ -9117,3 +9117,19 @@ html[data-theme="light"] .mh-archived-banner {
     scroll-behavior: auto !important;
   }
 }
+
+/* ==========================================================================
+   Native player (/watch) — owned by the player UI. Keep every player rule
+   between these markers.
+   ========================================================================== */
+
+/* ==== /Native player ==== */
+
+
+/* ==========================================================================
+   Player integrations (watch-party chat panel, report flow, Watch entry
+   points) — owned by the integrations work. Keep these rules between
+   these markers.
+   ========================================================================== */
+
+/* ==== /Player integrations ==== */

@@ -1,0 +1,92 @@
+//! `/watch/{item_id}`: full-viewport native player page.
+//!
+//! Query parameters: `t=<seconds>` starts at an explicit position (chat timestamps, deep links).
+
+use leptos::prelude::*;
+use mchub_models::is_safe_media_id;
+
+use crate::player::ui::PlayerSurface;
+use crate::player::{OpenOptions, PlayerController, StartAt};
+
+/// Extract the item id from a `/watch/{item_id}[?query]` path.
+pub fn watch_item_id(path: &str) -> Option<String> {
+    let pathname = path.split(['?', '#']).next()?;
+    let id = pathname.strip_prefix("/watch/")?.trim_end_matches('/');
+    is_safe_media_id(id).then(|| id.to_string())
+}
+
+/// Parse the optional `t=<seconds>` start position.
+pub fn watch_start_secs(path: &str) -> Option<f64> {
+    let query = path.split_once('?')?.1.split('#').next()?;
+    query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .find(|(key, _)| *key == "t")
+        .and_then(|(_, value)| value.parse::<f64>().ok())
+        .filter(|secs| secs.is_finite() && *secs >= 0.0)
+}
+
+#[component]
+pub fn WatchPage() -> impl IntoView {
+    let ctx = crate::app();
+    let controller = PlayerController::new();
+    provide_context(controller);
+
+    let item_id = Memo::new(move |_| ctx.path.with(|path| watch_item_id(path)));
+
+    Effect::new(move |_| {
+        let Some(id) = item_id.get() else {
+            return;
+        };
+        if controller.requested_item_id.get_untracked().as_deref() == Some(id.as_str()) {
+            return;
+        }
+        let start = ctx
+            .path
+            .with_untracked(|path| watch_start_secs(path))
+            .map(StartAt::Seconds);
+        controller.open(
+            &id,
+            OpenOptions {
+                start,
+                user_initiated: !ctx.nav_is_remote.get_untracked(),
+                ..OpenOptions::default()
+            },
+        );
+    });
+
+    on_cleanup(move || controller.close());
+
+    view! {
+        <Show
+            when=move || item_id.get().is_some()
+            fallback=|| {
+                view! {
+                    <div class="af-v2-empty">
+                        <div class="af-v2-empty-title">"Nothing to play"</div>
+                        <p class="af-v2-empty-hint">"Pick something from Home to start watching."</p>
+                    </div>
+                }
+            }
+        >
+            <PlayerSurface controller=controller />
+        </Show>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_watch_paths() {
+        assert_eq!(watch_item_id("/watch/abc123"), Some("abc123".into()));
+        assert_eq!(watch_item_id("/watch/abc123/?t=5"), Some("abc123".into()));
+        assert_eq!(watch_item_id("/watch/"), None);
+        assert_eq!(watch_item_id("/watch/../etc"), None);
+        assert_eq!(watch_item_id("/home"), None);
+        assert_eq!(watch_start_secs("/watch/abc?t=90.5"), Some(90.5));
+        assert_eq!(watch_start_secs("/watch/abc?x=1&t=-3"), None);
+        assert_eq!(watch_start_secs("/watch/abc"), None);
+    }
+}

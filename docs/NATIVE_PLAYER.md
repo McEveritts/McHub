@@ -1,0 +1,1069 @@
+# Native player (`/watch/{item_id}`)
+
+McHub plays movies, episodes, and live TV in its own Leptos player instead of sending people to
+jellyfin-web. The browser talks only to McHub. McHub negotiates with Jellyfin, holds the Jellyfin
+token server-side, and proxies every byte of media through opaque, per-user stream handles.
+
+This document is the contract between the server, the playback engine, the player UI, and the
+McHub integrations. Shared types live in `crates/mchub-models/src/player.rs`. If code and this
+document disagree, fix one of them in the same change.
+
+- [1. Scope](#1-scope)
+- [2. Architecture](#2-architecture)
+- [3. Security model](#3-security-model)
+- [4. Server API](#4-server-api)
+- [5. Jellyfin 12.4 facts](#5-jellyfin-124-facts)
+- [6. DeviceProfile construction](#6-deviceprofile-construction)
+- [7. Frontend engine](#7-frontend-engine)
+- [8. Player UI](#8-player-ui)
+- [9. Integrations](#9-integrations)
+- [10. Demo mode](#10-demo-mode)
+- [11. Vendored libraries and licensing](#11-vendored-libraries-and-licensing)
+- [12. Verification](#12-verification)
+- [13. Parity matrix](#13-parity-matrix)
+- [14. File ownership](#14-file-ownership)
+
+---
+
+## 1. Scope
+
+**In scope** (parity with jellyfin-web's video player for local playback):
+
+- Movies, episodes, and live TV channels. Series and seasons resolve to the episode to play.
+- Direct Play, Direct Stream (remux), and HLS transcoding, with negotiation driven by a real
+  browser capability probe.
+- A resume prompt, autoplay-blocked prompt, seek bar with buffered ranges, chapter markers,
+  trickplay thumbnails, and media-segment markers.
+- Skip intro, outro, recap, preview, and commercial, configurable per segment type as Ask, Skip,
+  or Ignore.
+- Up Next card with countdown and next-episode autoplay. Previous and next episode, an episodes
+  panel, and a chapters panel.
+- Audio track switching, in place when the browser can, otherwise by renegotiating.
+- Subtitles:
+  - Text subtitles drawn by a McHub overlay, with appearance settings.
+  - ASS/SSA via jassub, using embedded font attachments.
+  - PGS/VobSub via libbitsub, with burn-in as the fallback.
+  - A secondary text subtitle and a subtitle timing offset.
+- Quality: Auto (bitrate test) or a fixed cap. Versions (media sources) picker. Playback speed.
+  Aspect modes: auto, cover, and fill.
+- Fullscreen, Picture-in-Picture, AirPlay picker (Safari), Media Session, and screen wake lock.
+- Keyboard shortcuts, touch gestures, an auto-hiding on-screen display, and a playback info
+  (stats) panel.
+- Error recovery: transcode fallback ladder, expired-handle reconnect, and a "Report a problem"
+  hook.
+- Live TV: current and next programme, channel up/down, channel guide panel.
+- Jellyfin session reporting (`/Sessions/Playing`, `/Progress`, `/Ping`, `/Stopped`), so resume
+  points, "Continue watching", and admin dashboards stay correct.
+- McHub integrations:
+  - A watch-party chat panel inside the player.
+  - Playback-accurate issue reports through `/api/hub/issues/playback-context`.
+  - In-app Watch entry points across Home.
+
+**Out of scope** (documented, not built): SyncPlay, casting and remote control of other Jellyfin
+sessions, music/audiobook/book/photo players, downloads and offline playback, Live TV DVR seeking
+and recordings management, lyrics, and the Jellyfin "cinema mode" intros/trailers before features.
+
+---
+
+## 2. Architecture
+
+```
+Browser (McHub origin only)                         McHub server                         Jellyfin
+┌──────────────────────────────┐   GET  /api/hub/media/{id}/player      ┌──────────────┐   /Items/{id}?userId=…
+│ pages/watch.rs               │ ─────────────────────────────────────▶ │ player/mod.rs│ ─ /MediaSegments, /Shows/…
+│  └ player::ui (OSD)          │   POST /api/hub/media/{id}/playback    │  registry    │   POST /Items/{id}/PlaybackInfo
+│      reads PlayerController  │ ─────────────────────────────────────▶ │  profile     │   (JSON body, DeviceProfile)
+│  └ player engine             │   GET  …/stream/{handle}/direct        │  hls rewrite │   /Videos/{id}/stream?Static=true
+│      <video> + hls.js        │ ◀═════ Range-aware byte proxy ════════ │  range proxy │   /videos/{id}/master.m3u8 …
+│      jassub / libbitsub      │   GET  …/stream/{handle}/hls/*         │              │   /Videos/{id}/{msid}/Subtitles/…
+│      text-cue overlay        │ ◀═════ sanitized playlists/segments ═══ │              │   /Videos/{id}/Trickplay/…
+│                              │   POST …/playback/{handle}/events      │              │   /Sessions/Playing[/Progress|/Ping|/Stopped]
+│                              │ ─────────────────────────────────────▶ │  reaper      │   DELETE /Videos/ActiveEncodings
+└──────────────────────────────┘                                        └──────────────┘   POST /LiveStreams/Close
+```
+
+- **Stream handle.** A random 128-bit hex id bound to the McHub session token hash, the user id,
+  the item id, and the negotiated upstream (PlaySessionId, MediaSourceId, LiveStreamId, direct
+  URL or HLS base). It is created by `POST …/playback` and expires 300 s after its last use
+  (`PLAYER_HANDLE_IDLE_TIMEOUT_SECS`). Each user may hold at most 6 handles
+  (`MAX_PLAYER_HANDLES_PER_USER`); when a seventh is created, the oldest is stopped.
+- **`PlayerController`** (`crates/mchub-web/src/player/controller.rs`) is the only interface
+  between the engine and the UI:
+  - The engine writes its signals and implements its commands.
+  - The UI reads its signals and calls its commands.
+  - Only the engine touches `<video>`, hls.js, jassub, libbitsub, or the JS bridge.
+
+---
+
+## 3. Security model
+
+1. **The Jellyfin token never reaches the browser.** The server sends it only as the
+   `Authorization: MediaBrowser … Token="…"` header (`jellyfin::build_auth_header`).
+   - Every upstream URL McHub builds or forwards must have `ApiKey`, `api_key`, and any
+     `X-Emby-*`/`X-MediaBrowser-*` query keys removed (case-insensitive).
+   - Playlists are rewritten so no such parameter survives.
+   - `#EXT-X-IMAGE-STREAM-INF` lines are dropped: Jellyfin 12.4 appends `ApiKey=<token>` to the
+     trickplay `tiles.m3u8` URI even on header-authenticated requests.
+2. **Handles are capabilities, not identities.** Every stream, subtitle, attachment, events, and
+   stats request:
+   - re-authenticates the McHub session (cookie);
+   - checks that the handle belongs to the same session token hash and user;
+   - checks that the `{item_id}` in the path matches the handle.
+
+   A mismatch returns 404 `handle_expired`, never 403, so handle existence doesn't leak.
+3. **No open proxy.**
+   - Upstream URLs are always `{configured Jellyfin base}` plus a path built by McHub, or plus a
+     Jellyfin-returned relative path that passed validation:
+     - starts with `/`;
+     - no scheme, no `//`, no `\`, no `..`;
+     - characters limited to `[A-Za-z0-9._~/%-]`.
+   - Absolute URIs in playlists fail the request (502 `bad_gateway`) instead of being followed.
+   - The HLS path allowlist is in [§4.6](#46-hls-proxy). Remote (`IsRemote`/`Protocol=Http`)
+     media sources are still fetched only through Jellyfin's `/Videos` endpoints.
+4. **Header hygiene.**
+   - Forward only the request headers `Range`, `If-Range`, `If-None-Match`,
+     `If-Modified-Since`, and `Accept`.
+   - Return only the response headers `Content-Type`, `Content-Length`, `Content-Range`,
+     `Accept-Ranges`, `ETag`, `Last-Modified`, plus McHub's own `Cache-Control`,
+     `Cross-Origin-Resource-Policy: same-origin`, and `X-Content-Type-Options: nosniff`.
+   - Never forward `Set-Cookie` or `Location` (the media client doesn't follow redirects).
+5. **CSRF.** Every `POST` checks `Origin`/`Referer` with
+   `auth::verify_csrf_origin_for_peer`. The events endpoint accepts a JSON body with any
+   `Content-Type`, because `sendBeacon` sends `text/plain`. The body cap is 4 KiB.
+6. **Abuse limits.** These are per user unless stated otherwise:
+   - `POST …/playback`: 30/min.
+   - Events: 240/min.
+   - Stats: 30/min.
+   - `bitrate-test`: 6/min.
+   - At most 16 concurrent upstream media requests per user and 256 in total; over that,
+     return 429 `too_many_requests`.
+   - Size caps:
+
+     | Resource | Cap |
+     | --- | --- |
+     | Playlists | 4 MiB |
+     | Subtitles | 20 MiB |
+     | Attachments | 50 MiB |
+     | Trickplay sheets and chapter images | 8 MiB |
+     | Event bodies | 4 KiB |
+7. **CSP.**
+   - `media-src 'self' blob:` is added to `build_strict_csp` (needed for MSE `blob:` URLs).
+   - `worker-src 'self'` stays: hls.js uses `workerPath` and jassub uses `workerUrl`, so there
+     are no `blob:` workers.
+   - `script-src` keeps `'wasm-unsafe-eval'`, which jassub and libbitsub workers need.
+   - Fonts are fetched over `connect-src 'self'`.
+   - No `unsafe-inline`, no `unsafe-eval`, no third-party origins.
+8. **Secrets in memory.** The registry keeps the decrypted Jellyfin token for a handle's lifetime
+   so the idle reaper can report `Stopped`. Its `Debug` impl must redact it, and it is never
+   logged or serialized.
+9. **Untrusted text.** Subtitle cue text, titles, and overviews are rendered as text nodes only,
+   never `inner_html`. ASS override tags and HTML-ish markup (`<i>`, `<b>`, `<font>`) are
+   stripped to plain text by the engine.
+
+---
+
+## 4. Server API
+
+All routes require a McHub session. All routes are nested under `/api/hub` and live in a new
+`crates/mchub-server/src/player/` module, merged into the existing media router. Path builders
+live in `mchub_models::player_paths`; the server's route tests must assert they match.
+
+| Method | Path | Request → Response |
+| --- | --- | --- |
+| GET | `/media/{item_id}/player` | → `PlayerItemResponse` |
+| POST | `/media/{item_id}/playback` | `PlaybackStartRequest` → `PlaybackSession` |
+| POST | `/media/{item_id}/playback/{handle}/events` | `PlaybackEventRequest` → `PlaybackEventResponse` |
+| GET | `/media/{item_id}/playback/{handle}/stats` | → `PlaybackServerStats` |
+| GET, HEAD | `/media/{item_id}/stream/{handle}/direct` | Range-aware bytes |
+| GET | `/media/{item_id}/stream/{handle}/hls/{*path}` | Playlists and segments |
+| GET | `/media/{item_id}/subtitles/{handle}/{index}/stream.{ext}` | `js`, `vtt`, `ass`, `ssa`, `sup`, `sub` |
+| GET | `/media/{item_id}/attachments/{handle}/{index}` | Font bytes |
+| GET | `/media/{item_id}/trickplay/{width}/{index}.jpg` | Tile sheet (`?msid=` optional) |
+| GET | `/media/{item_id}/chapters/{index}/image` | Chapter image |
+| GET | `/media/bitrate-test?size=` | Incompressible bytes, at most 10 MiB |
+| GET | `/media/image/{item_id}?kind=` | Existing proxy; adds `kind=primary\|backdrop\|thumb\|logo` |
+
+`{item_id}` must pass `is_safe_media_id`. Jellyfin item ids are 32 hex characters; demo ids are
+`demo-…`. `{handle}` must be 32 lowercase hex characters.
+
+**Error codes.** Responses use the existing `ApiErrorResponse { error, code }` shape. Add a
+`Coded` variant to `ApiError`, or an equivalent, so the player gets these specific codes:
+
+| Status | `code` | When | Engine mapping |
+| --- | --- | --- | --- |
+| 404 | `not_playable` | Item missing, folder, or not video/live | `NotFound` |
+| 403 | `not_allowed` | Jellyfin `ErrorCode=NotAllowed`, parental control | `NotAllowed` |
+| 422 | `no_compatible_stream` | `ErrorCode=NoCompatibleStream` or no usable source | `NoCompatibleStream` |
+| 429 | `rate_limited` | Jellyfin `RateLimitExceeded` or McHub limits | `Stream` (recoverable) |
+| 404 | `handle_expired` | Unknown, expired, or foreign handle | Silent reconnect once, then `Stream` |
+| 502/503 | `bad_gateway` / `service_unavailable` | Jellyfin down or invalid upstream data | `Network` (recoverable) |
+
+### 4.1 `GET /media/{item_id}/player`
+
+Builds `PlayerItemResponse` from Jellyfin 12.4 endpoints (no `/Users/{id}/Items` routes):
+
+- **Item:** `GET /Items/{id}?userId={uid}&fields=Chapters,Trickplay,MediaSources,MediaStreams,Overview,ParentId,Path`.
+- **Series:** resolve to `GET /Shows/NextUp?seriesId={id}&userId={uid}&limit=1`. If that is
+  empty, use the first episode from `/Shows/{id}/Episodes`.
+- **Season:** resolve to the first unplayed episode in the season, or the first episode.
+- Set `resolved_from` to the requested id when either resolution happens.
+- **Not playable:** any other type that isn't `Movie`, `Episode`, `Video`, `MusicVideo`, or
+  `TvChannel` returns 404 `not_playable`.
+- **`prefs`:** from `GET /Users/Me` `Configuration`:
+  - `AudioLanguagePreference`
+  - `SubtitleLanguagePreference`
+  - `SubtitleMode`
+  - `PlayDefaultAudioTrack`
+  - `RememberAudioSelections`
+  - `RememberSubtitleSelections`
+  - `EnableNextEpisodeAutoPlay`
+- **`chapters`:**
+  - Source: `Chapters[]`, capped at `MAX_PLAYER_CHAPTERS`.
+  - `image_url = player_paths::chapter_image(id, index)` only when `ImageTag` is present.
+- **`trickplay`:**
+  - Source: `Trickplay[{msid}]`, where msid is the default media source id.
+  - Pick width 320 if present, else the smallest width.
+  - Map the fields: `Width`, `Height`, `TileWidth`, `TileHeight`, `ThumbnailCount`, `Interval`
+    (ms).
+  - `sheet_url_template = player_paths::trickplay_template(id, width)`.
+- **`segments`:** from `GET /MediaSegments/{id}`.
+  - If Jellyfin returns none (stock 12.4 has no providers), synthesize them from chapter names
+    as a fallback:
+    - `Intro`/`Opening`/`OP` → `Intro`
+    - `Recap`/`Previously` → `Recap`
+    - `Credits`/`End Credits`/`Outro`/`ED` → `Outro`
+    - `Preview`/`Next Time` → `Preview`
+  - Matching is case-insensitive and whole-name. A synthesized segment spans from its chapter's
+    start to the next chapter's start, or to the runtime.
+- **`versions`:** `MediaSources[]` (`Id`, `Name`), only when there are two or more.
+- **Episodes:**
+  - `episodes`: `GET /Shows/{seriesId}/Episodes?userId={uid}&fields=Overview&enableUserData=true`,
+    capped at `MAX_PLAYER_EPISODES`, in aired order.
+  - `previous`/`next`: the neighbours of the current episode in that list.
+  - The next episode never wraps across specials (season 0) unless the current episode is a
+    special.
+- **Live TV (`TvChannel`):**
+  - `live` comes from `GET /LiveTv/Channels/{id}?userId=` `CurrentProgram`, plus the next
+    programme from `GET /LiveTv/Programs?channelIds={id}&userId=&limit=2&sortBy=StartDate&minEndDate=now`.
+  - `episodes` holds the channel guide: `GET /LiveTv/Channels?userId=&limit=200&sortBy=SortName`,
+    sorted by channel number. Each `PlayerQueueEntry` has the channel id, `"{number} · {name}"`
+    as title, and the current programme title as subtitle.
+  - `previous`/`next` are the adjacent channels, wrapping around.
+- **Images:** `image_url`/`backdrop_url` use `player_paths::image(id, "primary"|"backdrop")`.
+  Episodes fall back to the series image.
+
+### 4.2 `POST /media/{item_id}/playback`
+
+1. CSRF check and rate limit.
+2. Build the DeviceProfile from `capabilities` ([§6](#6-deviceprofile-construction)).
+3. `POST /Items/{id}/PlaybackInfo` with a JSON `PlaybackInfoDto` body (12.x deprecates the query
+   parameters):
+   - `UserId`, `StartTimeTicks`, `MediaSourceId`, `AudioStreamIndex`, `SubtitleStreamIndex`
+   - `MaxStreamingBitrate` (request value, default 120 Mbps), `MaxAudioChannels`, `DeviceProfile`
+   - `EnableDirectPlay`, `EnableDirectStream`, `AllowVideoStreamCopy`, `AllowAudioStreamCopy`:
+     request values, each defaulting to true.
+   - `EnableTranscoding: true`
+   - `AutoOpenLiveStream`: true for `TvChannel`.
+   - `AlwaysBurnInSubtitleWhenTranscoding`: `burn_in_subtitles`.
+4. Map `ErrorCode` to the codes above. Pick the requested media source, else the first.
+5. Choose the play method:
+
+   | Media source | `play_method` | Stream | Upstream |
+   | --- | --- | --- | --- |
+   | `SupportsDirectPlay` | `direct_play` | `Progressive { url: stream_direct, mime_type }` | `/Videos/{id}/stream.{Container}?Static=true&mediaSourceId=&deviceId=&Tag={ETag}[&LiveStreamId=]` |
+   | `SupportsDirectStream` | `direct_stream` | Same as above | Same as above |
+   | `SupportsTranscoding` and `TranscodingSubProtocol == "hls"` | `transcode` | `Hls { url: stream_hls_master }` | `TranscodingUrl`: path dir = HLS base, query minus auth = master query |
+   | Otherwise | — | 422 `no_compatible_stream` | — |
+
+   - `mime_type` comes from the container:
+     - `mp4`/`m4v` → `video/mp4`
+     - `webm` → `video/webm`
+     - `mkv` → `video/x-matroska`
+     - `mov` → `video/quicktime`
+     - `ts` → `video/mp2t`
+   - The `TranscodingUrl` path is lowercase, like `/videos/<dashed-uuid>/master.m3u8?…`.
+6. Map tracks from `MediaStreams` of the chosen source:
+   - **Audio tracks:** `Index`, `DisplayTitle`, `Title`, `Language`, `Codec`, `Channels`,
+     `ChannelLayout`, `BitRate`, `IsDefault`.
+   - **Subtitle tracks:** set `renderer` from the codec and `capabilities.subtitles`:
+
+     | Codec | Renderer |
+     | --- | --- |
+     | `subrip`, `srt`, `webvtt`, `vtt`, `mov_text`, `ttml`, `text`, … | `text` |
+     | `ass`, `ssa` | `ass` if supported, else `text` (fetched as `.js`) |
+     | `pgssub` (`pgs`) | `bitmap` if supported, else `burn_in` |
+     | `dvdsub` (`vobsub`) | `bitmap` if supported, else `burn_in` |
+     | `dvbsub` | `bitmap` if supported, else `burn_in` |
+     | Anything else | `burn_in` |
+
+     - `delivery` comes from `DeliveryMethod`.
+     - `events_url` (`.js`) is set for `text`/`ass`.
+     - `source_url` is set: `.ass` for ASS, and for bitmap the extension of Jellyfin's
+       `DeliveryUrl` (`sup`, or `sub` for VobSub `.mks`).
+     - `vtt_url` is set for text tracks (the iOS native-fullscreen `<track>`).
+     - The server stores each track's upstream `DeliveryUrl` (auth stripped) in the handle;
+       it doesn't rebuild URLs it was given.
+   - **Selection:**
+     - `selected_audio_index`: the request value, else `DefaultAudioStreamIndex`.
+     - `selected_subtitle_index`: the request value (`-1` means none), else
+       `DefaultSubtitleStreamIndex` (`-1` → `None`).
+   - **`fonts`:** `attachment(id, handle, index)` for each `MediaAttachments` entry whose
+     MIME type is a font (`font/*`, `application/x-truetype-font`,
+     `application/vnd.ms-opentype`, `application/font-*`) or whose file name ends in
+     `.ttf`/`.otf`/`.woff`/`.woff2`.
+   - **`can_seek`:** `!is_live`.
+   - **`transcoding_offset_ticks`:** always 0. Jellyfin's HLS VOD playlists span the full
+     runtime.
+   - **`transcode_reasons`:** taken from `TranscodeReasons` in the `TranscodingUrl` query.
+7. If `replaces_handle` names one of this user's handles:
+   - `DELETE /Videos/ActiveEncodings?deviceId=&playSessionId={old}`;
+   - close its live stream if the LiveStreamId differs;
+   - drop it **without** reporting `Stopped`. This is a stream switch, not a stop.
+8. Register the new handle. Then evict and stop the oldest handle if the user now has more
+   than 6.
+
+### 4.3 `POST …/playback/{handle}/events`
+
+The body is `PlaybackEventRequest`. Every event refreshes the handle's idle timer and records
+`position_ticks`/`is_paused` for the reaper.
+
+| `kind` | Jellyfin call |
+| --- | --- |
+| `start` | `POST /Sessions/Playing` `PlaybackStartInfo` |
+| `progress`, `pause`, `unpause`, `seek`, `volume_change`, `audio_track_change`, `subtitle_track_change`, `rate_change` | `POST /Sessions/Playing/Progress` `PlaybackProgressInfo` |
+| `ping` | `POST /Sessions/Playing/Ping?playSessionId=` (query only; a body returns 400) |
+| `stop` | `POST /Sessions/Playing/Stopped` `PlaybackStopInfo { Failed }`, then `POST /LiveStreams/Close?liveStreamId=` if live, then drop the handle. Stopped already kills the transcode in 12.4. |
+
+- **`PlaybackStartInfo`/`PlaybackProgressInfo` fields:**
+  - `ItemId`, `MediaSourceId`, `PlaySessionId`, `LiveStreamId`
+  - `PlayMethod`: `DirectPlay`, `DirectStream`, or `Transcode`
+  - `PositionTicks`, `IsPaused`, `IsMuted`, `VolumeLevel`
+  - `AudioStreamIndex`, `SubtitleStreamIndex`
+  - `CanSeek`, `RepeatMode: "RepeatNone"`, `PlaybackOrder: "Default"`
+- 12.4 has no `PlaybackRate` or `EventName` field; don't send them.
+- `stop` on an unknown handle returns `200 {ok:true, handle_alive:false}`, so it is idempotent.
+- Any other event on an unknown handle returns 404 `handle_expired`.
+- **Reaper:** a background task runs every 30 s. For each handle idle longer than 300 s, it
+  reports `Stopped` at the last known position, closes the live stream, and drops the handle.
+- **Logout:** logging out or revoking the session stops all of that session's handles.
+
+### 4.4 `GET …/playback/{handle}/stats`
+
+`GET /Sessions?deviceId={device}`. Pick the session whose `PlayState.PlaySessionId`, or failing
+that `NowPlayingItem.Id`, matches the handle, and map:
+
+- `PlayState.PlayMethod` → `play_method`
+- `TranscodingInfo` → `PlayerTranscodingInfo`
+
+The client polls this every 5 s, and only while the stats panel is open.
+
+### 4.5 Direct stream proxy
+
+- Supports `GET` and `HEAD`, streaming with no total timeout.
+- Forwards `Range`/`If-Range`/`If-None-Match`/`If-Modified-Since` and passes through
+  200/206/304/416 with the allowed headers ([§3](#3-security-model)).
+- `Content-Type` must be `video/*`, `audio/*`, or `application/octet-stream`; anything else is
+  replaced with the container's MIME type.
+- Sets `Cache-Control: private, no-store`.
+- Dropping the client connection must drop the upstream request.
+
+### 4.6 HLS proxy
+
+The master is served from `…/stream/{handle}/hls/master.m3u8`, so the relative URIs Jellyfin
+emits resolve under the same base.
+
+**`{*path}` allowlist** (everything else returns 404):
+
+- `master.m3u8`: upstream is `{hls_base}master.m3u8?{stored master query}`. The client query is
+  ignored.
+- `main.m3u8`, `live.m3u8`.
+- `hls1/{name}/{seg}.{ext}` with `name` matching `[A-Za-z0-9_-]{1,64}`, `seg` matching
+  `-?[0-9]{1,7}`, and `ext` one of `mp4`, `m4s`, `ts`, `aac`, `mp3`, `vtt`.
+- `hls/{dir}/{file}.{ext}` with `dir` matching `[A-Za-z0-9_-]{1,64}`, `file` matching
+  `[A-Za-z0-9_-]{1,128}`, and `ext` one of `mp4`, `m4s`, `ts`, `aac`. These are live segments,
+  which come with no query string.
+
+**Query handling.** For non-master paths, forward the client query after these changes:
+
+- strip the auth keys;
+- force `deviceId`/`DeviceId` and `playSessionId`/`PlaySessionId` to the handle's values;
+- cap it at 4 KiB;
+- allow only the characters `[A-Za-z0-9._~%&=,+-]`.
+
+**Playlist rewriting** (any response whose `Content-Type` contains `mpegurl`, or any `.m3u8`
+path):
+
+- Drop `#EXT-X-IMAGE-STREAM-INF` and `#EXT-X-I-FRAME-STREAM-INF`.
+- Reject `#EXT-X-KEY`/`#EXT-X-SESSION-KEY` with `METHOD` other than `NONE`.
+- For every URI line and every `URI="…"` attribute (`EXT-X-MAP`, `EXT-X-MEDIA`, `EXT-X-PART`,
+  `EXT-X-PRELOAD-HINT`, `EXT-X-RENDITION-REPORT`):
+  - the URI must be relative, with no leading `/`, no scheme, and no `..`;
+  - strip the auth query keys.
+- Output `application/vnd.apple.mpegurl` with `Cache-Control: no-store`.
+- Segments stream through with the upstream `Content-Type` (forced to `video/mp4`,
+  `video/mp2t`, `audio/aac`, `audio/mpeg`, or `text/vtt` by extension) and
+  `Cache-Control: private, no-store`.
+
+### 4.7 Subtitles, attachments, trickplay, chapters, bitrate test
+
+- **Subtitles:**
+  - `stream.js`, `stream.vtt`, and `stream.ass`/`stream.ssa` map to
+    `/Videos/{id}/{msid}/Subtitles/{index}/0/Stream.{js|vtt|ass|ssa}`.
+  - Bitmap (`sup`/`sub`) passes through the stored `DeliveryUrl`, with Range support; libbitsub
+    uses range requests.
+  - `Content-Type`:
+    - `js` → `application/json`
+    - `vtt` → `text/vtt; charset=utf-8`
+    - `ass`/`ssa` → `text/plain; charset=utf-8`
+    - bitmap → `application/octet-stream`
+  - The index must be a subtitle stream on the handle's media source.
+- **Attachments:** `/Videos/{id}/{msid}/Attachments/{index}`. Only indexes listed as fonts on the
+  handle's source are allowed.
+- **Trickplay:** `/Videos/{id}/Trickplay/{width}/{index}.jpg?mediaSourceId=`. `width` must be at
+  most 1920 and `index` at most 9999. Returns `image/jpeg` with
+  `Cache-Control: private, max-age=3600`. No handle is needed; the session is enough.
+- **Chapter image:** `/Items/{id}/Images/Chapter/{index}`.
+- **Bitrate test:**
+  - `size` is clamped to 64 KiB–10 MiB.
+  - The body is deterministic pseudo-random bytes (incompressible) with `Content-Length`.
+  - Headers: `Content-Type: application/octet-stream`, `Cache-Control: no-store`, and no
+    compression.
+  - It measures client ↔ McHub, which is the hop every stream goes through.
+
+### 4.8 Upstream HTTP client
+
+Use a dedicated `media_http` reqwest client:
+
+- no total timeout
+- connect timeout 10 s, read timeout 120 s
+- no redirects, no automatic decompression
+- `User-Agent: McHub/<version>`
+
+### 4.9 Static assets
+
+- The static fallback must serve the following MIME types:
+  - `.mjs`/`.js` → `text/javascript`
+  - `.wasm` → `application/wasm`
+  - `.woff2` → `font/woff2`
+- `/player/vendor/**` paths contain the library version, so serve them with
+  `Cache-Control: public, max-age=31536000, immutable`.
+
+---
+
+## 5. Jellyfin 12.4 facts
+
+Recorded against a real 12.4 server. Fixtures are in `~/.cache/mchub-jellyfin/fixtures/`; copy
+them into the repo **only** after redacting tokens.
+
+- **Auth:** only `Authorization: MediaBrowser …` or `?ApiKey=` work. `X-Emby-Token` returns 401.
+  Jellyfin-generated URLs use PascalCase `ApiKey`.
+- **`PlaybackInfo`:** JSON body only. `TranscodingUrl` is lowercase
+  `/videos/<dashed-uuid>/master.m3u8?…&PlaySessionId=…&TranscodeReasons=…&ApiKey=…`, with
+  `TranscodingSubProtocol=hls` and `TranscodingContainer=mp4`.
+  - With only an HLS transcoding profile, MKV sources return `SupportsDirectPlay=false` and
+    `SupportsDirectStream=false`.
+- **VOD playlists:** `master.m3u8` references relative `main.m3u8?…`, which is
+  `#EXT-X-PLAYLIST-TYPE:VOD`.
+  - Init segment: `#EXT-X-MAP:URI="hls1/main/-1.mp4?…"`.
+  - Media segments: `hls1/main/<n>.mp4?…&runtimeTicks=…&actualSegmentLengthTicks=…`.
+  - The master also carries `#EXT-X-IMAGE-STREAM-INF` with a token, which must be dropped.
+  - Segments are fMP4.
+- **Live playlists:** `master.m3u8` → `live.m3u8` (`EVENT`). Segments are bare relative
+  `hls/<hash>/<hash><n>.mp4` with no query. `POST /LiveStreams/Close` returns 204.
+- **Text subtitles:** `DeliveryMethod=External`, with `DeliveryUrl`
+  `/Videos/<dashed>/<msid>/Subtitles/<i>/0/Stream.<vtt|ass>?ApiKey=`.
+  - `Stream.js`, `Stream.vtt`, and `Stream.ass` all return 200.
+  - Embedded PGS without a bitmap profile returns `DeliveryMethod=Encode`.
+- **Font attachment:** `DeliveryUrl=/Videos/<dashed>/<msid>/Attachments/<i>` (no `ApiKey`).
+  `/FallbackFont/Fonts` returns `[]`.
+- **Direct stream:** `/Videos/{id}/stream?static=true` returns 206 for ranges and 200 for `HEAD`.
+- **Trickplay:** `/Videos/{id}/Trickplay/320/0.jpg` is a 10×10 grid of 320×180 tiles at a 10 s
+  interval.
+- **Sessions:**
+  - `/Sessions/Playing`, `/Progress`, and `/Stopped` return 204.
+  - `Ping` needs the `playSessionId` query parameter; a body returns 400.
+  - `Stopped` kills the transcode. `DELETE /Videos/ActiveEncodings` is idempotent (204).
+- **Resume points:** default `MinResumeDurationSeconds=300`, `MinResumePct=5`,
+  `MaxResumePct=90`. Items under 5 minutes are marked played instead of getting a resume point.
+- **Media segments:** `/MediaSegments/{id}` exists but returns 0 items without plugins, hence
+  the chapter-name fallback.
+- **Chrome for Testing 159** decodes:
+  - H.264 (including High 10), AV1, VP8/VP9, AAC/HE-AAC, Opus, FLAC-in-MP4, and MP3.
+  - Not HEVC, AC-3/E-AC-3, DTS, or ALAC.
+
+  `canPlayType('application/vnd.apple.mpegurl')` returns `"maybe"` on desktop Chrome, so never
+  treat that as "use native HLS" when MSE exists ([§7.2](#72-stream-attachment)).
+
+Test environment (`~/.cache/mchub-jellyfin/`):
+
+- **Control and access:** `start.sh` and `stop.sh` control the server; `env.sh` exports the
+  URLs and the `mchub-admin`/`alice` credentials.
+- **Chrome for Testing:** `chrome/chrome-linux64/chrome`.
+- **E2E helpers:** `e2e/e2e_lib.py`.
+
+| Item | Id | Exercises |
+| --- | --- | --- |
+| Direct Play (2024) | `b778646b861175bb94a71cdc9bb5561f` | DirectPlay MP4, sidecar SRT + forced SRT, chapters, trickplay |
+| Multi Track (2023) | `6e4539940daa81ec54abaabedf1762e3` | MKV → HLS, 2 audio (AAC, AC-3 5.1), SRT + styled ASS + ASS jpn, font attachment |
+| HEVC Ten (2022) | `1e1dcfbe0a6b4fd1b210983c106e8aac` | HEVC Main10 + E-AC-3 → full transcode |
+| Bitmap Subs (2021) | `b985489cad794a85033ad235a364fd39` | PGS (libbitsub, or burn-in) |
+| Long Seek (2020) | `0949a5c933470870ba5b2d9ea2eee11b` | 600 s DirectPlay, resume persistence |
+| Test Show S01E01–E03, S02E01 | `e1faba91c481fd6a58784288432eaa34`, `7ca3dfb17c1303f05f07458d0f0a488d`, `b89481f76b99d91e7f484f2105cfb192`, `60ef25dfef85f268c38ae85e264febc0` | Episodes, next/previous, chapter-based Intro (0:05–0:15) and Credits segments |
+| Test Show (series) / Season 1 | `d30b49957ead3acd7aafb38c6764cec9` / `d11ab68814169f404fe456cce76f18c3` | Series/season resolution |
+| Live CH 101 / CH 102 | `d0b7f598db35a8b3d3202e62d7367412` / `3bc409365c0b0dabb3809edbe1a5919a` | Live HLS, guide, zapping, LiveStreams/Close |
+
+---
+
+## 6. DeviceProfile construction
+
+The server builds the profile in Rust from `ClientMediaCapabilities`
+(`crates/mchub-server/src/player/profile.rs`). Write it from the Jellyfin DeviceProfile schema
+and from observed jellyfin-web behaviour. **Do not copy jellyfin-web code; it is GPL-2.0.**
+`ResponseProfiles` must not be sent (removed in 12.x).
+
+- **Top level:**
+  - `Name: "McHub Web"`
+  - `MaxStreamingBitrate` and `MaxStaticBitrate`: the request cap, default 120 Mbps
+- **`DirectPlayProfiles`:**
+  - `mp4,m4v`: video `h264` (+`hevc` if `video.hevc`, +`av1`, +`vp9`); audio `aac`
+    (+`mp3` if `mp3_in_mp4`, +`ac3`/`eac3`, +`flac` if `flac_in_mp4`, +`opus` if `opus_in_mp4`,
+    +`alac`).
+  - `webm`: `vp8,vp9,av1` with `opus,vorbis`.
+  - `mkv`, `mov`, and `ts`: only when the matching `containers.*` flag is set, with the
+    supported video/audio sets.
+- **`TranscodingProfiles`:**
+  - First: `{ Container: "mp4", Type: "Video", Protocol: "hls", Context: "Streaming", MinSegments: 1, MaxAudioChannels, VideoCodec: h264[,hevc][,av1 if hls.*], AudioCodec: aac[,mp3][,ac3,eac3 if hls.*][,opus][,flac] }`.
+  - Then a `ts` HLS profile (`h264`/`aac,mp3`), but only when `hls.mse_ts || native_hls`.
+- **`CodecProfiles`:**
+  - **h264:**
+    - `VideoProfile EqualsAny high|main|baseline|constrained baseline[|high 10]`
+    - `VideoLevel LessThanEqual h264_max_level`
+    - `VideoRangeType EqualsAny SDR`
+    - `IsAnamorphic NotEquals true` unless `anamorphic`
+    - `IsInterlaced NotEquals true`
+  - **hevc:**
+    - `VideoProfile EqualsAny main[|main 10]`
+    - `VideoLevel LessThanEqual hevc_max_level`
+    - `VideoRangeType EqualsAny SDR[|HDR10][|HDR10Plus][|HLG][|DOVI…]`, as supported
+  - **av1:** the same pattern, using `av1_*`.
+  - **vp9:** range types.
+  - **`max_video_width`:** `Width LessThanEqual` on all video codecs.
+  - **Audio:** `AudioChannels LessThanEqual max_audio_channels` (VideoAudio).
+  - **Secondary audio:** when `!secondary_audio`, add a VideoAudio
+    `IsSecondaryAudio Equals false`. Selecting a non-default audio track then
+    remuxes/transcodes, because the browser can't switch in place.
+- **`SubtitleProfiles`:**
+  - `vtt`, `subrip`, `srt` External.
+  - `ass`, `ssa` External when `subtitles.ass`.
+  - `pgssub` External when `subtitles.pgs`.
+  - `vobsub` External with `Container: "mks"` when `subtitles.vobsub`.
+  - `dvbsub` External when `subtitles.dvb`.
+  - Everything else falls back to Encode (burn-in) automatically.
+
+Unit-test the profile builder against the capability fixtures:
+
+- Chrome (H.264/AV1/VP9, no HEVC/AC-3).
+- Safari (HEVC, native HLS, AC-3/E-AC-3, secondary audio).
+- Firefox (no HEVC; MKV is off).
+
+---
+
+## 7. Frontend engine
+
+Files: `crates/mchub-web/src/player/{controller.rs, engine.rs, session.rs, capabilities.rs, bridge.rs, subtitles.rs, prefs.rs, media_session.rs, preview.rs}` and `crates/mchub-web/js/player-bridge.js`.
+
+### 7.1 Capability probe (`capabilities.rs`)
+
+Fill `ClientMediaCapabilities` once per page load and cache it in memory. Use:
+
+- `HTMLMediaElement.canPlayType`, for progressive.
+- `MediaSource.isTypeSupported` / `ManagedMediaSource.isTypeSupported`, for MSE/HLS.
+- `navigator.mediaCapabilities.decodingInfo` where available, for HDR/Dolby Vision. Don't await
+  it longer than 300 ms.
+- UA-CH or UA, for the browser family and iOS/Android.
+
+Rules:
+
+- `native_hls` is true only on Safari/iOS (WebKit), never on Chromium.
+- `containers.mkv` is true only on Chromium and only if `canPlayType('video/x-matroska')` is
+  non-empty.
+- `secondary_audio` is true only if `HTMLMediaElement.audioTracks` exists (Safari).
+- `max_audio_channels` is 6 when E-AC-3/AC-3 is supported or on desktop, otherwise 2.
+
+### 7.2 Stream attachment
+
+- **`Progressive`:** set `video.src` to the McHub URL (cookies flow automatically). On
+  `loadedmetadata`, seek to `start_position_ticks`.
+- **`Hls`, using hls.js:** hls.js is used when `Hls.isSupported()` (MSE or ManagedMediaSource)
+  and the browser isn't iOS Safari. Config:
+  - `workerPath: '/player/vendor/hls.js-1.7.5/hls.worker.js'`
+  - `enableWorker: true`
+  - `startPosition`: the start in seconds
+  - `maxBufferLength: 30`, `backBufferLength: 90`
+  - `manifestLoadingTimeOut: 20000`, `fragLoadingTimeOut: 60000` (transcodes start slowly)
+  - `lowLatencyMode: false`
+- **`Hls`, natively:** used on iOS or when MSE is missing. Set `video.src`, then seek after
+  `loadedmetadata`.
+- `ManagedMediaSource` on iOS 17.1+ requires `video.disableRemotePlayback = true` unless AirPlay
+  is wanted. Prefer native HLS on iOS so AirPlay keeps working.
+
+### 7.3 Lifecycle reporting (`session.rs`)
+
+- **`start`** is sent on the first `playing` event of each handle.
+- **`progress`** is sent every `PLAYER_PROGRESS_INTERVAL_SECS` (10 s) while playing.
+- **`ping`** is sent every `PLAYER_PAUSED_PING_INTERVAL_SECS` (30 s) while paused, so Jellyfin
+  keeps the transcode.
+- **Immediate events:**
+  - `pause`/`unpause`
+  - `seek`, on `seeked`
+  - `volume_change`, debounced 500 ms
+  - `audio_track_change`/`subtitle_track_change`
+  - `rate_change`
+- **`stop`** is sent with the media position on each of these:
+  - `close()` (page unmount), `play_item` to another item, and reaching the end;
+  - fatal errors, with `failed: true`;
+  - `pagehide`, through `navigator.sendBeacon` (`Blob` with `application/json`). If
+    `sendBeacon` returns false, fall back to `fetch(…, {keepalive:true})`.
+- **Position:** always the media timeline: `video.currentTime + transcoding_offset`, in ticks.
+- **Expired handles:** on 404 `handle_expired` from events or media requests, renegotiate once
+  with `reason: Reconnect`, `start_position_ticks = current position`, and the same tracks and
+  version.
+
+### 7.4 Stream switching
+
+All stream switches renegotiate with `replaces_handle = current handle` and the current position:
+
+- quality, version, and burn-in subtitle changes;
+- audio changes that can't be done in place;
+- error fallback.
+
+While a switch is in progress:
+
+- set `switching = true`;
+- keep the last frame visible (attach the new source after the response);
+- restore the play/pause state, volume, rate, and secondary subtitle.
+
+Audio in place applies only when `play_method != transcode`, `video.audioTracks` exists, and the
+track maps by order within the file.
+
+**Remembering selections across episodes.** When `remember_audio_selections`/
+`remember_subtitle_selections` is set, `play_next`/`play_item` within the same series score the
+new session's tracks against the previous selection:
+
+- language and codec match: +3
+- title match: +2
+- forced/SDH flags match: +1
+
+If the best match differs from the server default, renegotiate *before* attaching media.
+
+### 7.5 Error fallback ladder
+
+Each step renegotiates with `reason: error_fallback` at the current position:
+
+1. DirectPlay fails (`MEDIA_ERR_SRC_NOT_SUPPORTED`/`DECODE`, or no `canplay` within 15 s):
+   retry with `enable_direct_play: false`.
+2. DirectStream fails: retry with `enable_direct_stream: false`.
+3. The HLS transcode fails with a codec/decode error (hls.js `bufferAddCodecError`,
+   `manifestIncompatibleCodecsError`, or `MEDIA_ERR_DECODE` after `recoverMediaError()` and
+   `swapAudioCodec()`): retry with `allow_video_stream_copy: false` and
+   `allow_audio_stream_copy: false`.
+4. Otherwise, set `status = Error` with a plain-language `PlayerError`; `recoverable` is true for
+   network errors.
+
+hls.js network errors: call `startLoad()` with backoff (1 s, 2 s, 4 s), then move to step 4.
+
+Buffering: if `Buffering` lasts more than 20 s on HLS, nudge with `recoverMediaError()`. If it
+lasts more than 45 s, raise a recoverable error.
+
+### 7.6 Subtitles (`subtitles.rs`)
+
+- **Text:**
+  - Fetch `events_url` (`{"TrackEvents":[{"Id","Text","StartPositionTicks","EndPositionTicks"}]}`)
+    once per track and cache it per handle and index.
+  - Normalise the text: `\N`/`\n` become newlines; ASS `{…}` override blocks and HTML-like tags
+    are stripped.
+  - Drive `active_cues`/`secondary_cues` from `requestAnimationFrame`, throttled to about
+    10 Hz, at `position - subtitle_offset_secs`.
+- **ASS:** jassub with `canvas: ass_canvas`. Options:
+  - `subUrl: source_url`, `fonts: session.fonts` plus the bundled `default.woff2`
+  - `workerUrl`/`wasmUrl`/`modernWasmUrl` under `/player/vendor/jassub-2.5.38/`
+  - `timeOffset`: the subtitle offset
+
+  The engine sizes and positions the canvas over the video's content box using CSSOM
+  (`style.setProperty`) and calls `resize()` when the video size changes.
+- **Bitmap:** libbitsub `PgsRenderer`/`VobSubRenderer` with `bitmap_canvas`, `source_url`, and
+  the time offset. If it fails to initialise, renegotiate with burn-in.
+- **Burn-in:** renegotiate with `subtitle_stream_index` and `burn_in_subtitles: true`. Selecting
+  another track, or Off, while burned in renegotiates without burn-in.
+- **iOS:** native fullscreen hides DOM overlays. For a text track, add
+  `<track kind="subtitles" src=vtt_url>` to the video and enable it only while
+  `webkitDisplayingFullscreen`.
+- **Secondary subtitle:** text renderer only, and never the same index as the primary.
+
+### 7.7 Quality
+
+- **Auto** uses a bitrate test once per page load, cached in `sessionStorage` for 30 min:
+  1. Fetch `bitrate_test(512 KiB)`.
+  2. If that took under 1 s, fetch 2 MiB, then up to 10 MiB.
+  3. Use the measured bits/s × 0.8 as `max_streaming_bitrate`, clamped to 420 kbps–120 Mbps.
+- **`MaxBitrate(n)`** uses `n` directly.
+- A quality change renegotiates with `reason: quality_change`.
+
+### 7.8 Platform integrations
+
+- **Media Session** (bridge):
+  - metadata: title, series or year, season, and artwork from `image_url`;
+  - action handlers: play, pause, seekbackward/forward (skip lengths), seekto, previoustrack,
+    nexttrack, stop;
+  - `setPositionState` on every timeline change, throttled to 1 Hz.
+- **Wake lock:** `navigator.wakeLock.request('screen')` while playing. Release it on pause or
+  close, and re-request it on `visibilitychange` back to visible.
+- **Fullscreen:**
+  - `root.requestFullscreen()`, or `video.webkitEnterFullscreen()` on iOS;
+  - `fullscreen` stays in sync from `fullscreenchange`/`webkitbeginfullscreen`/
+    `webkitendfullscreen`;
+  - lock landscape on mobile when supported.
+- **PiP:** `video.requestPictureInPicture()`; `pip` stays in sync from `enterpictureinpicture`/
+  `leavepictureinpicture`.
+- **AirPlay:** available when `WebKitPlaybackTargetAvailabilityEvent` fires;
+  `webkitShowPlaybackTargetPicker()`.
+
+### 7.9 Preferences (`prefs.rs`)
+
+- `PlayerLocalPrefs` lives in `localStorage["mchub_player_prefs_v1"]`. Parse failures fall back
+  to defaults.
+- Writes are debounced 300 ms.
+- Volume and mute are applied on attach.
+
+### 7.10 Preview backend
+
+`preview.rs` is kept as a **demo-only** backend. When `PublicConfig.demo_mode` is true and the
+requested id starts with `preview-`, every command routes to `preview::*`; otherwise they route
+to the real engine. It is the UI gallery for reviews and screenshots:
+
+| Id | Shows |
+| --- | --- |
+| `preview-ep-2` | Resume prompt |
+| `preview-movie` | Movie |
+| `preview-live` | Live TV |
+| `preview-error` | Error |
+
+### 7.11 In-player navigation
+
+`play_item` and channel zapping do the following, in order:
+
+1. stop the old handle;
+2. call `crate::AppContext::replace_path("/watch/{id}")`, which replaces history without
+   remounting the page;
+3. open the new item.
+
+`requested_item_id` is written synchronously, so `pages/watch.rs` doesn't reopen.
+
+---
+
+## 8. Player UI
+
+Files: `crates/mchub-web/src/player/ui/**`, `crates/mchub-web/src/pages/watch.rs`, the immersive
+route in `shell.rs`, `icons.rs`, and the **Native player** block in `styles/mchub.css`.
+
+**Layout.**
+
+- `/watch/*` is immersive (`Route::is_immersive`): it shows no sidebar, header, mobile nav,
+  announcement banners, or offline strip.
+- The player fills the dynamic viewport (`100dvh`) on a pure black stage in both themes.
+- OSD chrome uses AetherFlow v2 tokens over a scrim. The scrim is a translucent solid fill; no
+  gradients.
+- Safe-area insets are respected.
+
+**OSD.** It auto-hides after 3 s of inactivity while playing. It stays visible while paused, when
+a menu or panel is open, while seeking, or while focus is inside the controls. The cursor hides
+with it.
+
+- **Top bar:**
+  - Back: `history.back()` when the previous entry is in-app, otherwise `/`.
+  - Title, and a subtitle such as "Series · S1 · E2 · Title".
+  - Chat (watch-party panel).
+  - Report a problem.
+- **Centre:**
+  - Big play/pause (tap targets of at least 44 px).
+  - Buffering spinner.
+  - Seek feedback chips ("−10 s", "+30 s").
+  - The `switching` indicator.
+- **Bottom:**
+  - Seek bar:
+    - buffered ranges, chapter ticks, and segment bands;
+    - a hover/scrub tooltip with the trickplay thumbnail (sprite cropped by CSSOM
+      `background-position`), the time, and the chapter name;
+    - keyboard operable with `role="slider"` and `aria-valuetext`.
+  - Times: elapsed, plus remaining or total (click toggles).
+  - Controls row: play/pause, skip back/forward (labelled with the seconds), previous/next,
+    volume (button plus slider; the slider is hidden on touch), and live badge/programme
+    progress for live.
+  - Right side: subtitles (CC), audio, settings, episodes/channels panel, chapters panel, PiP,
+    AirPlay (only when available), fullscreen.
+- **Settings menu:**
+  - Quality (Auto and the presets, the current bitrate on the Auto row).
+  - Speed (`PLAYER_PLAYBACK_RATES`).
+  - Aspect.
+  - Subtitle appearance: size, colour, background, outline, position, font. Rendered with
+    `-webkit-text-stroke` + `paint-order`, never `text-shadow`.
+  - Subtitle offset (±0.1 s steps, reset).
+  - Secondary subtitle.
+  - Version (when there are two or more).
+  - Skip segment behaviour per type.
+  - Autoplay next episode.
+  - Playback info (stats panel).
+  - Keyboard shortcuts.
+- **Overlays:**
+  - **Resume prompt** (`AwaitingStart`): backdrop, title, "Resume from 12:14" (primary,
+    focused) and "Start over". The autoplay-blocked variant shows one big Play.
+  - **Skip button:** "Skip intro" / "Skip recap" / "Skip credits" / "Skip preview" /
+    "Skip ad", bottom-right, focusable, `Enter` activates.
+  - **Up Next card:** thumbnail, "Up next · S1 E3", title, countdown, "Play now" and "Cancel".
+    With autoplay off it shows no countdown.
+  - **End card** (no next item): "Watch again" and "Back".
+  - **Error panel:** title, detail, Try again (if recoverable), Report a problem, Back.
+  - **Stats panel** (top-left, monospace values):
+    - engine and play method;
+    - container and video/audio codecs;
+    - resolution and decoded size;
+    - bitrate;
+    - transcode reasons, humanized with `api::humanize_transcode_reason`;
+    - hardware acceleration and transcode progress;
+    - dropped/total frames, buffer ahead, and bandwidth estimate.
+- **Panels** (side sheet on desktop, bottom sheet on mobile):
+  - Episodes, grouped by season, with progress bars; the current episode is highlighted.
+  - Chapters, with thumbnails when available.
+  - Channels, for live TV.
+  - Chat (`player::integrations::WatchPartyPanel`).
+- **Text cue overlay:**
+  - Rendered from `active_cues` (primary) and `secondary_cues` (above the primary).
+  - Positioned bottom, raised, or top. It rises above the OSD when the OSD is visible.
+  - `white-space: pre-line`, text nodes only.
+- **Keyboard** (ignored while typing in inputs):
+
+  | Key | Action |
+  | --- | --- |
+  | `Space`/`K` | Play/pause |
+  | `J`/`←` | Back by the skip-back length |
+  | `L`/`→` | Forward by the skip-forward length |
+  | `↑`/`↓` | Volume ±5 % |
+  | `M` | Mute |
+  | `F` | Fullscreen |
+  | `C` | Cycle subtitles |
+  | `A` | Cycle audio |
+  | `P` | PiP |
+  | `N` / `Shift+P` | Next / previous |
+  | `S` | Skip segment |
+  | `0`–`9` | Seek to 0–90 % |
+  | `Home`/`End` | Start / end |
+  | `,`/`.` | Frame step while paused |
+  | `<`/`>` | Speed down/up |
+  | `I` | Stats |
+  | `?` | Shortcuts help |
+  | `Esc` | Close menu, then exit fullscreen |
+
+- **Touch:**
+  - Single tap toggles the OSD.
+  - Double tap on the left or right third seeks back or forward, with ripple feedback.
+  - On mobile, controls show icons only and use bottom sheets.
+- **Accessibility:**
+  - Every control has an `aria-label`. Menus use `role="menu"`/`menuitemradio` with
+    `aria-checked`.
+  - An `aria-live="polite"` region announces track, speed, and quality changes.
+  - Focus is trapped in open menus and panels.
+  - `prefers-reduced-motion` turns off transitions.
+- **AetherFlow contract** (`crates/mchub-web/tests/design_contract.rs`):
+  - no gradients, `backdrop-filter`, `text-shadow`, or `drop-shadow`;
+  - `box-shadow` only `none` or `var(--af-v2-shadow-popover)`;
+  - radii only from the allowed set;
+  - `font-weight` at most 600 and `font-size` at least 12 px;
+  - no inline `style="…"` (single-property `style:prop=` is fine);
+  - any new token must exist in both `:root` and `html[data-theme="light"]`.
+
+---
+
+## 9. Integrations
+
+Files:
+
+- `crates/mchub-web/src/player/integrations.rs`
+- Watch entry points in `pages/home.rs` (and any other "Open in Jellyfin" call sites)
+- `pages/issues.rs` (draft consumption)
+- `AppContext` helpers in `lib.rs`
+- the **Player integrations** CSS block
+
+The server-side snapshot work is in `crates/mchub-server/src/issues.rs` and
+`crates/mchub-server/src/player/` (B-SERVER).
+
+- **Watch entry points:**
+  - **Card and continue-watching actions:** Home cards, the Continue Watching row, search
+    results, and Upcoming entries that are already available navigate in-app to
+    `/watch/{id}`. "Open in Jellyfin" moves to a secondary action.
+  - **Live channel cards:** open `/watch/{channel_id}`.
+  - **Demo mode:** demo items play the embedded demo media.
+- **Watch party (`WatchPartyPanel`):**
+  - Shows the title's default chat channel (`MediaKind::default_channel()`) in a compact live
+    view: the last 50 messages, updated in real time through the existing WebSocket events.
+    Messages whose `media_ref.item_id` matches the item, or its series, are highlighted.
+  - The composer posts with `media_ref` attached and an optional "at 12:34" timestamp chip.
+    Timestamps in messages for the current item are links that seek (`/watch/{id}?t=…`
+    semantics).
+  - It uses the existing chat API endpoints and payload types (`chat.rs`/`discuss.rs`); it
+    doesn't fork them.
+- **Report a problem (`report_problem`):**
+  1. Pause playback.
+  2. Set `AppContext.issue_draft`:
+     - `media_kind`, `media_item_id`, `media_title`;
+     - `media_detail`, for example "S01E02 · at 12:34".
+  3. Navigate to `/issues?new=1`.
+
+  The server makes `/api/hub/issues/playback-context` prefer the user's most recent native
+  player handle, whether live or stopped within the last 10 minutes, over Jellyfin session
+  scraping. It builds the `PlaybackSnapshot` from the handle:
+  - client "McHub Web" and the browser family;
+  - play method and transcode reasons;
+  - codecs, container, and bitrate;
+  - subtitle codec;
+  - position.
+
+  The suggestion then describes exactly what the player was doing.
+- **Chat about this** (top bar → Chat) opens the panel in place; playback continues.
+
+---
+
+## 10. Demo mode
+
+With `MCHUB_DEMO_MODE=true`, the player endpoints serve embedded, synthetic, MIT-licensed assets
+from `crates/mchub-server/assets/demo-player/`. They are generated by
+`~/.cache/mchub-jellyfin/scripts/gen_demo_assets.py` and their provenance is recorded in that
+directory's `README.md`. The assets are:
+
+- `demo.mp4`: 45 s, H.264 + AAC, `+faststart`, about 1.04 MB.
+- `demo-trickplay-320.jpg`: 5×5 tiles of 320×180, 2 s interval, 23 thumbnails.
+- `demo.en.tracks.json`.
+- `demo.en.vtt`.
+- `demo.styled.ass`.
+
+Behaviour:
+
+- Every demo catalog item (movies and episodes) plays this file as `direct_play` `Progressive`
+  with Range support.
+- Every item gets:
+  - chapters (Cold Open, Intro, Feature Preview, Outro);
+  - segments (Intro 3–12 s, Outro 38–45 s);
+  - trickplay;
+  - one audio track;
+  - subtitle tracks: English (text) and Styled (ASS).
+- Demo episodes form a queue (previous/next/episodes) within their demo series.
+- Demo live channels play the same file with `is_live: true` and `can_seek: false`.
+- Events, stats, and stop are accepted and no-op.
+
+---
+
+## 11. Vendored libraries and licensing
+
+The repository is MIT. jellyfin-web and Jellyfin server are GPL-2.0; use them as behavioural
+references only and copy no code from them. Vendored files live under
+`public/player/vendor/<name>-<version>/` and are produced by `scripts/vendor_player_libs.sh`.
+The script:
+
+- downloads the pinned npm tarballs;
+- verifies the npm `integrity` sha512;
+- bundles the ESM entry points with esbuild (portable Node in `~/.cache`; Node is never needed at
+  build or runtime);
+- writes `public/player/vendor/THIRD_PARTY_NOTICES.md`.
+
+| Library | Version | License | Files |
+| --- | --- | --- | --- |
+| hls.js | 1.7.5 | Apache-2.0 | `hls.min.mjs`, `hls.worker.js`, `LICENSE` |
+| jassub | 2.5.38 | MIT + LGPL-2.1+ (libass) + FTL/GPL (FreeType) | `jassub.mjs` (bundled), `jassub-worker.js`, `jassub-worker.wasm`, `jassub-worker-modern.wasm`, `default.woff2`, license texts, source link |
+| libbitsub | 1.13.3 | MIT | `libbitsub.mjs` (bundled), `*.wasm`, `LICENSE` |
+
+The libraries are loaded lazily by `crates/mchub-web/js/player-bridge.js` (a wasm-bindgen module
+snippet) through `import()`. hls.js is loaded only for HLS streams, jassub only when an ASS track
+is selected, and libbitsub only for bitmap tracks.
+
+---
+
+## 12. Verification
+
+- **Rust:**
+  - `cargo fmt --all -- --check`
+  - `cargo clippy --all-targets -- -D warnings`
+  - `cargo clippy -p mchub-web --target wasm32-unknown-unknown -- -D warnings`
+  - `cargo test --locked`, which includes `design_contract`
+  - `trunk build --release`
+- **Server tests:**
+  - A mock Jellyfin (axum on an ephemeral port) serving the **redacted** fixtures.
+  - Profile builder unit tests.
+  - Playlist rewrite tests:
+    - token stripping;
+    - `#EXT-X-IMAGE-STREAM-INF` dropped;
+    - absolute URI, `..`, or `METHOD=AES-128` rejected;
+    - live bare paths accepted.
+  - Allowlist tests, Range passthrough tests (206/416/HEAD), handle ownership tests (foreign
+    session → 404), CSRF tests, the reaper test, and route/path-builder parity tests.
+- **End to end** (Playwright with Chrome for Testing, McHub against the real Jellyfin 12.4):
+  - DirectPlay start, seek, resume persistence.
+  - MKV → HLS.
+  - HEVC → transcode.
+  - Audio switch (renegotiation).
+  - SRT, ASS (jassub canvas non-empty), PGS (libbitsub or burn-in).
+  - Next episode autoplay and Up Next.
+  - Chapter-based skip intro.
+  - Live TV start, zap, and stop (LiveStreams closed).
+  - Expired-handle reconnect.
+  - `pagehide` stop.
+  - Report-a-problem snapshot.
+  - Demo mode playback.
+  - Screenshot pack of every UI state in dark and light themes, at desktop and mobile sizes.
+
+---
+
+## 13. Parity matrix
+
+| jellyfin-web feature | McHub | Notes |
+| --- | --- | --- |
+| DirectPlay / DirectStream / Transcode negotiation | ✅ | Server-built DeviceProfile from a real probe |
+| hls.js + native HLS | ✅ | Native only on WebKit |
+| Resume prompt / start position | ✅ | |
+| Chapters, chapter images | ✅ | |
+| Trickplay thumbnails | ✅ | |
+| Media segments (skip intro/outro/…) with Ask/Skip/Ignore | ✅ | Plus chapter-name fallback |
+| Up Next + autoplay, remember tracks | ✅ | |
+| Audio track switch (in place / renegotiate) | ✅ | `IsSecondaryAudio` profile |
+| Text subs with appearance settings | ✅ | Overlay; no `text-shadow` (stroke instead) |
+| ASS/SSA (libass) with attachments | ✅ | jassub instead of libass-wasm |
+| PGS / VobSub | ✅ | libbitsub, burn-in fallback |
+| Secondary subtitle, subtitle offset | ✅ | |
+| Quality / bitrate test / max bitrate | ✅ | Test measures client ↔ McHub |
+| Versions (media sources) | ✅ | |
+| Speed, aspect ratio, fullscreen, PiP, AirPlay | ✅ | |
+| Media Session, wake lock | ✅ | |
+| Keyboard shortcuts, touch double-tap seek | ✅ | |
+| Playback info / stats | ✅ | |
+| Live TV: programme info, channel zapping, guide | ✅ | No DVR seek |
+| Session reporting (Playing/Progress/Ping/Stopped) | ✅ | |
+| SyncPlay, cast/remote control, music/books players, downloads | ❌ | Out of scope ([§1](#1-scope)) |
+
+---
+
+## 14. File ownership
+
+Parallel builders work in separate worktrees from the skeleton commit. Stay inside your own
+files. If you need something from another area, write it in your final report rather than
+editing outside your scope.
+
+| Builder | Owns |
+| --- | --- |
+| **B-SERVER** | `crates/mchub-server/**` (new `src/player/` module; `state.rs`, `lib.rs` CSP/static/cache, `error.rs` `Coded`, `media.rs` image `kind`, `issues.rs` playback-context preference); `crates/mchub-server/assets/demo-player/**`; `crates/mchub-server/tests/**`; server dependency changes in `crates/mchub-server/Cargo.toml`; this doc §3–§6 and §10; `ARCHITECTURE.md` §1 (API contract) and §2 (backend module map) |
+| **B-ENGINE** | `crates/mchub-web/src/player/{mod.rs, controller.rs, engine.rs, session.rs, capabilities.rs, bridge.rs, subtitles.rs, prefs.rs, media_session.rs, preview.rs}`; `crates/mchub-web/js/**`; `public/player/**`; `scripts/vendor_player_libs.sh`; web-sys features in the root `Cargo.toml` (insert after `"MediaQueryList",`); this doc §7 and §11 |
+| **B-UI** | `crates/mchub-web/src/player/ui/**`; `crates/mchub-web/src/pages/watch.rs`; `crates/mchub-web/src/shell.rs` (immersive route); `crates/mchub-web/src/icons.rs`; the **Native player** block in `styles/mchub.css` (new tokens go in both themes); web-sys features in the root `Cargo.toml` (insert after `"HtmlIFrameElement",`); this doc §8; `ARCHITECTURE.md` §3 (frontend module map) and §4 (CSS vocabulary) |
+| **B-INT** | `crates/mchub-web/src/player/integrations.rs`; `crates/mchub-web/src/pages/home.rs`; `crates/mchub-web/src/pages/issues.rs`; `crates/mchub-web/src/lib.rs` (`AppContext` helpers only); the **Player integrations** block in `styles/mchub.css`; this doc §9 |
+
+The controller's public API (signals and command signatures) is frozen for the parallel phase:
+
+- B-ENGINE may add private engine state and new commands.
+- B-ENGINE must not rename or remove anything the UI uses.
+- B-UI and B-INT use only the public controller API.
