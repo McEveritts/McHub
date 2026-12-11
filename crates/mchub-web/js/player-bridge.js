@@ -651,6 +651,17 @@ export function clearIosTextTracks(video) {
 // ---------------------------------------------------------------------------
 
 export function sendStopBeacon(url, jsonBody) {
+  // Also hand the report to the controlling service worker (see public/sw.js): browsers without
+  // service-worker static routing can drop keepalive requests a controlled page sends while it
+  // unloads. A duplicate stop is a server-side no-op.
+  try {
+    const sw = navigator.serviceWorker && navigator.serviceWorker.controller;
+    if (sw) {
+      sw.postMessage({ type: "mchub-player-stop", url, body: jsonBody });
+    }
+  } catch {
+    /* ignore */
+  }
   try {
     if (navigator && typeof navigator.sendBeacon === "function") {
       const blob = new Blob([jsonBody], { type: "application/json" });
