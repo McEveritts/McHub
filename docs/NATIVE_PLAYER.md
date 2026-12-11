@@ -718,6 +718,16 @@ Rules:
   - fatal errors, with `failed: true`;
   - `pagehide`, through `navigator.sendBeacon` (`Blob` with `application/json`). If
     `sendBeacon` returns false, fall back to `fetch(…, {keepalive:true})`.
+- **Service worker and unload:** Chrome drops keepalive requests that a page controlled by
+  `public/sw.js` sends while it unloads, because they pass through the worker's fetch event.
+  Two measures cover this:
+  - The worker registers a Static Routing API rule (`/api/*` → network, Chromium 123+), so API
+    traffic never reaches its fetch handler.
+  - The bridge also posts the stop payload to the controlling worker (`mchub-player-stop`). The
+    worker relays it under `waitUntil`, accepting only same-origin
+    `/api/hub/media/{id}/playback/{handle}/events` URLs with bodies up to 4 KiB.
+
+  A duplicate stop is a no-op on the server.
 - **Position:** always the media timeline: `video.currentTime + transcoding_offset`, in ticks.
 - **Expired handles:** on 404 `handle_expired` from events or media requests, renegotiate once
   with `reason: Reconnect`, `start_position_ticks = current position`, and the same tracks and
@@ -1175,19 +1185,28 @@ is selected, and libbitsub only for bitmap tracks.
     - live bare paths accepted.
   - Allowlist tests, Range passthrough tests (206/416/HEAD), handle ownership tests (foreign
     session → 404), CSRF tests, the reaper test, and route/path-builder parity tests.
-- **End to end** (Playwright with Chrome for Testing, McHub against the real Jellyfin 12.4):
-  - DirectPlay start, seek, resume persistence.
-  - MKV → HLS.
-  - HEVC → transcode.
-  - Audio switch (renegotiation).
-  - SRT, ASS (jassub canvas non-empty), PGS (libbitsub or burn-in).
-  - Next episode autoplay and Up Next.
-  - Chapter-based skip intro.
-  - Live TV start, zap, and stop (LiveStreams closed).
-  - Expired-handle reconnect.
-  - `pagehide` stop.
-  - Report-a-problem snapshot.
-  - Demo mode playback.
+- **End to end** (Playwright with Chrome for Testing, McHub against the real Jellyfin 12.4).
+  Each scenario checks Jellyfin's `/Sessions` for the play method, pause state and `Stopped`.
+  It fails on any of these:
+  - a cross-origin request from the page;
+  - a token in a request URL or in a player API or playlist body;
+  - a CSP violation.
+
+  The scenarios:
+  - DirectPlay start, seek, and pause, mirrored in Jellyfin's `PlayState`.
+  - Resume persistence, and the resume prompt on reopen.
+  - HEVC 10-bit → transcode over HLS (hls.js).
+  - Multi-track item: text subtitles, and an audio switch that renegotiates.
+  - ASS through jassub with attached fonts, and PGS through libbitsub. Each is checked by
+    diffing a paused frame with the track on and off.
+  - Chapter-name skip intro: the `Intro` chapter becomes a segment and `S` skips to its end.
+  - Next-episode autoplay, and series → next-up resolution.
+  - Live TV start, zap, and stop (live streams released).
+  - Expired-handle reconnect: the handle is retired behind the player's back, the player
+    renegotiates once, and playback continues.
+  - `pagehide` stop with the service worker in control.
+  - Report-a-problem draft.
+  - Demo mode playback from Home, through the resume prompt.
   - Screenshot pack of every UI state in dark and light themes, at desktop and mobile sizes.
 
 ---

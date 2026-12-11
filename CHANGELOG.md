@@ -4,6 +4,42 @@ All notable changes to **McHub** are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Native player (`/watch/{id}`)**: Movies, episodes and Live TV now play in McHub's own Leptos player instead of the embedded Jellyfin web client. The player is built on `<video>` with vendored, lazily loaded [hls.js](https://github.com/video-dev/hls.js) 1.7.5, [jassub](https://github.com/ThaUnknown/jassub) 2.5.38 (ASS/SSA) and [libbitsub](https://github.com/altqx/libbitsub) 1.13.3 (PGS/VobSub). All of them are served from `/player/vendor/` under the existing strict CSP, and `scripts/vendor_player_libs.sh` rebuilds them reproducibly.
+- **Playback API**:
+  - New `/api/hub/media/{item_id}/player`, `…/playback` and `…/playback/{handle}/…` endpoints wrap Jellyfin `PlaybackInfo`. The `DeviceProfile` is built on the server from a probe of the browser's codec support.
+  - Playback runs behind opaque 128-bit handles bound to the session, user and item.
+  - Direct streams (Range-aware) and HLS go through token-free proxies. Playlists are allowlisted and rewritten.
+  - Subtitles, font attachments, trickplay and chapter images are proxied too.
+  - Playback is reported to Jellyfin's `/Sessions/Playing` as start, progress, ping and stopped. The stop is also reported on `pagehide`, and idle handles are reaped after 5 minutes with their Live TV streams released.
+  - The Jellyfin token never reaches the browser.
+- **Player features**:
+  - resume prompt
+  - audio tracks
+  - text, ASS (with attached fonts) and bitmap subtitles, plus a secondary subtitle with appearance and offset settings
+  - quality and bitrate cap
+  - media versions
+  - playback speed and aspect ratio
+  - chapters with trickplay thumbnails
+  - media segments with skip intro/credits, falling back to chapter names
+  - Up Next with autoplay
+  - episode, chapter and channel panels, with Live TV channel zapping
+  - picture-in-picture, fullscreen and AirPlay
+  - Media Session controls
+  - playback info
+  - full keyboard shortcuts (`?`) and touch double-tap seek
+  - an immersive watch layout in dark and light themes
+- **Player integrations**:
+  - Home **Watch** buttons open the native player, with **Open in Jellyfin** kept as a secondary action.
+  - The player has a watch-party chat panel with `[m:ss]` seek chips.
+  - **Report a problem** pauses playback and pre-fills an issue with the playback context.
+- **Demo mode playback**: Demo items play an embedded sample clip, and `preview-*` ids drive every player state without a Jellyfin server.
+- **Docs**: [`docs/NATIVE_PLAYER.md`](docs/NATIVE_PLAYER.md) covers the architecture, security model, API, Jellyfin 12.4 behaviour, UI, integrations, licensing and the parity matrix.
+
+### Changed
+- **Session teardown stops playback**: Logout, session revocation (single and "sign out other sessions"), suspensions and McHub data deletion now stop the affected native-player sessions in Jellyfin (reporting `Stopped` and releasing Live TV streams) before the Jellyfin logout.
+- **Service worker**: `sw.js` routes same-origin `/api/*` traffic straight to the network with the Service Worker Static Routing API (Chromium 123+). It also relays the player's unload-time stop report, so closing a tab no longer leaves the Jellyfin session "playing".
+
 ## [0.1.7] - 2026-12-11
 
 ### Changed
