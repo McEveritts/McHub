@@ -1,0 +1,42 @@
+{
+  "Items": [
+    {
+      "Name": "Test Show - S01E01 - Pilot",
+      "ServerId": "58f25d72329e49989053e78aaaccf7b2",
+      "Id": "e1faba91c481fd6a58784288432eaa34",
+      "Container": "mkv",
+      "ChannelId": null,
+      "RunTimeTicks": 750210000,
+      "IndexNumber": 1,
+      "ParentIndexNumber": 1,
+      "IsFolder": false,
+      "Type": "Episode",
+      "UserData": {
+        "PlaybackPositionTicks": 0,
+        "PlayCount": 0,
+        "IsFavorite": false,
+        "Played": false,
+        "Key": "d30b4995-7ead-3acd-7aaf-b38c6764cec9001001",
+        "ItemId": "e1faba91c481fd6a58784288432eaa34"
+      },
+      "SeriesName": "Test Show",
+      "SeriesId": "d30b49957ead3acd7aafb38c6764cec9",
+      "SeasonId": "d11ab68814169f404fe456cce76f18c3",
+      "SeasonName": "Season 1",
+      "VideoType": "VideoFile",
+      "ImageTags": {
+        "Primary": "2e3e3adb2183c0ec83b76bff9f6534dd"
+      },
+      "BackdropImageTags": [],
+      "ImageBlurHashes": {
+        "Primary": {
+          "2e3e3adb2183c0ec83b76bff9f6534dd": "W97LcXj?9mRQM{x^~jjYD@a$Rnoc%Lj[RQaeWBaxD]f6%Ja{oIR-"
+        }
+      },
+      "LocationType": "FileSystem",
+      "MediaType": "Video"
+    }
+  ],
+  "TotalRecordCount": 1,
+  "StartIndex": 0
+}

@@ -463,6 +463,7 @@ pub async fn create_ban(
         state.session_last_seen_throttle.invalidate(&row.token_hash);
     }
     state.chat.disconnect_user_sessions(&ban.user.id);
+    crate::player::stop_user_handles(&state, &ban.user.id).await;
 
     for row in removed_sessions {
         if let Ok(jf_token) = state.crypto.decrypt_str(&row.jf_token_enc) {

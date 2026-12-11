@@ -25,22 +25,20 @@ pub enum ApiError {
     PayloadTooLarge(String),
     #[error("{0}")]
     Internal(String),
+    #[error("{message}")]
+    Coded {
+        status: StatusCode,
+        code: &'static str,
+        message: String,
+    },
 }
 
 impl ApiError {
-    pub fn with_code(status: StatusCode, _code: &'static str, msg: impl Into<String>) -> Self {
-        let msg = msg.into();
-        match status {
-            StatusCode::BAD_REQUEST => Self::BadRequest(msg),
-            StatusCode::UNAUTHORIZED => Self::Unauthorized(msg),
-            StatusCode::FORBIDDEN => Self::Forbidden(msg),
-            StatusCode::NOT_FOUND => Self::NotFound(msg),
-            StatusCode::CONFLICT => Self::Conflict(msg),
-            StatusCode::TOO_MANY_REQUESTS => Self::TooManyRequests(msg),
-            StatusCode::BAD_GATEWAY => Self::BadGateway(msg),
-            StatusCode::SERVICE_UNAVAILABLE => Self::ServiceUnavailable(msg),
-            StatusCode::PAYLOAD_TOO_LARGE => Self::PayloadTooLarge(msg),
-            _ => Self::Internal(msg),
+    pub fn with_code(status: StatusCode, code: &'static str, msg: impl Into<String>) -> Self {
+        Self::Coded {
+            status,
+            code,
+            message: msg.into(),
         }
     }
 
@@ -56,6 +54,7 @@ impl ApiError {
             Self::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::Coded { status, .. } => *status,
         }
     }
 
@@ -71,6 +70,7 @@ impl ApiError {
             Self::ServiceUnavailable(_) => "service_unavailable",
             Self::PayloadTooLarge(_) => "payload_too_large",
             Self::Internal(_) => "internal_error",
+            Self::Coded { code, .. } => code,
         }
     }
 }

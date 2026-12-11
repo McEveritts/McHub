@@ -184,7 +184,10 @@ live in `mchub_models::player_paths`; the server's route tests must assert they 
 | GET | `/media/image/{item_id}?kind=` | Existing proxy; adds `kind=primary\|backdrop\|thumb\|logo` |
 
 `{item_id}` must pass `is_safe_media_id`. Jellyfin item ids are 32 hex characters; demo ids are
-`demo-…`. `{handle}` must be 32 lowercase hex characters.
+`demo-…`. `{handle}` must be 32 lowercase hex characters. Because Axum 0.8 (`matchit 0.8`) requires
+bare whole-segment parameters, the `stream.{ext}` and `{index}.jpg` routes bind `{file}` and enforce
+the literal `stream.` prefix and `.jpg` suffix in the handlers while keeping the exact wire URLs
+from `player_paths`.
 
 **Error codes.** Responses use the existing `ApiErrorResponse { error, code }` shape. Add a
 `Coded` variant to `ApiError`, or an equivalent, so the player gets these specific codes:
@@ -258,13 +261,18 @@ Builds `PlayerItemResponse` from Jellyfin 12.4 endpoints (no `/Users/{id}/Items`
 2. Build the DeviceProfile from `capabilities` ([§6](#6-deviceprofile-construction)).
 3. `POST /Items/{id}/PlaybackInfo` with a JSON `PlaybackInfoDto` body (12.x deprecates the query
    parameters):
-   - `UserId`, `StartTimeTicks`, `MediaSourceId`, `AudioStreamIndex`, `SubtitleStreamIndex`
+   - `UserId`, `StartTimeTicks`, `MediaSourceId` (for non-live items, defaulted to the primary media
+     source id whenever `AudioStreamIndex` or `SubtitleStreamIndex` is provided, because Jellyfin
+     12.4 ignores explicit track indices in `PlaybackInfoDto` without `MediaSourceId`),
+     `AudioStreamIndex`, `SubtitleStreamIndex`
    - `MaxStreamingBitrate` (request value, default 120 Mbps), `MaxAudioChannels`, `DeviceProfile`
    - `EnableDirectPlay`, `EnableDirectStream`, `AllowVideoStreamCopy`, `AllowAudioStreamCopy`:
      request values, each defaulting to true.
    - `EnableTranscoding: true`
    - `AutoOpenLiveStream`: true for `TvChannel`.
-   - `AlwaysBurnInSubtitleWhenTranscoding`: `burn_in_subtitles`.
+   - `AlwaysBurnInSubtitleWhenTranscoding`: `burn_in_subtitles` (when true and subtitles are not
+     disabled via `-1`, external `SubtitleProfiles` entries are also omitted so Jellyfin encodes
+     the selected subtitle even when the client supports external bitmap rendering).
 4. Map `ErrorCode` to the codes above. Pick the requested media source, else the first.
 5. Choose the play method:
 
@@ -442,7 +450,7 @@ Use a dedicated `media_http` reqwest client:
 ### 4.9 Static assets
 
 - The static fallback must serve the following MIME types:
-  - `.mjs`/`.js` → `text/javascript`
+  - `.mjs`/`.js` → `text/javascript` (`sw.js` retains `application/javascript; charset=utf-8`)
   - `.wasm` → `application/wasm`
   - `.woff2` → `font/woff2`
 - `/player/vendor/**` paths contain the library version, so serve them with

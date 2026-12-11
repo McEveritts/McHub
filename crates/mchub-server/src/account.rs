@@ -166,6 +166,7 @@ async fn delete_account_data(
         state.chat.disconnect_session(&user_id, &row.token_hash);
     }
     state.chat.disconnect_user_sessions(&user_id);
+    crate::player::stop_user_handles(&state, &user_id).await;
     state.media_home_cache.invalidate_user(&user_id);
 
     // Notify Jellyfin best-effort to release McHub's device tokens (Jellyfin account itself is untouched).

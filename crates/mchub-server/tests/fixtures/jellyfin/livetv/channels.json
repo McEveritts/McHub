@@ -1,0 +1,98 @@
+{
+  "Items": [
+    {
+      "Name": "McHub Test One",
+      "ServerId": "58f25d72329e49989053e78aaaccf7b2",
+      "Id": "d0b7f598db35a8b3d3202e62d7367412",
+      "ChannelId": null,
+      "Number": "101",
+      "ChannelNumber": "101",
+      "IsFolder": false,
+      "Type": "TvChannel",
+      "UserData": {
+        "PlaybackPositionTicks": 0,
+        "PlayCount": 0,
+        "IsFavorite": false,
+        "Played": false,
+        "Key": "d0b7f598-db35-a8b3-d320-2e62d7367412",
+        "ItemId": "d0b7f598db35a8b3d3202e62d7367412"
+      },
+      "ImageTags": {},
+      "BackdropImageTags": [],
+      "ImageBlurHashes": {},
+      "LocationType": "Remote",
+      "MediaType": "Video",
+      "ChannelType": "TV",
+      "CurrentProgram": {
+        "Name": "Transport Stream Tonight (16:00 UTC)",
+        "ServerId": "58f25d72329e49989053e78aaaccf7b2",
+        "Id": "c77409b389f96a4199f80c6e84e185f1",
+        "ChannelId": "d0b7f598db35a8b3d3202e62d7367412",
+        "RunTimeTicks": 18000000000,
+        "Type": "Program",
+        "UserData": {
+          "PlaybackPositionTicks": 0,
+          "PlayCount": 0,
+          "IsFavorite": false,
+          "Played": false,
+          "Key": "c77409b3-89f9-6a41-99f8-0c6e84e185f1",
+          "ItemId": "c77409b389f96a4199f80c6e84e185f1"
+        },
+        "ImageTags": {},
+        "BackdropImageTags": [],
+        "ImageBlurHashes": {},
+        "MediaType": "Unknown",
+        "EndDate": "2026-12-11T16:30:00.0000000Z",
+        "StartDate": "2026-12-11T16:00:00.0000000Z"
+      }
+    },
+    {
+      "Name": "McHub Test Two",
+      "ServerId": "58f25d72329e49989053e78aaaccf7b2",
+      "Id": "3bc409365c0b0dabb3809edbe1a5919a",
+      "ChannelId": null,
+      "Number": "102",
+      "ChannelNumber": "102",
+      "IsFolder": false,
+      "Type": "TvChannel",
+      "UserData": {
+        "PlaybackPositionTicks": 0,
+        "PlayCount": 0,
+        "IsFavorite": false,
+        "Played": false,
+        "Key": "3bc40936-5c0b-0dab-b380-9edbe1a5919a",
+        "ItemId": "3bc409365c0b0dabb3809edbe1a5919a"
+      },
+      "ImageTags": {},
+      "BackdropImageTags": [],
+      "ImageBlurHashes": {},
+      "LocationType": "Remote",
+      "MediaType": "Video",
+      "ChannelType": "TV",
+      "CurrentProgram": {
+        "Name": "Audio Tone Sessions (16:00 UTC)",
+        "ServerId": "58f25d72329e49989053e78aaaccf7b2",
+        "Id": "0df4f74c7291e02cdf7da45e487a8465",
+        "ChannelId": "3bc409365c0b0dabb3809edbe1a5919a",
+        "RunTimeTicks": 18000000000,
+        "Type": "Program",
+        "UserData": {
+          "PlaybackPositionTicks": 0,
+          "PlayCount": 0,
+          "IsFavorite": false,
+          "Played": false,
+          "Key": "0df4f74c-7291-e02c-df7d-a45e487a8465",
+          "ItemId": "0df4f74c7291e02cdf7da45e487a8465"
+        },
+        "ImageTags": {},
+        "BackdropImageTags": [],
+        "ImageBlurHashes": {},
+        "MediaType": "Unknown",
+        "EndDate": "2026-12-11T16:30:00.0000000Z",
+        "StartDate": "2026-12-11T16:00:00.0000000Z"
+      }
+    }
+  ],
+  "TotalRecordCount": 2,
+  "StartIndex": 0
+}

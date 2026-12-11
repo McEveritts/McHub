@@ -113,6 +113,7 @@ pub fn load_auth_user(state: &AppState, headers: &HeaderMap) -> ApiResult<AuthUs
         state.session_validation_cache.invalidate(&token_hash);
         state.session_last_seen_throttle.invalidate(&token_hash);
         state.chat.disconnect_user_sessions(&session.user.id);
+        let _ = state.player.drain_user(&session.user.id);
         return Err(ApiError::Forbidden(crate::moderation::format_ban_message(
             &ban,
         )));
@@ -130,6 +131,7 @@ pub fn load_auth_user(state: &AppState, headers: &HeaderMap) -> ApiResult<AuthUs
         Err(err) => {
             tracing::warn!(error = %err, "Failed to decrypt Jellyfin session token; revoking session");
             let _ = state.db.delete_session(&token_hash);
+            let _ = state.player.drain_session(&token_hash);
             return Err(ApiError::Unauthorized("Session invalid".into()));
         }
     };
@@ -555,11 +557,13 @@ async fn logout_handler(
         if let Ok(Some(session)) = state.db.get_session(&token_hash) {
             let _ = state.db.delete_session(&token_hash);
             state.chat.disconnect_session(&session.user.id, &token_hash);
+            crate::player::stop_session_handles(&state, &token_hash).await;
             if let Ok(jf_token) = state.crypto.decrypt_str(&session.jf_token_enc) {
                 crate::jellyfin::notify_logout(&state, &jf_token, &session.jf_device_id).await;
             }
         } else {
             let _ = state.db.delete_session(&token_hash);
+            crate::player::stop_session_handles(&state, &token_hash).await;
         }
     }
 
@@ -687,6 +691,7 @@ async fn revoke_session_handler(
     state
         .chat
         .disconnect_session(&auth.session.user.id, &target.token_hash);
+    crate::player::stop_session_handles(&state, &target.token_hash).await;
 
     if let Ok(jf_token) = state.crypto.decrypt_str(&target.jf_token_enc) {
         crate::jellyfin::notify_logout(&state, &jf_token, &target.jf_device_id).await;
@@ -742,6 +747,7 @@ async fn revoke_other_sessions_handler(
         state
             .chat
             .disconnect_session(&auth.session.user.id, &row.token_hash);
+        crate::player::stop_session_handles(&state, &row.token_hash).await;
     }
     state
         .chat

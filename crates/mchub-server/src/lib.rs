@@ -15,6 +15,7 @@ pub mod jellyfin;
 pub mod media;
 pub mod moderation;
 pub mod notifications;
+pub mod player;
 pub mod seerr;
 pub mod state;
 pub mod sync;
@@ -54,7 +55,7 @@ pub fn build_strict_csp(public_origin: Option<&str>) -> String {
         None => "'self'".to_string(),
     };
     format!(
-        "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; font-src 'self'; connect-src {connect_src}; frame-src 'self'; frame-ancestors 'none'; manifest-src 'self'; worker-src 'self'; base-uri 'self'; object-src 'none'; form-action 'self'"
+        "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; connect-src {connect_src}; frame-src 'self'; frame-ancestors 'none'; manifest-src 'self'; worker-src 'self'; base-uri 'self'; object-src 'none'; form-action 'self'"
     )
 }
 
@@ -109,7 +110,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     let strict_csp = HeaderValue::from_str(&build_strict_csp(state.config.public_origin.as_deref()))
         .unwrap_or_else(|_| {
             HeaderValue::from_static(
-                "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; frame-src 'self'; frame-ancestors 'none'; manifest-src 'self'; worker-src 'self'; base-uri 'self'; object-src 'none'; form-action 'self'",
+                "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; connect-src 'self'; frame-src 'self'; frame-ancestors 'none'; manifest-src 'self'; worker-src 'self'; base-uri 'self'; object-src 'none'; form-action 'self'",
             )
         });
 
@@ -359,6 +360,19 @@ async fn try_serve_contained_file(
     let is_html = ext.as_deref() == Some("html");
     let is_sw = file_name == "sw.js";
     let is_manifest = ext.as_deref() == Some("webmanifest");
+    let is_player_vendor = canonical_file
+        .strip_prefix(canonical_dist)
+        .ok()
+        .is_some_and(|rel| {
+            let mut comps = rel.components();
+            matches!(
+                (comps.next(), comps.next()),
+                (
+                    Some(std::path::Component::Normal(a)),
+                    Some(std::path::Component::Normal(b)),
+                ) if a == "player" && b == "vendor"
+            )
+        });
     let is_no_cache_asset = is_html
         || is_sw
         || is_manifest
@@ -367,7 +381,7 @@ async fn try_serve_contained_file(
 
     let cache_control = if is_no_cache_asset {
         "no-cache"
-    } else if is_trunk_hashed_asset(file_name) {
+    } else if is_player_vendor || is_trunk_hashed_asset(file_name) {
         "public, max-age=31536000, immutable"
     } else {
         "public, max-age=3600"
@@ -379,6 +393,12 @@ async fn try_serve_contained_file(
         "application/javascript; charset=utf-8".to_string()
     } else if is_manifest {
         "application/manifest+json; charset=utf-8".to_string()
+    } else if matches!(ext.as_deref(), Some("mjs" | "js")) {
+        "text/javascript".to_string()
+    } else if ext.as_deref() == Some("wasm") {
+        "application/wasm".to_string()
+    } else if ext.as_deref() == Some("woff2") {
+        "font/woff2".to_string()
     } else {
         mime.essence_str().to_string()
     };
