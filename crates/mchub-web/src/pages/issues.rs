@@ -871,9 +871,11 @@ pub fn IssuesPage() -> impl IntoView {
         push_issues_workspace_sync();
     };
 
-    // Hydrate synced detail or wizard draft on mount when no URL query overrides.
+    // Hydrate synced detail or wizard draft on mount when no URL query or incoming handoff overrides.
     if url_new {
-        hydrate_wizard_draft();
+        if ctx.issue_draft.with_untracked(Option::is_none) {
+            hydrate_wizard_draft();
+        }
     } else if url_detail_id.is_none() {
         if let Some(ws_detail_id) = initial_ws
             .issues_detail_id
@@ -884,19 +886,7 @@ pub fn IssuesPage() -> impl IntoView {
         }
     }
 
-    // Watch ctx.issue_draft from HomePage "Problem" buttons
-    Effect::new(move |_| {
-        if let Some(draft) = ctx.issue_draft.get() {
-            reset_report_form();
-            form_media_kind.set(draft.media_kind);
-            form_media_item_id.set(draft.media_item_id);
-            form_media_title.set(draft.media_title);
-            form_media_detail.set(draft.media_detail.unwrap_or_default());
-            open_report_drawer();
-            schedule_wizard_draft_push();
-            ctx.issue_draft.set(None);
-        }
-    });
+    let report_open_effect_ran = StoredValue::new(false);
 
     let load_playback_context = move || {
         let seq = playback_seq.get_untracked().wrapping_add(1);
@@ -944,6 +934,29 @@ pub fn IssuesPage() -> impl IntoView {
             }
         });
     };
+
+    // Consume ctx.issue_draft from HomePage "Help" actions and the native player's
+    // "Report a problem" flow while preserving the server playback-context fetch.
+    Effect::new(move |_| {
+        if let Some(draft) = ctx.issue_draft.get() {
+            let was_open = report_open.get_untracked();
+            let dup_item_id = draft.media_item_id.clone();
+            let dup_title = draft.media_title.clone();
+            let dup_kind = draft.media_kind;
+            reset_report_form();
+            form_media_kind.set(draft.media_kind);
+            form_media_item_id.set(draft.media_item_id);
+            form_media_title.set(draft.media_title);
+            form_media_detail.set(draft.media_detail.unwrap_or_default());
+            open_report_drawer();
+            if was_open && report_open_effect_ran.get_value() {
+                load_playback_context();
+            }
+            trigger_duplicate_check(dup_item_id, dup_title, dup_kind);
+            schedule_wizard_draft_push();
+            ctx.issue_draft.set(None);
+        }
+    });
 
     // Deep-link support (`/issues?id=<issue_id>` & `/issues?platform=<slug>`).
     Effect::new(move |_| {
@@ -1403,6 +1416,7 @@ pub fn IssuesPage() -> impl IntoView {
 
     // Move focus & query playback context when Report drawer opens.
     Effect::new(move |prev: Option<bool>| {
+        report_open_effect_ran.set_value(true);
         let open = report_open.get();
         if open && prev != Some(true) {
             load_playback_context();
@@ -2895,13 +2909,23 @@ pub fn IssuesPage() -> impl IntoView {
                                                             <button
                                                                 type="button"
                                                                 class=move || {
-                                                                    if form_media_kind.get() == kind {
+                                                                    let selected = form_media_kind.get();
+                                                                    let active = selected == kind
+                                                                        || (kind == MediaKind::Series
+                                                                            && selected == MediaKind::Episode);
+                                                                    if active {
                                                                         "af-v2-seg-btn af-v2-seg-btn--active"
                                                                     } else {
                                                                         "af-v2-seg-btn"
                                                                     }
                                                                 }
-                                                                aria-pressed=move || (form_media_kind.get() == kind).to_string()
+                                                                aria-pressed=move || {
+                                                                    let selected = form_media_kind.get();
+                                                                    (selected == kind
+                                                                        || (kind == MediaKind::Series
+                                                                            && selected == MediaKind::Episode))
+                                                                        .to_string()
+                                                                }
                                                                 on:click=move |_| {
                                                                     form_media_kind.set(kind);
                                                                     form_media_item_id.set(None);

@@ -1073,6 +1073,12 @@ impl AppContext {
         self.ws_out_seq.set(seq);
     }
 
+    pub fn open_watch(&self, item_id: &str) {
+        if mchub_models::is_safe_media_id(item_id) {
+            self.navigate(&format!("/watch/{item_id}"));
+        }
+    }
+
     pub fn open_discuss_with_media(&self, item: &MediaItem) {
         let channel = item.kind.default_channel().to_string();
         let subtitle = item

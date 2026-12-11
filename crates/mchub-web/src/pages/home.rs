@@ -133,53 +133,95 @@ fn draft_continuity_target(draft: &SyncedDraft) -> Option<(String, String)> {
     None
 }
 
+/// Whether a `MediaItem` can open inside McHub's native `/watch/{id}` player.
+fn is_playable_item(item: &MediaItem) -> bool {
+    mchub_models::is_safe_media_id(&item.id)
+        && matches!(
+            item.kind,
+            MediaKind::Movie | MediaKind::Series | MediaKind::Episode | MediaKind::LiveTv
+        )
+}
+
+/// Preserve native browser behavior for modified or non-primary clicks on SPA links.
+fn is_plain_primary_click(ev: &leptos::ev::MouseEvent) -> bool {
+    ev.button() == 0 && !ev.meta_key() && !ev.ctrl_key() && !ev.shift_key() && !ev.alt_key()
+}
+
 /// Clear, labeled card actions so every viewer immediately knows what each button does.
 #[component]
 fn CardActions(item: MediaItem, #[prop(optional)] show_watch: bool) -> impl IntoView {
     let ctx = crate::app();
+    let playable = is_playable_item(&item);
+    let watch_id = item.id.clone();
+    let watch_href = format!("/watch/{watch_id}");
     let jf_url = item.jellyfin_url.clone();
     let item_for_discuss = item.clone();
     let item_for_issue = item.clone();
     let title = item.title.clone();
     let watch_aria = format!("Watch {title}");
+    let jf_aria = format!("Open {title} in Jellyfin");
     let chat_aria = format!("Chat about {title}");
     let issue_aria = format!("Report a problem with {title}");
+    let fallback_jf_url = (!playable).then(|| jf_url.clone()).flatten();
+    let secondary_jf_url = playable.then_some(jf_url).flatten();
 
     view! {
         <div class="mh-media-actions">
-            {show_watch.then(|| match jf_url {
-                Some(url) => view! {
+            {show_watch.then(|| if playable {
+                let id_click = watch_id.clone();
+                view! {
                     <a
                         class="mh-card-action mh-card-action--label"
-                        href=url
-                        target="_blank"
-                        rel="noopener noreferrer"
+                        href=watch_href.clone()
                         aria-label=watch_aria.clone()
                         title="Watch now"
+                        on:click=move |ev| {
+                            if is_plain_primary_click(&ev) {
+                                ev.prevent_default();
+                                ctx.open_watch(&id_click);
+                            }
+                        }
                     >
                         <Icon name=IconName::Play class="af-icon--sm" />
                         <span>"Watch"</span>
                     </a>
                 }
-                .into_any(),
-                None => view! {
-                    <button
-                        type="button"
-                        class="mh-card-action mh-card-action--label"
-                        aria-label=watch_aria.clone()
-                        title="Watch now"
-                        on:click=move |_| {
-                            ctx.show_toast(
-                                "accent",
-                                "Demo mode — connect a media server to launch playback.",
-                            );
-                        }
-                    >
-                        <Icon name=IconName::Play class="af-icon--sm" />
-                        <span>"Watch"</span>
-                    </button>
+                .into_any()
+            } else {
+                match fallback_jf_url {
+                    Some(url) => view! {
+                        <a
+                            class="mh-card-action mh-card-action--label"
+                            href=url
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            aria-label=watch_aria.clone()
+                            title="Watch now"
+                        >
+                            <Icon name=IconName::Play class="af-icon--sm" />
+                            <span>"Watch"</span>
+                        </a>
+                    }
+                    .into_any(),
+                    None => view! {
+                        <button
+                            type="button"
+                            class="mh-card-action mh-card-action--label"
+                            aria-label=watch_aria.clone()
+                            title="Watch now"
+                            on:click=move |_| {
+                                ctx.show_toast(
+                                    "accent",
+                                    "Demo mode — connect a media server to launch playback.",
+                                );
+                            }
+                        >
+                            <Icon name=IconName::Play class="af-icon--sm" />
+                            <span>"Watch"</span>
+                        </button>
+                    }
+                    .into_any(),
                 }
-                .into_any(),
             })}
             <button
                 type="button"
@@ -201,6 +243,18 @@ fn CardActions(item: MediaItem, #[prop(optional)] show_watch: bool) -> impl Into
                 <Icon name=IconName::TriangleAlert class="af-icon--sm" />
                 <span>"Help"</span>
             </button>
+            {secondary_jf_url.map(|url| view! {
+                <a
+                    class="mh-card-action mh-card-action--ext"
+                    href=url
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    aria-label=jf_aria
+                    title="Open in Jellyfin"
+                >
+                    <Icon name=IconName::ExternalLink class="af-icon--sm" />
+                </a>
+            })}
         </div>
     }
 }
@@ -214,6 +268,9 @@ fn MediaCard(item: MediaItem, #[prop(optional)] wide: bool) -> impl IntoView {
     let title = item.title.clone();
     let title_attr = title.clone();
     let watch_aria = format!("Watch {title}");
+    let playable = is_playable_item(&item);
+    let watch_id = item.id.clone();
+    let watch_href = format!("/watch/{watch_id}");
     let jf_url = item.jellyfin_url.clone();
 
     let play_cls = if wide {
@@ -272,35 +329,54 @@ fn MediaCard(item: MediaItem, #[prop(optional)] wide: bool) -> impl IntoView {
 
     view! {
         <article class=card_cls>
-            {match jf_url {
-                Some(url) => view! {
+            {if playable {
+                view! {
                     <a
                         class="mh-media-launch"
-                        href=url
-                        target="_blank"
-                        rel="noopener noreferrer"
+                        href=watch_href
                         aria-label=watch_aria
+                        on:click=move |ev| {
+                            if is_plain_primary_click(&ev) {
+                                ev.prevent_default();
+                                ctx.open_watch(&watch_id);
+                            }
+                        }
                     >
                         {launch_inner}
                     </a>
                 }
-                .into_any(),
-                None => view! {
-                    <button
-                        type="button"
-                        class="mh-media-launch"
-                        aria-label=watch_aria
-                        on:click=move |_| {
-                            ctx.show_toast(
-                                "accent",
-                                "Demo mode — connect a media server to launch playback.",
-                            );
-                        }
-                    >
-                        {launch_inner}
-                    </button>
+                .into_any()
+            } else {
+                match jf_url {
+                    Some(url) => view! {
+                        <a
+                            class="mh-media-launch"
+                            href=url
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            aria-label=watch_aria
+                        >
+                            {launch_inner}
+                        </a>
+                    }
+                    .into_any(),
+                    None => view! {
+                        <button
+                            type="button"
+                            class="mh-media-launch"
+                            aria-label=watch_aria
+                            on:click=move |_| {
+                                ctx.show_toast(
+                                    "accent",
+                                    "Demo mode — connect a media server to launch playback.",
+                                );
+                            }
+                        >
+                            {launch_inner}
+                        </button>
+                    }
+                    .into_any(),
                 }
-                .into_any(),
             }}
             <CardActions item=item show_watch=wide />
         </article>

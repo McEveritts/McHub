@@ -905,26 +905,64 @@ The server-side snapshot work is in `crates/mchub-server/src/issues.rs` and
 `crates/mchub-server/src/player/` (B-SERVER).
 
 - **Watch entry points:**
-  - **Card and continue-watching actions:** Home cards, the Continue Watching row, search
-    results, and Upcoming entries that are already available navigate in-app to
-    `/watch/{id}`. "Open in Jellyfin" moves to a secondary action.
-  - **Live channel cards:** open `/watch/{channel_id}`.
-  - **Demo mode:** demo items play the embedded demo media.
+  - `AppContext::open_watch(item_id)` validates `is_safe_media_id(item_id)` and calls
+    `navigate("/watch/{item_id}")`.
+  - **Card and continue-watching actions:** Playable `MediaItem` entries (`Movie`, `Series`,
+    `Episode`, `LiveTv` with a safe `item.id`) across Home poster shelves, the Continue Watching
+    row, and library search results navigate in-app to `/watch/{id}` (preserving native link
+    behaviour for modified/non-primary clicks). When `item.jellyfin_url` is set, "Open in
+    Jellyfin" stays available as a secondary external-link icon action in the card footer.
+    Non-playable items retain their prior behaviour. Upcoming calendar entries (`UpcomingDrop`)
+    carry Sonarr/Radarr/Seerr calendar ids rather than Jellyfin item ids and currently stay
+    non-playable cards.
+  - **Live channel cards:** the footer "Watch" link navigates in-app to `/watch/{channel_id}`,
+    with the secondary "Open in Jellyfin" icon link kept beside "Help" when configured.
+  - **Demo mode:** Watch navigates directly to `/watch/{id}` with no demo-mode toast so demo items
+    play the embedded demo media (or the preview backend while `preview.rs` handles the route).
 - **Watch party (`WatchPartyPanel`):**
+  - Mounted by the player UI with `controller: PlayerController` and `on_close: Callback<()>`;
+    fills its host container (`width: 100%; height: 100%; min-width: 0; min-height: 0`) so it fits
+    both a ~380 px desktop side sheet and a 360 px mobile bottom sheet. Carries `data-ui="v2"` so
+    shared AetherFlow v2 primitives stay styled independently of the host wrapper.
   - Shows the title's default chat channel (`MediaKind::default_channel()`) in a compact live
-    view: the last 50 messages, updated in real time through the existing WebSocket events.
-    Messages whose `media_ref.item_id` matches the item, or its series, are highlighted.
-  - The composer posts with `media_ref` attached and an optional "at 12:34" timestamp chip.
-    Timestamps in messages for the current item are links that seek (`/watch/{id}?t=…`
-    semantics).
-  - It uses the existing chat API endpoints and payload types (`chat.rs`/`discuss.rs`); it
-    doesn't fork them.
+    view: loads the last 50 top-level messages (`GET /api/hub/chat/channels/{slug}/messages?limit=50`),
+    subscribes over WebSocket (`WsClientEvent::Subscribe`), resyncs on `resync_epoch`, and handles
+    `MessageCreated` (including reply-count increments), `MessageUpdated` (preserving
+    `viewer_reacted`), `MessageDeleted`, `MessageReactionUpdated` (with one-click toggle on
+    existing chips via `POST /api/hub/chat/messages/{id}/reactions`), and `ChannelsUpdated`.
+  - Messages whose `media_ref.item_id` matches the current `item.id`, `series_id`, or
+    `resolved_from` are highlighted; non-matching media tags render statically so tapping them
+    cannot interrupt playback. Bodies are rendered as text nodes only (never `inner_html`),
+    reusing `mchub_models::parse_message_segments` for `@mentions` and interactive spoiler toggles.
+  - The composer posts via `POST /api/hub/chat/channels/{slug}/messages` with the current title's
+    `MediaRef` attached and an optional timestamp toggle chip (`at 12:34`, hidden on live TV) that
+    prefixes `[m:ss] ` or `[h:mm:ss] ` unless the draft already begins with one. Leading
+    `[m:ss]`/`[h:mm:ss]` tags in messages matching the current `item.id` render as seek buttons
+    calling `controller.seek_to` (disabled until the session is seekable; static text on live TV).
+  - Archived channels replace the composer with the compact read-only archived banner (and HTTP
+    `409` responses refresh channel state). Active mute (`403`), rate-limit (`429`), validation, and
+    network errors render inline inside the panel (`role="alert"`) so they stay visible even in
+    fullscreen. Non-`Escape` keystrokes stop propagation inside the composer textarea so player
+    shortcuts cannot hijack typing; `Escape` invokes `on_close`.
+  - Matches `pages/discuss.rs` read tracking by calling `POST /api/hub/chat/channels/{slug}/read`
+    for non-archived channels on initial bottom-scrolled load, on outbound send, when new messages
+    arrive while following the bottom, and when jumping/scrolling back to the latest message.
 - **Report a problem (`report_problem`):**
-  1. Pause playback.
-  2. Set `AppContext.issue_draft`:
-     - `media_kind`, `media_item_id`, `media_title`;
-     - `media_detail`, for example "S01E02 · at 12:34".
-  3. Navigate to `/issues?new=1`.
+  1. Pause playback (`controller.pause()`).
+  2. When item metadata is loaded, set `AppContext.issue_draft` with:
+     - `media_kind` (`MediaKind::Series` for episodes to match `MediaKind::ISSUE_CHOICES` and
+       `/issues` media filtering, `MediaKind::LiveTv` for live channels, otherwise `item.kind`);
+     - `media_item_id` (`Some(item.id)`);
+     - `media_title` (series name for episodes when present, channel name for live TV, otherwise
+       `item.title`);
+     - `media_detail`, e.g. `"S01E02 · at 12:34"` for episodes (falling back to the resume position
+       before a session starts), `"Channel 101 · Evening Bulletin"` for live TV, or `"at 1:02:03"`
+       for movies.
+  3. Navigate to `/issues?new=1`. When `pages/issues.rs` consumes `issue_draft`, it skips hydrating
+     an older synced `issue:new` draft on mount, preserves/re-triggers the
+     `/api/hub/issues/playback-context` fetch even if the report drawer effect already ran while
+     open, checks for duplicate reports, and highlights the "TV show" choice for both `Series` and
+     `Episode` drafts.
 
   The server makes `/api/hub/issues/playback-context` prefer the user's most recent native
   player handle, whether live or stopped within the last 10 minutes, over Jellyfin session
