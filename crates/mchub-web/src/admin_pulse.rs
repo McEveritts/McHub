@@ -1573,7 +1573,7 @@ pub fn AdminOpsDrawer(
                                                 </dl>
 
                                                 <section class="mh-ops-card">
-                                                    <h4 class="mh-ops-card-title">"Reports by device"</h4>
+                                                    <h3 class="mh-ops-card-title">"Reports by device"</h3>
                                                     {if ins.by_platform.is_empty() {
                                                         view! { <p class="af-v2-hint">"No reports in this window yet."</p> }.into_any()
                                                     } else {
@@ -1616,7 +1616,7 @@ pub fn AdminOpsDrawer(
 
                                                 <div class="mh-ops-two-col">
                                                     <section class="mh-ops-card">
-                                                        <h4 class="mh-ops-card-title">"Top symptoms"</h4>
+                                                        <h3 class="mh-ops-card-title">"Top symptoms"</h3>
                                                         {if ins.by_symptom.is_empty() {
                                                             view! { <p class="af-v2-hint">"None yet."</p> }.into_any()
                                                         } else {
@@ -1630,7 +1630,7 @@ pub fn AdminOpsDrawer(
                                                         }}
                                                     </section>
                                                     <section class="mh-ops-card">
-                                                        <h4 class="mh-ops-card-title">"Most reported titles"</h4>
+                                                        <h3 class="mh-ops-card-title">"Most reported titles"</h3>
                                                         {if ins.top_media_titles.is_empty() {
                                                             view! { <p class="af-v2-hint">"None yet."</p> }.into_any()
                                                         } else {
@@ -1690,7 +1690,7 @@ pub fn AdminOpsDrawer(
 
                                     <section class="mh-ops-card">
                                         <div class="mh-ops-bar">
-                                            <h4 class="mh-ops-card-title">"Active channels"</h4>
+                                            <h3 class="mh-ops-card-title">"Active channels"</h3>
                                             <span class="af-v2-hint">"Order controls the Chat sidebar."</span>
                                         </div>
 
@@ -1852,7 +1852,7 @@ pub fn AdminOpsDrawer(
                                     </section>
 
                                     <section class="mh-ops-card">
-                                        <h4 class="mh-ops-card-title">"Create a channel"</h4>
+                                        <h3 class="mh-ops-card-title">"Create a channel"</h3>
                                         <form class="mh-ops-form" on:submit=create_channel>
                                             <div class="af-v2-field">
                                                 <label class="af-v2-label" for="ops-chan-name">"Name"</label>
@@ -1950,7 +1950,7 @@ pub fn AdminOpsDrawer(
                                             view! {
                                                 <section class="mh-ops-card">
                                                     <div class="mh-ops-bar">
-                                                        <h4 class="mh-ops-card-title">"Archived channels"</h4>
+                                                        <h3 class="mh-ops-card-title">"Archived channels"</h3>
                                                         <Chip tone="neutral" xs=true>{count.to_string()}</Chip>
                                                     </div>
                                                     <div class="mh-ops-list">
@@ -2075,7 +2075,7 @@ pub fn AdminOpsDrawer(
 
                                     <section class="mh-ops-card">
                                         <div class="mh-ops-bar">
-                                            <h4 class="mh-ops-card-title">"Reported messages"</h4>
+                                            <h3 class="mh-ops-card-title">"Reported messages"</h3>
                                             <div class="mh-ops-bar-actions">
                                                 <div class="af-v2-seg" role="group" aria-label="Report queue filter">
                                                     <button
@@ -2343,7 +2343,7 @@ pub fn AdminOpsDrawer(
 
                                     <div class="mh-ops-two-col">
                                         <section class="mh-ops-card">
-                                            <h4 class="mh-ops-card-title">"Timeout member in Chat"</h4>
+                                            <h3 class="mh-ops-card-title">"Timeout member in Chat"</h3>
                                             <form class="mh-ops-form" on:submit=apply_mute>
                                                 <div class="af-v2-field-row">
                                                     <div class="af-v2-field">
@@ -2415,7 +2415,7 @@ pub fn AdminOpsDrawer(
                                         </section>
 
                                         <section class="mh-ops-card">
-                                            <h4 class="mh-ops-card-title">"Suspend account"</h4>
+                                            <h3 class="mh-ops-card-title">"Suspend account"</h3>
                                             <form class="mh-ops-form" on:submit=apply_ban>
                                                 <div class="af-v2-field-row">
                                                     <div class="af-v2-field">
@@ -2525,7 +2525,7 @@ pub fn AdminOpsDrawer(
 
                                     <section class="mh-ops-card">
                                         <div class="mh-ops-bar">
-                                            <h4 class="mh-ops-card-title">"Suspended accounts"</h4>
+                                            <h3 class="mh-ops-card-title">"Suspended accounts"</h3>
                                         </div>
                                         {move || {
                                             let bans = bans_list.get();
@@ -2565,7 +2565,7 @@ pub fn AdminOpsDrawer(
 
                                     <section class="mh-ops-card">
                                         <div class="mh-ops-bar">
-                                            <h4 class="mh-ops-card-title">"Active timeouts"</h4>
+                                            <h3 class="mh-ops-card-title">"Active timeouts"</h3>
                                             <button
                                                 type="button"
                                                 class="af-v2-icon-btn"
@@ -2611,7 +2611,7 @@ pub fn AdminOpsDrawer(
                                     </section>
 
                                     <section class="mh-ops-card">
-                                        <h4 class="mh-ops-card-title">"Admin audit trail"</h4>
+                                        <h3 class="mh-ops-card-title">"Admin audit trail"</h3>
                                         {move || {
                                             let entries = audit_list.get();
                                             if entries.is_empty() {
@@ -2657,7 +2657,7 @@ pub fn AdminOpsDrawer(
 
                                     <section class="mh-ops-card">
                                         <div class="mh-ops-bar">
-                                            <h4 class="mh-ops-card-title">"Outbound alerts & webhooks"</h4>
+                                            <h3 class="mh-ops-card-title">"Outbound alerts & webhooks"</h3>
                                             <button
                                                 type="button"
                                                 class="af-v2-btn af-v2-btn--sm"
@@ -2757,7 +2757,7 @@ pub fn AdminOpsDrawer(
 
                                     <section class="mh-ops-card">
                                         <div class="mh-ops-bar">
-                                            <h4 class="mh-ops-card-title">"Automatic database backups"</h4>
+                                            <h3 class="mh-ops-card-title">"Automatic database backups"</h3>
                                             <button
                                                 type="button"
                                                 class="af-v2-btn-primary af-v2-btn-primary--sm"

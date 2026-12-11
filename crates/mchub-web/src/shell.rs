@@ -97,6 +97,129 @@ fn focus_page_search() {
     }
 }
 
+static POPOVER_FOCUS_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Defer keyboard focus to an optional preferred selector (falling back to the first visible
+/// focusable descendant, or the popover itself) using a monotonic sequence counter so rapid
+/// close/reopen cycles cannot yank focus backward.
+pub(crate) fn schedule_popover_focus(
+    open: RwSignal<bool>,
+    popover_ref: NodeRef<leptos::html::Div>,
+    preferred_selector: Option<&'static str>,
+) {
+    let seq = POPOVER_FOCUS_SEQ
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        .wrapping_add(1);
+    spawn_local(async move {
+        TimeoutFuture::new(0).await;
+        if POPOVER_FOCUS_SEQ.load(std::sync::atomic::Ordering::Relaxed) != seq {
+            return;
+        }
+        if !open.try_get_untracked().unwrap_or(false) {
+            return;
+        }
+        let Some(pop) = popover_ref.try_get_untracked().flatten() else {
+            return;
+        };
+        let pop_el: &web_sys::Element = pop.as_ref();
+        let pop_node: &web_sys::Node = pop_el.as_ref();
+        let already_inside = web_sys::window()
+            .and_then(|w| w.document())
+            .and_then(|d| d.active_element())
+            .is_some_and(|act| {
+                let act_node: &web_sys::Node = act.as_ref();
+                pop_node.contains(Some(act_node))
+            });
+        if already_inside {
+            return;
+        }
+        if let Some(selector) = preferred_selector {
+            if let Ok(Some(preferred)) = pop_el.query_selector(selector) {
+                if let Ok(html_el) = preferred.dyn_into::<web_sys::HtmlElement>() {
+                    let _ = html_el.focus();
+                    return;
+                }
+            }
+        }
+        let mut focusables = Vec::new();
+        crate::dialog::collect_focusables(pop_el, &mut focusables);
+        if let Some(first) = focusables.first() {
+            let _ = first.focus();
+        } else {
+            let _ = pop.focus();
+        }
+    });
+}
+
+fn is_editable_target(ev: &web_sys::KeyboardEvent) -> bool {
+    ev.target()
+        .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+        .is_some_and(|el| {
+            let tag = el.tag_name();
+            matches!(tag.as_str(), "INPUT" | "TEXTAREA" | "SELECT")
+                || el
+                    .get_attribute("contenteditable")
+                    .is_some_and(|v| v != "false")
+        })
+}
+
+/// Roving vertical arrow (`ArrowDown` / `ArrowUp`), `Home` / `End`, and `Escape` keyboard
+/// handler shared by header popovers.
+pub(crate) fn handle_popover_keydown(
+    ev: &web_sys::KeyboardEvent,
+    container: &web_sys::Element,
+    open: RwSignal<bool>,
+    trigger_id: &str,
+) {
+    if ev.is_composing() {
+        return;
+    }
+    let key = ev.key();
+    if key == "Escape" {
+        ev.prevent_default();
+        ev.stop_propagation();
+        let _ = open.try_set(false);
+        focus_by_id(trigger_id);
+        return;
+    }
+    if ev.alt_key()
+        || ev.ctrl_key()
+        || ev.meta_key()
+        || ev.shift_key()
+        || is_editable_target(ev)
+        || !matches!(key.as_str(), "ArrowDown" | "ArrowUp" | "Home" | "End")
+    {
+        return;
+    }
+    let mut focusables = Vec::new();
+    crate::dialog::collect_focusables(container, &mut focusables);
+    if focusables.len() <= 1 {
+        return;
+    }
+    ev.prevent_default();
+    let active = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.active_element());
+    let active_idx = active.as_ref().and_then(|act| {
+        let act_node: &web_sys::Node = act.as_ref();
+        focusables.iter().position(|el| {
+            let el_node: &web_sys::Node = el.as_ref();
+            el_node == act_node
+        })
+    });
+    let len = focusables.len();
+    let next_idx = match key.as_str() {
+        "ArrowDown" => active_idx.map_or(0, |idx| (idx + 1) % len),
+        "ArrowUp" => active_idx.map_or(len - 1, |idx| if idx == 0 { len - 1 } else { idx - 1 }),
+        "Home" => 0,
+        "End" => len - 1,
+        _ => return,
+    };
+    if let Some(target) = focusables.get(next_idx) {
+        let _ = target.focus();
+    }
+}
+
 struct WsClosures {
     _onopen: Closure<dyn FnMut()>,
     _onmessage: Closure<dyn FnMut(MessageEvent)>,
@@ -700,53 +823,87 @@ fn connect_ws(state: Rc<RefCell<WsManagerState>>, ctx: AppContext, gen: u64, att
     drop(old_closures);
 }
 
+fn render_toast_card(ctx: crate::AppContext, item: crate::ToastItem) -> impl IntoView {
+    let icon = match item.tone.as_str() {
+        "ok" => IconName::Check,
+        "warn" => IconName::TriangleAlert,
+        "bad" => IconName::CircleAlert,
+        _ => IconName::Info,
+    };
+    let action = item.action_label.zip(item.on_action);
+    view! {
+        <div
+            class="af-toast"
+            data-tone=item.tone
+            on:mouseenter=move |_| ctx.set_toast_hover_paused(true)
+            on:mouseleave=move |_| ctx.set_toast_hover_paused(false)
+            on:focusin=move |_| ctx.set_toast_focus_paused(true)
+            on:focusout=move |ev| {
+                let still_inside = ev
+                    .current_target()
+                    .and_then(|ct| ct.dyn_into::<web_sys::Node>().ok())
+                    .zip(
+                        ev.related_target()
+                            .and_then(|rt| rt.dyn_into::<web_sys::Node>().ok()),
+                    )
+                    .is_some_and(|(current, related)| current.contains(Some(&related)));
+                if !still_inside {
+                    ctx.set_toast_focus_paused(false);
+                }
+            }
+        >
+            <span class="af-v2-callout-icon">
+                <Icon name=icon class="af-icon--sm" />
+            </span>
+            <span class="af-toast-msg">{item.message}</span>
+            {action.map(|(label, cb)| {
+                view! {
+                    <button
+                        type="button"
+                        class="af-v2-btn af-v2-btn--xs"
+                        data-tone="accent"
+                        on:click=move |_| {
+                            let _ = cb.try_run(());
+                        }
+                    >
+                        {label}
+                    </button>
+                }
+            })}
+            <button
+                type="button"
+                class="af-v2-icon-btn af-v2-icon-btn--sm"
+                aria-label="Dismiss notification"
+                on:click=move |_| ctx.dismiss_toast()
+            >
+                <Icon name=IconName::X class="af-icon--sm" />
+            </button>
+        </div>
+    }
+}
+
 #[component]
 fn ToastHost() -> impl IntoView {
     let ctx = crate::app();
 
     view! {
-        <div class="af-toast-host" aria-live="polite" aria-atomic="true">
-            {move || {
-                ctx.toast.get().map(|item| {
-                    let icon = match item.tone.as_str() {
-                        "ok" => IconName::Check,
-                        "warn" => IconName::TriangleAlert,
-                        "bad" => IconName::CircleAlert,
-                        _ => IconName::Info,
-                    };
-                    let action = item.action_label.zip(item.on_action);
-                    view! {
-                        <div class="af-toast" data-tone=item.tone role="status">
-                            <span class="af-v2-callout-icon">
-                                <Icon name=icon class="af-icon--sm" />
-                            </span>
-                            <span class="af-toast-msg">{item.message}</span>
-                            {action.map(|(label, cb)| {
-                                view! {
-                                    <button
-                                        type="button"
-                                        class="af-v2-btn af-v2-btn--xs"
-                                        data-tone="accent"
-                                        on:click=move |_| {
-                                            let _ = cb.try_run(());
-                                        }
-                                    >
-                                        {label}
-                                    </button>
-                                }
-                            })}
-                            <button
-                                type="button"
-                                class="af-v2-icon-btn af-v2-icon-btn--sm"
-                                aria-label="Dismiss notification"
-                                on:click=move |_| ctx.toast.set(None)
-                            >
-                                <Icon name=IconName::X class="af-icon--sm" />
-                            </button>
-                        </div>
-                    }
-                })
-            }}
+        <div class="af-toast-host">
+            <div role="status" aria-live="polite" aria-atomic="true">
+                {move || {
+                    ctx.toast
+                        .get()
+                        .filter(|item| item.tone != "bad")
+                        .map(|item| render_toast_card(ctx, item))
+                }}
+            </div>
+            <div role="alert" aria-live="assertive" aria-atomic="true">
+                {move || {
+                    ctx.toast
+                        .get()
+                        .filter(|item| item.tone == "bad")
+                        .map(|item| render_toast_card(ctx, item))
+                }}
+            </div>
         </div>
     }
 }
@@ -762,6 +919,8 @@ fn AuthenticatedShell() -> impl IntoView {
     let your_data_open = RwSignal::new(false);
     let devices_open = RwSignal::new(false);
     let account_open = RwSignal::new(false);
+    let devices_popover_ref = NodeRef::<leptos::html::Div>::new();
+    let account_popover_ref = NodeRef::<leptos::html::Div>::new();
     let signout_confirm = RwSignal::new(false);
     let pruned_devices = RwSignal::new(load_pruned_devices());
     let show_offline_strip = RwSignal::new(false);
@@ -790,11 +949,24 @@ fn AuthenticatedShell() -> impl IntoView {
         }
     });
 
-    // Reset sign-out confirmation whenever the account popover closes.
-    Effect::new(move |_| {
-        if !account_open.get() {
+    // Move focus into the connected devices popover when it opens.
+    Effect::new(move |prev: Option<bool>| {
+        let is_open = devices_open.get();
+        if is_open && prev != Some(true) {
+            schedule_popover_focus(devices_open, devices_popover_ref, None);
+        }
+        is_open
+    });
+
+    // Move focus into the account menu on open and reset sign-out confirmation on close.
+    Effect::new(move |prev: Option<bool>| {
+        let is_open = account_open.get();
+        if is_open && prev != Some(true) {
+            schedule_popover_focus(account_open, account_popover_ref, None);
+        } else if !is_open {
             signout_confirm.set(false);
         }
+        is_open
     });
 
     // Show slim offline/reconnecting strip if WS remains disconnected for > 3s (V-NEON-36).
@@ -1294,9 +1466,21 @@ fn AuthenticatedShell() -> impl IntoView {
 
                             <Show when=move || devices_open.get()>
                                 <div
+                                    node_ref=devices_popover_ref
+                                    tabindex="-1"
                                     class="mh-popover mh-devices-popover"
                                     role="dialog"
                                     aria-label="Connected devices"
+                                    on:keydown=move |ev| {
+                                        if let Some(el) = devices_popover_ref.get_untracked() {
+                                            handle_popover_keydown(
+                                                &ev,
+                                                el.as_ref(),
+                                                devices_open,
+                                                "header-sync-btn",
+                                            );
+                                        }
+                                    }
                                 >
                                     <div class="mh-devices-head">
                                         <span class="mh-devices-title">"Your devices"</span>
@@ -1724,9 +1908,21 @@ fn AuthenticatedShell() -> impl IntoView {
 
                                         <Show when=move || account_open.get()>
                                             <div
+                                                node_ref=account_popover_ref
+                                                tabindex="-1"
                                                 class="mh-popover mh-account-popover"
                                                 role="menu"
                                                 aria-label="Account and settings"
+                                                on:keydown=move |ev| {
+                                                    if let Some(el) = account_popover_ref.get_untracked() {
+                                                        handle_popover_keydown(
+                                                            &ev,
+                                                            el.as_ref(),
+                                                            account_open,
+                                                            "header-account-btn",
+                                                        );
+                                                    }
+                                                }
                                             >
                                                 <div class="mh-account-head">
                                                     <span class="mh-account-name">{menu_name.clone()}</span>

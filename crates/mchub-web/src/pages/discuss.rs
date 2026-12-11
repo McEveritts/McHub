@@ -1978,7 +1978,10 @@ pub fn DiscussPage() -> impl IntoView {
     }
 
     // Outside-click dismissal for the media picker, message menus, reaction picker, and mention popover.
-    let outside_handle = window_event_listener(leptos::ev::mousedown, move |ev| {
+    let outside_handle = window_event_listener(leptos::ev::pointerdown, move |ev| {
+        if !ev.is_primary() || ev.button() != 0 {
+            return;
+        }
         if picker_open.try_get_untracked().unwrap_or(false) && !event_within(&ev, ".mh-pop-wrap") {
             picker_open.set(false);
         }
@@ -3823,19 +3826,41 @@ pub fn DiscussPage() -> impl IntoView {
                         }
                         .into_any(),
                         StreamState::Empty => {
-                            let is_searching = !search_query.get().trim().is_empty();
-                            let (title, hint) = if is_searching {
-                                ("No matching messages", "Try another phrase or clear the search.")
+                            if !search_query.get().trim().is_empty() {
+                                view! {
+                                    <EmptyState
+                                        icon=IconName::MessageSquare
+                                        title="No matching messages"
+                                        hint="Try another phrase or clear the search."
+                                    >
+                                        <button
+                                            type="button"
+                                            class="af-v2-btn af-v2-btn--sm"
+                                            on:click=move |_| {
+                                                let slug = active_channel.get_untracked();
+                                                search_seq.update(|s| *s = s.wrapping_add(1));
+                                                search_query.set(String::new());
+                                                chat_error.set(None);
+                                                messages.set(Vec::new());
+                                                fetch_messages(slug, String::new(), true);
+                                                focus_by_id("discuss-channel-search");
+                                            }
+                                        >
+                                            "Clear search"
+                                        </button>
+                                    </EmptyState>
+                                }
+                                .into_any()
                             } else {
-                                (
-                                    "Start the conversation",
-                                    "Share a quick reaction, or add a topic to start a thread.",
-                                )
-                            };
-                            view! {
-                                <EmptyState icon=IconName::MessageSquare title=title hint=hint />
+                                view! {
+                                    <EmptyState
+                                        icon=IconName::MessageSquare
+                                        title="Start the conversation"
+                                        hint="Share a quick reaction, or add a topic to start a thread."
+                                    />
+                                }
+                                .into_any()
                             }
-                            .into_any()
                         }
                         StreamState::List => view! {
                             <For

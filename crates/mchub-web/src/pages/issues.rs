@@ -1488,7 +1488,10 @@ pub fn IssuesPage() -> impl IntoView {
     });
     on_cleanup(move || keydown_handle.remove());
 
-    let outside_handle = window_event_listener(leptos::ev::mousedown, move |ev| {
+    let outside_handle = window_event_listener(leptos::ev::pointerdown, move |ev| {
+        if !ev.is_primary() || ev.button() != 0 {
+            return;
+        }
         if suggest_open.try_get_untracked().unwrap_or(false)
             && !event_within(&ev, ".mh-suggest-field")
         {
@@ -1509,7 +1512,10 @@ pub fn IssuesPage() -> impl IntoView {
         crate::dialog::trap_tab_in_id(&ev, DETAIL_DRAWER_ID);
     };
 
-    let backdrop_mousedown = move |ev: leptos::ev::MouseEvent| {
+    let backdrop_pointerdown = move |ev: web_sys::PointerEvent| {
+        if !ev.is_primary() || ev.button() != 0 {
+            return;
+        }
         let on_backdrop = ev.target().is_some() && ev.target() == ev.current_target();
         backdrop_pressed.set_value(on_backdrop);
     };
@@ -2454,7 +2460,7 @@ pub fn IssuesPage() -> impl IntoView {
             {move || match list_state.get() {
                 ListState::Failed => ().into_any(),
                 ListState::Skeleton => view! {
-                    <div class="af-v2-panel mh-issue-list" aria-busy="true">
+                    <div class="af-v2-panel mh-issue-list" role="status" aria-busy="true" aria-label="Loading issues">
                         <div class="af-v2-panel--pad af-v2-rows">
                             {(0..4).map(|_| view! { <div class="af-v2-skeleton" /> }).collect_view()}
                         </div>
@@ -2678,7 +2684,7 @@ pub fn IssuesPage() -> impl IntoView {
                     view! {
                         <div
                             class="mh-backdrop"
-                            on:mousedown=backdrop_mousedown
+                            on:pointerdown=backdrop_pointerdown
                             on:click=move |ev| {
                                 if backdrop_released(&ev) {
                                     close_report();
@@ -3441,7 +3447,7 @@ pub fn IssuesPage() -> impl IntoView {
                         <>
                         <div
                             class="mh-backdrop mh-issues-detail-scrim"
-                            on:mousedown=backdrop_mousedown
+                            on:pointerdown=backdrop_pointerdown
                             on:click=move |ev| {
                                 if backdrop_released(&ev) {
                                     close_detail();
@@ -3967,7 +3973,7 @@ pub fn IssuesPage() -> impl IntoView {
                                                                 view! {
                                                                     <div id=TRIAGE_BOX_ID class="mh-triage-box">
                                                                         <div class="mh-triage-head">
-                                                                            <h4 class="mh-form-step-title">"Duplicate locked"</h4>
+                                                                            <h3 class="mh-form-step-title">"Duplicate locked"</h3>
                                                                             {delete_controls(del_issue_id.clone())}
                                                                         </div>
                                                                         <p class="af-v2-hint">
@@ -3980,7 +3986,7 @@ pub fn IssuesPage() -> impl IntoView {
                                                                 view! {
                                                                     <div id=TRIAGE_BOX_ID class="mh-triage-box">
                                                                         <div class="mh-triage-head">
-                                                                            <h4 class="mh-form-step-title">"Update status & note"</h4>
+                                                                            <h3 class="mh-form-step-title">"Update status & note"</h3>
                                                                             <div class="af-v2-toolbar-group">
                                                                                 {jellyfin_admin_url.clone().map(|url| {
                                                                                     view! {
@@ -4194,9 +4200,9 @@ pub fn IssuesPage() -> impl IntoView {
                                                 }}
 
                                                 <section class="mh-form-section" aria-labelledby="issue-activity-title">
-                                                    <h4 id="issue-activity-title" class="mh-form-step-title">
+                                                    <h3 id="issue-activity-title" class="mh-form-step-title">
                                                         {format!("Activity ({comment_count})")}
-                                                    </h4>
+                                                    </h3>
                                                     <div class="mh-comments-list">
                                                         {if comments.is_empty() {
                                                             view! {

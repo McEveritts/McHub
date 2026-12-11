@@ -658,24 +658,7 @@ pub fn NotificationBell() -> impl IntoView {
     Effect::new(move |prev: Option<bool>| {
         let is_open = open.get();
         if is_open && prev != Some(true) {
-            spawn_local(async move {
-                TimeoutFuture::new(0).await;
-                if !open.try_get_untracked().unwrap_or(false) {
-                    return;
-                }
-                if let Some(pop) = popover_ref.try_get_untracked().flatten() {
-                    let target = pop
-                        .query_selector(".mh-notif-item, .mh-notif-head button")
-                        .ok()
-                        .flatten()
-                        .and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok());
-                    if let Some(el) = target {
-                        let _ = el.focus();
-                    } else {
-                        let _ = pop.focus();
-                    }
-                }
-            });
+            crate::shell::schedule_popover_focus(open, popover_ref, Some(".mh-notif-item"));
         }
         is_open
     });
@@ -774,6 +757,16 @@ pub fn NotificationBell() -> impl IntoView {
                     class="mh-popover mh-notif-popover"
                     role="dialog"
                     aria-label="Notifications"
+                    on:keydown=move |ev| {
+                        if let Some(el) = popover_ref.get_untracked() {
+                            crate::shell::handle_popover_keydown(
+                                &ev,
+                                el.as_ref(),
+                                open,
+                                "header-notif-bell",
+                            );
+                        }
+                    }
                 >
                     <div class="mh-notif-head">
                         <span class="mh-notif-head-title">"Notifications"</span>
@@ -856,6 +849,7 @@ pub fn AnnouncementBanner(
     let ctx = crate::app();
     let expanded = RwSignal::new(false);
     let last_ann_id = RwSignal::new(String::new());
+    let alerted_ids = RwSignal::new(std::collections::HashSet::<String>::new());
     let is_admin = Memo::new(move |_| {
         ctx.session
             .with(|s| s.as_ref().is_some_and(|x| x.user.is_admin))
@@ -868,29 +862,40 @@ pub fn AnnouncementBanner(
             }
         });
 
-        let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let cancelled_for_undo = std::sync::Arc::clone(&cancelled);
+        let committed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let committed_for_undo = std::sync::Arc::clone(&committed);
         let id_for_undo = id.clone();
         let undo_cb = Callback::new(move |_| {
-            cancelled_for_undo.store(true, std::sync::atomic::Ordering::SeqCst);
+            if committed_for_undo.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
             ctx.announcements.update(|list| {
                 if let Some(a) = list.iter_mut().find(|a| a.id == id_for_undo) {
                     a.dismissed = false;
                 }
             });
-            ctx.toast.set(None);
+            ctx.dismiss_toast_after_action();
         });
 
-        ctx.show_toast_with_action("accent", "Announcement hidden.", "Undo", undo_cb, 5_000);
-
-        spawn_local(async move {
-            gloo_timers::future::TimeoutFuture::new(5_050).await;
-            if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+        let expire_cb = Callback::new(move |_| {
+            if committed.swap(true, std::sync::atomic::Ordering::SeqCst) {
                 return;
             }
-            let url = format!("/api/hub/announcements/{id}/dismiss");
-            let _ = api_post_empty::<serde_json::Value>(&url).await;
+            let id = id.clone();
+            spawn_local(async move {
+                let url = format!("/api/hub/announcements/{id}/dismiss");
+                let _ = api_post_empty::<serde_json::Value>(&url).await;
+            });
         });
+
+        ctx.show_toast_with_action_and_expire(
+            "accent",
+            "Announcement hidden.",
+            "Undo",
+            undo_cb,
+            expire_cb,
+            5_000,
+        );
     };
 
     view! {
@@ -922,6 +927,12 @@ pub fn AnnouncementBanner(
                 let has_body = !ann.body.is_empty();
                 let body_text = ann.body.clone();
                 let title_text = ann.title.clone();
+                let first_alert = is_critical
+                    && alerted_ids
+                        .try_update_untracked(|seen| seen.insert(ann.id.clone()))
+                        .unwrap_or(false);
+                let role = if first_alert { "alert" } else { "status" };
+                let aria_live = if first_alert { "assertive" } else { "polite" };
 
                 Some(view! {
                     <div
@@ -933,7 +944,8 @@ pub fn AnnouncementBanner(
                             }
                         }
                         data-tone=tone
-                        role="status"
+                        role=role
+                        aria-live=aria_live
                     >
                         <span class="mh-announce-icon">
                             <Icon name=icon class="af-icon--sm" />

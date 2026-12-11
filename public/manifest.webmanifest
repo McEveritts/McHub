@@ -8,6 +8,7 @@
   "display": "standalone",
   "background_color": "#07090e",
   "theme_color": "#07090e",
+  "categories": ["entertainment", "social", "utilities"],
   "icons": [
     {
       "src": "/icons/icon-192.png",
