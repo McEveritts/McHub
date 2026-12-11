@@ -2,6 +2,7 @@
 
 pub mod account;
 pub mod admin_pulse;
+pub mod admin_updates;
 pub mod api;
 pub mod components;
 pub mod icons;
@@ -21,10 +22,13 @@ use mchub_models::{
     AdminReportsResponse, Announcement, AnnouncementsResponse, ChannelsResponse, ConnectedDevice,
     DeviceFormFactor, IssueListResponse, MediaItem, MediaKind, MediaRef, NotificationItem,
     NotificationPrefs, NotificationsResponse, PublicConfig, SessionResponse, SyncSnapshotResponse,
-    SyncedDraft, UpdateWorkspaceStateRequest, UpsertDraftRequest, UserSummary, UserWorkspaceState,
-    WsClientEvent, WsServerEvent,
+    SyncedDraft, UpdateMode, UpdateStatusResponse, UpdateWorkspaceStateRequest, UpsertDraftRequest,
+    UserSummary, UserWorkspaceState, WsClientEvent, WsServerEvent,
 };
 use wasm_bindgen_futures::spawn_local;
+
+pub const WEB_VERSION: &str = env!("MCHUB_WEB_VERSION");
+pub const WEB_BUILD_ID: &str = env!("MCHUB_WEB_BUILD_ID");
 
 const THEME_STORAGE_KEY: &str = "mchub_theme";
 const TEXT_SIZE_STORAGE_KEY: &str = "mchub_text_size";
@@ -489,6 +493,10 @@ pub struct AppContext {
     pub online_users: RwSignal<Vec<UserSummary>>,
     pub open_issues_count: RwSignal<i64>,
     pub open_reports_count: RwSignal<i64>,
+    pub update_available_tag: RwSignal<Option<String>>,
+    pub server_updated_version: RwSignal<Option<String>>,
+    pub server_update_dismissed: RwSignal<bool>,
+    boot_build_id: RwSignal<Option<String>>,
     pub announcements: RwSignal<Vec<Announcement>>,
     pub notifications: RwSignal<Vec<NotificationItem>>,
     pub notification_prefs: RwSignal<NotificationPrefs>,
@@ -564,6 +572,7 @@ impl AppContext {
         let _ = self.online_users.try_set(Vec::new());
         let _ = self.open_issues_count.try_set(0);
         let _ = self.open_reports_count.try_set(0);
+        let _ = self.update_available_tag.try_set(None);
         let _ = self.announcements.try_set(Vec::new());
         let _ = self.notifications.try_set(Vec::new());
         let _ = self
@@ -1070,11 +1079,58 @@ impl AppContext {
         self.navigate("/issues?new=1");
     }
 
+    pub fn check_server_build_skew(&self) {
+        let ctx = *self;
+        spawn_local(async move {
+            let Ok(cfg) = api::api_get::<PublicConfig>("/api/hub/config").await else {
+                return;
+            };
+            let next_build = cfg
+                .build_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(build_id) = next_build {
+                match ctx.boot_build_id.try_get_untracked().flatten() {
+                    None => {
+                        let _ = ctx.boot_build_id.try_set(Some(build_id.to_string()));
+                    }
+                    Some(initial) => {
+                        let web_id = WEB_BUILD_ID.trim();
+                        if !web_id.is_empty() && build_id != web_id && build_id != initial {
+                            let ver = cfg
+                                .version
+                                .clone()
+                                .filter(|v| !v.trim().is_empty())
+                                .unwrap_or_else(|| build_id.to_string());
+                            let prev = ctx.server_updated_version.try_get_untracked().flatten();
+                            if prev.as_deref() != Some(ver.as_str()) {
+                                let _ = ctx.server_update_dismissed.try_set(false);
+                            }
+                            let _ = ctx.server_updated_version.try_set(Some(ver));
+                            if ctx
+                                .toast
+                                .try_with_untracked(|t| {
+                                    t.as_ref().is_some_and(|item| item.message == "Back online.")
+                                })
+                                .unwrap_or(false)
+                            {
+                                let _ = ctx.toast.try_set(None);
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = ctx.config.try_set(Some(cfg));
+        });
+    }
+
     pub fn hydrate_hub_chrome(&self) {
         self.hydrate_hub_chrome_inner(true);
     }
 
     pub fn resync_hub_chrome(&self) {
+        self.check_server_build_skew();
         self.hydrate_hub_chrome_inner(false);
     }
 
@@ -1134,6 +1190,29 @@ impl AppContext {
                 {
                     let _ = ctx.open_reports_count.try_set(rep.open_count);
                 }
+                let is_demo = ctx
+                    .config
+                    .try_get_untracked()
+                    .flatten()
+                    .is_some_and(|c| c.demo_mode);
+                if !is_demo
+                    && ctx
+                        .session
+                        .try_get_untracked()
+                        .flatten()
+                        .is_some_and(|s| s.user.is_admin)
+                {
+                    if let Ok(upd) =
+                        api::api_get::<UpdateStatusResponse>("/api/hub/admin/updates").await
+                    {
+                        let tag = if upd.mode != UpdateMode::Demo && upd.update_available {
+                            upd.available.map(|r| r.tag)
+                        } else {
+                            None
+                        };
+                        let _ = ctx.update_available_tag.try_set(tag);
+                    }
+                }
             }
         });
     }
@@ -1181,6 +1260,12 @@ pub(crate) fn read_storage(key: &str) -> Option<String> {
 pub(crate) fn save_storage(key: &str, value: &str) {
     if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
         let _ = storage.set_item(key, value);
+    }
+}
+
+pub(crate) fn remove_storage(key: &str) {
+    if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
+        let _ = storage.remove_item(key);
     }
 }
 
@@ -1266,6 +1351,10 @@ pub fn App() -> impl IntoView {
         online_users: RwSignal::new(Vec::new()),
         open_issues_count: RwSignal::new(0),
         open_reports_count: RwSignal::new(0),
+        update_available_tag: RwSignal::new(None),
+        server_updated_version: RwSignal::new(None),
+        server_update_dismissed: RwSignal::new(false),
+        boot_build_id: RwSignal::new(None),
         announcements: RwSignal::new(Vec::new()),
         notifications: RwSignal::new(Vec::new()),
         notification_prefs: RwSignal::new(NotificationPrefs::default()),
@@ -1326,6 +1415,9 @@ pub fn App() -> impl IntoView {
         .await;
 
         if let Ok(cfg) = cfg_res {
+            if let Some(bid) = cfg.build_id.as_ref().filter(|s| !s.trim().is_empty()) {
+                let _ = ctx.boot_build_id.try_set(Some(bid.clone()));
+            }
             ctx.config.set(Some(cfg));
         }
 

@@ -31,10 +31,10 @@ struct SqlitePragmaCustomizer;
 impl CustomizeConnection<Connection, rusqlite::Error> for SqlitePragmaCustomizer {
     fn on_acquire(&self, conn: &mut Connection) -> Result<(), rusqlite::Error> {
         conn.execute_batch(
-            "PRAGMA foreign_keys = ON;
+            "PRAGMA busy_timeout = 5000;
+             PRAGMA foreign_keys = ON;
              PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
-             PRAGMA busy_timeout = 5000;",
+             PRAGMA synchronous = NORMAL;",
         )
     }
 }
@@ -120,7 +120,12 @@ pub struct OpenReportBatch {
     pub open_report_count: usize,
 }
 
-pub const LATEST_SCHEMA_VERSION: i64 = 9;
+pub const LATEST_SCHEMA_VERSION: i64 = 10;
+/// Minimum binary schema version permitted to read a database written by this version.
+/// Shipped `<= v0.1.7` (schema v9) binaries do not inspect `schema_meta` and refuse any
+/// `user_version > 9`; future additive migrations `v11+` may set `MIN_READER_SCHEMA_VERSION = 10`.
+pub const MIN_READER_SCHEMA_VERSION: i64 = 10;
+pub const PRE_MIGRATION_RETAIN_COUNT: usize = 5;
 pub const SYSTEM_BOT_USER_ID: &str = "system-mchub-bot";
 pub const FORMER_MEMBER_USER_ID: &str = "system-former-member";
 pub const FORMER_MEMBER_DISPLAY_NAME: &str = "Former member";
@@ -388,6 +393,63 @@ impl Db {
         Ok(ver)
     }
 
+    pub fn schema_min_reader_version(&self) -> ApiResult<i64> {
+        let conn = self.conn()?;
+        let ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        Ok(read_schema_min_reader_for_version(&conn, ver).unwrap_or(ver))
+    }
+
+    pub fn get_app_setting(&self, key: &str) -> ApiResult<Option<String>> {
+        let conn = self.conn()?;
+        let value = conn
+            .query_row(
+                "SELECT value FROM app_settings WHERE key = ?1",
+                params![key],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(value)
+    }
+
+    pub fn set_app_setting(
+        &self,
+        key: &str,
+        value: &str,
+        updated_by: Option<&str>,
+    ) -> ApiResult<()> {
+        let conn = self.conn()?;
+        let now = now_iso();
+        conn.execute(
+            "INSERT INTO app_settings (key, value, updated_at, updated_by)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(key) DO UPDATE SET
+                 value = excluded.value,
+                 updated_at = excluded.updated_at,
+                 updated_by = excluded.updated_by",
+            params![key, value, now, updated_by],
+        )?;
+        Ok(())
+    }
+
+    pub fn audit_exists(&self, action: &str, target_type: &str, target_id: &str) -> ApiResult<bool> {
+        let conn = self.conn()?;
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM admin_audit_log
+                 WHERE action = ?1 AND target_type = ?2 AND target_id = ?3
+             )",
+            params![action, target_type, target_id],
+            |r| r.get(0),
+        )?;
+        Ok(exists)
+    }
+
+    pub fn wal_checkpoint_passive(&self) {
+        if let Ok(conn) = self.conn() {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        }
+    }
+
     pub fn ping(&self) -> ApiResult<()> {
         let conn = self.conn()?;
         let one: i64 = conn.query_row("SELECT 1", [], |r| r.get(0))?;
@@ -414,9 +476,19 @@ impl Db {
             .context("Failed to read SQLite PRAGMA user_version")?;
 
         if current_version > LATEST_SCHEMA_VERSION {
-            anyhow::bail!(
-                "Database schema version {current_version} is newer than this binary supports ({LATEST_SCHEMA_VERSION}); refusing to downgrade"
-            );
+            let compatible = read_schema_min_reader_for_version(&conn, current_version)
+                .is_some_and(|min_reader| min_reader <= LATEST_SCHEMA_VERSION);
+            if compatible {
+                tracing::info!(
+                    db_schema_version = current_version,
+                    binary_schema_version = LATEST_SCHEMA_VERSION,
+                    "Opening database with newer additive schema version"
+                );
+            } else {
+                anyhow::bail!(
+                    "Database schema version {current_version} is newer than this binary supports ({LATEST_SCHEMA_VERSION}); refusing to downgrade"
+                );
+            }
         }
 
         if current_version < LATEST_SCHEMA_VERSION {
@@ -481,7 +553,13 @@ impl Db {
                 tx.execute_batch("PRAGMA user_version = 9;")
                     .context("Failed to set PRAGMA user_version = 9")?;
             }
+            if current_version < 10 {
+                apply_migration_updater_settings(&tx)?;
+                tx.execute_batch("PRAGMA user_version = 10;")
+                    .context("Failed to set PRAGMA user_version = 10")?;
+            }
 
+            upsert_schema_meta(&tx)?;
             tx.commit()
                 .context("Failed to commit schema migration transaction")?;
             tracing::info!(
@@ -489,6 +567,11 @@ impl Db {
                 to_version = LATEST_SCHEMA_VERSION,
                 "Applied SQLite schema migrations"
             );
+        } else if current_version == LATEST_SCHEMA_VERSION
+            && read_schema_min_reader_for_version(&conn, LATEST_SCHEMA_VERSION)
+                != Some(MIN_READER_SCHEMA_VERSION)
+        {
+            upsert_schema_meta(&conn)?;
         }
 
         let now = now_iso();
@@ -5896,6 +5979,7 @@ fn take_pre_migration_backup(
         backup = %final_path.display(),
         "Created pre-migration SQLite backup"
     );
+    crate::backup::rotate_pre_migration_backups(&backups_dir, PRE_MIGRATION_RETAIN_COUNT);
     Ok(())
 }
 
@@ -6496,6 +6580,67 @@ fn apply_migration_channels(conn: &Connection) -> anyhow::Result<()> {
     )
     .context("Failed to finalize channels backfill and index in migration v9")?;
     Ok(())
+}
+
+fn apply_migration_updater_settings(conn: &Connection) -> anyhow::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS app_settings (
+             key TEXT PRIMARY KEY,
+             value TEXT NOT NULL,
+             updated_at TEXT NOT NULL,
+             updated_by TEXT
+         );
+         CREATE TABLE IF NOT EXISTS schema_meta (
+             id INTEGER PRIMARY KEY CHECK (id = 1),
+             schema_version INTEGER NOT NULL,
+             min_reader_version INTEGER NOT NULL,
+             updated_at TEXT NOT NULL
+         );",
+    )
+    .context("Failed to create app_settings and schema_meta tables in migration v10")?;
+
+    upsert_schema_meta(conn)?;
+    Ok(())
+}
+
+fn upsert_schema_meta(conn: &Connection) -> anyhow::Result<()> {
+    let now = now_iso();
+    conn.execute(
+        "INSERT INTO schema_meta (id, schema_version, min_reader_version, updated_at)
+         VALUES (1, ?1, ?2, ?3)
+         ON CONFLICT(id) DO UPDATE SET
+             schema_version = excluded.schema_version,
+             min_reader_version = excluded.min_reader_version,
+             updated_at = excluded.updated_at",
+        params![LATEST_SCHEMA_VERSION, MIN_READER_SCHEMA_VERSION, now],
+    )
+    .context("Failed to sync schema_meta compatibility marker")?;
+    Ok(())
+}
+
+fn read_schema_min_reader_for_version(conn: &Connection, expected_version: i64) -> Option<i64> {
+    let has_table: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_meta')",
+            [],
+            |r| r.get(0),
+        )
+        .ok()?;
+    if !has_table {
+        return None;
+    }
+    let (recorded_schema, min_reader): (i64, i64) = conn
+        .query_row(
+            "SELECT schema_version, min_reader_version FROM schema_meta WHERE id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .ok()?;
+    if recorded_schema == expected_version {
+        Some(min_reader)
+    } else {
+        None
+    }
 }
 
 fn ensure_column(

@@ -47,6 +47,11 @@ pub enum AlertEvent {
     OutageIssue(IssueSummary),
     VoteThreshold { issue: IssueSummary, threshold: i64 },
     TestAlert { actor_name: String },
+    SystemUpdate {
+        operation_id: String,
+        state_label: String,
+        summary: String,
+    },
 }
 
 impl AlertEvent {
@@ -56,6 +61,7 @@ impl AlertEvent {
             AlertEvent::OutageIssue(_) => "outage_issue",
             AlertEvent::VoteThreshold { .. } => "vote_threshold",
             AlertEvent::TestAlert { .. } => "test_alert",
+            AlertEvent::SystemUpdate { .. } => "system_update",
         }
     }
 
@@ -65,6 +71,9 @@ impl AlertEvent {
             AlertEvent::OutageIssue(issue) => format!("outage_issue:{}", issue.id),
             AlertEvent::VoteThreshold { issue, .. } => format!("vote_threshold:{}", issue.id),
             AlertEvent::TestAlert { .. } => format!("test_alert:{}", uuid::Uuid::new_v4()),
+            AlertEvent::SystemUpdate { operation_id, .. } => {
+                format!("system_update:{operation_id}")
+            }
         }
     }
 }
@@ -268,6 +277,26 @@ pub fn format_alert(event: &AlertEvent, public_url: &str) -> FormattedAlert {
                 pushover_priority: 0,
                 discord_color: 0x2EA043,
                 fields: vec![("Triggered by".to_string(), actor_name.clone(), true)],
+            }
+        }
+        AlertEvent::SystemUpdate {
+            operation_id,
+            state_label,
+            summary,
+        } => {
+            FormattedAlert {
+                title: format!("McHub update: {state_label}"),
+                body: summary.clone(),
+                link_url: Some(base.to_string()),
+                ntfy_priority: "4",
+                ntfy_tags: "warning",
+                gotify_priority: 7,
+                pushover_priority: 1,
+                discord_color: 0xD29922,
+                fields: vec![
+                    ("State".to_string(), state_label.clone(), true),
+                    ("Operation".to_string(), operation_id.clone(), true),
+                ],
             }
         }
     }

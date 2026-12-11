@@ -539,11 +539,21 @@ pub struct AppState {
     pub media_home_cache: MediaHomeCache,
     pub just_added_batcher: Arc<crate::ingest::JustAddedBatcher>,
     pub outbox_worker_lock: Arc<tokio::sync::Mutex<()>>,
+    pub backup_lock: Arc<std::sync::Mutex<()>>,
+    pub updater: Arc<crate::updater::UpdaterService>,
+    pub update_check_limiter: LoginRateLimiter,
+    pub update_action_limiter: LoginRateLimiter,
 }
 
 impl AppState {
-    pub fn new(config: Config) -> anyhow::Result<Arc<Self>> {
+    pub fn new(mut config: Config) -> anyhow::Result<Arc<Self>> {
         config.validate_demo_guard()?;
+
+        // Pin `dist_dir` to its canonical release slot directory once at startup so a
+        // mid-flight symlink swap cannot mix an old backend process with a new WASM bundle.
+        if let Ok(canonical_dist) = fs::canonicalize(&config.dist_dir) {
+            config.dist_dir = canonical_dist;
+        }
 
         fs::create_dir_all(&config.data_dir).with_context(|| {
             format!(
@@ -563,16 +573,18 @@ impl AppState {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
             .redirect(reqwest::redirect::Policy::none())
-            .user_agent("McHub/0.1")
+            .user_agent(concat!("McHub/", env!("MCHUB_EFFECTIVE_VERSION")))
             .build()
             .context("Failed to build HTTP client")?;
 
         let proxy_http = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::none())
-            .user_agent("McHub/0.1")
+            .user_agent(concat!("McHub/", env!("MCHUB_EFFECTIVE_VERSION")))
             .build()
             .context("Failed to build proxy HTTP client")?;
+
+        let updater = crate::updater::UpdaterService::new(&config)?;
 
         let chat_limiter = LoginRateLimiter::new(
             config.chat_rate_limit_max,
@@ -640,6 +652,10 @@ impl AppState {
             media_home_cache: MediaHomeCache::new(),
             just_added_batcher,
             outbox_worker_lock: Arc::new(tokio::sync::Mutex::new(())),
+            backup_lock: Arc::new(std::sync::Mutex::new(())),
+            updater,
+            update_check_limiter: LoginRateLimiter::new(6, Duration::from_secs(60)),
+            update_action_limiter: LoginRateLimiter::new(5, Duration::from_secs(300)),
         }))
     }
 }

@@ -2,6 +2,10 @@
 
 ARG RUST_VERSION=1-bookworm
 ARG TRUNK_VERSION=v0.22.2
+ARG MCHUB_RELEASE_VERSION=
+ARG MCHUB_GIT_SHA=
+ARG MCHUB_BUILD_CHANNEL=stable
+ARG MCHUB_BUILD_DATE=
 
 # ---------------------------------------------------------------------------
 # Stage 1: Build the Leptos WebAssembly frontend (`./dist`) on the build host.
@@ -34,6 +38,15 @@ COPY styles ./styles
 COPY scripts/finalize_dist.py ./scripts/finalize_dist.py
 COPY crates ./crates
 
+ARG MCHUB_RELEASE_VERSION
+ARG MCHUB_GIT_SHA
+ARG MCHUB_BUILD_CHANNEL
+ARG MCHUB_BUILD_DATE
+ENV MCHUB_RELEASE_VERSION=${MCHUB_RELEASE_VERSION} \
+    MCHUB_GIT_SHA=${MCHUB_GIT_SHA} \
+    MCHUB_BUILD_CHANNEL=${MCHUB_BUILD_CHANNEL} \
+    MCHUB_BUILD_DATE=${MCHUB_BUILD_DATE}
+
 RUN trunk build --release \
     && test -f /src/dist/index.html
 
@@ -46,6 +59,15 @@ WORKDIR /src
 
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
+
+ARG MCHUB_RELEASE_VERSION
+ARG MCHUB_GIT_SHA
+ARG MCHUB_BUILD_CHANNEL
+ARG MCHUB_BUILD_DATE
+ENV MCHUB_RELEASE_VERSION=${MCHUB_RELEASE_VERSION} \
+    MCHUB_GIT_SHA=${MCHUB_GIT_SHA} \
+    MCHUB_BUILD_CHANNEL=${MCHUB_BUILD_CHANNEL} \
+    MCHUB_BUILD_DATE=${MCHUB_BUILD_DATE}
 
 RUN cargo build --release --locked -p mchub-server
 
@@ -69,9 +91,13 @@ WORKDIR /app
 COPY --from=server-builder --chown=10001:10001 /src/target/release/mchub-server /app/mchub-server
 COPY --from=frontend-builder --chown=10001:10001 /src/dist /app/dist
 
+ARG MCHUB_BUILD_CHANNEL=stable
+
 ENV MCHUB_BIND=0.0.0.0:8080 \
     MCHUB_DATA_DIR=/data \
     MCHUB_DIST_DIR=/app/dist \
+    MCHUB_UPDATE_MODE=container \
+    MCHUB_BUILD_CHANNEL=${MCHUB_BUILD_CHANNEL} \
     RUST_LOG=mchub_server=info,tower_http=info
 
 VOLUME ["/data"]

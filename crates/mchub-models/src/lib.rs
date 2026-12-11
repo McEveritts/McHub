@@ -260,6 +260,12 @@ pub struct PublicConfig {
     pub jellyfin_configured: bool,
     pub jellyfin_public_url: Option<String>,
     pub seerr_configured: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_channel: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -2113,6 +2119,477 @@ pub struct BackupStatusResponse {
     pub retain_count: usize,
     pub backup_dir: String,
     pub backups: Vec<BackupFileInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pre_migration_backups: Vec<BackupFileInfo>,
+    #[serde(default)]
+    pub pre_migration_retain_count: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateChannel {
+    #[default]
+    Stable,
+    Nightly,
+}
+
+impl UpdateChannel {
+    pub const ALL: [Self; 2] = [Self::Stable, Self::Nightly];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Stable => "stable",
+            Self::Nightly => "nightly",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "stable" => Some(Self::Stable),
+            "nightly" => Some(Self::Nightly),
+            _ => None,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Stable => "Stable",
+            Self::Nightly => "Nightly",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateMode {
+    Systemd,
+    Container,
+    Managed,
+    Notify,
+    Off,
+    Demo,
+}
+
+impl UpdateMode {
+    pub const ALL: [Self; 6] = [
+        Self::Systemd,
+        Self::Container,
+        Self::Managed,
+        Self::Notify,
+        Self::Off,
+        Self::Demo,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Systemd => "systemd",
+            Self::Container => "container",
+            Self::Managed => "managed",
+            Self::Notify => "notify",
+            Self::Off => "off",
+            Self::Demo => "demo",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "systemd" => Some(Self::Systemd),
+            "container" => Some(Self::Container),
+            "managed" => Some(Self::Managed),
+            "notify" => Some(Self::Notify),
+            "off" => Some(Self::Off),
+            "demo" => Some(Self::Demo),
+            _ => None,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Systemd => "Systemd managed",
+            Self::Container => "Container image",
+            Self::Managed => "Marketplace managed",
+            Self::Notify => "Notify only",
+            Self::Off => "Disabled",
+            Self::Demo => "Demo preview",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpdateCapabilities {
+    pub can_check: bool,
+    pub can_change_channel: bool,
+    pub can_apply: bool,
+    pub can_rollback: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpdateDisabledReason {
+    pub code: String,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpdateBuildInfo {
+    pub version: String,
+    pub tag: String,
+    pub git_sha: String,
+    pub build_id: String,
+    pub build_channel: String,
+    #[serde(default)]
+    pub built_at: String,
+    pub arch: String,
+    pub updater_protocol: u32,
+    pub db_schema_version: i64,
+    pub db_min_reader_version: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpdateSlotInfo {
+    pub version: String,
+    pub tag: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub db_schema_version: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updater_protocol: Option<u32>,
+    #[serde(default)]
+    pub snapshot_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_created_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_schema_version: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpdateCheckSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_at: Option<String>,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limited_until: Option<String>,
+    #[serde(default)]
+    pub from_cache: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateSchemaChange {
+    #[default]
+    None,
+    Upgrade,
+    CompatibleDowngrade,
+    IncompatibleDowngrade,
+    Unknown,
+}
+
+impl UpdateSchemaChange {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Upgrade => "upgrade",
+            Self::CompatibleDowngrade => "compatible_downgrade",
+            Self::IncompatibleDowngrade => "incompatible_downgrade",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::None => "No schema change",
+            Self::Upgrade => "Schema upgrade",
+            Self::CompatibleDowngrade => "Compatible downgrade",
+            Self::IncompatibleDowngrade => "Incompatible schema downgrade",
+            Self::Unknown => "Unknown schema",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpdateReleaseInfo {
+    pub tag: String,
+    pub version: String,
+    pub channel: UpdateChannel,
+    pub prerelease: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_at: Option<String>,
+    pub html_url: String,
+    pub download_url: String,
+    pub asset_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_sha: Option<String>,
+    #[serde(default)]
+    pub notes_text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub db_schema_version: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub db_min_reader_version: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updater_protocol: Option<u32>,
+    #[serde(default)]
+    pub schema_change: UpdateSchemaChange,
+    #[serde(default)]
+    pub is_upgrade: bool,
+    #[serde(default)]
+    pub is_downgrade: bool,
+    #[serde(default)]
+    pub requires_schema_restore: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_snapshot: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_snapshot_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_command: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpdateSkippedRelease {
+    pub tag: String,
+    pub reason: String,
+    pub detail: String,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateOperationAction {
+    Apply,
+    Rollback,
+}
+
+impl UpdateOperationAction {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Apply => "apply",
+            Self::Rollback => "rollback",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Apply => "Update",
+            Self::Rollback => "Rollback",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateOperationState {
+    #[default]
+    Idle,
+    Requested,
+    Claimed,
+    Resolving,
+    Downloading,
+    Verifying,
+    Staged,
+    Stopping,
+    Snapshotting,
+    Swapping,
+    Starting,
+    Probing,
+    Succeeded,
+    RollingBack,
+    RolledBack,
+    Rejected,
+    FailedPreflight,
+    Failed,
+    RecoveryRequired,
+}
+
+impl UpdateOperationState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Requested => "requested",
+            Self::Claimed => "claimed",
+            Self::Resolving => "resolving",
+            Self::Downloading => "downloading",
+            Self::Verifying => "verifying",
+            Self::Staged => "staged",
+            Self::Stopping => "stopping",
+            Self::Snapshotting => "snapshotting",
+            Self::Swapping => "swapping",
+            Self::Starting => "starting",
+            Self::Probing => "probing",
+            Self::Succeeded => "succeeded",
+            Self::RollingBack => "rolling_back",
+            Self::RolledBack => "rolled_back",
+            Self::Rejected => "rejected",
+            Self::FailedPreflight => "failed_preflight",
+            Self::Failed => "failed",
+            Self::RecoveryRequired => "recovery_required",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Idle => "Idle",
+            Self::Requested => "Queued",
+            Self::Claimed => "Starting",
+            Self::Resolving => "Resolving release",
+            Self::Downloading => "Downloading archive",
+            Self::Verifying => "Verifying integrity",
+            Self::Staged => "Staged",
+            Self::Stopping => "Stopping server",
+            Self::Snapshotting => "Snapshotting database",
+            Self::Swapping => "Switching release slot",
+            Self::Starting => "Starting server",
+            Self::Probing => "Verifying health",
+            Self::Succeeded => "Completed",
+            Self::RollingBack => "Rolling back",
+            Self::RolledBack => "Rolled back",
+            Self::Rejected => "Rejected",
+            Self::FailedPreflight => "Preflight failed",
+            Self::Failed => "Failed",
+            Self::RecoveryRequired => "Recovery required",
+        }
+    }
+
+    pub const fn is_active(self) -> bool {
+        matches!(
+            self,
+            Self::Requested
+                | Self::Claimed
+                | Self::Resolving
+                | Self::Downloading
+                | Self::Verifying
+                | Self::Staged
+                | Self::Stopping
+                | Self::Snapshotting
+                | Self::Swapping
+                | Self::Starting
+                | Self::Probing
+                | Self::RollingBack
+        )
+    }
+
+    pub const fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Succeeded
+                | Self::RolledBack
+                | Self::Rejected
+                | Self::FailedPreflight
+                | Self::Failed
+                | Self::RecoveryRequired
+        )
+    }
+
+    pub const fn progress_percent(self) -> u8 {
+        match self {
+            Self::Idle => 0,
+            Self::Requested => 8,
+            Self::Claimed => 15,
+            Self::Resolving => 24,
+            Self::Downloading => 42,
+            Self::Verifying => 56,
+            Self::Staged => 64,
+            Self::Stopping => 72,
+            Self::Snapshotting => 80,
+            Self::Swapping => 86,
+            Self::Starting => 92,
+            Self::Probing => 96,
+            Self::RollingBack => 88,
+            Self::Succeeded
+            | Self::RolledBack
+            | Self::Rejected
+            | Self::FailedPreflight
+            | Self::Failed
+            | Self::RecoveryRequired => 100,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpdateOperationSummary {
+    pub id: String,
+    pub action: UpdateOperationAction,
+    pub state: UpdateOperationState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<UpdateChannel>,
+    pub from_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_version: Option<String>,
+    pub started_at: String,
+    pub updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_schema_version: Option<i64>,
+    #[serde(default)]
+    pub has_log: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpdateStatusResponse {
+    pub mode: UpdateMode,
+    pub repo: String,
+    pub capabilities: UpdateCapabilities,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disabled_reason: Option<UpdateDisabledReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_command: Option<String>,
+    pub layout_ok: bool,
+    pub recovery_required: bool,
+    pub allow_ui_downgrade: bool,
+    pub current: UpdateBuildInfo,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous: Option<UpdateSlotInfo>,
+    pub channel: UpdateChannel,
+    pub update_available: bool,
+    pub pinned_ahead_of_channel: bool,
+    pub last_check: UpdateCheckSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available: Option<UpdateReleaseInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<UpdateSkippedRelease>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<UpdateOperationSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_operations: Vec<UpdateOperationSummary>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SetUpdateChannelRequest {
+    pub channel: UpdateChannel,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ApplyUpdateRequest {
+    pub target_tag: String,
+    pub expected_current_version: String,
+    #[serde(default)]
+    pub allow_schema_restore: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acknowledge_data_loss_since: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RollbackUpdateRequest {
+    pub expected_current_version: String,
+    #[serde(default)]
+    pub restore_snapshot: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpdateOperationAccepted {
+    pub operation_id: String,
+    pub action: UpdateOperationAction,
+    pub state: UpdateOperationState,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]

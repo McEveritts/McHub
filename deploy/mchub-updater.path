@@ -1,0 +1,12 @@
+[Unit]
+Description=Watch for McHub self-update requests
+Documentation=https://github.com/McEveritts/McHub
+
+[Path]
+PathExists=/var/lib/mchub/updater/request.json
+Unit=mchub-updater.service
+TriggerLimitIntervalSec=60
+TriggerLimitBurst=4
+
+[Install]
+WantedBy=multi-user.target

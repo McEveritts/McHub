@@ -192,6 +192,19 @@ pub struct Config {
     pub retention_device_days: i64,
     pub demo_mode: bool,
     pub demo_allow_public: bool,
+    pub update_mode_override: Option<mchub_models::UpdateMode>,
+    pub update_repo: String,
+    pub update_allowed_authors: Vec<String>,
+    pub update_github_token: Option<String>,
+    pub update_check_interval_hours: u64,
+    pub update_root_dir: PathBuf,
+    pub update_state_dir: PathBuf,
+    pub update_service_name: String,
+    pub update_allow_ui_downgrade: bool,
+    pub update_require_provenance: bool,
+    pub update_api_base: String,
+    pub update_download_base: String,
+    pub update_allow_insecure_loopback: bool,
 }
 
 fn redacted_opt<T>(opt: &Option<T>) -> Option<&'static str> {
@@ -278,6 +291,28 @@ impl fmt::Debug for Config {
             .field("retention_device_days", &self.retention_device_days)
             .field("demo_mode", &self.demo_mode)
             .field("demo_allow_public", &self.demo_allow_public)
+            .field("update_mode_override", &self.update_mode_override)
+            .field("update_repo", &self.update_repo)
+            .field("update_allowed_authors", &self.update_allowed_authors)
+            .field(
+                "update_github_token",
+                &redacted_opt(&self.update_github_token),
+            )
+            .field(
+                "update_check_interval_hours",
+                &self.update_check_interval_hours,
+            )
+            .field("update_root_dir", &self.update_root_dir)
+            .field("update_state_dir", &self.update_state_dir)
+            .field("update_service_name", &self.update_service_name)
+            .field("update_allow_ui_downgrade", &self.update_allow_ui_downgrade)
+            .field("update_require_provenance", &self.update_require_provenance)
+            .field("update_api_base", &self.update_api_base)
+            .field("update_download_base", &self.update_download_base)
+            .field(
+                "update_allow_insecure_loopback",
+                &self.update_allow_insecure_loopback,
+            )
             .finish()
     }
 }
@@ -289,6 +324,10 @@ impl Config {
 
     pub fn issue_uploads_dir(&self) -> PathBuf {
         self.data_dir.join("uploads").join("issues")
+    }
+
+    pub fn updater_dir(&self) -> PathBuf {
+        self.data_dir.join("updater")
     }
 
     pub fn configured_alert_channels(&self) -> Vec<String> {
@@ -360,6 +399,22 @@ impl Config {
             retention_device_days: 90,
             demo_mode: true,
             demo_allow_public: false,
+            update_mode_override: Some(mchub_models::UpdateMode::Off),
+            update_repo: crate::updater::version::DEFAULT_UPDATE_REPO.to_string(),
+            update_allowed_authors: crate::updater::version::DEFAULT_ALLOWED_AUTHORS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            update_github_token: None,
+            update_check_interval_hours: 12,
+            update_root_dir: PathBuf::from("/opt/mchub"),
+            update_state_dir: PathBuf::from("/var/lib/mchub-updater"),
+            update_service_name: "mchub".to_string(),
+            update_allow_ui_downgrade: false,
+            update_require_provenance: false,
+            update_api_base: "https://api.github.com".to_string(),
+            update_download_base: "https://github.com".to_string(),
+            update_allow_insecure_loopback: false,
         }
     }
 
@@ -536,6 +591,92 @@ impl Config {
         let retention_audit_days = parse_i64_env("MCHUB_RETENTION_AUDIT_DAYS", 365).clamp(7, 3650);
         let retention_draft_days = parse_i64_env("MCHUB_RETENTION_DRAFT_DAYS", 30).clamp(1, 365);
         let retention_device_days = parse_i64_env("MCHUB_RETENTION_DEVICE_DAYS", 90).clamp(1, 3650);
+        let update_mode_override = match env_non_empty("MCHUB_UPDATE_MODE") {
+            Some(raw) => {
+                let parsed = mchub_models::UpdateMode::parse(&raw).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "MCHUB_UPDATE_MODE must be one of: off, notify, container, managed, systemd (got '{raw}')"
+                    )
+                })?;
+                if parsed == mchub_models::UpdateMode::Demo {
+                    anyhow::bail!(
+                        "MCHUB_UPDATE_MODE=demo cannot be set directly; use MCHUB_DEMO_MODE=true"
+                    );
+                }
+                Some(parsed)
+            }
+            None => None,
+        };
+        let update_repo = env_non_empty("MCHUB_UPDATE_REPO")
+            .unwrap_or_else(|| crate::updater::version::DEFAULT_UPDATE_REPO.to_string());
+        if !crate::updater::version::is_valid_repo_slug(&update_repo) {
+            anyhow::bail!(
+                "MCHUB_UPDATE_REPO must be a valid GitHub 'owner/repo' slug (got '{update_repo}')"
+            );
+        }
+        let update_allowed_authors: Vec<String> = match env_non_empty("MCHUB_UPDATE_ALLOWED_AUTHORS")
+        {
+            Some(raw) => {
+                let list: Vec<String> = raw
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if list.is_empty() {
+                    anyhow::bail!(
+                        "MCHUB_UPDATE_ALLOWED_AUTHORS must contain at least one author login"
+                    );
+                }
+                list
+            }
+            None => crate::updater::version::DEFAULT_ALLOWED_AUTHORS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+        };
+        let update_github_token = env_non_empty("MCHUB_UPDATE_GITHUB_TOKEN");
+        let update_check_interval_hours = match env_non_empty("MCHUB_UPDATE_CHECK_INTERVAL_HOURS") {
+            Some(raw) => raw
+                .parse::<u64>()
+                .with_context(|| {
+                    format!("MCHUB_UPDATE_CHECK_INTERVAL_HOURS must be an integer (got '{raw}')")
+                })?
+                .clamp(1, 168),
+            None => 12,
+        };
+        let update_root_dir = env_non_empty("MCHUB_UPDATE_ROOT_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/opt/mchub"));
+        let update_state_dir = env_non_empty("MCHUB_UPDATE_STATE_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/var/lib/mchub-updater"));
+        let update_service_name = env_non_empty("MCHUB_UPDATE_SERVICE_NAME")
+            .unwrap_or_else(|| "mchub".to_string());
+        if !crate::updater::version::is_valid_service_name(&update_service_name) {
+            anyhow::bail!(
+                "MCHUB_UPDATE_SERVICE_NAME contains invalid characters (got '{update_service_name}')"
+            );
+        }
+        let update_allow_ui_downgrade = parse_bool_env("MCHUB_UPDATE_ALLOW_UI_DOWNGRADE", false);
+        let update_require_provenance = parse_bool_env("MCHUB_UPDATE_REQUIRE_PROVENANCE", false);
+        let update_api_base = match env_non_empty("MCHUB_UPDATE_API_BASE") {
+            Some(raw) => crate::updater::github::validate_github_base_url(
+                "MCHUB_UPDATE_API_BASE",
+                &raw,
+                false,
+            )
+            .map_err(anyhow::Error::msg)?,
+            None => "https://api.github.com".to_string(),
+        };
+        let update_download_base = match env_non_empty("MCHUB_UPDATE_DOWNLOAD_BASE") {
+            Some(raw) => crate::updater::github::validate_github_base_url(
+                "MCHUB_UPDATE_DOWNLOAD_BASE",
+                &raw,
+                false,
+            )
+            .map_err(anyhow::Error::msg)?,
+            None => "https://github.com".to_string(),
+        };
 
         let cfg = Self {
             bind_addr,
@@ -585,6 +726,19 @@ impl Config {
             retention_device_days,
             demo_mode,
             demo_allow_public,
+            update_mode_override,
+            update_repo,
+            update_allowed_authors,
+            update_github_token,
+            update_check_interval_hours,
+            update_root_dir,
+            update_state_dir,
+            update_service_name,
+            update_allow_ui_downgrade,
+            update_require_provenance,
+            update_api_base,
+            update_download_base,
+            update_allow_insecure_loopback: false,
         };
         cfg.validate_demo_guard()?;
         Ok(cfg)
@@ -601,6 +755,7 @@ impl Config {
     }
 
     pub fn public_config(&self) -> PublicConfig {
+        let build = crate::updater::version::current_build_info(None);
         PublicConfig {
             app_name: "McHub".to_string(),
             public_url: self.public_url.clone(),
@@ -608,6 +763,9 @@ impl Config {
             jellyfin_configured: self.jellyfin_url.is_some(),
             jellyfin_public_url: self.jellyfin_public_url.clone(),
             seerr_configured: self.jellyseerr_url.is_some(),
+            version: Some(build.version),
+            build_id: Some(build.build_id),
+            build_channel: Some(build.build_channel),
         }
     }
 }

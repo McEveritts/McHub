@@ -12,6 +12,7 @@ use crate::{
 };
 
 pub fn run_backup(state: &AppState, actor: Option<&UserSummary>) -> ApiResult<BackupFileInfo> {
+    let _guard = state.backup_lock.lock().unwrap_or_else(|e| e.into_inner());
     let dir = state.config.backup_dir();
     fs::create_dir_all(&dir)
         .map_err(|e| ApiError::Internal(format!("Failed to create backup directory: {e}")))?;
@@ -79,18 +80,22 @@ pub fn run_backup(state: &AppState, actor: Option<&UserSummary>) -> ApiResult<Ba
 
 pub fn list_backups(config: &Config) -> ApiResult<BackupStatusResponse> {
     let dir = config.backup_dir();
-    let backups = scan_backup_files(&dir);
+    let backups = scan_backup_files(&dir, "mchub-backup-");
+    let pre_migration_backups = scan_backup_files(&dir, "pre-migration-");
     Ok(BackupStatusResponse {
         enabled: config.backup_enabled,
         interval_hours: config.backup_interval_hours,
         retain_count: config.backup_retain_count,
         backup_dir: dir.display().to_string(),
         backups,
+        pre_migration_backups,
+        pre_migration_retain_count: crate::db::PRE_MIGRATION_RETAIN_COUNT,
     })
 }
 
-/// Strictly resolves a backup filename against `list_backups`, rejecting any path traversal,
-/// unlisted file, or symlink escaping the backup directory.
+/// Strictly resolves a backup filename against `list_backups` (scheduled/manual backups and
+/// automatic `pre-migration-*` snapshots), rejecting any path traversal, unlisted file, or
+/// symlink escaping the backup directory.
 pub fn resolve_backup_for_download(
     config: &Config,
     requested_name: &str,
@@ -99,6 +104,7 @@ pub fn resolve_backup_for_download(
     let info = listed
         .backups
         .into_iter()
+        .chain(listed.pre_migration_backups)
         .find(|b| b.filename == requested_name)
         .ok_or_else(|| ApiError::NotFound("Backup not found".into()))?;
 
@@ -155,8 +161,35 @@ pub fn next_backup_delay(config: &Config) -> std::time::Duration {
 }
 
 pub fn rotate_backups(dir: &Path, retain_count: usize) {
+    rotate_backups_with_prefix(dir, "mchub-backup-", retain_count);
+}
+
+pub fn rotate_pre_migration_backups(dir: &Path, retain_count: usize) {
+    rotate_backups_with_prefix(dir, "pre-migration-", retain_count);
+}
+
+pub fn find_latest_compatible_pre_migration_backup(
+    config: &Config,
+    max_schema_version: i64,
+) -> Option<BackupFileInfo> {
+    let dir = config.backup_dir();
+    scan_backup_files(&dir, "pre-migration-")
+        .into_iter()
+        .find(|info| {
+            parse_pre_migration_from_version(&info.filename)
+                .is_some_and(|from_ver| from_ver <= max_schema_version)
+        })
+}
+
+pub fn parse_pre_migration_from_version(filename: &str) -> Option<i64> {
+    let rest = filename.strip_prefix("pre-migration-v")?;
+    let (from_str, _) = rest.split_once("-to-v")?;
+    from_str.parse::<i64>().ok()
+}
+
+fn rotate_backups_with_prefix(dir: &Path, prefix: &str, retain_count: usize) {
     let keep = retain_count.max(1);
-    let files = scan_backup_files(dir);
+    let files = scan_backup_files(dir, prefix);
     for old in files.into_iter().skip(keep) {
         let path = dir.join(&old.filename);
         if let Err(err) = fs::remove_file(&path) {
@@ -165,14 +198,14 @@ pub fn rotate_backups(dir: &Path, retain_count: usize) {
     }
 }
 
-fn scan_backup_files(dir: &Path) -> Vec<BackupFileInfo> {
+fn scan_backup_files(dir: &Path, prefix: &str) -> Vec<BackupFileInfo> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
     };
     let mut out: Vec<(std::time::SystemTime, BackupFileInfo)> = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        if !name.starts_with("mchub-backup-") || !name.ends_with(".sqlite") {
+        if !name.starts_with(prefix) || !name.ends_with(".sqlite") {
             continue;
         }
         let Ok(meta) = entry.metadata() else {

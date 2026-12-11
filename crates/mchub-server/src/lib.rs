@@ -19,6 +19,7 @@ pub mod seerr;
 pub mod state;
 pub mod sync;
 pub mod upcoming;
+pub mod updater;
 pub mod webhooks;
 
 use crate::error::ApiError;

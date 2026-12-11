@@ -727,7 +727,9 @@ fn ToastHost() -> impl IntoView {
                                         type="button"
                                         class="af-v2-btn af-v2-btn--xs"
                                         data-tone="accent"
-                                        on:click=move |_| cb.run(())
+                                        on:click=move |_| {
+                                            let _ = cb.try_run(());
+                                        }
                                     >
                                         {label}
                                     </button>
@@ -754,6 +756,7 @@ fn AuthenticatedShell() -> impl IntoView {
     let ctx = crate::app();
     let ws_state = StoredValue::new_local(Rc::new(RefCell::new(WsManagerState::new())));
     let ops_drawer_open = RwSignal::new(false);
+    let ops_initial_tab = RwSignal::new(None::<crate::admin_pulse::OpsTab>);
     let sessions_modal_open = RwSignal::new(false);
     let notif_settings_open = RwSignal::new(false);
     let your_data_open = RwSignal::new(false);
@@ -803,7 +806,14 @@ fn AuthenticatedShell() -> impl IntoView {
         if connected {
             let was_showing = show_offline_strip.get_untracked();
             show_offline_strip.set(false);
-            if was_showing {
+            let suppress_toast = ctx.server_updated_version.with_untracked(Option::is_some)
+                || crate::read_storage("mchub-active-update-op")
+                    .is_some_and(|s| !s.trim().is_empty())
+                || ctx.toast.with_untracked(|t| {
+                    t.as_ref()
+                        .is_some_and(|item| item.action_label.is_some() || item.tone != "ok")
+                });
+            if was_showing && !suppress_toast {
                 ctx.show_toast("ok", "Back online.");
             }
         } else {
@@ -948,6 +958,20 @@ fn AuthenticatedShell() -> impl IntoView {
     let instance_host = Memo::new(move |_| {
         ctx.config
             .with(|c| instance_host_info(c.as_ref().map(|cfg| cfg.public_url.as_str())))
+    });
+
+    let app_version_label = Memo::new(move |_| {
+        let raw = ctx
+            .config
+            .with(|c| {
+                c.as_ref()
+                    .and_then(|cfg| cfg.version.clone())
+                    .filter(|v| !v.trim().is_empty())
+            })
+            .unwrap_or_else(|| crate::WEB_VERSION.to_string());
+        let trimmed = raw.trim();
+        let stripped = trimmed.strip_prefix('v').unwrap_or(trimmed);
+        format!("v{stripped}")
     });
 
     let retry_ws_reconnect = move |_| {
@@ -1145,6 +1169,53 @@ fn AuthenticatedShell() -> impl IntoView {
                             {move || if ctx.is_light() { "Light" } else { "Dark" }}
                         </span>
                     </button>
+                    {move || {
+                        if is_admin_memo.get() {
+                            view! {
+                                <button
+                                    type="button"
+                                    class="af-sidebar-version af-sidebar-version--btn"
+                                    aria-label=move || match ctx.update_available_tag.get() {
+                                        Some(tag) => format!(
+                                            "McHub {}, update {tag} available. Open updates.",
+                                            app_version_label.get()
+                                        ),
+                                        None => format!(
+                                            "McHub {}. Open system updates.",
+                                            app_version_label.get()
+                                        ),
+                                    }
+                                    title=move || match ctx.update_available_tag.get() {
+                                        Some(tag) => format!("Update {tag} available"),
+                                        None => "System updates".to_string(),
+                                    }
+                                    on:click=move |_| {
+                                        devices_open.set(false);
+                                        account_open.set(false);
+                                        ctx.notif_popover_open.set(false);
+                                        ops_initial_tab
+                                            .set(Some(crate::admin_pulse::OpsTab::Updates));
+                                        ops_drawer_open.set(true);
+                                    }
+                                >
+                                    <span>{move || app_version_label.get()}</span>
+                                    {move || {
+                                        ctx.update_available_tag.with(Option::is_some).then(|| {
+                                            view! { <span class="mh-ops-update-dot" aria-hidden="true"></span> }
+                                        })
+                                    }}
+                                </button>
+                            }
+                            .into_any()
+                        } else {
+                            view! {
+                                <span class="af-sidebar-version">
+                                    {move || app_version_label.get()}
+                                </span>
+                            }
+                            .into_any()
+                        }
+                    }}
                 </div>
             </aside>
 
@@ -1558,12 +1629,32 @@ fn AuthenticatedShell() -> impl IntoView {
                                         id="header-admin-ops-btn"
                                         type="button"
                                         class="af-header-admin-btn"
-                                        aria-label="Admin Operations"
+                                        aria-label=move || {
+                                            let reports = ctx.open_reports_count.get();
+                                            let upd = ctx.update_available_tag.get();
+                                            match (reports > 0, upd) {
+                                                (true, Some(tag)) => format!(
+                                                    "Admin Operations, {reports} open reports, update {tag} available"
+                                                ),
+                                                (true, None) => format!(
+                                                    "Admin Operations, {reports} open reports"
+                                                ),
+                                                (false, Some(tag)) => format!(
+                                                    "Admin Operations, update {tag} available"
+                                                ),
+                                                (false, None) => "Admin Operations".to_string(),
+                                            }
+                                        }
                                         title="Admin Operations"
                                         on:click=move |_| {
                                             devices_open.set(false);
                                             account_open.set(false);
                                             ctx.notif_popover_open.set(false);
+                                            if ctx.open_reports_count.get_untracked() == 0
+                                                && ctx.update_available_tag.with_untracked(Option::is_some)
+                                            {
+                                                ops_initial_tab.set(Some(crate::admin_pulse::OpsTab::Updates));
+                                            }
                                             ops_drawer_open.set(true);
                                         }
                                     >
@@ -1571,14 +1662,24 @@ fn AuthenticatedShell() -> impl IntoView {
                                         <span class="af-header-btn-label">"Operations"</span>
                                         {move || {
                                             let count = ctx.open_reports_count.get();
-                                            (count > 0).then(|| view! {
-                                                <span
-                                                    class="mh-ops-header-badge"
-                                                    aria-label=format!("{count} open moderation reports")
-                                                >
-                                                    {if count > 99 { "99+".to_string() } else { count.to_string() }}
-                                                </span>
-                                            })
+                                            if count > 0 {
+                                                view! {
+                                                    <span
+                                                        class="mh-ops-header-badge"
+                                                        aria-hidden="true"
+                                                    >
+                                                        {if count > 99 { "99+".to_string() } else { count.to_string() }}
+                                                    </span>
+                                                }
+                                                .into_any()
+                                            } else if ctx.update_available_tag.with(Option::is_some) {
+                                                view! {
+                                                    <span class="mh-ops-update-dot" aria-hidden="true"></span>
+                                                }
+                                                .into_any()
+                                            } else {
+                                                ().into_any()
+                                            }
                                         }}
                                     </button>
                                 }
@@ -1630,8 +1731,13 @@ fn AuthenticatedShell() -> impl IntoView {
                                             >
                                                 <div class="mh-account-head">
                                                     <span class="mh-account-name">{menu_name.clone()}</span>
-                                                    <span class="mh-account-handle">
-                                                        {format!("@{}", username)}
+                                                    <span class="mh-account-meta">
+                                                        <span class="mh-account-handle">
+                                                            {format!("@{}", username)}
+                                                        </span>
+                                                        <span class="mh-account-version">
+                                                            {move || app_version_label.get()}
+                                                        </span>
                                                     </span>
                                                 </div>
 
@@ -1641,13 +1747,67 @@ fn AuthenticatedShell() -> impl IntoView {
                                                             type="button"
                                                             class="mh-menu-item"
                                                             role="menuitem"
+                                                            aria-label=move || {
+                                                                let reports =
+                                                                    ctx.open_reports_count.get();
+                                                                let upd = ctx
+                                                                    .update_available_tag
+                                                                    .get();
+                                                                let noun = if reports == 1 {
+                                                                    "report"
+                                                                } else {
+                                                                    "reports"
+                                                                };
+                                                                match (reports > 0, upd) {
+                                                                    (true, Some(tag)) => format!(
+                                                                        "Admin Operations, \
+                                                                         {reports} open {noun}, \
+                                                                         update {tag} available"
+                                                                    ),
+                                                                    (true, None) => format!(
+                                                                        "Admin Operations, \
+                                                                         {reports} open {noun}"
+                                                                    ),
+                                                                    (false, Some(tag)) => format!(
+                                                                        "Admin Operations, \
+                                                                         update {tag} available"
+                                                                    ),
+                                                                    (false, None) => {
+                                                                        "Admin Operations"
+                                                                            .to_string()
+                                                                    }
+                                                                }
+                                                            }
                                                             on:click=move |_| {
                                                                 account_open.set(false);
+                                                                if ctx.open_reports_count.get_untracked() == 0
+                                                                    && ctx.update_available_tag.with_untracked(Option::is_some)
+                                                                {
+                                                                    ops_initial_tab.set(Some(crate::admin_pulse::OpsTab::Updates));
+                                                                }
                                                                 ops_drawer_open.set(true);
                                                             }
                                                         >
                                                             <Icon name=IconName::Activity class="af-icon--sm" />
                                                             <span>"Admin Operations"</span>
+                                                            {move || {
+                                                                let count = ctx.open_reports_count.get();
+                                                                if count > 0 {
+                                                                    view! {
+                                                                        <span class="mh-ops-tab-badge mh-menu-value" aria-hidden="true">
+                                                                            {if count > 99 { "99+".to_string() } else { count.to_string() }}
+                                                                        </span>
+                                                                    }
+                                                                    .into_any()
+                                                                } else if ctx.update_available_tag.with(Option::is_some) {
+                                                                    view! {
+                                                                        <span class="mh-ops-update-dot mh-menu-value" aria-hidden="true"></span>
+                                                                    }
+                                                                    .into_any()
+                                                                } else {
+                                                                    ().into_any()
+                                                                }
+                                                            }}
                                                         </button>
                                                         <button
                                                             type="button"
@@ -1874,6 +2034,49 @@ fn AuthenticatedShell() -> impl IntoView {
                     </div>
                 </Show>
 
+                <Show when=move || {
+                    !show_offline_strip.get()
+                        && ctx.server_updated_version.with(Option::is_some)
+                        && !ctx.server_update_dismissed.get()
+                }>
+                    <div class="mh-update-strip" role="status" aria-live="polite">
+                        <span class="mh-update-strip-copy">
+                            <Dot tone="accent" />
+                            <span>
+                                {move || {
+                                    let raw = ctx.server_updated_version.get().unwrap_or_default();
+                                    let trimmed = raw.trim();
+                                    let ver = trimmed.strip_prefix('v').unwrap_or(trimmed);
+                                    format!("McHub updated to v{ver} — reload for the latest interface.")
+                                }}
+                            </span>
+                        </span>
+                        <div class="mh-update-strip-actions">
+                            <button
+                                type="button"
+                                class="af-v2-btn af-v2-btn--xs"
+                                data-tone="accent"
+                                on:click=move |_| {
+                                    if let Some(window) = web_sys::window() {
+                                        let _ = window.location().reload();
+                                    }
+                                }
+                            >
+                                "Reload"
+                            </button>
+                            <button
+                                type="button"
+                                class="af-v2-icon-btn af-v2-icon-btn--sm"
+                                data-variant="ghost"
+                                aria-label="Dismiss update notice"
+                                on:click=move |_| ctx.server_update_dismissed.set(true)
+                            >
+                                <Icon name=IconName::X class="af-icon--sm" />
+                            </button>
+                        </div>
+                    </div>
+                </Show>
+
                 <modals::AnnouncementBanner pinned_only=true />
 
                 <main
@@ -2021,9 +2224,14 @@ fn AuthenticatedShell() -> impl IntoView {
             <crate::account::NotificationSettingsModal open=notif_settings_open />
             <crate::account::YourDataModal open=your_data_open />
             {move || {
-                is_admin_memo
-                    .get()
-                    .then(|| view! { <crate::admin_pulse::AdminOpsDrawer open=ops_drawer_open /> })
+                is_admin_memo.get().then(|| {
+                    view! {
+                        <crate::admin_pulse::AdminOpsDrawer
+                            open=ops_drawer_open
+                            initial_tab=ops_initial_tab
+                        />
+                    }
+                })
             }}
         </div>
     }

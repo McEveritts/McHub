@@ -1,0 +1,41 @@
+[Unit]
+Description=McHub Self-Update Worker
+Documentation=https://github.com/McEveritts/McHub
+After=network-online.target
+Wants=network-online.target
+OnFailure=mchub.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/mchub/current/mchub-server release process-request
+
+# Privileged updater lock, receipts, history, and worker logs (survives mchub.service restart).
+# Provisioned as 0750 root:mchub via deploy/mchub-updater.tmpfiles.conf rather than StateDirectory=,
+# because systemd resets StateDirectory= ownership recursively to root:root on root-owned units,
+# which would strip group read access from user mchub.
+Environment=MCHUB_DATA_DIR=/var/lib/mchub
+Environment=MCHUB_UPDATE_ROOT_DIR=/opt/mchub
+Environment=MCHUB_UPDATE_STATE_DIR=/var/lib/mchub-updater
+Environment=MCHUB_UPDATE_SERVICE_NAME=mchub
+# Do not load /etc/mchub/mchub.env via EnvironmentFile= to avoid privilege escalation if writable
+# by the service account. `mchub-server release process-request` reads root-only 0600
+# /etc/mchub/updater.env (or strictly root-owned, non-group/world-writable /etc/mchub/mchub.env)
+# directly after verifying ownership and file mode.
+
+UMask=0022
+TimeoutStartSec=15min
+
+# File permission & privilege hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/opt/mchub /var/lib/mchub /var/lib/mchub-updater
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+# CAP_KILL allows signaling UID-dropped child helper processes on timeout.
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_CHOWN CAP_KILL
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+MemoryDenyWriteExecute=true
+LockPersonality=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service

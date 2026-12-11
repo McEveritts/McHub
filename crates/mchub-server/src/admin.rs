@@ -73,6 +73,7 @@ pub fn api_router() -> Router<Arc<AppState>> {
         )
         .route("/channels/reorder", post(reorder_admin_channels))
         .route("/channels/{slug}", patch(update_admin_channel))
+        .nest("/updates", crate::updater::api_router())
 }
 
 pub(crate) async fn require_admin_revalidated(

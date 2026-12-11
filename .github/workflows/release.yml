@@ -2,40 +2,308 @@ name: Release
 
 on:
   push:
+    branches:
+      - main
+      - nightly
     tags:
       - "v*"
+      - "!v*-nightly.*"
   workflow_dispatch:
     inputs:
-      tag:
-        description: "Existing release tag to rebuild and republish (e.g. v0.1.5)"
+      mode:
+        description: "Release mode"
         required: true
+        default: "nightly"
+        type: choice
+        options:
+          - nightly
+          - rebuild-stable
+      tag:
+        description: "Existing stable release tag to rebuild (requires updater build-info CLI support)"
+        required: false
         type: string
 
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   CARGO_TERM_COLOR: always
   TRUNK_VERSION: "v0.22.2"
-  RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
 
 jobs:
+  resolve:
+    name: Resolve release metadata
+    runs-on: ubuntu-latest
+    outputs:
+      publish: ${{ steps.meta.outputs.publish }}
+      channel: ${{ steps.meta.outputs.channel }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      release_version: ${{ steps.meta.outputs.release_version }}
+      git_sha: ${{ steps.meta.outputs.git_sha }}
+      built_at: ${{ steps.meta.outputs.built_at }}
+      source_ref: ${{ steps.meta.outputs.source_ref }}
+      sync_nightly: ${{ steps.meta.outputs.sync_nightly }}
+      is_highest_stable: ${{ steps.meta.outputs.is_highest_stable }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      is_rebuild: ${{ steps.meta.outputs.is_rebuild }}
+    steps:
+      - name: Checkout repository metadata
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Compute release coordinates
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          SOURCE_REF: ${{ github.ref }}
+          HEAD_SHA: ${{ github.sha }}
+          RUN_NUMBER: ${{ github.run_number }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          INPUT_MODE: ${{ inputs.mode }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --prune origin "+refs/heads/main:refs/remotes/origin/main"
+          git fetch --no-tags origin "+refs/heads/nightly:refs/remotes/origin/nightly" 2>/dev/null || true
+          git fetch --tags --force origin
+
+          python3 - <<'PY'
+          from datetime import datetime, timezone
+          import os
+          import re
+          import subprocess
+          import sys
+          import tomllib
+
+          STABLE_TAG_RE = re.compile(r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
+          STABLE_VER_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
+          NIGHTLY_TAG_RE = re.compile(r"^v.*-nightly\.")
+
+          def fail(msg: str) -> None:
+              print(f"::error::{msg}")
+              sys.exit(1)
+
+          def git(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+              return subprocess.run(
+                  ["git", *args],
+                  check=check,
+                  text=True,
+                  capture_output=True,
+              )
+
+          def ref_exists(ref: str) -> bool:
+              return git("rev-parse", "-q", "--verify", ref, check=False).returncode == 0
+
+          def is_ancestor(ancestor: str, descendant: str) -> bool:
+              return git("merge-base", "--is-ancestor", ancestor, descendant, check=False).returncode == 0
+
+          def parse_stable_tag(tag: str) -> tuple[int, int, int] | None:
+              m = STABLE_TAG_RE.match(tag)
+              if not m:
+                  return None
+              return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+
+          def compute_is_highest_stable(tag: str) -> bool:
+              target = parse_stable_tag(tag)
+              if target is None:
+                  return False
+              raw_tags = git("tag", "--list", "v*").stdout.splitlines()
+              versions = [v for t in raw_tags if (v := parse_stable_tag(t.strip())) is not None]
+              if not versions:
+                  return True
+              return target >= max(versions)
+
+          def read_workspace_version(sha: str) -> str:
+              proc = git("show", f"{sha}:Cargo.toml", check=False)
+              if proc.returncode != 0:
+                  fail(f"Could not read Cargo.toml at {sha}: {proc.stderr.strip()}")
+              data = tomllib.loads(proc.stdout)
+              version = data.get("workspace", {}).get("package", {}).get("version")
+              if not isinstance(version, str) or not STABLE_VER_RE.match(version):
+                  fail(f"Invalid [workspace.package].version in Cargo.toml at {sha}: {version!r}")
+              return version
+
+          def compute_nightly_tag(sha: str, run_number: str, run_attempt: str) -> str:
+              base = read_workspace_version(sha)
+              major, minor, patch = (int(part) for part in base.split("."))
+              while ref_exists(f"refs/tags/v{major}.{minor}.{patch}"):
+                  patch += 1
+              return f"v{major}.{minor}.{patch}-nightly.{run_number}.{run_attempt}"
+
+          def append_summary(markdown: str) -> None:
+              summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+              if summary_path:
+                  with open(summary_path, "a", encoding="utf-8") as fh:
+                      fh.write(markdown + "\n")
+
+          event_name = os.environ["EVENT_NAME"]
+          source_ref = os.environ["SOURCE_REF"]
+          head_sha = os.environ["HEAD_SHA"]
+          run_number = os.environ["RUN_NUMBER"]
+          run_attempt = os.environ["RUN_ATTEMPT"]
+          input_mode = os.environ.get("INPUT_MODE", "").strip()
+          input_tag = os.environ.get("INPUT_TAG", "").strip()
+          built_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+          publish = False
+          channel = "nightly"
+          release_tag = ""
+          git_sha = head_sha
+          sync_nightly = False
+          is_highest_stable = False
+          prerelease = True
+          is_rebuild = False
+
+          if event_name == "push" and source_ref.startswith("refs/tags/"):
+              tag = source_ref.removeprefix("refs/tags/")
+              if NIGHTLY_TAG_RE.match(tag):
+                  print(f"::notice::Ignoring nightly tag push {tag}.")
+              else:
+                  if parse_stable_tag(tag) is None:
+                      fail(
+                          f"Stable release tag {tag!r} must strictly match "
+                          "vMAJOR.MINOR.PATCH (no leading zeros or suffixes)."
+                      )
+                  git_sha = git("rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}").stdout.strip()
+                  ws_version = read_workspace_version(git_sha)
+                  expected_tag = f"v{ws_version}"
+                  if tag != expected_tag:
+                      fail(
+                          f"Tag {tag} does not match [workspace.package].version "
+                          f"{ws_version} (expected {expected_tag}) at commit {git_sha}."
+                      )
+                  if not ref_exists("refs/remotes/origin/main"):
+                      fail("Remote branch origin/main could not be found for ancestry check.")
+                  if not is_ancestor(git_sha, "refs/remotes/origin/main"):
+                      fail(
+                          f"Tag {tag} ({git_sha}) is not an ancestor of origin/main. "
+                          "Stable releases must be tagged from commits merged into main."
+                      )
+                  publish = True
+                  channel = "stable"
+                  release_tag = tag
+                  prerelease = False
+                  is_highest_stable = compute_is_highest_stable(tag)
+
+          elif event_name == "push" and source_ref == "refs/heads/nightly":
+              publish = True
+              channel = "nightly"
+              release_tag = compute_nightly_tag(git_sha, run_number, run_attempt)
+              prerelease = True
+
+          elif event_name == "push" and source_ref == "refs/heads/main":
+              if (not ref_exists("refs/remotes/origin/nightly")) or is_ancestor(
+                  "refs/remotes/origin/nightly", git_sha
+              ):
+                  publish = True
+                  channel = "nightly"
+                  release_tag = compute_nightly_tag(git_sha, run_number, run_attempt)
+                  sync_nightly = True
+                  prerelease = True
+              else:
+                  msg = (
+                      "Branch `origin/nightly` has commits that are not in `main`; "
+                      "skipping automatic nightly release and fast-forward sync from `main`. "
+                      "Merge `main` into `nightly` to publish a combined nightly build."
+                  )
+                  print(f"::warning::{msg}")
+                  append_summary(f"### Nightly Release Skipped\n\n{msg}\n")
+
+          elif event_name == "workflow_dispatch":
+              if input_mode == "nightly":
+                  if not source_ref.startswith("refs/heads/"):
+                      fail(
+                          f"Manual nightly dispatch must target a branch ref (got {source_ref!r})."
+                      )
+                  publish = True
+                  channel = "nightly"
+                  release_tag = compute_nightly_tag(git_sha, run_number, run_attempt)
+                  prerelease = True
+              elif input_mode == "rebuild-stable":
+                  if not input_tag:
+                      fail("Input 'tag' is required when mode=rebuild-stable.")
+                  if parse_stable_tag(input_tag) is None:
+                      fail(
+                          f"Input tag {input_tag!r} must strictly match "
+                          "vMAJOR.MINOR.PATCH (no leading zeros or suffixes)."
+                      )
+                  remote_check = git(
+                      "ls-remote", "--exit-code", "--tags", "origin", f"refs/tags/{input_tag}",
+                      check=False,
+                  )
+                  if remote_check.returncode != 0 or not ref_exists(f"refs/tags/{input_tag}"):
+                      fail(f"Stable tag {input_tag!r} does not exist on origin.")
+                  git_sha = git(
+                      "rev-parse", "--verify", f"refs/tags/{input_tag}^{{commit}}"
+                  ).stdout.strip()
+                  publish = True
+                  channel = "stable"
+                  release_tag = input_tag
+                  prerelease = False
+                  is_rebuild = True
+                  is_highest_stable = compute_is_highest_stable(input_tag)
+              else:
+                  fail(f"Unsupported workflow_dispatch mode: {input_mode!r}")
+
+          else:
+              fail(f"Unsupported release trigger: event={event_name!r}, ref={source_ref!r}")
+
+          release_version = release_tag.removeprefix("v")
+          outputs = {
+              "publish": str(publish).lower(),
+              "channel": channel,
+              "release_tag": release_tag,
+              "release_version": release_version,
+              "git_sha": git_sha,
+              "built_at": built_at,
+              "source_ref": source_ref,
+              "sync_nightly": str(sync_nightly).lower(),
+              "is_highest_stable": str(is_highest_stable).lower(),
+              "prerelease": str(prerelease).lower(),
+              "is_rebuild": str(is_rebuild).lower(),
+          }
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              for key, value in outputs.items():
+                  fh.write(f"{key}={value}\n")
+
+          rows = "\n".join(f"| `{k}` | `{v}` |" for k, v in outputs.items())
+          append_summary(f"### Resolved Release Metadata\n\n| Field | Value |\n| --- | --- |\n{rows}\n")
+          PY
+
+  ci:
+    name: Run CI checks
+    needs: resolve
+    if: needs.resolve.outputs.publish == 'true' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/nightly'
+    uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ needs.resolve.outputs.git_sha }}
+
   frontend:
     name: Build WASM dist bundle
+    needs: [resolve, ci]
+    if: needs.resolve.outputs.publish == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ env.RELEASE_TAG }}
+          ref: ${{ needs.resolve.outputs.git_sha }}
 
       - name: Install Rust stable with wasm32 target
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: wasm32-unknown-unknown
 
       - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: release-wasm
 
@@ -48,12 +316,17 @@ jobs:
           trunk --version
 
       - name: Build frontend release bundle
+        env:
+          MCHUB_RELEASE_VERSION: ${{ needs.resolve.outputs.release_version }}
+          MCHUB_GIT_SHA: ${{ needs.resolve.outputs.git_sha }}
+          MCHUB_BUILD_CHANNEL: ${{ needs.resolve.outputs.channel }}
+          MCHUB_BUILD_DATE: ${{ needs.resolve.outputs.built_at }}
         run: |
           trunk build --release
           test -f dist/index.html
 
       - name: Upload dist bundle
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: mchub-dist
           path: dist/
@@ -61,7 +334,7 @@ jobs:
 
   build-linux:
     name: Build Linux (${{ matrix.arch }})
-    needs: frontend
+    needs: [resolve, frontend]
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -75,17 +348,17 @@ jobs:
             cross: true
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ env.RELEASE_TAG }}
+          ref: ${{ needs.resolve.outputs.git_sha }}
 
       - name: Install Rust stable for ${{ matrix.target }}
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: ${{ matrix.target }}
 
       - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: release-${{ matrix.target }}
 
@@ -96,7 +369,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross
 
       - name: Download WASM dist bundle
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: mchub-dist
           path: dist/
@@ -106,15 +379,21 @@ jobs:
           CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
           AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          MCHUB_RELEASE_VERSION: ${{ needs.resolve.outputs.release_version }}
+          MCHUB_GIT_SHA: ${{ needs.resolve.outputs.git_sha }}
+          MCHUB_BUILD_CHANNEL: ${{ needs.resolve.outputs.channel }}
+          MCHUB_BUILD_DATE: ${{ needs.resolve.outputs.built_at }}
         run: cargo build --release --locked -p mchub-server --target "${{ matrix.target }}"
 
       - name: Check glibc symbol version compatibility (<= 2.36)
         shell: bash
         env:
           MAX_GLIBC: "2.36"
+          RUST_TARGET: ${{ matrix.target }}
+          TARGET_ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
-          BIN="target/${{ matrix.target }}/release/mchub-server"
+          BIN="target/${RUST_TARGET}/release/mchub-server"
           VER_INFO="$(readelf -V -W "${BIN}")"
           FOUND_GLIBC="$(
             printf '%s\n' "${VER_INFO}" \
@@ -128,30 +407,65 @@ jobs:
             echo "::error::Could not determine required GLIBC symbol versions for ${BIN}"
             exit 1
           fi
-          echo "Highest required GLIBC version for ${{ matrix.target }}: ${FOUND_GLIBC} (max allowed: ${MAX_GLIBC})"
+          echo "Highest required GLIBC version for ${RUST_TARGET}: ${FOUND_GLIBC} (max allowed: ${MAX_GLIBC})"
           HIGHEST="$(printf '%s\n%s\n' "${MAX_GLIBC}" "${FOUND_GLIBC}" | sort -V | tail -n1)"
           if [[ "${HIGHEST}" != "${MAX_GLIBC}" ]]; then
             echo "::error::${BIN} requires GLIBC_${FOUND_GLIBC}, which exceeds debian:bookworm-slim max GLIBC_${MAX_GLIBC}"
             exit 1
           fi
 
-      - name: Package release tarball
+      - name: Verify embedded build metadata (x86_64)
+        if: "!matrix.cross"
         shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
         run: |
           set -euo pipefail
-          TAG="${RELEASE_TAG}"
-          PKG="mchub-${TAG}-linux-${{ matrix.arch }}"
+          BIN="target/x86_64-unknown-linux-gnu/release/mchub-server"
+          rc=0
+          timeout 30s "${BIN}" build-info --json > build-info.json || rc=$?
+          if (( rc == 124 )); then
+            echo "::error::'${BIN} build-info --json' timed out after 30s (tag ${RELEASE_TAG} may lack updater build-info CLI support and started running as a server)."
+            exit 1
+          elif (( rc != 0 )); then
+            echo "::error::'${BIN} build-info --json' failed with exit code ${rc} (tag ${RELEASE_TAG} must support the updater build-info CLI)."
+            exit 1
+          fi
+          cat build-info.json
+          jq -e '.tag == env.RELEASE_TAG' build-info.json > /dev/null
+          mkdir -p host-meta
+          cp build-info.json host-meta/build-info.json
+          cp "${BIN}" host-meta/mchub-server
+          chmod 0755 host-meta/mchub-server
+
+      - name: Upload x86_64 binary and build-info metadata
+        if: "!matrix.cross"
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: mchub-server-x86_64
+          path: host-meta/
+          retention-days: 1
+
+      - name: Package release tarball
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
+          RUST_TARGET: ${{ matrix.target }}
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          PKG="mchub-${RELEASE_TAG}-linux-${TARGET_ARCH}"
           mkdir -p "release-out/${PKG}"
-          cp "target/${{ matrix.target }}/release/mchub-server" "release-out/${PKG}/mchub-server"
+          cp "target/${RUST_TARGET}/release/mchub-server" "release-out/${PKG}/mchub-server"
           chmod 0755 "release-out/${PKG}/mchub-server"
           cp -R dist "release-out/${PKG}/dist"
           cp -R deploy "release-out/${PKG}/deploy"
           cp LICENSE README.md .env.example "release-out/${PKG}/"
           mkdir -p artifacts
-          tar -czf "artifacts/${PKG}.tar.gz" -C release-out "${PKG}"
+          tar --sort=name --owner=0 --group=0 --numeric-owner -czf "artifacts/${PKG}.tar.gz" -C release-out "${PKG}"
 
       - name: Upload release tarball
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: release-${{ matrix.arch }}
           path: artifacts/*.tar.gz
@@ -159,50 +473,323 @@ jobs:
 
   github-release:
     name: Publish GitHub Release
-    needs: build-linux
+    needs: [resolve, build-linux]
     runs-on: ubuntu-latest
+    concurrency:
+      group: publish-${{ needs.resolve.outputs.channel }}
+      cancel-in-progress: false
     permissions:
       contents: write
+      id-token: write
+      attestations: write
+    outputs:
+      is_highest_nightly: ${{ steps.monotonic.outputs.is_highest_nightly }}
     steps:
       - name: Download release tarballs
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: release-*
           path: release-assets/
           merge-multiple: true
 
-      - name: Generate SHA-256 checksums
+      - name: Download x86_64 binary and build-info metadata
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: mchub-server-x86_64
+          path: host-meta/
+
+      - name: Verify nightly SemVer monotonicity
+        id: monotonic
         shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
+          GH_REPO: ${{ github.repository }}
+          CHANNEL: ${{ needs.resolve.outputs.channel }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
         run: |
           set -euo pipefail
+          chmod 0755 host-meta/mchub-server
+
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+
+          NIGHTLY_RE = re.compile(
+              r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-nightly\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$"
+          )
+
+          channel = os.environ["CHANNEL"]
+          candidate = os.environ["RELEASE_TAG"]
+          repo = os.environ["GH_REPO"]
+          is_highest_nightly = False
+
+          if channel == "nightly":
+              proc = subprocess.run(
+                  ["gh", "api", "--paginate", "--slurp", f"repos/{repo}/releases?per_page=100"],
+                  check=True,
+                  text=True,
+                  capture_output=True,
+              )
+              pages = json.loads(proc.stdout or "[]")
+              existing_tags = [
+                  rel["tag_name"]
+                  for page in pages
+                  for rel in page
+                  if not rel.get("draft", False)
+                  and rel.get("prerelease", False)
+                  and isinstance(rel.get("tag_name"), str)
+                  and NIGHTLY_RE.match(rel["tag_name"])
+              ]
+              for existing in existing_tags:
+                  cmp_proc = subprocess.run(
+                      ["host-meta/mchub-server", "release", "semver-cmp", candidate, existing],
+                      text=True,
+                      capture_output=True,
+                  )
+                  if cmp_proc.returncode != 0:
+                      print(
+                          f"::error::mchub-server release semver-cmp failed "
+                          f"(rc={cmp_proc.returncode}) for {candidate} vs {existing}: "
+                          f"{cmp_proc.stderr.strip() or cmp_proc.stdout.strip()}"
+                      )
+                      sys.exit(1)
+                  verdict = cmp_proc.stdout.strip().lower()
+                  if verdict in ("1", "gt", "greater"):
+                      continue
+                  if verdict in ("0", "eq", "equal", "-1", "lt", "less"):
+                      print(
+                          f"::error::Candidate nightly {candidate} is not strictly greater "
+                          f"than existing published nightly {existing} (semver-cmp={verdict})."
+                      )
+                      sys.exit(1)
+                  print(
+                      f"::error::Unexpected semver-cmp output for {candidate} vs {existing}: "
+                      f"{cmp_proc.stdout!r}"
+                  )
+                  sys.exit(1)
+              is_highest_nightly = True
+              print(f"Verified {candidate} is strictly higher than {len(existing_tags)} published nightly release(s).")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"is_highest_nightly={str(is_highest_nightly).lower()}\n")
+          PY
+
+      - name: Generate release-manifest.json and SHA-256 checksums
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
+          RELEASE_VERSION: ${{ needs.resolve.outputs.release_version }}
+          CHANNEL: ${{ needs.resolve.outputs.channel }}
+          GIT_SHA: ${{ needs.resolve.outputs.git_sha }}
+          SOURCE_REF: ${{ needs.resolve.outputs.source_ref }}
+          BUILT_AT: ${{ needs.resolve.outputs.built_at }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import sys
+
+          release_tag = os.environ["RELEASE_TAG"]
+          release_version = os.environ["RELEASE_VERSION"]
+          channel = os.environ["CHANNEL"]
+          git_sha = os.environ["GIT_SHA"]
+          source_ref = os.environ["SOURCE_REF"]
+          built_at = os.environ["BUILT_AT"]
+
+          build_info = json.loads(Path("host-meta/build-info.json").read_text(encoding="utf-8"))
+          if build_info.get("tag") != release_tag:
+              sys.exit(f"build-info tag mismatch: {build_info.get('tag')!r} != {release_tag!r}")
+          if build_info.get("version") != release_version:
+              sys.exit(
+                  f"build-info version mismatch: {build_info.get('version')!r} != {release_version!r}"
+              )
+          if build_info.get("git_sha") != git_sha:
+              sys.exit(
+                  f"build-info git_sha mismatch: {build_info.get('git_sha')!r} != {git_sha!r}"
+              )
+
+          targets = ["aarch64", "x86_64"]
+          assets_dir = Path("release-assets")
+          artifacts = []
+          for arch in targets:
+              filename = f"mchub-{release_tag}-linux-{arch}.tar.gz"
+              path = assets_dir / filename
+              if not path.is_file():
+                  sys.exit(f"Missing release tarball: {path}")
+              digest = hashlib.sha256()
+              with path.open("rb") as fh:
+                  for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                      digest.update(chunk)
+              artifacts.append(
+                  {
+                      "name": filename,
+                      "arch": arch,
+                      "sha256": digest.hexdigest(),
+                      "size": path.stat().st_size,
+                      "glibc_max": "2.36",
+                  }
+              )
+
+          manifest = {
+              "manifest": 1,
+              "name": "mchub",
+              "tag": release_tag,
+              "version": release_version,
+              "channel": channel,
+              "git_sha": git_sha,
+              "source_ref": source_ref,
+              "built_at": built_at,
+              "updater_protocol": int(build_info["updater_protocol"]),
+              "db_schema_version": int(build_info["db_schema_version"]),
+              "db_min_reader_version": int(build_info["db_min_reader_version"]),
+              "artifacts": artifacts,
+          }
+
+          out_path = assets_dir / "release-manifest.json"
+          out_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          print(out_path.read_text(encoding="utf-8"))
+          PY
+
           cd release-assets
-          sha256sum -- *.tar.gz > sha256sums.txt
+          sha256sum -- *.tar.gz release-manifest.json > sha256sums.txt
+          sha256sum --strict --check sha256sums.txt
           cat sha256sums.txt
 
-      - name: Create or update GitHub Release
-        uses: softprops/action-gh-release@v3
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          tag_name: ${{ env.RELEASE_TAG }}
-          generate_release_notes: true
-          files: |
+          subject-path: |
             release-assets/*.tar.gz
+            release-assets/release-manifest.json
             release-assets/sha256sums.txt
+
+      - name: Create and publish GitHub Release atomically
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
+          GIT_SHA: ${{ needs.resolve.outputs.git_sha }}
+          CHANNEL: ${{ needs.resolve.outputs.channel }}
+          PRERELEASE: ${{ needs.resolve.outputs.prerelease }}
+          IS_HIGHEST_STABLE: ${{ needs.resolve.outputs.is_highest_stable }}
+          IS_REBUILD: ${{ needs.resolve.outputs.is_rebuild }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          TARBALLS=(release-assets/*.tar.gz)
+          METADATA=(
+            release-assets/release-manifest.json
+            release-assets/sha256sums.txt
+          )
+          if (( ${#TARBALLS[@]} == 0 )); then
+            echo "::error::No release tarballs found under release-assets/"
+            exit 1
+          fi
+
+          if [[ "${IS_REBUILD}" == "true" ]]; then
+            if [[ "$(gh release view "${RELEASE_TAG}" --json isDraft -q '.isDraft == false' 2>/dev/null || echo false)" == "true" ]]; then
+              # Upload tarballs first so manifest/checksums never point to not-yet-replaced archives.
+              gh release upload "${RELEASE_TAG}" "${TARBALLS[@]}" --clobber
+              gh release upload "${RELEASE_TAG}" "${METADATA[@]}" --clobber
+              exit 0
+            fi
+            echo "::notice::No published GitHub Release exists for ${RELEASE_TAG}; creating one via the draft-first publish flow."
+          fi
+
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "${TMP_DIR}"' EXIT
+
+          # Remove any stale draft release for this tag so retries remain atomic and unambiguous.
+          gh api --paginate --slurp "repos/${GH_REPO}/releases?per_page=100" > "${TMP_DIR}/releases.json"
+          STALE_DRAFT_IDS="$(
+            jq -r --arg tag "${RELEASE_TAG}" \
+              '.[][] | select(.draft == true and .tag_name == $tag) | .id' \
+              "${TMP_DIR}/releases.json"
+          )"
+          while IFS= read -r draft_id; do
+            [[ -n "${draft_id}" ]] || continue
+            echo "Deleting existing draft release for ${RELEASE_TAG} (id=${draft_id})"
+            gh api -X DELETE "repos/${GH_REPO}/releases/${draft_id}"
+          done <<< "${STALE_DRAFT_IDS}"
+
+          SHORT_SHA="${GIT_SHA:0:7}"
+          # Create the draft release directly via the REST API to capture its numeric ID and upload URL.
+          gh api -X POST "repos/${GH_REPO}/releases" \
+            -f tag_name="${RELEASE_TAG}" \
+            -f target_commitish="${GIT_SHA}" \
+            -f name="McHub ${RELEASE_TAG} (${SHORT_SHA})" \
+            -F draft=true \
+            -F prerelease="${PRERELEASE}" \
+            -F generate_release_notes=true \
+            > "${TMP_DIR}/draft.json"
+
+          REL_ID="$(jq -r '.id // empty' "${TMP_DIR}/draft.json")"
+          UPLOAD_URL="$(jq -r '.upload_url // empty' "${TMP_DIR}/draft.json")"
+          UPLOAD_BASE="${UPLOAD_URL%%\{*}"
+          if [[ ! "${REL_ID}" =~ ^[0-9]+$ || -z "${UPLOAD_BASE}" ]]; then
+            echo "::error::Failed to obtain draft release ID or upload URL for ${RELEASE_TAG}"
+            exit 1
+          fi
+          echo "Created draft release for ${RELEASE_TAG} (id=${REL_ID})"
+
+          upload_asset() {
+            local path="$1"
+            local name encoded_name content_type
+            name="$(basename "${path}")"
+            encoded_name="$(jq -rn --arg v "${name}" '$v | @uri')"
+            case "${name}" in
+              *.tar.gz) content_type="application/gzip" ;;
+              *.json) content_type="application/json" ;;
+              *.txt) content_type="text/plain; charset=utf-8" ;;
+              *) content_type="application/octet-stream" ;;
+            esac
+            echo "Uploading ${name} to draft release id=${REL_ID}"
+            curl --fail-with-body -sS --retry 3 --retry-delay 2 --retry-connrefused \
+              -X POST \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              -H "Content-Type: ${content_type}" \
+              --data-binary "@${path}" \
+              -o /dev/null \
+              "${UPLOAD_BASE}?name=${encoded_name}"
+          }
+
+          for asset in "${TARBALLS[@]}" "${METADATA[@]}"; do
+            upload_asset "${asset}"
+          done
+
+          LATEST_FLAG="false"
+          if [[ "${CHANNEL}" == "stable" && "${IS_HIGHEST_STABLE}" == "true" ]]; then
+            LATEST_FLAG="true"
+          fi
+          gh api -X PATCH "repos/${GH_REPO}/releases/${REL_ID}" \
+            -F draft=false \
+            -f make_latest="${LATEST_FLAG}" \
+            --jq '"Published release \(.tag_name) (id=\(.id), make_latest='"${LATEST_FLAG}"'): \(.html_url)"'
 
   container:
     name: Build & Push Multi-Arch Container
-    needs: build-linux
+    needs: [resolve, build-linux, github-release]
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ env.RELEASE_TAG }}
+          ref: ${{ needs.resolve.outputs.git_sha }}
 
       - name: Ensure Dockerfile.release is available for older tags
-        if: github.event_name == 'workflow_dispatch'
+        if: needs.resolve.outputs.is_rebuild == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -212,7 +799,7 @@ jobs:
           fi
 
       - name: Download release tarballs
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: release-*
           path: release-tarballs/
@@ -220,6 +807,8 @@ jobs:
 
       - name: Prepare container build context
         shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
         run: |
           set -euo pipefail
           TAG="${RELEASE_TAG}"
@@ -240,29 +829,33 @@ jobs:
           ls -la docker-context docker-context/amd64 docker-context/arm64
 
       - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
 
       - name: Build amd64 image for smoke test
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: docker-context
           file: Dockerfile.release
           platforms: linux/amd64
           load: true
           tags: mchub-smoke:amd64
+          build-args: |
+            MCHUB_BUILD_CHANNEL=${{ needs.resolve.outputs.channel }}
           cache-from: type=gha
 
       - name: Build arm64 image for smoke test
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: docker-context
           file: Dockerfile.release
           platforms: linux/arm64
           load: true
           tags: mchub-smoke:arm64
+          build-args: |
+            MCHUB_BUILD_CHANNEL=${{ needs.resolve.outputs.channel }}
           cache-from: type=gha
 
       - name: Smoke test amd64 and arm64 images
@@ -286,11 +879,15 @@ jobs:
 
             docker rm -f "${name}" >/dev/null 2>&1 || true
             # Default non-demo mode starts with the image's own ENV (0.0.0.0:8080,
-            # /data, /app/dist), auto-generates /data/master.key, and answers
-            # /api/hub/ready without requiring Jellyfin or MCHUB_DEMO_ALLOW_PUBLIC.
+            # /data, /app/dist), auto-generates /data/master.key inside the declared
+            # volume, and answers /api/hub/ready under a read-only root filesystem.
             docker run -d \
               --name "${name}" \
               --platform "linux/${arch}" \
+              --read-only \
+              --tmpfs /tmp \
+              --cap-drop ALL \
+              --security-opt no-new-privileges:true \
               -p "127.0.0.1:${port}:8080" \
               -e MCHUB_BACKUP_ENABLED=false \
               "${image}"
@@ -321,31 +918,189 @@ jobs:
           smoke_test arm64 18081
 
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Extract Docker metadata
+      - name: Extract OCI labels
         id: meta
-        uses: docker/metadata-action@v6
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
         with:
           images: ghcr.io/${{ github.repository }}
           flavor: |
-            latest=auto
+            latest=false
           tags: |
-            type=semver,pattern={{version}},value=${{ env.RELEASE_TAG }}
-            type=semver,pattern={{major}}.{{minor}},value=${{ env.RELEASE_TAG }}
+            type=raw,value=${{ needs.resolve.outputs.release_version }}
+          labels: |
+            org.opencontainers.image.version=${{ needs.resolve.outputs.release_version }}
+            org.opencontainers.image.revision=${{ needs.resolve.outputs.git_sha }}
+            org.opencontainers.image.created=${{ needs.resolve.outputs.built_at }}
+
+      - name: Compute explicit GHCR tags
+        id: image_tags
+        shell: bash
+        env:
+          REPO: ${{ github.repository }}
+          CHANNEL: ${{ needs.resolve.outputs.channel }}
+          VERSION: ${{ needs.resolve.outputs.release_version }}
+          GIT_SHA: ${{ needs.resolve.outputs.git_sha }}
+          IS_HIGHEST_STABLE: ${{ needs.resolve.outputs.is_highest_stable }}
+          IS_HIGHEST_NIGHTLY: ${{ needs.github-release.outputs.is_highest_nightly }}
+        run: |
+          set -euo pipefail
+          IMAGE="ghcr.io/${REPO,,}"
+          SHORT_SHA="${GIT_SHA:0:7}"
+          TAGS=()
+
+          if [[ "${CHANNEL}" == "stable" ]]; then
+            TAGS+=("${IMAGE}:${VERSION}")
+            if [[ "${IS_HIGHEST_STABLE}" == "true" ]]; then
+              MAJOR_MINOR="${VERSION%.*}"
+              TAGS+=("${IMAGE}:${MAJOR_MINOR}")
+              TAGS+=("${IMAGE}:latest")
+            fi
+          elif [[ "${CHANNEL}" == "nightly" ]]; then
+            TAGS+=("${IMAGE}:${VERSION}")
+            TAGS+=("${IMAGE}:nightly-${SHORT_SHA}")
+            if [[ "${IS_HIGHEST_NIGHTLY}" == "true" ]]; then
+              TAGS+=("${IMAGE}:nightly")
+            fi
+          else
+            echo "::error::Unsupported release channel for container tags: ${CHANNEL}"
+            exit 1
+          fi
+
+          {
+            echo "tags<<EOF"
+            printf '%s\n' "${TAGS[@]}"
+            echo "EOF"
+          } >> "${GITHUB_OUTPUT}"
+          printf 'Publishing container tags:\n'
+          printf '  - %s\n' "${TAGS[@]}"
 
       - name: Build and push multi-arch OCI image
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: docker-context
           file: Dockerfile.release
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: ${{ steps.meta.outputs.tags }}
+          tags: ${{ steps.image_tags.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            MCHUB_BUILD_CHANNEL=${{ needs.resolve.outputs.channel }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  sync-and-prune:
+    name: Sync nightly branch & prune old nightlies
+    needs: [resolve, github-release]
+    if: always() && needs.github-release.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository for nightly fast-forward
+        if: needs.resolve.outputs.sync_nightly == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          token: ${{ github.token }}
+
+      - name: Fast-forward nightly branch to main commit
+        if: needs.resolve.outputs.sync_nightly == 'true'
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GIT_SHA: ${{ needs.resolve.outputs.git_sha }}
+        run: |
+          set -euo pipefail
+          if ! git push origin "${GIT_SHA}:refs/heads/nightly"; then
+            echo "::warning::Failed to fast-forward branch nightly to ${GIT_SHA} (non-fast-forward or branch updated concurrently). Merge main into nightly manually."
+          fi
+
+      - name: Prune stale draft and excess published nightly releases
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          CURRENT_TAG: ${{ needs.resolve.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from datetime import datetime, timedelta, timezone
+          import json
+          import os
+          import re
+          import subprocess
+
+          NIGHTLY_RE = re.compile(
+              r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-nightly\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$"
+          )
+          KEEP_COUNT = 10
+          STALE_DRAFT_AGE = timedelta(hours=2)
+
+          repo = os.environ["GH_REPO"]
+          current_tag = os.environ.get("CURRENT_TAG", "")
+          now = datetime.now(timezone.utc)
+
+          proc = subprocess.run(
+              ["gh", "api", "--paginate", "--slurp", f"repos/{repo}/releases?per_page=100"],
+              check=True,
+              text=True,
+              capture_output=True,
+          )
+          releases = [rel for page in json.loads(proc.stdout or "[]") for rel in page]
+
+          published_nightlies: list[tuple[tuple[int, int, int, int, int, str], str]] = []
+          for rel in releases:
+              if not rel.get("prerelease", False):
+                  continue
+              tag = rel.get("tag_name") or ""
+              m = NIGHTLY_RE.match(tag)
+              if not m:
+                  continue
+
+              if rel.get("draft", False):
+                  created_raw = rel.get("created_at") or ""
+                  try:
+                      created_at = datetime.fromisoformat(created_raw.replace("Z", "+00:00"))
+                  except ValueError:
+                      continue
+                  if now - created_at > STALE_DRAFT_AGE:
+                      rel_id = rel["id"]
+                      print(f"Deleting stale draft nightly release {tag} (id={rel_id}, created_at={created_raw})")
+                      res = subprocess.run(
+                          ["gh", "api", "-X", "DELETE", f"repos/{repo}/releases/{rel_id}"],
+                          text=True,
+                          capture_output=True,
+                      )
+                      if res.returncode != 0:
+                          print(f"::warning::Failed to delete stale draft {tag} (id={rel_id}): {res.stderr.strip()}")
+              else:
+                  key = (
+                      int(m.group(1)),
+                      int(m.group(2)),
+                      int(m.group(3)),
+                      int(m.group(4)),
+                      int(m.group(5)),
+                      rel.get("published_at") or "",
+                  )
+                  published_nightlies.append((key, tag))
+
+          published_nightlies.sort(key=lambda item: item[0], reverse=True)
+          for _, tag in published_nightlies[KEEP_COUNT:]:
+              if tag == current_tag:
+                  continue
+              print(f"Pruning old nightly release {tag}")
+              res = subprocess.run(
+                  ["gh", "release", "delete", tag, "--yes", "--cleanup-tag"],
+                  text=True,
+                  capture_output=True,
+              )
+              if res.returncode != 0:
+                  print(f"::warning::Failed to prune nightly release {tag}: {res.stderr.strip()}")
+          PY

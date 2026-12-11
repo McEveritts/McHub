@@ -191,7 +191,7 @@ fn dark_and_light_tokens_have_exact_parity() {
                 }
             }
         }
-        let normalized_sel = rule.selector.replace(" ", "");
+        let normalized_sel = rule.selector.replace(' ', "");
         if selector_has_token(&normalized_sel, "html[data-theme=\"light\"]")
             || selector_has_token(&normalized_sel, "html[data-theme='light']")
         {

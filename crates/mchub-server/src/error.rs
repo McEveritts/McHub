@@ -16,6 +16,8 @@ pub enum ApiError {
     #[error("{0}")]
     Conflict(String),
     #[error("{0}")]
+    UnprocessableEntity(String),
+    #[error("{0}")]
     TooManyRequests(String),
     #[error("{0}")]
     BadGateway(String),
@@ -36,6 +38,7 @@ impl ApiError {
             StatusCode::FORBIDDEN => Self::Forbidden(msg),
             StatusCode::NOT_FOUND => Self::NotFound(msg),
             StatusCode::CONFLICT => Self::Conflict(msg),
+            StatusCode::UNPROCESSABLE_ENTITY => Self::UnprocessableEntity(msg),
             StatusCode::TOO_MANY_REQUESTS => Self::TooManyRequests(msg),
             StatusCode::BAD_GATEWAY => Self::BadGateway(msg),
             StatusCode::SERVICE_UNAVAILABLE => Self::ServiceUnavailable(msg),
@@ -51,6 +54,7 @@ impl ApiError {
             Self::Forbidden(_) => StatusCode::FORBIDDEN,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
             Self::Conflict(_) => StatusCode::CONFLICT,
+            Self::UnprocessableEntity(_) => StatusCode::UNPROCESSABLE_ENTITY,
             Self::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
             Self::BadGateway(_) => StatusCode::BAD_GATEWAY,
             Self::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
@@ -66,6 +70,7 @@ impl ApiError {
             Self::Forbidden(_) => "forbidden",
             Self::NotFound(_) => "not_found",
             Self::Conflict(_) => "conflict",
+            Self::UnprocessableEntity(_) => "unprocessable_entity",
             Self::TooManyRequests(_) => "too_many_requests",
             Self::BadGateway(_) => "bad_gateway",
             Self::ServiceUnavailable(_) => "service_unavailable",

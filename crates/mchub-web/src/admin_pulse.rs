@@ -27,21 +27,23 @@ const EDIT_CHAN_DIALOG_ID: &str = "admin-channel-edit-dialog";
 const EDIT_CHAN_NAME_ID: &str = "admin-chan-edit-name";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum OpsTab {
+pub enum OpsTab {
     Pulse,
     Insights,
     Channels,
     Moderation,
     Backups,
+    Updates,
 }
 
 impl OpsTab {
-    const ALL: [OpsTab; 5] = [
+    const ALL: [OpsTab; 6] = [
         OpsTab::Pulse,
         OpsTab::Insights,
         OpsTab::Channels,
         OpsTab::Moderation,
         OpsTab::Backups,
+        OpsTab::Updates,
     ];
 
     fn tab_id(self) -> &'static str {
@@ -51,6 +53,7 @@ impl OpsTab {
             OpsTab::Channels => "ops-tab-channels",
             OpsTab::Moderation => "ops-tab-moderation",
             OpsTab::Backups => "ops-tab-backups",
+            OpsTab::Updates => "ops-tab-updates",
         }
     }
 
@@ -61,6 +64,7 @@ impl OpsTab {
             OpsTab::Channels => "ops-panel-channels",
             OpsTab::Moderation => "ops-panel-moderation",
             OpsTab::Backups => "ops-panel-backups",
+            OpsTab::Updates => "ops-panel-updates",
         }
     }
 
@@ -71,6 +75,7 @@ impl OpsTab {
             OpsTab::Channels => "Channels",
             OpsTab::Moderation => "Moderation",
             OpsTab::Backups => "Backups",
+            OpsTab::Updates => "Updates",
         }
     }
 
@@ -81,6 +86,7 @@ impl OpsTab {
             OpsTab::Channels => IconName::Hash,
             OpsTab::Moderation => IconName::VolumeX,
             OpsTab::Backups => IconName::Database,
+            OpsTab::Updates => IconName::Download,
         }
     }
 
@@ -91,6 +97,7 @@ impl OpsTab {
             OpsTab::Channels => 2,
             OpsTab::Moderation => 3,
             OpsTab::Backups => 4,
+            OpsTab::Updates => 5,
         }
     }
 }
@@ -121,6 +128,13 @@ fn audit_action_label(slug: &str) -> String {
         "channel_archived" => "Channel archived".to_string(),
         "channel_unarchived" => "Channel restored".to_string(),
         "channels_reordered" => "Channels reordered".to_string(),
+        "update_channel_changed" => "Changed update channel".to_string(),
+        "update_requested" => "Started system update".to_string(),
+        "update_rollback_requested" => "Started system rollback".to_string(),
+        "update_succeeded" => "System update succeeded".to_string(),
+        "update_rolled_back" => "System update rolled back".to_string(),
+        "update_failed" => "System update failed".to_string(),
+        "update_recovery_required" => "System update needs recovery".to_string(),
         other => {
             let spaced = other.replace('_', " ");
             let mut chars = spaced.chars();
@@ -162,6 +176,11 @@ fn collect_focusable_elements(root: &web_sys::Node, out: &mut Vec<web_sys::HtmlE
                         out.push(html);
                     }
                 }
+            }
+            // Skip disabled <fieldset> descendants.
+            if is_disabled && tag == "FIELDSET" {
+                child = node.next_sibling();
+                continue;
             }
             // Skip collapsed <details> contents beyond its <summary>.
             if tag == "DETAILS" && !el.has_attribute("open") {
@@ -235,9 +254,23 @@ fn trap_ops_tab(ev: &web_sys::KeyboardEvent) {
 }
 
 #[component]
-pub fn AdminOpsDrawer(open: RwSignal<bool>) -> impl IntoView {
+pub fn AdminOpsDrawer(
+    open: RwSignal<bool>,
+    #[prop(optional)] initial_tab: Option<RwSignal<Option<OpsTab>>>,
+) -> impl IntoView {
     let ctx = crate::app();
     let active_tab = RwSignal::new(OpsTab::Pulse);
+
+    if let Some(target_sig) = initial_tab {
+        Effect::new(move |_| {
+            if open.get() {
+                if let Some(tab) = target_sig.get() {
+                    active_tab.set(tab);
+                    target_sig.set(None);
+                }
+            }
+        });
+    }
     let backdrop_pressed = StoredValue::new(false);
     let opener_el = StoredValue::new_local(None::<web_sys::HtmlElement>);
     let opener_id = StoredValue::new(String::new());
@@ -264,6 +297,7 @@ pub fn AdminOpsDrawer(open: RwSignal<bool>) -> impl IntoView {
     let new_chan_desc = RwSignal::new(String::new());
     let new_chan_icon = RwSignal::new("hash".to_string());
     let confirm_archive = RwSignal::new(None::<(String, bool)>);
+    let dismiss_subconfirm = RwSignal::new(None::<Callback<()>>);
 
     // Edit Channel modal dialog state
     let edit_chan_slug = RwSignal::new(None::<String>);
@@ -463,6 +497,9 @@ pub fn AdminOpsDrawer(open: RwSignal<bool>) -> impl IntoView {
     Effect::new(move |_| {
         let is_open = open.get();
         let tab = active_tab.get();
+        if tab != OpsTab::Updates {
+            dismiss_subconfirm.set(None);
+        }
         let gen = pulse_gen.get_untracked().wrapping_add(1);
         pulse_gen.set(gen);
 
@@ -497,6 +534,7 @@ pub fn AdminOpsDrawer(open: RwSignal<bool>) -> impl IntoView {
             OpsTab::Backups => {
                 load_backups_and_ops();
             }
+            OpsTab::Updates => {}
         }
     });
 
@@ -571,6 +609,7 @@ pub fn AdminOpsDrawer(open: RwSignal<bool>) -> impl IntoView {
         if !open.get() {
             edit_chan_slug.set(None);
             confirm_archive.set(None);
+            dismiss_subconfirm.set(None);
         }
     });
 
@@ -619,6 +658,9 @@ pub fn AdminOpsDrawer(open: RwSignal<bool>) -> impl IntoView {
                         edit_chan_slug.try_set(None);
                     } else if confirm_archive.try_get_untracked().flatten().is_some() {
                         confirm_archive.try_set(None);
+                    } else if let Some(cb) = dismiss_subconfirm.try_get_untracked().flatten() {
+                        let _ = cb.try_run(());
+                        return;
                     } else {
                         open.try_set(false);
                     }
@@ -1088,7 +1130,7 @@ pub fn AdminOpsDrawer(open: RwSignal<bool>) -> impl IntoView {
                                 "Admin Operations"
                             </h2>
                             <p class="mh-dialog-sub">
-                                "Live media sessions, report hotspots, chat channels, moderation, alerts, and database backups."
+                                "Live streams, insights, channels, moderation, backups & updates."
                             </p>
                         </div>
                         <button
@@ -1141,16 +1183,41 @@ pub fn AdminOpsDrawer(open: RwSignal<bool>) -> impl IntoView {
                                     >
                                         <Icon name=tab.icon() class="af-icon--sm" />
                                         <span>{tab.label()}</span>
-                                        {(tab == OpsTab::Moderation).then(move || {
-                                            let count = ctx.open_reports_count.get();
-                                            (count > 0).then(|| view! {
-                                                <span
-                                                    class="mh-ops-tab-badge"
-                                                    aria-label=format!("{count} open reports")
-                                                >
-                                                    {if count > 99 { "99+".to_string() } else { count.to_string() }}
-                                                </span>
-                                            })
+                                        {(tab == OpsTab::Moderation).then(|| {
+                                            view! {
+                                                {move || {
+                                                    let count = ctx.open_reports_count.get();
+                                                    (count > 0).then(|| view! {
+                                                        <span
+                                                            class="mh-ops-tab-badge"
+                                                            aria-label=format!("{count} open reports")
+                                                        >
+                                                            {if count > 99 { "99+".to_string() } else { count.to_string() }}
+                                                        </span>
+                                                    })
+                                                }}
+                                            }
+                                        })}
+                                        {(tab == OpsTab::Updates).then(|| {
+                                            view! {
+                                                {move || {
+                                                    ctx.update_available_tag
+                                                        .with(Option::is_some)
+                                                        .then(|| {
+                                                            view! {
+                                                                <>
+                                                                    <span
+                                                                        class="mh-ops-update-dot"
+                                                                        aria-hidden="true"
+                                                                    ></span>
+                                                                    <span class="af-sr-only">
+                                                                        ", update available"
+                                                                    </span>
+                                                                </>
+                                                            }
+                                                        })
+                                                }}
+                                            }
                                         })}
                                     </button>
                                 }
@@ -2654,6 +2721,54 @@ pub fn AdminOpsDrawer(open: RwSignal<bool>) -> impl IntoView {
                                                             </div>
                                                         }.into_any()
                                                     }}
+                                                    {(!b.pre_migration_backups.is_empty()).then(|| {
+                                                        let pre_count = b.pre_migration_backups.len();
+                                                        let pre_retain = b.pre_migration_retain_count;
+                                                        view! {
+                                                            <details class="mh-ops-details">
+                                                                <summary class="mh-ops-details-summary">
+                                                                    {format!("Pre-migration snapshots ({pre_count})")}
+                                                                </summary>
+                                                                {(pre_retain > 0).then(|| view! {
+                                                                    <p class="af-v2-hint">
+                                                                        {format!("Captured automatically before schema migrations · keeping newest {pre_retain}.")}
+                                                                    </p>
+                                                                })}
+                                                                <div class="mh-ops-list">
+                                                                    {b.pre_migration_backups.into_iter().map(|f| {
+                                                                        let size_label = if f.bytes >= 1_048_576 {
+                                                                            format!("{:.1} MB", f.bytes as f64 / 1_048_576.0)
+                                                                        } else {
+                                                                            format!("{} KB", (f.bytes / 1024).max(1))
+                                                                        };
+                                                                        let download_href = format!(
+                                                                            "/api/hub/admin/backups/{}/download",
+                                                                            encode_uri_component(&f.filename)
+                                                                        );
+                                                                        let download_name = f.filename.clone();
+                                                                        let download_aria = format!("Download pre-migration snapshot {}", f.filename);
+                                                                        view! {
+                                                                            <div class="mh-ops-list-row mh-ops-backup-row">
+                                                                                <div class="mh-ops-backup-meta">
+                                                                                    <code class="mh-ops-filename">{f.filename}</code>
+                                                                                    <span class="mh-muted">{format!("{size_label} · {}", fmt_date_time(&f.created_at))}</span>
+                                                                                </div>
+                                                                                <a
+                                                                                    class="af-v2-btn af-v2-btn--sm mh-ops-backup-dl"
+                                                                                    href=download_href
+                                                                                    download=download_name
+                                                                                    aria-label=download_aria
+                                                                                >
+                                                                                    <Icon name=IconName::Download class="af-icon--sm" />
+                                                                                    <span>"Download"</span>
+                                                                                </a>
+                                                                            </div>
+                                                                        }
+                                                                    }).collect_view()}
+                                                                </div>
+                                                            </details>
+                                                        }
+                                                    })}
                                                     <details class="mh-ops-details">
                                                         <summary class="mh-ops-details-summary">"Where backups are stored"</summary>
                                                         <code class="mh-ops-path">{backup_dir.clone()}</code>
@@ -2668,6 +2783,23 @@ pub fn AdminOpsDrawer(open: RwSignal<bool>) -> impl IntoView {
                                             .into_any()
                                         }}
                                     </section>
+                                </div>
+                            }.into_any(),
+
+                            OpsTab::Updates => view! {
+                                <div
+                                    id=OpsTab::Updates.panel_id()
+                                    class="mh-ops-panel"
+                                    role="tabpanel"
+                                    aria-labelledby=OpsTab::Updates.tab_id()
+                                    tabindex="0"
+                                >
+                                    <crate::admin_updates::AdminUpdatesPanel
+                                        active=Signal::derive(move || {
+                                            open.get() && active_tab.get() == OpsTab::Updates
+                                        })
+                                        dismiss_subconfirm=dismiss_subconfirm
+                                    />
                                 </div>
                             }.into_any(),
                         }}

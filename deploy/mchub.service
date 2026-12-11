@@ -3,19 +3,26 @@
 # Quick install:
 #   1. Create a system user:
 #        sudo useradd --system --home-dir /var/lib/mchub --shell /usr/sbin/nologin mchub
-#   2. Install binary + dist bundle to /opt/mchub (owned by root:root, world-readable):
+#   2. Install binary + dist bundle to /opt/mchub and adopt the versioned slot layout:
 #        sudo install -d -m 0755 /opt/mchub
 #        sudo install -m 0755 target/release/mchub-server /opt/mchub/mchub-server
 #        sudo cp -r dist /opt/mchub/dist
-#   3. Create environment file (mode 0640 owned by root:mchub, or 0600 owned by mchub:mchub):
+#        sudo /opt/mchub/mchub-server release adopt
+#   3. Create environment file (strictly mode 0640 owned by root:mchub):
 #        sudo install -d -m 0750 -o root -g mchub /etc/mchub
 #        sudo install -m 0640 -o root -g mchub .env.example /etc/mchub/mchub.env
 #        # Edit /etc/mchub/mchub.env and set MCHUB_DATA_DIR=/var/lib/mchub,
-#        # MCHUB_DIST_DIR=/opt/mchub/dist, MCHUB_PUBLIC_URL, JELLYFIN_URL, etc.
-#   4. Install and enable the unit:
+#        # MCHUB_DIST_DIR=/opt/mchub/current/dist, MCHUB_PUBLIC_URL, JELLYFIN_URL, etc.
+#        # Optional: place privileged updater overrides in root-only /etc/mchub/updater.env
+#        # (mode 0600 owned by root:root).
+#   4. Provision the updater state directory, then install and enable the units:
+#        sudo install -m 0644 deploy/mchub-updater.tmpfiles.conf /etc/tmpfiles.d/mchub-updater.conf
+#        sudo systemd-tmpfiles --create
 #        sudo install -m 0644 deploy/mchub.service /etc/systemd/system/mchub.service
+#        sudo install -m 0644 deploy/mchub-updater.path /etc/systemd/system/mchub-updater.path
+#        sudo install -m 0644 deploy/mchub-updater.service /etc/systemd/system/mchub-updater.service
 #        sudo systemctl daemon-reload
-#        sudo systemctl enable --now mchub
+#        sudo systemctl enable --now mchub mchub-updater.path
 
 [Unit]
 Description=McHub — Self-hosted Jellyfin Community Hub
@@ -28,13 +35,14 @@ Type=simple
 User=mchub
 Group=mchub
 WorkingDirectory=/opt/mchub
-ExecStart=/opt/mchub/mchub-server
+ExecStart=/opt/mchub/current/mchub-server
 
 # Persistent SQLite database, master.key (0600), uploads, and VACUUM INTO backups
 StateDirectory=mchub
 StateDirectoryMode=0700
 Environment=MCHUB_DATA_DIR=/var/lib/mchub
-Environment=MCHUB_DIST_DIR=/opt/mchub/dist
+Environment=MCHUB_DIST_DIR=/opt/mchub/current/dist
+Environment=MCHUB_UPDATE_MODE=systemd
 EnvironmentFile=/etc/mchub/mchub.env
 
 Restart=on-failure

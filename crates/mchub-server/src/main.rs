@@ -6,8 +6,19 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(exit_code) = mchub_server::updater::manager::maybe_run_cli(&args) {
+        std::process::exit(exit_code);
+    }
+
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(run_server())
+}
+
+async fn run_server() -> anyhow::Result<()> {
     dotenvy::dotenv().ok();
 
     let env_filter = EnvFilter::try_from_default_env()
@@ -28,8 +39,14 @@ async fn main() -> anyhow::Result<()> {
     let seerr_configured = config.jellyseerr_url.is_some();
 
     let state = AppState::new(config)?;
+    mchub_server::updater::reconcile_receipts_on_startup(state.clone()).await;
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let updater_state = state.clone();
+    let updater_shutdown = shutdown_rx.clone();
+    let updater_handle = tokio::spawn(async move {
+        mchub_server::updater::run_background_checker(updater_state, updater_shutdown).await;
+    });
     let pruner_state = state.clone();
     let mut pruner_shutdown = shutdown_rx.clone();
     let pruner_handle = tokio::spawn(async move {
@@ -103,6 +120,8 @@ async fn main() -> anyhow::Result<()> {
                     }
                 }
                 _ = alert_retry_interval.tick() => {
+                    mchub_server::updater::reconcile_receipts_on_startup(pruner_state.clone())
+                        .await;
                     let report = mchub_server::webhooks::process_alert_outbox(&pruner_state).await;
                     if report.delivered > 0 || report.failed > 0 {
                         tracing::info!(
@@ -190,11 +209,12 @@ async fn main() -> anyhow::Result<()> {
         "McHub server listening"
     );
 
+    let signal_chat = shutdown_state.chat.clone();
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal(shutdown_tx))
+    .with_graceful_shutdown(shutdown_signal(shutdown_tx, signal_chat))
     .await?;
 
     let flushed = shutdown_state
@@ -204,12 +224,17 @@ async fn main() -> anyhow::Result<()> {
     if flushed > 0 {
         tracing::info!(flushed, "Flushed pending Just Added batches on shutdown");
     }
-    let _ = tokio::join!(pruner_handle, backup_handle);
+    let _ = tokio::join!(pruner_handle, backup_handle, updater_handle);
+    let db_for_checkpoint = shutdown_state.db.clone();
+    let _ = tokio::task::spawn_blocking(move || db_for_checkpoint.wal_checkpoint_passive()).await;
     tracing::info!("McHub server shut down cleanly");
     Ok(())
 }
 
-async fn shutdown_signal(shutdown_tx: watch::Sender<bool>) {
+async fn shutdown_signal(
+    shutdown_tx: watch::Sender<bool>,
+    chat: mchub_server::chat::ChatHub,
+) {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };
@@ -233,5 +258,6 @@ async fn shutdown_signal(shutdown_tx: watch::Sender<bool>) {
         _ = terminate => {}
     }
 
+    chat.close_all_for_restart();
     let _ = shutdown_tx.send(true);
 }

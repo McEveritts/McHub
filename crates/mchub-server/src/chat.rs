@@ -47,6 +47,7 @@ const TYPING_THROTTLE_WINDOW: Duration = Duration::from_secs(2);
 const THREAD_REPLY_LIMIT: i64 = 250;
 const GLOBAL_BROADCAST_CAPACITY: usize = 512;
 const USER_CHANNEL_CAPACITY: usize = 128;
+const WS_CLOSE_SERVICE_RESTART_CODE: u16 = 1012;
 const WS_CLOSE_RESYNC_CODE: u16 = 4000;
 const WS_CLOSE_SESSION_REVOKED_CODE: u16 = 4001;
 
@@ -64,6 +65,7 @@ pub struct ChatHub {
     presence: Arc<Mutex<HashMap<String, (usize, UserSummary)>>>,
     devices: Arc<Mutex<HashMap<String, HashMap<u64, ConnectedDevice>>>>,
     next_conn_id: Arc<AtomicU64>,
+    shutdown_tx: watch::Sender<bool>,
 }
 
 impl Default for ChatHub {
@@ -75,13 +77,21 @@ impl Default for ChatHub {
 impl ChatHub {
     pub fn new() -> Self {
         let (tx, _) = broadcast::channel(GLOBAL_BROADCAST_CAPACITY);
+        let (shutdown_tx, _) = watch::channel(false);
         Self {
             tx,
             user_conns: Arc::new(Mutex::new(HashMap::new())),
             presence: Arc::new(Mutex::new(HashMap::new())),
             devices: Arc::new(Mutex::new(HashMap::new())),
             next_conn_id: Arc::new(AtomicU64::new(1)),
+            shutdown_tx,
         }
+    }
+
+    /// Signals every active WebSocket session to close gracefully with RFC 6455 code 1012
+    /// (`service_restart`) so clients reconnect smoothly across server updates.
+    pub fn close_all_for_restart(&self) {
+        let _ = self.shutdown_tx.send(true);
     }
 
     pub fn next_connection_id(&self) -> u64 {
@@ -1184,6 +1194,7 @@ async fn handle_ws(state: Arc<AppState>, auth: AuthUser, mut socket: WebSocket) 
         db: state.db.clone(),
     };
     let mut rx = state.chat.tx.subscribe();
+    let mut shutdown_rx = state.chat.shutdown_tx.subscribe();
 
     let ready = WsServerEvent::Ready {
         user: auth.session.user.clone(),
@@ -1661,6 +1672,17 @@ async fn handle_ws(state: Arc<AppState>, auth: AuthUser, mut socket: WebSocket) 
                         .send(Message::Close(Some(CloseFrame {
                             code: WS_CLOSE_SESSION_REVOKED_CODE,
                             reason: Utf8Bytes::from_static("session_revoked"),
+                        })))
+                        .await;
+                    break;
+                }
+            }
+            restarting = shutdown_rx.changed() => {
+                if restarting.is_ok() && *shutdown_rx.borrow() {
+                    let _ = socket
+                        .send(Message::Close(Some(CloseFrame {
+                            code: WS_CLOSE_SERVICE_RESTART_CODE,
+                            reason: Utf8Bytes::from_static("service_restart"),
                         })))
                         .await;
                     break;

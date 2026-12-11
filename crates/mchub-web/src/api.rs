@@ -562,7 +562,7 @@ pub fn format_runtime(minutes: u32) -> String {
     match minutes {
         0 => String::new(),
         m if m < 60 => format!("{m}m"),
-        m if m % 60 == 0 => format!("{}h", m / 60),
+        m if m.is_multiple_of(60) => format!("{}h", m / 60),
         m => format!("{}h {}m", m / 60, m % 60),
     }
 }
