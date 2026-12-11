@@ -135,6 +135,8 @@ fn audit_action_label(slug: &str) -> String {
         "update_rolled_back" => "System update rolled back".to_string(),
         "update_failed" => "System update failed".to_string(),
         "update_recovery_required" => "System update needs recovery".to_string(),
+        "announcement_created" => "Published announcement".to_string(),
+        "announcement_deleted" => "Removed announcement".to_string(),
         other => {
             let spaced = other.replace('_', " ");
             let mut chars = spaced.chars();

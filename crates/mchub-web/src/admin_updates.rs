@@ -62,6 +62,30 @@ fn is_restart_status(status: u16) -> bool {
     status == 0 || matches!(status, 502 | 503 | 504)
 }
 
+/// Distinguishes transport/reverse-proxy gateway drops from structured JSON `ApiError`
+/// responses emitted by a live McHub process (e.g. Jellyfin unreachable -> `bad_gateway`).
+fn is_proxy_restart_err(err: &crate::api::ApiErr) -> bool {
+    err.status == 0 || matches!(err.code.as_str(), "http_502" | "http_503" | "http_504")
+}
+
+fn is_inline_step_up_err(err: &crate::api::ApiErr) -> bool {
+    matches!(
+        err.code.as_str(),
+        "step_up_required"
+            | "step_up_invalid"
+            | "step_up_failed"
+            | "step_up_unavailable"
+            | "too_many_requests"
+    )
+}
+
+fn focus_deferred(element_id: &'static str) {
+    spawn_local(async move {
+        TimeoutFuture::new(0).await;
+        focus_by_id(element_id);
+    });
+}
+
 fn release_supports_in_app_update(st: &UpdateStatusResponse) -> bool {
     st.mode != UpdateMode::Systemd
         || st
@@ -502,20 +526,99 @@ fn render_mode_callout(
     }
 }
 
-fn render_rollback_confirm(
+struct PasswordFieldProps {
+    input_id: &'static str,
+    error_id: &'static str,
+    password: RwSignal<String>,
+    error: RwSignal<Option<String>>,
+    disabled: RwSignal<bool>,
+    on_submit: Callback<()>,
+}
+
+fn render_password_confirm_field(props: PasswordFieldProps) -> impl IntoView {
+    let PasswordFieldProps {
+        input_id,
+        error_id,
+        password,
+        error,
+        disabled,
+        on_submit,
+    } = props;
+    view! {
+        <div class="af-v2-field mh-upd-pw-field">
+            <label class="af-v2-label" for=input_id>
+                "Confirm media account password"
+            </label>
+            <input
+                id=input_id
+                type="password"
+                class="af-v2-input"
+                class:mh-input--invalid=move || error.with(Option::is_some)
+                autocomplete="current-password"
+                autocapitalize="none"
+                spellcheck="false"
+                maxlength="512"
+                placeholder="Enter your password"
+                aria-invalid=move || error.with(|e| e.is_some().then_some("true"))
+                aria-describedby=move || error.with(|e| e.as_ref().map(|_| error_id))
+                disabled=move || disabled.get()
+                prop:value=move || password.get()
+                on:input=move |ev| {
+                    let _ = password.try_set(event_target_value(&ev));
+                    let _ = error.try_set(None);
+                }
+                on:keydown=move |ev: leptos::ev::KeyboardEvent| {
+                    if ev.key() == "Enter" && !ev.is_composing() {
+                        ev.prevent_default();
+                        if !disabled.try_get_untracked().unwrap_or(true)
+                            && !password.try_with_untracked(String::is_empty).unwrap_or(true)
+                        {
+                            let _ = on_submit.try_run(());
+                        }
+                    }
+                }
+            />
+            {move || {
+                error.get().map(|msg| {
+                    view! {
+                        <p id=error_id class="af-v2-hint mh-field-error" role="alert">
+                            {msg}
+                        </p>
+                    }
+                })
+            }}
+        </div>
+    }
+}
+
+struct RollbackConfirmProps {
     confirm_tag: String,
     snapshot_avail: bool,
     restore_snapshot: RwSignal<bool>,
     confirm_rollback: RwSignal<bool>,
+    rollback_password: Option<RwSignal<String>>,
+    rollback_pw_error: RwSignal<Option<String>>,
     submitting_action: RwSignal<bool>,
-    on_confirm_rollback: Callback<leptos::ev::MouseEvent>,
-) -> impl IntoView {
+    on_submit: Callback<()>,
+}
+
+fn render_rollback_confirm(props: RollbackConfirmProps) -> impl IntoView {
+    let RollbackConfirmProps {
+        confirm_tag,
+        snapshot_avail,
+        restore_snapshot,
+        confirm_rollback,
+        rollback_password,
+        rollback_pw_error,
+        submitting_action,
+        on_submit,
+    } = props;
     let prompt = format!(
         "Roll back to {confirm_tag}? McHub will switch to the previous release slot and briefly \
          restart."
     );
     view! {
-        <div class="mh-admin-chan-confirm mh-upd-rollback-confirm" role="alert">
+        <div class="mh-admin-chan-confirm mh-upd-rollback-confirm">
             <div class="mh-admin-chan-confirm-copy mh-upd-confirm-stack">
                 <span>{prompt}</span>
                 {snapshot_avail.then(|| {
@@ -541,6 +644,16 @@ fn render_rollback_confirm(
                     }
                 })}
             </div>
+            {rollback_password.map(|pw| {
+                render_password_confirm_field(PasswordFieldProps {
+                    input_id: "upd-rollback-password",
+                    error_id: "upd-rollback-password-err",
+                    password: pw,
+                    error: rollback_pw_error,
+                    disabled: submitting_action,
+                    on_submit,
+                })
+            })}
             <div class="mh-admin-chan-confirm-btns">
                 <button
                     type="button"
@@ -549,6 +662,10 @@ fn render_rollback_confirm(
                     disabled=move || submitting_action.get()
                     on:click=move |_| {
                         confirm_rollback.set(false);
+                        rollback_pw_error.set(None);
+                        if let Some(pw) = rollback_password {
+                            pw.set(String::new());
+                        }
                         focus_by_id("upd-rollback-btn");
                     }
                 >
@@ -558,8 +675,11 @@ fn render_rollback_confirm(
                     type="button"
                     class="af-v2-btn af-v2-btn--sm"
                     data-tone="warn"
-                    disabled=move || submitting_action.get()
-                    on:click=move |ev| on_confirm_rollback.run(ev)
+                    disabled=move || {
+                        submitting_action.get()
+                            || rollback_password.is_some_and(|pw| pw.with(String::is_empty))
+                    }
+                    on:click=move |_| on_submit.run(())
                 >
                     <span>
                         {move || {
@@ -694,6 +814,10 @@ pub fn AdminUpdatesPanel(
     let confirm_install = RwSignal::new(false);
     let confirm_rollback = RwSignal::new(false);
     let restore_snapshot = RwSignal::new(false);
+    let install_password = RwSignal::new(String::new());
+    let rollback_password = RwSignal::new(String::new());
+    let install_pw_error = RwSignal::new(None::<String>);
+    let rollback_pw_error = RwSignal::new(None::<String>);
 
     let action_error = RwSignal::new(None::<String>);
     let poll_notice = RwSignal::new(None::<String>);
@@ -718,6 +842,10 @@ pub fn AdminUpdatesPanel(
 
     on_cleanup(move || {
         let _ = poll_gen.try_update(|g| *g = g.wrapping_add(1));
+        let _ = install_password.try_set(String::new());
+        let _ = rollback_password.try_set(String::new());
+        let _ = install_pw_error.try_set(None);
+        let _ = rollback_pw_error.try_set(None);
         if let Some(slot) = dismiss_subconfirm {
             let _ = slot.try_set(None);
         }
@@ -734,8 +862,15 @@ pub fn AdminUpdatesPanel(
                     "upd-rollback-btn"
                 };
                 let cb = Callback::new(move |()| {
+                    if submitting_action.try_get_untracked().unwrap_or(false) {
+                        return;
+                    }
                     let _ = confirm_install.try_set(false);
                     let _ = confirm_rollback.try_set(false);
+                    let _ = install_password.try_set(String::new());
+                    let _ = rollback_password.try_set(String::new());
+                    let _ = install_pw_error.try_set(None);
+                    let _ = rollback_pw_error.try_set(None);
                     focus_by_id(target_id);
                 });
                 let _ = slot.try_set(Some(cb));
@@ -1078,6 +1213,9 @@ pub fn AdminUpdatesPanel(
     Effect::new(move |_| {
         if active.get() {
             load_status();
+        } else {
+            let _ = install_password.try_set(String::new());
+            let _ = rollback_password.try_set(String::new());
         }
     });
 
@@ -1179,6 +1317,7 @@ pub fn AdminUpdatesPanel(
         saving_channel.set(true);
         action_error.set(None);
         confirm_install.set(false);
+        install_password.set(String::new());
         let req = SetUpdateChannelRequest { channel: target };
         spawn_local(async move {
             match api_put::<SetUpdateChannelRequest, UpdateStatusResponse>(
@@ -1227,7 +1366,7 @@ pub fn AdminUpdatesPanel(
         });
     };
 
-    let on_confirm_install = move |_| {
+    let on_confirm_install = Callback::new(move |()| {
         let Some(st) = status_data.get_untracked() else {
             return;
         };
@@ -1240,9 +1379,22 @@ pub fn AdminUpdatesPanel(
         {
             return;
         }
+        let require_pw = st.require_password;
+        let password = if require_pw {
+            let raw = install_password.get_untracked();
+            if raw.is_empty() {
+                return;
+            }
+            Some(raw)
+        } else {
+            None
+        };
         submitting_action.set(true);
-        confirm_install.set(false);
+        if !require_pw {
+            confirm_install.set(false);
+        }
         action_error.set(None);
+        install_pw_error.set(None);
         poll_timed_out.set(None);
 
         let target_tag = avail.tag.clone();
@@ -1253,6 +1405,7 @@ pub fn AdminUpdatesPanel(
             expected_current_version: current_ver.clone(),
             allow_schema_restore: false,
             acknowledge_data_loss_since: None,
+            password,
         };
         spawn_local(async move {
             let res = api_post::<ApplyUpdateRequest, UpdateOperationAccepted>(
@@ -1263,6 +1416,8 @@ pub fn AdminUpdatesPanel(
             let _ = submitting_action.try_set(false);
             match res {
                 Ok(accepted) => {
+                    let _ = confirm_install.try_set(false);
+                    let _ = install_password.try_set(String::new());
                     let op_id = accepted.operation_id.clone();
                     let op = synthetic_accepted_op(
                         &accepted,
@@ -1274,18 +1429,38 @@ pub fn AdminUpdatesPanel(
                     start_polling(Some(op_id), true);
                     ctx.show_toast("accent", format!("Update to {target_tag} started."));
                 }
-                Err(err) if is_restart_status(err.status) => {
+                Err(err) if is_proxy_restart_err(&err) => {
+                    let _ = confirm_install.try_set(false);
+                    let _ = install_password.try_set(String::new());
+                    let _ = install_pw_error.try_set(None);
                     let _ = poll_notice.try_set(Some(RESTARTING_LABEL.to_string()));
                     start_polling(None, true);
                 }
                 Err(err) => {
-                    let _ = action_error.try_set(Some(err.message));
+                    if err.code == "step_up_required" && !require_pw {
+                        load_status();
+                        let _ = confirm_install.try_set(true);
+                        let _ = install_pw_error.try_set(Some(err.message));
+                        focus_deferred("upd-install-password");
+                    } else if require_pw && is_inline_step_up_err(&err) {
+                        if err.code == "step_up_failed" {
+                            let _ = install_password.try_set(String::new());
+                        }
+                        let _ = confirm_install.try_set(true);
+                        let _ = install_pw_error.try_set(Some(err.message));
+                        focus_deferred("upd-install-password");
+                    } else {
+                        let _ = confirm_install.try_set(false);
+                        let _ = install_password.try_set(String::new());
+                        let _ = install_pw_error.try_set(None);
+                        let _ = action_error.try_set(Some(err.message));
+                    }
                 }
             }
         });
-    };
+    });
 
-    let on_confirm_rollback = Callback::new(move |_: leptos::ev::MouseEvent| {
+    let on_confirm_rollback = Callback::new(move |()| {
         let Some(st) = status_data.get_untracked() else {
             return;
         };
@@ -1298,10 +1473,23 @@ pub fn AdminUpdatesPanel(
         {
             return;
         }
+        let require_pw = st.require_password;
+        let password = if require_pw {
+            let raw = rollback_password.get_untracked();
+            if raw.is_empty() {
+                return;
+            }
+            Some(raw)
+        } else {
+            None
+        };
         let want_snapshot = restore_snapshot.get_untracked() && prev.snapshot_available;
         submitting_action.set(true);
-        confirm_rollback.set(false);
+        if !require_pw {
+            confirm_rollback.set(false);
+        }
         action_error.set(None);
+        rollback_pw_error.set(None);
         poll_timed_out.set(None);
 
         let target_tag = prev.tag.clone();
@@ -1310,6 +1498,7 @@ pub fn AdminUpdatesPanel(
         let req = RollbackUpdateRequest {
             expected_current_version: current_ver.clone(),
             restore_snapshot: want_snapshot,
+            password,
         };
         spawn_local(async move {
             let res = api_post::<RollbackUpdateRequest, UpdateOperationAccepted>(
@@ -1320,6 +1509,8 @@ pub fn AdminUpdatesPanel(
             let _ = submitting_action.try_set(false);
             match res {
                 Ok(accepted) => {
+                    let _ = confirm_rollback.try_set(false);
+                    let _ = rollback_password.try_set(String::new());
                     let op_id = accepted.operation_id.clone();
                     let op = synthetic_accepted_op(
                         &accepted,
@@ -1331,12 +1522,32 @@ pub fn AdminUpdatesPanel(
                     start_polling(Some(op_id), true);
                     ctx.show_toast("warn", format!("Rollback to {target_tag} started."));
                 }
-                Err(err) if is_restart_status(err.status) => {
+                Err(err) if is_proxy_restart_err(&err) => {
+                    let _ = confirm_rollback.try_set(false);
+                    let _ = rollback_password.try_set(String::new());
+                    let _ = rollback_pw_error.try_set(None);
                     let _ = poll_notice.try_set(Some(RESTARTING_LABEL.to_string()));
                     start_polling(None, true);
                 }
                 Err(err) => {
-                    let _ = action_error.try_set(Some(err.message));
+                    if err.code == "step_up_required" && !require_pw {
+                        load_status();
+                        let _ = confirm_rollback.try_set(true);
+                        let _ = rollback_pw_error.try_set(Some(err.message));
+                        focus_deferred("upd-rollback-password");
+                    } else if require_pw && is_inline_step_up_err(&err) {
+                        if err.code == "step_up_failed" {
+                            let _ = rollback_password.try_set(String::new());
+                        }
+                        let _ = confirm_rollback.try_set(true);
+                        let _ = rollback_pw_error.try_set(Some(err.message));
+                        focus_deferred("upd-rollback-password");
+                    } else {
+                        let _ = confirm_rollback.try_set(false);
+                        let _ = rollback_password.try_set(String::new());
+                        let _ = rollback_pw_error.try_set(None);
+                        let _ = action_error.try_set(Some(err.message));
+                    }
                 }
             }
         });
@@ -1594,7 +1805,19 @@ pub fn AdminUpdatesPanel(
                                         disabled=move || submitting_action.get()
                                         on:click=move |_| {
                                             confirm_rollback.set(false);
-                                            confirm_install.update(|v| *v = !*v);
+                                            install_password.set(String::new());
+                                            rollback_password.set(String::new());
+                                            install_pw_error.set(None);
+                                            rollback_pw_error.set(None);
+                                            let opening = !confirm_install.get_untracked();
+                                            confirm_install.set(opening);
+                                            if opening
+                                                && status_data.with_untracked(|s| {
+                                                    s.as_ref().is_some_and(|st| st.require_password)
+                                                })
+                                            {
+                                                focus_deferred("upd-install-password");
+                                            }
                                         }
                                     >
                                         <Icon name=IconName::Download class="af-icon--sm" />
@@ -1632,7 +1855,7 @@ pub fn AdminUpdatesPanel(
                     if !confirm_install.get() || is_op_active.get() {
                         return None;
                     }
-                    let tag = status_data.with(|s| {
+                    let (tag, require_pw) = status_data.with(|s| {
                         let st = s.as_ref()?;
                         if st.update_available
                             && st.capabilities.can_apply
@@ -1640,13 +1863,15 @@ pub fn AdminUpdatesPanel(
                             && release_supports_in_app_update(st)
                             && draft_channel.get() == st.channel
                         {
-                            st.available.as_ref().map(|r| r.tag.clone())
+                            st.available
+                                .as_ref()
+                                .map(|r| (r.tag.clone(), st.require_password))
                         } else {
                             None
                         }
                     })?;
                     Some(view! {
-                        <div class="mh-admin-chan-confirm" role="alert">
+                        <div class="mh-admin-chan-confirm">
                             <span class="mh-admin-chan-confirm-copy">
                                 {format!(
                                     "Install {tag}? A verified VACUUM INTO database snapshot is \
@@ -1654,6 +1879,16 @@ pub fn AdminUpdatesPanel(
                                      switching slots."
                                 )}
                             </span>
+                            {require_pw.then(|| {
+                                render_password_confirm_field(PasswordFieldProps {
+                                    input_id: "upd-install-password",
+                                    error_id: "upd-install-password-err",
+                                    password: install_password,
+                                    error: install_pw_error,
+                                    disabled: submitting_action,
+                                    on_submit: on_confirm_install,
+                                })
+                            })}
                             <div class="mh-admin-chan-confirm-btns">
                                 <button
                                     type="button"
@@ -1662,6 +1897,8 @@ pub fn AdminUpdatesPanel(
                                     disabled=move || submitting_action.get()
                                     on:click=move |_| {
                                         confirm_install.set(false);
+                                        install_password.set(String::new());
+                                        install_pw_error.set(None);
                                         focus_by_id("upd-install-btn");
                                     }
                                 >
@@ -1670,8 +1907,12 @@ pub fn AdminUpdatesPanel(
                                 <button
                                     type="button"
                                     class="af-v2-btn-primary af-v2-btn-primary--sm"
-                                    disabled=move || submitting_action.get()
-                                    on:click=on_confirm_install
+                                    disabled=move || {
+                                        submitting_action.get()
+                                            || (require_pw
+                                                && install_password.with(String::is_empty))
+                                    }
+                                    on:click=move |_| on_confirm_install.run(())
                                 >
                                     <span>
                                         {move || {
@@ -1836,6 +2077,7 @@ pub fn AdminUpdatesPanel(
                 let saved_channel = st.channel;
                 let can_change_channel = st.capabilities.can_change_channel;
                 let can_rollback = st.capabilities.can_rollback;
+                let require_pw = st.require_password;
                 let rollback_blocked = is_legacy_rollback_blocked(&st);
                 let pinned_ahead = st.pinned_ahead_of_channel;
 
@@ -1923,6 +2165,7 @@ pub fn AdminUpdatesPanel(
                                             draft_channel.set(UpdateChannel::Stable);
                                             draft_dirty.set(UpdateChannel::Stable != saved_channel);
                                             confirm_install.set(false);
+                                            install_password.set(String::new());
                                         }
                                     />
                                     <span class="mh-radio-dot" aria-hidden="true"></span>
@@ -1957,6 +2200,7 @@ pub fn AdminUpdatesPanel(
                                             draft_channel.set(next);
                                             draft_dirty.set(next != saved_channel);
                                             confirm_install.set(false);
+                                            install_password.set(String::new());
                                         }
                                     />
                                     <span class="mh-radio-dot" aria-hidden="true"></span>
@@ -2086,7 +2330,20 @@ pub fn AdminUpdatesPanel(
                                             on:click=move |_| {
                                                 confirm_install.set(false);
                                                 restore_snapshot.set(false);
-                                                confirm_rollback.update(|v| *v = !*v);
+                                                install_password.set(String::new());
+                                                rollback_password.set(String::new());
+                                                install_pw_error.set(None);
+                                                rollback_pw_error.set(None);
+                                                let opening = !confirm_rollback.get_untracked();
+                                                confirm_rollback.set(opening);
+                                                if opening
+                                                    && status_data.with_untracked(|s| {
+                                                        s.as_ref()
+                                                            .is_some_and(|st| st.require_password)
+                                                    })
+                                                {
+                                                    focus_deferred("upd-rollback-password");
+                                                }
                                             }
                                         >
                                             <Icon name=IconName::ArrowDown class="af-icon--sm" />
@@ -2154,14 +2411,17 @@ pub fn AdminUpdatesPanel(
                                                     && !rollback_blocked
                                                     && !is_op_active.get();
                                                 show.then(|| {
-                                                    render_rollback_confirm(
-                                                        confirm_tag.clone(),
+                                                    render_rollback_confirm(RollbackConfirmProps {
+                                                        confirm_tag: confirm_tag.clone(),
                                                         snapshot_avail,
                                                         restore_snapshot,
                                                         confirm_rollback,
+                                                        rollback_password: require_pw
+                                                            .then_some(rollback_password),
+                                                        rollback_pw_error,
                                                         submitting_action,
-                                                        on_confirm_rollback,
-                                                    )
+                                                        on_submit: on_confirm_rollback,
+                                                    })
                                                 })
                                             }}
                                         </>

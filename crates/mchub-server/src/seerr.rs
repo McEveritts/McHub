@@ -1044,9 +1044,10 @@ async fn connect_seerr(
 async fn disconnect_seerr(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    remote: auth::OptionalConnectInfo,
     auth: AuthUser,
 ) -> ApiResult<Response> {
-    auth::verify_csrf_origin(&state.config, &headers)?;
+    auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
 
     state
         .db

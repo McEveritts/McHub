@@ -344,6 +344,23 @@ impl ChatHub {
         }
     }
 
+    /// Updates the cached administrator flag on all live WebSocket connections for `user_id`
+    /// so role demotions or promotions immediately gate `send_to_admins` broadcasts.
+    pub fn sync_user_admin_flag(&self, user_id: &str, is_admin: bool) {
+        {
+            let mut guard = self.user_conns.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(conns) = guard.get_mut(user_id) {
+                for entry in conns.values_mut() {
+                    entry.is_admin = is_admin;
+                }
+            }
+        }
+        let mut presence = self.presence.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, summary)) = presence.get_mut(user_id) {
+            summary.is_admin = is_admin;
+        }
+    }
+
     fn register_user_channel(
         &self,
         user_id: &str,
@@ -678,11 +695,12 @@ async fn list_channel_messages(
 async fn mark_channel_read(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    remote: auth::OptionalConnectInfo,
     auth: AuthUser,
     Path(slug): Path<String>,
     Json(req): Json<MarkChannelReadRequest>,
 ) -> ApiResult<Json<MarkChannelReadResponse>> {
-    auth::verify_csrf_origin(&state.config, &headers)?;
+    auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
 
     if !is_valid_channel_slug(&slug) {
         return Err(ApiError::NotFound(format!("Unknown channel '{slug}'")));
@@ -709,11 +727,12 @@ async fn mark_channel_read(
 async fn send_message(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    remote: auth::OptionalConnectInfo,
     auth: AuthUser,
     Path(slug): Path<String>,
     Json(req): Json<SendMessageRequest>,
 ) -> ApiResult<(StatusCode, Json<mchub_models::ChatMessage>)> {
-    auth::verify_csrf_origin(&state.config, &headers)?;
+    auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
 
     if !is_valid_channel_slug(&slug) {
         return Err(ApiError::NotFound(format!("Unknown channel '{slug}'")));
@@ -958,11 +977,12 @@ async fn get_thread(
 async fn edit_message(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    remote: auth::OptionalConnectInfo,
     auth: AuthUser,
     Path(id): Path<String>,
     Json(req): Json<EditMessageRequest>,
 ) -> ApiResult<Json<mchub_models::ChatMessage>> {
-    auth::verify_csrf_origin(&state.config, &headers)?;
+    auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
 
     crate::moderation::ensure_not_muted(&state, &auth.session.user).await?;
 
@@ -1016,17 +1036,13 @@ async fn edit_message(
 async fn pin_message(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    auth: AuthUser,
+    remote: auth::OptionalConnectInfo,
+    mut auth: AuthUser,
     Path(id): Path<String>,
     Json(req): Json<PinMessageRequest>,
 ) -> ApiResult<Json<mchub_models::ChatMessage>> {
-    auth::verify_csrf_origin(&state.config, &headers)?;
-
-    if !auth.session.user.is_admin {
-        return Err(ApiError::Forbidden(
-            "Only administrators can pin messages.".to_string(),
-        ));
-    }
+    auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
+    crate::admin::require_admin_revalidated(&state, &mut auth).await?;
 
     let existing = state
         .db
@@ -1076,11 +1092,12 @@ async fn pin_message(
 async fn toggle_reaction(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    remote: auth::OptionalConnectInfo,
     auth: AuthUser,
     Path(id): Path<String>,
     Json(req): Json<ToggleReactionRequest>,
 ) -> ApiResult<Json<MessageReactionsResponse>> {
-    auth::verify_csrf_origin(&state.config, &headers)?;
+    auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
     crate::moderation::ensure_not_muted(&state, &auth.session.user).await?;
 
     let reaction = req.reaction.trim();
@@ -1110,20 +1127,19 @@ async fn toggle_reaction(
 async fn delete_message(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    auth: AuthUser,
+    remote: auth::OptionalConnectInfo,
+    mut auth: AuthUser,
     Path(id): Path<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    auth::verify_csrf_origin(&state.config, &headers)?;
+    auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
 
     let existing = state
         .db
         .get_message(&id)?
         .ok_or_else(|| ApiError::NotFound("Message not found.".to_string()))?;
 
-    if existing.author.id != auth.session.user.id && !auth.session.user.is_admin {
-        return Err(ApiError::Forbidden(
-            "You do not have permission to delete this message.".to_string(),
-        ));
+    if existing.author.id != auth.session.user.id {
+        crate::admin::require_admin_revalidated(&state, &mut auth).await?;
     }
 
     if !state.db.delete_message(&id)? {
@@ -1177,7 +1193,7 @@ pub async fn ws_handler(
         .on_upgrade(move |socket| handle_ws(state, auth, socket)))
 }
 
-async fn handle_ws(state: Arc<AppState>, auth: AuthUser, mut socket: WebSocket) {
+async fn handle_ws(state: Arc<AppState>, mut auth: AuthUser, mut socket: WebSocket) {
     let uid = auth.session.user.id.clone();
     let conn_id = state.chat.next_connection_id();
     let (_presence_guard, online) = state.chat.register_connection(auth.session.user.clone());
@@ -1692,19 +1708,37 @@ async fn handle_ws(state: Arc<AppState>, auth: AuthUser, mut socket: WebSocket) 
                 let db = state.db.clone();
                 let token_hash = auth.session.token_hash.clone();
                 let uid_check = uid.clone();
-                let valid = tokio::task::spawn_blocking(move || -> ApiResult<bool> {
-                    if db.get_session(&token_hash)?.is_none() {
-                        return Ok(false);
-                    }
-                    if db.get_active_ban(&uid_check)?.is_some() {
-                        let _ = db.delete_session(&token_hash);
-                        return Ok(false);
-                    }
-                    Ok(true)
-                })
-                .await
-                .is_ok_and(|res| matches!(res, Ok(true)));
-                if !valid {
+                let session_is_admin =
+                    tokio::task::spawn_blocking(move || -> ApiResult<Option<bool>> {
+                        let Some(session) = db.get_session(&token_hash)? else {
+                            return Ok(None);
+                        };
+                        if db.get_active_ban(&uid_check)?.is_some() {
+                            let _ = db.delete_session(&token_hash);
+                            return Ok(None);
+                        }
+                        Ok(Some(session.user.is_admin))
+                    })
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .flatten();
+                let Some(is_admin) = session_is_admin else {
+                    let _ = socket
+                        .send(Message::Close(Some(CloseFrame {
+                            code: WS_CLOSE_SESSION_REVOKED_CODE,
+                            reason: Utf8Bytes::from_static("session_revoked"),
+                        })))
+                        .await;
+                    break;
+                };
+                if is_admin != auth.session.user.is_admin {
+                    auth.session.user.is_admin = is_admin;
+                    state.chat.sync_user_admin_flag(&uid, is_admin);
+                }
+                if let Err(ApiError::Unauthorized(_) | ApiError::Forbidden(_)) =
+                    crate::jellyfin::revalidate_session(&state, &mut auth, false).await
+                {
                     let _ = socket
                         .send(Message::Close(Some(CloseFrame {
                             code: WS_CLOSE_SESSION_REVOKED_CODE,

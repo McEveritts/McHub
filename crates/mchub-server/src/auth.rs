@@ -3,9 +3,10 @@ use crate::crypto::Crypto;
 use crate::db::SessionRecord;
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
-use axum::extract::{ConnectInfo, FromRequestParts, Path, State};
+use axum::extract::{ConnectInfo, FromRequestParts, Path, Request, State};
 use axum::http::request::Parts;
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
@@ -240,8 +241,39 @@ pub fn request_is_secure_for_peer(
     config.cookie_secure_default()
 }
 
-pub fn verify_csrf_origin(config: &Config, headers: &HeaderMap) -> ApiResult<()> {
-    verify_csrf_origin_for_peer(config, headers, None)
+/// Reject state-changing API requests without a matching same-origin `Origin` or `Referer`,
+/// using peer `ConnectInfo<SocketAddr>` so proxy headers are honored only from trusted proxies.
+/// Inbound header-authenticated webhooks bypass Origin enforcement; `GET /api/hub/ws` retains
+/// its explicit upgrade check in `chat::ws_handler`.
+pub async fn csrf_origin_middleware(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if matches!(
+        *req.method(),
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    ) {
+        let path = req
+            .extensions()
+            .get::<axum::extract::OriginalUri>()
+            .map(|u| u.0.path())
+            .unwrap_or_else(|| req.uri().path());
+        let is_webhook = matches!(
+            path,
+            "/api/hub/webhooks/seerr" | "/api/hub/webhooks/just-added"
+        );
+        if !is_webhook {
+            let peer = req
+                .extensions()
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|c| c.0);
+            if let Err(err) = verify_csrf_origin_for_peer(&state.config, req.headers(), peer) {
+                return err.into_response();
+            }
+        }
+    }
+    next.run(req).await
 }
 
 pub fn verify_csrf_origin_for_peer(

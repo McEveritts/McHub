@@ -83,6 +83,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/webhooks/just-added",
             post(ingest::just_added_webhook_handler),
         )
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            auth::csrf_origin_middleware,
+        ))
         .layer(DefaultBodyLimit::max(HUB_MAX_BODY_BYTES));
 
     let screenshot_routes = Router::new()
@@ -92,6 +96,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                 .post(issues::upload_screenshot)
                 .delete(issues::delete_screenshot),
         )
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            auth::csrf_origin_middleware,
+        ))
         .layer(DefaultBodyLimit::max(
             mchub_models::MAX_SCREENSHOT_BYTES + 4096,
         ));
@@ -158,8 +166,9 @@ async fn ready_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse 
     let db_status = match db_check {
         Ok(()) => "ok".to_string(),
         Err(err) => {
-            reasons.push(format!("database unavailable: {err}"));
-            format!("error: {err}")
+            tracing::warn!(error = %err, "Readiness database check failed");
+            reasons.push("database unavailable".to_string());
+            "error".to_string()
         }
     };
     let frontend_status = if frontend_ok {

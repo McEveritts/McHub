@@ -56,7 +56,17 @@ pub fn clear_unauthorized_handler() {
     });
 }
 
+#[cfg(test)]
 pub(crate) fn should_notify_unauthorized(path: &str, status: u16, message: &str) -> bool {
+    should_notify_unauthorized_with_code(path, status, "", message)
+}
+
+pub(crate) fn should_notify_unauthorized_with_code(
+    path: &str,
+    status: u16,
+    code: &str,
+    message: &str,
+) -> bool {
     if status != 401 {
         return false;
     }
@@ -71,19 +81,34 @@ pub(crate) fn should_notify_unauthorized(path: &str, status: u16, message: &str)
     ) {
         return false;
     }
-    // Wrong Jellyseerr or re-auth passwords also return 401; only expire the McHub session when
-    // the error comes from McHub's own session extractor.
-    if path_only == "/api/hub/seerr/connect" || path_only == "/api/hub/account/delete" {
+    // Updater step-up password failures emit an explicit machine-readable `step_up_failed`
+    // code so genuine session expiry / Jellyfin revocations still trigger logout immediately.
+    if matches!(
+        path_only,
+        "/api/hub/admin/updates/apply" | "/api/hub/admin/updates/rollback"
+    ) {
+        return code != "step_up_failed";
+    }
+    // Wrong Jellyseerr or account-delete passwords also return 401; only expire the McHub
+    // session when the error comes from McHub's session extractor or Jellyfin revocation.
+    if matches!(
+        path_only,
+        "/api/hub/seerr/connect" | "/api/hub/account/delete"
+    ) {
         return matches!(
             message,
-            "Authentication required" | "Session expired or invalid" | "Session invalid"
+            "Authentication required"
+                | "Session expired or invalid"
+                | "Session invalid"
+                | "Session expired or revoked in Jellyfin"
+                | "Jellyfin account is disabled"
         );
     }
     true
 }
 
-fn notify_if_unauthorized(path: &str, status: u16, message: &str) {
-    if !should_notify_unauthorized(path, status, message) {
+fn notify_if_unauthorized(path: &str, status: u16, code: &str, message: &str) {
+    if !should_notify_unauthorized_with_code(path, status, code, message) {
         return;
     }
     let hook = UNAUTHORIZED_HOOK.with(|slot| slot.borrow().clone());
@@ -160,7 +185,7 @@ async fn request_json<T: DeserializeOwned>(
                 message: fallback,
             }
         };
-        notify_if_unauthorized(path, status, &err.message);
+        notify_if_unauthorized(path, status, &err.code, &err.message);
         return Err(err);
     }
 
@@ -268,7 +293,7 @@ pub async fn api_post_binary<T: DeserializeOwned>(
                 message: format!("Upload failed ({status})"),
             }
         };
-        notify_if_unauthorized(path, status, &err.message);
+        notify_if_unauthorized(path, status, &err.code, &err.message);
         return Err(err);
     }
 
@@ -856,7 +881,7 @@ pub async fn copy_to_clipboard(text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::should_notify_unauthorized;
+    use super::{should_notify_unauthorized, should_notify_unauthorized_with_code};
 
     #[test]
     fn unauthorized_filter_exempts_public_and_login_endpoints() {
@@ -892,6 +917,30 @@ mod tests {
             "/api/hub/account/delete",
             401,
             "Session expired or invalid"
+        ));
+        assert!(!should_notify_unauthorized_with_code(
+            "/api/hub/admin/updates/apply",
+            401,
+            "step_up_failed",
+            "Incorrect password. Check your media account password and try again."
+        ));
+        assert!(should_notify_unauthorized_with_code(
+            "/api/hub/admin/updates/apply",
+            401,
+            "unauthorized",
+            "Session expired or revoked in Jellyfin"
+        ));
+        assert!(!should_notify_unauthorized_with_code(
+            "/api/hub/admin/updates/rollback",
+            401,
+            "step_up_failed",
+            "Incorrect password. Check your media account password and try again."
+        ));
+        assert!(should_notify_unauthorized_with_code(
+            "/api/hub/admin/updates/rollback",
+            401,
+            "unauthorized",
+            "Jellyfin account is disabled"
         ));
     }
 

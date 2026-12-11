@@ -245,11 +245,11 @@ html[data-text-size="large"] body {
   font-size: var(--af-ts-base);
 }
 
-html[data-text-size="large"] .af-v2-btn,
-html[data-text-size="large"] .af-v2-btn-primary,
-html[data-text-size="large"] .af-v2-input,
-html[data-text-size="large"] .af-v2-select,
-html[data-text-size="large"] .af-nav-button {
+:where(html[data-text-size="large"]) .af-v2-btn,
+:where(html[data-text-size="large"]) .af-v2-btn-primary,
+:where(html[data-text-size="large"]) .af-v2-input,
+:where(html[data-text-size="large"]) .af-v2-select,
+:where(html[data-text-size="large"]) .af-nav-button {
   min-height: 44px;
   font-size: var(--af-ts-sm);
 }
@@ -2290,10 +2290,17 @@ b {
   color: var(--af-v2-fg-faint);
 }
 
-.af-v2-input:hover,
-.af-v2-textarea:hover,
-.af-v2-select:hover {
+.af-v2-input:hover:not(:disabled),
+.af-v2-textarea:hover:not(:disabled),
+.af-v2-select:hover:not(:disabled) {
   border-color: var(--af-fg-muted);
+}
+
+.af-v2-input:disabled,
+.af-v2-textarea:disabled,
+.af-v2-select:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
 }
 
 .af-v2-input:focus,
@@ -2326,9 +2333,9 @@ b {
   border-color: var(--af-border-control);
 }
 
-:where(html[data-theme="light"]) .af-v2-input:hover,
-:where(html[data-theme="light"]) .af-v2-textarea:hover,
-:where(html[data-theme="light"]) .af-v2-select:hover {
+:where(html[data-theme="light"]) .af-v2-input:hover:not(:disabled),
+:where(html[data-theme="light"]) .af-v2-textarea:hover:not(:disabled),
+:where(html[data-theme="light"]) .af-v2-select:hover:not(:disabled) {
   border-color: var(--af-fg-muted);
 }
 
@@ -9199,6 +9206,8 @@ html[data-theme="light"] .mh-archived-banner {
 
 .mh-admin-chan-confirm-copy {
   flex: 1 1 200px;
+  min-width: 0;
+  overflow-wrap: anywhere;
   font-size: var(--af-ts-sm);
   color: var(--af-fg-primary);
 }
@@ -9208,6 +9217,7 @@ html[data-theme="light"] .mh-archived-banner {
   align-items: center;
   flex-wrap: wrap;
   gap: 8px;
+  margin-left: auto;
   flex-shrink: 0;
   min-width: 0;
   max-width: 100%;
@@ -9592,6 +9602,12 @@ html[data-theme="light"] .mh-archived-banner {
   gap: 8px;
 }
 
+.mh-upd-pw-field {
+  flex: 1 0 100%;
+  width: 100%;
+  margin-top: 4px;
+}
+
 .mh-upd-checkbox {
   display: inline-flex;
   align-items: center;
@@ -9599,6 +9615,12 @@ html[data-theme="light"] .mh-archived-banner {
   font-size: var(--af-ts-xs);
   color: var(--af-fg-secondary);
   cursor: pointer;
+}
+
+.mh-upd-checkbox > input {
+  flex-shrink: 0;
+  width: 16px;
+  height: 16px;
 }
 
 .mh-upd-details {

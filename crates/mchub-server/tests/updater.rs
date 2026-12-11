@@ -6,7 +6,7 @@ use std::sync::Arc;
 use axum::{
     extract::State,
     http::{header, StatusCode},
-    routing::get,
+    routing::{get, post},
     Json, Router,
 };
 use chrono::{Duration as ChronoDuration, SecondsFormat, Utc};
@@ -180,6 +180,31 @@ async fn spawn_mock_upstream() -> MockUpstream {
     let hits_ref = Arc::clone(&gh_hits);
     let stable_rel_c = stable_rel.clone();
     let app = Router::new()
+        .route(
+            "/Users/AuthenticateByName",
+            post(|Json(body): Json<serde_json::Value>| async move {
+                let pw = body.get("Pw").and_then(|v| v.as_str()).unwrap_or("");
+                if pw == "correct-step-up-secret" {
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "AccessToken": "ephemeral-verify-tok",
+                            "User": {
+                                "Id": "admin-1",
+                                "Name": "admin",
+                                "Policy": { "IsAdministrator": true, "IsDisabled": false }
+                            }
+                        })),
+                    )
+                } else {
+                    (
+                        StatusCode::UNAUTHORIZED,
+                        Json(serde_json::json!({ "error": "invalid credentials" })),
+                    )
+                }
+            }),
+        )
+        .route("/Sessions/Logout", post(|| async { StatusCode::NO_CONTENT }))
         .route(
             "/Users/Me",
             get(|| async {
@@ -490,6 +515,7 @@ async fn container_mode_checks_channels_and_sanitizes_urls() {
             expected_current_version: nightly.current.version,
             allow_schema_restore: false,
             acknowledge_data_loss_since: None,
+            password: None,
         })
         .send()
         .await
@@ -566,6 +592,7 @@ async fn systemd_mode_queues_exclusive_request_and_reconciles_receipts() {
             expected_current_version: "0.0.1".into(),
             allow_schema_restore: false,
             acknowledge_data_loss_since: None,
+            password: None,
         })
         .send()
         .await
@@ -582,6 +609,7 @@ async fn systemd_mode_queues_exclusive_request_and_reconciles_receipts() {
             expected_current_version: cur.version.clone(),
             allow_schema_restore: false,
             acknowledge_data_loss_since: None,
+            password: None,
         })
         .send()
         .await
@@ -599,6 +627,7 @@ async fn systemd_mode_queues_exclusive_request_and_reconciles_receipts() {
         .json(&RollbackUpdateRequest {
             expected_current_version: cur.version.clone(),
             restore_snapshot: false,
+            password: None,
         })
         .send()
         .await
@@ -798,6 +827,7 @@ async fn orphaned_swapping_journal_sets_recovery_required_and_allows_rollback() 
         .json(&RollbackUpdateRequest {
             expected_current_version: cur.version,
             restore_snapshot: false,
+            password: None,
         })
         .send()
         .await
@@ -881,4 +911,288 @@ fn pre_migration_backups_are_listed_and_rotated_independently() {
     let listed = list_backups(&state.config).expect("list");
     assert_eq!(listed.backups.len(), 1);
     assert_eq!(listed.pre_migration_backups.len(), 2);
+}
+
+#[tokio::test]
+async fn step_up_password_gates_apply_and_never_persists_secret() {
+    let mock = spawn_mock_upstream().await;
+    let cur = current_build_info(None);
+
+    let srv = spawn_server(false, |cfg, data_dir, root_dir, state_dir| {
+        let cur_slot = root_dir.join("releases").join(&cur.tag);
+        let prev_slot = root_dir.join("releases").join("v0.1.6");
+        std::fs::create_dir_all(&cur_slot).expect("cur_slot");
+        std::fs::create_dir_all(&prev_slot).expect("prev_slot");
+        let prev_manifest = serde_json::json!({
+            "manifest": 1,
+            "name": "mchub",
+            "tag": "v0.1.6",
+            "version": "0.1.6",
+            "channel": "stable",
+            "git_sha": "0000000000000000000000000000000000000000",
+            "updater_protocol": 1,
+            "db_schema_version": LATEST_SCHEMA_VERSION,
+            "db_min_reader_version": LATEST_SCHEMA_VERSION,
+            "artifacts": []
+        });
+        atomic_write_file(
+            &prev_slot.join("release-manifest.json"),
+            &serde_json::to_vec(&prev_manifest).expect("prev manifest"),
+            0o644,
+        )
+        .expect("write prev manifest");
+        atomic_swap_symlink(&root_dir.join("current"), &cur_slot).expect("current link");
+        atomic_swap_symlink(&root_dir.join("previous"), &prev_slot).expect("previous link");
+        let agent = AgentMetadata {
+            protocol: 1,
+            root_dir: root_dir.to_path_buf(),
+            data_dir: data_dir.to_path_buf(),
+            state_dir: state_dir.to_path_buf(),
+            service_name: "mchub".to_string(),
+            service_user: "mchub".to_string(),
+            updated_at: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+        };
+        atomic_write_file(
+            &state_dir.join("agent.json"),
+            &serde_json::to_vec(&agent).expect("agent json"),
+            0o640,
+        )
+        .expect("write agent.json");
+
+        cfg.jellyfin_url = Some(mock.origin.clone());
+        cfg.update_mode_override = Some(UpdateMode::Systemd);
+        cfg.update_require_password = true;
+        cfg.update_api_base = mock.origin.clone();
+        cfg.update_download_base = mock.origin.clone();
+        cfg.update_allow_insecure_loopback = true;
+    })
+    .await;
+    let cookie = seed_admin_cookie(&srv.state);
+    let client = reqwest::Client::new();
+
+    srv.state
+        .updater
+        .refresh_channel_cache(&srv.state.config, UpdateChannel::Stable, true, false)
+        .await;
+
+    let status: UpdateStatusResponse = client
+        .get(srv.url("/api/hub/admin/updates"))
+        .header(header::COOKIE, &cookie)
+        .send()
+        .await
+        .expect("status")
+        .json()
+        .await
+        .expect("parse");
+    assert!(status.require_password);
+
+    let missing = client
+        .post(srv.url("/api/hub/admin/updates/apply"))
+        .header(header::COOKIE, &cookie)
+        .header(header::ORIGIN, &srv.origin)
+        .json(&ApplyUpdateRequest {
+            target_tag: "v9.0.0".into(),
+            expected_current_version: cur.version.clone(),
+            allow_schema_restore: false,
+            acknowledge_data_loss_since: None,
+            password: None,
+        })
+        .send()
+        .await
+        .expect("missing pw");
+    assert_eq!(missing.status(), StatusCode::BAD_REQUEST);
+    let missing_body: mchub_models::ApiErrorResponse = missing.json().await.expect("parse");
+    assert_eq!(missing_body.code, "step_up_required");
+
+    let wrong = client
+        .post(srv.url("/api/hub/admin/updates/apply"))
+        .header(header::COOKIE, &cookie)
+        .header(header::ORIGIN, &srv.origin)
+        .json(&ApplyUpdateRequest {
+            target_tag: "v9.0.0".into(),
+            expected_current_version: cur.version.clone(),
+            allow_schema_restore: false,
+            acknowledge_data_loss_since: None,
+            password: Some("wrong-password".into()),
+        })
+        .send()
+        .await
+        .expect("wrong pw");
+    assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+    let wrong_body: mchub_models::ApiErrorResponse = wrong.json().await.expect("parse");
+    assert_eq!(wrong_body.code, "step_up_failed");
+
+    let secret = "correct-step-up-secret";
+    let ok = client
+        .post(srv.url("/api/hub/admin/updates/apply"))
+        .header(header::COOKIE, &cookie)
+        .header(header::ORIGIN, &srv.origin)
+        .json(&ApplyUpdateRequest {
+            target_tag: "v9.0.0".into(),
+            expected_current_version: cur.version.clone(),
+            allow_schema_restore: false,
+            acknowledge_data_loss_since: None,
+            password: Some(secret.into()),
+        })
+        .send()
+        .await
+        .expect("ok pw");
+    assert_eq!(ok.status(), StatusCode::ACCEPTED);
+
+    let req_path = srv.data_dir.join("updater").join("request.json");
+    let queued = std::fs::read_to_string(&req_path).expect("read queued request");
+    assert!(!queued.contains(secret));
+    std::fs::remove_file(&req_path).expect("clear queued apply");
+
+    // Rollback enforces the exact same coded step-up password contract (requests 4 and 5 fit
+    // inside `update_action_limiter`'s 5-per-300s window alongside the 3 apply checks above).
+    srv.state
+        .db
+        .upsert_user("admin-1", "admin", "Admin", true, None)
+        .expect("upsert admin");
+    let rb_missing = client
+        .post(srv.url("/api/hub/admin/updates/rollback"))
+        .header(header::COOKIE, &cookie)
+        .header(header::ORIGIN, &srv.origin)
+        .json(&RollbackUpdateRequest {
+            expected_current_version: cur.version.clone(),
+            restore_snapshot: false,
+            password: None,
+        })
+        .send()
+        .await
+        .expect("rb missing pw");
+    assert_eq!(rb_missing.status(), StatusCode::BAD_REQUEST);
+    let rb_missing_body: mchub_models::ApiErrorResponse = rb_missing.json().await.expect("parse");
+    assert_eq!(rb_missing_body.code, "step_up_required");
+
+    let rb_ok = client
+        .post(srv.url("/api/hub/admin/updates/rollback"))
+        .header(header::COOKIE, &cookie)
+        .header(header::ORIGIN, &srv.origin)
+        .json(&RollbackUpdateRequest {
+            expected_current_version: cur.version,
+            restore_snapshot: false,
+            password: Some(secret.into()),
+        })
+        .send()
+        .await
+        .expect("rb ok pw");
+    assert_eq!(rb_ok.status(), StatusCode::ACCEPTED);
+    let rb_queued = std::fs::read_to_string(&req_path).expect("read queued rollback");
+    assert!(!rb_queued.contains(secret));
+}
+
+#[test]
+fn workspace_state_serde_json_distinguishes_absent_null_and_value() {
+    let absent: mchub_models::UpdateWorkspaceStateRequest =
+        serde_json::from_str(r#"{"device_id":"d1","device_label":"Desk"}"#)
+            .expect("parse absent");
+    assert_eq!(absent.discuss_thread_id, None);
+    assert_eq!(absent.issues_detail_id, None);
+
+    let cleared: mchub_models::UpdateWorkspaceStateRequest = serde_json::from_str(concat!(
+        r#"{"device_id":"d1","device_label":"Desk","#,
+        r#""discuss_thread_id":null,"issues_detail_id":null}"#,
+    ))
+    .expect("parse null");
+    assert_eq!(cleared.discuss_thread_id, Some(None));
+    assert_eq!(cleared.issues_detail_id, Some(None));
+
+    let set: mchub_models::UpdateWorkspaceStateRequest = serde_json::from_str(concat!(
+        r#"{"device_id":"d1","device_label":"Desk","#,
+        r#""discuss_thread_id":"t-42","issues_detail_id":"i-7"}"#,
+    ))
+    .expect("parse value");
+    assert_eq!(set.discuss_thread_id, Some(Some("t-42".to_string())));
+    assert_eq!(set.issues_detail_id, Some(Some("i-7".to_string())));
+}
+
+#[tokio::test]
+async fn create_mute_succeeds_past_200_users_and_demoted_admin_cannot_announce() {
+    let demote_app = Router::new().route(
+        "/Users/Me",
+        get(|| async {
+            Json(serde_json::json!({
+                "Id": "admin-1",
+                "Name": "admin",
+                "Policy": { "IsAdministrator": false, "IsDisabled": false }
+            }))
+        }),
+    );
+    let demote_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let demote_origin = format!("http://{}", demote_listener.local_addr().expect("addr"));
+    tokio::spawn(async move {
+        axum::serve(demote_listener, demote_app)
+            .await
+            .expect("serve demote mock");
+    });
+
+    // 1. Demoted admin (SQLite still says is_admin = true) is rejected on announcements.
+    let demote_srv = spawn_server(false, |cfg, _, _, _| {
+        cfg.jellyfin_url = Some(demote_origin.clone());
+    })
+    .await;
+    let demote_cookie = seed_admin_cookie(&demote_srv.state);
+    let client = reqwest::Client::new();
+    let announce_resp = client
+        .post(demote_srv.url("/api/hub/announcements"))
+        .header(header::COOKIE, &demote_cookie)
+        .header(header::ORIGIN, &demote_srv.origin)
+        .json(&serde_json::json!({
+            "title": "Should fail",
+            "body": "Demoted admin cannot publish",
+            "tone": "info"
+        }))
+        .send()
+        .await
+        .expect("announce");
+    assert_eq!(announce_resp.status(), StatusCode::FORBIDDEN);
+
+    // 2. Trusted-proxy peer-aware CSRF + create_mute beyond LIMIT 200 users.
+    let mock = spawn_mock_upstream().await;
+    let srv = spawn_server(false, |cfg, _, _, _| {
+        cfg.jellyfin_url = Some(mock.origin.clone());
+        cfg.trust_proxy = true;
+        cfg.public_origin = None;
+    })
+    .await;
+    let cookie = seed_admin_cookie(&srv.state);
+    for i in 0..205 {
+        let id = format!("user-{i:03}");
+        let name = format!("aaa_member_{i:03}");
+        srv.state
+            .db
+            .upsert_user(&id, &name, &name, false, None)
+            .expect("seed user");
+    }
+    srv.state
+        .db
+        .upsert_user("user-zzz", "zzz_tail_member", "Tail Member", false, None)
+        .expect("seed tail user");
+
+    let mute_resp = client
+        .post(srv.url("/api/hub/admin/mutes"))
+        .header(header::COOKIE, &cookie)
+        .header(header::ORIGIN, "https://hub.trusted.example")
+        .header("x-forwarded-proto", "https")
+        .header("x-forwarded-host", "hub.trusted.example")
+        .json(&mchub_models::CreateMuteRequest {
+            user_id: "user-zzz".into(),
+            duration_minutes: 15,
+            reason: Some("test past 200 users".into()),
+        })
+        .send()
+        .await
+        .expect("mute user");
+    assert_eq!(mute_resp.status(), StatusCode::OK);
+
+    // 3. ApiError::with_code preserves custom machine-readable error code.
+    let custom = mchub_server::error::ApiError::with_code(
+        StatusCode::CONFLICT,
+        "custom_conflict_code",
+        "details",
+    );
+    assert_eq!(custom.status_code(), StatusCode::CONFLICT);
+    assert_eq!(custom.code(), "custom_conflict_code");
 }

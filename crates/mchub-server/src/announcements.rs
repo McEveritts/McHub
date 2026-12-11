@@ -36,16 +36,12 @@ async fn list_announcements(
 async fn create_announcement(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    auth: AuthUser,
+    remote: auth::OptionalConnectInfo,
+    mut auth: AuthUser,
     Json(req): Json<CreateAnnouncementRequest>,
 ) -> ApiResult<(StatusCode, Json<Announcement>)> {
-    auth::verify_csrf_origin(&state.config, &headers)?;
-
-    if !auth.session.user.is_admin {
-        return Err(ApiError::Forbidden(
-            "Only administrators can post announcements.".to_string(),
-        ));
-    }
+    auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
+    crate::admin::require_admin_revalidated(&state, &mut auth).await?;
 
     let title = req.title.trim();
     if title.is_empty() {
@@ -84,6 +80,25 @@ async fn create_announcement(
         expires_at.as_deref(),
     )?;
 
+    let db = state.db.clone();
+    let actor = auth.session.user.clone();
+    let audit_id = created.id.clone();
+    let audit_title = truncate_chars(title, 80);
+    let tone = created.tone.as_str();
+    let _ = tokio::task::spawn_blocking(move || {
+        let summary = format!("Created {tone} announcement: \"{audit_title}\"");
+        let meta = serde_json::json!({ "tone": tone });
+        let _ = db.record_audit(
+            Some(&actor),
+            "announcement_created",
+            "announcement",
+            &audit_id,
+            &summary,
+            Some(&meta),
+        );
+    })
+    .await;
+
     state.chat.broadcast(WsServerEvent::AnnouncementCreated {
         announcement: created.clone(),
     });
@@ -94,20 +109,32 @@ async fn create_announcement(
 async fn delete_announcement(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    auth: AuthUser,
+    remote: auth::OptionalConnectInfo,
+    mut auth: AuthUser,
     Path(id): Path<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    auth::verify_csrf_origin(&state.config, &headers)?;
-
-    if !auth.session.user.is_admin {
-        return Err(ApiError::Forbidden(
-            "Only administrators can remove announcements.".to_string(),
-        ));
-    }
+    auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
+    crate::admin::require_admin_revalidated(&state, &mut auth).await?;
 
     if !state.db.deactivate_announcement(&id)? {
         return Err(ApiError::NotFound("Announcement not found.".to_string()));
     }
+
+    let db = state.db.clone();
+    let actor = auth.session.user.clone();
+    let audit_id = id.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        let summary = format!("Deleted announcement {audit_id}");
+        let _ = db.record_audit(
+            Some(&actor),
+            "announcement_deleted",
+            "announcement",
+            &audit_id,
+            &summary,
+            None,
+        );
+    })
+    .await;
 
     state
         .chat
@@ -119,10 +146,11 @@ async fn delete_announcement(
 async fn dismiss_announcement(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    remote: auth::OptionalConnectInfo,
     auth: AuthUser,
     Path(id): Path<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    auth::verify_csrf_origin(&state.config, &headers)?;
+    auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
 
     if !state.db.dismiss_announcement(&id, &auth.session.user.id)? {
         return Err(ApiError::NotFound("Announcement not found.".to_string()));
@@ -134,4 +162,12 @@ async fn dismiss_announcement(
     );
 
     Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let prefix: String = text.chars().take(max_chars).collect();
+    format!("{prefix}...")
 }

@@ -165,10 +165,11 @@ where
 async fn create_issue(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    remote: auth::OptionalConnectInfo,
     auth: AuthUser,
     Json(req): Json<CreateIssueRequest>,
 ) -> ApiResult<(StatusCode, Json<IssueSummary>)> {
-    auth::verify_csrf_origin(&state.config, &headers)?;
+    auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
     crate::moderation::ensure_not_muted(&state, &auth.session.user).await?;
 
     if !auth.session.user.is_admin {
@@ -337,9 +338,12 @@ async fn check_duplicates(
 
 async fn get_issue(
     State(state): State<Arc<AppState>>,
-    auth: AuthUser,
+    mut auth: AuthUser,
     Path(id): Path<String>,
 ) -> ApiResult<Json<IssueDetailResponse>> {
+    if auth.session.user.is_admin {
+        jellyfin::revalidate_session(&state, &mut auth, false).await?;
+    }
     let is_admin = auth.session.user.is_admin;
     let db = state.db.clone();
     let uid = auth.session.user.id.clone();
@@ -397,7 +401,7 @@ async fn update_issue(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     remote: auth::OptionalConnectInfo,
-    auth: AuthUser,
+    mut auth: AuthUser,
     Path(id): Path<String>,
     Json(req): Json<UpdateIssueRequest>,
 ) -> ApiResult<Json<IssueSummary>> {
@@ -408,6 +412,9 @@ async fn update_issue(
         .get_issue(&id, &auth.session.user.id)?
         .ok_or_else(|| ApiError::NotFound("Issue not found.".to_string()))?;
 
+    if auth.session.user.is_admin {
+        jellyfin::revalidate_session(&state, &mut auth, false).await?;
+    }
     let is_admin = auth.session.user.is_admin;
     let is_reporter = existing.reporter.id == auth.session.user.id;
 
@@ -594,7 +601,7 @@ async fn delete_issue(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     remote: auth::OptionalConnectInfo,
-    auth: AuthUser,
+    mut auth: AuthUser,
     Path(id): Path<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
     auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
@@ -604,12 +611,10 @@ async fn delete_issue(
         .get_issue(&id, &auth.session.user.id)?
         .ok_or_else(|| ApiError::NotFound("Issue not found.".to_string()))?;
 
-    let can_delete = auth.session.user.is_admin
-        || (existing.reporter.id == auth.session.user.id && existing.status == IssueStatus::Open);
-    if !can_delete {
-        return Err(ApiError::Forbidden(
-            "You do not have permission to delete this issue.".to_string(),
-        ));
+    let is_reporter_open =
+        existing.reporter.id == auth.session.user.id && existing.status == IssueStatus::Open;
+    if !is_reporter_open {
+        crate::admin::require_admin_revalidated(&state, &mut auth).await?;
     }
 
     let db = state.db.clone();
@@ -654,10 +659,11 @@ async fn delete_issue(
 async fn vote_issue(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    remote: auth::OptionalConnectInfo,
     auth: AuthUser,
     Path(id): Path<String>,
 ) -> ApiResult<Json<VoteResponse>> {
-    auth::verify_csrf_origin(&state.config, &headers)?;
+    auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
 
     let target_id = state
         .db
@@ -698,7 +704,7 @@ pub async fn upload_screenshot(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     remote: auth::OptionalConnectInfo,
-    auth: AuthUser,
+    mut auth: AuthUser,
     Path(id): Path<String>,
     body: Bytes,
 ) -> ApiResult<Json<ScreenshotUploadResponse>> {
@@ -709,6 +715,10 @@ pub async fn upload_screenshot(
         .db
         .get_issue(&id, &auth.session.user.id)?
         .ok_or_else(|| ApiError::NotFound("Issue not found.".to_string()))?;
+
+    if auth.session.user.is_admin {
+        jellyfin::revalidate_session(&state, &mut auth, false).await?;
+    }
 
     if !auth.session.user.is_admin && existing.reporter.id != auth.session.user.id {
         return Err(ApiError::Forbidden(
@@ -845,7 +855,7 @@ pub async fn delete_screenshot(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     remote: auth::OptionalConnectInfo,
-    auth: AuthUser,
+    mut auth: AuthUser,
     Path(id): Path<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
     auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
@@ -854,6 +864,11 @@ pub async fn delete_screenshot(
         .db
         .get_issue(&id, &auth.session.user.id)?
         .ok_or_else(|| ApiError::NotFound("Issue not found.".to_string()))?;
+
+    if auth.session.user.is_admin {
+        jellyfin::revalidate_session(&state, &mut auth, false).await?;
+    }
+
     if !auth.session.user.is_admin && existing.reporter.id != auth.session.user.id {
         return Err(ApiError::Forbidden(
             "You do not have permission to remove this screenshot.".to_string(),
@@ -910,16 +925,13 @@ pub async fn delete_screenshot(
 async fn merge_issue(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    auth: AuthUser,
+    remote: auth::OptionalConnectInfo,
+    mut auth: AuthUser,
     Path(id): Path<String>,
     Json(req): Json<MergeIssueRequest>,
 ) -> ApiResult<Json<MergeIssueResponse>> {
-    auth::verify_csrf_origin(&state.config, &headers)?;
-    if !auth.session.user.is_admin {
-        return Err(ApiError::Forbidden(
-            "Only administrators can merge duplicate issues.".to_string(),
-        ));
-    }
+    auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
+    crate::admin::require_admin_revalidated(&state, &mut auth).await?;
 
     let target_id = req.target_issue_id.trim();
     if target_id.is_empty() {
@@ -1030,15 +1042,12 @@ async fn unmerge_issue(
 async fn refresh_metadata(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    auth: AuthUser,
+    remote: auth::OptionalConnectInfo,
+    mut auth: AuthUser,
     Path(id): Path<String>,
 ) -> ApiResult<Json<RefreshMetadataResponse>> {
-    auth::verify_csrf_origin(&state.config, &headers)?;
-    if !auth.session.user.is_admin {
-        return Err(ApiError::Forbidden(
-            "Only administrators can trigger Jellyfin metadata refreshes.".to_string(),
-        ));
-    }
+    auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
+    crate::admin::require_admin_revalidated(&state, &mut auth).await?;
 
     let issue = state
         .db

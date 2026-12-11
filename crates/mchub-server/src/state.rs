@@ -543,6 +543,7 @@ pub struct AppState {
     pub updater: Arc<crate::updater::UpdaterService>,
     pub update_check_limiter: LoginRateLimiter,
     pub update_action_limiter: LoginRateLimiter,
+    pub update_password_limiter: AuthRateLimiter,
 }
 
 impl AppState {
@@ -656,6 +657,14 @@ impl AppState {
             updater,
             update_check_limiter: LoginRateLimiter::new(6, Duration::from_secs(60)),
             update_action_limiter: LoginRateLimiter::new(5, Duration::from_secs(300)),
+            update_password_limiter: AuthRateLimiter::new(
+                10,
+                Duration::from_secs(300),
+                5,
+                Duration::from_secs(300),
+                10,
+                Duration::from_secs(900),
+            ),
         }))
     }
 }

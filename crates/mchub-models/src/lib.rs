@@ -3,6 +3,14 @@
 
 use serde::{Deserialize, Serialize};
 
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
 pub const MAX_CHAT_BODY_CHARS: usize = 4_000;
 pub const MAX_THREAD_TITLE_CHARS: usize = 120;
 pub const MAX_MEDIA_TITLE_CHARS: usize = 180;
@@ -847,7 +855,11 @@ pub struct UpdateWorkspaceStateRequest {
     pub home_search_kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub discuss_channel: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
     pub discuss_thread_id: Option<Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issues_status_filter: Option<String>,
@@ -861,7 +873,11 @@ pub struct UpdateWorkspaceStateRequest {
     pub issues_mine_only: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issues_search_query: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
     pub issues_detail_id: Option<Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub follow_live_devices: Option<bool>,
@@ -1278,10 +1294,19 @@ pub struct AccountExport {
     pub notification_prefs: NotificationPrefs,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DeleteAccountDataRequest {
     pub confirm_username: String,
     pub password: String,
+}
+
+impl std::fmt::Debug for DeleteAccountDataRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeleteAccountDataRequest")
+            .field("confirm_username", &self.confirm_username)
+            .field("password", &"[REDACTED]")
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -2546,6 +2571,8 @@ pub struct UpdateStatusResponse {
     pub layout_ok: bool,
     pub recovery_required: bool,
     pub allow_ui_downgrade: bool,
+    #[serde(default)]
+    pub require_password: bool,
     pub current: UpdateBuildInfo,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous: Option<UpdateSlotInfo>,
@@ -2568,7 +2595,7 @@ pub struct SetUpdateChannelRequest {
     pub channel: UpdateChannel,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ApplyUpdateRequest {
     pub target_tag: String,
     pub expected_current_version: String,
@@ -2576,13 +2603,42 @@ pub struct ApplyUpdateRequest {
     pub allow_schema_restore: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acknowledge_data_loss_since: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+impl std::fmt::Debug for ApplyUpdateRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApplyUpdateRequest")
+            .field("target_tag", &self.target_tag)
+            .field("expected_current_version", &self.expected_current_version)
+            .field("allow_schema_restore", &self.allow_schema_restore)
+            .field(
+                "acknowledge_data_loss_since",
+                &self.acknowledge_data_loss_since,
+            )
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RollbackUpdateRequest {
     pub expected_current_version: String,
     #[serde(default)]
     pub restore_snapshot: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+}
+
+impl std::fmt::Debug for RollbackUpdateRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RollbackUpdateRequest")
+            .field("expected_current_version", &self.expected_current_version)
+            .field("restore_snapshot", &self.restore_snapshot)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -4060,5 +4116,73 @@ mod tests {
         assert!(is_valid_channel_icon("film"));
         assert!(is_valid_channel_icon("sparkles"));
         assert!(!is_valid_channel_icon("nonexistent-icon"));
+    }
+
+    #[test]
+    fn debug_impls_redact_passwords() {
+        let delete_req = DeleteAccountDataRequest {
+            confirm_username: "alex".to_string(),
+            password: "super-secret-delete-pw".to_string(),
+        };
+        let delete_dbg = format!("{delete_req:?}");
+        assert!(!delete_dbg.contains("super-secret-delete-pw"));
+        assert!(delete_dbg.contains("[REDACTED]"));
+
+        let apply_req = ApplyUpdateRequest {
+            target_tag: "v1.2.3".to_string(),
+            expected_current_version: "1.2.2".to_string(),
+            allow_schema_restore: false,
+            acknowledge_data_loss_since: None,
+            password: Some("super-secret-apply-pw".to_string()),
+        };
+        let apply_dbg = format!("{apply_req:?}");
+        assert!(!apply_dbg.contains("super-secret-apply-pw"));
+        assert!(apply_dbg.contains("[REDACTED]"));
+
+        let apply_none = ApplyUpdateRequest {
+            password: None,
+            ..apply_req
+        };
+        assert!(!format!("{apply_none:?}").contains("[REDACTED]"));
+
+        let rollback_req = RollbackUpdateRequest {
+            expected_current_version: "1.2.3".to_string(),
+            restore_snapshot: false,
+            password: Some("super-secret-rollback-pw".to_string()),
+        };
+        let rollback_dbg = format!("{rollback_req:?}");
+        assert!(!rollback_dbg.contains("super-secret-rollback-pw"));
+        assert!(rollback_dbg.contains("[REDACTED]"));
+
+        let rollback_none = RollbackUpdateRequest {
+            password: None,
+            ..rollback_req
+        };
+        assert!(!format!("{rollback_none:?}").contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn workspace_state_double_option_deserialization() {
+        let absent: UpdateWorkspaceStateRequest =
+            test_json::from_str(r#"{"device_id":"d1","device_label":"Desk"}"#)
+                .expect("deserialize absent double options");
+        assert_eq!(absent.discuss_thread_id, None);
+        assert_eq!(absent.issues_detail_id, None);
+
+        let cleared: UpdateWorkspaceStateRequest = test_json::from_str(concat!(
+            r#"{"device_id":"d1","device_label":"Desk","#,
+            r#""discuss_thread_id":null,"issues_detail_id":null}"#,
+        ))
+        .expect("deserialize explicit null double options");
+        assert_eq!(cleared.discuss_thread_id, Some(None));
+        assert_eq!(cleared.issues_detail_id, Some(None));
+
+        let set: UpdateWorkspaceStateRequest = test_json::from_str(concat!(
+            r#"{"device_id":"d1","device_label":"Desk","#,
+            r#""discuss_thread_id":"t-99","issues_detail_id":"t-99"}"#,
+        ))
+        .expect("deserialize populated double options");
+        assert_eq!(set.discuss_thread_id, Some(Some("t-99".to_string())));
+        assert_eq!(set.issues_detail_id, Some(Some("t-99".to_string())));
     }
 }

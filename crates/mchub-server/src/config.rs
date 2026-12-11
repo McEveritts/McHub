@@ -202,6 +202,7 @@ pub struct Config {
     pub update_service_name: String,
     pub update_allow_ui_downgrade: bool,
     pub update_require_provenance: bool,
+    pub update_require_password: bool,
     pub update_api_base: String,
     pub update_download_base: String,
     pub update_allow_insecure_loopback: bool,
@@ -307,6 +308,7 @@ impl fmt::Debug for Config {
             .field("update_service_name", &self.update_service_name)
             .field("update_allow_ui_downgrade", &self.update_allow_ui_downgrade)
             .field("update_require_provenance", &self.update_require_provenance)
+            .field("update_require_password", &self.update_require_password)
             .field("update_api_base", &self.update_api_base)
             .field("update_download_base", &self.update_download_base)
             .field(
@@ -412,6 +414,7 @@ impl Config {
             update_service_name: "mchub".to_string(),
             update_allow_ui_downgrade: false,
             update_require_provenance: false,
+            update_require_password: false,
             update_api_base: "https://api.github.com".to_string(),
             update_download_base: "https://github.com".to_string(),
             update_allow_insecure_loopback: false,
@@ -659,6 +662,7 @@ impl Config {
         }
         let update_allow_ui_downgrade = parse_bool_env("MCHUB_UPDATE_ALLOW_UI_DOWNGRADE", false);
         let update_require_provenance = parse_bool_env("MCHUB_UPDATE_REQUIRE_PROVENANCE", false);
+        let update_require_password = parse_bool_env("MCHUB_UPDATE_REQUIRE_PASSWORD", false);
         let update_api_base = match env_non_empty("MCHUB_UPDATE_API_BASE") {
             Some(raw) => crate::updater::github::validate_github_base_url(
                 "MCHUB_UPDATE_API_BASE",
@@ -736,6 +740,7 @@ impl Config {
             update_service_name,
             update_allow_ui_downgrade,
             update_require_provenance,
+            update_require_password,
             update_api_base,
             update_download_base,
             update_allow_insecure_loopback: false,

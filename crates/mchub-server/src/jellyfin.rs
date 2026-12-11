@@ -431,20 +431,32 @@ pub async fn revalidate_session(
         ));
     }
 
+    let prev_is_admin = auth.session.user.is_admin;
     let is_admin = user_dto.policy.as_ref().is_some_and(|p| p.is_administrator);
     let image_tag = user_dto.primary_image_tag.as_deref();
-    if is_admin != auth.session.user.is_admin || user_dto.name != auth.session.user.username {
-        if let Ok(updated) = state.db.upsert_user(
+    if is_admin != prev_is_admin || user_dto.name != auth.session.user.username {
+        match state.db.upsert_user(
             &auth.session.user.id,
             &user_dto.name,
             &user_dto.name,
             is_admin,
             image_tag,
         ) {
-            auth.session.user = updated;
-        } else {
-            auth.session.user.is_admin = is_admin;
-            auth.session.user.username = user_dto.name;
+            Ok(updated) => auth.session.user = updated,
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    user_id = %auth.session.user.id,
+                    "Failed to persist revalidated Jellyfin user metadata"
+                );
+                auth.session.user.is_admin = is_admin;
+                auth.session.user.username = user_dto.name;
+            }
+        }
+        if is_admin != prev_is_admin {
+            state
+                .chat
+                .sync_user_admin_flag(&auth.session.user.id, is_admin);
         }
     }
 

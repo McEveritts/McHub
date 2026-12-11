@@ -182,10 +182,11 @@ async fn list_notifications(
 async fn mark_one_read(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    remote: auth::OptionalConnectInfo,
     auth: AuthUser,
     Path(id): Path<String>,
 ) -> ApiResult<Json<NotificationReadResponse>> {
-    auth::verify_csrf_origin(&state.config, &headers)?;
+    auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
 
     let (found, unread_count) = state
         .db
@@ -211,9 +212,10 @@ async fn mark_one_read(
 async fn mark_all_read(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    remote: auth::OptionalConnectInfo,
     auth: AuthUser,
 ) -> ApiResult<Json<NotificationReadResponse>> {
-    auth::verify_csrf_origin(&state.config, &headers)?;
+    auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
 
     state
         .db

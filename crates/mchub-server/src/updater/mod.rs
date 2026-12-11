@@ -6,6 +6,7 @@ pub mod version;
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -408,6 +409,7 @@ impl UpdaterService {
                 layout_ok: false,
                 recovery_required: false,
                 allow_ui_downgrade: false,
+                require_password: false,
                 current,
                 previous: None,
                 channel: saved_channel,
@@ -439,6 +441,7 @@ impl UpdaterService {
                 layout_ok,
                 recovery_required,
                 allow_ui_downgrade: state.config.update_allow_ui_downgrade,
+                require_password: state.config.update_require_password,
                 current,
                 previous,
                 channel: saved_channel,
@@ -588,6 +591,7 @@ impl UpdaterService {
             layout_ok,
             recovery_required,
             allow_ui_downgrade: state.config.update_allow_ui_downgrade,
+            require_password: state.config.update_require_password,
             current,
             previous,
             channel: saved_channel,
@@ -991,6 +995,67 @@ async fn require_admin_fresh(state: &AppState, auth: &mut AuthUser) -> ApiResult
     Ok(())
 }
 
+async fn verify_step_up_password(
+    state: &AppState,
+    headers: &HeaderMap,
+    remote: Option<SocketAddr>,
+    auth: &AuthUser,
+    password: Option<&str>,
+) -> ApiResult<()> {
+    if !state.config.update_require_password {
+        return Ok(());
+    }
+    let Some(pw) = password.filter(|pw| !pw.is_empty()) else {
+        return Err(ApiError::with_code(
+            StatusCode::BAD_REQUEST,
+            "step_up_required",
+            "Password confirmation is required to perform this update action.",
+        ));
+    };
+    if pw.len() > 512 {
+        return Err(ApiError::with_code(
+            StatusCode::BAD_REQUEST,
+            "step_up_invalid",
+            "Password confirmation exceeds the 512-byte limit.",
+        ));
+    }
+    let ip_key = auth::client_ip_key(&state.config, headers, remote);
+    if let Err(retry_secs) = state
+        .update_password_limiter
+        .check_and_record(&ip_key, &auth.session.user.username)
+    {
+        return Err(ApiError::TooManyRequests(format!(
+            "Too many password verification attempts. Please wait {retry_secs}s and try again."
+        )));
+    }
+    let verified = match jellyfin::authenticate(state, &auth.session.user.username, pw).await {
+        Ok(v) => v,
+        Err(ApiError::Unauthorized(_)) => {
+            return Err(ApiError::with_code(
+                StatusCode::UNAUTHORIZED,
+                "step_up_failed",
+                "Incorrect password. Check your media account password and try again.",
+            ));
+        }
+        Err(ApiError::BadGateway(_) | ApiError::ServiceUnavailable(_)) => {
+            return Err(ApiError::with_code(
+                StatusCode::CONFLICT,
+                "step_up_unavailable",
+                "Couldn't verify your password with the media server. Try again shortly.",
+            ));
+        }
+        Err(other) => return Err(other),
+    };
+    // Best-effort logout of the temporary verification token we just minted.
+    jellyfin::notify_logout(state, &verified.access_token, &verified.device_id).await;
+    if verified.user_id != auth.session.user.id {
+        return Err(ApiError::Forbidden(
+            "Verified credentials do not match the signed-in account.".into(),
+        ));
+    }
+    Ok(())
+}
+
 async fn get_update_status(
     State(state): State<Arc<AppState>>,
     mut auth: AuthUser,
@@ -1142,6 +1207,7 @@ async fn apply_update(
             ApiError::Forbidden(reason)
         });
     }
+    verify_step_up_password(&state, &headers, remote.0, &auth, body.password.as_deref()).await?;
     let state_dir = state.config.update_state_dir.clone();
     let lock_held = tokio::task::spawn_blocking(move || is_manager_lock_held(&state_dir))
         .await
@@ -1291,10 +1357,15 @@ async fn rollback_update(
     let _action_guard = state.updater.action_lock.lock().await;
     let status = state.updater.build_status(&state).await?;
     if !status.capabilities.can_rollback {
-        return Err(ApiError::Forbidden(
-            "No previous release slot is available for rollback in this deployment mode.".into(),
-        ));
+        let reason = status
+            .disabled_reason
+            .map(|r| r.message)
+            .unwrap_or_else(|| {
+                "No previous release slot is available for rollback in this deployment mode.".into()
+            });
+        return Err(ApiError::Forbidden(reason));
     }
+    verify_step_up_password(&state, &headers, remote.0, &auth, body.password.as_deref()).await?;
     let state_dir = state.config.update_state_dir.clone();
     let lock_held = tokio::task::spawn_blocking(move || is_manager_lock_held(&state_dir))
         .await

@@ -146,12 +146,13 @@ async fn create_mute(
     State(state): State<Arc<AppState>>,
     mut auth: AuthUser,
     headers: HeaderMap,
+    remote: auth::OptionalConnectInfo,
     Json(req): Json<CreateMuteRequest>,
 ) -> ApiResult<Json<UserMute>> {
     require_admin_revalidated(&state, &mut auth).await?;
-    auth::verify_csrf_origin(&state.config, &headers)?;
+    auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
 
-    let target_id = req.user_id.trim();
+    let target_id = req.user_id.trim().to_string();
     if target_id.is_empty() {
         return Err(ApiError::BadRequest("user_id is required".into()));
     }
@@ -159,10 +160,10 @@ async fn create_mute(
         return Err(ApiError::BadRequest("You cannot timeout yourself".into()));
     }
 
-    let users = state.db.list_users()?;
-    let target_user = users
-        .into_iter()
-        .find(|u| u.id == target_id)
+    let db = state.db.clone();
+    let target_user = tokio::task::spawn_blocking(move || db.get_user(&target_id))
+        .await
+        .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??
         .ok_or_else(|| ApiError::NotFound("User not found".into()))?;
     if target_user.is_admin {
         return Err(ApiError::BadRequest(
@@ -215,10 +216,11 @@ async fn delete_mute(
     State(state): State<Arc<AppState>>,
     mut auth: AuthUser,
     headers: HeaderMap,
+    remote: auth::OptionalConnectInfo,
     Path(user_id): Path<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
     require_admin_revalidated(&state, &mut auth).await?;
-    auth::verify_csrf_origin(&state.config, &headers)?;
+    auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
 
     let removed = state.db.delete_user_mute(user_id.trim())?;
     if !removed {
@@ -253,9 +255,10 @@ async fn trigger_backup(
     State(state): State<Arc<AppState>>,
     mut auth: AuthUser,
     headers: HeaderMap,
+    remote: auth::OptionalConnectInfo,
 ) -> ApiResult<Json<BackupFileInfo>> {
     require_admin_revalidated(&state, &mut auth).await?;
-    auth::verify_csrf_origin(&state.config, &headers)?;
+    auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
 
     let state_clone = Arc::clone(&state);
     let actor = auth.session.user.clone();

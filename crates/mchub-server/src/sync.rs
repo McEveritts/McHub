@@ -45,10 +45,11 @@ async fn get_sync_snapshot(
 async fn update_workspace_state(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    remote: auth::OptionalConnectInfo,
     auth: AuthUser,
     Json(req): Json<UpdateWorkspaceStateRequest>,
 ) -> ApiResult<Json<UserWorkspaceState>> {
-    auth::verify_csrf_origin(&state.config, &headers)?;
+    auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
 
     let device_id = req.device_id.trim();
     if !is_safe_device_id(device_id) {
@@ -91,10 +92,11 @@ async fn update_workspace_state(
 async fn upsert_draft(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    remote: auth::OptionalConnectInfo,
     auth: AuthUser,
     Json(req): Json<UpsertDraftRequest>,
 ) -> ApiResult<Json<SyncedDraft>> {
-    auth::verify_csrf_origin(&state.config, &headers)?;
+    auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
 
     if !is_valid_draft_scope(req.scope.trim()) {
         return Err(ApiError::BadRequest("Invalid draft scope.".to_string()));
@@ -124,11 +126,12 @@ async fn upsert_draft(
 async fn delete_draft(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    remote: auth::OptionalConnectInfo,
     auth: AuthUser,
     Path(scope): Path<String>,
     Query(query): Query<DeleteDraftQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    auth::verify_csrf_origin(&state.config, &headers)?;
+    auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
 
     let scope = scope.trim().to_string();
     if !is_valid_draft_scope(&scope) {
