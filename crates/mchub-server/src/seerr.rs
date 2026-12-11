@@ -2104,11 +2104,15 @@ fn rewrite_root_relative_attrs(html: &str) -> String {
 
 fn is_already_prefixed_or_hub(after: &str, quote: char) -> bool {
     let val = after.split(quote).next().unwrap_or("");
+    // Leave `/_next/*` asset URLs root-relative: Turbopack keys chunk
+    // registration on the literal `<script src>` attribute, and the server's
+    // authenticated `/_next/*` root passthrough already serves these assets.
     val == "/seerr-proxy"
         || val.starts_with("/seerr-proxy/")
         || val.starts_with("/seerr-proxy?")
         || val == "/seerr-bridge.js"
         || val.starts_with("/api/hub/")
+        || val.starts_with("/_next/")
 }
 
 fn inject_bridge_script(html: &str) -> String {
@@ -2220,5 +2224,43 @@ mod tests {
         assert!(out.contains(r#"href="/seerr-proxy/discover""#));
         assert!(out.contains(r#"src="//cdn.example/x.png""#));
         assert!(out.contains(r#"href="/seerr-proxy/ok""#));
+    }
+
+    #[test]
+    fn rewrite_html_preserves_next_assets_and_respects_boundary() {
+        let raw = concat!(
+            r#"<!doctype html><html><head>"#,
+            r#"<link rel="preload" href="/_next/static/chunks/a.css" as="style"/>"#,
+            r#"<link rel="stylesheet" href="/_next/static/chunks/a.css" data-n-g=""/>"#,
+            r#"<script src="/_next/static/chunks/turbopack-abc.js" defer=""></script>"#,
+            r#"<script src='/_next/static/chunks/entry-def.js' defer></script>"#,
+            r#"</head><body>"#,
+            r#"<a href="/discover">Discover</a>"#,
+            r#"<a href="/_nextfoo">NextFoo</a>"#,
+            r#"<a href="/_next">NextExact</a>"#,
+            r#"<img src="//cdn.example/x.png"/>"#,
+            r#"<a href="/seerr-proxy/ok">OK</a>"#,
+            r#"<a href="/api/hub/health">Hub</a>"#,
+            r#"</body></html>"#,
+        );
+        let out = rewrite_html(raw);
+
+        assert!(out.contains(r#"<head><script src="/seerr-bridge.js"></script>"#));
+        assert!(
+            out.contains(r#"<link rel="preload" href="/_next/static/chunks/a.css" as="style"/>"#)
+        );
+        assert!(out
+            .contains(r#"<link rel="stylesheet" href="/_next/static/chunks/a.css" data-n-g=""/>"#));
+        assert!(out
+            .contains(r#"<script src="/_next/static/chunks/turbopack-abc.js" defer=""></script>"#));
+        assert!(out.contains(r#"<script src='/_next/static/chunks/entry-def.js' defer></script>"#));
+        assert!(!out.contains("/seerr-proxy/_next/"));
+
+        assert!(out.contains(r#"<a href="/seerr-proxy/discover">Discover</a>"#));
+        assert!(out.contains(r#"<a href="/seerr-proxy/_nextfoo">NextFoo</a>"#));
+        assert!(out.contains(r#"<a href="/seerr-proxy/_next">NextExact</a>"#));
+        assert!(out.contains(r#"<img src="//cdn.example/x.png"/>"#));
+        assert!(out.contains(r#"<a href="/seerr-proxy/ok">OK</a>"#));
+        assert!(out.contains(r#"<a href="/api/hub/health">Hub</a>"#));
     }
 }

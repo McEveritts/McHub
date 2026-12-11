@@ -593,6 +593,124 @@ async fn s02_s05_s18_s21_seerr_proxy_canonicalization_redirects_cache_and_errors
 }
 
 #[tokio::test]
+async fn seerr_proxy_keeps_turbopack_next_chunks_unprefixed_and_serves_root_passthrough() {
+    let chunk_path = "/_next/static/chunks/turbopack-2c3mg3r-05n1w.js";
+    let chunk_body = "globalThis.TURBOPACK = globalThis.TURBOPACK || [];";
+
+    let mock_seerr = Router::new()
+        .route(
+            "/api/v1/auth/jellyfin",
+            post(|| async {
+                let mut resp = (
+                    StatusCode::OK,
+                    Json(serde_json::json!({
+                        "username": "alex",
+                        "email": "alex@example.com"
+                    })),
+                )
+                    .into_response();
+                resp.headers_mut().insert(
+                    header::SET_COOKIE,
+                    "connect.sid=mock-sid; Path=/; HttpOnly".parse().unwrap(),
+                );
+                resp
+            }),
+        )
+        .route(
+            "/",
+            get(move || async move {
+                let html = format!(
+                    concat!(
+                        r#"<!doctype html><html><head>"#,
+                        r#"<link rel="preload" href="/_next/static/chunks/app.css" as="style"/>"#,
+                        r#"<link rel="stylesheet" href="/_next/static/chunks/app.css" data-n-g=""/>"#,
+                        r#"<script src="{chunk_path}" defer=""></script>"#,
+                        r#"</head><body><a href="/discover">Discover</a></body></html>"#
+                    ),
+                    chunk_path = chunk_path,
+                );
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                    html,
+                )
+                    .into_response()
+            }),
+        )
+        .route(
+            "/_next/static/chunks/*rest",
+            get(move |req: axum::extract::Request| async move {
+                if req.uri().path() != chunk_path {
+                    return StatusCode::NOT_FOUND.into_response();
+                }
+                (
+                    StatusCode::OK,
+                    [
+                        (
+                            header::CONTENT_TYPE,
+                            "application/javascript; charset=utf-8",
+                        ),
+                        (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+                    ],
+                    chunk_body,
+                )
+                    .into_response()
+            }),
+        );
+
+    let seerr_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let seerr_addr = seerr_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(seerr_listener, mock_seerr).await.unwrap();
+    });
+
+    let srv = spawn_server(true, |c| {
+        c.jellyseerr_url = Some(format!("http://{seerr_addr}"));
+    })
+    .await;
+    let client = http_client();
+    let (cookie, _) = login_cookie(&client, &srv, "alex", "demo").await;
+
+    let html_resp = client
+        .get(srv.url("/seerr-proxy/"))
+        .header(header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(html_resp.status(), StatusCode::OK);
+    let html = html_resp.text().await.unwrap();
+    assert!(
+        html.contains(&format!(r#"<script src="{chunk_path}" defer=""></script>"#)),
+        "expected unprefixed Turbopack chunk script tag in proxied HTML, got: {html}"
+    );
+    assert!(
+        html.contains(r#"<link rel="preload" href="/_next/static/chunks/app.css" as="style"/>"#),
+        "expected unprefixed /_next/ preload link in proxied HTML, got: {html}"
+    );
+    assert!(
+        !html.contains("/seerr-proxy/_next/"),
+        "proxied HTML must not prefix /_next/ asset URLs: {html}"
+    );
+    assert!(
+        html.contains(r#"href="/seerr-proxy/discover""#),
+        "non-/_next/ links must still be prefixed: {html}"
+    );
+    assert!(
+        html.contains(r#"<script src="/seerr-bridge.js"></script>"#),
+        "seerr-bridge.js must still be injected: {html}"
+    );
+
+    let chunk_resp = client
+        .get(srv.url(chunk_path))
+        .header(header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(chunk_resp.status(), StatusCode::OK);
+    assert_eq!(chunk_resp.text().await.unwrap(), chunk_body);
+}
+
+#[tokio::test]
 async fn s07_outbound_webhook_errors_redact_urls_and_tokens() {
     let srv = spawn_server(true, |c| {
         c.alert_telegram_api_base = Some("http://127.0.0.1:1".to_string());

@@ -4,6 +4,9 @@ All notable changes to **McHub** are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **Seerr v3 / Next.js Turbopack chunk registration**: Left `/_next/*` HTML asset URLs root-relative in the `/seerr-proxy/` HTML rewriter so they load through the authenticated `/_next/*` root passthrough and match Turbopack's literal `<script src>` chunk keys instead of stalling client hydration.
+
 ## [0.1.5] - 2026-12-10
 
 ### Added
