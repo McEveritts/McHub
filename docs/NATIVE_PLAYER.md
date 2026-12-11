@@ -355,7 +355,8 @@ Builds `PlayerItemResponse` from Jellyfin 12.4 endpoints (no `/Users/{id}/Items`
      - `events_url` (`.js`) is set for `text`/`ass`.
      - `source_url` is set: `.ass` for ASS, and for bitmap the extension of Jellyfin's
        `DeliveryUrl` (`sup`, or `sub` for VobSub `.mks`).
-     - `vtt_url` is set for text tracks (the iOS native-fullscreen `<track>`).
+     - `vtt_url` is set for `text` and `ass` tracks (the iOS native-fullscreen `<track>`;
+       Jellyfin converts ASS/SSA to plain WebVTT cues).
      - The server stores a track's upstream `DeliveryUrl` (auth stripped) only when it passes the
        structural path constraints in [§3.3](#3-security-model).
    - **Selection:**
@@ -636,6 +637,10 @@ and from observed jellyfin-web behaviour. **Do not copy jellyfin-web code; it is
     - `VideoRangeType EqualsAny SDR[|HDR10][|HDR10Plus][|HLG][|DOVI…]`, as supported
   - **av1:** the same pattern, using `av1_*`.
   - **vp9:** range types.
+  - **HDR range types** come from the per-codec `hevc_hdr`, `av1_hdr`, and `vp9_hdr`
+    (`CodecHdrSupport`), so AV1 or VP9 HDR support never advertises HEVC HDR10. A codec without
+    its own entry gets SDR only. Older clients that send none of the per-codec fields fall back
+    to the top-level HDR flags for every codec.
   - **`max_video_width`:** `Width LessThanEqual` on all video codecs.
   - **Audio:** `AudioChannels LessThanEqual max_audio_channels` (VideoAudio).
   - **Secondary audio:** when `!secondary_audio`, add a VideoAudio
@@ -683,11 +688,19 @@ Rules:
   `HTMLCanvasElement.prototype.transferControlToOffscreen` (used by jassub 2.5.38).
 - Dolby Vision `decodingInfo` entries are only queried when `canPlayType` recognizes the codec
   string on that browser, avoiding spurious MIME-parser warnings.
+- HDR is probed per codec with `decodingInfo` (`transferFunction` `pq` for HDR10 and HDR10+,
+  `hlg` for HLG) for HEVC Main 10, AV1, and VP9 Profile 2 (`vp09.02.41.10`), and reported as
+  `hevc_hdr`, `av1_hdr`, and `vp9_hdr`.
+- Codec strings cover the variants browsers tell apart: `hvc1` and `hev1`, `fLaC`/`flac`,
+  `Opus`/`opus`, the DTS fourCCs (`dtsc`, `dtse`, `dtsh`, `dtsl`, `dtsx`), and `mp4a.6B` for MP3
+  in HLS. H.264 levels fall back to Main and Baseline probes, but Baseline alone never claims
+  level 4.0.
 
 ### 7.2 Stream attachment
 
 - **`Progressive`:** set `video.src` to the McHub URL (cookies flow automatically). On
-  `loadedmetadata`, seek to `start_position_ticks`.
+  `loadedmetadata`, seek to `start_position_ticks`. `preload` is `auto` for progressive direct
+  streams so the first frame loads even while paused, and `metadata` otherwise.
 - **`Hls`, using hls.js:** hls.js is used when `Hls.isSupported()` (MSE or ManagedMediaSource)
   and the browser isn't iOS Safari. Config:
   - `workerPath: '/player/vendor/hls.js-1.7.5/hls.worker.js'`
@@ -706,7 +719,8 @@ Rules:
 - **`start`** is sent on the first `playing` event of each handle.
 - **`progress`** is sent every `PLAYER_PROGRESS_INTERVAL_SECS` (10 s) while playing.
 - **`ping`** is sent every `PLAYER_PAUSED_PING_INTERVAL_SECS` (30 s) while paused, so Jellyfin
-  keeps the transcode.
+  keeps the transcode and McHub's idle reaper keeps the handle. This includes a session that
+  hasn't started yet, such as a paused stream switch or an autoplay-blocked start.
 - **Immediate events:**
   - `pause`/`unpause`
   - `seek`, on `seeked`
@@ -724,14 +738,26 @@ Rules:
   - The worker registers a Static Routing API rule (`/api/*` → network, Chromium 123+), so API
     traffic never reaches its fetch handler.
   - The bridge also posts the stop payload to the controlling worker (`mchub-player-stop`). The
-    worker relays it under `waitUntil`, accepting only same-origin
-    `/api/hub/media/{id}/playback/{handle}/events` URLs with bodies up to 4 KiB.
+    worker relays it under `waitUntil` and accepts it only when all of these hold:
+    - it comes from a same-origin window client on a `/watch/` page;
+    - the URL is `/api/hub/media/{id}/playback/{handle}/events` (`{id}` is 1–64 characters of
+      `[A-Za-z0-9_-]`, `{handle}` is 32 hex digits) with no query string;
+    - the body is JSON of at most 4 KiB (UTF-8 bytes) whose `kind` is `stop`.
 
   A duplicate stop is a no-op on the server.
 - **Position:** always the media timeline: `video.currentTime + transcoding_offset`, in ticks.
+  Before the start position is applied, the pending start position is reported instead.
+- **Orphan stops:** when a newer operation supersedes a freshly negotiated handle, the engine
+  stops that handle without `position_ticks`, so it can't overwrite the saved resume point.
+- **Back/forward cache and Media Session Stop:** a page restored from the back/forward cache
+  (`pageshow` with `persisted`) or stopped from the Media Session moves the stopped session to
+  `AwaitingStart` at its position. Play then negotiates a fresh handle.
 - **Expired handles:** on 404 `handle_expired` from events or media requests, renegotiate once
   with `reason: Reconnect`, `start_position_ticks = current position`, and the same tracks and
-  version.
+  version. Only one reconnect runs until playback resumes, so a handle that expires again
+  straight away can't loop. hls.js puts the HTTP status text, not the body, in
+  `response.text`, so the bridge reads the API error code from the XHR body
+  (`responseText`, or a small `ArrayBuffer`).
 
 ### 7.4 Stream switching
 
@@ -745,7 +771,11 @@ While a switch is in progress:
 
 - set `switching = true`;
 - keep the last frame visible (attach the new source after the response);
-- restore the play/pause state, volume, rate, and secondary subtitle.
+- restore the play/pause state, volume, rate, and secondary subtitle. A paused player (not
+  waiting to play, video paused, status `Paused`) stays paused after a switch or fallback.
+
+`retry()` after an error keeps the audio, primary and secondary subtitle, burn-in, and version
+selections.
 
 Audio in place applies only when `play_method != transcode`, `video.audioTracks` exists, and the
 track maps by order within the file.
@@ -766,12 +796,19 @@ only forced/SDH flags do not override the default), renegotiate *before* attachi
 stats poll), `autoplay_blocked: RwSignal<bool>` (distinguishes an autoplay-rejected `AwaitingStart`
 from a resume prompt), and `estimated_auto_bitrate: RwSignal<Option<u64>>` (the measured Auto cap).
 
+**Live edge.** `behind_live: RwSignal<bool>` is true while a live stream is paused or more than
+10 s behind the live edge. `go_live()` jumps to hls.js's `liveSyncPosition`, or to
+`seekable.end − 3 s` without hls.js, and resumes playback. hls.js keeps its sync position about
+three target durations behind the newest segment, which came to about 10 s behind the edge in
+testing against Jellyfin 12.4. `seek_to` stays a no-op on live streams.
+
 ### 7.5 Error fallback ladder
 
 Each step renegotiates with `reason: error_fallback` at the current position:
 
-1. DirectPlay fails (`MEDIA_ERR_SRC_NOT_SUPPORTED`/`DECODE`, or no `canplay` within 15 s):
-   retry with `enable_direct_play: false`.
+1. DirectPlay fails (`MEDIA_ERR_SRC_NOT_SUPPORTED`/`DECODE`, or no first frame within 15 s while
+   playback is wanted; a paused load doesn't arm the timer): retry with
+   `enable_direct_play: false`.
 2. DirectStream fails: retry with `enable_direct_stream: false`.
 3. The HLS transcode fails with a codec/decode error (hls.js `bufferAddCodecError`,
    `manifestIncompatibleCodecsError`, or `MEDIA_ERR_DECODE` after `recoverMediaError()` and
@@ -780,7 +817,21 @@ Each step renegotiates with `reason: error_fallback` at the current position:
 4. Otherwise, set `status = Error` with a plain-language `PlayerError`; `recoverable` is true for
    network errors.
 
-hls.js network errors: call `startLoad()` with backoff (1 s, 2 s, 4 s), then move to step 4.
+hls.js network errors:
+
+- 401, 403, 404, 429, and 504 fail at once with a mapped error. A 404 whose code is
+  `handle_expired` reconnects instead ([§7.3](#73-lifecycle-reporting-sessionrs)).
+- Other errors retry with backoff (1 s, 2 s, 4 s): `startLoad()` for fragment and level errors,
+  and `loadSource(url)` for manifest errors (`manifestLoadError`, `manifestLoadTimeOut`,
+  `manifestParsingError`), because `startLoad()` does nothing before any level exists.
+- A 21 s load watchdog (1 s past hls.js's `manifestLoadingTimeOut`) covers the first load and
+  each retry. It clears on `MANIFEST_PARSED` or `FRAG_LOADED`.
+- When the retries or the watchdog run out, the player renegotiates once (`reason: Reconnect`)
+  at the current position, then moves to step 4.
+
+`MEDIA_ERR_ABORTED` is ignored, because it only means the load was replaced. If the hls.js
+module fails to import, the player shows a recoverable network error and imports it again on
+the next attempt.
 
 Buffering: if `Buffering` lasts more than 20 s on HLS, nudge with `recoverMediaError()`. If it
 lasts more than 45 s, raise a recoverable error.
@@ -819,8 +870,9 @@ lasts more than 45 s, raise a recoverable error.
   renegotiates once per track with `burn_in_subtitles: true`.
 - **Burn-in:** renegotiate with `subtitle_stream_index` and `burn_in_subtitles: true`. Selecting
   another track, or Off, while burned in renegotiates without burn-in.
-- **iOS:** native fullscreen hides DOM overlays. For a text track, add
-  `<track kind="subtitles" src=vtt_url>` to the video and enable it only while
+- **iOS:** native fullscreen hides DOM overlays. For a text or ASS track (including ASS that
+  fell back to text cues), add `<track kind="subtitles" src=vtt_url>` to the video and enable
+  it only while
   `webkitDisplayingFullscreen`.
 - **Secondary subtitle:** text renderer only, and never the same index as the primary.
 
@@ -841,12 +893,15 @@ lasts more than 45 s, raise a recoverable error.
     nexttrack, stop;
   - `setPositionState` on every timeline change, throttled to 1 Hz.
 - **Wake lock:** `navigator.wakeLock.request('screen')` while playing. Release it on pause or
-  close, and re-request it on `visibilitychange` back to visible.
+  close, and re-request it on `visibilitychange` back to visible. A request that resolves after
+  the lock stopped being wanted is released at once.
 - **Fullscreen:**
   - `root.requestFullscreen()`, or `video.webkitEnterFullscreen()` on iOS;
   - `fullscreen` stays in sync from `fullscreenchange`/`webkitbeginfullscreen`/
     `webkitendfullscreen`;
-  - lock landscape on mobile when supported.
+  - lock landscape on mobile when supported;
+  - `close()` leaves DOM fullscreen, WebKit video fullscreen, and Picture-in-Picture, and
+    unlocks the orientation.
 - **PiP:** `video.requestPictureInPicture()`; `pip` stays in sync from `enterpictureinpicture`/
   `leavepictureinpicture`.
 - **AirPlay:** available when `WebKitPlaybackTargetAvailabilityEvent` fires;
@@ -882,6 +937,11 @@ to the real engine. It is the UI gallery for reviews and screenshots:
 3. open the new item.
 
 `requested_item_id` is written synchronously, so `pages/watch.rs` doesn't reopen.
+
+**Start position from the URL.** `/watch/{id}?t=<secs>` starts at that time.
+`?start=resume` starts at the saved resume point without the resume prompt (Continue Watching
+links use it). `t` wins when both are present. A plain `/watch/{id}` with a saved position shows
+the resume prompt. When the route stops naming an item, the page closes the player.
 
 ---
 
@@ -1026,7 +1086,8 @@ The server-side snapshot work is in `crates/mchub-server/src/issues.rs` and
   - **Card and continue-watching actions:** Playable `MediaItem` entries (`Movie`, `Series`,
     `Episode`, `LiveTv` with a safe `item.id`) across Home poster shelves, the Continue Watching
     row, and library search results navigate in-app to `/watch/{id}` (preserving native link
-    behaviour for modified/non-primary clicks). When `item.jellyfin_url` is set, "Open in
+    behaviour for modified/non-primary clicks). Continue Watching cards with a saved position
+    link to `/watch/{id}?start=resume`, so they resume without the prompt. When `item.jellyfin_url` is set, "Open in
     Jellyfin" stays available as a secondary external-link icon action in the card footer.
     Non-playable items retain their prior behaviour. Upcoming calendar entries (`UpcomingDrop`)
     carry Sonarr/Radarr/Seerr calendar ids rather than Jellyfin item ids and currently stay
@@ -1144,8 +1205,17 @@ The script:
 | Library | Version | License | Files |
 | --- | --- | --- | --- |
 | hls.js | 1.7.5 | Apache-2.0 | `hls.min.mjs`, `hls.worker.js`, `LICENSE`, `LICENSE-Apache-2.0.txt` |
-| jassub | 2.5.38 | MIT + bundled `abslink` (Apache-2.0) / `throughput` (MIT); WASM statically links libass (ISC), GNU FriBidi (LGPL-2.1+), FreeType (FTL/GPL-2.0), HarfBuzz (Old MIT), Brotli (MIT); `default.woff2` is Liberation Sans (OFL-1.1) | `jassub.mjs` (bundled), `jassub-worker.js` (bundled module worker), `wasm/jassub-worker.js`, `wasm/jassub-worker-modern.js`, `wasm/jassub-worker.wasm`, `wasm/jassub-worker-modern.wasm`, `default.woff2`, `LICENSE`, `LICENSE-LGPL-2.1.txt`, `LICENSE-FTL.txt`, `LICENSE-GPL-2.0.txt`; source link in `THIRD_PARTY_NOTICES.md` |
+| jassub | 2.5.38 | MIT, with bundled `abslink` (Apache-2.0) and `throughput` (MIT). The WASM statically links libass 0.17.5 (ISC), GNU FriBidi 1.0.16 (LGPL-2.1+), FreeType 2.14.3 (FTL elected), HarfBuzz 8.5.0 (Old MIT), Brotli 1.2.0 (MIT), zlib (Zlib), and the Emscripten runtime (MIT; musl MIT; LLVM libc++/compiler-rt Apache-2.0 with LLVM Exception). `default.woff2` is Liberation Sans (OFL-1.1) | `jassub.mjs` (bundled), `jassub-worker.js` (bundled module worker), `wasm/jassub-worker.js`, `wasm/jassub-worker-modern.js`, `wasm/jassub-worker.wasm`, `wasm/jassub-worker-modern.wasm`, `default.woff2`, `LICENSE`, `LICENSE-LGPL-2.1.txt`, `LICENSE-FTL.txt`, `LICENSE-Apache-2.0.txt`, `LICENSE-OFL-1.1.txt`, `NOTICE.txt` (every bundled and linked notice) |
 | libbitsub | 1.13.3 | MIT | `libbitsub.mjs` (bundled), `libbitsub-worker.js` (extracted same-origin module worker), `pkg/libbitsub.js`, `pkg/libbitsub_bg.wasm`, `pkg-compat/libbitsub.js`, `pkg-compat/libbitsub_bg.wasm`, `LICENSE` |
+
+jassub licensing notes:
+
+- FreeType is dual-licensed. McHub elects the FreeType License, so no GPL text ships, and
+  `NOTICE.txt` carries the FTL credit line.
+- FriBidi is LGPL-2.1. jassub doesn't tag its npm releases, so the notices link the commit npm
+  published as 2.5.38 (`fe37d397`). Its pinned submodules and Emscripten build scripts are the
+  corresponding source needed to rebuild and relink FriBidi.
+- Fontconfig, Expat, and libunibreak were checked and are not linked into these builds.
 
 Bundle-time adjustments recorded in `scripts/player-vendor/bundle.mjs` and
 `public/player/vendor/THIRD_PARTY_NOTICES.md`:
@@ -1171,7 +1241,7 @@ is selected, and libbitsub only for bitmap tracks.
 
 - **Rust:**
   - `cargo fmt --all -- --check`
-  - `cargo clippy --all-targets -- -D warnings`
+  - `cargo clippy --workspace --all-targets -- -D warnings`
   - `cargo clippy -p mchub-web --target wasm32-unknown-unknown -- -D warnings`
   - `cargo test --locked`, which includes `design_contract`
   - `trunk build --release`
@@ -1204,11 +1274,17 @@ is selected, and libbitsub only for bitmap tracks.
   - Chapter-name skip intro: the `Intro` chapter becomes a segment and `S` skips to its end.
   - Next-episode autoplay, and series → next-up resolution.
   - Live TV start, zap, and stop (live streams released).
+  - Live TV go-live: after a 25 s pause the player reports `behindLive`, and `goLive()` resumes
+    much closer to the edge, with Jellyfin unpaused.
+  - Trickplay: hovering the seek bar shows a same-origin tile cropped from Jellyfin's sprite
+    sheet.
   - Expired-handle reconnect: the handle is retired behind the player's back, the player
     renegotiates once, and playback continues.
   - `pagehide` stop with the service worker in control.
-  - Report-a-problem draft.
-  - Demo mode playback from Home, through the resume prompt.
+  - Report a problem: the draft names the title, preselects Web browser, attaches player
+    diagnostics, and "Back to watching" returns to the item and plays.
+  - Demo mode playback from Home's Continue Watching, which resumes directly
+    (`?start=resume`).
   - Screenshot pack of every UI state in dark and light themes, at desktop and mobile sizes.
 
 ---
