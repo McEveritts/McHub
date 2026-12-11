@@ -88,6 +88,7 @@ struct MockRecorder {
     live_stream_closes: Vec<String>,
     live_consumers: HashMap<String, i64>,
     teardown_order: Vec<&'static str>,
+    report_order: Vec<&'static str>,
     fail_stopped_with: Option<StatusCode>,
     fail_stopped_once_with: Option<StatusCode>,
     stopped_delay_ms: u64,
@@ -849,7 +850,9 @@ async fn spawn_mock_jellyfin() -> (String, Arc<Mutex<MockRecorder>>) {
                  u: Uri,
                  Json(body): Json<serde_json::Value>| async move {
                     check_upstream_auth(&r, &h, &u);
-                    r.lock().unwrap().playing_bodies.push(body);
+                    let mut guard = r.lock().unwrap();
+                    guard.playing_bodies.push(body);
+                    guard.report_order.push("playing");
                     StatusCode::NO_CONTENT
                 },
             ),
@@ -897,6 +900,7 @@ async fn spawn_mock_jellyfin() -> (String, Arc<Mutex<MockRecorder>>) {
                     check_upstream_auth(&r, &h, &u);
                     let (delay_ms, fail_status) = {
                         let mut guard = r.lock().unwrap();
+                        guard.report_order.push("stopped_begin");
                         let once = guard.fail_stopped_once_with.take();
                         (guard.stopped_delay_ms, once.or(guard.fail_stopped_with))
                     };
@@ -906,6 +910,7 @@ async fn spawn_mock_jellyfin() -> (String, Arc<Mutex<MockRecorder>>) {
                     let mut guard = r.lock().unwrap();
                     guard.stopped_bodies.push(body.clone());
                     guard.teardown_order.push("stopped");
+                    guard.report_order.push("stopped");
                     if let Some(code) = fail_status {
                         return code;
                     }
@@ -2715,6 +2720,76 @@ async fn tombstone_refuses_inflight_start_and_logout_is_nonblocking_and_ordered(
         .await
         .unwrap();
     assert_eq!(fresh.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn stop_in_flight_lands_before_next_start_on_same_device() {
+    let (jf_url, rec) = spawn_mock_jellyfin().await;
+    let hub = spawn_hub(false, Some(jf_url)).await;
+    let client = reqwest::Client::new();
+    let cookie = login_cookie(&hub, &client, "alice", "pw").await;
+
+    let mut sessions = Vec::new();
+    for item in [ID_DIRECT, ID_MULTI] {
+        let sess: PlaybackSession = client
+            .post(hub.url(&player_paths::playback_start(item)))
+            .header(header::ORIGIN, &hub.origin)
+            .header(header::COOKIE, &cookie)
+            .json(&chrome_start_req())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        sessions.push(sess);
+    }
+    let (a, b) = (&sessions[0], &sessions[1]);
+
+    // Item A's Stopped is slow upstream (Jellyfin kills the transcode first). Item B's Start
+    // arrives meanwhile on the same McHub login, so the same Jellyfin device session: it must
+    // land after the stop, or the stop would clear B's Now Playing.
+    rec.lock().unwrap().stopped_delay_ms = 400;
+    let stop_a = {
+        let client = client.clone();
+        let url = hub.url(&player_paths::playback_events(ID_DIRECT, &a.handle));
+        let origin = hub.origin.clone();
+        let cookie = cookie.clone();
+        tokio::spawn(async move {
+            client
+                .post(url)
+                .header(header::ORIGIN, origin)
+                .header(header::COOKIE, cookie)
+                .json(&serde_json::json!({ "kind": "stop", "position_ticks": 50_000_000 }))
+                .send()
+                .await
+                .unwrap()
+                .status()
+        })
+    };
+    wait_until(Duration::from_secs(2), || {
+        rec.lock().unwrap().report_order.contains(&"stopped_begin")
+    })
+    .await;
+    let start_b = client
+        .post(hub.url(&player_paths::playback_events(ID_MULTI, &b.handle)))
+        .header(header::ORIGIN, &hub.origin)
+        .header(header::COOKIE, &cookie)
+        .json(&serde_json::json!({ "kind": "start", "position_ticks": 0, "is_paused": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(start_b.status(), StatusCode::OK);
+    assert_eq!(stop_a.await.unwrap(), StatusCode::OK);
+    rec.lock().unwrap().stopped_delay_ms = 0;
+
+    let order = rec.lock().unwrap().report_order.clone();
+    let stopped = order.iter().rposition(|&e| e == "stopped").unwrap();
+    let playing = order.iter().rposition(|&e| e == "playing").unwrap();
+    assert!(
+        stopped < playing,
+        "expected item A's Stopped before item B's Start: {order:?}"
+    );
 }
 
 #[tokio::test]

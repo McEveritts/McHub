@@ -17,7 +17,7 @@ use crate::player::profile::{
 };
 use crate::player::registry::{
     generate_handle, new_cancel_signal, InsertOutcome, ItemSummaryMeta, PlaybackStartStamp,
-    StoredSubtitleTrack, StreamHandle, UpstreamStream,
+    PlayerRegistry, StoredSubtitleTrack, StreamHandle, UpstreamStream,
 };
 use crate::player::{
     bad_gateway, handle_expired, no_compatible_stream, not_allowed, not_playable, rate_limited,
@@ -55,6 +55,9 @@ const MAX_LIVE_CHANNELS_SCAN: usize = 5000;
 pub const TEARDOWN_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// Pause before the single retry of a `Stopped` report that Jellyfin answered with a 5xx.
 const STOPPED_RETRY_DELAY: Duration = Duration::from_millis(250);
+/// Longest a session report waits for the per-device report lock
+/// ([`PlayerRegistry::device_report_lock`]) before going ahead unordered.
+const REPORT_ORDER_WAIT: Duration = Duration::from_secs(6);
 /// Maximum concurrent best-effort teardown requests per batch.
 pub const TEARDOWN_CONCURRENCY: usize = 8;
 
@@ -64,12 +67,14 @@ pub const TEARDOWN_CONCURRENCY: usize = 8;
 pub struct TeardownCtx {
     pub http: reqwest::Client,
     pub base: Option<String>,
+    pub player: Arc<PlayerRegistry>,
 }
 
 impl TeardownCtx {
     pub fn from_state(state: &AppState) -> Self {
         Self {
             http: state.http.clone(),
+            player: state.player.clone(),
             base: state
                 .config
                 .jellyfin_url
@@ -2198,6 +2203,18 @@ pub async fn handle_event(
     let base = jellyfin_base(state)?;
     let auth_header = build_auth_header(&handle.jf_device_id, Some(&handle.jf_access_token));
 
+    // `Start` and progress-type reports set the device session's Now Playing, so they wait for a
+    // stop still in flight on the same device (see `PlayerRegistry::device_report_lock`). Pings
+    // don't touch Now Playing.
+    let report_lock = state.player.device_report_lock(&handle.jf_device_id);
+    let _report_guard = if req.kind == PlaybackEventKind::Ping {
+        None
+    } else {
+        tokio::time::timeout(REPORT_ORDER_WAIT, report_lock.write())
+            .await
+            .ok()
+    };
+
     let resp = match req.kind {
         PlaybackEventKind::Start => {
             let body = build_session_report_body(&handle, req);
@@ -2476,11 +2493,14 @@ async fn close_live_streams_batch(
 /// `POST /LiveStreams/Close` is called only as a fallback when `Stopped` fails (transport error
 /// or non-2xx).
 ///
-/// A `Stopped` answered with 500/502/503 is retried once. Jellyfin 12.4 can fail the request
-/// with an internal "Broken pipe" when it writes `q` to an ffmpeg process that is exiting on its
-/// own (the stop races the end of a remux). It detaches the transcoding job before that write and
-/// skips its session update when the write throws, so the retry finds no job and clears Now
-/// Playing (releasing the live stream, which the failed attempt never reached).
+/// A `Stopped` answered with 500 is retried once. Jellyfin 12.4 can fail the request with an
+/// internal "Broken pipe" when it writes `q` to an ffmpeg process that is exiting on its own (the
+/// stop races the end of a remux). It detaches the transcoding job before that write and skips
+/// its session update when the write throws, so the retry finds no job and clears Now Playing
+/// (releasing the live stream, which the failed attempt never reached). Non-live handles also
+/// retry 502/503 from a proxy; live handles don't, because a proxy error can hide a `Stopped`
+/// that already released its consumer reference, and those keep the `/LiveStreams/Close`
+/// fallback they had before.
 pub async fn report_stopped_and_close_ctx(ctx: &TeardownCtx, handle: &StreamHandle, failed: bool) {
     if handle.is_demo {
         return;
@@ -2488,6 +2508,12 @@ pub async fn report_stopped_and_close_ctx(ctx: &TeardownCtx, handle: &StreamHand
     let Some(base) = ctx.base.as_deref() else {
         return;
     };
+    // Shared hold: concurrent stops don't wait for each other, but the next `Start` or progress
+    // report on this device waits until this stop (including its retry) has landed.
+    let report_lock = ctx.player.device_report_lock(&handle.jf_device_id);
+    let _report_guard = tokio::time::timeout(REPORT_ORDER_WAIT, report_lock.read())
+        .await
+        .ok();
     let auth_header = build_auth_header(&handle.jf_device_id, Some(&handle.jf_access_token));
     let mut body = serde_json::Map::new();
     body.insert("ItemId".into(), serde_json::json!(&handle.item_id));
@@ -2531,7 +2557,9 @@ pub async fn report_stopped_and_close_ctx(ctx: &TeardownCtx, handle: &StreamHand
                     attempt,
                     "Best-effort POST /Sessions/Playing/Stopped returned non-success"
                 );
-                if attempt == 0 && stopped_status_is_retryable(status) {
+                if attempt == 0
+                    && stopped_status_is_retryable(status, handle.live_stream_id.is_some())
+                {
                     tokio::time::sleep(STOPPED_RETRY_DELAY).await;
                     continue;
                 }
@@ -2555,13 +2583,13 @@ pub async fn report_stopped_and_close_ctx(ctx: &TeardownCtx, handle: &StreamHand
 
 /// Whether a non-2xx `Stopped` answer means Jellyfin (or a proxy in front of it) failed before
 /// recording the stop, so one retry is safe. 504 is excluded: the upstream may have finished.
-fn stopped_status_is_retryable(status: StatusCode) -> bool {
-    matches!(
-        status,
-        StatusCode::INTERNAL_SERVER_ERROR
-            | StatusCode::BAD_GATEWAY
-            | StatusCode::SERVICE_UNAVAILABLE
-    )
+/// Live handles retry only Jellyfin's own 500 (see [`report_stopped_and_close_ctx`]).
+fn stopped_status_is_retryable(status: StatusCode, live: bool) -> bool {
+    match status {
+        StatusCode::INTERNAL_SERVER_ERROR => true,
+        StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE => !live,
+        _ => false,
+    }
 }
 
 /// Runs [`report_stopped_and_close_ctx`] with `AppState`'s HTTP client and Jellyfin URL on a
@@ -2595,6 +2623,33 @@ pub async fn stop_handles_batch(ctx: &TeardownCtx, handles: Vec<StreamHandle>, f
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stopped_retry_skips_proxy_errors_for_live_handles() {
+        assert!(stopped_status_is_retryable(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            false
+        ));
+        assert!(stopped_status_is_retryable(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            true
+        ));
+        assert!(stopped_status_is_retryable(StatusCode::BAD_GATEWAY, false));
+        assert!(stopped_status_is_retryable(
+            StatusCode::SERVICE_UNAVAILABLE,
+            false
+        ));
+        assert!(!stopped_status_is_retryable(StatusCode::BAD_GATEWAY, true));
+        assert!(!stopped_status_is_retryable(
+            StatusCode::SERVICE_UNAVAILABLE,
+            true
+        ));
+        assert!(!stopped_status_is_retryable(
+            StatusCode::GATEWAY_TIMEOUT,
+            false
+        ));
+        assert!(!stopped_status_is_retryable(StatusCode::NOT_FOUND, false));
+    }
 
     #[test]
     fn synthesizes_segments_whole_name_case_insensitive() {

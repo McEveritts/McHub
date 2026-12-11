@@ -10,7 +10,7 @@ use rand::rngs::SysRng;
 use rand::TryRng;
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 
@@ -325,14 +325,37 @@ impl RegistryInner {
     }
 }
 
+/// Prune dead per-device report locks once the map grows past this many entries.
+const REPORT_LOCK_PRUNE_THRESHOLD: usize = 256;
+
 #[derive(Default)]
 pub struct PlayerRegistry {
     inner: Mutex<RegistryInner>,
+    report_locks: Mutex<HashMap<String, Weak<tokio::sync::RwLock<()>>>>,
 }
 
 impl PlayerRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Lock that orders Jellyfin session reports for one Jellyfin device id (one McHub login).
+    /// Jellyfin's `Stopped` clears the device session's Now Playing whatever item it names, so a
+    /// stop still in flight (it first kills the transcode, and may be retried) must land before
+    /// the next item's `Start` or progress on the same device. Stops take it shared; `Start` and
+    /// progress-type reports take it exclusively. Callers bound their wait, so a hung upstream
+    /// call delays the other side instead of blocking it.
+    pub fn device_report_lock(&self, device_id: &str) -> Arc<tokio::sync::RwLock<()>> {
+        let mut map = self.report_locks.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(lock) = map.get(device_id).and_then(Weak::upgrade) {
+            return lock;
+        }
+        if map.len() >= REPORT_LOCK_PRUNE_THRESHOLD {
+            map.retain(|_, weak| weak.strong_count() > 0);
+        }
+        let lock = Arc::new(tokio::sync::RwLock::new(()));
+        map.insert(device_id.to_string(), Arc::downgrade(&lock));
+        lock
     }
 
     pub fn cache_item_meta(&self, user_id: &str, item_id: &str, meta: ItemSummaryMeta) {
