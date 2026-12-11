@@ -45,11 +45,11 @@ impl Crypto {
     }
 
     fn from_key_bytes_with_legacy(key: [u8; 32], legacy_key: Option<[u8; 32]>) -> Self {
-        let cipher_key = Key::<Aes256Gcm>::from_slice(&key);
-        let cipher = Aes256Gcm::new(cipher_key);
+        let cipher_key = Key::<Aes256Gcm>::from(key);
+        let cipher = Aes256Gcm::new(&cipher_key);
         let legacy_cipher = legacy_key.map(|lk| {
-            let lkey = Key::<Aes256Gcm>::from_slice(&lk);
-            Arc::new(Aes256Gcm::new(lkey))
+            let lkey = Key::<Aes256Gcm>::from(lk);
+            Arc::new(Aes256Gcm::new(&lkey))
         });
         Self {
             cipher: Arc::new(cipher),
@@ -62,11 +62,11 @@ impl Crypto {
         SysRng
             .try_fill_bytes(&mut nonce_bytes)
             .map_err(|e| anyhow!("OS CSPRNG failed to generate AES-GCM nonce: {e}"))?;
-        let nonce = Nonce::from_slice(&nonce_bytes);
+        let nonce = Nonce::from(nonce_bytes);
 
         let ciphertext = self
             .cipher
-            .encrypt(nonce, plaintext.as_bytes())
+            .encrypt(&nonce, plaintext.as_bytes())
             .map_err(|e| anyhow!("AES-256-GCM encryption failed: {e}"))?;
 
         let mut out = Vec::with_capacity(NONCE_LEN + ciphertext.len());
@@ -87,16 +87,19 @@ impl Crypto {
             bail!("Encrypted payload too short");
         }
         let (nonce_bytes, ciphertext) = blob.split_at(NONCE_LEN);
-        let nonce = Nonce::from_slice(nonce_bytes);
+        let nonce_arr: [u8; NONCE_LEN] = nonce_bytes
+            .try_into()
+            .map_err(|_| anyhow!("Invalid AES-GCM nonce length"))?;
+        let nonce = Nonce::from(nonce_arr);
 
-        if let Ok(plaintext) = self.cipher.decrypt(nonce, ciphertext) {
+        if let Ok(plaintext) = self.cipher.decrypt(&nonce, ciphertext) {
             let text =
                 String::from_utf8(plaintext).context("Decrypted payload is not valid UTF-8")?;
             return Ok((text, false));
         }
 
         if let Some(ref legacy) = self.legacy_cipher {
-            if let Ok(plaintext) = legacy.decrypt(nonce, ciphertext) {
+            if let Ok(plaintext) = legacy.decrypt(&nonce, ciphertext) {
                 let text =
                     String::from_utf8(plaintext).context("Decrypted payload is not valid UTF-8")?;
                 return Ok((text, true));
