@@ -60,11 +60,24 @@ pub fn WatchPage() -> impl IntoView {
     view! {
         <Show
             when=move || item_id.get().is_some()
-            fallback=|| {
+            fallback=move || {
                 view! {
-                    <div class="af-v2-empty">
-                        <div class="af-v2-empty-title">"Nothing to play"</div>
-                        <p class="af-v2-empty-hint">"Pick something from Home to start watching."</p>
+                    <div class="mh-player-invalid">
+                        <div class="mh-player-card">
+                            <h1 class="mh-player-card-title">"Nothing to play"</h1>
+                            <p class="mh-player-card-detail">
+                                "This link doesn't point to a valid video. Pick something from Home to start watching."
+                            </p>
+                            <div class="mh-player-card-actions">
+                                <button
+                                    type="button"
+                                    class="af-v2-btn-primary"
+                                    on:click=move |_| ctx.navigate("/")
+                                >
+                                    "Back to Home"
+                                </button>
+                            </div>
+                        </div>
                     </div>
                 }
             }

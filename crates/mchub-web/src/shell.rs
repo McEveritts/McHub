@@ -749,9 +749,38 @@ fn ToastHost() -> impl IntoView {
     }
 }
 
+/// Tracks the most recent non-immersive, non-login in-app path so `/watch` can use
+/// `history.back()` when opened from inside McHub and fall back to `/` otherwise.
+#[derive(Clone, Copy)]
+pub struct LastNonWatchPath(pub RwSignal<Option<String>>);
+
+/// Return from `/watch` to the previous McHub page when one exists in this session's
+/// navigation history, or navigate straight to `/` for direct deep links.
+pub fn navigate_back_from_watch(ctx: AppContext) {
+    let has_in_app_previous = use_context::<LastNonWatchPath>()
+        .and_then(|slot| slot.0.try_get_untracked().flatten())
+        .is_some();
+    if has_in_app_previous {
+        if let Some(history) = web_sys::window().and_then(|w| w.history().ok()) {
+            if history.length().unwrap_or(0) > 1 && history.back().is_ok() {
+                return;
+            }
+        }
+    }
+    ctx.navigate("/");
+}
+
 #[component]
 fn AuthenticatedShell() -> impl IntoView {
     let ctx = crate::app();
+    let is_immersive = Memo::new(move |_| ctx.route.get().is_immersive());
+    let initial_non_watch = {
+        let current = ctx.path.get_untracked();
+        let route = Route::from_path(&current);
+        (!route.is_immersive() && route != Route::Login).then_some(current)
+    };
+    let last_non_watch = RwSignal::new(initial_non_watch);
+    provide_context(LastNonWatchPath(last_non_watch));
     let ws_state = StoredValue::new_local(Rc::new(RefCell::new(WsManagerState::new())));
     let ops_drawer_open = RwSignal::new(false);
     let sessions_modal_open = RwSignal::new(false);
@@ -778,6 +807,20 @@ fn AuthenticatedShell() -> impl IntoView {
         update_fold_dom_and_profile(ctx);
     });
     on_cleanup(move || resize_handle.remove());
+
+    // Record the latest non-immersive path and dismiss shell popovers when entering `/watch`.
+    Effect::new(move |_| {
+        let current = ctx.path.get();
+        let route = Route::from_path(&current);
+        if route.is_immersive() {
+            devices_open.set(false);
+            account_open.set(false);
+            signout_confirm.set(false);
+            ctx.notif_popover_open.set(false);
+        } else if route != Route::Login {
+            last_non_watch.set(Some(current));
+        }
+    });
 
     // Keep all three header popovers mutually exclusive even under keyboard activation (V-NEON-30).
     Effect::new(move |_| {
@@ -857,6 +900,7 @@ fn AuthenticatedShell() -> impl IntoView {
             && !ev.meta_key()
             && !ev.ctrl_key()
             && !ev.alt_key()
+            && !ctx.route.get_untracked().is_immersive()
             && !is_text_input_focused()
         {
             ev.prevent_default();
@@ -1025,8 +1069,18 @@ fn AuthenticatedShell() -> impl IntoView {
     };
 
     view! {
-        <div class="af-shell" data-ui="v2">
+        <div
+            class=move || {
+                if is_immersive.get() {
+                    "af-shell af-shell--immersive"
+                } else {
+                    "af-shell"
+                }
+            }
+            data-ui="v2"
+        >
             <a class="af-skip-link" href="#main-content">"Skip to content"</a>
+            <Show when=move || !is_immersive.get()>
             <aside
                 class=move || {
                     if ctx.sidebar_expanded.get() {
@@ -1147,8 +1201,10 @@ fn AuthenticatedShell() -> impl IntoView {
                     </button>
                 </div>
             </aside>
+            </Show>
 
             <div class="af-shell-main">
+                <Show when=move || !is_immersive.get()>
                 <header class="af-header">
                     <div class="af-header-heading">
                         <span class="af-header-title">{move || ctx.route.get().title()}</span>
@@ -1842,9 +1898,13 @@ fn AuthenticatedShell() -> impl IntoView {
                         </div>
                     </div>
                 </header>
+                </Show>
 
                 <Show when=move || {
-                    devices_open.get() || account_open.get() || ctx.notif_popover_open.get()
+                    !is_immersive.get()
+                        && (devices_open.get()
+                            || account_open.get()
+                            || ctx.notif_popover_open.get())
                 }>
                     <div
                         class="mh-pop-scrim"
@@ -1857,7 +1917,7 @@ fn AuthenticatedShell() -> impl IntoView {
                     ></div>
                 </Show>
 
-                <Show when=move || show_offline_strip.get()>
+                <Show when=move || !is_immersive.get() && show_offline_strip.get()>
                     <div class="mh-offline-strip" role="status" aria-live="polite">
                         <span class="mh-offline-strip-copy">
                             <Dot tone="warn" />
@@ -1874,20 +1934,27 @@ fn AuthenticatedShell() -> impl IntoView {
                     </div>
                 </Show>
 
-                <modals::AnnouncementBanner pinned_only=true />
+                <Show when=move || !is_immersive.get()>
+                    <modals::AnnouncementBanner pinned_only=true />
+                </Show>
 
                 <main
                     id="main-content"
                     tabindex="-1"
                     class=move || {
-                        if ctx.route.get().is_full_bleed() {
+                        let route = ctx.route.get();
+                        if route.is_immersive() {
+                            "af-main-scroll af-main-scroll--locked af-main-scroll--immersive"
+                        } else if route.is_full_bleed() {
                             "af-main-scroll af-main-scroll--locked af-v2-scroll"
                         } else {
                             "af-main-scroll af-v2-scroll"
                         }
                     }
                 >
-                    <modals::AnnouncementBanner inline_only=true />
+                    <Show when=move || !is_immersive.get()>
+                        <modals::AnnouncementBanner inline_only=true />
+                    </Show>
                     {move || match ctx.route.get() {
                         Route::Home => view! { <pages::home::HomePage /> }.into_any(),
                         Route::Seerr => view! { <pages::seerr::SeerrPage /> }.into_any(),
@@ -1900,6 +1967,7 @@ fn AuthenticatedShell() -> impl IntoView {
                 </main>
             </div>
 
+            <Show when=move || !is_immersive.get()>
             <nav class="af-mobile-nav" aria-label="Mobile navigation">
                 <button
                     type="button"
@@ -2015,6 +2083,7 @@ fn AuthenticatedShell() -> impl IntoView {
                     <span>{Route::Guide.short_title()}</span>
                 </button>
             </nav>
+            </Show>
 
             <modals::QuickConnectModal />
             <modals::AnnouncementModal />

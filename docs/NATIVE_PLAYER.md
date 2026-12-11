@@ -795,16 +795,15 @@ to the real engine. It is the UI gallery for reviews and screenshots:
 
 ## 8. Player UI
 
-Files: `crates/mchub-web/src/player/ui/**`, `crates/mchub-web/src/pages/watch.rs`, the immersive
-route in `shell.rs`, `icons.rs`, and the **Native player** block in `styles/mchub.css`.
+Files: `crates/mchub-web/src/player/ui/{mod.rs, controls.rs, seek_bar.rs, menus.rs, panels.rs, overlays.rs, subtitles.rs, keyboard.rs, state.rs, format.rs}`, `crates/mchub-web/src/pages/watch.rs`, the immersive route and `LastNonWatchPath` / `navigate_back_from_watch` helper in `shell.rs`, player icons in `icons.rs`, and the **Native player** block in `styles/mchub.css`.
 
 **Layout.**
 
 - `/watch/*` is immersive (`Route::is_immersive`): it shows no sidebar, header, mobile nav,
   announcement banners, or offline strip.
 - The player fills the dynamic viewport (`100dvh`) on a pure black stage in both themes.
-- OSD chrome uses AetherFlow v2 tokens over a scrim. The scrim is a translucent solid fill; no
-  gradients.
+- OSD chrome (top bar, center transport buttons, bottom dock, seek tooltip, skip button, Up Next card, playback info card, and full-stage Resume/End/Error cards) stays dark in both themes over solid translucent scrims (`--mhp-*` scoped on `.mh-player`); no gradients or `backdrop-filter`. Anchored menus, side/bottom sheets (including `WatchPartyPanel`), and the keyboard shortcuts dialog follow the active AetherFlow v2 light/dark theme (`--af-surface-overlay`).
+- On desktop (`>= 960 px`), opening a side sheet offsets the top bar, center controls, text cues, corner action stack, and bottom dock left by the sheet width (`380 px`) so controls stay unobstructed without resizing `<video>`.
 - Safe-area insets are respected.
 
 **OSD.** It auto-hides after 3 s of inactivity while playing. It stays visible while paused, when
@@ -893,12 +892,13 @@ with it.
   | `<`/`>` | Speed down/up |
   | `I` | Stats |
   | `?` | Shortcuts help |
-  | `Esc` | Close menu, then exit fullscreen |
+  | `Esc` | Close active dialog/menu/panel, then playback info, then exit fullscreen |
 
 - **Touch:**
   - Single tap toggles the OSD.
   - Double tap on the left or right third seeks back or forward, with ripple feedback.
-  - On mobile, controls show icons only and use bottom sheets.
+  - On mobile (`< 768 px`), top and bottom controls show icons only (`>= 44 px` tap targets), skip back/forward and previous/next flank the centered play/pause button, Picture-in-Picture moves into the Settings menu so the bottom row stays uncrowded, the volume slider and desktop keycap badges are hidden, and menus/panels present as docked bottom sheets with a top grip bar.
+  - On desktop, clicking the empty stage toggles play/pause (delayed briefly so double-click toggles fullscreen without flickering).
 - **Accessibility:**
   - Every control has an `aria-label`. Menus use `role="menu"`/`menuitemradio` with
     `aria-checked`.
