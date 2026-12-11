@@ -129,7 +129,10 @@ async fn list_admin_users(
     mut auth: AuthUser,
 ) -> ApiResult<Json<Vec<UserSummary>>> {
     require_admin_revalidated(&state, &mut auth).await?;
-    let users = state.db.list_users()?;
+    let db = state.db.clone();
+    let users = tokio::task::spawn_blocking(move || db.list_users())
+        .await
+        .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
     Ok(Json(users))
 }
 
@@ -138,7 +141,10 @@ async fn list_mutes(
     mut auth: AuthUser,
 ) -> ApiResult<Json<Vec<UserMute>>> {
     require_admin_revalidated(&state, &mut auth).await?;
-    let mutes = state.db.list_active_mutes()?;
+    let db = state.db.clone();
+    let mutes = tokio::task::spawn_blocking(move || db.list_active_mutes())
+        .await
+        .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
     Ok(Json(mutes))
 }
 
@@ -161,53 +167,55 @@ async fn create_mute(
     }
 
     let db = state.db.clone();
-    let target_user = tokio::task::spawn_blocking(move || db.get_user(&target_id))
-        .await
-        .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??
-        .ok_or_else(|| ApiError::NotFound("User not found".into()))?;
-    if target_user.is_admin {
-        return Err(ApiError::BadRequest(
-            "Cannot timeout another admin user".into(),
-        ));
-    }
-
+    let actor = auth.session.user;
     let duration_mins = req.duration_minutes.clamp(1, 43_200);
-    if let Some(ref reason) = req.reason {
-        if reason.trim().chars().count() > MAX_MUTE_REASON_CHARS {
-            return Err(ApiError::BadRequest(format!(
-                "Mute reason must be {} characters or fewer",
-                MAX_MUTE_REASON_CHARS
-            )));
+    let reason = req.reason;
+    let mute = tokio::task::spawn_blocking(move || -> ApiResult<UserMute> {
+        let target_user = db
+            .get_user(&target_id)?
+            .ok_or_else(|| ApiError::NotFound("User not found".into()))?;
+        if target_user.is_admin {
+            return Err(ApiError::BadRequest(
+                "Cannot timeout another admin user".into(),
+            ));
         }
-    }
 
-    let muted_until = (Utc::now() + Duration::minutes(duration_mins))
-        .to_rfc3339_opts(SecondsFormat::Millis, true);
-    let mute = state.db.upsert_user_mute(
-        &target_user.id,
-        &muted_until,
-        req.reason.as_deref(),
-        &auth.session.user.id,
-    )?;
+        if let Some(ref reason) = reason {
+            if reason.trim().chars().count() > MAX_MUTE_REASON_CHARS {
+                return Err(ApiError::BadRequest(format!(
+                    "Mute reason must be {MAX_MUTE_REASON_CHARS} characters or fewer"
+                )));
+            }
+        }
 
-    let summary = format!(
-        "Timed out {} (@{}) for {}m{}",
-        target_user.display_name,
-        target_user.username,
-        duration_mins,
-        mute.reason
-            .as_deref()
-            .map(|r| format!(" ({r})"))
-            .unwrap_or_default()
-    );
-    let _ = state.db.record_audit(
-        Some(&auth.session.user),
-        "user_muted",
-        "user",
-        &target_user.id,
-        &summary,
-        Some(&json!({ "duration_minutes": duration_mins })),
-    );
+        let muted_until = (Utc::now() + Duration::minutes(duration_mins))
+            .to_rfc3339_opts(SecondsFormat::Millis, true);
+        let mute =
+            db.upsert_user_mute(&target_user.id, &muted_until, reason.as_deref(), &actor.id)?;
+
+        let summary = format!(
+            "Timed out {} (@{}) for {}m{}",
+            target_user.display_name,
+            target_user.username,
+            duration_mins,
+            mute.reason
+                .as_deref()
+                .map(|r| format!(" ({r})"))
+                .unwrap_or_default()
+        );
+        let _ = db.record_audit(
+            Some(&actor),
+            "user_muted",
+            "user",
+            &target_user.id,
+            &summary,
+            Some(&json!({ "duration_minutes": duration_mins })),
+        );
+
+        Ok(mute)
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
 
     Ok(Json(mute))
 }
@@ -222,19 +230,28 @@ async fn delete_mute(
     require_admin_revalidated(&state, &mut auth).await?;
     auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
 
-    let removed = state.db.delete_user_mute(user_id.trim())?;
-    if !removed {
-        return Err(ApiError::NotFound("Active mute not found".into()));
-    }
+    let db = state.db.clone();
+    let actor = auth.session.user;
+    let target_id = user_id.trim().to_string();
+    tokio::task::spawn_blocking(move || -> ApiResult<()> {
+        let removed = db.delete_user_mute(&target_id)?;
+        if !removed {
+            return Err(ApiError::NotFound("Active mute not found".into()));
+        }
 
-    let _ = state.db.record_audit(
-        Some(&auth.session.user),
-        "user_unmuted",
-        "user",
-        user_id.trim(),
-        &format!("Removed chat timeout for user {}", user_id.trim()),
-        None,
-    );
+        let _ = db.record_audit(
+            Some(&actor),
+            "user_unmuted",
+            "user",
+            &target_id,
+            &format!("Removed chat timeout for user {target_id}"),
+            None,
+        );
+
+        Ok(())
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
 
     Ok(Json(json!({ "unmuted": true })))
 }

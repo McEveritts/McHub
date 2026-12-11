@@ -171,8 +171,12 @@ async fn list_notifications(
     Query(query): Query<ListNotificationsQuery>,
 ) -> ApiResult<Json<NotificationsResponse>> {
     let limit = query.limit.unwrap_or(30).clamp(1, 100);
+    let db = state.db.clone();
+    let uid = auth.session.user.id;
     let (notifications, unread_count) =
-        state.db.list_notifications(&auth.session.user.id, limit)?;
+        tokio::task::spawn_blocking(move || db.list_notifications(&uid, limit))
+            .await
+            .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
     Ok(Json(NotificationsResponse {
         notifications,
         unread_count,
@@ -188,9 +192,13 @@ async fn mark_one_read(
 ) -> ApiResult<Json<NotificationReadResponse>> {
     auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
 
-    let (found, unread_count) = state
-        .db
-        .mark_notification_read(&auth.session.user.id, &id)?;
+    let db = state.db.clone();
+    let uid = auth.session.user.id.clone();
+    let id_c = id.clone();
+    let (found, unread_count) =
+        tokio::task::spawn_blocking(move || db.mark_notification_read(&uid, &id_c))
+            .await
+            .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
     if !found {
         return Err(ApiError::NotFound("Notification not found.".to_string()));
     }
@@ -217,9 +225,11 @@ async fn mark_all_read(
 ) -> ApiResult<Json<NotificationReadResponse>> {
     auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
 
-    state
-        .db
-        .mark_all_notifications_read(&auth.session.user.id)?;
+    let db = state.db.clone();
+    let uid = auth.session.user.id.clone();
+    tokio::task::spawn_blocking(move || db.mark_all_notifications_read(&uid))
+        .await
+        .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
 
     state.chat.send_to_user(
         &auth.session.user.id,
@@ -275,81 +285,87 @@ pub async fn seerr_webhook_handler(
         ));
     }
 
-    let mut target_user_ids: Vec<String> = Vec::new();
-    if let Some(req_info) = payload.request.as_ref() {
-        let candidates = [
-            req_info.requested_by_username.as_deref(),
-            req_info
-                .requested_by_email
-                .as_deref()
-                .and_then(|e| e.split('@').next()),
-        ];
-        for candidate in candidates.into_iter().flatten() {
-            if let Some(user) = state.db.find_user_by_name_or_display(candidate)? {
-                target_user_ids.push(user.id);
-                break;
+    let notified = tokio::task::spawn_blocking(move || -> ApiResult<usize> {
+        let mut target_user_ids: Vec<String> = Vec::new();
+        if let Some(req_info) = payload.request.as_ref() {
+            let candidates = [
+                req_info.requested_by_username.as_deref(),
+                req_info
+                    .requested_by_email
+                    .as_deref()
+                    .and_then(|e| e.split('@').next()),
+            ];
+            for candidate in candidates.into_iter().flatten() {
+                if let Some(user) = state.db.find_user_by_name_or_display(candidate)? {
+                    target_user_ids.push(user.id);
+                    break;
+                }
             }
         }
-    }
 
-    if target_user_ids.is_empty() {
-        target_user_ids = state.db.list_admin_user_ids()?;
-    }
+        if target_user_ids.is_empty() {
+            target_user_ids = state.db.list_admin_user_ids()?;
+        }
 
-    let mut seen = HashSet::new();
-    target_user_ids.retain(|id| seen.insert(id.clone()));
+        let mut seen = HashSet::new();
+        target_user_ids.retain(|id| seen.insert(id.clone()));
 
-    let notif_type = payload
-        .notification_type
-        .as_deref()
-        .unwrap_or("")
-        .to_ascii_uppercase();
-    let link_path = if notif_type.contains("AVAILABLE") {
-        "/"
-    } else {
-        "/seerr"
-    };
+        let notif_type = payload
+            .notification_type
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        let link_path = if notif_type.contains("AVAILABLE") {
+            "/"
+        } else {
+            "/seerr"
+        };
 
-    let title = payload
-        .subject
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            payload
-                .event
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or("Jellyseerr update");
+        let title = payload
+            .subject
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                payload
+                    .event
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or("Jellyseerr update");
 
-    let body = payload
-        .message
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            payload
-                .event
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or("Check Seerr or your Jellyfin library for the latest status.");
+        let body = payload
+            .message
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                payload
+                    .event
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or("Check Seerr or your Jellyfin library for the latest status.");
 
-    let notified = target_user_ids.len();
-    for uid in target_user_ids {
-        notify_user(
-            &state,
-            &uid,
-            NotificationKind::SeerrAvailable,
-            title,
-            body,
-            link_path,
-            None,
-        );
-    }
+        let notified = target_user_ids.len();
+        for uid in target_user_ids {
+            notify_user(
+                &state,
+                &uid,
+                NotificationKind::SeerrAvailable,
+                title,
+                body,
+                link_path,
+                None,
+            );
+        }
+
+        Ok(notified)
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
 
     Ok((
         StatusCode::OK,

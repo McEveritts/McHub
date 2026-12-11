@@ -1639,6 +1639,115 @@ pub fn DiscussPage() -> impl IntoView {
                     thread_replies.set(Vec::new());
                 }
             }
+            WsServerEvent::MessagesPurged {
+                messages: purged, ..
+            } => {
+                let purged_ids: HashSet<&str> = purged.iter().map(|m| m.id.as_str()).collect();
+                if purged_ids.is_empty() {
+                    return;
+                }
+                messages.update(|list| list.retain(|m| !purged_ids.contains(m.id.as_str())));
+                pinned.update(|list| list.retain(|m| !purged_ids.contains(m.id.as_str())));
+                thread_replies.update(|list| list.retain(|r| !purged_ids.contains(r.id.as_str())));
+
+                let mut channel_decrements: HashMap<&str, i64> = HashMap::new();
+                let mut reply_decrements: HashMap<&str, i64> = HashMap::new();
+                for item in &purged {
+                    match item.parent_id.as_deref() {
+                        None => {
+                            *channel_decrements
+                                .entry(item.channel_slug.as_str())
+                                .or_insert(0) += 1;
+                        }
+                        Some(pid) => {
+                            *reply_decrements.entry(pid).or_insert(0) += 1;
+                        }
+                    }
+                }
+
+                if !channel_decrements.is_empty() {
+                    channels.update(|list| {
+                        for ch in list.iter_mut() {
+                            if let Some(&delta) = channel_decrements.get(ch.slug.as_str()) {
+                                ch.message_count = (ch.message_count - delta).max(0);
+                            }
+                        }
+                    });
+                }
+
+                if !reply_decrements.is_empty() {
+                    messages.update(|list| {
+                        for root in list.iter_mut() {
+                            if let Some(&delta) = reply_decrements.get(root.id.as_str()) {
+                                root.reply_count = (root.reply_count - delta).max(0);
+                            }
+                        }
+                    });
+                    pinned.update(|list| {
+                        for root in list.iter_mut() {
+                            if let Some(&delta) = reply_decrements.get(root.id.as_str()) {
+                                root.reply_count = (root.reply_count - delta).max(0);
+                            }
+                        }
+                    });
+                    thread_root.update(|opt| {
+                        if let Some(root) = opt {
+                            if !purged_ids.contains(root.id.as_str()) {
+                                if let Some(&delta) = reply_decrements.get(root.id.as_str()) {
+                                    root.reply_count = (root.reply_count - delta).max(0);
+                                }
+                            }
+                        }
+                    });
+                }
+
+                if active_thread_id
+                    .get_untracked()
+                    .as_deref()
+                    .is_some_and(|tid| purged_ids.contains(tid))
+                {
+                    active_thread_id.set(None);
+                    thread_root.set(None);
+                    thread_replies.set(Vec::new());
+                }
+            }
+            WsServerEvent::UserContentAnonymized {
+                user_id,
+                former_member,
+                removed_body,
+                ..
+            } => {
+                let anonymize = |m: &mut ChatMessage| {
+                    if m.author.id == user_id {
+                        m.author = former_member.clone();
+                        m.body = removed_body.clone();
+                        m.media_ref = None;
+                        m.thread_title = None;
+                        m.edited_at = None;
+                    }
+                };
+                messages.update(|list| {
+                    for m in list.iter_mut() {
+                        anonymize(m);
+                    }
+                });
+                pinned.update(|list| {
+                    for m in list.iter_mut() {
+                        anonymize(m);
+                    }
+                });
+                thread_root.update(|opt| {
+                    if let Some(root) = opt {
+                        anonymize(root);
+                    }
+                });
+                thread_replies.update(|list| {
+                    for r in list.iter_mut() {
+                        anonymize(r);
+                    }
+                });
+                typing_entries.update(|list| list.retain(|(_, _, u, _)| u.id != user_id));
+            }
             WsServerEvent::Typing {
                 channel,
                 parent_id,

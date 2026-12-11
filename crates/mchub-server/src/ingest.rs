@@ -197,12 +197,12 @@ impl JustAddedBatcher {
             let app = Arc::clone(&state);
             tokio::spawn(async move {
                 tokio::time::sleep(debounce).await;
-                batcher.flush_if_generation(&app, &key, gen);
+                batcher.flush_if_generation(&app, &key, gen).await;
             });
         }
     }
 
-    fn flush_if_generation(&self, state: &AppState, key: &BatchKey, expected_gen: u64) {
+    async fn flush_if_generation(&self, state: &AppState, key: &BatchKey, expected_gen: u64) {
         let taken = {
             let mut map = self.batches.lock().unwrap_or_else(|e| e.into_inner());
             match map.get(key) {
@@ -211,7 +211,7 @@ impl JustAddedBatcher {
             }
         };
         if let Some(batch) = taken {
-            publish_batch(state, &key.channel_slug, batch.payload);
+            publish_batch(state, &key.channel_slug, batch.payload).await;
         }
     }
 
@@ -222,31 +222,44 @@ impl JustAddedBatcher {
         };
         let count = drained.len();
         for (key, batch) in drained {
-            publish_batch(state, &key.channel_slug, batch.payload);
+            publish_batch(state, &key.channel_slug, batch.payload).await;
         }
         count
     }
 }
 
-fn publish_batch(state: &AppState, channel_slug: &str, payload: BatchPayload) {
+async fn publish_batch(state: &AppState, channel_slug: &str, payload: BatchPayload) {
     let (thread_title, body, media_ref) = format_batch(payload);
-    match state.db.insert_message(
-        channel_slug,
-        None,
-        thread_title.as_deref(),
-        "system-mchub-bot",
-        &body,
-        Some(&media_ref),
-    ) {
-        Ok(msg) => {
+    let db = state.db.clone();
+    let slug = channel_slug.to_string();
+    let res = tokio::task::spawn_blocking(move || {
+        db.insert_message(
+            &slug,
+            None,
+            thread_title.as_deref(),
+            "system-mchub-bot",
+            &body,
+            Some(&media_ref),
+        )
+    })
+    .await;
+    match res {
+        Ok(Ok(msg)) => {
             info!(channel = channel_slug, msg_id = %msg.id, "Posted batched Just Added update");
             state.media_home_cache.invalidate_all();
             state
                 .chat
                 .broadcast(WsServerEvent::MessageCreated { message: msg });
         }
-        Err(err) => {
+        Ok(Err(err)) => {
             warn!(channel = channel_slug, error = %err, "Failed to post batched Just Added update");
+        }
+        Err(err) => {
+            warn!(
+                channel = channel_slug,
+                error = %err,
+                "Blocking task failed while posting batched Just Added update"
+            );
         }
     }
 }

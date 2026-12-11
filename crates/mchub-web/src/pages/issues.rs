@@ -1040,7 +1040,11 @@ pub fn IssuesPage() -> impl IntoView {
                 has_loaded.try_set(true);
                 if matches_current_filters(&issue) {
                     issues.try_update(|list| {
-                        if !list.iter().any(|i| i.id == issue.id) {
+                        if let Some(existing) = list.iter_mut().find(|i| i.id == issue.id) {
+                            let voted = existing.viewer_voted;
+                            *existing = issue;
+                            existing.viewer_voted = voted;
+                        } else {
                             list.insert(0, issue);
                         }
                     });
@@ -1222,6 +1226,48 @@ pub fn IssuesPage() -> impl IntoView {
                                 }
                             }
                         });
+                    }
+                });
+            }
+            WsServerEvent::UserContentAnonymized {
+                user_id,
+                former_member,
+                removed_body,
+                resolved_issue_ids,
+            } => {
+                let resolved_set: std::collections::HashSet<&str> =
+                    resolved_issue_ids.iter().map(String::as_str).collect();
+                let anonymize_issue = |issue: &mut IssueSummary| {
+                    if issue.reporter.id == user_id {
+                        issue.reporter = former_member.clone();
+                        issue.has_playback_snapshot = false;
+                    }
+                    if resolved_set.contains(issue.id.as_str()) {
+                        issue.resolved_by = Some(former_member.display_name.clone());
+                    }
+                };
+                issues.try_update(|list| {
+                    for item in list.iter_mut() {
+                        anonymize_issue(item);
+                    }
+                });
+                duplicate_matches.try_update(|dups| {
+                    for item in dups.iter_mut() {
+                        anonymize_issue(item);
+                    }
+                });
+                detail_data.try_update(|opt| {
+                    if let Some(d) = opt {
+                        if d.issue.reporter.id == user_id {
+                            d.playback_snapshot = None;
+                        }
+                        anonymize_issue(&mut d.issue);
+                        for comment in d.comments.iter_mut() {
+                            if comment.author.id == user_id {
+                                comment.author = former_member.clone();
+                                comment.body = removed_body.clone();
+                            }
+                        }
                     }
                 });
             }

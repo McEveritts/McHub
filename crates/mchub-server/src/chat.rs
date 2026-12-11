@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex,
@@ -32,7 +32,7 @@ use mchub_models::{
 };
 use serde::Deserialize;
 use tokio::sync::{broadcast, watch};
-use tracing::warn;
+use tracing::{debug, warn};
 
 use crate::{
     auth::{self, AuthUser},
@@ -42,14 +42,97 @@ use crate::{
 };
 
 const MAX_WS_TEXT_BYTES: usize = 24_576;
+const MAX_WS_CONNECTIONS_PER_USER: usize = 8;
+const MAX_WS_CONNECTIONS_GLOBAL: usize = 512;
 const WS_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+const WS_LIVENESS_TIMEOUT: Duration = Duration::from_secs(75);
+const WS_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+const WS_CLOSE_SEND_TIMEOUT: Duration = Duration::from_secs(2);
 const TYPING_THROTTLE_WINDOW: Duration = Duration::from_secs(2);
+const WS_SUBSCRIBE_MAX_EVENTS: usize = 20;
+const WS_SUBSCRIBE_WINDOW: Duration = Duration::from_secs(5);
+const WS_DEVICE_HELLO_MAX_EVENTS: usize = 6;
+const WS_DEVICE_HELLO_WINDOW: Duration = Duration::from_secs(30);
+const WS_SYNC_WORKSPACE_MAX_EVENTS: usize = 30;
+const WS_SYNC_WORKSPACE_WINDOW: Duration = Duration::from_secs(10);
+const WS_DRAFT_MAX_EVENTS: usize = 40;
+const WS_DRAFT_WINDOW: Duration = Duration::from_secs(10);
+const WS_PING_MAX_EVENTS: usize = 30;
+const WS_PING_WINDOW: Duration = Duration::from_secs(10);
 const THREAD_REPLY_LIMIT: i64 = 250;
 const GLOBAL_BROADCAST_CAPACITY: usize = 512;
 const USER_CHANNEL_CAPACITY: usize = 128;
 const WS_CLOSE_SERVICE_RESTART_CODE: u16 = 1012;
 const WS_CLOSE_RESYNC_CODE: u16 = 4000;
 const WS_CLOSE_SESSION_REVOKED_CODE: u16 = 4001;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WsLimitError {
+    PerUser,
+    Global,
+}
+
+#[derive(Debug)]
+struct ConnectionSlots {
+    total: usize,
+    per_user: HashMap<String, usize>,
+    max_per_user: usize,
+    max_global: usize,
+}
+
+#[derive(Debug)]
+pub struct WsConnectionPermit {
+    user_id: String,
+    slots: Arc<Mutex<ConnectionSlots>>,
+}
+
+impl Drop for WsConnectionPermit {
+    fn drop(&mut self) {
+        let mut guard = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = guard.per_user.get_mut(&self.user_id) {
+            if *count > 1 {
+                *count -= 1;
+            } else {
+                guard.per_user.remove(&self.user_id);
+            }
+            guard.total = guard.total.saturating_sub(1);
+        }
+    }
+}
+
+struct WsEventThrottle {
+    max_events: usize,
+    window: Duration,
+    timestamps: VecDeque<Instant>,
+}
+
+impl WsEventThrottle {
+    fn new(max_events: usize, window: Duration) -> Self {
+        Self {
+            max_events,
+            window,
+            timestamps: VecDeque::with_capacity(max_events),
+        }
+    }
+
+    fn allow(&mut self, now: Instant) -> bool {
+        if self.max_events == 0 {
+            return false;
+        }
+        while let Some(&oldest) = self.timestamps.front() {
+            if now.saturating_duration_since(oldest) >= self.window {
+                self.timestamps.pop_front();
+            } else {
+                break;
+            }
+        }
+        if self.timestamps.len() >= self.max_events {
+            return false;
+        }
+        self.timestamps.push_back(now);
+        true
+    }
+}
 
 struct UserConnEntry {
     session_hash: String,
@@ -62,6 +145,7 @@ struct UserConnEntry {
 pub struct ChatHub {
     tx: broadcast::Sender<WsServerEvent>,
     user_conns: Arc<Mutex<HashMap<String, HashMap<u64, UserConnEntry>>>>,
+    conn_slots: Arc<Mutex<ConnectionSlots>>,
     presence: Arc<Mutex<HashMap<String, (usize, UserSummary)>>>,
     devices: Arc<Mutex<HashMap<String, HashMap<u64, ConnectedDevice>>>>,
     next_conn_id: Arc<AtomicU64>,
@@ -76,16 +160,51 @@ impl Default for ChatHub {
 
 impl ChatHub {
     pub fn new() -> Self {
+        Self::with_limits(MAX_WS_CONNECTIONS_PER_USER, MAX_WS_CONNECTIONS_GLOBAL)
+    }
+
+    #[cfg(test)]
+    fn with_connection_limits(max_per_user: usize, max_global: usize) -> Self {
+        Self::with_limits(max_per_user, max_global)
+    }
+
+    fn with_limits(max_per_user: usize, max_global: usize) -> Self {
         let (tx, _) = broadcast::channel(GLOBAL_BROADCAST_CAPACITY);
         let (shutdown_tx, _) = watch::channel(false);
         Self {
             tx,
             user_conns: Arc::new(Mutex::new(HashMap::new())),
+            conn_slots: Arc::new(Mutex::new(ConnectionSlots {
+                total: 0,
+                per_user: HashMap::new(),
+                max_per_user,
+                max_global,
+            })),
             presence: Arc::new(Mutex::new(HashMap::new())),
             devices: Arc::new(Mutex::new(HashMap::new())),
             next_conn_id: Arc::new(AtomicU64::new(1)),
             shutdown_tx,
         }
+    }
+
+    pub fn try_acquire_connection_slot(
+        &self,
+        user_id: &str,
+    ) -> Result<WsConnectionPermit, WsLimitError> {
+        let mut guard = self.conn_slots.lock().unwrap_or_else(|e| e.into_inner());
+        let current_user = guard.per_user.get(user_id).copied().unwrap_or(0);
+        if current_user >= guard.max_per_user {
+            return Err(WsLimitError::PerUser);
+        }
+        if guard.total >= guard.max_global {
+            return Err(WsLimitError::Global);
+        }
+        guard.per_user.insert(user_id.to_string(), current_user + 1);
+        guard.total += 1;
+        Ok(WsConnectionPermit {
+            user_id: user_id.to_string(),
+            slots: Arc::clone(&self.conn_slots),
+        })
     }
 
     /// Signals every active WebSocket session to close gracefully with RFC 6455 code 1012
@@ -587,7 +706,10 @@ async fn list_chat_users(
     State(state): State<Arc<AppState>>,
     _auth: AuthUser,
 ) -> ApiResult<Json<Vec<UserSummary>>> {
-    let users = state.db.list_users()?;
+    let db = state.db.clone();
+    let users = tokio::task::spawn_blocking(move || db.list_users())
+        .await
+        .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
     Ok(Json(users))
 }
 
@@ -706,11 +828,14 @@ async fn mark_channel_read(
         return Err(ApiError::NotFound(format!("Unknown channel '{slug}'")));
     }
 
-    let res = state.db.mark_channel_read(
-        &auth.session.user.id,
-        &slug,
-        req.last_read_message_id.as_deref(),
-    )?;
+    let db = state.db.clone();
+    let uid = auth.session.user.id.clone();
+    let last_read_message_id = req.last_read_message_id;
+    let res = tokio::task::spawn_blocking(move || {
+        db.mark_channel_read(&uid, &slug, last_read_message_id.as_deref())
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
 
     state.chat.send_to_user(
         &auth.session.user.id,
@@ -738,9 +863,11 @@ async fn send_message(
         return Err(ApiError::NotFound(format!("Unknown channel '{slug}'")));
     }
 
-    let channel = state
-        .db
-        .get_channel(&slug)?
+    let db = state.db.clone();
+    let slug_check = slug.clone();
+    let channel = tokio::task::spawn_blocking(move || db.get_channel(&slug_check))
+        .await
+        .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??
         .ok_or_else(|| ApiError::NotFound(format!("Unknown channel '{slug}'")))?;
     if channel.is_archived() {
         return Err(ApiError::Conflict(
@@ -758,7 +885,7 @@ async fn send_message(
         }
     }
 
-    let body = req.body.trim();
+    let body = req.body.trim().to_string();
     if body.is_empty() {
         return Err(ApiError::BadRequest(
             "Message body cannot be empty.".to_string(),
@@ -774,37 +901,22 @@ async fn send_message(
         .parent_id
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty());
-
-    if let Some(pid) = parent_id {
-        let parent = state
-            .db
-            .get_message(pid)?
-            .ok_or_else(|| ApiError::NotFound("Parent message not found.".to_string()))?;
-        if parent.channel_slug != slug {
-            return Err(ApiError::BadRequest(
-                "Parent message belongs to a different channel.".to_string(),
-            ));
-        }
-        if parent.parent_id.is_some() {
-            return Err(ApiError::BadRequest(
-                "Replies cannot be nested inside another reply.".to_string(),
-            ));
-        }
-    }
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
 
     let thread_title = req
         .thread_title
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
 
     if thread_title.is_some() && parent_id.is_some() {
         return Err(ApiError::BadRequest(
             "Thread replies cannot set a thread title.".to_string(),
         ));
     }
-    if let Some(title) = thread_title {
+    if let Some(ref title) = thread_title {
         if title.chars().count() > MAX_THREAD_TITLE_CHARS {
             return Err(ApiError::BadRequest(format!(
                 "Thread title exceeds {MAX_THREAD_TITLE_CHARS} characters."
@@ -817,66 +929,97 @@ async fn send_message(
         None => None,
     };
 
-    let msg = state.db.insert_message(
-        &slug,
-        parent_id,
-        thread_title,
-        &auth.session.user.id,
-        body,
-        normalized_media.as_ref(),
-    )?;
+    let db = state.db.clone();
+    let slug_insert = slug.clone();
+    let parent_id_insert = parent_id.clone();
+    let author_id = auth.session.user.id.clone();
+    let body_insert = body.clone();
+    let msg = tokio::task::spawn_blocking(move || -> ApiResult<_> {
+        if let Some(ref pid) = parent_id_insert {
+            let parent = db
+                .get_message(pid)?
+                .ok_or_else(|| ApiError::NotFound("Parent message not found.".to_string()))?;
+            if parent.channel_slug != slug_insert {
+                return Err(ApiError::BadRequest(
+                    "Parent message belongs to a different channel.".to_string(),
+                ));
+            }
+            if parent.parent_id.is_some() {
+                return Err(ApiError::BadRequest(
+                    "Replies cannot be nested inside another reply.".to_string(),
+                ));
+            }
+        }
+        db.insert_message(
+            &slug_insert,
+            parent_id_insert.as_deref(),
+            thread_title.as_deref(),
+            &author_id,
+            &body_insert,
+            normalized_media.as_ref(),
+        )
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
 
     state.chat.broadcast(WsServerEvent::MessageCreated {
         message: msg.clone(),
     });
 
-    let chan_label = channel.name.as_str();
-    let link_path = match parent_id {
-        Some(pid) => format!("/discuss?channel={slug}&thread={pid}"),
-        None => format!("/discuss?channel={slug}"),
-    };
+    let mentions = extract_mentions(&body);
+    if !mentions.is_empty() || parent_id.is_some() {
+        let state_notify = Arc::clone(&state);
+        let chan_label = channel.name;
+        let link_path = match parent_id.as_deref() {
+            Some(pid) => format!("/discuss?channel={slug}&thread={pid}"),
+            None => format!("/discuss?channel={slug}"),
+        };
+        let actor_id = auth.session.user.id;
+        let actor_display_name = auth.session.user.display_name;
+        tokio::task::spawn_blocking(move || -> ApiResult<()> {
+            let mut notified: HashSet<String> = HashSet::new();
+            notified.insert(actor_id.clone());
 
-    let mut notified: HashSet<String> = HashSet::new();
-    notified.insert(auth.session.user.id.clone());
-
-    let mentions = extract_mentions(body);
-    if !mentions.is_empty() {
-        let mentioned_users = state.db.find_users_by_usernames(&mentions)?;
-        let title = format!(
-            "{} mentioned you in {chan_label}",
-            auth.session.user.display_name
-        );
-        for target in mentioned_users {
-            if notified.insert(target.id.clone()) {
-                crate::notifications::notify_user(
-                    &state,
-                    &target.id,
-                    NotificationKind::Mention,
-                    &title,
-                    body,
-                    &link_path,
-                    Some(&auth.session.user.id),
-                );
+            if !mentions.is_empty() {
+                let mentioned_users = state_notify.db.find_users_by_usernames(&mentions)?;
+                let title = format!("{actor_display_name} mentioned you in {chan_label}");
+                for target in mentioned_users {
+                    if notified.insert(target.id.clone()) {
+                        crate::notifications::notify_user(
+                            &state_notify,
+                            &target.id,
+                            NotificationKind::Mention,
+                            &title,
+                            &body,
+                            &link_path,
+                            Some(&actor_id),
+                        );
+                    }
+                }
             }
-        }
-    }
 
-    if let Some(pid) = parent_id {
-        let participants = state.db.thread_participant_ids(pid)?;
-        let title = format!("{} replied in {chan_label}", auth.session.user.display_name);
-        for uid in participants {
-            if notified.insert(uid.clone()) {
-                crate::notifications::notify_user(
-                    &state,
-                    &uid,
-                    NotificationKind::ThreadReply,
-                    &title,
-                    body,
-                    &link_path,
-                    Some(&auth.session.user.id),
-                );
+            if let Some(pid) = parent_id.as_deref() {
+                let participants = state_notify.db.thread_participant_ids(pid)?;
+                let title = format!("{actor_display_name} replied in {chan_label}");
+                for uid in participants {
+                    if notified.insert(uid.clone()) {
+                        crate::notifications::notify_user(
+                            &state_notify,
+                            &uid,
+                            NotificationKind::ThreadReply,
+                            &title,
+                            &body,
+                            &link_path,
+                            Some(&actor_id),
+                        );
+                    }
+                }
             }
-        }
+
+            Ok(())
+        })
+        .await
+        .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
     }
 
     Ok((StatusCode::CREATED, Json(msg)))
@@ -994,42 +1137,48 @@ async fn edit_message(
         }
     }
 
-    let existing = state
-        .db
-        .get_message(&id)?
-        .ok_or_else(|| ApiError::NotFound("Message not found.".to_string()))?;
+    let db = state.db.clone();
+    let chat = state.chat.clone();
+    let uid = auth.session.user.id;
+    let raw_body = req.body;
+    let caller_updated = tokio::task::spawn_blocking(move || -> ApiResult<_> {
+        let existing = db
+            .get_message(&id)?
+            .ok_or_else(|| ApiError::NotFound("Message not found.".to_string()))?;
 
-    if existing.author.id != auth.session.user.id {
-        return Err(ApiError::Forbidden(
-            "You can only edit your own messages.".to_string(),
-        ));
-    }
+        if existing.author.id != uid {
+            return Err(ApiError::Forbidden(
+                "You can only edit your own messages.".to_string(),
+            ));
+        }
 
-    let body = req.body.trim();
-    if body.is_empty() {
-        return Err(ApiError::BadRequest(
-            "Message body cannot be empty.".to_string(),
-        ));
-    }
-    if body.chars().count() > MAX_CHAT_BODY_CHARS {
-        return Err(ApiError::BadRequest(format!(
-            "Message body exceeds {MAX_CHAT_BODY_CHARS} characters."
-        )));
-    }
+        let body = raw_body.trim();
+        if body.is_empty() {
+            return Err(ApiError::BadRequest(
+                "Message body cannot be empty.".to_string(),
+            ));
+        }
+        if body.chars().count() > MAX_CHAT_BODY_CHARS {
+            return Err(ApiError::BadRequest(format!(
+                "Message body exceeds {MAX_CHAT_BODY_CHARS} characters."
+            )));
+        }
 
-    let broadcast_updated = state
-        .db
-        .edit_message(&id, body)?
-        .ok_or_else(|| ApiError::NotFound("Message not found.".to_string()))?;
+        let broadcast_updated = db
+            .edit_message(&id, body)?
+            .ok_or_else(|| ApiError::NotFound("Message not found.".to_string()))?;
 
-    state.chat.broadcast(WsServerEvent::MessageUpdated {
-        message: broadcast_updated.clone(),
-    });
+        chat.broadcast(WsServerEvent::MessageUpdated {
+            message: broadcast_updated.clone(),
+        });
 
-    let caller_updated = state
-        .db
-        .get_message_for_user(&id, &auth.session.user.id)?
-        .unwrap_or(broadcast_updated);
+        let caller_updated = db
+            .get_message_for_user(&id, &uid)?
+            .unwrap_or(broadcast_updated);
+        Ok(caller_updated)
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
     Ok(Json(caller_updated))
 }
 
@@ -1044,48 +1193,54 @@ async fn pin_message(
     auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
     crate::admin::require_admin_revalidated(&state, &mut auth).await?;
 
-    let existing = state
-        .db
-        .get_message(&id)?
-        .ok_or_else(|| ApiError::NotFound("Message not found.".to_string()))?;
+    let db = state.db.clone();
+    let chat = state.chat.clone();
+    let actor = auth.session.user;
+    let pinned = req.pinned;
+    let caller_updated = tokio::task::spawn_blocking(move || -> ApiResult<_> {
+        let existing = db
+            .get_message(&id)?
+            .ok_or_else(|| ApiError::NotFound("Message not found.".to_string()))?;
 
-    if existing.parent_id.is_some() {
-        return Err(ApiError::BadRequest(
-            "Only top-level messages can be pinned.".to_string(),
-        ));
-    }
+        if existing.parent_id.is_some() {
+            return Err(ApiError::BadRequest(
+                "Only top-level messages can be pinned.".to_string(),
+            ));
+        }
 
-    let broadcast_updated = state
-        .db
-        .set_message_pinned(&id, req.pinned)?
-        .ok_or_else(|| ApiError::NotFound("Message not found.".to_string()))?;
+        let broadcast_updated = db
+            .set_message_pinned(&id, pinned)?
+            .ok_or_else(|| ApiError::NotFound("Message not found.".to_string()))?;
 
-    state.chat.broadcast(WsServerEvent::MessageUpdated {
-        message: broadcast_updated.clone(),
-    });
+        chat.broadcast(WsServerEvent::MessageUpdated {
+            message: broadcast_updated.clone(),
+        });
 
-    let _ = state.db.record_audit(
-        Some(&auth.session.user),
-        if req.pinned {
-            "message_pinned"
-        } else {
-            "message_unpinned"
-        },
-        "chat_message",
-        &id,
-        &format!(
-            "{} message in #{} by {}",
-            if req.pinned { "Pinned" } else { "Unpinned" },
-            existing.channel_slug,
-            existing.author.display_name
-        ),
-        None,
-    );
+        let _ = db.record_audit(
+            Some(&actor),
+            if pinned {
+                "message_pinned"
+            } else {
+                "message_unpinned"
+            },
+            "chat_message",
+            &id,
+            &format!(
+                "{} message in #{} by {}",
+                if pinned { "Pinned" } else { "Unpinned" },
+                existing.channel_slug,
+                existing.author.display_name
+            ),
+            None,
+        );
 
-    let caller_updated = state
-        .db
-        .get_message_for_user(&id, &auth.session.user.id)?
-        .unwrap_or(broadcast_updated);
+        let caller_updated = db
+            .get_message_for_user(&id, &actor.id)?
+            .unwrap_or(broadcast_updated);
+        Ok(caller_updated)
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
     Ok(Json(caller_updated))
 }
 
@@ -1100,24 +1255,28 @@ async fn toggle_reaction(
     auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
     crate::moderation::ensure_not_muted(&state, &auth.session.user).await?;
 
-    let reaction = req.reaction.trim();
-    if !is_valid_reaction(reaction) {
+    let reaction = req.reaction.trim().to_string();
+    if !is_valid_reaction(&reaction) {
         return Err(ApiError::BadRequest(format!(
             "Unsupported reaction '{reaction}'."
         )));
     }
 
-    let (resp, added, count) = state
-        .db
-        .toggle_reaction(&id, &auth.session.user.id, reaction)?;
+    let db = state.db.clone();
+    let uid = auth.session.user.id.clone();
+    let reaction_for_db = reaction.clone();
+    let (resp, added, count) =
+        tokio::task::spawn_blocking(move || db.toggle_reaction(&id, &uid, &reaction_for_db))
+            .await
+            .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
 
     state.chat.broadcast(WsServerEvent::MessageReactionUpdated {
         message_id: resp.message_id.clone(),
         channel_slug: resp.channel_slug.clone(),
         parent_id: resp.parent_id.clone(),
-        reaction: reaction.to_string(),
+        reaction,
         count,
-        actor_id: auth.session.user.id.clone(),
+        actor_id: auth.session.user.id,
         added,
     });
 
@@ -1133,31 +1292,43 @@ async fn delete_message(
 ) -> ApiResult<Json<serde_json::Value>> {
     auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
 
-    let existing = state
-        .db
-        .get_message(&id)?
+    let db = state.db.clone();
+    let id_lookup = id.clone();
+    let existing = tokio::task::spawn_blocking(move || db.get_message(&id_lookup))
+        .await
+        .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??
         .ok_or_else(|| ApiError::NotFound("Message not found.".to_string()))?;
 
     if existing.author.id != auth.session.user.id {
         crate::admin::require_admin_revalidated(&state, &mut auth).await?;
     }
 
-    if !state.db.delete_message(&id)? {
-        return Err(ApiError::NotFound("Message not found.".to_string()));
-    }
+    let db = state.db.clone();
+    let actor = auth.session.user;
+    let existing_id = existing.id.clone();
+    let channel_slug = existing.channel_slug.clone();
+    let author_display_name = existing.author.display_name;
+    let deleted = tokio::task::spawn_blocking(move || -> ApiResult<bool> {
+        if !db.delete_message(&id)? {
+            return Ok(false);
+        }
+        if actor.is_admin {
+            let _ = db.record_audit(
+                Some(&actor),
+                "message_deleted",
+                "chat_message",
+                &existing_id,
+                &format!("Deleted message by {author_display_name} in #{channel_slug}"),
+                None,
+            );
+        }
+        Ok(true)
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
 
-    if auth.session.user.is_admin {
-        let _ = state.db.record_audit(
-            Some(&auth.session.user),
-            "message_deleted",
-            "chat_message",
-            &existing.id,
-            &format!(
-                "Deleted message by {} in #{}",
-                existing.author.display_name, existing.channel_slug
-            ),
-            None,
-        );
+    if !deleted {
+        return Err(ApiError::NotFound("Message not found.".to_string()));
     }
 
     state.chat.broadcast(WsServerEvent::MessageDeleted {
@@ -1188,9 +1359,24 @@ pub async fn ws_handler(
             .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
     crate::jellyfin::revalidate_session(&state, &mut auth, false).await?;
 
+    let permit = state
+        .chat
+        .try_acquire_connection_slot(&auth.session.user.id)
+        .map_err(|err| match err {
+            WsLimitError::PerUser => ApiError::TooManyRequests(
+                "Too many active real-time connections for your account.".into(),
+            ),
+            WsLimitError::Global => ApiError::ServiceUnavailable(
+                "Real-time connection limit reached. Please try again shortly.".into(),
+            ),
+        })?;
+
     Ok(ws
         .max_message_size(MAX_WS_TEXT_BYTES * 2)
-        .on_upgrade(move |socket| handle_ws(state, auth, socket)))
+        .on_upgrade(move |socket| async move {
+            let _permit = permit;
+            handle_ws(state, auth, socket).await;
+        }))
 }
 
 async fn handle_ws(state: Arc<AppState>, mut auth: AuthUser, mut socket: WebSocket) {
@@ -1221,6 +1407,15 @@ async fn handle_ws(state: Arc<AppState>, mut auth: AuthUser, mut socket: WebSock
     }
 
     let mut last_typing: Option<Instant> = None;
+    let mut subscribe_throttle = WsEventThrottle::new(WS_SUBSCRIBE_MAX_EVENTS, WS_SUBSCRIBE_WINDOW);
+    let mut device_hello_throttle =
+        WsEventThrottle::new(WS_DEVICE_HELLO_MAX_EVENTS, WS_DEVICE_HELLO_WINDOW);
+    let mut sync_workspace_throttle =
+        WsEventThrottle::new(WS_SYNC_WORKSPACE_MAX_EVENTS, WS_SYNC_WORKSPACE_WINDOW);
+    let mut draft_throttle = WsEventThrottle::new(WS_DRAFT_MAX_EVENTS, WS_DRAFT_WINDOW);
+    let mut clear_draft_throttle = WsEventThrottle::new(WS_DRAFT_MAX_EVENTS, WS_DRAFT_WINDOW);
+    let mut ping_throttle = WsEventThrottle::new(WS_PING_MAX_EVENTS, WS_PING_WINDOW);
+    let mut last_inbound = Instant::now();
     let mut keepalive = tokio::time::interval(WS_KEEPALIVE_INTERVAL);
     keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // Consume the immediate initial tick so the first keepalive fires after 30s.
@@ -1229,79 +1424,144 @@ async fn handle_ws(state: Arc<AppState>, mut auth: AuthUser, mut socket: WebSock
     loop {
         tokio::select! {
             inbound = socket.recv() => {
+                if matches!(inbound, Some(Ok(_))) {
+                    last_inbound = Instant::now();
+                }
                 match inbound {
                     Some(Ok(Message::Text(text))) => {
                         if text.len() > MAX_WS_TEXT_BYTES {
-                            let _ = send_ws_event(
+                            if send_ws_event(
                                 &mut socket,
                                 &WsServerEvent::Error {
                                     message: "WebSocket frame exceeds size limit.".to_string(),
                                 },
-                            ).await;
+                            )
+                            .await
+                            .is_err()
+                            {
+                                break;
+                            }
                             continue;
                         }
                         match serde_json::from_str::<WsClientEvent>(&text) {
                             Ok(WsClientEvent::Ping) => {
-                                if send_ws_event(&mut socket, &WsServerEvent::Pong).await.is_err() {
+                                if !ping_throttle.allow(Instant::now()) {
+                                    continue;
+                                }
+                                if send_ws_event(&mut socket, &WsServerEvent::Pong)
+                                    .await
+                                    .is_err()
+                                {
                                     break;
                                 }
                             }
                             Ok(WsClientEvent::Subscribe { channel }) => {
+                                if !subscribe_throttle.allow(Instant::now()) {
+                                    continue;
+                                }
                                 let valid = if is_valid_channel_slug(&channel) {
                                     let db = state.db.clone();
                                     let ch = channel.clone();
-                                    tokio::task::spawn_blocking(move || db.get_channel(&ch))
+                                    match tokio::task::spawn_blocking(move || db.get_channel(&ch))
                                         .await
-                                        .ok()
-                                        .and_then(Result::ok)
-                                        .flatten()
-                                        .is_some()
+                                    {
+                                        Ok(Ok(chan)) => chan.is_some(),
+                                        Ok(Err(err)) => {
+                                            warn!(
+                                                error = %err,
+                                                user_id = %uid,
+                                                "Failed validating Subscribe channel"
+                                            );
+                                            false
+                                        }
+                                        Err(err) => {
+                                            warn!(
+                                                error = %err,
+                                                user_id = %uid,
+                                                "Blocking task failed validating Subscribe channel"
+                                            );
+                                            false
+                                        }
+                                    }
                                 } else {
                                     false
                                 };
-                                if !valid {
-                                    let _ = send_ws_event(
+                                if !valid
+                                    && send_ws_event(
                                         &mut socket,
                                         &WsServerEvent::Error {
                                             message: "Invalid channel slug.".to_string(),
                                         },
-                                    ).await;
+                                    )
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
                                 }
                             }
                             Ok(WsClientEvent::Typing { channel, parent_id }) => {
+                                let now = Instant::now();
+                                if last_typing.is_some_and(|prev| {
+                                    now.saturating_duration_since(prev) < TYPING_THROTTLE_WINDOW
+                                }) {
+                                    continue;
+                                }
+                                last_typing = Some(now);
+                                if crate::moderation::ensure_not_muted(&state, &auth.session.user)
+                                    .await
+                                    .is_err()
+                                {
+                                    continue;
+                                }
                                 let chan_opt = if is_valid_channel_slug(&channel) {
                                     let db = state.db.clone();
                                     let ch = channel.clone();
-                                    tokio::task::spawn_blocking(move || db.get_channel(&ch))
+                                    match tokio::task::spawn_blocking(move || db.get_channel(&ch))
                                         .await
-                                        .ok()
-                                        .and_then(Result::ok)
-                                        .flatten()
+                                    {
+                                        Ok(Ok(chan)) => chan,
+                                        Ok(Err(err)) => {
+                                            warn!(
+                                                error = %err,
+                                                user_id = %uid,
+                                                "Failed loading Typing channel"
+                                            );
+                                            continue;
+                                        }
+                                        Err(err) => {
+                                            warn!(
+                                                error = %err,
+                                                user_id = %uid,
+                                                "Blocking task failed loading Typing channel"
+                                            );
+                                            continue;
+                                        }
+                                    }
                                 } else {
                                     None
                                 };
                                 let Some(chan_meta) = chan_opt else {
-                                    let _ = send_ws_event(
+                                    if send_ws_event(
                                         &mut socket,
                                         &WsServerEvent::Error {
                                             message: "Invalid channel slug.".to_string(),
                                         },
-                                    ).await;
+                                    )
+                                    .await
+                                    .is_err()
+                                    {
+                                        break;
+                                    }
                                     continue;
                                 };
                                 if chan_meta.is_archived() {
                                     continue;
                                 }
-                                let allowed = last_typing
-                                    .is_none_or(|prev| prev.elapsed() >= TYPING_THROTTLE_WINDOW);
-                                if allowed {
-                                    last_typing = Some(Instant::now());
-                                    state.chat.broadcast(WsServerEvent::Typing {
-                                        channel,
-                                        parent_id,
-                                        user: auth.session.user.clone(),
-                                    });
-                                }
+                                state.chat.broadcast(WsServerEvent::Typing {
+                                    channel,
+                                    parent_id,
+                                    user: auth.session.user.clone(),
+                                });
                             }
                             Ok(WsClientEvent::DeviceHello {
                                 device_id,
@@ -1310,15 +1570,22 @@ async fn handle_ws(state: Arc<AppState>, mut auth: AuthUser, mut socket: WebSock
                                 active_path,
                                 active_summary,
                             }) => {
+                                if !device_hello_throttle.allow(Instant::now()) {
+                                    continue;
+                                }
                                 let device_id = device_id.trim().to_string();
                                 if !is_safe_device_id(&device_id) {
-                                    let _ = send_ws_event(
+                                    if send_ws_event(
                                         &mut socket,
                                         &WsServerEvent::Error {
                                             message: "Invalid device_id.".to_string(),
                                         },
                                     )
-                                    .await;
+                                    .await
+                                    .is_err()
+                                    {
+                                        break;
+                                    }
                                     continue;
                                 }
                                 let device_label = sanitize_ws_label(&device_label);
@@ -1343,13 +1610,17 @@ async fn handle_ws(state: Arc<AppState>, mut auth: AuthUser, mut socket: WebSock
                                 .await;
                                 if !matches!(upsert_res, Ok(Ok(()))) {
                                     warn!(user_id = %uid, "Failed persisting DeviceHello");
-                                    let _ = send_ws_event(
+                                    if send_ws_event(
                                         &mut socket,
                                         &WsServerEvent::Error {
                                             message: "Failed to register device.".to_string(),
                                         },
                                     )
-                                    .await;
+                                    .await
+                                    .is_err()
+                                    {
+                                        break;
+                                    }
                                     continue;
                                 }
                                 let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
@@ -1397,25 +1668,49 @@ async fn handle_ws(state: Arc<AppState>, mut auth: AuthUser, mut socket: WebSock
                                             .send_to_user(&uid, WsServerEvent::DevicesUpdated { devices });
                                     }
                                     _ => {
-                                        let _ = send_ws_event(
+                                        warn!(user_id = %uid, "Failed loading sync snapshot over WS");
+                                        if send_ws_event(
                                             &mut socket,
                                             &WsServerEvent::Error {
                                                 message: "Failed to load sync snapshot.".to_string(),
                                             },
                                         )
-                                        .await;
+                                        .await
+                                        .is_err()
+                                        {
+                                            break;
+                                        }
                                     }
                                 }
                             }
                             Ok(WsClientEvent::SyncWorkspace { patch }) => {
+                                if !sync_workspace_throttle.allow(Instant::now()) {
+                                    if send_ws_event(
+                                        &mut socket,
+                                        &WsServerEvent::Error {
+                                            message: "Sync rate limit exceeded; retry shortly."
+                                                .to_string(),
+                                        },
+                                    )
+                                    .await
+                                    .is_err()
+                                    {
+                                        break;
+                                    }
+                                    continue;
+                                }
                                 if !is_safe_device_id(patch.device_id.trim()) {
-                                    let _ = send_ws_event(
+                                    if send_ws_event(
                                         &mut socket,
                                         &WsServerEvent::Error {
                                             message: "Invalid device_id.".to_string(),
                                         },
                                     )
-                                    .await;
+                                    .await
+                                    .is_err()
+                                    {
+                                        break;
+                                    }
                                     continue;
                                 }
                                 let db = state.db.clone();
@@ -1459,13 +1754,17 @@ async fn handle_ws(state: Arc<AppState>, mut auth: AuthUser, mut socket: WebSock
                                     }
                                     _ => {
                                         warn!(user_id = %uid, "Failed updating workspace state over WS");
-                                        let _ = send_ws_event(
+                                        if send_ws_event(
                                             &mut socket,
                                             &WsServerEvent::Error {
                                                 message: "Failed to sync workspace state.".to_string(),
                                             },
                                         )
-                                        .await;
+                                        .await
+                                        .is_err()
+                                        {
+                                            break;
+                                        }
                                     }
                                 }
                             }
@@ -1475,19 +1774,38 @@ async fn handle_ws(state: Arc<AppState>, mut auth: AuthUser, mut socket: WebSock
                                 device_id,
                                 device_label,
                             }) => {
+                                if !draft_throttle.allow(Instant::now()) {
+                                    if send_ws_event(
+                                        &mut socket,
+                                        &WsServerEvent::Error {
+                                            message: "Draft sync rate limit exceeded; retry shortly."
+                                                .to_string(),
+                                        },
+                                    )
+                                    .await
+                                    .is_err()
+                                    {
+                                        break;
+                                    }
+                                    continue;
+                                }
                                 let scope = scope.trim().to_string();
                                 let device_id = device_id.trim().to_string();
                                 if !is_valid_draft_scope(&scope)
                                     || !is_safe_device_id(&device_id)
                                     || payload_json.chars().count() > MAX_DRAFT_JSON_CHARS
                                 {
-                                    let _ = send_ws_event(
+                                    if send_ws_event(
                                         &mut socket,
                                         &WsServerEvent::Error {
                                             message: "Invalid draft sync payload.".to_string(),
                                         },
                                     )
-                                    .await;
+                                    .await
+                                    .is_err()
+                                    {
+                                        break;
+                                    }
                                     continue;
                                 }
                                 let device_label = sanitize_ws_label(&device_label);
@@ -1513,13 +1831,17 @@ async fn handle_ws(state: Arc<AppState>, mut auth: AuthUser, mut socket: WebSock
                                         }
                                         _ => {
                                             warn!(user_id = %uid, "Failed clearing draft over WS");
-                                            let _ = send_ws_event(
+                                            if send_ws_event(
                                                 &mut socket,
                                                 &WsServerEvent::Error {
                                                     message: "Failed to clear draft.".to_string(),
                                                 },
                                             )
-                                            .await;
+                                            .await
+                                            .is_err()
+                                            {
+                                                break;
+                                            }
                                         }
                                     }
                                 } else {
@@ -1543,13 +1865,17 @@ async fn handle_ws(state: Arc<AppState>, mut auth: AuthUser, mut socket: WebSock
                                         }
                                         _ => {
                                             warn!(user_id = %uid, "Failed syncing draft over WS");
-                                            let _ = send_ws_event(
+                                            if send_ws_event(
                                                 &mut socket,
                                                 &WsServerEvent::Error {
                                                     message: "Failed to sync draft.".to_string(),
                                                 },
                                             )
-                                            .await;
+                                            .await
+                                            .is_err()
+                                            {
+                                                break;
+                                            }
                                         }
                                     }
                                 }
@@ -1559,16 +1885,35 @@ async fn handle_ws(state: Arc<AppState>, mut auth: AuthUser, mut socket: WebSock
                                 device_id,
                                 device_label,
                             }) => {
+                                if !clear_draft_throttle.allow(Instant::now()) {
+                                    if send_ws_event(
+                                        &mut socket,
+                                        &WsServerEvent::Error {
+                                            message: "Draft sync rate limit exceeded; retry shortly."
+                                                .to_string(),
+                                        },
+                                    )
+                                    .await
+                                    .is_err()
+                                    {
+                                        break;
+                                    }
+                                    continue;
+                                }
                                 let scope = scope.trim().to_string();
                                 let device_id = device_id.trim().to_string();
                                 if !is_valid_draft_scope(&scope) || !is_safe_device_id(&device_id) {
-                                    let _ = send_ws_event(
+                                    if send_ws_event(
                                         &mut socket,
                                         &WsServerEvent::Error {
                                             message: "Invalid clear draft payload.".to_string(),
                                         },
                                     )
-                                    .await;
+                                    .await
+                                    .is_err()
+                                    {
+                                        break;
+                                    }
                                     continue;
                                 }
                                 let device_label = sanitize_ws_label(&device_label);
@@ -1593,39 +1938,56 @@ async fn handle_ws(state: Arc<AppState>, mut auth: AuthUser, mut socket: WebSock
                                     }
                                     _ => {
                                         warn!(user_id = %uid, "Failed clearing draft over WS");
-                                        let _ = send_ws_event(
+                                        if send_ws_event(
                                             &mut socket,
                                             &WsServerEvent::Error {
                                                 message: "Failed to clear draft.".to_string(),
                                             },
                                         )
-                                        .await;
+                                        .await
+                                        .is_err()
+                                        {
+                                            break;
+                                        }
                                     }
                                 }
                             }
                             Err(_) => {
-                                let _ = send_ws_event(
+                                if send_ws_event(
                                     &mut socket,
                                     &WsServerEvent::Error {
                                         message: "Invalid WebSocket event payload.".to_string(),
                                     },
-                                ).await;
+                                )
+                                .await
+                                .is_err()
+                                {
+                                    break;
+                                }
                             }
                         }
                     }
                     Some(Ok(Message::Ping(payload))) => {
-                        if socket.send(Message::Pong(payload)).await.is_err() {
+                        if send_ws_message(&mut socket, Message::Pong(payload), WS_SEND_TIMEOUT)
+                            .await
+                            .is_err()
+                        {
                             break;
                         }
                     }
                     Some(Ok(Message::Pong(_))) => {}
                     Some(Ok(Message::Binary(_))) => {
-                        let _ = send_ws_event(
+                        if send_ws_event(
                             &mut socket,
                             &WsServerEvent::Error {
                                 message: "Binary WebSocket frames are not supported.".to_string(),
                             },
-                        ).await;
+                        )
+                        .await
+                        .is_err()
+                        {
+                            break;
+                        }
                     }
                     Some(Ok(Message::Close(_))) | None => break,
                     Some(Err(err)) => {
@@ -1647,12 +2009,7 @@ async fn handle_ws(state: Arc<AppState>, mut auth: AuthUser, mut socket: WebSock
                             user_id = %auth.session.user.id,
                             "WebSocket global broadcast consumer lagged; closing for resync"
                         );
-                        let _ = socket
-                            .send(Message::Close(Some(CloseFrame {
-                                code: WS_CLOSE_RESYNC_CODE,
-                                reason: Utf8Bytes::from_static("resync"),
-                            })))
-                            .await;
+                        send_ws_close(&mut socket, WS_CLOSE_RESYNC_CODE, "resync").await;
                         break;
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
@@ -1671,12 +2028,7 @@ async fn handle_ws(state: Arc<AppState>, mut auth: AuthUser, mut socket: WebSock
                             user_id = %auth.session.user.id,
                             "WebSocket user event consumer lagged; closing for resync"
                         );
-                        let _ = socket
-                            .send(Message::Close(Some(CloseFrame {
-                                code: WS_CLOSE_RESYNC_CODE,
-                                reason: Utf8Bytes::from_static("resync"),
-                            })))
-                            .await;
+                        send_ws_close(&mut socket, WS_CLOSE_RESYNC_CODE, "resync").await;
                         break;
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
@@ -1684,32 +2036,30 @@ async fn handle_ws(state: Arc<AppState>, mut auth: AuthUser, mut socket: WebSock
             }
             revoked = close_rx.changed() => {
                 if revoked.is_err() || *close_rx.borrow() {
-                    let _ = socket
-                        .send(Message::Close(Some(CloseFrame {
-                            code: WS_CLOSE_SESSION_REVOKED_CODE,
-                            reason: Utf8Bytes::from_static("session_revoked"),
-                        })))
-                        .await;
+                    send_ws_close(&mut socket, WS_CLOSE_SESSION_REVOKED_CODE, "session_revoked").await;
                     break;
                 }
             }
             restarting = shutdown_rx.changed() => {
                 if restarting.is_ok() && *shutdown_rx.borrow() {
-                    let _ = socket
-                        .send(Message::Close(Some(CloseFrame {
-                            code: WS_CLOSE_SERVICE_RESTART_CODE,
-                            reason: Utf8Bytes::from_static("service_restart"),
-                        })))
-                        .await;
+                    send_ws_close(&mut socket, WS_CLOSE_SERVICE_RESTART_CODE, "service_restart").await;
                     break;
                 }
             }
             _ = keepalive.tick() => {
+                if last_inbound.elapsed() >= WS_LIVENESS_TIMEOUT {
+                    tracing::debug!(
+                        user_id = %uid,
+                        "Closing stale WebSocket after missing keepalive liveness deadline"
+                    );
+                    send_ws_close(&mut socket, WS_CLOSE_RESYNC_CODE, "keepalive_timeout").await;
+                    break;
+                }
                 let db = state.db.clone();
                 let token_hash = auth.session.token_hash.clone();
                 let uid_check = uid.clone();
                 let session_is_admin =
-                    tokio::task::spawn_blocking(move || -> ApiResult<Option<bool>> {
+                    match tokio::task::spawn_blocking(move || -> ApiResult<Option<bool>> {
                         let Some(session) = db.get_session(&token_hash)? else {
                             return Ok(None);
                         };
@@ -1720,16 +2070,27 @@ async fn handle_ws(state: Arc<AppState>, mut auth: AuthUser, mut socket: WebSock
                         Ok(Some(session.user.is_admin))
                     })
                     .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .flatten();
+                    {
+                        Ok(Ok(status)) => status,
+                        Ok(Err(err)) => {
+                            warn!(
+                                error = %err,
+                                user_id = %uid,
+                                "Failed checking WebSocket session during keepalive"
+                            );
+                            None
+                        }
+                        Err(err) => {
+                            warn!(
+                                error = %err,
+                                user_id = %uid,
+                                "Blocking task failed checking WebSocket session during keepalive"
+                            );
+                            None
+                        }
+                    };
                 let Some(is_admin) = session_is_admin else {
-                    let _ = socket
-                        .send(Message::Close(Some(CloseFrame {
-                            code: WS_CLOSE_SESSION_REVOKED_CODE,
-                            reason: Utf8Bytes::from_static("session_revoked"),
-                        })))
-                        .await;
+                    send_ws_close(&mut socket, WS_CLOSE_SESSION_REVOKED_CODE, "session_revoked").await;
                     break;
                 };
                 if is_admin != auth.session.user.is_admin {
@@ -1739,15 +2100,13 @@ async fn handle_ws(state: Arc<AppState>, mut auth: AuthUser, mut socket: WebSock
                 if let Err(ApiError::Unauthorized(_) | ApiError::Forbidden(_)) =
                     crate::jellyfin::revalidate_session(&state, &mut auth, false).await
                 {
-                    let _ = socket
-                        .send(Message::Close(Some(CloseFrame {
-                            code: WS_CLOSE_SESSION_REVOKED_CODE,
-                            reason: Utf8Bytes::from_static("session_revoked"),
-                        })))
-                        .await;
+                    send_ws_close(&mut socket, WS_CLOSE_SESSION_REVOKED_CODE, "session_revoked").await;
                     break;
                 }
-                if socket.send(Message::Ping(Bytes::new())).await.is_err() {
+                if send_ws_message(&mut socket, Message::Ping(Bytes::new()), WS_SEND_TIMEOUT)
+                    .await
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -1755,12 +2114,123 @@ async fn handle_ws(state: Arc<AppState>, mut auth: AuthUser, mut socket: WebSock
     }
 }
 
+async fn send_ws_message(
+    socket: &mut WebSocket,
+    msg: Message,
+    timeout: Duration,
+) -> Result<(), ()> {
+    match tokio::time::timeout(timeout, socket.send(msg)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(err)) => {
+            debug!(error = %err, "WebSocket send failed");
+            Err(())
+        }
+        Err(_) => {
+            debug!(timeout_secs = timeout.as_secs(), "WebSocket send timed out");
+            Err(())
+        }
+    }
+}
+
 async fn send_ws_event(socket: &mut WebSocket, event: &WsServerEvent) -> Result<(), ()> {
     let Ok(payload) = serde_json::to_string(event) else {
+        debug!("Failed to serialize outbound WebSocket event");
         return Err(());
     };
-    socket
-        .send(Message::Text(payload.into()))
-        .await
-        .map_err(|_| ())
+    send_ws_message(socket, Message::Text(payload.into()), WS_SEND_TIMEOUT).await
+}
+
+async fn send_ws_close(socket: &mut WebSocket, code: u16, reason: &'static str) {
+    let frame = Message::Close(Some(CloseFrame {
+        code,
+        reason: Utf8Bytes::from_static(reason),
+    }));
+    let _ = send_ws_message(socket, frame, WS_CLOSE_SEND_TIMEOUT).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connection_slots_enforce_per_user_and_global_caps_and_release_on_drop() {
+        let hub = ChatHub::with_connection_limits(2, 3);
+
+        let alice_1 = hub
+            .try_acquire_connection_slot("alice")
+            .expect("first slot for alice should succeed");
+        let alice_2 = hub
+            .try_acquire_connection_slot("alice")
+            .expect("second slot for alice should succeed");
+        assert_eq!(
+            hub.try_acquire_connection_slot("alice").unwrap_err(),
+            WsLimitError::PerUser
+        );
+
+        let bob_1 = hub
+            .try_acquire_connection_slot("bob")
+            .expect("other user should be isolated from alice per-user cap");
+        assert_eq!(
+            hub.try_acquire_connection_slot("bob").unwrap_err(),
+            WsLimitError::Global
+        );
+        assert_eq!(
+            hub.try_acquire_connection_slot("carol").unwrap_err(),
+            WsLimitError::Global
+        );
+
+        drop(alice_1);
+        let alice_3 = hub
+            .try_acquire_connection_slot("alice")
+            .expect("dropping permit should release alice slot");
+        assert_eq!(
+            hub.try_acquire_connection_slot("carol").unwrap_err(),
+            WsLimitError::Global
+        );
+
+        drop(alice_2);
+        drop(alice_3);
+        {
+            let slots = hub.conn_slots.lock().expect("slots mutex not poisoned");
+            assert!(!slots.per_user.contains_key("alice"));
+            assert_eq!(slots.per_user.get("bob"), Some(&1));
+            assert_eq!(slots.total, 1);
+        }
+
+        drop(bob_1);
+        {
+            let slots = hub.conn_slots.lock().expect("slots mutex not poisoned");
+            assert!(slots.per_user.is_empty());
+            assert_eq!(slots.total, 0);
+        }
+
+        let _carol_1 = hub
+            .try_acquire_connection_slot("carol")
+            .expect("slots should be reusable once all permits drop");
+    }
+
+    #[test]
+    fn ws_event_throttle_enforces_sliding_window_and_recovers_after_expiry() {
+        let window = Duration::from_secs(5);
+        let mut throttle = WsEventThrottle::new(3, window);
+        let start = Instant::now();
+
+        assert!(throttle.allow(start));
+        assert!(throttle.allow(start + Duration::from_secs(1)));
+        assert!(throttle.allow(start + Duration::from_secs(2)));
+        assert!(!throttle.allow(start + Duration::from_secs(2)));
+        assert!(!throttle.allow(start + Duration::from_secs(4)));
+
+        assert!(throttle.allow(start + Duration::from_secs(5)));
+        assert!(!throttle.allow(start + Duration::from_secs(5)));
+
+        let after_reset = start + Duration::from_secs(10);
+        assert!(throttle.allow(after_reset));
+        assert!(throttle.allow(after_reset));
+        assert!(throttle.allow(after_reset));
+        assert!(!throttle.allow(after_reset));
+
+        let mut zero_throttle = WsEventThrottle::new(0, window);
+        assert!(!zero_throttle.allow(start));
+    }
 }

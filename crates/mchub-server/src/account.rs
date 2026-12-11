@@ -154,13 +154,12 @@ async fn delete_account_data(
     let user_id = auth.session.user.id.clone();
     let db = state.db.clone();
     let user_id_for_db = user_id.clone();
-    let removed_sessions =
-        tokio::task::spawn_blocking(move || db.delete_user_mchub_data(&user_id_for_db))
-            .await
-            .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
+    let deleted = tokio::task::spawn_blocking(move || db.delete_user_mchub_data(&user_id_for_db))
+        .await
+        .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
 
     // Invalidate caches and close every WebSocket for this user immediately (code 4001).
-    for row in &removed_sessions {
+    for row in &deleted.sessions {
         state.session_validation_cache.invalidate(&row.token_hash);
         state.session_last_seen_throttle.invalidate(&row.token_hash);
         state.chat.disconnect_session(&user_id, &row.token_hash);
@@ -168,12 +167,23 @@ async fn delete_account_data(
     state.chat.disconnect_user_sessions(&user_id);
     state.media_home_cache.invalidate_user(&user_id);
 
-    // Notify Jellyfin best-effort to release McHub's device tokens (Jellyfin account itself is untouched).
-    for row in removed_sessions {
-        if let Ok(jf_token) = state.crypto.decrypt_str(&row.jf_token_enc) {
-            crate::jellyfin::notify_logout(&state, &jf_token, &row.jf_device_id).await;
-        }
+    if deleted.anonymized_chat_count
+        + deleted.anonymized_comment_count
+        + deleted.anonymized_issue_count
+        > 0
+    {
+        state
+            .chat
+            .broadcast(mchub_models::WsServerEvent::UserContentAnonymized {
+                user_id,
+                former_member: deleted.former_member,
+                removed_body: crate::db::MESSAGE_REMOVED_BODY.to_string(),
+                resolved_issue_ids: deleted.resolved_issue_ids,
+            });
     }
+
+    // Notify Jellyfin best-effort to release McHub's device tokens (Jellyfin account itself is untouched).
+    crate::jellyfin::notify_logout_sessions(&state, deleted.sessions).await;
 
     let secure_attr = if auth::request_is_secure_for_peer(&state.config, &headers, peer) {
         "; Secure"

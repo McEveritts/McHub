@@ -305,11 +305,12 @@ pub fn format_alert(event: &AlertEvent, public_url: &str) -> FormattedAlert {
     }
 }
 
-/// Durably enqueues an `AlertEvent` into `alert_outbox`, creating one independent row per
-/// configured channel and deduplicating identical pending events by `dedupe_key`.
-/// Returns the created `(outbox_id, channel)` pairs.
-pub async fn enqueue_event(
-    state: &Arc<AppState>,
+/// Synchronously formats and enqueues an `AlertEvent` into `alert_outbox`, creating one
+/// independent row per configured channel (deduplicated by `dedupe_key`). Call inside an
+/// existing `spawn_blocking` closure right after claiming a one-shot alert so client request
+/// cancellation between `.await` points cannot consume the claim without queueing the row.
+pub fn enqueue_event_sync(
+    state: &AppState,
     event: &AlertEvent,
 ) -> ApiResult<Vec<(String, String)>> {
     let channels = state.config.configured_alert_channels();
@@ -321,24 +322,38 @@ pub async fn enqueue_event(
         alert: StoredAlert::from(&formatted),
     };
     let payload_json = serde_json::to_string(&payload)?;
-    let event_kind = event.kind_str().to_string();
+    let event_kind = event.kind_str();
     let dedupe_base = event.dedupe_base();
-    let db = state.db.clone();
 
-    tokio::task::spawn_blocking(move || -> ApiResult<Vec<(String, String)>> {
-        let mut created = Vec::with_capacity(channels.len());
-        for ch in channels {
-            let dedupe_key = format!("{dedupe_base}:{ch}");
-            if let Some(id) =
-                db.enqueue_alert_outbox(&event_kind, &ch, &payload_json, &dedupe_key)?
-            {
-                created.push((id, ch));
-            }
+    let mut created = Vec::with_capacity(channels.len());
+    for ch in channels {
+        let dedupe_key = format!("{dedupe_base}:{ch}");
+        if let Some(id) =
+            state
+                .db
+                .enqueue_alert_outbox(event_kind, &ch, &payload_json, &dedupe_key)?
+        {
+            created.push((id, ch));
         }
-        Ok(created)
-    })
-    .await
-    .map_err(|e| crate::error::ApiError::Internal(format!("Outbox enqueue task failed: {e}")))?
+    }
+    Ok(created)
+}
+
+/// Durably enqueues an `AlertEvent` into `alert_outbox`, creating one independent row per
+/// configured channel and deduplicating identical pending events by `dedupe_key`.
+/// Returns the created `(outbox_id, channel)` pairs.
+pub async fn enqueue_event(
+    state: &Arc<AppState>,
+    event: &AlertEvent,
+) -> ApiResult<Vec<(String, String)>> {
+    if state.config.configured_alert_channels().is_empty() {
+        return Ok(Vec::new());
+    }
+    let state = Arc::clone(state);
+    let event = event.clone();
+    tokio::task::spawn_blocking(move || enqueue_event_sync(&state, &event))
+        .await
+        .map_err(|e| crate::error::ApiError::Internal(format!("Outbox enqueue task failed: {e}")))?
 }
 
 /// Durably enqueues an alert into `alert_outbox` and kicks the background delivery worker
@@ -355,13 +370,18 @@ pub async fn enqueue_and_dispatch(state: Arc<AppState>, event: AlertEvent) {
     }
 }
 
-/// Spawns an immediate non-blocking worker tick for newly queued outbox alerts.
+/// Signals the outbox worker of newly queued alerts and spawns a drain task only when no
+/// worker currently holds `outbox_worker_lock`, avoiding stacked waiter tasks under bursts.
 pub fn kick_outbox_worker(state: Arc<AppState>) {
     if state.config.configured_alert_channels().is_empty() {
         return;
     }
+    state.outbox_notify.notify_one();
+    let Ok(guard) = state.outbox_worker_lock.clone().try_lock_owned() else {
+        return;
+    };
     tokio::spawn(async move {
-        let report = process_alert_outbox(&state).await;
+        let report = drain_alert_outbox_with_guard(&state, guard).await;
         if report.failed > 0 || report.retried > 0 {
             warn!(
                 attempted = report.attempted,
@@ -379,15 +399,15 @@ pub fn kick_outbox_worker(state: Arc<AppState>) {
     });
 }
 
-/// Queues a test alert for every configured channel through `alert_outbox`, immediately attempts
-/// delivery through the outbox worker, and returns the resulting per-channel status.
+/// Directly delivers a test alert to every configured channel without waiting behind
+/// `outbox_worker_lock` or draining unrelated pending outbox rows, persists each test row's
+/// status in `alert_outbox` for history, and returns the resulting per-channel summary.
 pub async fn enqueue_and_deliver_test(
     state: &Arc<AppState>,
     actor_name: String,
 ) -> ApiResult<AlertTestResponse> {
-    let event = AlertEvent::TestAlert { actor_name };
-    let created = enqueue_event(state, &event).await?;
-    if created.is_empty() {
+    let channels = state.config.configured_alert_channels();
+    if channels.is_empty() {
         return Ok(AlertTestResponse {
             attempted: 0,
             succeeded: 0,
@@ -399,74 +419,143 @@ pub async fn enqueue_and_deliver_test(
         });
     }
 
-    let ids: Vec<String> = created.iter().map(|(id, _)| id.clone()).collect();
-    let channels: Vec<String> = created.iter().map(|(_, ch)| ch.clone()).collect();
+    let event = AlertEvent::TestAlert { actor_name };
+    let formatted = format_alert(&event, &state.config.public_url);
+    let stored_alert = StoredAlert::from(&formatted);
+    let payload = OutboxPayload::Formatted {
+        alert: stored_alert.clone(),
+    };
+    let payload_json = serde_json::to_string(&payload)?;
+    let event_kind = event.kind_str().to_string();
+    let dedupe_base = event.dedupe_base();
 
-    {
-        let _guard = state.outbox_worker_lock.lock().await;
-        let db = state.db.clone();
-        let ids_c = ids.clone();
-        let rows = tokio::task::spawn_blocking(move || db.get_alert_outbox_rows_by_ids(&ids_c))
-            .await
-            .map_err(|e| {
-                crate::error::ApiError::Internal(format!("Outbox fetch task failed: {e}"))
-            })??;
-        let _ = deliver_rows_bounded(state, rows).await;
-    }
+    type TestDeliveryOutcome = (String, Result<(), (String, Option<i64>)>);
+    let outcomes: Vec<TestDeliveryOutcome> = stream::iter(channels)
+        .map(|channel| {
+            let state = Arc::clone(state);
+            let alert = stored_alert.clone();
+            async move {
+                let result = send_to_channel(&state, &channel, &alert)
+                    .await
+                    .map_err(|err| {
+                        (
+                            sanitize_error(&state.config, &err.message),
+                            err.retry_after_secs,
+                        )
+                    });
+                (channel, result)
+            }
+        })
+        .buffered(OUTBOX_MAX_CONCURRENCY)
+        .collect()
+        .await;
 
     let db = state.db.clone();
-    let ids_c = ids.clone();
-    let final_rows = tokio::task::spawn_blocking(move || db.get_alert_outbox_rows_by_ids(&ids_c))
-        .await
-        .map_err(|e| {
-            crate::error::ApiError::Internal(format!("Outbox status task failed: {e}"))
-        })??;
+    tokio::task::spawn_blocking(move || -> ApiResult<AlertTestResponse> {
+        let mut recorded_channels = Vec::with_capacity(outcomes.len());
+        let mut outbox_ids = Vec::with_capacity(outcomes.len());
+        let mut succeeded = 0usize;
+        let mut pending = 0usize;
+        let mut errors = Vec::new();
 
-    let mut succeeded = 0usize;
-    let mut pending = 0usize;
-    let mut errors = Vec::new();
-    for row in &final_rows {
-        match row.status.as_str() {
-            "delivered" => succeeded += 1,
-            "pending" => {
-                pending += 1;
-                if let Some(ref err) = row.last_error {
-                    errors.push(format!("{}: {err}", row.channel));
+        for (channel, outcome) in outcomes {
+            let dedupe_key = format!("{dedupe_base}:{channel}");
+            let failure = outcome
+                .as_ref()
+                .err()
+                .map(|(sanitized, retry_after)| (sanitized.as_str(), *retry_after));
+            let Some((id, still_pending)) = db.insert_alert_outbox_with_outcome(
+                &event_kind,
+                &channel,
+                &payload_json,
+                &dedupe_key,
+                failure,
+                MAX_OUTBOX_ATTEMPTS,
+                backoff_delay_secs,
+            )?
+            else {
+                continue;
+            };
+            match outcome {
+                Ok(()) => succeeded += 1,
+                Err((sanitized, _)) => {
+                    if still_pending {
+                        pending += 1;
+                    }
+                    errors.push(format!("{channel}: {sanitized}"));
                 }
             }
-            _ => {
-                if let Some(ref err) = row.last_error {
-                    errors.push(format!("{}: {err}", row.channel));
-                }
-            }
+            recorded_channels.push(channel);
+            outbox_ids.push(id);
         }
-    }
 
-    Ok(AlertTestResponse {
-        attempted: created.len(),
-        succeeded,
-        channels,
-        errors,
-        queued: created.len(),
-        pending,
-        outbox_ids: ids,
+        let count = recorded_channels.len();
+        Ok(AlertTestResponse {
+            attempted: count,
+            succeeded,
+            channels: recorded_channels,
+            errors,
+            queued: count,
+            pending,
+            outbox_ids,
+        })
     })
+    .await
+    .map_err(|e| crate::error::ApiError::Internal(format!("Outbox test record task failed: {e}")))?
 }
 
-/// Runs ONE worker tick over due `alert_outbox` rows (expanding any migrated legacy rows first),
-/// delivering independent channels with bounded concurrency and per-request timeouts.
+/// Drains due `alert_outbox` rows (expanding any migrated legacy rows first), delivering
+/// independent channels with bounded concurrency and per-request timeouts. Returns immediately
+/// after signaling `outbox_notify` when another worker already holds `outbox_worker_lock`.
 pub async fn process_alert_outbox(state: &Arc<AppState>) -> OutboxTickReport {
+    if state.config.configured_alert_channels().is_empty() {
+        return OutboxTickReport::default();
+    }
+
+    state.outbox_notify.notify_one();
+    let Ok(guard) = state.outbox_worker_lock.clone().try_lock_owned() else {
+        return OutboxTickReport::default();
+    };
+
+    drain_alert_outbox_with_guard(state, guard).await
+}
+
+async fn drain_alert_outbox_with_guard(
+    state: &Arc<AppState>,
+    mut guard: tokio::sync::OwnedMutexGuard<()>,
+) -> OutboxTickReport {
+    let mut total = OutboxTickReport::default();
+    loop {
+        let _ = futures::FutureExt::now_or_never(state.outbox_notify.notified());
+        let pass = process_alert_outbox_once(state).await;
+        total.attempted += pass.attempted;
+        total.delivered += pass.delivered;
+        total.retried += pass.retried;
+        total.failed += pass.failed;
+
+        drop(guard);
+
+        let notified = futures::FutureExt::now_or_never(state.outbox_notify.notified()).is_some();
+        if !notified {
+            break;
+        }
+        match state.outbox_worker_lock.clone().try_lock_owned() {
+            Ok(next_guard) => guard = next_guard,
+            Err(_) => break,
+        }
+    }
+    total
+}
+
+async fn process_alert_outbox_once(state: &Arc<AppState>) -> OutboxTickReport {
     let configured = state.config.configured_alert_channels();
     if configured.is_empty() {
         return OutboxTickReport::default();
     }
 
-    let _guard = state.outbox_worker_lock.lock().await;
-
     let db = state.db.clone();
-    let configured_c = configured.clone();
     if let Err(err) = tokio::task::spawn_blocking(move || {
-        db.expand_migrated_outbox_rows(&configured_c, OUTBOX_BATCH_LIMIT)
+        db.expand_migrated_outbox_rows(&configured, OUTBOX_BATCH_LIMIT)
     })
     .await
     .map_err(|e| format!("task join failed: {e}"))
@@ -742,24 +831,60 @@ async fn send_discord(
     post_json_checked(http.post(webhook_url).json(&payload)).await
 }
 
+fn sanitize_ntfy_header(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        if matches!(ch, '\r' | '\n' | '\t' | ' ') {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else if !ch.is_control() {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn validate_ntfy_header_token<'a>(raw: &'a str, field: &str) -> Result<&'a str, DeliveryError> {
+    if raw.is_empty() || !raw.bytes().all(|b| (0x21..=0x7E).contains(&b)) {
+        return Err(DeliveryError {
+            message: format!("ntfy {field} contains invalid whitespace or control characters"),
+            retry_after_secs: None,
+        });
+    }
+    Ok(raw)
+}
+
 async fn send_ntfy(
     http: &reqwest::Client,
     url: &str,
     token: Option<&str>,
     alert: &StoredAlert,
 ) -> Result<(), DeliveryError> {
-    let clean_title = alert.title.replace(['\r', '\n'], " ");
+    let clean_title = sanitize_ntfy_header(&alert.title);
+    let clean_priority = sanitize_ntfy_header(&alert.ntfy_priority);
+    let clean_tags = sanitize_ntfy_header(&alert.ntfy_tags);
     let mut req = http
         .post(url)
         .header("Title", truncate(&clean_title, 200))
-        .header("Priority", alert.ntfy_priority.as_str())
-        .header("Tags", alert.ntfy_tags.as_str())
+        .header("Priority", clean_priority)
+        .header("Tags", clean_tags)
         .body(alert.body.clone());
     if let Some(ref link) = alert.link_url {
-        req = req.header("Click", link.replace(['\r', '\n'], ""));
+        if !link.is_empty() {
+            let valid_link = validate_ntfy_header_token(link, "Click URL")?;
+            req = req.header("Click", valid_link);
+        }
     }
     if let Some(tok) = token {
-        req = req.bearer_auth(tok);
+        let valid_tok = validate_ntfy_header_token(tok, "bearer token")?;
+        req = req.bearer_auth(valid_tok);
     }
     post_json_checked(req).await
 }
@@ -1074,5 +1199,29 @@ mod tests {
         );
         assert!(!clean.contains("TG_SECRET"), "leaked tg: {clean}");
         assert!(!clean.contains("https://"), "leaked url: {clean}");
+    }
+
+    #[test]
+    fn sanitizes_ntfy_header_control_characters() {
+        assert_eq!(
+            sanitize_ntfy_header("  Outage\r\nX-Injected:\tvalue  "),
+            "Outage X-Injected: value"
+        );
+        assert_eq!(
+            sanitize_ntfy_header("alert\x00\x07\x0b\x1b[31m-ok\x7f"),
+            "alert[31m-ok"
+        );
+        assert_eq!(sanitize_ntfy_header("a \x00 \t\n b \x7f "), "a b");
+        assert_eq!(sanitize_ntfy_header("\r\n\t\x00\x1f\x7f   "), "");
+        assert_eq!(
+            sanitize_ntfy_header("https://hub.example.com/issues?id=42"),
+            "https://hub.example.com/issues?id=42"
+        );
+        assert_eq!(sanitize_ntfy_header("hello\u{0085}world"), "helloworld");
+        assert!(validate_ntfy_header_token("tk_valid-123.abc", "bearer token").is_ok());
+        assert!(validate_ntfy_header_token("", "bearer token").is_err());
+        assert!(validate_ntfy_header_token("\r\n\t", "bearer token").is_err());
+        assert!(validate_ntfy_header_token("bad\ntoken", "bearer token").is_err());
+        assert!(validate_ntfy_header_token("https://hub.example.com/a b", "Click URL").is_err());
     }
 }

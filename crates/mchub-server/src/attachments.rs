@@ -108,7 +108,26 @@ pub fn read_issue_screenshot(config: &Config, stored_name: &str) -> ApiResult<Ve
         return Ok(render_demo_tv_error_png());
     }
     let path = safe_stored_path(config, stored_name)?;
-    fs::read(&path).map_err(|e| {
+    let canonical_dir = fs::canonicalize(config.issue_uploads_dir()).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            ApiError::NotFound("Screenshot file no longer exists".into())
+        } else {
+            ApiError::Internal(format!("Failed to resolve screenshot directory: {e}"))
+        }
+    })?;
+    let canonical_file = fs::canonicalize(&path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            ApiError::NotFound("Screenshot file no longer exists".into())
+        } else {
+            ApiError::Internal(format!("Failed to resolve screenshot file: {e}"))
+        }
+    })?;
+    if canonical_file.parent() != Some(canonical_dir.as_path()) || !canonical_file.is_file() {
+        return Err(ApiError::NotFound(
+            "Screenshot file no longer exists".into(),
+        ));
+    }
+    fs::read(&canonical_file).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             ApiError::NotFound("Screenshot file no longer exists".into())
         } else {
@@ -231,6 +250,82 @@ fn sanitize_png(raw: &[u8]) -> ApiResult<SanitizedScreenshot> {
     })
 }
 
+fn extract_jpeg_exif_orientation(app1_payload: &[u8]) -> Option<u16> {
+    const MAX_IFD0_ENTRIES: usize = 256;
+    let tiff = app1_payload.strip_prefix(b"Exif\0\0")?;
+    if tiff.len() < 8 {
+        return None;
+    }
+    let little_endian = match &tiff[0..2] {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
+    };
+    let read_u16 = |offset: usize| -> Option<u16> {
+        let end = offset.checked_add(2)?;
+        let slice = tiff.get(offset..end)?;
+        let bytes = [slice[0], slice[1]];
+        Some(if little_endian {
+            u16::from_le_bytes(bytes)
+        } else {
+            u16::from_be_bytes(bytes)
+        })
+    };
+    let read_u32 = |offset: usize| -> Option<u32> {
+        let end = offset.checked_add(4)?;
+        let slice = tiff.get(offset..end)?;
+        let bytes = [slice[0], slice[1], slice[2], slice[3]];
+        Some(if little_endian {
+            u32::from_le_bytes(bytes)
+        } else {
+            u32::from_be_bytes(bytes)
+        })
+    };
+    if read_u16(2)? != 0x002A {
+        return None;
+    }
+    let ifd0_offset = usize::try_from(read_u32(4)?).ok()?;
+    if ifd0_offset < 8 {
+        return None;
+    }
+    let entry_count = (read_u16(ifd0_offset)? as usize).min(MAX_IFD0_ENTRIES);
+    let entries_start = ifd0_offset.checked_add(2)?;
+    for idx in 0..entry_count {
+        let entry_offset = entries_start.checked_add(idx.checked_mul(12)?)?;
+        let entry_end = entry_offset.checked_add(12)?;
+        tiff.get(entry_offset..entry_end)?;
+        if read_u16(entry_offset)? != 0x0112 {
+            continue;
+        }
+        let field_type = read_u16(entry_offset.checked_add(2)?)?;
+        let count = read_u32(entry_offset.checked_add(4)?)?;
+        if field_type == 3 && count == 1 {
+            let value = read_u16(entry_offset.checked_add(8)?)?;
+            if (1..=8).contains(&value) {
+                return Some(value);
+            }
+        }
+    }
+    None
+}
+
+fn build_minimal_exif_orientation_app1(orientation: u16) -> Vec<u8> {
+    let mut seg = Vec::with_capacity(36);
+    seg.extend_from_slice(&[0xFF, 0xE1]);
+    seg.extend_from_slice(&34u16.to_be_bytes());
+    seg.extend_from_slice(b"Exif\0\0");
+    seg.extend_from_slice(b"MM");
+    seg.extend_from_slice(&0x002Au16.to_be_bytes());
+    seg.extend_from_slice(&8u32.to_be_bytes());
+    seg.extend_from_slice(&1u16.to_be_bytes());
+    seg.extend_from_slice(&0x0112u16.to_be_bytes());
+    seg.extend_from_slice(&3u16.to_be_bytes());
+    seg.extend_from_slice(&1u32.to_be_bytes());
+    seg.extend_from_slice(&(u32::from(orientation) << 16).to_be_bytes());
+    seg.extend_from_slice(&0u32.to_be_bytes());
+    seg
+}
+
 fn sanitize_jpeg(raw: &[u8]) -> ApiResult<SanitizedScreenshot> {
     let mut out = Vec::with_capacity(raw.len());
     out.extend_from_slice(&[0xFF, 0xD8]);
@@ -241,6 +336,7 @@ fn sanitize_jpeg(raw: &[u8]) -> ApiResult<SanitizedScreenshot> {
     let mut saw_sof = false;
     let mut saw_sos = false;
     let mut saw_eoi = false;
+    let mut exif_orientation: Option<u16> = None;
 
     while pos < raw.len() {
         while pos < raw.len() && raw[pos] == 0xFF {
@@ -280,6 +376,10 @@ fn sanitize_jpeg(raw: &[u8]) -> ApiResult<SanitizedScreenshot> {
             width = u16::from_be_bytes([seg_body[3], seg_body[4]]) as u32;
             validate_dimensions(width, height)?;
             saw_sof = true;
+        }
+
+        if marker == 0xE1 && !saw_sos && exif_orientation.is_none() {
+            exif_orientation = extract_jpeg_exif_orientation(seg_body);
         }
 
         let strip = (0xE1..=0xEF).contains(&marker) || marker == 0xFE;
@@ -322,6 +422,24 @@ fn sanitize_jpeg(raw: &[u8]) -> ApiResult<SanitizedScreenshot> {
         return Err(ApiError::BadRequest("Incomplete JPEG image data".into()));
     }
 
+    if let Some(orientation) = exif_orientation.filter(|o| (2..=8).contains(o)) {
+        // Preserve ITU-T T.871 §10.1 ordering by placing APP1 immediately after a leading APP0.
+        let insert_at = if out.len() >= 6 && out[2] == 0xFF && out[3] == 0xE0 {
+            let app0_len = u16::from_be_bytes([out[4], out[5]]) as usize;
+            if app0_len >= 2 && 4usize.saturating_add(app0_len) <= out.len() {
+                4 + app0_len
+            } else {
+                2
+            }
+        } else {
+            2
+        };
+        out.splice(
+            insert_at..insert_at,
+            build_minimal_exif_orientation_app1(orientation),
+        );
+    }
+
     Ok(SanitizedScreenshot {
         bytes: out,
         content_type: "image/jpeg",
@@ -329,6 +447,128 @@ fn sanitize_jpeg(raw: &[u8]) -> ApiResult<SanitizedScreenshot> {
         width,
         height,
     })
+}
+
+fn push_riff_chunk(out: &mut Vec<u8>, fourcc: &[u8; 4], data: &[u8]) -> ApiResult<()> {
+    let len = u32::try_from(data.len())
+        .map_err(|_| ApiError::BadRequest("WebP chunk exceeds RIFF size limit".into()))?;
+    out.extend_from_slice(fourcc);
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(data);
+    if data.len() & 1 == 1 {
+        out.push(0);
+    }
+    Ok(())
+}
+
+fn validate_vp8_frame(data: &[u8]) -> ApiResult<(u32, u32)> {
+    if data.len() < 10 || (data[0] & 1) != 0 || &data[3..6] != b"\x9d\x01\x2a" {
+        return Err(ApiError::BadRequest("Invalid VP8 WebP frame".into()));
+    }
+    let w = (u16::from_le_bytes([data[6], data[7]]) & 0x3FFF) as u32;
+    let h = (u16::from_le_bytes([data[8], data[9]]) & 0x3FFF) as u32;
+    validate_dimensions(w, h)?;
+    Ok((w, h))
+}
+
+fn validate_vp8l_frame(data: &[u8]) -> ApiResult<(u32, u32)> {
+    if data.len() < 5 || data[0] != 0x2F {
+        return Err(ApiError::BadRequest("Invalid VP8L WebP frame".into()));
+    }
+    let bits = u32::from_le_bytes([data[1], data[2], data[3], data[4]]);
+    let w = (bits & 0x3FFF) + 1;
+    let h = ((bits >> 14) & 0x3FFF) + 1;
+    validate_dimensions(w, h)?;
+    Ok((w, h))
+}
+
+fn sanitize_webp_anmf(payload: &[u8]) -> ApiResult<Vec<u8>> {
+    if payload.len() < 16 {
+        return Err(ApiError::BadRequest("Invalid ANMF WebP frame".into()));
+    }
+    let mut sanitized = Vec::with_capacity(payload.len());
+    sanitized.extend_from_slice(&payload[..16]);
+    sanitized[15] &= 0x03;
+
+    let mut pos = 16usize;
+    let mut saw_bitstream = false;
+    let mut saw_alpha = false;
+
+    while pos < payload.len() {
+        let Some(data_start) = pos.checked_add(8) else {
+            return Err(ApiError::BadRequest("Corrupt ANMF sub-chunk header".into()));
+        };
+        if data_start > payload.len() {
+            return Err(ApiError::BadRequest(
+                "Truncated ANMF sub-chunk header".into(),
+            ));
+        }
+        let fourcc = &payload[pos..pos + 4];
+        let sub_len = u32::from_le_bytes([
+            payload[pos + 4],
+            payload[pos + 5],
+            payload[pos + 6],
+            payload[pos + 7],
+        ]) as usize;
+        let Some(data_end) = data_start.checked_add(sub_len) else {
+            return Err(ApiError::BadRequest("Corrupt ANMF sub-chunk length".into()));
+        };
+        if data_end > payload.len() {
+            return Err(ApiError::BadRequest(
+                "Truncated ANMF sub-chunk payload".into(),
+            ));
+        }
+        let pad = sub_len & 1;
+        let Some(padded_end) = data_end.checked_add(pad) else {
+            return Err(ApiError::BadRequest(
+                "Corrupt ANMF sub-chunk padding".into(),
+            ));
+        };
+        let sub_data = &payload[data_start..data_end];
+        match fourcc {
+            b"ALPH" => {
+                if saw_alpha || saw_bitstream {
+                    return Err(ApiError::BadRequest(
+                        "Invalid ALPH sub-chunk placement in ANMF frame".into(),
+                    ));
+                }
+                saw_alpha = true;
+                push_riff_chunk(&mut sanitized, b"ALPH", sub_data)?;
+            }
+            b"VP8 " => {
+                if saw_bitstream {
+                    return Err(ApiError::BadRequest(
+                        "Duplicate bitstream sub-chunk in ANMF frame".into(),
+                    ));
+                }
+                let _ = validate_vp8_frame(sub_data)?;
+                saw_bitstream = true;
+                push_riff_chunk(&mut sanitized, b"VP8 ", sub_data)?;
+            }
+            b"VP8L" => {
+                if saw_bitstream || saw_alpha {
+                    return Err(ApiError::BadRequest(
+                        "Invalid VP8L sub-chunk in ANMF frame".into(),
+                    ));
+                }
+                let _ = validate_vp8l_frame(sub_data)?;
+                saw_bitstream = true;
+                push_riff_chunk(&mut sanitized, b"VP8L", sub_data)?;
+            }
+            _ => {
+                // Allowlist-only: drop metadata and unrecognized sub-chunks inside ANMF.
+            }
+        }
+        pos = padded_end;
+    }
+
+    if !saw_bitstream {
+        return Err(ApiError::BadRequest(
+            "ANMF WebP frame missing bitstream sub-chunk".into(),
+        ));
+    }
+
+    Ok(sanitized)
 }
 
 fn sanitize_webp(raw: &[u8]) -> ApiResult<SanitizedScreenshot> {
@@ -377,12 +617,7 @@ fn sanitize_webp(raw: &[u8]) -> ApiResult<SanitizedScreenshot> {
                 chunks.push((fourcc, data));
             }
             b"VP8 " => {
-                if data.len() < 10 || (data[0] & 1) != 0 || &data[3..6] != b"\x9d\x01\x2a" {
-                    return Err(ApiError::BadRequest("Invalid VP8 WebP frame".into()));
-                }
-                let w = (u16::from_le_bytes([data[6], data[7]]) & 0x3FFF) as u32;
-                let h = (u16::from_le_bytes([data[8], data[9]]) & 0x3FFF) as u32;
-                validate_dimensions(w, h)?;
+                let (w, h) = validate_vp8_frame(&data)?;
                 if width == 0 {
                     width = w;
                     height = h;
@@ -391,13 +626,7 @@ fn sanitize_webp(raw: &[u8]) -> ApiResult<SanitizedScreenshot> {
                 chunks.push((fourcc, data));
             }
             b"VP8L" => {
-                if data.len() < 5 || data[0] != 0x2F {
-                    return Err(ApiError::BadRequest("Invalid VP8L WebP frame".into()));
-                }
-                let bits = u32::from_le_bytes([data[1], data[2], data[3], data[4]]);
-                let w = (bits & 0x3FFF) + 1;
-                let h = ((bits >> 14) & 0x3FFF) + 1;
-                validate_dimensions(w, h)?;
+                let (w, h) = validate_vp8l_frame(&data)?;
                 if width == 0 {
                     width = w;
                     height = h;
@@ -409,11 +638,9 @@ fn sanitize_webp(raw: &[u8]) -> ApiResult<SanitizedScreenshot> {
                 chunks.push((fourcc, data));
             }
             b"ANMF" => {
-                if data.len() < 16 {
-                    return Err(ApiError::BadRequest("Invalid ANMF WebP frame".into()));
-                }
+                let cleaned = sanitize_webp_anmf(&data)?;
                 saw_image = true;
-                chunks.push((fourcc, data));
+                chunks.push((fourcc, cleaned));
             }
             _ => {
                 // Allowlist-only sanitizer: drop all metadata and unrecognized chunks
@@ -431,17 +658,14 @@ fn sanitize_webp(raw: &[u8]) -> ApiResult<SanitizedScreenshot> {
     let mut payload = Vec::with_capacity(total_end);
     payload.extend_from_slice(b"WEBP");
     for (fourcc, data) in chunks {
-        payload.extend_from_slice(&fourcc);
-        payload.extend_from_slice(&(data.len() as u32).to_le_bytes());
-        payload.extend_from_slice(&data);
-        if data.len() % 2 == 1 {
-            payload.push(0);
-        }
+        push_riff_chunk(&mut payload, &fourcc, &data)?;
     }
 
+    let riff_size = u32::try_from(payload.len())
+        .map_err(|_| ApiError::BadRequest("WebP image exceeds RIFF size limit".into()))?;
     let mut out = Vec::with_capacity(8 + payload.len());
     out.extend_from_slice(b"RIFF");
-    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(&riff_size.to_le_bytes());
     out.extend_from_slice(&payload);
 
     Ok(SanitizedScreenshot {
@@ -615,5 +839,195 @@ mod tests {
             sanitize_screenshot(&too_big),
             Err(ApiError::PayloadTooLarge(_))
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_issue_screenshot_rejects_escaping_symlink() {
+        let base = tempfile::tempdir().expect("tempdir");
+        let cfg = Config::default_for_tests(
+            "127.0.0.1:0".parse().expect("socket addr"),
+            base.path().join("data"),
+            base.path().join("dist"),
+        );
+        let uploads_dir = cfg.issue_uploads_dir();
+        fs::create_dir_all(&uploads_dir).expect("create uploads dir");
+
+        let outside = base.path().join("secret.png");
+        fs::write(&outside, b"top-secret-bytes").expect("write outside file");
+        std::os::unix::fs::symlink(&outside, uploads_dir.join("escape.png"))
+            .expect("create symlink");
+
+        let err = read_issue_screenshot(&cfg, "escape.png").expect_err("symlink must be rejected");
+        assert!(matches!(err, ApiError::NotFound(_)));
+
+        fs::write(uploads_dir.join("valid.png"), b"safe-bytes").expect("write valid file");
+        let bytes = read_issue_screenshot(&cfg, "valid.png").expect("valid file reads");
+        assert_eq!(bytes, b"safe-bytes");
+    }
+
+    fn build_test_webp(chunks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(b"WEBP");
+        for (fourcc, data) in chunks {
+            push_riff_chunk(&mut body, fourcc, data).expect("chunk");
+        }
+        let mut out = Vec::with_capacity(8 + body.len());
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(&body);
+        out
+    }
+
+    #[test]
+    fn webp_anmf_strips_nested_metadata_updates_lengths_and_rejects_truncated() {
+        let vp8x = [0x02 | 0x08 | 0x04, 0, 0, 0, 15, 0, 0, 15, 0, 0];
+        let anim = [0u8; 6];
+        let vp8l_1x1 = [0x2F, 0x00, 0x00, 0x00, 0x00];
+
+        let mut anmf = vec![0u8; 16];
+        push_riff_chunk(&mut anmf, b"VP8L", &vp8l_1x1).expect("vp8l");
+        push_riff_chunk(&mut anmf, b"EXIF", b"SECRET_EXIF_DATA").expect("exif");
+        push_riff_chunk(&mut anmf, b"XMP ", b"SECRET_XMP!").expect("xmp");
+
+        let raw = build_test_webp(&[(b"VP8X", &vp8x), (b"ANIM", &anim), (b"ANMF", &anmf)]);
+        let sanitized = sanitize_screenshot(&raw).expect("animated WebP valid");
+        assert_eq!(sanitized.content_type, "image/webp");
+        assert_eq!(sanitized.width, 16);
+        assert_eq!(sanitized.height, 16);
+        assert!(sanitized.bytes.windows(4).any(|w| w == b"ANMF"));
+        assert!(sanitized.bytes.windows(4).any(|w| w == b"VP8L"));
+        assert!(!sanitized.bytes.windows(4).any(|w| w == b"EXIF"));
+        assert!(!sanitized.bytes.windows(4).any(|w| w == b"XMP "));
+        assert!(!sanitized
+            .bytes
+            .windows(16)
+            .any(|w| w == b"SECRET_EXIF_DATA"));
+        assert!(!sanitized.bytes.windows(11).any(|w| w == b"SECRET_XMP!"));
+
+        let riff_size = u32::from_le_bytes([
+            sanitized.bytes[4],
+            sanitized.bytes[5],
+            sanitized.bytes[6],
+            sanitized.bytes[7],
+        ]) as usize;
+        assert_eq!(riff_size + 8, sanitized.bytes.len());
+        assert_eq!(&sanitized.bytes[44..48], b"ANMF");
+        let anmf_len = u32::from_le_bytes([
+            sanitized.bytes[48],
+            sanitized.bytes[49],
+            sanitized.bytes[50],
+            sanitized.bytes[51],
+        ]);
+        // 16-byte ANMF header + 8-byte VP8L header + 5-byte payload + 1 zero pad byte.
+        assert_eq!(anmf_len, 30);
+        assert!(sanitize_screenshot(&sanitized.bytes).is_ok());
+
+        let short_anmf = build_test_webp(&[(b"VP8X", &vp8x), (b"ANMF", &[0u8; 12])]);
+        assert!(matches!(
+            sanitize_screenshot(&short_anmf),
+            Err(ApiError::BadRequest(_))
+        ));
+
+        let mut truncated_sub = vec![0u8; 16];
+        truncated_sub.extend_from_slice(b"VP8L");
+        truncated_sub.extend_from_slice(&20u32.to_le_bytes());
+        truncated_sub.extend_from_slice(&vp8l_1x1);
+        let truncated_webp = build_test_webp(&[(b"VP8X", &vp8x), (b"ANMF", &truncated_sub)]);
+        assert!(matches!(
+            sanitize_screenshot(&truncated_webp),
+            Err(ApiError::BadRequest(_))
+        ));
+
+        let mut trailing_bytes = vec![0u8; 16];
+        push_riff_chunk(&mut trailing_bytes, b"VP8L", &vp8l_1x1).expect("vp8l");
+        trailing_bytes.extend_from_slice(&[0xAA, 0xBB]);
+        let trailing_webp = build_test_webp(&[(b"VP8X", &vp8x), (b"ANMF", &trailing_bytes)]);
+        assert!(matches!(
+            sanitize_screenshot(&trailing_webp),
+            Err(ApiError::BadRequest(_))
+        ));
+    }
+
+    fn build_jpeg_with_exif_orientation(little_endian: bool, orientation: u16) -> Vec<u8> {
+        let secret = b"Canon GPS 37.7749N 122.4194W\0";
+        let put_u16 = |buf: &mut Vec<u8>, v: u16| {
+            let bytes = if little_endian {
+                v.to_le_bytes()
+            } else {
+                v.to_be_bytes()
+            };
+            buf.extend_from_slice(&bytes);
+        };
+        let put_u32 = |buf: &mut Vec<u8>, v: u32| {
+            let bytes = if little_endian {
+                v.to_le_bytes()
+            } else {
+                v.to_be_bytes()
+            };
+            buf.extend_from_slice(&bytes);
+        };
+
+        let mut app1 = Vec::new();
+        app1.extend_from_slice(b"Exif\0\0");
+        app1.extend_from_slice(if little_endian { b"II" } else { b"MM" });
+        put_u16(&mut app1, 0x002A);
+        put_u32(&mut app1, 8);
+        put_u16(&mut app1, 2);
+        // Entry 0: Make string pointing to secret bytes at TIFF offset 38.
+        put_u16(&mut app1, 0x010F);
+        put_u16(&mut app1, 2);
+        put_u32(&mut app1, secret.len() as u32);
+        put_u32(&mut app1, 38);
+        // Entry 1: Orientation (SHORT, count 1, left-justified in 4-byte value field).
+        put_u16(&mut app1, 0x0112);
+        put_u16(&mut app1, 3);
+        put_u32(&mut app1, 1);
+        put_u16(&mut app1, orientation);
+        app1.extend_from_slice(&[0, 0]);
+        put_u32(&mut app1, 0);
+        app1.extend_from_slice(secret);
+
+        let mut jpg = vec![0xFF, 0xD8];
+        jpg.extend_from_slice(&[0xFF, 0xE0, 0x00, 0x07, b'J', b'F', b'I', b'F', 0x00]);
+        jpg.extend_from_slice(&[0xFF, 0xE1]);
+        jpg.extend_from_slice(&((app1.len() + 2) as u16).to_be_bytes());
+        jpg.extend_from_slice(&app1);
+        jpg.extend_from_slice(&[
+            0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x10, 0x00, 0x10, 0x01, 0x01, 0x11, 0x00,
+        ]);
+        jpg.extend_from_slice(&[
+            0xFF, 0xDA, 0x00, 0x06, 0x01, 0x01, 0x00, 0x3F, 0xAA, 0xBB, 0xFF, 0xD9,
+        ]);
+        jpg
+    }
+
+    #[test]
+    fn jpeg_sanitizer_preserves_orientation_and_strips_exif_metadata() {
+        for little_endian in [true, false] {
+            let jpg = build_jpeg_with_exif_orientation(little_endian, 6);
+            let sanitized = sanitize_screenshot(&jpg).expect("JPEG with orientation 6 valid");
+            assert!(!sanitized.bytes.windows(5).any(|w| w == b"Canon"));
+            assert!(!sanitized.bytes.windows(7).any(|w| w == b"37.7749"));
+            assert_eq!(
+                &sanitized.bytes[0..11],
+                &[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x07, b'J', b'F', b'I', b'F', 0x00]
+            );
+            assert_eq!(&sanitized.bytes[11..15], &[0xFF, 0xE1, 0x00, 0x22]);
+            assert_eq!(
+                extract_jpeg_exif_orientation(&sanitized.bytes[15..47]),
+                Some(6)
+            );
+            assert!(!sanitized.bytes[47..].windows(2).any(|w| w == [0xFF, 0xE1]));
+
+            let upright = build_jpeg_with_exif_orientation(little_endian, 1);
+            let sanitized_upright =
+                sanitize_screenshot(&upright).expect("JPEG with orientation 1 valid");
+            assert!(!sanitized_upright
+                .bytes
+                .windows(2)
+                .any(|w| w == [0xFF, 0xE1]));
+            assert!(!sanitized_upright.bytes.windows(5).any(|w| w == b"Canon"));
+        }
     }
 }

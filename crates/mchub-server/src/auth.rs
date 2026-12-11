@@ -140,12 +140,10 @@ pub fn load_auth_user(state: &AppState, headers: &HeaderMap) -> ApiResult<AuthUs
             Ok((cookies, used_legacy)) if !cookies.trim().is_empty() => {
                 if used_legacy {
                     if let Ok(reencrypted) = state.crypto.encrypt_str(&cookies) {
-                        let _ = state.db.update_session_seerr(
+                        let _ = state.db.compare_and_swap_session_seerr_cookies(
                             &token_hash,
-                            Some(&reencrypted),
-                            session.seerr_username.as_deref(),
-                            session.seerr_email.as_deref(),
-                            session.seerr_last_error.as_deref(),
+                            enc,
+                            &reencrypted,
                         );
                     }
                 }
@@ -445,20 +443,27 @@ async fn login_handler(
 
     let jf = crate::jellyfin::authenticate(&state, username, &req.password).await?;
 
-    let user = state.db.upsert_user(
-        &jf.user_id,
-        &jf.username,
-        &jf.display_name,
-        jf.is_admin,
-        jf.primary_image_tag.as_deref(),
-    )?;
+    let db_for_user = state.db.clone();
+    let jf_user_id = jf.user_id.clone();
+    let jf_username = jf.username.clone();
+    let jf_display_name = jf.display_name.clone();
+    let jf_is_admin = jf.is_admin;
+    let jf_primary_image_tag = jf.primary_image_tag.clone();
+    let (user, active_ban) = tokio::task::spawn_blocking(move || -> ApiResult<_> {
+        let user = db_for_user.upsert_user(
+            &jf_user_id,
+            &jf_username,
+            &jf_display_name,
+            jf_is_admin,
+            jf_primary_image_tag.as_deref(),
+        )?;
+        let ban = db_for_user.get_active_ban(&user.id)?;
+        Ok((user, ban))
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
 
-    let db_for_ban = state.db.clone();
-    let uid_for_ban = user.id.clone();
-    if let Some(ban) = tokio::task::spawn_blocking(move || db_for_ban.get_active_ban(&uid_for_ban))
-        .await
-        .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??
-    {
+    if let Some(ban) = active_ban {
         return Err(ApiError::Forbidden(crate::moderation::format_ban_message(
             &ban,
         )));
@@ -512,22 +517,6 @@ async fn login_handler(
     let user_agent = sanitize_user_agent(&headers);
     let ip_prefix = truncate_ip_prefix(&ip);
 
-    state.db.create_session(
-        &token_hash,
-        &user.id,
-        &jf_token_enc,
-        &jf.device_id,
-        seerr_cookies_enc.as_deref(),
-        seerr_username.as_deref(),
-        seerr_email.as_deref(),
-        seerr_last_error.as_deref(),
-        &expires_at,
-        user_agent.as_deref(),
-        ip_prefix.as_deref(),
-    )?;
-    state.session_validation_cache.mark_validated(&token_hash);
-    state.session_last_seen_throttle.mark_touched(&token_hash);
-
     let session_record = SessionRecord {
         token_hash,
         user: user.clone(),
@@ -539,6 +528,32 @@ async fn login_handler(
         seerr_last_error,
         expires_at: expires_at.clone(),
     };
+
+    let db_for_session = state.db.clone();
+    let session_record = tokio::task::spawn_blocking(move || -> ApiResult<SessionRecord> {
+        db_for_session.create_session(
+            &session_record.token_hash,
+            &session_record.user.id,
+            &session_record.jf_token_enc,
+            &session_record.jf_device_id,
+            session_record.seerr_cookies_enc.as_deref(),
+            session_record.seerr_username.as_deref(),
+            session_record.seerr_email.as_deref(),
+            session_record.seerr_last_error.as_deref(),
+            &session_record.expires_at,
+            user_agent.as_deref(),
+            ip_prefix.as_deref(),
+        )?;
+        Ok(session_record)
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
+    state
+        .session_validation_cache
+        .mark_validated(&session_record.token_hash);
+    state
+        .session_last_seen_throttle
+        .mark_touched(&session_record.token_hash);
 
     let seerr = build_seerr_status(&state.config, &session_record);
     let payload = SessionResponse {
@@ -584,14 +599,20 @@ async fn logout_handler(
         let token_hash = Crypto::hash_token(&raw_token);
         state.session_validation_cache.invalidate(&token_hash);
         state.session_last_seen_throttle.invalidate(&token_hash);
-        if let Ok(Some(session)) = state.db.get_session(&token_hash) {
-            let _ = state.db.delete_session(&token_hash);
+        let db = state.db.clone();
+        let hash_for_db = token_hash.clone();
+        let session = tokio::task::spawn_blocking(move || {
+            let session = db.get_session(&hash_for_db).ok().flatten();
+            let _ = db.delete_session(&hash_for_db);
+            session
+        })
+        .await
+        .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))?;
+        if let Some(session) = session {
             state.chat.disconnect_session(&session.user.id, &token_hash);
             if let Ok(jf_token) = state.crypto.decrypt_str(&session.jf_token_enc) {
                 crate::jellyfin::notify_logout(&state, &jf_token, &session.jf_device_id).await;
             }
-        } else {
-            let _ = state.db.delete_session(&token_hash);
         }
     }
 
@@ -779,11 +800,7 @@ async fn revoke_other_sessions_handler(
         .chat
         .disconnect_other_sessions(&auth.session.user.id, &auth.session.token_hash);
 
-    for row in removed {
-        if let Ok(jf_token) = state.crypto.decrypt_str(&row.jf_token_enc) {
-            crate::jellyfin::notify_logout(&state, &jf_token, &row.jf_device_id).await;
-        }
-    }
+    crate::jellyfin::notify_logout_sessions(&state, removed).await;
 
     let payload = RevokeOtherSessionsResponse {
         ok: true,

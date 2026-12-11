@@ -513,6 +513,55 @@ impl MediaHomeCache {
     }
 }
 
+#[derive(Clone, Default)]
+pub struct KeyedAsyncLocks {
+    entries: Arc<Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>>,
+    generations: Arc<Mutex<HashMap<String, u64>>>,
+}
+
+impl KeyedAsyncLocks {
+    const PRUNE_THRESHOLD: usize = 256;
+    const MAX_GENERATIONS: usize = 8192;
+
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn generation(&self, key: &str) -> u64 {
+        let guard = self.generations.lock().unwrap_or_else(|e| e.into_inner());
+        guard.get(key).copied().unwrap_or(0)
+    }
+
+    /// Advances the per-key generation counter (call while holding `lock_owned(key)` on
+    /// connect/disconnect/expiry) so in-flight requests from a prior connection cannot merge
+    /// cookies into a newly connected account (ABA protection).
+    pub fn bump_generation(&self, key: &str) {
+        let mut guard = self.generations.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= Self::MAX_GENERATIONS && !guard.contains_key(key) {
+            guard.clear();
+        }
+        let next = guard.get(key).copied().unwrap_or(0).wrapping_add(1);
+        guard.insert(key.to_string(), next);
+    }
+
+    pub async fn lock_owned(&self, key: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = guard.get(key).and_then(std::sync::Weak::upgrade) {
+                existing
+            } else {
+                if guard.len() >= Self::PRUNE_THRESHOLD {
+                    guard.retain(|_, weak| weak.strong_count() > 0);
+                }
+                let created = Arc::new(tokio::sync::Mutex::new(()));
+                guard.insert(key.to_string(), Arc::downgrade(&created));
+                created
+            }
+        };
+        lock.lock_owned().await
+    }
+}
+
 pub struct AppState {
     pub config: Config,
     pub db: Db,
@@ -539,6 +588,8 @@ pub struct AppState {
     pub media_home_cache: MediaHomeCache,
     pub just_added_batcher: Arc<crate::ingest::JustAddedBatcher>,
     pub outbox_worker_lock: Arc<tokio::sync::Mutex<()>>,
+    pub outbox_notify: Arc<tokio::sync::Notify>,
+    pub seerr_cookie_locks: KeyedAsyncLocks,
     pub backup_lock: Arc<std::sync::Mutex<()>>,
     pub updater: Arc<crate::updater::UpdaterService>,
     pub update_check_limiter: LoginRateLimiter,
@@ -579,7 +630,8 @@ impl AppState {
             .context("Failed to build HTTP client")?;
 
         let proxy_http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("McHub/", env!("MCHUB_EFFECTIVE_VERSION")))
             .build()
@@ -653,6 +705,8 @@ impl AppState {
             media_home_cache: MediaHomeCache::new(),
             just_added_batcher,
             outbox_worker_lock: Arc::new(tokio::sync::Mutex::new(())),
+            outbox_notify: Arc::new(tokio::sync::Notify::new()),
+            seerr_cookie_locks: KeyedAsyncLocks::new(),
             backup_lock: Arc::new(std::sync::Mutex::new(())),
             updater,
             update_check_limiter: LoginRateLimiter::new(6, Duration::from_secs(60)),
@@ -759,5 +813,50 @@ mod tests {
                 .is_ok());
         }
         assert!(limiter.check_and_record("203.0.113.5", "user4").is_err());
+    }
+
+    #[tokio::test]
+    async fn keyed_async_locks_shares_active_mutex_and_releases_weak_target() {
+        let locks = KeyedAsyncLocks::new();
+        let guard = locks.lock_owned("user-1").await;
+        let first_mutex = Arc::clone(tokio::sync::OwnedMutexGuard::mutex(&guard));
+        assert_eq!(Arc::strong_count(&first_mutex), 2);
+        let weak_ref = Arc::downgrade(&first_mutex);
+
+        let locks_clone = locks.clone();
+        let waiter = tokio::spawn(async move {
+            let next_guard = locks_clone.lock_owned("user-1").await;
+            let same = Arc::ptr_eq(
+                tokio::sync::OwnedMutexGuard::mutex(&next_guard),
+                &first_mutex,
+            );
+            drop(next_guard);
+            same
+        });
+
+        let other_guard = locks.lock_owned("user-2").await;
+        assert!(!Arc::ptr_eq(
+            tokio::sync::OwnedMutexGuard::mutex(&guard),
+            tokio::sync::OwnedMutexGuard::mutex(&other_guard),
+        ));
+        drop(other_guard);
+
+        tokio::task::yield_now().await;
+        assert!(
+            !waiter.is_finished(),
+            "second caller for the same key must wait while the first guard is held"
+        );
+
+        drop(guard);
+        assert!(
+            waiter.await.unwrap(),
+            "second caller must acquire the exact same underlying mutex"
+        );
+        assert!(
+            weak_ref.upgrade().is_none(),
+            "weak target must drop once all guards for the key are released"
+        );
+        let entries = locks.entries.lock().unwrap();
+        assert!(entries.get("user-1").unwrap().upgrade().is_none());
     }
 }

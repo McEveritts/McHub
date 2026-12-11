@@ -1867,3 +1867,152 @@ async fn static_compression_caching_ready_health_auth_logout_me_and_issue_delete
         "deleting issue must clean up attached screenshot file"
     );
 }
+
+#[tokio::test]
+async fn duplicate_issues_honor_kind_filter_and_issue_broadcast_scrubs_viewer_voted() {
+    let srv = spawn_test_server(true, |_, _| {}).await;
+    let client = reqwest::Client::new();
+    let (admin_cookie, _) = login_user(&client, &srv, "admin", "admin").await;
+    let (alex_cookie, _) = login_user(&client, &srv, "alex", "demo").await;
+    let mut watcher_ws = connect_ws(&srv, &alex_cookie).await;
+
+    let movie_issue: mchub_models::IssueSummary = client
+        .post(srv.url("/api/hub/issues"))
+        .header(header::COOKIE, &admin_cookie)
+        .header(header::ORIGIN, &srv.origin)
+        .json(&mchub_models::CreateIssueRequest {
+            platform: mchub_models::Platform::Web,
+            platform_details: None,
+            media_kind: mchub_models::MediaKind::Movie,
+            media_item_id: None,
+            media_title: "BatchTwoDuplicateTitle".to_string(),
+            media_detail: None,
+            symptom: Some("No audio".to_string()),
+            summary: Some("Movie audio issue".to_string()),
+            description: "Movie audio check".to_string(),
+            severity: mchub_models::IssueSeverity::Normal,
+            snapshot_token: None,
+        })
+        .send()
+        .await
+        .expect("create movie issue")
+        .json()
+        .await
+        .expect("parse movie issue");
+
+    let series_issue: mchub_models::IssueSummary = client
+        .post(srv.url("/api/hub/issues"))
+        .header(header::COOKIE, &admin_cookie)
+        .header(header::ORIGIN, &srv.origin)
+        .json(&mchub_models::CreateIssueRequest {
+            platform: mchub_models::Platform::Web,
+            platform_details: None,
+            media_kind: mchub_models::MediaKind::Series,
+            media_item_id: None,
+            media_title: "BatchTwoDuplicateTitle".to_string(),
+            media_detail: None,
+            symptom: Some("No audio".to_string()),
+            summary: Some("Series audio issue".to_string()),
+            description: "Series audio check".to_string(),
+            severity: mchub_models::IssueSeverity::Normal,
+            snapshot_token: None,
+        })
+        .send()
+        .await
+        .expect("create series issue")
+        .json()
+        .await
+        .expect("parse series issue");
+
+    let movie_dups: mchub_models::DuplicateCheckResponse = client
+        .get(srv.url("/api/hub/issues/duplicates?title=BatchTwoDuplicateTitle&kind=movie"))
+        .header(header::COOKIE, &alex_cookie)
+        .send()
+        .await
+        .expect("movie duplicates")
+        .json()
+        .await
+        .expect("parse movie duplicates");
+    assert_eq!(movie_dups.matches.len(), 1);
+    assert_eq!(movie_dups.matches[0].id, movie_issue.id);
+
+    let series_dups: mchub_models::DuplicateCheckResponse = client
+        .get(srv.url("/api/hub/issues/duplicates?title=BatchTwoDuplicateTitle&kind=series"))
+        .header(header::COOKIE, &alex_cookie)
+        .send()
+        .await
+        .expect("series duplicates")
+        .json()
+        .await
+        .expect("parse series duplicates");
+    assert_eq!(series_dups.matches.len(), 1);
+    assert_eq!(series_dups.matches[0].id, series_issue.id);
+
+    let bad_kind = client
+        .get(srv.url("/api/hub/issues/duplicates?title=BatchTwoDuplicateTitle&kind=bogus"))
+        .header(header::COOKIE, &alex_cookie)
+        .send()
+        .await
+        .expect("invalid kind duplicates");
+    assert_eq!(bad_kind.status(), StatusCode::BAD_REQUEST);
+
+    // Admin votes on movie_issue, then updates it with an admin note generating a status comment.
+    let vote_resp = client
+        .post(srv.url(&format!("/api/hub/issues/{}/vote", movie_issue.id)))
+        .header(header::COOKIE, &admin_cookie)
+        .header(header::ORIGIN, &srv.origin)
+        .send()
+        .await
+        .expect("admin vote");
+    assert_eq!(vote_resp.status(), StatusCode::OK);
+
+    let updated_http: mchub_models::IssueSummary = client
+        .patch(srv.url(&format!("/api/hub/issues/{}", movie_issue.id)))
+        .header(header::COOKIE, &admin_cookie)
+        .header(header::ORIGIN, &srv.origin)
+        .json(&mchub_models::UpdateIssueRequest {
+            status: Some(mchub_models::IssueStatus::Investigating),
+            severity: None,
+            admin_note: Some("Checking audio track encoding".to_string()),
+        })
+        .send()
+        .await
+        .expect("patch issue")
+        .json()
+        .await
+        .expect("parse patched issue");
+    assert!(
+        updated_http.viewer_voted,
+        "HTTP response must preserve the acting voter's viewer_voted flag"
+    );
+
+    let updated_ev = wait_for_ws_event(
+        &mut watcher_ws,
+        |ev| matches!(ev, WsServerEvent::IssueUpdated { issue, .. } if issue.id == movie_issue.id),
+    )
+    .await;
+    match updated_ev {
+        WsServerEvent::IssueUpdated { issue, .. } => {
+            assert!(
+                !issue.viewer_voted,
+                "global WS IssueUpdated broadcast must not leak actor viewer_voted"
+            );
+        }
+        other => panic!("expected IssueUpdated, got {other:?}"),
+    }
+
+    let comment_ev = wait_for_ws_event(&mut watcher_ws, |ev| {
+        matches!(
+            ev,
+            WsServerEvent::IssueCommentCreated { issue_id, comment, .. }
+                if issue_id == &movie_issue.id && comment.is_status_note
+        )
+    })
+    .await;
+    match comment_ev {
+        WsServerEvent::IssueCommentCreated { comment, .. } => {
+            assert!(comment.body.contains("Checking audio track encoding"));
+        }
+        other => panic!("expected IssueCommentCreated status note, got {other:?}"),
+    }
+}

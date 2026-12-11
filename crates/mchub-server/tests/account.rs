@@ -975,6 +975,19 @@ async fn account_delete_removes_data_anonymizes_content_closes_sockets_and_allow
         .await
         .expect("vote");
 
+    {
+        let conn = Connection::open(srv.sqlite_path()).expect("open sqlite for snapshot seed");
+        conn.execute(
+            "UPDATE issues SET playback_snapshot_json = ?1 WHERE id = ?2",
+            params![
+                r#"{"session_id":"s-secret","device_name":"Alex Phone"}"#,
+                &issue.id
+            ],
+        )
+        .expect("seed playback snapshot");
+    }
+    let mut ws_watcher = connect_ws(&srv, &cookie_sam).await;
+
     // Delete Alex's McHub data!
     let del_resp = client
         .post(srv.url("/api/hub/account/delete"))
@@ -1007,6 +1020,26 @@ async fn account_delete_removes_data_anonymizes_content_closes_sockets_and_allow
     // Both sockets close immediately with 4001.
     assert_ws_closed_4001(&mut ws_1).await;
     assert_ws_closed_4001(&mut ws_2).await;
+
+    // Connected bystanders receive a UserContentAnonymized tombstone broadcast.
+    let anon_ev = wait_for_ws_event(&mut ws_watcher, Duration::from_secs(3), |ev| {
+        matches!(ev, WsServerEvent::UserContentAnonymized { .. })
+    })
+    .await
+    .expect("expected UserContentAnonymized WS broadcast");
+    match anon_ev {
+        WsServerEvent::UserContentAnonymized {
+            user_id,
+            former_member,
+            removed_body,
+            ..
+        } => {
+            assert_eq!(user_id, sess_alex.user.id);
+            assert_eq!(former_member.username, "former-member");
+            assert_eq!(removed_body, mchub_server::db::MESSAGE_REMOVED_BODY);
+        }
+        other => panic!("unexpected WS event: {other:?}"),
+    }
 
     // Both old sessions are dead.
     for cookie in [&cookie_alex_1, &cookie_alex_2] {
@@ -1044,6 +1077,17 @@ async fn account_delete_removes_data_anonymizes_content_closes_sockets_and_allow
                 .unwrap_or_else(|e| panic!("count {table}: {e}"));
             assert_eq!(count, 0, "expected 0 rows in {table} for deleted user");
         }
+        let scrubbed_snapshot: Option<String> = conn
+            .query_row(
+                "SELECT playback_snapshot_json FROM issues WHERE id = ?1",
+                params![&issue.id],
+                |r| r.get(0),
+            )
+            .expect("query issue playback snapshot");
+        assert!(
+            scrubbed_snapshot.is_none(),
+            "expected playback_snapshot_json to be scrubbed on account deletion"
+        );
     }
 
     // Verify anonymization as another household member (sam).

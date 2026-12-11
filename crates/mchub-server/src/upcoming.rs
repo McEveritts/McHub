@@ -9,6 +9,7 @@ use crate::{auth::AuthUser, state::AppState};
 
 const CACHE_TTL: Duration = Duration::from_secs(300);
 const MAX_DROPS: usize = 12;
+const MAX_UPCOMING_JSON_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -165,13 +166,16 @@ async fn fetch_sonarr_calendar(state: &AppState, start: &str, end: &str) -> Vec<
         }
     };
 
-    let episodes: Vec<SonarrEpisode> = match resp.json().await {
-        Ok(list) => list,
-        Err(err) => {
-            debug!(error = %err.without_url(), "Failed to parse Sonarr calendar JSON");
-            return Vec::new();
-        }
-    };
+    let episodes: Vec<SonarrEpisode> =
+        match crate::jellyfin::read_json_bounded(resp, MAX_UPCOMING_JSON_BYTES, "Sonarr calendar")
+            .await
+        {
+            Ok(list) => list,
+            Err(err) => {
+                debug!(error = %err, "Failed to parse Sonarr calendar JSON");
+                return Vec::new();
+            }
+        };
 
     episodes
         .into_iter()
@@ -235,13 +239,16 @@ async fn fetch_radarr_calendar(state: &AppState, start: &str, end: &str) -> Vec<
         }
     };
 
-    let movies: Vec<RadarrMovie> = match resp.json().await {
-        Ok(list) => list,
-        Err(err) => {
-            debug!(error = %err.without_url(), "Failed to parse Radarr calendar JSON");
-            return Vec::new();
-        }
-    };
+    let movies: Vec<RadarrMovie> =
+        match crate::jellyfin::read_json_bounded(resp, MAX_UPCOMING_JSON_BYTES, "Radarr calendar")
+            .await
+        {
+            Ok(list) => list,
+            Err(err) => {
+                debug!(error = %err, "Failed to parse Radarr calendar JSON");
+                return Vec::new();
+            }
+        };
 
     movies
         .into_iter()
@@ -304,22 +311,36 @@ async fn fetch_seerr_discover(
     url: &str,
     cookies: &str,
 ) -> Vec<SeerrDiscoverItem> {
-    let Ok(resp) = state
+    let resp = match state
         .http
         .get(url)
         .header(reqwest::header::COOKIE, cookies)
         .send()
         .await
-    else {
-        return Vec::new();
+    {
+        Ok(r) if r.status().is_success() => r,
+        Ok(r) => {
+            debug!(status = %r.status(), "Seerr discover request returned non-2xx");
+            return Vec::new();
+        }
+        Err(err) => {
+            debug!(error = %err.without_url(), "Seerr discover request failed");
+            return Vec::new();
+        }
     };
-    if !resp.status().is_success() {
-        return Vec::new();
+    match crate::jellyfin::read_json_bounded::<SeerrDiscoverResponse>(
+        resp,
+        MAX_UPCOMING_JSON_BYTES,
+        "Seerr discover",
+    )
+    .await
+    {
+        Ok(r) => r.results,
+        Err(err) => {
+            debug!(error = %err, "Failed to parse Seerr discover JSON");
+            Vec::new()
+        }
     }
-    resp.json::<SeerrDiscoverResponse>()
-        .await
-        .map(|r| r.results)
-        .unwrap_or_default()
 }
 
 fn map_seerr_upcoming(

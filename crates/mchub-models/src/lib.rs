@@ -1315,6 +1315,14 @@ pub struct DeleteAccountDataResponse {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PurgedMessageRef {
+    pub id: String,
+    pub channel_slug: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[allow(clippy::large_enum_variant)]
 pub enum WsServerEvent {
@@ -1335,6 +1343,17 @@ pub enum WsServerEvent {
         id: String,
         channel_slug: String,
         parent_id: Option<String>,
+    },
+    MessagesPurged {
+        user_id: String,
+        messages: Vec<PurgedMessageRef>,
+    },
+    UserContentAnonymized {
+        user_id: String,
+        former_member: UserSummary,
+        removed_body: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        resolved_issue_ids: Vec<String>,
     },
     MessageReactionUpdated {
         message_id: String,

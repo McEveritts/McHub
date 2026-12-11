@@ -905,19 +905,26 @@ async fn purge_user_messages_returns_count_broadcasts_ws_and_audits() {
     assert_eq!(purge_resp.user_id, alex_session.user.id);
     assert_eq!(purge_resp.deleted_count, expected_deleted);
 
-    // Watcher WS receives MessageDeleted events for Alex's messages.
-    let mut seen_ids = std::collections::HashSet::new();
+    // Watcher WS receives a single bulk MessagesPurged event containing Alex's messages.
     let wanted: std::collections::HashSet<String> = [m1.id.clone(), m2.id.clone(), m3.id.clone()]
         .into_iter()
         .collect();
-    while !wanted.is_subset(&seen_ids) {
-        let ev = wait_for_ws_event(&mut watcher_ws, |ev| {
-            matches!(ev, WsServerEvent::MessageDeleted { .. })
-        })
-        .await;
-        if let WsServerEvent::MessageDeleted { id, .. } = ev {
-            seen_ids.insert(id);
+    let ev = wait_for_ws_event(&mut watcher_ws, |ev| {
+        matches!(ev, WsServerEvent::MessagesPurged { .. })
+    })
+    .await;
+    match ev {
+        WsServerEvent::MessagesPurged { user_id, messages } => {
+            assert_eq!(user_id, alex_session.user.id);
+            assert_eq!(messages.len(), expected_deleted);
+            let seen_ids: std::collections::HashSet<String> =
+                messages.into_iter().map(|m| m.id).collect();
+            assert!(
+                wanted.is_subset(&seen_ids),
+                "expected {wanted:?} inside bulk purge {seen_ids:?}"
+            );
         }
+        other => panic!("expected MessagesPurged, got {other:?}"),
     }
 
     // Alex has 0 messages left; Sam's message is untouched.

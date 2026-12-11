@@ -1,15 +1,20 @@
+use std::collections::HashSet;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 
 use axum::{
-    body::Body,
+    body::{Body, HttpBody},
     extract::{ConnectInfo, Path, Query, Request, State},
     http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
-use futures::TryStreamExt;
+use chrono::{DateTime, Datelike, NaiveDateTime, Utc};
+use futures::{StreamExt, TryStreamExt};
 use mchub_models::{SeerrAuthType, SeerrConnectRequest, WsServerEvent};
 use serde::Deserialize;
 use tracing::{error, warn};
@@ -17,6 +22,7 @@ use url::Url;
 
 use crate::{
     auth::{self, AuthUser},
+    db::{Db, SessionRecord},
     error::{ApiError, ApiResult},
     state::AppState,
 };
@@ -820,9 +826,9 @@ pub fn merge_cookies(existing: Option<&str>, set_cookies: &[&str]) -> Option<Str
         }
     }
 
+    let now = Utc::now();
     for raw_set_cookie in set_cookies {
-        let mut segments = raw_set_cookie.split(';');
-        let Some(first) = segments.next() else {
+        let Some(first) = raw_set_cookie.split(';').next() else {
             continue;
         };
         let Some((raw_name, raw_val)) = first.split_once('=') else {
@@ -834,23 +840,7 @@ pub fn merge_cookies(existing: Option<&str>, set_cookies: &[&str]) -> Option<Str
             continue;
         }
 
-        let mut expired = val.is_empty();
-        for attr in segments {
-            let attr = attr.trim();
-            if let Some((k, v)) = attr.split_once('=') {
-                let key_lc = k.trim().to_ascii_lowercase();
-                let val_trimmed = v.trim();
-                if key_lc == "max-age" {
-                    if let Ok(secs) = val_trimmed.parse::<i64>() {
-                        if secs <= 0 {
-                            expired = true;
-                        }
-                    }
-                } else if key_lc == "expires" && val_trimmed.contains("1970") {
-                    expired = true;
-                }
-            }
-        }
+        let expired = val.is_empty() || cookie_header_is_expired(raw_set_cookie, now);
 
         if expired {
             jar.retain(|(existing_name, _)| existing_name != name);
@@ -871,6 +861,218 @@ pub fn merge_cookies(existing: Option<&str>, set_cookies: &[&str]) -> Option<Str
     }
 }
 
+fn cookie_header_is_expired(set_cookie: &str, now: DateTime<Utc>) -> bool {
+    let mut max_age: Option<i64> = None;
+    let mut expires: Option<DateTime<Utc>> = None;
+
+    for attr in set_cookie.split(';').skip(1) {
+        let Some((k, v)) = attr.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        if key.eq_ignore_ascii_case("max-age") {
+            if let Some(parsed) = parse_cookie_max_age(val) {
+                max_age = Some(parsed);
+            }
+        } else if key.eq_ignore_ascii_case("expires") {
+            if let Some(parsed) = parse_http_date(val) {
+                expires = Some(parsed);
+            }
+        }
+    }
+
+    if let Some(secs) = max_age {
+        return secs <= 0;
+    }
+    expires.is_some_and(|exp| exp <= now)
+}
+
+fn parse_cookie_max_age(val: &str) -> Option<i64> {
+    let digits = val.strip_prefix('-').unwrap_or(val);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(match val.parse::<i64>() {
+        Ok(secs) => secs,
+        Err(_) if val.starts_with('-') => i64::MIN,
+        Err(_) => i64::MAX,
+    })
+}
+
+fn is_valid_short_weekday(s: &str) -> bool {
+    matches!(
+        s.to_ascii_lowercase().as_str(),
+        "mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun"
+    )
+}
+
+fn is_valid_long_weekday(s: &str) -> bool {
+    matches!(
+        s.to_ascii_lowercase().as_str(),
+        "monday" | "tuesday" | "wednesday" | "thursday" | "friday" | "saturday" | "sunday"
+    )
+}
+
+fn pivot_rfc6265_two_digit_year(raw_year: i32) -> i32 {
+    let two_digit = raw_year.rem_euclid(100);
+    if two_digit <= 69 {
+        2000 + two_digit
+    } else {
+        1900 + two_digit
+    }
+}
+
+fn parse_comma_http_date_rest(rest: &str) -> Option<DateTime<Utc>> {
+    let year_len = rest
+        .split([' ', '-'])
+        .nth(2)
+        .filter(|tok| tok.bytes().all(|b| b.is_ascii_digit()))
+        .map(str::len);
+    match year_len {
+        Some(4) => {
+            for fmt in [
+                "%d %b %Y %H:%M:%S GMT",
+                "%d-%b-%Y %H:%M:%S GMT",
+                "%d %b %Y %H:%M:%S UTC",
+                "%d-%b-%Y %H:%M:%S UTC",
+            ] {
+                if let Ok(dt) = NaiveDateTime::parse_from_str(rest, fmt) {
+                    if dt.year() >= 1601 {
+                        return Some(dt.and_utc());
+                    }
+                }
+            }
+            None
+        }
+        Some(2) => {
+            for fmt in [
+                "%d %b %y %H:%M:%S GMT",
+                "%d-%b-%y %H:%M:%S GMT",
+                "%d %b %y %H:%M:%S UTC",
+                "%d-%b-%y %H:%M:%S UTC",
+            ] {
+                if let Ok(dt) = NaiveDateTime::parse_from_str(rest, fmt) {
+                    let pivoted = pivot_rfc6265_two_digit_year(dt.year());
+                    return dt.with_year(pivoted).map(|adjusted| adjusted.and_utc());
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn parse_http_date(raw: &str) -> Option<DateTime<Utc>> {
+    let val = raw.trim();
+    if let Some((weekday, rest)) = val.split_once(',') {
+        let weekday = weekday.trim();
+        let rest = rest.trim();
+        if is_valid_short_weekday(weekday) || is_valid_long_weekday(weekday) {
+            if let Some(dt) = parse_comma_http_date_rest(rest) {
+                return Some(dt);
+            }
+        }
+        return DateTime::parse_from_rfc2822(val)
+            .ok()
+            .filter(|dt| dt.year() >= 1601)
+            .map(|dt| dt.with_timezone(&Utc));
+    }
+
+    if let Some((weekday, rest)) = val.split_once(' ') {
+        if is_valid_short_weekday(weekday) {
+            if let Ok(dt) = NaiveDateTime::parse_from_str(rest.trim_start(), "%b %e %H:%M:%S %Y") {
+                if dt.year() >= 1601 {
+                    return Some(dt.and_utc());
+                }
+            }
+        }
+    }
+
+    None
+}
+
+enum CookieRotationResult {
+    Updated(Option<Vec<u8>>),
+    SkippedStale(Box<SessionRecord>),
+    SessionMissing,
+}
+
+async fn update_session_seerr_blocking(
+    db: Db,
+    token_hash: String,
+    seerr_cookies_enc: Option<Vec<u8>>,
+    seerr_username: Option<String>,
+    seerr_email: Option<String>,
+    seerr_last_error: Option<String>,
+) -> ApiResult<()> {
+    tokio::task::spawn_blocking(move || {
+        db.update_session_seerr(
+            &token_hash,
+            seerr_cookies_enc.as_deref(),
+            seerr_username.as_deref(),
+            seerr_email.as_deref(),
+            seerr_last_error.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))?
+}
+
+async fn rotate_session_seerr_cookies(
+    state: &AppState,
+    token_hash: &str,
+    had_initial_cookies: bool,
+    initial_generation: u64,
+    set_cookie_values: Vec<String>,
+) -> ApiResult<CookieRotationResult> {
+    let _cookie_guard = state.seerr_cookie_locks.lock_owned(token_hash).await;
+    let generation_changed = state.seerr_cookie_locks.generation(token_hash) != initial_generation;
+    let db = state.db.clone();
+    let crypto = state.crypto.clone();
+    let token_hash = token_hash.to_string();
+
+    tokio::task::spawn_blocking(move || -> ApiResult<CookieRotationResult> {
+        let Some(latest_session) = db.get_session(&token_hash)? else {
+            return Ok(CookieRotationResult::SessionMissing);
+        };
+        let latest_cookies = latest_session
+            .seerr_cookies_enc
+            .as_deref()
+            .and_then(|enc| crypto.decrypt_str(enc).ok())
+            .filter(|s| !s.trim().is_empty());
+
+        if generation_changed || (had_initial_cookies && latest_cookies.is_none()) {
+            return Ok(CookieRotationResult::SkippedStale(Box::new(latest_session)));
+        }
+
+        let refs: Vec<&str> = set_cookie_values.iter().map(String::as_str).collect();
+        let merged = merge_cookies(latest_cookies.as_deref(), &refs);
+        let enc_opt = match merged.as_deref() {
+            Some(jar) => match crypto.encrypt_str(jar) {
+                Ok(enc) => Some(enc),
+                Err(e) => {
+                    error!(error = %e, "Failed encrypting rotated Seerr cookies");
+                    return Err(ApiError::Internal("Internal server error".to_string()));
+                }
+            },
+            None => None,
+        };
+        let (next_user, next_email) = if enc_opt.is_some() {
+            (
+                latest_session.seerr_username.as_deref(),
+                latest_session.seerr_email.as_deref(),
+            )
+        } else {
+            (None, None)
+        };
+        db.update_session_seerr(&token_hash, enc_opt.as_deref(), next_user, next_email, None)?;
+        Ok(CookieRotationResult::Updated(enc_opt))
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))?
+}
+
 fn upsert_cookie(jar: &mut Vec<(String, String)>, name: &str, val: &str) {
     if let Some(entry) = jar.iter_mut().find(|(k, _)| k == name) {
         entry.1 = val.to_string();
@@ -888,9 +1090,10 @@ pub fn api_router() -> Router<Arc<AppState>> {
 
 async fn get_status(
     State(state): State<Arc<AppState>>,
-    auth: AuthUser,
+    mut auth: AuthUser,
     Query(query): Query<StatusQuery>,
 ) -> ApiResult<Response> {
+    crate::jellyfin::revalidate_session(&state, &mut auth, false).await?;
     let mut session = auth.session.clone();
 
     if query.verify {
@@ -898,6 +1101,7 @@ async fn get_status(
             state.config.jellyseerr_url.as_deref(),
             auth.seerr_cookies.as_deref(),
         ) {
+            let initial_cookie_gen = state.seerr_cookie_locks.generation(&session.token_hash);
             let me_url = format!("{seerr_base}/api/v1/auth/me");
             match state
                 .http
@@ -911,17 +1115,55 @@ async fn get_status(
                     if status_code == StatusCode::UNAUTHORIZED
                         || status_code == StatusCode::FORBIDDEN
                     {
-                        state.db.update_session_seerr(
-                            &session.token_hash,
-                            None,
-                            None,
-                            None,
-                            Some(SEERR_EXPIRED_MSG),
-                        )?;
-                        session.seerr_cookies_enc = None;
-                        session.seerr_username = None;
-                        session.seerr_email = None;
-                        session.seerr_last_error = Some(SEERR_EXPIRED_MSG.to_string());
+                        let _cookie_guard = state
+                            .seerr_cookie_locks
+                            .lock_owned(&session.token_hash)
+                            .await;
+                        let db = state.db.clone();
+                        let crypto = state.crypto.clone();
+                        let token_hash = session.token_hash.clone();
+                        let checked_cookies = cookies.to_string();
+                        let (latest_session, cleared) = tokio::task::spawn_blocking(
+                            move || -> ApiResult<(Option<SessionRecord>, bool)> {
+                                let Some(mut latest) = db.get_session(&token_hash)? else {
+                                    return Ok((None, false));
+                                };
+                                let current_cookies = latest
+                                    .seerr_cookies_enc
+                                    .as_deref()
+                                    .and_then(|enc| crypto.decrypt_str(enc).ok())
+                                    .filter(|s| !s.trim().is_empty());
+                                let mut cleared = false;
+                                if current_cookies.as_deref() == Some(checked_cookies.as_str()) {
+                                    db.update_session_seerr(
+                                        &token_hash,
+                                        None,
+                                        None,
+                                        None,
+                                        Some(SEERR_EXPIRED_MSG),
+                                    )?;
+                                    latest.seerr_cookies_enc = None;
+                                    latest.seerr_username = None;
+                                    latest.seerr_email = None;
+                                    latest.seerr_last_error = Some(SEERR_EXPIRED_MSG.to_string());
+                                    cleared = true;
+                                }
+                                Ok((Some(latest), cleared))
+                            },
+                        )
+                        .await
+                        .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
+                        if cleared {
+                            state
+                                .seerr_cookie_locks
+                                .bump_generation(&session.token_hash);
+                        }
+                        let Some(updated) = latest_session else {
+                            return Err(ApiError::Unauthorized(
+                                "Session expired or invalid".into(),
+                            ));
+                        };
+                        session = updated;
                     } else if status_code.is_success() {
                         let set_cookie_values: Vec<String> = resp
                             .headers()
@@ -930,22 +1172,31 @@ async fn get_status(
                             .filter_map(|v| v.to_str().ok().map(str::to_string))
                             .collect();
                         if !set_cookie_values.is_empty() {
-                            let refs: Vec<&str> =
-                                set_cookie_values.iter().map(String::as_str).collect();
-                            if let Some(merged) = merge_cookies(Some(cookies), &refs) {
-                                let enc = state.crypto.encrypt_str(&merged).map_err(|e| {
-                                    error!(error = %e, "Failed encrypting refreshed Seerr cookies");
-                                    ApiError::Internal("Internal server error".to_string())
-                                })?;
-                                state.db.update_session_seerr(
-                                    &session.token_hash,
-                                    Some(&enc),
-                                    session.seerr_username.as_deref(),
-                                    session.seerr_email.as_deref(),
-                                    None,
-                                )?;
-                                session.seerr_cookies_enc = Some(enc);
-                                session.seerr_last_error = None;
+                            match rotate_session_seerr_cookies(
+                                &state,
+                                &session.token_hash,
+                                true,
+                                initial_cookie_gen,
+                                set_cookie_values,
+                            )
+                            .await?
+                            {
+                                CookieRotationResult::Updated(enc_opt) => {
+                                    session.seerr_cookies_enc = enc_opt;
+                                    if session.seerr_cookies_enc.is_none() {
+                                        session.seerr_username = None;
+                                        session.seerr_email = None;
+                                    }
+                                    session.seerr_last_error = None;
+                                }
+                                CookieRotationResult::SkippedStale(latest) => {
+                                    session = *latest;
+                                }
+                                CookieRotationResult::SessionMissing => {
+                                    return Err(ApiError::Unauthorized(
+                                        "Session expired or invalid".into(),
+                                    ));
+                                }
                             }
                         }
                     }
@@ -965,11 +1216,12 @@ async fn connect_seerr(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     remote: auth::OptionalConnectInfo,
-    auth: AuthUser,
+    mut auth: AuthUser,
     Json(req): Json<SeerrConnectRequest>,
 ) -> ApiResult<Response> {
     let peer = remote.0;
     auth::verify_csrf_origin_for_peer(&state.config, &headers, peer)?;
+    crate::jellyfin::revalidate_session(&state, &mut auth, false).await?;
 
     let username = req.username.trim();
     if username.is_empty() || req.password.is_empty() {
@@ -1016,13 +1268,24 @@ async fn connect_seerr(
             ApiError::Internal("Internal server error".to_string())
         })?;
 
-    state.db.update_session_seerr(
-        &auth.session.token_hash,
-        Some(&enc),
-        outcome.username.as_deref(),
-        outcome.email.as_deref(),
-        None,
-    )?;
+    {
+        let _cookie_guard = state
+            .seerr_cookie_locks
+            .lock_owned(&auth.session.token_hash)
+            .await;
+        update_session_seerr_blocking(
+            state.db.clone(),
+            auth.session.token_hash.clone(),
+            Some(enc.clone()),
+            outcome.username.clone(),
+            outcome.email.clone(),
+            None,
+        )
+        .await?;
+        state
+            .seerr_cookie_locks
+            .bump_generation(&auth.session.token_hash);
+    }
 
     let mut updated_session = auth.session.clone();
     updated_session.seerr_cookies_enc = Some(enc);
@@ -1045,13 +1308,29 @@ async fn disconnect_seerr(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     remote: auth::OptionalConnectInfo,
-    auth: AuthUser,
+    mut auth: AuthUser,
 ) -> ApiResult<Response> {
     auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
+    crate::jellyfin::revalidate_session(&state, &mut auth, false).await?;
 
-    state
-        .db
-        .update_session_seerr(&auth.session.token_hash, None, None, None, None)?;
+    {
+        let _cookie_guard = state
+            .seerr_cookie_locks
+            .lock_owned(&auth.session.token_hash)
+            .await;
+        update_session_seerr_blocking(
+            state.db.clone(),
+            auth.session.token_hash.clone(),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await?;
+        state
+            .seerr_cookie_locks
+            .bump_generation(&auth.session.token_hash);
+    }
 
     let mut updated_session = auth.session.clone();
     updated_session.seerr_cookies_enc = None;
@@ -1099,13 +1378,22 @@ async fn handle_proxy(
     req: Request,
     is_passthrough: bool,
 ) -> Response {
-    let auth = match auth::load_auth_user(&state, req.headers()) {
-        Ok(auth) => auth,
-        Err(err) => {
+    let state_for_auth = Arc::clone(&state);
+    let headers_for_auth = req.headers().clone();
+    let mut auth = match tokio::task::spawn_blocking(move || {
+        auth::load_auth_user(&state_for_auth, &headers_for_auth)
+    })
+    .await
+    {
+        Ok(Ok(auth)) => auth,
+        Ok(Err(err)) => {
             if !is_passthrough && accepts_html(req.method(), req.headers()) {
                 return unauthenticated_html_response();
             }
             return err.into_response();
+        }
+        Err(e) => {
+            return ApiError::Internal(format!("Blocking task failed: {e}")).into_response();
         }
     };
 
@@ -1119,6 +1407,16 @@ async fn handle_proxy(
         }
     }
 
+    if let Err(err) = crate::jellyfin::revalidate_session(&state, &mut auth, false).await {
+        if !is_passthrough
+            && matches!(err, ApiError::Unauthorized(_))
+            && accepts_html(req.method(), req.headers())
+        {
+            return unauthenticated_html_response();
+        }
+        return err.into_response();
+    }
+
     if req.uri().path().contains("//") || (!is_passthrough && raw_path.starts_with('/')) {
         return ApiError::BadRequest("Invalid double slash in proxy path.".to_string())
             .into_response();
@@ -1129,18 +1427,12 @@ async fn handle_proxy(
         Err(err) => return err.into_response(),
     };
 
-    if state.config.jellyseerr_url.is_none() {
+    let Some(seerr_base) = state.config.jellyseerr_url.as_deref() else {
         if !is_passthrough && state.config.demo_mode {
             return serve_demo_seerr(&auth, &clean_path);
         }
         return ApiError::NotFound("Jellyseerr is not configured.".to_string()).into_response();
-    }
-
-    let seerr_base = state
-        .config
-        .jellyseerr_url
-        .as_deref()
-        .expect("checked is_some above");
+    };
 
     let target_url = match build_target_url(seerr_base, &clean_path, req.uri().query()) {
         Ok(u) => u,
@@ -1644,15 +1936,36 @@ async fn forward_to_seerr(
         }
     };
 
-    let req_bytes = match axum::body::to_bytes(body, MAX_PROXY_REQ_BYTES).await {
-        Ok(b) => b,
-        Err(_) => {
+    let mut content_length: Option<u64> = None;
+    for val in parts.headers.get_all(header::CONTENT_LENGTH) {
+        let Some(len) = val
+            .to_str()
+            .ok()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|s| s.parse::<u64>().ok())
+        else {
+            return ApiError::BadRequest("Invalid Content-Length header.".to_string())
+                .into_response();
+        };
+        if content_length.is_some_and(|prev| prev != len) {
+            return ApiError::BadRequest("Conflicting Content-Length headers.".to_string())
+                .into_response();
+        }
+        if len > MAX_PROXY_REQ_BYTES as u64 {
             return ApiError::PayloadTooLarge(
                 "Request body exceeds 16 MiB proxy limit.".to_string(),
             )
             .into_response();
         }
-    };
+        content_length = Some(len);
+    }
+
+    let exact_body_len = HttpBody::size_hint(&body).exact();
+    if exact_body_len.is_some_and(|len| len > MAX_PROXY_REQ_BYTES as u64) {
+        return ApiError::PayloadTooLarge("Request body exceeds 16 MiB proxy limit.".to_string())
+            .into_response();
+    }
 
     let target_path_raw = target_url.path().to_string();
     let canonical_target_path = match canonicalize_proxy_path(&target_path_raw) {
@@ -1661,9 +1974,10 @@ async fn forward_to_seerr(
     };
 
     let mut builder = state.proxy_http.request(method, target_url);
+    let req_connection_headers = collect_connection_header_names(&parts.headers);
 
     for (name, value) in parts.headers.iter() {
-        if is_stripped_request_header(name.as_str()) {
+        if is_stripped_request_header(name.as_str()) || req_connection_headers.contains(name) {
             continue;
         }
         if let (Ok(rname), Ok(rval)) = (
@@ -1674,22 +1988,64 @@ async fn forward_to_seerr(
         }
     }
 
+    if let Some(len) = content_length {
+        if !req_connection_headers.contains(&header::CONTENT_LENGTH) {
+            builder = builder.header(reqwest::header::CONTENT_LENGTH, len);
+        }
+    }
+
     if let Some(cookies) = auth.seerr_cookies.as_deref().filter(|s| !s.is_empty()) {
         builder = builder.header(reqwest::header::COOKIE, cookies);
     }
 
-    if !req_bytes.is_empty() {
-        builder = builder.body(req_bytes);
+    let initial_cookie_gen = state
+        .seerr_cookie_locks
+        .generation(&auth.session.token_hash);
+    let has_body = content_length.map_or_else(
+        || {
+            parts.headers.contains_key(header::TRANSFER_ENCODING)
+                || (!matches!(parts.method, Method::GET | Method::HEAD | Method::OPTIONS)
+                    && exact_body_len != Some(0))
+        },
+        |len| len > 0,
+    );
+    let body_exceeded = Arc::new(AtomicBool::new(false));
+    if has_body {
+        let mut received: usize = 0;
+        let exceeded_flag = Arc::clone(&body_exceeded);
+        let limited_stream = body.into_data_stream().map(move |chunk_res| {
+            let chunk = chunk_res.map_err(std::io::Error::other)?;
+            received = received.saturating_add(chunk.len());
+            if received > MAX_PROXY_REQ_BYTES {
+                exceeded_flag.store(true, Ordering::Release);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "request body too large",
+                ));
+            }
+            Ok(chunk)
+        });
+        builder = builder.body(reqwest::Body::wrap_stream(limited_stream));
     }
 
     let upstream = match builder.send().await {
         Ok(resp) => resp,
         Err(err) => {
+            if body_exceeded.load(Ordering::Acquire) {
+                return ApiError::PayloadTooLarge(
+                    "Request body exceeds 16 MiB proxy limit.".to_string(),
+                )
+                .into_response();
+            }
             warn!(error = %err.without_url(), "Jellyseerr upstream proxy error");
             return ApiError::BadGateway("Failed to reach Jellyseerr upstream.".to_string())
                 .into_response();
         }
     };
+    if body_exceeded.load(Ordering::Acquire) {
+        return ApiError::PayloadTooLarge("Request body exceeds 16 MiB proxy limit.".to_string())
+            .into_response();
+    }
 
     // Capture and persist any refreshed/rotated Set-Cookie headers back into SQLite.
     let set_cookie_values: Vec<String> = upstream
@@ -1700,50 +2056,20 @@ async fn forward_to_seerr(
         .collect();
 
     if !set_cookie_values.is_empty() {
-        let latest_session = match state.db.get_session(&auth.session.token_hash) {
-            Ok(Some(sess)) => sess,
-            Ok(None) => {
+        match rotate_session_seerr_cookies(
+            state,
+            &auth.session.token_hash,
+            auth.seerr_cookies.is_some(),
+            initial_cookie_gen,
+            set_cookie_values,
+        )
+        .await
+        {
+            Ok(CookieRotationResult::Updated(_) | CookieRotationResult::SkippedStale(_)) => {}
+            Ok(CookieRotationResult::SessionMissing) => {
                 return ApiError::Unauthorized("Session expired or invalid".into()).into_response();
             }
             Err(err) => return err.into_response(),
-        };
-        let latest_cookies = latest_session
-            .seerr_cookies_enc
-            .as_deref()
-            .and_then(|enc| state.crypto.decrypt_str(enc).ok())
-            .filter(|s| !s.trim().is_empty());
-
-        if !(auth.seerr_cookies.is_some() && latest_cookies.is_none()) {
-            let refs: Vec<&str> = set_cookie_values.iter().map(String::as_str).collect();
-            let merged = merge_cookies(latest_cookies.as_deref(), &refs);
-            let enc_opt = match merged.as_deref() {
-                Some(jar) => match state.crypto.encrypt_str(jar) {
-                    Ok(enc) => Some(enc),
-                    Err(e) => {
-                        error!(error = %e, "Failed encrypting rotated Seerr cookies");
-                        return ApiError::Internal("Internal server error".to_string())
-                            .into_response();
-                    }
-                },
-                None => None,
-            };
-            let (next_user, next_email) = if enc_opt.is_some() {
-                (
-                    latest_session.seerr_username.as_deref(),
-                    latest_session.seerr_email.as_deref(),
-                )
-            } else {
-                (None, None)
-            };
-            if let Err(err) = state.db.update_session_seerr(
-                &auth.session.token_hash,
-                enc_opt.as_deref(),
-                next_user,
-                next_email,
-                None,
-            ) {
-                return err.into_response();
-            }
         }
     }
 
@@ -1752,10 +2078,11 @@ async fn forward_to_seerr(
 
     let mut out_headers = HeaderMap::new();
     let mut is_html = false;
+    let resp_connection_headers = collect_connection_header_names(upstream.headers());
 
     for (name, value) in upstream.headers().iter() {
         let name_lc = name.as_str().to_ascii_lowercase();
-        if is_stripped_response_header(&name_lc) {
+        if is_stripped_response_header(&name_lc) || resp_connection_headers.contains(name) {
             continue;
         }
         if name_lc == "location" {
@@ -1892,6 +2219,23 @@ async fn forward_to_seerr(
         *resp.headers_mut() = out_headers;
         resp
     }
+}
+
+fn collect_connection_header_names(headers: &HeaderMap) -> HashSet<HeaderName> {
+    let mut names = HashSet::new();
+    for value in headers.get_all(header::CONNECTION) {
+        for part in value.as_bytes().split(|&b| b == b',') {
+            let trimmed = part.trim_ascii();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            if let Ok(name) = HeaderName::from_bytes(&lower) {
+                names.insert(name);
+            }
+        }
+    }
+    names
 }
 
 fn is_stripped_request_header(name: &str) -> bool {
@@ -2057,38 +2401,159 @@ fn rewrite_html(html: &str) -> String {
     inject_bridge_script(&rewritten_attrs)
 }
 
+fn is_tag_name_boundary(b: u8) -> bool {
+    b.is_ascii_whitespace() || b == b'>' || b == b'/'
+}
+
+fn match_rawtext_open_tag(slice: &[u8]) -> Option<&'static str> {
+    if slice.first() != Some(&b'<') {
+        return None;
+    }
+    for tag in ["script", "style", "textarea"] {
+        let after_idx = 1 + tag.len();
+        if slice.len() > after_idx
+            && slice[1..after_idx].eq_ignore_ascii_case(tag.as_bytes())
+            && is_tag_name_boundary(slice[after_idx])
+        {
+            return Some(tag);
+        }
+    }
+    None
+}
+
+fn matches_rawtext_close_tag(slice: &[u8], tag: &str) -> bool {
+    let after_idx = 2 + tag.len();
+    slice.len() > after_idx
+        && slice[0] == b'<'
+        && slice[1] == b'/'
+        && slice[2..after_idx].eq_ignore_ascii_case(tag.as_bytes())
+        && is_tag_name_boundary(slice[after_idx])
+}
+
+fn match_url_attr_prefix(slice: &[u8]) -> Option<usize> {
+    const PREFIXES: &[&[u8]] = &[
+        b"href=\"",
+        b"href='",
+        b"src=\"",
+        b"src='",
+        b"action=\"",
+        b"action='",
+    ];
+    PREFIXES.iter().find_map(|prefix| {
+        (slice.len() >= prefix.len() && slice[..prefix.len()].eq_ignore_ascii_case(prefix))
+            .then_some(prefix.len())
+    })
+}
+
 fn rewrite_root_relative_attrs(html: &str) -> String {
-    let lower = html.to_ascii_lowercase();
     let bytes = html.as_bytes();
     let mut out = String::with_capacity(html.len() + 256);
     let mut i = 0;
+    let mut in_open_tag = false;
+    let mut pending_rawtext: Option<&'static str> = None;
+    let mut rawtext_tag: Option<&'static str> = None;
+    let mut open_tag_quote: Option<u8> = None;
+    let mut expecting_attr_value = false;
 
     while i < bytes.len() {
-        let rest_lc = &lower[i..];
-        let matched_len = if rest_lc.starts_with("href=\"") || rest_lc.starts_with("href='") {
-            Some(6)
-        } else if rest_lc.starts_with("src=\"") || rest_lc.starts_with("src='") {
-            Some(5)
-        } else if rest_lc.starts_with("action=\"") || rest_lc.starts_with("action='") {
-            Some(8)
-        } else {
-            None
-        };
+        if let Some(tag) = rawtext_tag {
+            if matches_rawtext_close_tag(&bytes[i..], tag) {
+                let close_prefix_len = 2 + tag.len();
+                let end = bytes[i + close_prefix_len..]
+                    .iter()
+                    .position(|&b| b == b'>')
+                    .map_or(bytes.len(), |rel| i + close_prefix_len + rel + 1);
+                out.push_str(&html[i..end]);
+                i = end;
+                rawtext_tag = None;
+                continue;
+            }
+            let end = bytes[i + 1..]
+                .iter()
+                .position(|&b| b == b'<')
+                .map_or(bytes.len(), |rel| i + 1 + rel);
+            out.push_str(&html[i..end]);
+            i = end;
+            continue;
+        }
 
-        if let Some(prefix_len) = matched_len {
-            let boundary_ok = i == 0 || bytes[i - 1].is_ascii_whitespace();
-            if boundary_ok && i + prefix_len <= bytes.len() {
-                let quote = bytes[i + prefix_len - 1] as char;
-                let after = &html[i + prefix_len..];
-                if after.starts_with('/')
-                    && !after.starts_with("//")
-                    && !is_already_prefixed_or_hub(after, quote)
-                {
+        if !in_open_tag {
+            if bytes[i..].starts_with(b"<!--") {
+                let end = bytes[i + 4..]
+                    .windows(3)
+                    .position(|w| w == b"-->")
+                    .map_or(bytes.len(), |rel| i + 4 + rel + 3);
+                out.push_str(&html[i..end]);
+                i = end;
+                continue;
+            }
+            if let Some(tag) = match_rawtext_open_tag(&bytes[i..]) {
+                let open_prefix_len = 1 + tag.len();
+                out.push_str(&html[i..i + open_prefix_len]);
+                i += open_prefix_len;
+                in_open_tag = true;
+                pending_rawtext = Some(tag);
+                open_tag_quote = None;
+                expecting_attr_value = false;
+                continue;
+            }
+            if bytes[i] == b'<'
+                && bytes
+                    .get(i + 1)
+                    .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'!' || *c == b'?')
+            {
+                out.push('<');
+                i += 1;
+                in_open_tag = true;
+                open_tag_quote = None;
+                expecting_attr_value = false;
+                continue;
+            }
+            let end = bytes[i + 1..]
+                .iter()
+                .position(|&b| b == b'<')
+                .map_or(bytes.len(), |rel| i + 1 + rel);
+            out.push_str(&html[i..end]);
+            i = end;
+            continue;
+        }
+
+        let b = bytes[i];
+        if let Some(quote) = open_tag_quote {
+            if b == quote {
+                open_tag_quote = None;
+            }
+        } else {
+            if let Some(prefix_len) = match_url_attr_prefix(&bytes[i..]) {
+                let boundary_ok = i > 0 && bytes[i - 1].is_ascii_whitespace();
+                if boundary_ok {
+                    let quote_byte = bytes[i + prefix_len - 1];
+                    let after = &html[i + prefix_len..];
+                    open_tag_quote = Some(quote_byte);
+                    expecting_attr_value = false;
                     out.push_str(&html[i..i + prefix_len]);
-                    out.push_str("/seerr-proxy");
+                    if after.starts_with('/')
+                        && !after.starts_with("//")
+                        && !is_already_prefixed_or_hub(after, quote_byte as char)
+                    {
+                        out.push_str("/seerr-proxy");
+                    }
                     i += prefix_len;
                     continue;
                 }
+            }
+
+            if b == b'>' {
+                in_open_tag = false;
+                rawtext_tag = pending_rawtext.take();
+                expecting_attr_value = false;
+            } else if b == b'=' {
+                expecting_attr_value = true;
+            } else if expecting_attr_value && (b == b'"' || b == b'\'') {
+                open_tag_quote = Some(b);
+                expecting_attr_value = false;
+            } else if !b.is_ascii_whitespace() {
+                expecting_attr_value = false;
             }
         }
 
@@ -2263,5 +2728,144 @@ mod tests {
         assert!(out.contains(r#"<img src="//cdn.example/x.png"/>"#));
         assert!(out.contains(r#"<a href="/seerr-proxy/ok">OK</a>"#));
         assert!(out.contains(r#"<a href="/api/hub/health">Hub</a>"#));
+    }
+
+    #[test]
+    fn cookie_header_is_expired_handles_max_age_and_http_dates() {
+        let now = DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        assert!(cookie_header_is_expired("sid=abc; Max-Age=0; Path=/", now));
+        assert!(cookie_header_is_expired("sid=abc; max-age=-5", now));
+        // RFC 6265 §5.2.2 rejects leading '+' on Max-Age and falls back to Expires.
+        assert!(cookie_header_is_expired(
+            "sid=abc; Max-Age=+60; Expires=Mon, 15 Jun 2020 12:30:00 GMT",
+            now,
+        ));
+        assert!(cookie_header_is_expired(
+            "sid=abc; Expires=Thu, 01-Jan-70 00:00:01 GMT",
+            now,
+        ));
+        assert!(!cookie_header_is_expired(
+            "sid=abc; Expires=Mon, 01 Jan 60 00:00:00 GMT",
+            now,
+        ));
+        assert!(!cookie_header_is_expired(
+            "sid=abc; Expires=Mon, 15 Jun 2020 12:30:00 GMT; Max-Age=60",
+            now,
+        ));
+        assert!(cookie_header_is_expired(
+            "sid=abc; Max-Age=60; Max-Age=0",
+            now,
+        ));
+        assert!(!cookie_header_is_expired(
+            "sid=abc; Max-Age=0; Max-Age=60",
+            now,
+        ));
+
+        // IMF-fixdate / RFC 2822 (including non-1970 past dates and hyphenated form)
+        assert!(cookie_header_is_expired(
+            "sid=abc; Expires=Mon, 15 Jun 2020 12:30:00 GMT",
+            now,
+        ));
+        assert!(cookie_header_is_expired(
+            "sid=abc; Expires=Mon, 15-Jun-2020 12:30:00 GMT",
+            now,
+        ));
+        assert!(!cookie_header_is_expired(
+            "sid=abc; Expires=Sat, 15 Jun 2030 12:30:00 GMT",
+            now,
+        ));
+
+        // Obsolete RFC 850 two-digit year pivot (70..=99 -> 19xx, 00..=69 -> 20xx)
+        assert!(cookie_header_is_expired(
+            "sid=abc; Expires=Friday, 31-Dec-99 23:59:59 GMT",
+            now,
+        ));
+        assert!(!cookie_header_is_expired(
+            "sid=abc; Expires=Sunday, 01-Jan-40 00:00:00 GMT",
+            now,
+        ));
+
+        // ANSI C asctime() format
+        assert!(cookie_header_is_expired(
+            "sid=abc; Expires=Sat Mar  5 08:09:10 2022",
+            now,
+        ));
+        assert!(!cookie_header_is_expired(
+            "sid=abc; Expires=Sat Nov  6 08:49:37 2032",
+            now,
+        ));
+
+        // Invalid Expires attributes are ignored rather than matched by substring
+        assert!(!cookie_header_is_expired(
+            "sid=abc; Expires=not-a-date",
+            now
+        ));
+        assert!(!cookie_header_is_expired("sid=abc; Expires=1970", now));
+        assert!(!cookie_header_is_expired("sid=abc; Path=/; HttpOnly", now));
+
+        let merged = merge_cookies(
+            Some("connect.sid=abc; stale=1"),
+            &["stale=1; Expires=Mon, 15 Jun 2020 12:30:00 GMT"],
+        )
+        .unwrap();
+        assert_eq!(merged, "connect.sid=abc");
+    }
+
+    #[test]
+    fn collect_connection_header_names_parses_mixed_case_tokens() {
+        let mut headers = HeaderMap::new();
+        headers.append(
+            header::CONNECTION,
+            HeaderValue::from_static("keep-alive, X-Custom-Hop, , X-Another-One "),
+        );
+        headers.append(
+            header::CONNECTION,
+            HeaderValue::from_static("X-Third-Hop, x-custom-hop"),
+        );
+
+        let names = collect_connection_header_names(&headers);
+        assert_eq!(names.len(), 4);
+        assert!(names.contains(&HeaderName::from_static("keep-alive")));
+        assert!(names.contains(&HeaderName::from_static("x-custom-hop")));
+        assert!(names.contains(&HeaderName::from_static("x-another-one")));
+        assert!(names.contains(&HeaderName::from_static("x-third-hop")));
+        assert!(!names.contains(&header::CONTENT_TYPE));
+    }
+
+    #[test]
+    fn rewrite_html_skips_rawtext_element_bodies_but_rewrites_opening_tags() {
+        let raw = concat!(
+            r#"<!doctype html><html><head>"#,
+            r#"<link rel="stylesheet" href="/app.css">"#,
+            r#"<script src="/app.js">const x = 'href="/foo"';</script>"#,
+            r#"<SCRIPT src="/upper.js">const y = 'src="/nope"';</SCRIPT>"#,
+            r#"<script data-gt="a>b" src="/gt.js">const z = 'action="/no"';</script>"#,
+            r#"<style>/* src="/bar" */</style>"#,
+            r#"</head><body>"#,
+            r#"<textarea><a href="/baz"></textarea>"#,
+            r#"<!-- <script> href="/in-comment" -->"#,
+            r#"<meta content="<script>">"#,
+            r#"<a href="/after">After</a>"#,
+            r#"</body></html>"#,
+        );
+        let out = rewrite_html(raw);
+
+        assert!(out.contains(r#"<link rel="stylesheet" href="/seerr-proxy/app.css">"#));
+        assert!(
+            out.contains(r#"<script src="/seerr-proxy/app.js">const x = 'href="/foo"';</script>"#)
+        );
+        assert!(out
+            .contains(r#"<SCRIPT src="/seerr-proxy/upper.js">const y = 'src="/nope"';</SCRIPT>"#));
+        assert!(out.contains(
+            r#"<script data-gt="a>b" src="/seerr-proxy/gt.js">const z = 'action="/no"';</script>"#
+        ));
+        assert!(out.contains(r#"<style>/* src="/bar" */</style>"#));
+        assert!(out.contains(r#"<textarea><a href="/baz"></textarea>"#));
+        assert!(out.contains(r#"<!-- <script> href="/in-comment" -->"#));
+        assert!(out.contains(r#"<meta content="<script>">"#));
+        assert!(out.contains(r#"<a href="/seerr-proxy/after">After</a>"#));
     }
 }
