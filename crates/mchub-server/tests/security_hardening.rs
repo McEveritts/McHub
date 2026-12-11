@@ -390,7 +390,7 @@ async fn s02_s05_s18_s21_seerr_proxy_canonicalization_redirects_cache_and_errors
             }),
         )
         .route(
-            "/*path",
+            "/{*path}",
             get(|req: axum::extract::Request| async move {
                 let path = req.uri().path().to_string();
                 if path.to_ascii_lowercase().starts_with("/imageproxy/") {
@@ -638,7 +638,7 @@ async fn seerr_proxy_keeps_turbopack_next_chunks_unprefixed_and_serves_root_pass
             }),
         )
         .route(
-            "/_next/static/chunks/*rest",
+            "/_next/static/chunks/{*rest}",
             get(move |req: axum::extract::Request| async move {
                 if req.uri().path() != chunk_path {
                     return StatusCode::NOT_FOUND.into_response();

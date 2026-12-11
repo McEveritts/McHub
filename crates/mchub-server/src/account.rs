@@ -1,8 +1,7 @@
-use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::{
-    extract::{ConnectInfo, State},
+    extract::State,
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -98,10 +97,10 @@ async fn delete_account_data(
     State(state): State<Arc<AppState>>,
     mut auth: AuthUser,
     headers: HeaderMap,
-    remote: Option<ConnectInfo<SocketAddr>>,
+    remote: auth::OptionalConnectInfo,
     Json(req): Json<DeleteAccountDataRequest>,
 ) -> ApiResult<Response> {
-    let peer = remote.map(|c| c.0);
+    let peer = remote.0;
     auth::verify_csrf_origin_for_peer(&state.config, &headers, peer)?;
     crate::jellyfin::revalidate_session(&state, &mut auth, false).await?;
 

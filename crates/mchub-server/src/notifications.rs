@@ -1,9 +1,8 @@
 use std::collections::HashSet;
-use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::{
-    extract::{ConnectInfo, Path, Query, State},
+    extract::{Path, Query, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -104,7 +103,7 @@ pub fn api_router() -> Router<Arc<AppState>> {
             get(get_notification_prefs).put(update_notification_prefs),
         )
         .route("/read-all", post(mark_all_read))
-        .route("/:id/read", post(mark_one_read))
+        .route("/{id}/read", post(mark_one_read))
 }
 
 async fn get_notification_prefs(
@@ -134,10 +133,10 @@ async fn update_notification_prefs(
     State(state): State<Arc<AppState>>,
     mut auth: AuthUser,
     headers: HeaderMap,
-    remote: Option<ConnectInfo<SocketAddr>>,
+    remote: auth::OptionalConnectInfo,
     Json(req): Json<UpdateNotificationPrefsRequest>,
 ) -> ApiResult<Response> {
-    let peer = remote.map(|c| c.0);
+    let peer = remote.0;
     auth::verify_csrf_origin_for_peer(&state.config, &headers, peer)?;
     crate::jellyfin::revalidate_session(&state, &mut auth, false).await?;
 
@@ -237,10 +236,10 @@ async fn mark_all_read(
 pub async fn seerr_webhook_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    remote: Option<ConnectInfo<SocketAddr>>,
+    remote: auth::OptionalConnectInfo,
     Json(payload): Json<SeerrWebhookPayload>,
 ) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
-    let ip = auth::client_ip_key(&state.config, &headers, remote.map(|c| c.0));
+    let ip = auth::client_ip_key(&state.config, &headers, remote.0);
     if let Err(retry_secs) = state.webhook_limiter.check_and_record(&ip) {
         return Err(ApiError::TooManyRequests(format!(
             "Too many webhook requests. Wait {retry_secs}s and try again."

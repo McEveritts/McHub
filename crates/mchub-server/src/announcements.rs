@@ -21,8 +21,8 @@ use crate::{
 pub fn api_router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/", get(list_announcements).post(create_announcement))
-        .route("/:id", delete(delete_announcement))
-        .route("/:id/dismiss", post(dismiss_announcement))
+        .route("/{id}", delete(delete_announcement))
+        .route("/{id}/dismiss", post(dismiss_announcement))
 }
 
 async fn list_announcements(

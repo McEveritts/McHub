@@ -1,8 +1,7 @@
-use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::{
-    extract::{ConnectInfo, Path, Query, State},
+    extract::{Path, Query, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     Json,
@@ -94,11 +93,11 @@ pub async fn report_message(
     State(state): State<Arc<AppState>>,
     mut auth: AuthUser,
     headers: HeaderMap,
-    remote: Option<ConnectInfo<SocketAddr>>,
+    remote: auth::OptionalConnectInfo,
     Path(message_id): Path<String>,
     Json(req): Json<CreateMessageReportRequest>,
 ) -> ApiResult<Response> {
-    let peer = remote.map(|c| c.0);
+    let peer = remote.0;
     auth::verify_csrf_origin_for_peer(&state.config, &headers, peer)?;
     crate::jellyfin::revalidate_session(&state, &mut auth, false).await?;
 
@@ -211,11 +210,11 @@ pub async fn resolve_report(
     State(state): State<Arc<AppState>>,
     mut auth: AuthUser,
     headers: HeaderMap,
-    remote: Option<ConnectInfo<SocketAddr>>,
+    remote: auth::OptionalConnectInfo,
     Path(report_id): Path<String>,
     Json(req): Json<ResolveMessageReportRequest>,
 ) -> ApiResult<Response> {
-    let peer = remote.map(|c| c.0);
+    let peer = remote.0;
     auth::verify_csrf_origin_for_peer(&state.config, &headers, peer)?;
     require_admin_revalidated(&state, &mut auth).await?;
 
@@ -366,10 +365,10 @@ pub async fn create_ban(
     State(state): State<Arc<AppState>>,
     mut auth: AuthUser,
     headers: HeaderMap,
-    remote: Option<ConnectInfo<SocketAddr>>,
+    remote: auth::OptionalConnectInfo,
     Json(req): Json<CreateBanRequest>,
 ) -> ApiResult<Response> {
-    let peer = remote.map(|c| c.0);
+    let peer = remote.0;
     auth::verify_csrf_origin_for_peer(&state.config, &headers, peer)?;
     require_admin_revalidated(&state, &mut auth).await?;
 
@@ -478,10 +477,10 @@ pub async fn delete_ban(
     State(state): State<Arc<AppState>>,
     mut auth: AuthUser,
     headers: HeaderMap,
-    remote: Option<ConnectInfo<SocketAddr>>,
+    remote: auth::OptionalConnectInfo,
     Path(user_id): Path<String>,
 ) -> ApiResult<Response> {
-    let peer = remote.map(|c| c.0);
+    let peer = remote.0;
     auth::verify_csrf_origin_for_peer(&state.config, &headers, peer)?;
     require_admin_revalidated(&state, &mut auth).await?;
 
@@ -520,10 +519,10 @@ pub async fn purge_user_messages(
     State(state): State<Arc<AppState>>,
     mut auth: AuthUser,
     headers: HeaderMap,
-    remote: Option<ConnectInfo<SocketAddr>>,
+    remote: auth::OptionalConnectInfo,
     Path(user_id): Path<String>,
 ) -> ApiResult<Response> {
-    let peer = remote.map(|c| c.0);
+    let peer = remote.0;
     auth::verify_csrf_origin_for_peer(&state.config, &headers, peer)?;
     require_admin_revalidated(&state, &mut auth).await?;
 

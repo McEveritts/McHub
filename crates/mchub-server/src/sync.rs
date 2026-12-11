@@ -23,7 +23,7 @@ pub fn api_router() -> Router<Arc<AppState>> {
         .route("/", get(get_sync_snapshot))
         .route("/state", put(update_workspace_state))
         .route("/drafts", put(upsert_draft))
-        .route("/drafts/:scope", delete(delete_draft))
+        .route("/drafts/{scope}", delete(delete_draft))
 }
 
 async fn get_sync_snapshot(

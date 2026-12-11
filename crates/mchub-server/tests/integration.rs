@@ -620,11 +620,11 @@ async fn spawn_mock_jellyfin() -> String {
             }),
         )
         .route(
-            "/Users/:uid/Items/Resume",
+            "/Users/{uid}/Items/Resume",
             get(|Path(_uid): Path<String>| async { Json(serde_json::json!({ "Items": [] })) }),
         )
         .route(
-            "/Users/:uid/Items",
+            "/Users/{uid}/Items",
             get(|Path(_uid): Path<String>| async { Json(serde_json::json!({ "Items": [] })) }),
         )
         .route(
@@ -642,7 +642,7 @@ async fn spawn_mock_jellyfin() -> String {
             get(|| async { Json(serde_json::json!({ "Items": [] })) }),
         )
         .route(
-            "/Items/:id/Images/Primary",
+            "/Items/{id}/Images/Primary",
             get(|Path(_id): Path<String>| async {
                 const PNG_1X1: &[u8] = &[
                     0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49,
@@ -1882,11 +1882,11 @@ async fn upcoming_drops_live_tv_now_next_and_pwa_assets() {
             }),
         )
         .route(
-            "/Users/:uid/Items/Resume",
+            "/Users/{uid}/Items/Resume",
             get(|| async { Json(serde_json::json!({ "Items": [] })) }),
         )
         .route(
-            "/Users/:uid/Items",
+            "/Users/{uid}/Items",
             get(|| async { Json(serde_json::json!({ "Items": [] })) }),
         )
         .route(

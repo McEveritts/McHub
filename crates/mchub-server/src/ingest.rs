@@ -1,10 +1,9 @@
 use std::collections::{BTreeSet, HashMap};
-use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::{
-    extract::{ConnectInfo, State},
+    extract::State,
     http::{HeaderMap, StatusCode},
     Json,
 };
@@ -560,10 +559,10 @@ fn validate_optional_item_id(raw: Option<String>) -> Result<Option<String>, Stri
 pub async fn just_added_webhook_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    remote: Option<ConnectInfo<SocketAddr>>,
+    remote: auth::OptionalConnectInfo,
     Json(payload): Json<Value>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    let ip = auth::client_ip_key(&state.config, &headers, remote.map(|c| c.0));
+    let ip = auth::client_ip_key(&state.config, &headers, remote.0);
     if let Err(retry_secs) = state.webhook_limiter.check_and_record(&ip) {
         return Err(ApiError::TooManyRequests(format!(
             "Too many webhook requests. Wait {retry_secs}s and try again."

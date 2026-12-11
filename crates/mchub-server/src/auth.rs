@@ -43,7 +43,6 @@ impl fmt::Debug for AuthUser {
     }
 }
 
-#[axum::async_trait]
 impl FromRequestParts<Arc<AppState>> for AuthUser {
     type Rejection = ApiError;
 
@@ -56,6 +55,26 @@ impl FromRequestParts<Arc<AppState>> for AuthUser {
         tokio::task::spawn_blocking(move || load_auth_user(&state, &headers))
             .await
             .map_err(|e| ApiError::Internal(format!("Auth lookup task failed: {e}")))?
+    }
+}
+
+/// Optional peer socket address from `ConnectInfo<SocketAddr>` (present under
+/// `into_make_service_with_connect_info`, absent in direct `oneshot` tests).
+#[derive(Clone, Copy, Debug)]
+pub struct OptionalConnectInfo(pub Option<SocketAddr>);
+
+impl<S> FromRequestParts<S> for OptionalConnectInfo
+where
+    S: Send + Sync,
+{
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        let addr = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|c| c.0);
+        Ok(Self(addr))
     }
 }
 
@@ -365,16 +384,16 @@ pub fn router() -> Router<Arc<AppState>> {
             "/auth/sessions/revoke-others",
             post(revoke_other_sessions_handler),
         )
-        .route("/auth/sessions/:id", delete(revoke_session_handler))
+        .route("/auth/sessions/{id}", delete(revoke_session_handler))
 }
 
 async fn login_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    remote: Option<ConnectInfo<SocketAddr>>,
+    remote: OptionalConnectInfo,
     Json(req): Json<LoginRequest>,
 ) -> ApiResult<Response> {
-    let peer = remote.map(|c| c.0);
+    let peer = remote.0;
     verify_csrf_origin_for_peer(&state.config, &headers, peer)?;
 
     let username = req.username.trim();
@@ -524,9 +543,9 @@ async fn login_handler(
 async fn logout_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    remote: Option<ConnectInfo<SocketAddr>>,
+    remote: OptionalConnectInfo,
 ) -> ApiResult<Response> {
-    let peer = remote.map(|c| c.0);
+    let peer = remote.0;
     verify_csrf_origin_for_peer(&state.config, &headers, peer)?;
 
     if let Some(raw_token) = extract_session_token(&headers) {
@@ -630,10 +649,10 @@ async fn revoke_session_handler(
     State(state): State<Arc<AppState>>,
     mut auth: AuthUser,
     headers: HeaderMap,
-    remote: Option<ConnectInfo<SocketAddr>>,
+    remote: OptionalConnectInfo,
     Path(session_id): Path<String>,
 ) -> ApiResult<Response> {
-    let peer = remote.map(|c| c.0);
+    let peer = remote.0;
     verify_csrf_origin_for_peer(&state.config, &headers, peer)?;
     crate::jellyfin::revalidate_session(&state, &mut auth, false).await?;
 
@@ -702,9 +721,9 @@ async fn revoke_other_sessions_handler(
     State(state): State<Arc<AppState>>,
     mut auth: AuthUser,
     headers: HeaderMap,
-    remote: Option<ConnectInfo<SocketAddr>>,
+    remote: OptionalConnectInfo,
 ) -> ApiResult<Response> {
-    let peer = remote.map(|c| c.0);
+    let peer = remote.0;
     verify_csrf_origin_for_peer(&state.config, &headers, peer)?;
     crate::jellyfin::revalidate_session(&state, &mut auth, false).await?;
 

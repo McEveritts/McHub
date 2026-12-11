@@ -2,7 +2,7 @@ use crate::auth::{self, AuthUser};
 use crate::error::{ApiError, ApiResult};
 use crate::jellyfin;
 use crate::state::AppState;
-use axum::extract::{ConnectInfo, Path, Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
 use axum::response::Response;
 use axum::routing::{get, post};
@@ -12,7 +12,6 @@ use mchub_models::{
     QuickConnectAuthorizeResponse, QuickConnectStatus, UpcomingDrop, MAX_SEARCH_QUERY_CHARS,
 };
 use serde::Deserialize;
-use std::net::SocketAddr;
 use std::sync::Arc;
 
 #[derive(Deserialize)]
@@ -37,8 +36,8 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/media/search", get(search_handler))
         .route("/media/live", get(live_handler))
         .route("/media/upcoming", get(upcoming_handler))
-        .route("/media/image/:item_id", get(item_image_handler))
-        .route("/users/:user_id/avatar", get(user_avatar_handler))
+        .route("/media/image/{item_id}", get(item_image_handler))
+        .route("/users/{user_id}/avatar", get(user_avatar_handler))
         .route("/jellyfin/quick-connect/status", get(qc_status_handler))
         .route(
             "/jellyfin/quick-connect/authorize",
@@ -126,11 +125,11 @@ async fn qc_status_handler(
 async fn qc_authorize_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    remote: Option<ConnectInfo<SocketAddr>>,
+    remote: auth::OptionalConnectInfo,
     auth: AuthUser,
     Json(req): Json<QuickConnectAuthorizeRequest>,
 ) -> ApiResult<Json<QuickConnectAuthorizeResponse>> {
-    let peer = remote.map(|c| c.0);
+    let peer = remote.0;
     auth::verify_csrf_origin_for_peer(&state.config, &headers, peer)?;
 
     let ip = auth::client_ip_key(&state.config, &headers, peer);

@@ -964,11 +964,11 @@ async fn get_status(
 async fn connect_seerr(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    remote: Option<ConnectInfo<SocketAddr>>,
+    remote: auth::OptionalConnectInfo,
     auth: AuthUser,
     Json(req): Json<SeerrConnectRequest>,
 ) -> ApiResult<Response> {
-    let peer = remote.map(|c| c.0);
+    let peer = remote.0;
     auth::verify_csrf_origin_for_peer(&state.config, &headers, peer)?;
 
     let username = req.username.trim();
