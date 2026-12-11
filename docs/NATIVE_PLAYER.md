@@ -396,8 +396,15 @@ deserialization so omitted `position_ticks` or `is_paused` keep the handle's sto
 | `start` | `POST /Sessions/Playing` `PlaybackStartInfo` |
 | `progress`, `pause`, `unpause`, `seek`, `volume_change`, `audio_track_change`, `subtitle_track_change`, `rate_change` | `POST /Sessions/Playing/Progress` `PlaybackProgressInfo` |
 | `ping` | `POST /Sessions/Playing/Ping?playSessionId=` (query only; a body returns 400) |
-| `stop` | `POST /Sessions/Playing/Stopped` `PlaybackStopInfo { Failed }` (which releases one shared live-stream consumer reference and kills the transcode in 12.4), calling `POST /LiveStreams/Close?liveStreamId=` **only** as a fallback if `Stopped` fails (transport error or non-2xx); cancels and drops the handle. A 500/502/503 answer is retried once after 250 ms (see §5); a timeout or transport error is not, because the upstream outcome is unknown. The report runs on a detached task that the handler awaits, so a client disconnecting mid-request can't cancel it after the handle has left the registry. |
+| `stop` | `POST /Sessions/Playing/Stopped` `PlaybackStopInfo { Failed }` (which releases one shared live-stream consumer reference and kills the transcode in 12.4), calling `POST /LiveStreams/Close?liveStreamId=` **only** as a fallback if `Stopped` fails (transport error or non-2xx); cancels and drops the handle. A 500 answer is retried once after 250 ms (see §5), and so is a proxy's 502/503 for a non-live handle; a timeout or transport error is not, because the upstream outcome is unknown. Live handles don't retry a 502/503, since a proxy error can hide a `Stopped` that already released the consumer reference; they keep the `Close` fallback. The report runs on a detached task that the handler awaits, so a client disconnecting mid-request can't cancel it after the handle has left the registry. |
 
+- **Report ordering per device:** all of a login's handles share one Jellyfin device id, so one
+  Jellyfin session, and `Stopped` clears that session's Now Playing whatever item it names. The
+  registry keeps a lock per device id: a stop holds it shared (including its retry), and
+  `start` and the progress-type events take it exclusively before calling Jellyfin. The next
+  item's `start` therefore lands after a stop that's still in flight, such as one waiting for
+  Jellyfin to kill the previous transcode. Each side waits at most 6 s, then reports anyway.
+  Pings don't take the lock.
 - **`PlaybackStartInfo`/`PlaybackProgressInfo` fields:**
   - `ItemId`, `MediaSourceId`, `PlaySessionId`, `LiveStreamId`
   - `PlayMethod`: `DirectPlay`, `DirectStream`, or `Transcode`
@@ -782,7 +789,10 @@ While a switch is in progress:
 selections.
 
 Audio in place applies only when `play_method != transcode`, `video.audioTracks` exists, and the
-track maps by order within the file.
+track maps by order within the file. The mapping must also check out: the file has at least two
+audio tracks and the browser lists exactly as many, and at each position a known language
+(canonicalised, so `en` matches `eng`) and a non-empty label agree with the session's track
+(title or display title). Any mismatch renegotiates instead of enabling a possibly wrong track.
 
 **Remembering selections across episodes.** When `remember_audio_selections`/
 `remember_subtitle_selections` is set, `play_next`/`play_item` within the same series score the
@@ -825,17 +835,27 @@ hls.js network errors:
 
 - 401, 403, 404, 429, and 504 fail at once with a mapped error. A 404 whose code is
   `handle_expired` reconnects instead ([§7.3](#73-lifecycle-reporting-sessionrs)).
+- The manifest gets one 20 s attempt in hls.js (`manifestLoadPolicy` with no timeout or error
+  retries), so the engine owns every manifest retry. Playlist and fragment loads keep hls.js's
+  own retry policies and reach the engine only once those are spent.
 - Other errors retry with backoff (1 s, 2 s, 4 s): `startLoad()` for fragment and level errors,
   and `loadSource(url)` for manifest errors (`manifestLoadError`, `manifestLoadTimeOut`,
-  `manifestParsingError`), because `startLoad()` does nothing before any level exists.
-- A 21 s load watchdog (1 s past hls.js's `manifestLoadingTimeOut`) covers the first load and
-  each retry. It clears on `MANIFEST_PARSED` or `FRAG_LOADED`.
+  `manifestParsingError`), because `startLoad()` does nothing before any level exists. A
+  `manifestLoadTimeOut` is retried once only: a slow live tuner gets a second 20 s window, and
+  a hung server doesn't keep the spinner up for over a minute.
+- A 21 s load watchdog (1 s past the 20 s manifest attempt) covers the first load and each
+  manifest retry, for loads that hang without an error. It clears on `MANIFEST_PARSED`,
+  `FRAG_LOADED`, or `playing`. `startLoad()` retries don't arm it: their loads carry hls.js's
+  own timeouts, and a paused live stream with a full forward buffer, or a fragment a busy
+  transcoder is still producing, can legitimately load nothing for longer. The retry and
+  renegotiation budgets reset on fragments or `playing`.
 - When the retries or the watchdog run out, the player renegotiates once (`reason: Reconnect`)
   at the current position, then moves to step 4.
 
 `MEDIA_ERR_ABORTED` is ignored, because it only means the load was replaced. If the hls.js
-module fails to import, the player shows a recoverable network error and imports it again on
-the next attempt.
+module fails to import, a browser with native HLS (Safari) plays the stream natively instead.
+Elsewhere the player shows a recoverable network error and imports the module again on the next
+attempt.
 
 Buffering: if `Buffering` lasts more than 20 s on HLS, nudge with `recoverMediaError()`. If it
 lasts more than 45 s, raise a recoverable error.
@@ -951,7 +971,7 @@ the resume prompt. When the route stops naming an item, the page closes the play
 
 ## 8. Player UI
 
-Files: `crates/mchub-web/src/player/ui/{mod.rs, controls.rs, seek_bar.rs, menus.rs, panels.rs, overlays.rs, subtitles.rs, keyboard.rs, state.rs, format.rs}`, `crates/mchub-web/src/pages/watch.rs`, the immersive route and `LastNonWatchPath` / `navigate_back_from_watch` helper in `shell.rs`, player icons in `icons.rs`, and the **Native player** block in `styles/mchub.css`.
+Files: `crates/mchub-web/src/player/ui/{mod.rs, controls.rs, seek_bar.rs, menus.rs, panels.rs, overlays.rs, subtitles.rs, keyboard.rs, state.rs, format.rs}`, `crates/mchub-web/src/pages/watch.rs`, the immersive route and the `navigate_back_from_watch` helper in `shell.rs` (backed by `AppContext::can_history_back_from_watch`), player icons in `icons.rs`, and the **Native player** block in `styles/mchub.css`.
 
 **Layout.**
 
@@ -976,8 +996,10 @@ Files: `crates/mchub-web/src/player/ui/{mod.rs, controls.rs, seek_bar.rs, menus.
 **OSD.**
 
 - It auto-hides after 3 s of inactivity while playing or buffering (buffering shows only the
-  spinner). It stays visible while paused, while a menu or modal sheet is open, and while
-  seeking. The cursor hides with it.
+  spinner). It stays visible while paused, while a menu, a compact modal sheet (Episodes,
+  Chapters, Channels), or the shortcuts overlay is open, while scrubbing or seeking, and while a
+  pointer is pressed on the controls. Docked panels (wide panels and Chat) don't pin it. The
+  cursor hides with it.
 - Only keyboard focus (`:focus-visible`) inside the controls pins it; mouse clicks don't. Tab
   reveals hidden controls.
 - A tap on a paused frame hides the OSD so the frame can be viewed clean.
@@ -1012,16 +1034,18 @@ Files: `crates/mchub-web/src/player/ui/{mod.rs, controls.rs, seek_bar.rs, menus.
     previous/next, and volume (button plus slider; the slider is hidden on touch). Live TV shows
     the LIVE badge and programme progress instead. While `behind_live`, the badge becomes a
     "Go live" button (`aria-label="Jump to live"`).
-  - Right side: subtitles (CC), audio, settings, episodes (channels on Live TV, with a TV icon),
-    chapters, PiP, AirPlay (only when available, and in Settings below 400 px), and fullscreen.
-    CC and Settings look "indicated" while something non-default is active.
+  - Right side: subtitles (CC), audio, episodes (channels on Live TV, with a TV icon),
+    chapters, settings, PiP, AirPlay (only when available, and in Settings below 400 px), and
+    fullscreen. CC looks "indicated" while a subtitle or an offset is active, and Settings while
+    one of its own options (quality, speed, aspect, repeat, skip segments, skip lengths) isn't
+    at its default.
 - **Subtitles (CC) menu:** Off and each track. Tags show Forced, SDH, and the renderer only when the
   title doesn't already say so; burned-in tracks get an amber Burn-in tag. Below the list:
   - **Style** (subtitle appearance): size, color, background, outline (forced on when there's no
     background), position, and font, with a preview over light and dark samples. Cues are drawn
     with `-webkit-text-stroke` and `paint-order`, scaled to the cue size, never `text-shadow`.
   - **Subtitle offset**, shown while a subtitle is active and disabled for burned-in tracks:
-    ±0.1 s, ±0.5 s, ±1 s, and ±5 s steps, and Reset.
+    ±0.1 s, ±0.5 s, ±1 s, and ±5 s steps up to ±30 s (the same limit as `G`/`H`), and Reset.
   - **Secondary subtitle** (text tracks only).
 - **Audio menu:** the audio tracks.
 - **Settings menu:**
@@ -1047,10 +1071,13 @@ Files: `crates/mchub-web/src/player/ui/{mod.rs, controls.rs, seek_bar.rs, menus.
   - **Up Next card:** thumbnail, "Up next · S1 E3", title, a countdown ("Paused · N s left" while
     paused), "Play now", and "Cancel". It is width-capped, and on short landscape the centre
     transport moves aside. With autoplay off it shows no countdown.
-  - **End card** (no next item): "Watch again" (focused) and "Back".
+  - **End card:** "Play now" (focused) for the next item, "Watch again", and "Back"; with no
+    next item, "Watch again" (focused) and "Back". Cancelling Up Next only stops its countdown,
+    so the end card still offers the next item.
   - **Error card:** the item title, the detail, Try again (when recoverable, focused), Report a
     problem, and Back (primary and focused when the error isn't recoverable). When the browser is
-    offline, the card says so, hides Report, and retries once the connection returns.
+    offline, the card says so and hides Report. A recoverable error retries once the connection
+    returns.
   - **Stats panel** (top-left, monospace values, scrollable). It is hidden behind the resume,
     end, and error cards, and polls the server only while visible. It shows:
     - engine and play method;
@@ -1075,8 +1102,10 @@ Files: `crates/mchub-web/src/player/ui/{mod.rs, controls.rs, seek_bar.rs, menus.
     the skip button or Up Next card.
   - `white-space: pre-line`, text nodes only.
 - **Keyboard.** Shortcuts are ignored while typing (including IME composition) and act only while
-  Playing, Paused, or Buffering; Esc, `?`, and Tab always work. Held keys repeat only for arrow
-  seeks and volume. A focused button keeps its own Enter and Space. `Ctrl`/`Cmd+K` (global search)
+  Playing, Paused, or Buffering. Outside a text field, Esc, `?`, and Tab work in every state;
+  inside one, Esc still closes an open panel. Held keys repeat only for arrow seeks and volume;
+  a held Esc steps back only once. `?` closes an open menu or compact sheet before showing the
+  shortcuts, and focus returns to that menu's or sheet's button afterwards. A focused button keeps its own Enter and Space. `Ctrl`/`Cmd+K` (global search)
   is off on `/watch`.
 
   | Key | Action |
@@ -1091,16 +1120,16 @@ Files: `crates/mchub-web/src/player/ui/{mod.rs, controls.rs, seek_bar.rs, menus.
   | `A` | Cycle audio ("Only one audio track" when there's nothing to cycle) |
   | `G` / `H` | Subtitle offset −0.1 s / +0.1 s |
   | `P` | PiP |
-  | `N` / `Shift+P` | Next / previous episode or channel |
+  | `N` / `Shift+P` | Next / previous episode or channel (`Shift+P` past the first 5 s of an episode or movie restarts it instead) |
   | `S` | Skip segment |
   | `0`–`9` | Seek to 0–90 % |
-  | `Home`/`End` | Start / end (on Live TV, `End` goes live) |
+  | `Home`/`End` | Start / end (on Live TV, `End` goes live when behind) |
   | `PageUp`/`PageDown` | Next / previous chapter |
   | `,`/`.` | Frame step while paused |
   | `<`/`>` | Speed down/up |
   | `I` | Stats |
   | `?` | Shortcuts help |
-  | `Esc` | Close the shortcuts help, then step back one menu level, then close the panel, then playback info, then exit fullscreen |
+  | `Esc` | Close the shortcuts help, then step back one menu level, then close the panel, then playback info, then return focus from the controls to the video, then exit fullscreen |
 
   The larger step is the skip length doubled, at least 30 s and at most 300 s.
 
@@ -1109,7 +1138,7 @@ Files: `crates/mchub-web/src/player/ui/{mod.rs, controls.rs, seek_bar.rs, menus.
   - A double tap on the left or right third seeks by the skip lengths, with ripple feedback. On
     touch it never toggles fullscreen.
   - A tap that closes a menu or sheet doesn't also toggle playback.
-  - On mobile (`< 768 px`), the top and bottom bars show icons only (`>= 44 px` tap targets),
+  - In the compact layout, the top and bottom bars show icons only (`>= 44 px` tap targets),
     skip back/forward and previous/next flank the centred play/pause button, Picture-in-picture
     moves into Settings, and the volume slider and keycap hints are hidden.
   - Home poster play badges are always visible on touch devices.
@@ -1118,7 +1147,9 @@ Files: `crates/mchub-web/src/player/ui/{mod.rs, controls.rs, seek_bar.rs, menus.
 - **Accessibility:**
   - Every control has an accessible name. Each menu is a `role="dialog"` holding `role="menu"`
     lists with `menuitemradio` and `aria-checked`, and its trigger has `aria-haspopup="dialog"`.
-    `→` opens a submenu row, and the arrow keys move within radio groups (roving `tabindex`).
+    `→` opens a submenu row. A list of choices (tracks, quality, speed) is one Tab stop that
+    the arrow keys move within, and the Style and skip-length radio groups use roving
+    `tabindex`.
   - An `aria-live="polite"` region announces track, speed, quality, fullscreen, and PiP changes.
   - Focus is trapped in menus and modal sheets, but not in docked panels. Closing with the
     keyboard returns focus to the trigger; closing with the pointer focuses the stage. Cards
@@ -1219,11 +1250,12 @@ The server-side snapshot work is in `crates/mchub-server/src/issues.rs` and
      open, checks for duplicate reports, and highlights the "TV show" choice for both `Series` and
      `Episode` drafts. For a draft from the player it also:
      - preselects Web browser and applies the playback snapshot without the "Yes, use this"
-       confirmation;
+       confirmation, but only when the snapshot is for the reported item;
      - shows the diagnostics in a "Playback diagnostics attached from player" card and appends
        them to the description on submit;
-     - offers a "Back to watching" link (and a toast action after submitting) that reopens
-       `/watch/{id}`.
+     - offers a "Back to watching" link (and a toast action after submitting) that returns to
+       `/watch/{id}?t=<reported position>` (`?start=resume` when the position isn't known). It
+       replaces the report's history entry, so the player's Back doesn't reopen the report.
 
   The server makes `/api/hub/issues/playback-context` prefer the user's most recent native
   player handle, whether live or stopped within the last 10 minutes, over Jellyfin session

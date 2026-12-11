@@ -33,7 +33,7 @@ All notable changes to **McHub** are documented in this file.
 - **Player integrations**:
   - Home **Watch** buttons open the native player, with **Open in Jellyfin** kept as a secondary action.
   - The player has a watch-party chat panel with `[m:ss]` seek chips.
-  - **Report a problem** pauses playback and pre-fills an issue with the playback context, Web browser and the player's diagnostics, with a "Back to watching" link.
+  - **Report a problem** pauses playback and pre-fills an issue with the playback context, Web browser and the player's diagnostics, with a "Back to watching" link that returns to the same position.
 - **Demo mode playback**: Demo items play an embedded sample clip, and `preview-*` ids drive every player state without a Jellyfin server.
 - **Docs**: [`docs/NATIVE_PLAYER.md`](docs/NATIVE_PLAYER.md) covers the architecture, security model, API, Jellyfin 12.4 behaviour, UI, integrations, licensing and the parity matrix.
 
