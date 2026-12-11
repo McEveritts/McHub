@@ -117,7 +117,7 @@ async fn main() -> anyhow::Result<()> {
                     }
                 }
                 _ = player_reaper_interval.tick() => {
-                    let reaped = mchub_server::player::reap_idle_handles(&pruner_state).await;
+                    let reaped = mchub_server::player::spawn_reap_idle_handles(&pruner_state);
                     if reaped > 0 {
                         tracing::debug!(reaped, "Reaped idle native-player stream handles");
                     }

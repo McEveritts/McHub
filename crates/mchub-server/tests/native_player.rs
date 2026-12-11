@@ -22,6 +22,7 @@ use tokio::net::TcpListener;
 
 const FIXTURE_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/jellyfin");
 const MOCK_JF_TOKEN: &str = "mock-jf-secret-token-998877665544";
+const MOCK_ADMIN_JF_TOKEN: &str = "mock-jf-admin-token-112233445566";
 
 const ID_DIRECT: &str = "b778646b861175bb94a71cdc9bb5561f";
 const ID_MULTI: &str = "6e4539940daa81ec54abaabedf1762e3";
@@ -35,6 +36,39 @@ const ID_FOLDER: &str = "11111111111111111111111111111111";
 const ID_ERR_NOT_ALLOWED: &str = "22222222222222222222222222222222";
 const ID_ERR_NO_STREAM: &str = "33333333333333333333333333333333";
 const ID_ERR_RATE_LIMIT: &str = "44444444444444444444444444444444";
+const ID_LIVE_UNSUPPORTED: &str = "55555555555555555555555555555551";
+const ID_LIVE_BAD_URL: &str = "55555555555555555555555555555552";
+const ID_PB_400: &str = "55555555555555555555555555555553";
+const ID_SERIES_FAIL: &str = "55555555555555555555555555555554";
+const ID_SEASON_FAIL: &str = "55555555555555555555555555555555";
+const ID_LONG_SERIES: &str = "55555555555555555555555555555556";
+const ID_SLOW_DIRECT: &str = "55555555555555555555555555555557";
+const ID_SUB_ENCODE_TEXT: &str = "55555555555555555555555555555558";
+const MOCK_LIVE_ID: &str = "e2329f4997b378e64ccf8fa396deb76e_af999c25a00715699361240d4c6c7a53_5689f6b9d05ca181fa6c5f1d58ded08a";
+const MOCK_LIVE_UNSUPPORTED_ID: &str = "live-unsupported-ref-1";
+const MOCK_LIVE_BAD_URL_ID: &str = "live-bad-url-ref-1";
+
+fn long_ep_id(idx: usize) -> String {
+    format!("a000000000000000000000000000{idx:04}")
+}
+
+fn live_ch_id(num: usize) -> String {
+    format!("c000000000000000000000000000{num:04}")
+}
+
+async fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if cond() {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for condition after {timeout:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+}
 
 fn read_fixture(rel: &str) -> String {
     std::fs::read_to_string(format!("{FIXTURE_ROOT}/{rel}"))
@@ -52,6 +86,15 @@ struct MockRecorder {
     stopped_bodies: Vec<serde_json::Value>,
     active_encoding_deletes: Vec<String>,
     live_stream_closes: Vec<String>,
+    live_consumers: HashMap<String, i64>,
+    teardown_order: Vec<&'static str>,
+    fail_stopped_with: Option<StatusCode>,
+    stopped_delay_ms: u64,
+    last_playback_info_dto: Option<serde_json::Value>,
+    playback_info_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    playlist_range_headers: Vec<String>,
+    system_config_hits: usize,
+    live_channels_override: Option<Vec<serde_json::Value>>,
     hls_queries: Vec<(String, String)>,
     image_paths: Vec<String>,
     hostile_master_override: Option<String>,
@@ -65,6 +108,7 @@ fn check_upstream_auth(rec: &Arc<Mutex<MockRecorder>>, headers: &HeaderMap, uri:
             || lower.contains("api_key")
             || lower.contains("x-emby-")
             || lower.contains(MOCK_JF_TOKEN)
+            || lower.contains(MOCK_ADMIN_JF_TOKEN)
         {
             guard.query_auth_leaks.push(uri.to_string());
         }
@@ -72,7 +116,10 @@ fn check_upstream_auth(rec: &Arc<Mutex<MockRecorder>>, headers: &HeaderMap, uri:
     let ok = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.starts_with("MediaBrowser ") && v.contains(MOCK_JF_TOKEN));
+        .is_some_and(|v| {
+            v.starts_with("MediaBrowser ")
+                && (v.contains(MOCK_JF_TOKEN) || v.contains(MOCK_ADMIN_JF_TOKEN))
+        });
     if !ok {
         guard.missing_auth_headers.push(uri.to_string());
     }
@@ -97,26 +144,58 @@ async fn spawn_mock_jellyfin() -> (String, Arc<Mutex<MockRecorder>>) {
             "/Users/AuthenticateByName",
             post(|Json(body): Json<serde_json::Value>| async move {
                 let uname = body["Username"].as_str().unwrap_or("alice");
-                let uid = if uname == "bob" {
-                    "77777777777777777777777777777777"
-                } else {
-                    "667d0952f48841058982a6d122c5f108"
+                let (uid, token, is_admin) = match uname {
+                    "bob" => ("77777777777777777777777777777777", MOCK_JF_TOKEN, false),
+                    "admin" => (
+                        "88888888888888888888888888888888",
+                        MOCK_ADMIN_JF_TOKEN,
+                        true,
+                    ),
+                    _ => ("667d0952f48841058982a6d122c5f108", MOCK_JF_TOKEN, false),
                 };
                 Json(serde_json::json!({
-                    "AccessToken": MOCK_JF_TOKEN,
+                    "AccessToken": token,
                     "User": {
                         "Id": uid,
                         "Name": uname,
-                        "Policy": { "IsAdministrator": false, "IsDisabled": false }
+                        "Policy": { "IsAdministrator": is_admin, "IsDisabled": false }
                     }
                 }))
             }),
         )
-        .route("/Sessions/Logout", post(|| async { StatusCode::NO_CONTENT }))
+        .route(
+            "/Sessions/Logout",
+            post(|State(r): State<Arc<Mutex<MockRecorder>>>| async move {
+                r.lock().unwrap().teardown_order.push("logout");
+                StatusCode::NO_CONTENT
+            }),
+        )
+        .route(
+            "/System/Configuration",
+            get(|State(r): State<Arc<Mutex<MockRecorder>>>| async move {
+                r.lock().unwrap().system_config_hits += 1;
+                (StatusCode::OK, "secret-config")
+            }),
+        )
         .route(
             "/Users/Me",
             get(|State(r): State<Arc<Mutex<MockRecorder>>>, h: HeaderMap, u: Uri| async move {
                 check_upstream_auth(&r, &h, &u);
+                let is_admin = h
+                    .get(header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v.contains(MOCK_ADMIN_JF_TOKEN));
+                if is_admin {
+                    return (
+                        [(header::CONTENT_TYPE, "application/json")],
+                        serde_json::json!({
+                            "Id": "88888888888888888888888888888888",
+                            "Name": "admin",
+                            "Policy": { "IsAdministrator": true, "IsDisabled": false }
+                        })
+                        .to_string(),
+                    );
+                }
                 ([(header::CONTENT_TYPE, "application/json")], read_fixture("users/me.json"))
             }),
         )
@@ -141,8 +220,45 @@ async fn spawn_mock_jellyfin() -> (String, Arc<Mutex<MockRecorder>>) {
                             r#"{"Id":"11111111111111111111111111111111","Name":"Movies","Type":"Folder"}"#
                                 .to_string()
                         }
-                        ID_ERR_NOT_ALLOWED | ID_ERR_NO_STREAM | ID_ERR_RATE_LIMIT => {
-                            format!(r#"{{"Id":"{id}","Name":"Error Case","Type":"Movie"}}"#)
+                        ID_ERR_NOT_ALLOWED
+                        | ID_ERR_NO_STREAM
+                        | ID_ERR_RATE_LIMIT
+                        | ID_PB_400
+                        | ID_SLOW_DIRECT
+                        | ID_SUB_ENCODE_TEXT => {
+                            format!(r#"{{"Id":"{id}","Name":"Test Movie","Type":"Movie"}}"#)
+                        }
+                        ID_LIVE_UNSUPPORTED | ID_LIVE_BAD_URL => {
+                            format!(r#"{{"Id":"{id}","Name":"Live Err","Type":"TvChannel"}}"#)
+                        }
+                        ID_SERIES_FAIL => {
+                            format!(r#"{{"Id":"{id}","Name":"Failing Series","Type":"Series"}}"#)
+                        }
+                        ID_SEASON_FAIL => format!(
+                            r#"{{"Id":"{id}","Name":"Failing Season","Type":"Season","SeriesId":"{ID_SERIES_FAIL}"}}"#
+                        ),
+                        other if other.starts_with("a000000000000000000000000000") => {
+                            let idx: u32 = other[28..].parse().unwrap_or(1);
+                            serde_json::json!({
+                                "Id": other,
+                                "Name": format!("Episode {idx}"),
+                                "Type": "Episode",
+                                "SeriesId": ID_LONG_SERIES,
+                                "SeriesName": "Long Runner",
+                                "ParentIndexNumber": 1,
+                                "IndexNumber": idx,
+                            })
+                            .to_string()
+                        }
+                        other if other.starts_with("c000000000000000000000000000") => {
+                            let num: u32 = other[28..].parse().unwrap_or(1);
+                            serde_json::json!({
+                                "Id": other,
+                                "Name": format!("Channel {num}"),
+                                "Type": "TvChannel",
+                                "ChannelNumber": num.to_string(),
+                            })
+                            .to_string()
                         }
                         _ => return StatusCode::NOT_FOUND.into_response(),
                     };
@@ -157,17 +273,74 @@ async fn spawn_mock_jellyfin() -> (String, Arc<Mutex<MockRecorder>>) {
         )
         .route(
             "/Shows/NextUp",
-            get(|State(r): State<Arc<Mutex<MockRecorder>>>, h: HeaderMap, u: Uri| async move {
-                check_upstream_auth(&r, &h, &u);
-                ([(header::CONTENT_TYPE, "application/json")], read_fixture("shows/nextup.json"))
-            }),
+            get(
+                |State(r): State<Arc<Mutex<MockRecorder>>>,
+                 h: HeaderMap,
+                 u: Uri,
+                 Query(q): Query<HashMap<String, String>>| async move {
+                    check_upstream_auth(&r, &h, &u);
+                    if q.get("seriesId").map(String::as_str) == Some(ID_SERIES_FAIL) {
+                        return (
+                            [(header::CONTENT_TYPE, "application/json")],
+                            r#"{"Items":[]}"#.to_string(),
+                        );
+                    }
+                    (
+                        [(header::CONTENT_TYPE, "application/json")],
+                        read_fixture("shows/nextup.json"),
+                    )
+                },
+            ),
         )
         .route(
             "/Shows/{id}/Episodes",
-            get(|State(r): State<Arc<Mutex<MockRecorder>>>, h: HeaderMap, u: Uri| async move {
-                check_upstream_auth(&r, &h, &u);
-                ([(header::CONTENT_TYPE, "application/json")], read_fixture("shows/episodes.json"))
-            }),
+            get(
+                |State(r): State<Arc<Mutex<MockRecorder>>>,
+                 h: HeaderMap,
+                 u: Uri,
+                 Path(id): Path<String>,
+                 Query(q): Query<HashMap<String, String>>| async move {
+                    check_upstream_auth(&r, &h, &u);
+                    if id == ID_SERIES_FAIL {
+                        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                    }
+                    if id == ID_LONG_SERIES {
+                        let start: usize = q
+                            .get("startIndex")
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(0);
+                        let limit: usize = q
+                            .get("limit")
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(200);
+                        let total = 300usize;
+                        let end = (start + limit).min(total);
+                        let items: Vec<serde_json::Value> = (start..end)
+                            .map(|i| {
+                                serde_json::json!({
+                                    "Id": long_ep_id(i),
+                                    "Name": format!("Episode {i}"),
+                                    "Type": "Episode",
+                                    "SeriesId": ID_LONG_SERIES,
+                                    "SeriesName": "Long Runner",
+                                    "ParentIndexNumber": 1,
+                                    "IndexNumber": i + 1,
+                                })
+                            })
+                            .collect();
+                        return Json(serde_json::json!({
+                            "Items": items,
+                            "TotalRecordCount": total,
+                        }))
+                        .into_response();
+                    }
+                    (
+                        [(header::CONTENT_TYPE, "application/json")],
+                        read_fixture("shows/episodes.json"),
+                    )
+                        .into_response()
+                },
+            ),
         )
         .route(
             "/MediaSegments/{id}",
@@ -181,23 +354,67 @@ async fn spawn_mock_jellyfin() -> (String, Arc<Mutex<MockRecorder>>) {
         )
         .route(
             "/LiveTv/Channels",
-            get(|State(r): State<Arc<Mutex<MockRecorder>>>, h: HeaderMap, u: Uri| async move {
-                check_upstream_auth(&r, &h, &u);
-                (
-                    [(header::CONTENT_TYPE, "application/json")],
-                    read_fixture("livetv/channels.json"),
-                )
-            }),
+            get(
+                |State(r): State<Arc<Mutex<MockRecorder>>>,
+                 h: HeaderMap,
+                 u: Uri,
+                 Query(q): Query<HashMap<String, String>>| async move {
+                    check_upstream_auth(&r, &h, &u);
+                    if let Some(all) = r.lock().unwrap().live_channels_override.clone() {
+                        let start: usize = q
+                            .get("startIndex")
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(0);
+                        let limit: usize = q
+                            .get("limit")
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(500);
+                        let total = all.len();
+                        let end = (start + limit).min(total);
+                        let slice = if start < total {
+                            all[start..end].to_vec()
+                        } else {
+                            Vec::new()
+                        };
+                        return Json(serde_json::json!({
+                            "Items": slice,
+                            "TotalRecordCount": total,
+                        }))
+                        .into_response();
+                    }
+                    (
+                        [(header::CONTENT_TYPE, "application/json")],
+                        read_fixture("livetv/channels.json"),
+                    )
+                        .into_response()
+                },
+            ),
         )
         .route(
             "/LiveTv/Channels/{id}",
-            get(|State(r): State<Arc<Mutex<MockRecorder>>>, h: HeaderMap, u: Uri| async move {
-                check_upstream_auth(&r, &h, &u);
-                (
-                    [(header::CONTENT_TYPE, "application/json")],
-                    read_fixture("items/livetv-ch101.json"),
-                )
-            }),
+            get(
+                |State(r): State<Arc<Mutex<MockRecorder>>>,
+                 h: HeaderMap,
+                 u: Uri,
+                 Path(id): Path<String>| async move {
+                    check_upstream_auth(&r, &h, &u);
+                    if let Some(rest) = id.strip_prefix("c000000000000000000000000000") {
+                        let num: u32 = rest.parse().unwrap_or(1);
+                        return Json(serde_json::json!({
+                            "Id": id,
+                            "Name": format!("Channel {num}"),
+                            "Type": "TvChannel",
+                            "ChannelNumber": num.to_string(),
+                        }))
+                        .into_response();
+                    }
+                    (
+                        [(header::CONTENT_TYPE, "application/json")],
+                        read_fixture("items/livetv-ch101.json"),
+                    )
+                        .into_response()
+                },
+            ),
         )
         .route(
             "/LiveTv/Programs",
@@ -231,8 +448,98 @@ async fn spawn_mock_jellyfin() -> (String, Arc<Mutex<MockRecorder>>) {
                  Json(dto): Json<serde_json::Value>| async move {
                     check_upstream_auth(&r, &h, &u);
                     assert!(dto["DeviceProfile"].get("ResponseProfiles").is_none());
+                    r.lock().unwrap().last_playback_info_dto = Some(dto.clone());
+                    let gate = r.lock().unwrap().playback_info_gate.clone();
+                    if let Some((entered, release)) = gate {
+                        entered.notify_one();
+                        release.notified().await;
+                    }
                     let body = match id.as_str() {
                         ID_DIRECT => read_fixture("playbackinfo/direct-play-2024__chrome_default.json"),
+                        ID_SLOW_DIRECT => serde_json::json!({
+                            "PlaySessionId": "slow-ps-1",
+                            "MediaSources": [{
+                                "Id": ID_SLOW_DIRECT,
+                                "Container": "mp4",
+                                "SupportsDirectPlay": true,
+                                "MediaStreams": []
+                            }]
+                        })
+                        .to_string(),
+                        ID_SUB_ENCODE_TEXT => serde_json::json!({
+                            "PlaySessionId": "sub-enc-ps-1",
+                            "MediaSources": [{
+                                "Id": ID_SUB_ENCODE_TEXT,
+                                "Container": "mp4",
+                                "SupportsDirectPlay": true,
+                                "MediaStreams": [
+                                    {
+                                        "Type": "Subtitle",
+                                        "Index": 3,
+                                        "Codec": "subrip",
+                                        "IsTextSubtitleStream": true,
+                                        "DeliveryMethod": "Encode",
+                                        "DeliveryUrl": "/Videos/55555555555555555555555555555558/55555555555555555555555555555558/Subtitles/3/0/Stream.vtt"
+                                    },
+                                    {
+                                        "Type": "Subtitle",
+                                        "Index": 4,
+                                        "Codec": "pgssub",
+                                        "IsTextSubtitleStream": false,
+                                        "DeliveryMethod": "External",
+                                        "DeliveryUrl": "/System/Configuration"
+                                    }
+                                ],
+                                "MediaAttachments": [
+                                    {
+                                        "Index": 6,
+                                        "FileName": "font.ttf",
+                                        "MimeType": "font/ttf",
+                                        "DeliveryUrl": "/System/Configuration"
+                                    }
+                                ]
+                            }]
+                        })
+                        .to_string(),
+                        ID_PB_400 => return StatusCode::BAD_REQUEST.into_response(),
+                        ID_LIVE_UNSUPPORTED => {
+                            *r.lock()
+                                .unwrap()
+                                .live_consumers
+                                .entry(MOCK_LIVE_UNSUPPORTED_ID.to_string())
+                                .or_insert(0) += 1;
+                            serde_json::json!({
+                                "PlaySessionId": "live-unsup-ps",
+                                "MediaSources": [{
+                                    "Id": "ms-live-unsup",
+                                    "LiveStreamId": MOCK_LIVE_UNSUPPORTED_ID,
+                                    "SupportsDirectPlay": false,
+                                    "SupportsDirectStream": false,
+                                    "SupportsTranscoding": false,
+                                    "IsInfiniteStream": true
+                                }]
+                            })
+                            .to_string()
+                        }
+                        ID_LIVE_BAD_URL => {
+                            *r.lock()
+                                .unwrap()
+                                .live_consumers
+                                .entry(MOCK_LIVE_BAD_URL_ID.to_string())
+                                .or_insert(0) += 1;
+                            serde_json::json!({
+                                "PlaySessionId": "live-bad-ps",
+                                "MediaSources": [{
+                                    "Id": "ms-live-bad",
+                                    "LiveStreamId": MOCK_LIVE_BAD_URL_ID,
+                                    "SupportsTranscoding": true,
+                                    "TranscodingSubProtocol": "hls",
+                                    "TranscodingUrl": "/System/Configuration/master.m3u8",
+                                    "IsInfiniteStream": true
+                                }]
+                            })
+                            .to_string()
+                        }
                         ID_MULTI => read_fixture("playbackinfo/multi-track-2023__chrome_default.json"),
                         ID_HEVC => read_fixture("playbackinfo/hevc-ten-2022__chrome_default.json"),
                         ID_BITMAP => {
@@ -259,6 +566,11 @@ async fn spawn_mock_jellyfin() -> (String, Arc<Mutex<MockRecorder>>) {
                         }
                         ID_LIVE101 => {
                             assert_eq!(dto["AutoOpenLiveStream"], serde_json::json!(true));
+                            *r.lock()
+                                .unwrap()
+                                .live_consumers
+                                .entry(MOCK_LIVE_ID.to_string())
+                                .or_insert(0) += 1;
                             read_fixture("playbackinfo/livetv-ch101__auto_open.json")
                         }
                         ID_ERR_NOT_ALLOWED => r#"{"MediaSources":[],"ErrorCode":"NotAllowed"}"#.into(),
@@ -285,8 +597,25 @@ async fn spawn_mock_jellyfin() -> (String, Arc<Mutex<MockRecorder>>) {
                 |State(r): State<Arc<Mutex<MockRecorder>>>,
                  method: Method,
                  h: HeaderMap,
-                 u: Uri| async move {
+                 u: Uri,
+                 Path(id): Path<String>| async move {
                     check_upstream_auth(&r, &h, &u);
+                    if id == ID_SLOW_DIRECT {
+                        let stream = futures::stream::unfold(0usize, |n| async move {
+                            if n >= 200 {
+                                return None;
+                            }
+                            if n > 0 {
+                                tokio::time::sleep(Duration::from_millis(40)).await;
+                            }
+                            Some((Ok::<Bytes, std::io::Error>(Bytes::from(vec![0x55u8; 4096])), n + 1))
+                        });
+                        return Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "video/mp4")
+                            .body(axum::body::Body::from_stream(stream))
+                            .unwrap();
+                    }
                     let data = direct_media_bytes();
                     let total = data.len();
                     let mut resp = if let Some(range) = h.get(header::RANGE).and_then(|v| v.to_str().ok()) {
@@ -338,6 +667,12 @@ async fn spawn_mock_jellyfin() -> (String, Arc<Mutex<MockRecorder>>) {
                  u: Uri,
                  Path((id, rest)): Path<(String, String)>| async move {
                     check_upstream_auth(&r, &h, &u);
+                    if rest.ends_with(".m3u8") {
+                        let mut guard = r.lock().unwrap();
+                        if h.contains_key(header::RANGE) || h.contains_key(header::IF_RANGE) {
+                            guard.playlist_range_headers.push(rest.clone());
+                        }
+                    }
                     r.lock()
                         .unwrap()
                         .hls_queries
@@ -553,7 +888,22 @@ async fn spawn_mock_jellyfin() -> (String, Arc<Mutex<MockRecorder>>) {
                  u: Uri,
                  Json(body): Json<serde_json::Value>| async move {
                     check_upstream_auth(&r, &h, &u);
-                    r.lock().unwrap().stopped_bodies.push(body);
+                    let (delay_ms, fail_status) = {
+                        let guard = r.lock().unwrap();
+                        (guard.stopped_delay_ms, guard.fail_stopped_with)
+                    };
+                    if delay_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    }
+                    let mut guard = r.lock().unwrap();
+                    guard.stopped_bodies.push(body.clone());
+                    guard.teardown_order.push("stopped");
+                    if let Some(code) = fail_status {
+                        return code;
+                    }
+                    if let Some(lsid) = body.get("LiveStreamId").and_then(|v| v.as_str()) {
+                        *guard.live_consumers.entry(lsid.to_string()).or_insert(0) -= 1;
+                    }
                     StatusCode::NO_CONTENT
                 },
             ),
@@ -571,14 +921,23 @@ async fn spawn_mock_jellyfin() -> (String, Arc<Mutex<MockRecorder>>) {
         )
         .route(
             "/LiveStreams/Close",
-            post(|State(r): State<Arc<Mutex<MockRecorder>>>, h: HeaderMap, u: Uri| async move {
-                check_upstream_auth(&r, &h, &u);
-                r.lock()
-                    .unwrap()
-                    .live_stream_closes
-                    .push(u.query().unwrap_or("").to_string());
-                StatusCode::NO_CONTENT
-            }),
+            post(
+                |State(r): State<Arc<Mutex<MockRecorder>>>,
+                 h: HeaderMap,
+                 u: Uri,
+                 Query(q): Query<HashMap<String, String>>| async move {
+                    check_upstream_auth(&r, &h, &u);
+                    let mut guard = r.lock().unwrap();
+                    guard
+                        .live_stream_closes
+                        .push(u.query().unwrap_or("").to_string());
+                    guard.teardown_order.push("live_close");
+                    if let Some(lsid) = q.get("liveStreamId") {
+                        *guard.live_consumers.entry(lsid.clone()).or_insert(0) -= 1;
+                    }
+                    StatusCode::NO_CONTENT
+                },
+            ),
         )
         .route(
             "/Sessions",
@@ -968,6 +1327,10 @@ async fn player_end_to_end_with_mock_jellyfin() {
         .await
         .unwrap();
     assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        oversized.json::<serde_json::Value>().await.unwrap()["code"],
+        "payload_too_large"
+    );
 
     let start_ev = PlaybackEventRequest {
         kind: PlaybackEventKind::Start,
@@ -1054,7 +1417,7 @@ async fn player_end_to_end_with_mock_jellyfin() {
     assert!(suggestion.device_label.contains("McHub Web"));
     assert_eq!(suggestion.position_label.as_deref(), Some("1:05"));
 
-    // Multi Track HLS + replaces_handle (DELETE ActiveEncodings, NO Stopped)
+    // Multi Track HLS + cross-item replaces_handle (reports Stopped with stored position)
     let mut multi_req = chrome_start_req();
     multi_req.replaces_handle = Some(direct_session.handle.clone());
     let multi_session: PlaybackSession = client
@@ -1070,8 +1433,13 @@ async fn player_end_to_end_with_mock_jellyfin() {
         .unwrap();
     assert_eq!(multi_session.play_method, PlayMethodKind::Transcode);
     assert_eq!(multi_session.fonts.len(), 1);
-    assert_eq!(rec.lock().unwrap().active_encoding_deletes.len(), 1);
-    assert_eq!(rec.lock().unwrap().stopped_bodies.len(), 0);
+    {
+        let guard = rec.lock().unwrap();
+        assert_eq!(guard.active_encoding_deletes.len(), 0);
+        assert_eq!(guard.stopped_bodies.len(), 1);
+        assert_eq!(guard.stopped_bodies[0]["ItemId"], ID_DIRECT);
+        assert_eq!(guard.stopped_bodies[0]["PositionTicks"], 650_000_000);
+    }
 
     let master = client
         .get(hub.url(&player_paths::stream_hls_master(
@@ -1079,6 +1447,8 @@ async fn player_end_to_end_with_mock_jellyfin() {
             &multi_session.handle,
         )))
         .header(header::COOKIE, &alice_cookie)
+        .header(header::RANGE, "bytes=0-15")
+        .header(header::IF_RANGE, "\"etag-1\"")
         .send()
         .await
         .unwrap();
@@ -1099,12 +1469,18 @@ async fn player_end_to_end_with_mock_jellyfin() {
     let main_resp = client
         .get(hub.url(&format!("{hls_base}{main_rel}&DeviceId=spoof&ApiKey=evil")))
         .header(header::COOKIE, &alice_cookie)
+        .header(header::RANGE, "bytes=0-15")
         .send()
         .await
         .unwrap();
     assert_eq!(main_resp.status(), StatusCode::OK);
+    let main_text = main_resp.text().await.unwrap();
+    let seg_rel = main_text
+        .lines()
+        .find(|l| l.starts_with("hls1/main/"))
+        .expect("segment URI line in media playlist");
     let seg_resp = client
-        .get(hub.url(&format!("{hls_base}hls1/main/-1.mp4?runtimeTicks=0")))
+        .get(hub.url(&format!("{hls_base}{seg_rel}")))
         .header(header::COOKIE, &alice_cookie)
         .send()
         .await
@@ -1114,6 +1490,7 @@ async fn player_end_to_end_with_mock_jellyfin() {
         seg_resp.headers().get(header::CONTENT_TYPE).unwrap(),
         "video/mp4"
     );
+    assert!(rec.lock().unwrap().playlist_range_headers.is_empty());
 
     // Disallowed HLS subpath -> 404
     let blocked_hls = client
@@ -1312,8 +1689,24 @@ async fn player_end_to_end_with_mock_jellyfin() {
         .unwrap();
     assert!(live_session.is_live && !live_session.can_seek);
     let live_base = player_paths::stream_hls_base(ID_LIVE101, &live_session.handle);
+    let live_master = client
+        .get(hub.url(&player_paths::stream_hls_master(
+            ID_LIVE101,
+            &live_session.handle,
+        )))
+        .header(header::COOKIE, &alice_cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let live_rel = live_master
+        .lines()
+        .find(|l| l.starts_with("live.m3u8"))
+        .expect("live variant line");
     let live_m3u8 = client
-        .get(hub.url(&format!("{live_base}live.m3u8")))
+        .get(hub.url(&format!("{live_base}{live_rel}")))
         .header(header::COOKIE, &alice_cookie)
         .send()
         .await
@@ -1322,10 +1715,12 @@ async fn player_end_to_end_with_mock_jellyfin() {
         .await
         .unwrap();
     assert!(live_m3u8.contains("hls/d7c9977dab5ad5d71bba45ba3d27c2e3/"));
+    let live_seg_rel = live_m3u8
+        .lines()
+        .find(|l| l.starts_with("hls/"))
+        .expect("live segment line");
     let live_seg = client
-        .get(hub.url(&format!(
-            "{live_base}hls/d7c9977dab5ad5d71bba45ba3d27c2e3/d7c9977dab5ad5d71bba45ba3d27c2e30.mp4"
-        )))
+        .get(hub.url(&format!("{live_base}{live_seg_rel}")))
         .header(header::COOKIE, &alice_cookie)
         .send()
         .await
@@ -1361,7 +1756,12 @@ async fn player_end_to_end_with_mock_jellyfin() {
         .await
         .unwrap();
     assert!(stop_live.ok && !stop_live.handle_alive);
-    assert_eq!(rec.lock().unwrap().live_stream_closes.len(), 1);
+    {
+        let guard = rec.lock().unwrap();
+        // Successful Stopped already releases the single Jellyfin live-stream reference; no double Close.
+        assert_eq!(guard.live_stream_closes.len(), 0);
+        assert_eq!(guard.live_consumers.get(MOCK_LIVE_ID).copied(), Some(0));
+    }
     // Idempotent second stop returns 200 handle_alive=false
     let stop_again: PlaybackEventResponse = client
         .post(hub.url(&player_paths::playback_events(
@@ -1474,10 +1874,10 @@ async fn player_end_to_end_with_mock_jellyfin() {
         StatusCode::OK
     );
     assert_eq!(hub.state.player.active_count(), 0);
-    assert_eq!(
-        rec.lock().unwrap().stopped_bodies.len(),
-        stopped_before_logout + remaining_active
-    );
+    wait_until(Duration::from_secs(2), || {
+        rec.lock().unwrap().stopped_bodies.len() == stopped_before_logout + remaining_active
+    })
+    .await;
 
     // Assert zero auth query leaks, missing headers, or forwarded forbidden client headers
     let guard = rec.lock().unwrap();
@@ -1758,4 +2158,1008 @@ async fn demo_mode_player_endpoints_and_queues() {
         missing.json::<serde_json::Value>().await.unwrap()["code"],
         "not_playable"
     );
+}
+
+#[tokio::test]
+async fn live_stream_reference_accounting_and_burn_in_flag() {
+    let (jf_url, rec) = spawn_mock_jellyfin().await;
+    let hub = spawn_hub(false, Some(jf_url)).await;
+    let client = reqwest::Client::new();
+    let sess1_cookie = login_cookie(&hub, &client, "alice", "pw").await;
+    let sess2_cookie = login_cookie(&hub, &client, "alice", "pw").await;
+
+    // Two concurrent sessions on the same live channel -> consumer count 2.
+    let s1: PlaybackSession = client
+        .post(hub.url(&player_paths::playback_start(ID_LIVE101)))
+        .header(header::ORIGIN, &hub.origin)
+        .header(header::COOKIE, &sess1_cookie)
+        .json(&chrome_start_req())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let s2: PlaybackSession = client
+        .post(hub.url(&player_paths::playback_start(ID_LIVE101)))
+        .header(header::ORIGIN, &hub.origin)
+        .header(header::COOKIE, &sess2_cookie)
+        .json(&chrome_start_req())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        rec.lock()
+            .unwrap()
+            .live_consumers
+            .get(MOCK_LIVE_ID)
+            .copied(),
+        Some(2)
+    );
+
+    // Stopping session 1 releases exactly one reference (consumer count 2 -> 1), leaving session 2 intact.
+    client
+        .post(hub.url(&player_paths::playback_events(ID_LIVE101, &s1.handle)))
+        .header(header::ORIGIN, &hub.origin)
+        .header(header::COOKIE, &sess1_cookie)
+        .json(&serde_json::json!({ "kind": "stop" }))
+        .send()
+        .await
+        .unwrap();
+    {
+        let guard = rec.lock().unwrap();
+        assert_eq!(guard.live_consumers.get(MOCK_LIVE_ID).copied(), Some(1));
+        assert!(guard.live_stream_closes.is_empty());
+        assert_eq!(guard.stopped_bodies.len(), 1);
+    }
+
+    // Same-item live replace always releases one reference via /LiveStreams/Close (1 -> 2 -> 1)
+    // and deletes active encodings without posting Stopped.
+    let mut replace_req = chrome_start_req();
+    replace_req.replaces_handle = Some(s2.handle.clone());
+    replace_req.burn_in_subtitles = true;
+    replace_req.subtitle_stream_index = Some(-1);
+    let s2_new: PlaybackSession = client
+        .post(hub.url(&player_paths::playback_start(ID_LIVE101)))
+        .header(header::ORIGIN, &hub.origin)
+        .header(header::COOKIE, &sess2_cookie)
+        .json(&replace_req)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    {
+        let guard = rec.lock().unwrap();
+        assert_eq!(guard.live_consumers.get(MOCK_LIVE_ID).copied(), Some(1));
+        assert_eq!(guard.live_stream_closes.len(), 1);
+        assert_eq!(guard.active_encoding_deletes.len(), 1);
+        assert_eq!(guard.stopped_bodies.len(), 1);
+        assert_eq!(
+            guard.last_playback_info_dto.as_ref().unwrap()["AlwaysBurnInSubtitleWhenTranscoding"],
+            serde_json::json!(false)
+        );
+    }
+
+    // If Stopped fails upstream with 500, fall back to POST /LiveStreams/Close.
+    rec.lock().unwrap().fail_stopped_with = Some(StatusCode::INTERNAL_SERVER_ERROR);
+    client
+        .post(hub.url(&player_paths::playback_events(ID_LIVE101, &s2_new.handle)))
+        .header(header::ORIGIN, &hub.origin)
+        .header(header::COOKIE, &sess2_cookie)
+        .json(&serde_json::json!({ "kind": "stop" }))
+        .send()
+        .await
+        .unwrap();
+    {
+        let guard = rec.lock().unwrap();
+        assert_eq!(guard.live_stream_closes.len(), 2);
+        assert_eq!(guard.live_consumers.get(MOCK_LIVE_ID).copied(), Some(0));
+    }
+    rec.lock().unwrap().fail_stopped_with = None;
+
+    // Failed live starts after HTTP 200 release their LiveStreamId.
+    let unsup = client
+        .post(hub.url(&player_paths::playback_start(ID_LIVE_UNSUPPORTED)))
+        .header(header::ORIGIN, &hub.origin)
+        .header(header::COOKIE, &sess1_cookie)
+        .json(&chrome_start_req())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unsup.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        rec.lock()
+            .unwrap()
+            .live_consumers
+            .get(MOCK_LIVE_UNSUPPORTED_ID)
+            .copied(),
+        Some(0)
+    );
+
+    let bad_url = client
+        .post(hub.url(&player_paths::playback_start(ID_LIVE_BAD_URL)))
+        .header(header::ORIGIN, &hub.origin)
+        .header(header::COOKIE, &sess1_cookie)
+        .json(&chrome_start_req())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_url.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        rec.lock()
+            .unwrap()
+            .live_consumers
+            .get(MOCK_LIVE_BAD_URL_ID)
+            .copied(),
+        Some(0)
+    );
+}
+
+#[tokio::test]
+async fn hls_query_allowlist_and_identifier_pinning() {
+    let (jf_url, rec) = spawn_mock_jellyfin().await;
+    let hub = spawn_hub(false, Some(jf_url)).await;
+    let client = reqwest::Client::new();
+    let cookie = login_cookie(&hub, &client, "alice", "pw").await;
+
+    let vod: PlaybackSession = client
+        .post(hub.url(&player_paths::playback_start(ID_MULTI)))
+        .header(header::ORIGIN, &hub.origin)
+        .header(header::COOKIE, &cookie)
+        .json(&chrome_start_req())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let hls_base = player_paths::stream_hls_base(ID_MULTI, &vod.handle);
+
+    // Media playlist requested before master.m3u8 -> 404.
+    assert_eq!(
+        client
+            .get(hub.url(&format!("{hls_base}main.m3u8")))
+            .header(header::COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    let master_text = client
+        .get(hub.url(&player_paths::stream_hls_master(ID_MULTI, &vod.handle)))
+        .header(header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let main_rel = master_text
+        .lines()
+        .find(|l| l.starts_with("main.m3u8"))
+        .unwrap();
+
+    // Tampered VideoBitrate -> 404.
+    let tampered = main_rel.replace("VideoBitrate=139616000", "VideoBitrate=999999999");
+    assert_eq!(
+        client
+            .get(hub.url(&format!("{hls_base}{tampered}")))
+            .header(header::COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    // Foreign LiveStreamId on VOD handle is stripped; MediaSourceId override is pinned.
+    let overridden = main_rel.replace(
+        &format!("MediaSourceId={ID_MULTI}"),
+        "MediaSourceId=foreign-source-id",
+    );
+    let ok_resp = client
+        .get(hub.url(&format!(
+            "{hls_base}{overridden}&LiveStreamId=foreign-live-stream"
+        )))
+        .header(header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    let main_query_sent = rec
+        .lock()
+        .unwrap()
+        .hls_queries
+        .iter()
+        .rev()
+        .find(|(p, _)| p == "main.m3u8")
+        .unwrap()
+        .1
+        .clone();
+    assert!(!main_query_sent
+        .to_ascii_lowercase()
+        .contains("livestreamid"));
+    assert!(!main_query_sent.contains("foreign-source-id"));
+    assert!(main_query_sent.contains(&format!("MediaSourceId={ID_MULTI}")));
+
+    // Segment query tampering / duplicate runtimeTicks -> 404.
+    let variant_q = main_rel.split_once('?').unwrap().1;
+    assert_eq!(
+        client
+            .get(hub.url(&format!(
+                "{hls_base}hls1/main/0.mp4?{variant_q}&runtimeTicks=0&runtimeTicks=1"
+            )))
+            .header(header::COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        client
+            .get(hub.url(&format!(
+                "{hls_base}hls1/main/0.mp4?{variant_q}&ExtraParam=1"
+            )))
+            .header(header::COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    // Live segment ignores arbitrary client query string upstream.
+    let live: PlaybackSession = client
+        .post(hub.url(&player_paths::playback_start(ID_LIVE101)))
+        .header(header::ORIGIN, &hub.origin)
+        .header(header::COOKIE, &cookie)
+        .json(&chrome_start_req())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let live_base = player_paths::stream_hls_base(ID_LIVE101, &live.handle);
+    let seg_res = client
+        .get(hub.url(&format!("{live_base}hls/dir1/seg0.mp4?VideoBitrate=999")))
+        .header(header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(seg_res.status(), StatusCode::OK);
+    let live_seg_q = rec
+        .lock()
+        .unwrap()
+        .hls_queries
+        .iter()
+        .rev()
+        .find(|(p, _)| p == "hls/dir1/seg0.mp4")
+        .unwrap()
+        .1
+        .clone();
+    assert_eq!(live_seg_q, "");
+}
+
+#[tokio::test]
+async fn inflight_stream_cancelled_on_logout_and_concurrency_returns_rate_limited() {
+    use futures::StreamExt;
+
+    let (jf_url, _rec) = spawn_mock_jellyfin().await;
+    let hub = spawn_hub(false, Some(jf_url)).await;
+    let client = reqwest::Client::new();
+    let alice_cookie = login_cookie(&hub, &client, "alice", "pw").await;
+    let bob_cookie = login_cookie(&hub, &client, "bob", "pw").await;
+
+    let initial_permits = hub.state.media_concurrency.available_global_permits();
+    let sess: PlaybackSession = client
+        .post(hub.url(&player_paths::playback_start(ID_SLOW_DIRECT)))
+        .header(header::ORIGIN, &hub.origin)
+        .header(header::COOKIE, &alice_cookie)
+        .json(&chrome_start_req())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let resp = client
+        .get(hub.url(&player_paths::stream_direct(ID_SLOW_DIRECT, &sess.handle)))
+        .header(header::COOKIE, &alice_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut stream = resp.bytes_stream();
+    let first = stream.next().await.unwrap().unwrap();
+    assert!(!first.is_empty());
+    assert_eq!(
+        hub.state.media_concurrency.available_global_permits(),
+        initial_permits - 1
+    );
+
+    // Logging out aborts the in-flight pump promptly and releases the concurrency permit.
+    assert_eq!(
+        client
+            .post(hub.url("/api/hub/auth/logout"))
+            .header(header::ORIGIN, &hub.origin)
+            .header(header::COOKIE, &alice_cookie)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let mut total_bytes = first.len();
+    let drained = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(chunk) = stream.next().await {
+            match chunk {
+                Ok(b) => total_bytes += b.len(),
+                Err(_) => break,
+            }
+        }
+    })
+    .await;
+    assert!(drained.is_ok(), "stream did not end promptly after logout");
+    assert!(
+        total_bytes < 200 * 4096,
+        "stream unexpectedly delivered entire payload after logout ({total_bytes} bytes)"
+    );
+    drop(stream);
+    wait_until(Duration::from_secs(2), || {
+        hub.state.media_concurrency.available_global_permits() == initial_permits
+    })
+    .await;
+
+    // Exhaust Bob's per-user permits and assert HTTP 429 with code == "rate_limited".
+    let bob_sess: PlaybackSession = client
+        .post(hub.url(&player_paths::playback_start(ID_DIRECT)))
+        .header(header::ORIGIN, &hub.origin)
+        .header(header::COOKIE, &bob_cookie)
+        .json(&chrome_start_req())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mut held = Vec::new();
+    while let Some(p) = hub
+        .state
+        .media_concurrency
+        .try_acquire("77777777777777777777777777777777")
+    {
+        held.push(p);
+    }
+    let capped = client
+        .get(hub.url(&player_paths::stream_direct(ID_DIRECT, &bob_sess.handle)))
+        .header(header::COOKIE, &bob_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(capped.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        capped.json::<serde_json::Value>().await.unwrap()["code"],
+        "rate_limited"
+    );
+    drop(held);
+}
+
+#[tokio::test]
+async fn tombstone_refuses_inflight_start_and_logout_is_nonblocking_and_ordered() {
+    let (jf_url, rec) = spawn_mock_jellyfin().await;
+    let hub = spawn_hub(false, Some(jf_url)).await;
+    let client = reqwest::Client::new();
+    let cookie = login_cookie(&hub, &client, "alice", "pw").await;
+
+    // Seed an active handle and delay upstream Stopped to confirm logout returns promptly
+    // while still sending Stopped strictly before /Sessions/Logout.
+    let _existing: PlaybackSession = client
+        .post(hub.url(&player_paths::playback_start(ID_DIRECT)))
+        .header(header::ORIGIN, &hub.origin)
+        .header(header::COOKIE, &cookie)
+        .json(&chrome_start_req())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    {
+        let mut guard = rec.lock().unwrap();
+        guard.playback_info_gate = Some((Arc::clone(&entered), Arc::clone(&release)));
+        guard.stopped_delay_ms = 250;
+    }
+
+    let c_clone = client.clone();
+    let start_url = hub.url(&player_paths::playback_start(ID_LIVE101));
+    let origin = hub.origin.clone();
+    let cookie_clone = cookie.clone();
+    let inflight = tokio::spawn(async move {
+        c_clone
+            .post(start_url)
+            .header(header::ORIGIN, origin)
+            .header(header::COOKIE, cookie_clone)
+            .json(&chrome_start_req())
+            .send()
+            .await
+            .unwrap()
+    });
+    entered.notified().await;
+
+    let t0 = std::time::Instant::now();
+    let logout_resp = client
+        .post(hub.url("/api/hub/auth/logout"))
+        .header(header::ORIGIN, &hub.origin)
+        .header(header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(logout_resp.status(), StatusCode::OK);
+    assert!(
+        t0.elapsed() < Duration::from_millis(200),
+        "logout stalled waiting for Jellyfin teardown: {:?}",
+        t0.elapsed()
+    );
+
+    release.notify_one();
+    let start_resp = inflight.await.unwrap();
+    assert_eq!(start_resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(hub.state.player.active_count(), 0);
+    assert_eq!(
+        rec.lock()
+            .unwrap()
+            .live_consumers
+            .get(MOCK_LIVE_ID)
+            .copied(),
+        Some(0)
+    );
+
+    wait_until(Duration::from_secs(2), || {
+        rec.lock().unwrap().teardown_order.contains(&"logout")
+    })
+    .await;
+    {
+        let order = &rec.lock().unwrap().teardown_order;
+        let stop_pos = order.iter().position(|&e| e == "stopped").unwrap();
+        let logout_pos = order.iter().position(|&e| e == "logout").unwrap();
+        assert!(
+            stop_pos < logout_pos,
+            "expected stopped before logout: {order:?}"
+        );
+    }
+
+    // Fresh session created after logout works normally.
+    rec.lock().unwrap().playback_info_gate = None;
+    rec.lock().unwrap().stopped_delay_ms = 0;
+    let fresh_cookie = login_cookie(&hub, &client, "alice", "pw").await;
+    let fresh = client
+        .post(hub.url(&player_paths::playback_start(ID_DIRECT)))
+        .header(header::ORIGIN, &hub.origin)
+        .header(header::COOKIE, &fresh_cookie)
+        .json(&chrome_start_req())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fresh.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn minimal_events_preserve_stored_position_and_paused_state() {
+    let (jf_url, rec) = spawn_mock_jellyfin().await;
+    let hub = spawn_hub(false, Some(jf_url)).await;
+    let client = reqwest::Client::new();
+    let cookie = login_cookie(&hub, &client, "alice", "pw").await;
+
+    let sess: PlaybackSession = client
+        .post(hub.url(&player_paths::playback_start(ID_DIRECT)))
+        .header(header::ORIGIN, &hub.origin)
+        .header(header::COOKIE, &cookie)
+        .json(&chrome_start_req())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ev_url = hub.url(&player_paths::playback_events(ID_DIRECT, &sess.handle));
+
+    assert_eq!(
+        client
+            .post(&ev_url)
+            .header(header::ORIGIN, &hub.origin)
+            .header(header::COOKIE, &cookie)
+            .json(&serde_json::json!({
+                "kind": "pause",
+                "position_ticks": 420_000_000,
+                "is_paused": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    // Minimal ping must not reset position_ticks or is_paused.
+    assert_eq!(
+        client
+            .post(&ev_url)
+            .header(header::ORIGIN, &hub.origin)
+            .header(header::COOKIE, &cookie)
+            .body(r#"{"kind":"ping"}"#)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let ctx: PlaybackContextResponse = client
+        .get(hub.url("/api/hub/issues/playback-context"))
+        .header(header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let suggestion = ctx.suggestion.unwrap();
+    assert_eq!(suggestion.position_label.as_deref(), Some("0:42"));
+    let snap = hub
+        .state
+        .player
+        .latest_snapshot_for_user("667d0952f48841058982a6d122c5f108")
+        .unwrap();
+    assert!(snap.is_paused);
+
+    // Partial volume_change preserves stored position and pause state in upstream Progress body.
+    assert_eq!(
+        client
+            .post(&ev_url)
+            .header(header::ORIGIN, &hub.origin)
+            .header(header::COOKIE, &cookie)
+            .json(&serde_json::json!({ "kind": "volume_change", "volume_level": 50 }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let prog = rec.lock().unwrap().progress_bodies.last().unwrap().clone();
+    assert_eq!(prog["PositionTicks"], 420_000_000);
+    assert_eq!(prog["IsPaused"], true);
+
+    // Minimal stop preserves stored position in upstream Stopped body and snapshot.
+    assert_eq!(
+        client
+            .post(&ev_url)
+            .header(header::ORIGIN, &hub.origin)
+            .header(header::COOKIE, &cookie)
+            .body(r#"{"kind":"stop"}"#)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let stopped = rec.lock().unwrap().stopped_bodies.last().unwrap().clone();
+    assert_eq!(stopped["PositionTicks"], 420_000_000);
+    let ctx_after: PlaybackContextResponse = client
+        .get(hub.url("/api/hub/issues/playback-context"))
+        .header(header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        ctx_after.suggestion.unwrap().position_label.as_deref(),
+        Some("0:42")
+    );
+}
+
+#[tokio::test]
+async fn encode_subtitles_force_burn_in_and_hostile_delivery_urls_are_ignored() {
+    let (jf_url, rec) = spawn_mock_jellyfin().await;
+    let hub = spawn_hub(false, Some(jf_url)).await;
+    let client = reqwest::Client::new();
+    let cookie = login_cookie(&hub, &client, "alice", "pw").await;
+
+    let mut req = chrome_start_req();
+    req.capabilities.subtitles.pgs = true;
+    req.burn_in_subtitles = false;
+    let sess: PlaybackSession = client
+        .post(hub.url(&player_paths::playback_start(ID_SUB_ENCODE_TEXT)))
+        .header(header::ORIGIN, &hub.origin)
+        .header(header::COOKIE, &cookie)
+        .json(&req)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let text_enc = sess.subtitle_tracks.iter().find(|t| t.index == 3).unwrap();
+    assert_eq!(text_enc.renderer, SubtitleRenderer::BurnIn);
+    assert!(text_enc.events_url.is_none());
+    assert!(text_enc.vtt_url.is_none());
+    assert!(text_enc.source_url.is_none());
+
+    let hostile_pgs = sess.subtitle_tracks.iter().find(|t| t.index == 4).unwrap();
+    assert_eq!(hostile_pgs.renderer, SubtitleRenderer::BurnIn);
+    assert!(hostile_pgs.source_url.is_none());
+
+    // Hostile attachment DeliveryUrl falls back to constructed /Videos/{id}/{msid}/Attachments/{idx}.
+    let att_resp = client
+        .get(hub.url(&player_paths::attachment(
+            ID_SUB_ENCODE_TEXT,
+            &sess.handle,
+            6,
+        )))
+        .header(header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(att_resp.status(), StatusCode::OK);
+    assert_eq!(rec.lock().unwrap().system_config_hits, 0);
+}
+
+#[tokio::test]
+async fn series_and_live_windows_error_mapping_body_limit_and_item_rate_limit() {
+    let (jf_url, rec) = spawn_mock_jellyfin().await;
+    let hub = spawn_hub(false, Some(jf_url)).await;
+    let client = reqwest::Client::new();
+    let cookie = login_cookie(&hub, &client, "alice", "pw").await;
+
+    // Episode 250 in a 300-episode series produces a 200-entry window with correct neighbors.
+    let ep250: PlayerItemResponse = client
+        .get(hub.url(&player_paths::player_item(&long_ep_id(250))))
+        .header(header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ep250.episodes.len(), mchub_models::MAX_PLAYER_EPISODES);
+    assert!(ep250.episodes.iter().any(|e| e.id == long_ep_id(250)));
+    assert_eq!(ep250.previous.as_ref().unwrap().id, long_ep_id(249));
+    assert_eq!(ep250.next.as_ref().unwrap().id, long_ep_id(251));
+
+    // Live guide with 260 channels returned in reverse order is sorted numerically before windowing.
+    let channels: Vec<serde_json::Value> = (1..=260)
+        .rev()
+        .map(|n| {
+            serde_json::json!({
+                "Id": live_ch_id(n),
+                "Name": format!("Channel {n}"),
+                "Type": "TvChannel",
+                "ChannelNumber": n.to_string(),
+            })
+        })
+        .collect();
+    rec.lock().unwrap().live_channels_override = Some(channels);
+    let ch1: PlayerItemResponse = client
+        .get(hub.url(&player_paths::player_item(&live_ch_id(1))))
+        .header(header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ch1.episodes.len(), mchub_models::MAX_PLAYER_EPISODES);
+    assert_eq!(ch1.episodes[0].id, live_ch_id(1));
+    assert_eq!(ch1.previous.as_ref().unwrap().id, live_ch_id(260));
+    assert_eq!(ch1.next.as_ref().unwrap().id, live_ch_id(2));
+    rec.lock().unwrap().live_channels_override = None;
+
+    // Series and Season fallback 500 map to 502 bad_gateway (not 404 not_playable).
+    for id in [ID_SERIES_FAIL, ID_SEASON_FAIL] {
+        let r = client
+            .get(hub.url(&player_paths::player_item(id)))
+            .header(header::COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            r.json::<serde_json::Value>().await.unwrap()["code"],
+            "bad_gateway"
+        );
+    }
+
+    // PlaybackInfo HTTP 400 maps to 502 bad_gateway.
+    let pb400 = client
+        .post(hub.url(&player_paths::playback_start(ID_PB_400)))
+        .header(header::ORIGIN, &hub.origin)
+        .header(header::COOKIE, &cookie)
+        .json(&chrome_start_req())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pb400.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        pb400.json::<serde_json::Value>().await.unwrap()["code"],
+        "bad_gateway"
+    );
+
+    // Playback start body > 32 KiB returns JSON 413 payload_too_large.
+    let huge_body = format!("{{\"media_source_id\":\"{}\"}}", "x".repeat(33 * 1024));
+    let too_big = client
+        .post(hub.url(&player_paths::playback_start(ID_DIRECT)))
+        .header(header::ORIGIN, &hub.origin)
+        .header(header::COOKIE, &cookie)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(huge_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(too_big.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        too_big.json::<serde_json::Value>().await.unwrap()["code"],
+        "payload_too_large"
+    );
+
+    // Trickplay msid query accepts dots matching is_safe_msid_segment.
+    assert_eq!(
+        client
+            .get(hub.url(&format!(
+                "{}?msid=source.v1_2-3",
+                player_paths::trickplay_sheet(ID_DIRECT, 320, 0)
+            )))
+            .header(header::COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    // Per-user GET /media/{id}/player limiter returns 429 rate_limited after 60 requests/min.
+    let bob_cookie = login_cookie(&hub, &client, "bob", "pw").await;
+    for _ in 0..60 {
+        assert_eq!(
+            client
+                .get(hub.url(&player_paths::player_item(ID_DIRECT)))
+                .header(header::COOKIE, &bob_cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+    }
+    let limited = client
+        .get(hub.url(&player_paths::player_item(ID_DIRECT)))
+        .header(header::COOKIE, &bob_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        limited.json::<serde_json::Value>().await.unwrap()["code"],
+        "rate_limited"
+    );
+}
+
+#[tokio::test]
+async fn auth_csrf_session_isolation_eviction_and_revocation_paths() {
+    let (jf_url, rec) = spawn_mock_jellyfin().await;
+    let hub = spawn_hub(false, Some(jf_url)).await;
+    let client = reqwest::Client::new();
+    let fake_handle = "0".repeat(32);
+
+    // Unauthenticated requests return 401 on representative player routes.
+    for (method, path) in [
+        (Method::GET, player_paths::player_item(ID_DIRECT)),
+        (Method::POST, player_paths::playback_start(ID_DIRECT)),
+        (
+            Method::POST,
+            player_paths::playback_events(ID_DIRECT, &fake_handle),
+        ),
+        (
+            Method::GET,
+            player_paths::stream_direct(ID_DIRECT, &fake_handle),
+        ),
+        (
+            Method::GET,
+            player_paths::stream_hls_master(ID_MULTI, &fake_handle),
+        ),
+        (Method::GET, player_paths::bitrate_test(65536)),
+    ] {
+        let r = client
+            .request(method.clone(), hub.url(&path))
+            .header(header::ORIGIN, &hub.origin)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "{method} {path}");
+    }
+
+    let alice_s1 = login_cookie(&hub, &client, "alice", "pw").await;
+    let alice_s2 = login_cookie(&hub, &client, "alice", "pw").await;
+    let bob_cookie = login_cookie(&hub, &client, "bob", "pw").await;
+    let admin_cookie = login_cookie(&hub, &client, "admin", "pw").await;
+
+    let h1: PlaybackSession = client
+        .post(hub.url(&player_paths::playback_start(ID_DIRECT)))
+        .header(header::ORIGIN, &hub.origin)
+        .header(header::COOKIE, &alice_s1)
+        .json(&chrome_start_req())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // CSRF rejection on POST events (missing Origin and cross-origin).
+    let no_origin = client
+        .post(hub.url(&player_paths::playback_events(ID_DIRECT, &h1.handle)))
+        .header(header::COOKIE, &alice_s1)
+        .body(r#"{"kind":"ping"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_origin.status(), StatusCode::FORBIDDEN);
+    let evil_origin = client
+        .post(hub.url(&player_paths::playback_events(ID_DIRECT, &h1.handle)))
+        .header(header::ORIGIN, "https://evil.example")
+        .header(header::COOKIE, &alice_s1)
+        .body(r#"{"kind":"ping"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(evil_origin.status(), StatusCode::FORBIDDEN);
+
+    // Same user's handle from a different session -> 404 handle_expired.
+    let cross_sess = client
+        .get(hub.url(&player_paths::stream_direct(ID_DIRECT, &h1.handle)))
+        .header(header::COOKIE, &alice_s2)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_sess.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        cross_sess.json::<serde_json::Value>().await.unwrap()["code"],
+        "handle_expired"
+    );
+
+    // replaces_handle targeting a foreign handle is ignored.
+    let mut foreign_replace = chrome_start_req();
+    foreign_replace.replaces_handle = Some(h1.handle.clone());
+    let bob_sess: PlaybackSession = client
+        .post(hub.url(&player_paths::playback_start(ID_DIRECT)))
+        .header(header::ORIGIN, &hub.origin)
+        .header(header::COOKIE, &bob_cookie)
+        .json(&foreign_replace)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(rec.lock().unwrap().stopped_bodies.is_empty());
+    assert!(rec.lock().unwrap().active_encoding_deletes.is_empty());
+    assert_eq!(
+        client
+            .head(hub.url(&player_paths::stream_direct(ID_DIRECT, &h1.handle)))
+            .header(header::COOKIE, &alice_s1)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    // 7th handle for Alice via the API evicts the oldest (h1).
+    let mut alice_handles = vec![h1.handle.clone()];
+    for _ in 0..mchub_models::MAX_PLAYER_HANDLES_PER_USER {
+        let s: PlaybackSession = client
+            .post(hub.url(&player_paths::playback_start(ID_DIRECT)))
+            .header(header::ORIGIN, &hub.origin)
+            .header(header::COOKIE, &alice_s1)
+            .json(&chrome_start_req())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        alice_handles.push(s.handle);
+    }
+    let evicted_check = client
+        .head(hub.url(&player_paths::stream_direct(ID_DIRECT, &alice_handles[0])))
+        .header(header::COOKIE, &alice_s1)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(evicted_check.status(), StatusCode::NOT_FOUND);
+    assert_eq!(rec.lock().unwrap().stopped_bodies.len(), 1);
+    assert_eq!(
+        hub.state.player.active_count(),
+        mchub_models::MAX_PLAYER_HANDLES_PER_USER + 1
+    );
+
+    // revoke-others from alice_s2 stops all 6 handles bound to alice_s1.
+    let stopped_before_revoke = rec.lock().unwrap().stopped_bodies.len();
+    let revoke_resp = client
+        .post(hub.url("/api/hub/auth/sessions/revoke-others"))
+        .header(header::ORIGIN, &hub.origin)
+        .header(header::COOKIE, &alice_s2)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoke_resp.status(), StatusCode::OK);
+    wait_until(Duration::from_secs(2), || {
+        rec.lock().unwrap().stopped_bodies.len()
+            == stopped_before_revoke + mchub_models::MAX_PLAYER_HANDLES_PER_USER
+    })
+    .await;
+
+    // Admin ban stops Bob's active handle.
+    let _ = bob_sess;
+    let stopped_before_ban = rec.lock().unwrap().stopped_bodies.len();
+    let ban_resp = client
+        .post(hub.url("/api/hub/admin/bans"))
+        .header(header::ORIGIN, &hub.origin)
+        .header(header::COOKIE, &admin_cookie)
+        .json(&serde_json::json!({
+            "user_id": "77777777777777777777777777777777",
+            "reason": "test ban"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ban_resp.status(), StatusCode::OK);
+    wait_until(Duration::from_secs(2), || {
+        rec.lock().unwrap().stopped_bodies.len() == stopped_before_ban + 1
+    })
+    .await;
+
+    // Account deletion stops Alice's active handle on alice_s2.
+    let _alice_live: PlaybackSession = client
+        .post(hub.url(&player_paths::playback_start(ID_DIRECT)))
+        .header(header::ORIGIN, &hub.origin)
+        .header(header::COOKIE, &alice_s2)
+        .json(&chrome_start_req())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let stopped_before_del = rec.lock().unwrap().stopped_bodies.len();
+    let del_resp = client
+        .post(hub.url("/api/hub/account/delete"))
+        .header(header::ORIGIN, &hub.origin)
+        .header(header::COOKIE, &alice_s2)
+        .json(&serde_json::json!({
+            "confirm_username": "alice",
+            "password": "pw"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), StatusCode::OK);
+    wait_until(Duration::from_secs(2), || {
+        rec.lock().unwrap().stopped_bodies.len() == stopped_before_del + 1
+    })
+    .await;
+    assert_eq!(hub.state.player.active_count(), 0);
 }

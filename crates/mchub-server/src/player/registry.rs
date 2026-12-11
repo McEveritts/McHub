@@ -1,5 +1,6 @@
 use crate::error::ApiError;
 use crate::jellyfin;
+use crate::player::hls::AllowedHlsVariant;
 use chrono::{SecondsFormat, Utc};
 use mchub_models::{
     ClientBrowserFamily, MediaKind, Platform, PlayMethodKind, PlaybackSnapshot,
@@ -11,12 +12,33 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 
 const RECENT_SNAPSHOT_TTL: Duration = Duration::from_secs(10 * 60);
 const MAX_RECENT_SNAPSHOTS: usize = 2048;
 const ITEM_META_TTL: Duration = Duration::from_secs(5 * 60);
 const MAX_ITEM_META_ENTRIES: usize = 2048;
+const TOMBSTONE_TTL: Duration = Duration::from_secs(10 * 60);
+const MAX_TOMBSTONES: usize = 8192;
+
+pub fn new_cancel_signal() -> Arc<watch::Sender<bool>> {
+    Arc::new(watch::channel(false).0)
+}
+
+/// Snapshot of the monotonic clock and registry revocation sequence taken at the start of
+/// playback negotiation so [`PlayerRegistry::insert_if_active`] can atomically reject handles
+/// whose session or user was revoked while awaiting Jellyfin.
+#[derive(Clone, Copy, Debug)]
+pub struct PlaybackStartStamp {
+    started_at: Instant,
+    seq: u64,
+}
+
+/// Handles displaced atomically by [`PlayerRegistry::insert_if_active`].
+pub struct InsertOutcome {
+    pub replaced: Option<StreamHandle>,
+    pub evicted: Vec<StreamHandle>,
+}
 
 pub const MAX_CONCURRENT_MEDIA_PER_USER: usize = 16;
 pub const MAX_CONCURRENT_MEDIA_GLOBAL: usize = 256;
@@ -83,6 +105,8 @@ pub struct StreamHandle {
     pub media_source_id: String,
     pub live_stream_id: Option<String>,
     pub upstream: UpstreamStream,
+    /// Canonicalized HLS variant URIs extracted from the latest served `master.m3u8`.
+    pub allowed_hls_variants: Option<Vec<AllowedHlsVariant>>,
     pub subtitles: HashMap<i32, StoredSubtitleTrack>,
     pub font_attachments: HashMap<i32, Option<String>>,
     pub play_method: PlayMethodKind,
@@ -105,6 +129,9 @@ pub struct StreamHandle {
     pub is_paused: bool,
     pub created_at: Instant,
     pub last_activity: Instant,
+    /// Broadcast signal flipped to `true` when the handle is stopped, evicted, reaped, or revoked
+    /// so any in-flight upstream proxy pump terminates immediately.
+    pub cancel_tx: Arc<watch::Sender<bool>>,
 }
 
 impl fmt::Debug for StreamHandle {
@@ -128,6 +155,14 @@ impl fmt::Debug for StreamHandle {
 }
 
 impl StreamHandle {
+    pub fn cancel(&self) {
+        self.cancel_tx.send_replace(true);
+    }
+
+    pub fn subscribe_cancel(&self) -> watch::Receiver<bool> {
+        self.cancel_tx.subscribe()
+    }
+
     pub fn to_playback_snapshot(&self, stopped: bool) -> PlaybackSnapshot {
         let device_name = match self.browser {
             ClientBrowserFamily::Chromium => "Chromium",
@@ -222,9 +257,52 @@ struct RegistryInner {
     handles: HashMap<String, StreamHandle>,
     recently_stopped: HashMap<String, (Instant, PlaybackSnapshot)>,
     item_meta: HashMap<(String, String), ItemSummaryMeta>,
+    revocation_seq: u64,
+    session_tombstones: HashMap<String, (Instant, u64)>,
+    user_tombstones: HashMap<String, (Instant, u64)>,
 }
 
 impl RegistryInner {
+    fn record_tombstone(
+        map: &mut HashMap<String, (Instant, u64)>,
+        key: String,
+        now: Instant,
+        seq: u64,
+    ) {
+        map.retain(|_, (ts, _)| now.duration_since(*ts) < TOMBSTONE_TTL);
+        if map.len() >= MAX_TOMBSTONES && !map.contains_key(&key) {
+            if let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, (ts, s))| (*ts, *s))
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest);
+            }
+        }
+        map.insert(key, (now, seq));
+    }
+
+    fn is_tombstoned(
+        &self,
+        session_token_hash: &str,
+        user_id: &str,
+        stamp: PlaybackStartStamp,
+        now: Instant,
+    ) -> bool {
+        if let Some(&(ts, _)) = self.session_tombstones.get(session_token_hash) {
+            if now.duration_since(ts) < TOMBSTONE_TTL {
+                return true;
+            }
+        }
+        if let Some(&(ts, seq)) = self.user_tombstones.get(user_id) {
+            if now.duration_since(ts) < TOMBSTONE_TTL && (ts > stamp.started_at || seq > stamp.seq)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     fn record_stopped(&mut self, handle: &StreamHandle, now: Instant) {
         self.recently_stopped
             .retain(|_, (ts, _)| now.duration_since(*ts) < RECENT_SNAPSHOT_TTL);
@@ -289,31 +367,65 @@ impl PlayerRegistry {
         }
     }
 
-    /// Inserts a new handle and evicts the user's oldest handle(s) if the user exceeds
-    /// [`MAX_PLAYER_HANDLES_PER_USER`]. Evicted handles are returned so the caller can report
-    /// `Stopped` outside the registry lock.
-    pub fn insert(&self, entry: StreamHandle) -> Vec<StreamHandle> {
+    /// Captures the revocation stamp prior to negotiating a new playback session.
+    pub fn begin_start(&self) -> PlaybackStartStamp {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        PlaybackStartStamp {
+            started_at: Instant::now(),
+            seq: guard.revocation_seq,
+        }
+    }
+
+    /// Atomically verifies no matching revocation tombstone supersedes `stamp`, optionally removes
+    /// `replaces_handle` (without cancelling its stream or recording a stopped snapshot), inserts
+    /// `entry`, and evicts (cancelling and recording stopped snapshots for) the user's oldest
+    /// *other* handle(s) if the user exceeds [`MAX_PLAYER_HANDLES_PER_USER`].
+    ///
+    /// Returns `Err(entry)` if refused due to a session or user revocation tombstone.
+    pub fn insert_if_active(
+        &self,
+        entry: StreamHandle,
+        stamp: PlaybackStartStamp,
+        replaces_handle: Option<&str>,
+    ) -> Result<InsertOutcome, Box<StreamHandle>> {
         let now = Instant::now();
-        let user_id = entry.user_id.clone();
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.handles.insert(entry.handle.clone(), entry);
+        if guard.is_tombstoned(&entry.session_token_hash, &entry.user_id, stamp, now) {
+            return Err(Box::new(entry));
+        }
+
+        let replaced = replaces_handle
+            .filter(|id| is_valid_handle(id))
+            .and_then(|old_id| {
+                let matches = guard.handles.get(old_id).is_some_and(|h| {
+                    h.session_token_hash == entry.session_token_hash && h.user_id == entry.user_id
+                });
+                matches.then(|| guard.handles.remove(old_id)).flatten()
+            });
+
+        let inserted_key = entry.handle.clone();
+        let user_id = entry.user_id.clone();
+        guard.handles.insert(inserted_key.clone(), entry);
 
         let mut evicted = Vec::new();
         loop {
-            let user_handles: Vec<(String, Instant, Instant)> = guard
+            let user_count = guard
                 .handles
                 .values()
                 .filter(|h| h.user_id == user_id)
-                .map(|h| (h.handle.clone(), h.last_activity, h.created_at))
-                .collect();
-            if user_handles.len() <= MAX_PLAYER_HANDLES_PER_USER {
+                .count();
+            if user_count <= MAX_PLAYER_HANDLES_PER_USER {
                 break;
             }
-            if let Some((oldest_key, _, _)) = user_handles
-                .into_iter()
-                .min_by_key(|(_, last, created)| (*last, *created))
-            {
+            let oldest_key = guard
+                .handles
+                .values()
+                .filter(|h| h.user_id == user_id && h.handle != inserted_key)
+                .min_by_key(|h| (h.last_activity, h.created_at))
+                .map(|h| h.handle.clone());
+            if let Some(oldest_key) = oldest_key {
                 if let Some(removed) = guard.handles.remove(&oldest_key) {
+                    removed.cancel();
                     guard.record_stopped(&removed, now);
                     evicted.push(removed);
                 }
@@ -321,7 +433,34 @@ impl PlayerRegistry {
                 break;
             }
         }
-        evicted
+        Ok(InsertOutcome { replaced, evicted })
+    }
+
+    /// Replaces the allowed HLS variant set for an owned handle (called when serving
+    /// `master.m3u8`). Returns `false` if the handle no longer exists or ownership does not match.
+    pub fn set_hls_variants(
+        &self,
+        handle_id: &str,
+        session_token_hash: &str,
+        user_id: &str,
+        item_id: &str,
+        variants: Vec<AllowedHlsVariant>,
+    ) -> bool {
+        if !is_valid_handle(handle_id) {
+            return false;
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = guard.handles.get_mut(handle_id) else {
+            return false;
+        };
+        if entry.session_token_hash != session_token_hash
+            || entry.user_id != user_id
+            || entry.item_id != item_id
+        {
+            return false;
+        }
+        entry.allowed_hls_variants = Some(variants);
+        true
     }
 
     /// Removes a handle being replaced by a renegotiation for the same session and user, without
@@ -370,8 +509,8 @@ impl PlayerRegistry {
         Some(entry.clone())
     }
 
-    /// Applies playback telemetry from a non-stop event, refreshes `last_activity`, and returns
-    /// the updated handle copy.
+    /// Applies playback telemetry from a non-stop event, refreshing `last_activity` and preserving
+    /// stored `position_ticks` / `is_paused` when omitted (`None`). Returns the updated handle copy.
     #[allow(clippy::too_many_arguments)]
     pub fn update_state(
         &self,
@@ -379,8 +518,8 @@ impl PlayerRegistry {
         session_token_hash: &str,
         user_id: &str,
         item_id: &str,
-        position_ticks: i64,
-        is_paused: bool,
+        position_ticks: Option<i64>,
+        is_paused: Option<bool>,
         audio_stream_index: Option<i32>,
         subtitle_stream_index: Option<i32>,
     ) -> Option<StreamHandle> {
@@ -396,8 +535,12 @@ impl PlayerRegistry {
             return None;
         }
         entry.last_activity = Instant::now();
-        entry.position_ticks = position_ticks.max(0);
-        entry.is_paused = is_paused;
+        if let Some(pos) = position_ticks {
+            entry.position_ticks = pos.max(0);
+        }
+        if let Some(paused) = is_paused {
+            entry.is_paused = paused;
+        }
         if let Some(audio_idx) = audio_stream_index {
             entry.selected_audio_index = Some(audio_idx);
         }
@@ -407,15 +550,15 @@ impl PlayerRegistry {
         Some(entry.clone())
     }
 
-    /// Removes a handle on explicit `stop`, updating its last position and recording a
-    /// recently stopped snapshot for issue playback context.
+    /// Removes and cancels a handle on explicit `stop`, updating its last position when provided
+    /// and recording a recently stopped snapshot for issue playback context.
     pub fn remove_stopped(
         &self,
         handle_id: &str,
         session_token_hash: &str,
         user_id: &str,
         item_id: &str,
-        position_ticks: i64,
+        position_ticks: Option<i64>,
     ) -> Option<StreamHandle> {
         if !is_valid_handle(handle_id) {
             return None;
@@ -431,13 +574,17 @@ impl PlayerRegistry {
             return None;
         }
         let mut removed = guard.handles.remove(handle_id)?;
-        removed.position_ticks = position_ticks.max(0);
+        removed.cancel();
+        if let Some(pos) = position_ticks {
+            removed.position_ticks = pos.max(0);
+        }
         removed.is_paused = true;
         guard.record_stopped(&removed, now);
         Some(removed)
     }
 
-    /// Drains handles idle for at least `idle_timeout` and prunes expired stopped snapshots.
+    /// Drains and cancels handles idle for at least `idle_timeout` and prunes expired caches and
+    /// revocation tombstones.
     pub fn drain_idle(&self, idle_timeout: Duration) -> Vec<StreamHandle> {
         let now = Instant::now();
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -450,6 +597,7 @@ impl PlayerRegistry {
         let mut expired = Vec::with_capacity(expired_keys.len());
         for key in expired_keys {
             if let Some(mut handle) = guard.handles.remove(&key) {
+                handle.cancel();
                 handle.is_paused = true;
                 guard.record_stopped(&handle, now);
                 expired.push(handle);
@@ -461,12 +609,28 @@ impl PlayerRegistry {
         guard
             .item_meta
             .retain(|_, v| now.duration_since(v.cached_at) < ITEM_META_TTL);
+        guard
+            .session_tombstones
+            .retain(|_, (ts, _)| now.duration_since(*ts) < TOMBSTONE_TTL);
+        guard
+            .user_tombstones
+            .retain(|_, (ts, _)| now.duration_since(*ts) < TOMBSTONE_TTL);
         expired
     }
 
-    /// Removes and returns all handles bound to `session_token_hash` (on logout or revocation).
+    /// Records a session revocation tombstone and removes/cancels all handles bound to
+    /// `session_token_hash` (on logout or revocation).
     pub fn drain_session(&self, session_token_hash: &str) -> Vec<StreamHandle> {
+        let now = Instant::now();
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.revocation_seq = guard.revocation_seq.saturating_add(1);
+        let seq = guard.revocation_seq;
+        RegistryInner::record_tombstone(
+            &mut guard.session_tombstones,
+            session_token_hash.to_string(),
+            now,
+            seq,
+        );
         let keys: Vec<String> = guard
             .handles
             .iter()
@@ -474,13 +638,22 @@ impl PlayerRegistry {
             .map(|(k, _)| k.clone())
             .collect();
         keys.into_iter()
-            .filter_map(|k| guard.handles.remove(&k))
+            .filter_map(|k| {
+                let handle = guard.handles.remove(&k)?;
+                handle.cancel();
+                Some(handle)
+            })
             .collect()
     }
 
-    /// Removes and returns all handles belonging to `user_id` and removes any cached snapshot.
+    /// Records a user revocation tombstone, removes cached snapshots/metadata, and removes/cancels
+    /// all handles belonging to `user_id` (on ban or account deletion).
     pub fn drain_user(&self, user_id: &str) -> Vec<StreamHandle> {
+        let now = Instant::now();
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.revocation_seq = guard.revocation_seq.saturating_add(1);
+        let seq = guard.revocation_seq;
+        RegistryInner::record_tombstone(&mut guard.user_tombstones, user_id.to_string(), now, seq);
         let keys: Vec<String> = guard
             .handles
             .iter()
@@ -490,7 +663,11 @@ impl PlayerRegistry {
         guard.recently_stopped.remove(user_id);
         guard.item_meta.retain(|(uid, _), _| uid != user_id);
         keys.into_iter()
-            .filter_map(|k| guard.handles.remove(&k))
+            .filter_map(|k| {
+                let handle = guard.handles.remove(&k)?;
+                handle.cancel();
+                Some(handle)
+            })
             .collect()
     }
 
@@ -577,7 +754,7 @@ impl MediaConcurrencyGuard {
             let mut guard = self.per_user.lock().unwrap_or_else(|e| e.into_inner());
             if guard.len() >= MAX_CONCURRENCY_USERS && !guard.contains_key(user_id) {
                 let cap = self.max_per_user;
-                guard.retain(|_, sem| sem.available_permits() < cap);
+                guard.retain(|_, sem| Arc::strong_count(sem) > 1 || sem.available_permits() < cap);
                 if guard.len() >= MAX_CONCURRENCY_USERS {
                     return None;
                 }
@@ -593,6 +770,11 @@ impl MediaConcurrencyGuard {
             _global: global_permit,
             _user: user_permit,
         })
+    }
+
+    /// Returns the number of currently available global media stream permits.
+    pub fn available_global_permits(&self) -> usize {
+        self.global.available_permits()
     }
 }
 
@@ -616,6 +798,7 @@ mod tests {
             upstream: UpstreamStream::Demo {
                 mime_type: "video/mp4".to_string(),
             },
+            allowed_hls_variants: None,
             subtitles: HashMap::new(),
             font_attachments: HashMap::new(),
             play_method: PlayMethodKind::DirectPlay,
@@ -638,6 +821,7 @@ mod tests {
             is_paused: false,
             created_at: now,
             last_activity: now,
+            cancel_tx: new_cancel_signal(),
         }
     }
 
@@ -651,18 +835,65 @@ mod tests {
     }
 
     #[test]
-    fn seventh_handle_evicts_oldest_for_same_user() {
+    fn seventh_handle_evicts_oldest_and_never_evicts_newly_inserted() {
         let reg = PlayerRegistry::new();
+        let stamp = reg.begin_start();
         for i in 0..MAX_PLAYER_HANDLES_PER_USER {
             let id = format!("{i:032x}");
             let mut h = sample_handle(&id, "u1", "tok");
             h.last_activity = Instant::now() - Duration::from_secs((20 - i) as u64);
-            assert!(reg.insert(h).is_empty());
+            assert!(reg
+                .insert_if_active(h, stamp, None)
+                .unwrap()
+                .evicted
+                .is_empty());
         }
-        let evicted = reg.insert(sample_handle(&format!("{:032x}", 99), "u1", "tok"));
-        assert_eq!(evicted.len(), 1);
-        assert_eq!(evicted[0].handle, format!("{:032x}", 0));
+        // Even with timestamps older than every existing handle, the newly inserted handle survives.
+        let new_id = format!("{:032x}", 99);
+        let mut newest = sample_handle(&new_id, "u1", "tok");
+        newest.created_at = Instant::now() - Duration::from_secs(3600);
+        newest.last_activity = Instant::now() - Duration::from_secs(3600);
+        let new_rx = newest.subscribe_cancel();
+        let outcome = reg.insert_if_active(newest, stamp, None).unwrap();
+        assert_eq!(outcome.evicted.len(), 1);
+        assert_eq!(outcome.evicted[0].handle, format!("{:032x}", 0));
+        assert!(*outcome.evicted[0].subscribe_cancel().borrow());
+        assert!(!*new_rx.borrow());
         assert_eq!(reg.active_count(), MAX_PLAYER_HANDLES_PER_USER);
+    }
+
+    #[test]
+    fn tombstones_reject_inflight_inserts_but_allow_later_sessions() {
+        let reg = PlayerRegistry::new();
+        let before_drain = reg.begin_start();
+        let _ = reg.drain_session("sess-u1");
+        let h_sess = sample_handle(&"b".repeat(32), "u1", "tok");
+        assert!(reg.insert_if_active(h_sess, before_drain, None).is_err());
+
+        let before_ban = reg.begin_start();
+        let _ = reg.drain_user("u2");
+        let h_banned = sample_handle(&"c".repeat(32), "u2", "tok");
+        assert!(reg.insert_if_active(h_banned, before_ban, None).is_err());
+
+        // A new session started after drain_user is permitted.
+        let after_ban = reg.begin_start();
+        let mut h_new = sample_handle(&"d".repeat(32), "u2", "tok");
+        h_new.session_token_hash = "sess-u2-new".to_string();
+        assert!(reg.insert_if_active(h_new, after_ban, None).is_ok());
+    }
+
+    #[test]
+    fn take_for_replace_does_not_cancel_stream_signal() {
+        let reg = PlayerRegistry::new();
+        let stamp = reg.begin_start();
+        let old_id = "e".repeat(32);
+        let old = sample_handle(&old_id, "u1", "tok");
+        let old_rx = old.subscribe_cancel();
+        reg.insert_if_active(old, stamp, None).unwrap();
+        let new_h = sample_handle(&"f".repeat(32), "u1", "tok");
+        let outcome = reg.insert_if_active(new_h, stamp, Some(&old_id)).unwrap();
+        assert_eq!(outcome.replaced.unwrap().handle, old_id);
+        assert!(!*old_rx.borrow());
     }
 
     #[test]

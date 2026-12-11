@@ -458,18 +458,21 @@ pub async fn create_ban(
     .await
     .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
 
-    for row in &removed_sessions {
+    let mut handles = state.player.drain_user(&ban.user.id);
+    let mut logouts = Vec::new();
+    for row in removed_sessions {
         state.session_validation_cache.invalidate(&row.token_hash);
         state.session_last_seen_throttle.invalidate(&row.token_hash);
-    }
-    state.chat.disconnect_user_sessions(&ban.user.id);
-    crate::player::stop_user_handles(&state, &ban.user.id).await;
-
-    for row in removed_sessions {
+        handles.extend(state.player.drain_session(&row.token_hash));
         if let Ok(jf_token) = state.crypto.decrypt_str(&row.jf_token_enc) {
-            crate::jellyfin::notify_logout(&state, &jf_token, &row.jf_device_id).await;
+            logouts.push(crate::player::DeferredJfLogout {
+                token: jf_token,
+                device_id: row.jf_device_id,
+            });
         }
     }
+    state.chat.disconnect_user_sessions(&ban.user.id);
+    crate::player::spawn_teardown_then_logout(&state, handles, logouts);
 
     Ok(no_store_json(StatusCode::OK, ban))
 }

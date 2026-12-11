@@ -13,11 +13,13 @@ use crate::auth::{self, AuthUser, OptionalConnectInfo};
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 use axum::body::Bytes;
+use axum::extract::rejection::{BytesRejection, JsonRejection};
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use futures::StreamExt;
 use mchub_models::{
     is_safe_media_id, PlaybackEventKind, PlaybackEventRequest, PlaybackEventResponse,
     PlaybackServerStats, PlaybackSession, PlaybackStartRequest, PlayerItemResponse,
@@ -27,10 +29,19 @@ use serde::Deserialize;
 use std::sync::Arc;
 use std::time::Duration;
 
-pub use registry::{MediaConcurrencyGuard, PlayerRegistry};
+pub use registry::{MediaConcurrencyGuard, PlayerRegistry, StreamHandle};
 
+/// Maximum accepted request body size for `POST .../playback`.
+pub const MAX_PLAYBACK_START_BODY_BYTES: usize = 32 * 1024;
 /// Maximum accepted request body size for `POST .../playback/{handle}/events`.
 pub const MAX_EVENT_BODY_BYTES: usize = 4 * 1024;
+
+/// Jellyfin session credentials whose best-effort `/Sessions/Logout` notification is dispatched
+/// strictly after drained player handles finish sending `/Sessions/Playing/Stopped`.
+pub struct DeferredJfLogout {
+    pub token: String,
+    pub device_id: String,
+}
 
 /// Maximum per-user idle lifetime before the background reaper retires a stream handle.
 pub const DEFAULT_HANDLE_IDLE_TIMEOUT: Duration =
@@ -60,10 +71,6 @@ pub fn rate_limited(msg: impl Into<String>) -> ApiError {
     ApiError::with_code(StatusCode::TOO_MANY_REQUESTS, "rate_limited", msg)
 }
 
-pub fn too_many_requests(msg: impl Into<String>) -> ApiError {
-    ApiError::with_code(StatusCode::TOO_MANY_REQUESTS, "too_many_requests", msg)
-}
-
 pub fn handle_expired() -> ApiError {
     ApiError::with_code(
         StatusCode::NOT_FOUND,
@@ -90,6 +97,10 @@ fn validate_item_id(item_id: &str) -> ApiResult<()> {
 /// Native-player sub-router merged into `crate::media::router()` under `/api/hub`.
 /// Every path matches `mchub_models::player_paths`.
 pub fn router() -> Router<Arc<AppState>> {
+    let playback_start_route = Router::new()
+        .route("/media/{item_id}/playback", post(playback_start_handler))
+        .layer(DefaultBodyLimit::max(MAX_PLAYBACK_START_BODY_BYTES));
+
     let events_route = Router::new()
         .route(
             "/media/{item_id}/playback/{handle}/events",
@@ -100,7 +111,6 @@ pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/media/bitrate-test", get(bitrate_test_handler))
         .route("/media/{item_id}/player", get(player_item_handler))
-        .route("/media/{item_id}/playback", post(playback_start_handler))
         .route(
             "/media/{item_id}/playback/{handle}/stats",
             get(playback_stats_handler),
@@ -129,11 +139,66 @@ pub fn router() -> Router<Arc<AppState>> {
             "/media/{item_id}/chapters/{index}/image",
             get(chapter_image_handler),
         )
+        .merge(playback_start_route)
         .merge(events_route)
 }
 
+/// Synchronously drains (and cancels) handles idle longer than [`DEFAULT_HANDLE_IDLE_TIMEOUT`],
+/// spawning their upstream `Stopped` notifications onto the current Tokio runtime so callers such
+/// as the background pruner loop never block on Jellyfin.
+pub fn spawn_reap_idle_handles(state: &AppState) -> usize {
+    let expired = state.player.drain_idle(DEFAULT_HANDLE_IDLE_TIMEOUT);
+    let count = expired.len();
+    spawn_teardown(state, expired);
+    count
+}
+
+/// Spawns best-effort upstream teardown for already-drained handles using an owned
+/// [`jf::TeardownCtx`]. Safe to call from synchronous `spawn_blocking` contexts.
+pub fn spawn_teardown(state: &AppState, handles: Vec<StreamHandle>) {
+    spawn_teardown_then_logout(state, handles, Vec::new());
+}
+
+/// Spawns a single background task that stops `handles` (bounded concurrency 8, 5 s timeout per
+/// request) and only afterwards fires best-effort Jellyfin `/Sessions/Logout` notifications so
+/// `Stopped` reaches Jellyfin before the session token is revoked, without stalling HTTP responses.
+pub fn spawn_teardown_then_logout(
+    state: &AppState,
+    handles: Vec<StreamHandle>,
+    logouts: Vec<DeferredJfLogout>,
+) {
+    if handles.is_empty() && logouts.is_empty() {
+        return;
+    }
+    let ctx = jf::TeardownCtx::from_state(state);
+    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+        rt.spawn(async move {
+            if !handles.is_empty() {
+                jf::stop_handles_batch(&ctx, handles, false).await;
+            }
+            if !logouts.is_empty() {
+                futures::stream::iter(logouts)
+                    .for_each_concurrent(jf::TEARDOWN_CONCURRENCY, |entry| {
+                        let ctx = ctx.clone();
+                        async move {
+                            crate::jellyfin::notify_logout_with_timeout(
+                                &ctx.http,
+                                ctx.base.as_deref(),
+                                &entry.token,
+                                &entry.device_id,
+                                jf::TEARDOWN_REQUEST_TIMEOUT,
+                            )
+                            .await;
+                        }
+                    })
+                    .await;
+            }
+        });
+    }
+}
+
 /// Retires handles that have been idle longer than [`DEFAULT_HANDLE_IDLE_TIMEOUT`], reporting
-/// `Stopped` and closing any open live streams on Jellyfin.
+/// `Stopped` upstream (falling back to `/LiveStreams/Close` on failure).
 pub async fn reap_idle_handles(state: &AppState) -> usize {
     reap_idle_handles_with_timeout(state, DEFAULT_HANDLE_IDLE_TIMEOUT).await
 }
@@ -142,9 +207,8 @@ pub async fn reap_idle_handles(state: &AppState) -> usize {
 pub async fn reap_idle_handles_with_timeout(state: &AppState, idle_timeout: Duration) -> usize {
     let expired = state.player.drain_idle(idle_timeout);
     let count = expired.len();
-    for handle in expired {
-        jf::report_stopped_and_close(state, &handle, false).await;
-    }
+    let ctx = jf::TeardownCtx::from_state(state);
+    jf::stop_handles_batch(&ctx, expired, false).await;
     count
 }
 
@@ -152,18 +216,16 @@ pub async fn reap_idle_handles_with_timeout(state: &AppState, idle_timeout: Dura
 /// Call before revoking the Jellyfin session token on logout so `Stopped` is accepted upstream.
 pub async fn stop_session_handles(state: &AppState, session_token_hash: &str) {
     let handles = state.player.drain_session(session_token_hash);
-    for handle in handles {
-        jf::report_stopped_and_close(state, &handle, false).await;
-    }
+    let ctx = jf::TeardownCtx::from_state(state);
+    jf::stop_handles_batch(&ctx, handles, false).await;
 }
 
 /// Stops and drops every native-player handle belonging to `user_id` and clears cached playback
 /// snapshots (used on account suspension and deletion).
 pub async fn stop_user_handles(state: &AppState, user_id: &str) {
     let handles = state.player.drain_user(user_id);
-    for handle in handles {
-        jf::report_stopped_and_close(state, &handle, false).await;
-    }
+    let ctx = jf::TeardownCtx::from_state(state);
+    jf::stop_handles_batch(&ctx, handles, false).await;
 }
 
 async fn player_item_handler(
@@ -172,6 +234,14 @@ async fn player_item_handler(
     Path(item_id): Path<String>,
 ) -> ApiResult<Json<PlayerItemResponse>> {
     validate_item_id(&item_id)?;
+    if let Err(retry_secs) = state
+        .player_item_limiter
+        .check_and_record(&auth.session.user.id)
+    {
+        return Err(rate_limited(format!(
+            "Too many player metadata requests. Wait {retry_secs}s and try again."
+        )));
+    }
     let resp = if is_demo_mode(&state) {
         demo::player_item(&item_id, state.config.effective_jellyfin_public_url())?
     } else {
@@ -186,10 +256,25 @@ async fn playback_start_handler(
     remote: OptionalConnectInfo,
     auth: AuthUser,
     Path(item_id): Path<String>,
-    Json(req): Json<PlaybackStartRequest>,
+    payload: Result<Json<PlaybackStartRequest>, JsonRejection>,
 ) -> ApiResult<Json<PlaybackSession>> {
     auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
     validate_item_id(&item_id)?;
+    let Json(req) = match payload {
+        Ok(json) => json,
+        Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            return Err(ApiError::PayloadTooLarge(
+                "Playback request payload exceeds 32 KiB".into(),
+            ));
+        }
+        Err(rejection) => {
+            return Err(ApiError::with_code(
+                rejection.status(),
+                "bad_request",
+                "Invalid playback request JSON",
+            ));
+        }
+    };
     if let Err(retry_secs) = state
         .player_playback_limiter
         .check_and_record(&auth.session.user.id)
@@ -202,7 +287,7 @@ async fn playback_start_handler(
     let session = if is_demo_mode(&state) {
         demo::start_playback(&state, &auth, &item_id, &req)?
     } else {
-        jf::start_playback(&state, &auth, &item_id, &req).await?
+        jf::start_playback(Arc::clone(&state), auth, item_id, req).await?
     };
     Ok(Json(session))
 }
@@ -213,10 +298,23 @@ async fn playback_events_handler(
     remote: OptionalConnectInfo,
     auth: AuthUser,
     Path((item_id, handle_id)): Path<(String, String)>,
-    body: Bytes,
+    body: Result<Bytes, BytesRejection>,
 ) -> ApiResult<Json<PlaybackEventResponse>> {
     auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
     validate_item_id(&item_id)?;
+    let body = match body {
+        Ok(b) => b,
+        Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            return Err(ApiError::PayloadTooLarge(
+                "Playback event payload exceeds 4 KiB".into(),
+            ));
+        }
+        Err(_) => {
+            return Err(ApiError::BadRequest(
+                "Failed to read playback event body".into(),
+            ));
+        }
+    };
     if body.len() > MAX_EVENT_BODY_BYTES {
         return Err(ApiError::PayloadTooLarge(
             "Playback event payload exceeds 4 KiB".into(),
@@ -232,8 +330,19 @@ async fn playback_events_handler(
     }
 
     // Accept any Content-Type (navigator.sendBeacon commonly transmits text/plain).
-    let req: PlaybackEventRequest = serde_json::from_slice(&body)
+    // Inspect field presence via serde_json::Value so omitted position_ticks/is_paused preserve
+    // stored handle telemetry instead of overwriting them with serde defaults.
+    let raw_val: serde_json::Value = serde_json::from_slice(&body)
         .map_err(|_| ApiError::BadRequest("Invalid playback event JSON".into()))?;
+    let obj = raw_val
+        .as_object()
+        .ok_or_else(|| ApiError::BadRequest("Invalid playback event JSON".into()))?;
+    let has_position = obj.get("position_ticks").is_some_and(|v| !v.is_null());
+    let has_paused = obj.get("is_paused").is_some_and(|v| !v.is_null());
+    let req: PlaybackEventRequest = serde_json::from_value(raw_val)
+        .map_err(|_| ApiError::BadRequest("Invalid playback event JSON".into()))?;
+    let position_override = has_position.then_some(req.position_ticks);
+    let paused_override = has_paused.then_some(req.is_paused);
 
     if !registry::is_valid_handle(&handle_id) {
         return if req.kind == PlaybackEventKind::Stop {
@@ -246,7 +355,16 @@ async fn playback_events_handler(
         };
     }
 
-    let resp = jf::handle_event(&state, &auth, &item_id, &handle_id, &req).await?;
+    let resp = jf::handle_event(
+        &state,
+        &auth,
+        &item_id,
+        &handle_id,
+        &req,
+        position_override,
+        paused_override,
+    )
+    .await?;
     Ok(Json(resp))
 }
 
@@ -410,7 +528,7 @@ async fn trickplay_handler(
         .map_err(|_| ApiError::BadRequest("Trickplay tile index out of allowed range".into()))?;
     validate_item_id(&item_id)?;
     if let Some(ref msid) = query.msid {
-        if !msid.is_empty() && !is_safe_media_id(msid) {
+        if !msid.is_empty() && !proxy::is_safe_msid_segment(msid) {
             return Err(ApiError::BadRequest("Invalid media source ID".into()));
         }
     }

@@ -111,32 +111,58 @@ Browser (McHub origin only)                         McHub server                
    - checks that the `{item_id}` in the path matches the handle.
 
    A mismatch returns 404 `handle_expired`, never 403, so handle existence doesn't leak.
+   - **Cancellation and idle disconnect.** Each handle carries a cancellation watch signal fired on
+     explicit stop, idle reaping, eviction, session revocation, or user ban/deletion (not on
+     same-item `replaces_handle`, so an outgoing switch can finish draining). Proxied stream bodies
+     pump through a spawned task with a bounded channel and a 60 s downstream idle timeout on send,
+     holding the concurrency permit only while active.
+   - **Revocation tombstones.** Draining a session or user records a bounded timestamped +
+     sequenced tombstone (10 min TTL, capped at 8,192 entries per map). `POST …/playback` records
+     a start stamp before calling Jellyfin and atomically refuses handle insertion with 401 (after
+     releasing any opened `LiveStreamId`s) if a matching tombstone supersedes it. Sessions created
+     after a user tombstone are unaffected.
 3. **No open proxy.**
    - Upstream URLs are always `{configured Jellyfin base}` plus a path built by McHub, or plus a
      Jellyfin-returned relative path that passed validation:
      - starts with `/`;
-     - no scheme, no `//`, no `\`, no `..`;
+     - no scheme, no `//`, no `\`, no `..`, no `%25` (blocks double encoding);
      - characters limited to `[A-Za-z0-9._~/%-]`.
+   - Jellyfin-supplied URLs are additionally pinned to their expected shape:
+     - `TranscodingUrl` must match `/videos/<id>/(master|main|live).m3u8` (3 segments, `videos`
+       ASCII case-insensitive, `<id>` in `[A-Za-z0-9-]{1,64}`; `base_path` is never `/`).
+     - Subtitle `DeliveryUrl` values must match `/videos/<id>/<msid>/subtitles/<index>/…`
+       matching the item, media source, and track index (otherwise stored as `None`, causing bitmap
+       tracks to fall back to burn-in).
+     - Font attachment `DeliveryUrl` values must match `/videos/<id>/<msid>/attachments/<index>`
+       (otherwise McHub constructs the path itself).
    - Absolute URIs in playlists fail the request (502 `bad_gateway`) instead of being followed.
-   - The HLS path allowlist is in [§4.6](#46-hls-proxy). Remote (`IsRemote`/`Protocol=Http`)
-     media sources are still fetched only through Jellyfin's `/Videos` endpoints.
+   - The HLS path and variant-query allowlist is in [§4.6](#46-hls-proxy). Remote
+     (`IsRemote`/`Protocol=Http`) media sources are still fetched only through Jellyfin's `/Videos`
+     endpoints.
 4. **Header hygiene.**
    - Forward only the request headers `Range`, `If-Range`, `If-None-Match`,
-     `If-Modified-Since`, and `Accept`.
+     `If-Modified-Since`, and `Accept`. Omit `Range` and `If-Range` for HLS playlist requests so
+     upstream does not reply with HTTP 206.
    - Return only the response headers `Content-Type`, `Content-Length`, `Content-Range`,
      `Accept-Ranges`, `ETag`, `Last-Modified`, plus McHub's own `Cache-Control`,
      `Cross-Origin-Resource-Policy: same-origin`, and `X-Content-Type-Options: nosniff`.
    - Never forward `Set-Cookie` or `Location` (the media client doesn't follow redirects).
 5. **CSRF.** Every `POST` checks `Origin`/`Referer` with
-   `auth::verify_csrf_origin_for_peer`. The events endpoint accepts a JSON body with any
-   `Content-Type`, because `sendBeacon` sends `text/plain`. The body cap is 4 KiB.
+   `auth::verify_csrf_origin_for_peer`. `POST …/playback` caps JSON bodies at 32 KiB. The events
+   endpoint accepts a JSON body with any `Content-Type`, because `sendBeacon` sends `text/plain`,
+   capped at 4 KiB. Oversized bodies return the JSON `ApiErrorResponse` shape with HTTP 413
+   `payload_too_large`.
 6. **Abuse limits.** These are per user unless stated otherwise:
+   - `GET …/player`: 60/min.
    - `POST …/playback`: 30/min.
    - Events: 240/min.
    - Stats: 30/min.
    - `bitrate-test`: 6/min.
    - At most 16 concurrent upstream media requests per user and 256 in total; over that,
-     return 429 `too_many_requests`.
+     return 429 `rate_limited`.
+   - Best-effort Jellyfin teardown calls (`Stopped`, `/LiveStreams/Close`,
+     `DELETE /Videos/ActiveEncodings`, `/Sessions/Logout`) enforce a 5 s per-request timeout and
+     run in batches with bounded concurrency (8).
    - Size caps:
 
      | Resource | Cap |
@@ -145,6 +171,7 @@ Browser (McHub origin only)                         McHub server                
      | Subtitles | 20 MiB |
      | Attachments | 50 MiB |
      | Trickplay sheets and chapter images | 8 MiB |
+     | Playback start bodies | 32 KiB |
      | Event bodies | 4 KiB |
 7. **CSP.**
    - `media-src 'self' blob:` is added to `build_strict_csp` (needed for MSE `blob:` URLs).
@@ -197,9 +224,11 @@ from `player_paths`.
 | 404 | `not_playable` | Item missing, folder, or not video/live | `NotFound` |
 | 403 | `not_allowed` | Jellyfin `ErrorCode=NotAllowed`, parental control | `NotAllowed` |
 | 422 | `no_compatible_stream` | `ErrorCode=NoCompatibleStream` or no usable source | `NoCompatibleStream` |
-| 429 | `rate_limited` | Jellyfin `RateLimitExceeded` or McHub limits | `Stream` (recoverable) |
+| 429 | `rate_limited` | Jellyfin `RateLimitExceeded`, per-user route limits, or media concurrency caps | `Stream` (recoverable) |
 | 404 | `handle_expired` | Unknown, expired, or foreign handle | Silent reconnect once, then `Stream` |
-| 502/503 | `bad_gateway` / `service_unavailable` | Jellyfin down or invalid upstream data | `Network` (recoverable) |
+| 404 | `not_found` | Upstream 404, missing track/attachment, or disallowed HLS subpath/variant | `Stream` |
+| 413 | `payload_too_large` | Event body (> 4 KiB), playback start body (> 32 KiB), or upstream media resource over its size cap | `Stream` |
+| 502/503 | `bad_gateway` / `service_unavailable` | Jellyfin down, `PlaybackInfo` HTTP 400, or invalid upstream data | `Network` (recoverable) |
 
 ### 4.1 `GET /media/{item_id}/player`
 
@@ -207,8 +236,10 @@ Builds `PlayerItemResponse` from Jellyfin 12.4 endpoints (no `/Users/{id}/Items`
 
 - **Item:** `GET /Items/{id}?userId={uid}&fields=Chapters,Trickplay,MediaSources,MediaStreams,Overview,ParentId,Path`.
 - **Series:** resolve to `GET /Shows/NextUp?seriesId={id}&userId={uid}&limit=1`. If that is
-  empty, use the first episode from `/Shows/{id}/Episodes`.
-- **Season:** resolve to the first unplayed episode in the season, or the first episode.
+  empty, use the first episode from `/Shows/{id}/Episodes?limit=500` (required fetch so 5xx/network
+  errors return 502 `bad_gateway` rather than 404 `not_playable`).
+- **Season:** resolve to the first unplayed episode from `/Shows/{seriesId}/Episodes?seasonId={id}&limit=500`
+  (or the first episode), also via the required-fetch helper.
 - Set `resolved_from` to the requested id when either resolution happens.
 - **Not playable:** any other type that isn't `Movie`, `Episode`, `Video`, `MusicVideo`, or
   `TvChannel` returns 404 `not_playable`.
@@ -224,11 +255,13 @@ Builds `PlayerItemResponse` from Jellyfin 12.4 endpoints (no `/Users/{id}/Items`
   - Source: `Chapters[]`, capped at `MAX_PLAYER_CHAPTERS`.
   - `image_url = player_paths::chapter_image(id, index)` only when `ImageTag` is present.
 - **`trickplay`:**
-  - Source: `Trickplay[{msid}]`, where msid is the default media source id.
+  - Source: choose the `Trickplay` map key deterministically: `item.id`, then the default media
+    source id, then the lexicographically smallest safe media source key.
   - Pick width 320 if present, else the smallest width.
   - Map the fields: `Width`, `Height`, `TileWidth`, `TileHeight`, `ThumbnailCount`, `Interval`
     (ms).
-  - `sheet_url_template = player_paths::trickplay_template(id, width)`.
+  - `sheet_url_template = player_paths::trickplay_template(id, width)`, appending `?msid={key}`
+    when the chosen key differs from `item.id`.
 - **`segments`:** from `GET /MediaSegments/{id}`.
   - If Jellyfin returns none (stock 12.4 has no providers), synthesize them from chapter names
     as a fallback:
@@ -241,23 +274,29 @@ Builds `PlayerItemResponse` from Jellyfin 12.4 endpoints (no `/Users/{id}/Items`
 - **`versions`:** `MediaSources[]` (`Id`, `Name`), only when there are two or more.
 - **Episodes:**
   - `episodes`: `GET /Shows/{seriesId}/Episodes?userId={uid}&fields=Overview&enableUserData=true`,
-    capped at `MAX_PLAYER_EPISODES`, in aired order.
-  - `previous`/`next`: the neighbours of the current episode in that list.
+    in aired order. When the current episode falls past the first page (or at its boundary with
+    additional episodes remaining), paginate forward and window around the current episode,
+    returning at most `MAX_PLAYER_EPISODES` entries.
+  - `previous`/`next`: the neighbours of the current episode in that window.
   - The next episode never wraps across specials (season 0) unless the current episode is a
     special.
 - **Live TV (`TvChannel`):**
   - `live` comes from `GET /LiveTv/Channels/{id}?userId=` `CurrentProgram`, plus the next
-    programme from `GET /LiveTv/Programs?channelIds={id}&userId=&limit=2&sortBy=StartDate&minEndDate=now`.
-  - `episodes` holds the channel guide: `GET /LiveTv/Channels?userId=&limit=200&sortBy=SortName`,
-    sorted by channel number. Each `PlayerQueueEntry` has the channel id, `"{number} · {name}"`
-    as title, and the current programme title as subtitle.
+    programme from `GET /LiveTv/Programs?channelIds={id}&userId=&limit=4&sortBy=StartDate&sortOrder=Ascending&minEndDate=now`,
+    comparing RFC 3339 timestamps as parsed instants (falling back to lexical order if unparseable).
+  - `episodes` holds the channel guide: paginate `GET /LiveTv/Channels?userId=&startIndex=…&limit=500&sortBy=SortName&addCurrentProgram=true`,
+    sort all fetched channels numerically by channel number, compute wrapping `previous`/`next`
+    across the full sorted list, then window to at most `MAX_PLAYER_EPISODES` entries around the
+    current channel. Each `PlayerQueueEntry` has the channel id, `"{number} · {name}"` as title,
+    and the current programme title as subtitle.
   - `previous`/`next` are the adjacent channels, wrapping around.
 - **Images:** `image_url`/`backdrop_url` use `player_paths::image(id, "primary"|"backdrop")`.
   Episodes fall back to the series image.
 
 ### 4.2 `POST /media/{item_id}/playback`
 
-1. CSRF check and rate limit.
+1. CSRF check, 32 KiB body limit, and rate limit. Negotiation, handle insertion, and cleanup run
+   inside a spawned task so a client disconnect cannot abort live-stream or replacement teardown.
 2. Build the DeviceProfile from `capabilities` ([§6](#6-deviceprofile-construction)).
 3. `POST /Items/{id}/PlaybackInfo` with a JSON `PlaybackInfoDto` body (12.x deprecates the query
    parameters):
@@ -270,10 +309,16 @@ Builds `PlayerItemResponse` from Jellyfin 12.4 endpoints (no `/Users/{id}/Items`
      request values, each defaulting to true.
    - `EnableTranscoding: true`
    - `AutoOpenLiveStream`: true for `TvChannel`.
-   - `AlwaysBurnInSubtitleWhenTranscoding`: `burn_in_subtitles` (when true and subtitles are not
-     disabled via `-1`, external `SubtitleProfiles` entries are also omitted so Jellyfin encodes
-     the selected subtitle even when the client supports external bitmap rendering).
-4. Map `ErrorCode` to the codes above. Pick the requested media source, else the first.
+   - `AlwaysBurnInSubtitleWhenTranscoding`: computed `burn_in` (`burn_in_subtitles &&
+     subtitle_stream_index != Some(-1)`). When true, external `SubtitleProfiles` entries are also
+     omitted so Jellyfin encodes the selected subtitle even when the client supports external
+     bitmap rendering.
+4. Upstream HTTP 400 logs a warning and maps to 502 `bad_gateway` (only 404 maps to `not_playable`).
+   Map `ErrorCode` to the codes above. Pick the requested media source, else the first. If any
+   failure occurs after Jellyfin returns HTTP 200 (including `ErrorCode`, unknown/empty media
+   source id, RNG failure, missing/invalid `TranscodingUrl`, `no_compatible_stream`, or revocation
+   tombstone refusal), McHub best-effort closes every distinct non-empty `LiveStreamId` present in
+   the response via `POST /LiveStreams/Close`.
 5. Choose the play method:
 
    | Media source | `play_method` | Stream | Upstream |
@@ -304,13 +349,15 @@ Builds `PlayerItemResponse` from Jellyfin 12.4 endpoints (no `/Users/{id}/Items`
      | `dvbsub` | `bitmap` if supported, else `burn_in` |
      | Anything else | `burn_in` |
 
-     - `delivery` comes from `DeliveryMethod`.
+     - `delivery` comes from `DeliveryMethod`. Whenever `delivery == encode`, `renderer` is forced
+       to `burn_in` with `events_url`, `vtt_url`, and `source_url` all `None`, regardless of
+       `burn_in_subtitles`.
      - `events_url` (`.js`) is set for `text`/`ass`.
      - `source_url` is set: `.ass` for ASS, and for bitmap the extension of Jellyfin's
        `DeliveryUrl` (`sup`, or `sub` for VobSub `.mks`).
      - `vtt_url` is set for text tracks (the iOS native-fullscreen `<track>`).
-     - The server stores each track's upstream `DeliveryUrl` (auth stripped) in the handle;
-       it doesn't rebuild URLs it was given.
+     - The server stores a track's upstream `DeliveryUrl` (auth stripped) only when it passes the
+       structural path constraints in [§3.3](#3-security-model).
    - **Selection:**
      - `selected_audio_index`: the request value, else `DefaultAudioStreamIndex`.
      - `selected_subtitle_index`: the request value (`-1` means none), else
@@ -323,24 +370,32 @@ Builds `PlayerItemResponse` from Jellyfin 12.4 endpoints (no `/Users/{id}/Items`
    - **`transcoding_offset_ticks`:** always 0. Jellyfin's HLS VOD playlists span the full
      runtime.
    - **`transcode_reasons`:** taken from `TranscodeReasons` in the `TranscodingUrl` query.
-7. If `replaces_handle` names one of this user's handles:
-   - `DELETE /Videos/ActiveEncodings?deviceId=&playSessionId={old}`;
-   - close its live stream if the LiveStreamId differs;
-   - drop it **without** reporting `Stopped`. This is a stream switch, not a stop.
-8. Register the new handle. Then evict and stop the oldest handle if the user now has more
-   than 6.
+7. If `replaces_handle` names one of this session's handles (removed atomically alongside insertion):
+   - if `old.item_id != item_id` (switching items, e.g. next episode), cancel the old handle and
+     treat it as a normal stop (report `Stopped` so resume/played state is saved, falling back to
+     `/LiveStreams/Close` only on failure);
+   - if `old.item_id == item_id` (stream switch), `DELETE /Videos/ActiveEncodings?deviceId=&playSessionId={old}`,
+     **always** release `old.live_stream_id` with `POST /LiveStreams/Close?liveStreamId={old}` when
+     present (even when Jellyfin returns the same shared `LiveStreamId`), and drop it without
+     reporting `Stopped` or firing its cancellation signal.
+8. Register the new handle (refusing with 401 when superseded by a revocation tombstone). Then
+   evict, cancel, and stop the oldest *other* handle if the user now has more than 6 (the newly
+   inserted handle is never chosen as the eviction victim).
 
 ### 4.3 `POST …/playback/{handle}/events`
 
-The body is `PlaybackEventRequest`. Every event refreshes the handle's idle timer and records
-`position_ticks`/`is_paused` for the reaper.
+The body is `PlaybackEventRequest` (capped at 4 KiB; oversized payloads return JSON 413
+`payload_too_large`). Every event refreshes the handle's idle timer. `ping` uses a touch-only lookup
+and does not mutate stored playback state. For all other events, field presence is inspected before
+deserialization so omitted `position_ticks` or `is_paused` keep the handle's stored values; outgoing
+`Playing`/`Progress` payloads are populated from the updated handle.
 
 | `kind` | Jellyfin call |
 | --- | --- |
 | `start` | `POST /Sessions/Playing` `PlaybackStartInfo` |
 | `progress`, `pause`, `unpause`, `seek`, `volume_change`, `audio_track_change`, `subtitle_track_change`, `rate_change` | `POST /Sessions/Playing/Progress` `PlaybackProgressInfo` |
 | `ping` | `POST /Sessions/Playing/Ping?playSessionId=` (query only; a body returns 400) |
-| `stop` | `POST /Sessions/Playing/Stopped` `PlaybackStopInfo { Failed }`, then `POST /LiveStreams/Close?liveStreamId=` if live, then drop the handle. Stopped already kills the transcode in 12.4. |
+| `stop` | `POST /Sessions/Playing/Stopped` `PlaybackStopInfo { Failed }` (which releases one shared live-stream consumer reference and kills the transcode in 12.4), calling `POST /LiveStreams/Close?liveStreamId=` **only** as a fallback if `Stopped` fails (transport error or non-2xx); cancels and drops the handle. |
 
 - **`PlaybackStartInfo`/`PlaybackProgressInfo` fields:**
   - `ItemId`, `MediaSourceId`, `PlaySessionId`, `LiveStreamId`
@@ -351,9 +406,14 @@ The body is `PlaybackEventRequest`. Every event refreshes the handle's idle time
 - 12.4 has no `PlaybackRate` or `EventName` field; don't send them.
 - `stop` on an unknown handle returns `200 {ok:true, handle_alive:false}`, so it is idempotent.
 - Any other event on an unknown handle returns 404 `handle_expired`.
-- **Reaper:** a background task runs every 30 s. For each handle idle longer than 300 s, it
-  reports `Stopped` at the last known position, closes the live stream, and drops the handle.
-- **Logout:** logging out or revoking the session stops all of that session's handles.
+- **Reaper:** every 30 s the background pruner drains and cancels handles idle longer than 300 s
+  synchronously, then spawns bounded-concurrency (8) upstream `Stopped` teardown with a 5 s
+  per-request timeout so the pruner loop cannot stall.
+- **Logout and revocation:** logout, session revocation, revoke-others, admin ban, account
+  deletion, failed Jellyfin revalidation, auth-load ban/decrypt failures, and WebSocket keepalive
+  revocation drain and cancel handles synchronously (recording tombstones) and spawn a single
+  background teardown task that completes `Stopped` calls *before* calling Jellyfin's
+  `/Sessions/Logout`.
 
 ### 4.4 `GET …/playback/{handle}/stats`
 
@@ -373,7 +433,8 @@ The client polls this every 5 s, and only while the stats panel is open.
 - `Content-Type` must be `video/*`, `audio/*`, or `application/octet-stream`; anything else is
   replaced with the container's MIME type.
 - Sets `Cache-Control: private, no-store`.
-- Dropping the client connection must drop the upstream request.
+- Dropping the client connection, revoking/stopping the handle, or stalling downstream reads past
+  the 60 s idle timeout aborts the upstream pump and releases the concurrency permit.
 
 ### 4.6 HLS proxy
 
@@ -391,21 +452,34 @@ emits resolve under the same base.
   `[A-Za-z0-9_-]{1,128}`, and `ext` one of `mp4`, `m4s`, `ts`, `aac`. These are live segments,
   which come with no query string.
 
-**Query handling.** For non-master paths, forward the client query after these changes:
+**Query handling and variant allowlist.** Every non-master request enforces the 4 KiB query cap and
+character allowlist `[A-Za-z0-9._~%&=,+-]`:
 
-- strip the auth keys;
-- force `deviceId`/`DeviceId` and `playSessionId`/`PlaySessionId` to the handle's values;
-- cap it at 4 KiB;
-- allow only the characters `[A-Za-z0-9._~%&=,+-]`.
+- Serving `master.m3u8` records each rewritten non-`#` variant line whose path is `main.m3u8` or
+  `live.m3u8` on the handle (replacing any previously stored set) as a canonical sorted multiset of
+  percent-decoded `(lowercased_key, value)` pairs excluding auth keys and pinned keys.
+- `main.m3u8` and `live.m3u8`: after stripping auth and pinned keys, the canonical client query
+  must match a recorded variant for that exact playlist filename; otherwise (or before `master.m3u8`
+  has been fetched) return 404 `not_found`.
+- `hls1/…` VOD segments: `runtimeTicks` and `actualSegmentLengthTicks` may each appear at most once
+  with values matching `-?[0-9]{1,19}`; the canonical remainder must match a recorded variant, else
+  return 404 `not_found`.
+- `hls/<dir>/<file>` live segments: any client query is ignored and no query string is forwarded
+  upstream.
+- Pinned identifiers: client `DeviceId`, `PlaySessionId`, `MediaSourceId`, and `LiveStreamId` are
+  always stripped and replaced with the handle's authoritative `DeviceId`, `PlaySessionId`,
+  `MediaSourceId`, and (only when set on the handle) `LiveStreamId`.
 
 **Playlist rewriting** (any response whose `Content-Type` contains `mpegurl`, or any `.m3u8`
-path):
+path; `Range` and `If-Range` are not forwarded upstream for playlist paths):
 
-- Drop `#EXT-X-IMAGE-STREAM-INF` and `#EXT-X-I-FRAME-STREAM-INF`.
+- Drop `#EXT-X-IMAGE-STREAM-INF`, `#EXT-X-I-FRAME-STREAM-INF`, `#EXT-X-CONTENT-STEERING`, and
+  `#EXT-X-DATERANGE`.
 - Reject `#EXT-X-KEY`/`#EXT-X-SESSION-KEY` with `METHOD` other than `NONE`.
-- For every URI line and every `URI="…"` attribute (`EXT-X-MAP`, `EXT-X-MEDIA`, `EXT-X-PART`,
-  `EXT-X-PRELOAD-HINT`, `EXT-X-RENDITION-REPORT`):
-  - the URI must be relative, with no leading `/`, no scheme, and no `..`;
+- For every URI line and every quoted URI-bearing attribute (any attribute whose ASCII name ends in
+  `URI`, such as `URI`, `SERVER-URI`, and `X-ASSET-URI`, plus `X-ASSET-LIST`), parsed using
+  byte-safe UTF-8 boundaries:
+  - the URI must be relative, with no leading `/`, no scheme, no `..`, and no `%25`;
   - strip the auth query keys.
 - Output `application/vnd.apple.mpegurl` with `Cache-Control: no-store`.
 - Segments stream through with the upstream `Content-Type` (forced to `video/mp4`,
@@ -427,8 +501,9 @@ path):
   - The index must be a subtitle stream on the handle's media source.
 - **Attachments:** `/Videos/{id}/{msid}/Attachments/{index}`. Only indexes listed as fonts on the
   handle's source are allowed.
-- **Trickplay:** `/Videos/{id}/Trickplay/{width}/{index}.jpg?mediaSourceId=`. `width` must be at
-  most 1920 and `index` at most 9999. Returns `image/jpeg` with
+- **Trickplay:** `/Videos/{id}/Trickplay/{width}/{index}.jpg?mediaSourceId=`. `msid` validation
+  uses the same safe-segment rule as media source ids (`[A-Za-z0-9._-]`, 1–128 chars, no `..`).
+  `width` must be at most 1920 and `index` at most 9999. Returns `image/jpeg` with
   `Cache-Control: private, max-age=3600`. No handle is needed; the session is enough.
 - **Chapter image:** `/Items/{id}/Images/Chapter/{index}`.
 - **Bitrate test:**
@@ -476,8 +551,14 @@ them into the repo **only** after redacting tokens.
   - Media segments: `hls1/main/<n>.mp4?…&runtimeTicks=…&actualSegmentLengthTicks=…`.
   - The master also carries `#EXT-X-IMAGE-STREAM-INF` with a token, which must be dropped.
   - Segments are fMP4.
-- **Live playlists:** `master.m3u8` → `live.m3u8` (`EVENT`). Segments are bare relative
-  `hls/<hash>/<hash><n>.mp4` with no query. `POST /LiveStreams/Close` returns 204.
+- **Live playlists and ref-counting:** `master.m3u8` → `live.m3u8` (`EVENT`). Segments are bare
+  relative `hls/<hash>/<hash><n>.mp4` with no query. Jellyfin shares one live stream per channel
+  with a consumer count: each `PlaybackInfo` with `AutoOpenLiveStream=true` returns the same
+  `LiveStreamId` and increments the count. `POST /Sessions/Playing/Stopped` with `LiveStreamId`
+  already decrements one reference; calling `POST /LiveStreams/Close` afterwards decrements a
+  second one (killing other viewers' stream), so `/LiveStreams/Close` (204) is only used when
+  replacing a stream without `Stopped`, cleaning up a failed `PlaybackInfo`, or falling back after
+  a failed `Stopped`.
 - **Text subtitles:** `DeliveryMethod=External`, with `DeliveryUrl`
   `/Videos/<dashed>/<msid>/Subtitles/<i>/0/Stream.<vtt|ass>?ApiKey=`.
   - `Stream.js`, `Stream.vtt`, and `Stream.ass` all return 200.
@@ -560,11 +641,12 @@ and from observed jellyfin-web behaviour. **Do not copy jellyfin-web code; it is
   - **Secondary audio:** when `!secondary_audio`, add a VideoAudio
     `IsSecondaryAudio Equals false`. Selecting a non-default audio track then
     remuxes/transcodes, because the browser can't switch in place.
-- **`SubtitleProfiles`:**
-  - `vtt`, `subrip`, `srt` External.
-  - `ass`, `ssa` External when `subtitles.ass`.
+- **`SubtitleProfiles`** (omitted when burning in):
+  - `vtt`, `subrip`, `srt`, `ass`, `ssa` External (always declared regardless of `subtitles.ass`,
+    because Jellyfin's StreamBuilder cannot convert ASS/SSA to VTT and would otherwise force
+    burn-in, whereas McHub's text renderer reads plain-text cues from `Stream.js`).
   - `pgssub` External when `subtitles.pgs`.
-  - `vobsub` External with `Container: "mks"` when `subtitles.vobsub`.
+  - `dvdsub` and `vobsub` External with `Container: "mks"` when `subtitles.vobsub`.
   - `dvbsub` External when `subtitles.dvb`.
   - Everything else falls back to Encode (burn-in) automatically.
 
@@ -1006,7 +1088,7 @@ The server-side snapshot work is in `crates/mchub-server/src/issues.rs` and
 
 With `MCHUB_DEMO_MODE=true`, the player endpoints serve embedded, synthetic, MIT-licensed assets
 from `crates/mchub-server/assets/demo-player/`. They are generated by
-`~/.cache/mchub-jellyfin/scripts/gen_demo_assets.py` and their provenance is recorded in that
+`scripts/gen_demo_player_assets.py` and their provenance is recorded in that
 directory's `README.md`. The assets are:
 
 - `demo.mp4`: 45 s, H.264 + AAC, `+faststart`, about 1.04 MB.

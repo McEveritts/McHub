@@ -142,14 +142,24 @@ async fn delete_account_data(
         };
 
     if verified.user_id != auth.session.user.id {
-        crate::jellyfin::notify_logout(&state, &verified.access_token, &verified.device_id).await;
+        crate::player::spawn_teardown_then_logout(
+            &state,
+            Vec::new(),
+            vec![crate::player::DeferredJfLogout {
+                token: verified.access_token,
+                device_id: verified.device_id,
+            }],
+        );
         return Err(ApiError::Forbidden(
             "Verified credentials do not match the signed-in account.".into(),
         ));
     }
 
     // Best-effort logout of the temporary verification token we just minted.
-    crate::jellyfin::notify_logout(&state, &verified.access_token, &verified.device_id).await;
+    let mut logouts = vec![crate::player::DeferredJfLogout {
+        token: verified.access_token,
+        device_id: verified.device_id,
+    }];
 
     let user_id = auth.session.user.id.clone();
     let db = state.db.clone();
@@ -160,21 +170,25 @@ async fn delete_account_data(
             .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
 
     // Invalidate caches and close every WebSocket for this user immediately (code 4001).
-    for row in &removed_sessions {
+    let mut handles = state.player.drain_user(&user_id);
+    for row in removed_sessions {
         state.session_validation_cache.invalidate(&row.token_hash);
         state.session_last_seen_throttle.invalidate(&row.token_hash);
         state.chat.disconnect_session(&user_id, &row.token_hash);
-    }
-    state.chat.disconnect_user_sessions(&user_id);
-    crate::player::stop_user_handles(&state, &user_id).await;
-    state.media_home_cache.invalidate_user(&user_id);
-
-    // Notify Jellyfin best-effort to release McHub's device tokens (Jellyfin account itself is untouched).
-    for row in removed_sessions {
+        handles.extend(state.player.drain_session(&row.token_hash));
         if let Ok(jf_token) = state.crypto.decrypt_str(&row.jf_token_enc) {
-            crate::jellyfin::notify_logout(&state, &jf_token, &row.jf_device_id).await;
+            logouts.push(crate::player::DeferredJfLogout {
+                token: jf_token,
+                device_id: row.jf_device_id,
+            });
         }
     }
+    state.chat.disconnect_user_sessions(&user_id);
+    state.media_home_cache.invalidate_user(&user_id);
+
+    // Stop player handles strictly before notifying Jellyfin to release McHub's device tokens
+    // without blocking the HTTP response (Jellyfin account itself is untouched).
+    crate::player::spawn_teardown_then_logout(&state, handles, logouts);
 
     let secure_attr = if auth::request_is_secure_for_peer(&state.config, &headers, peer) {
         "; Secure"

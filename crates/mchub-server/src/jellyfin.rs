@@ -287,7 +287,24 @@ pub async fn authenticate(
 }
 
 pub async fn notify_logout(state: &AppState, token: &str, device_id: &str) {
-    let Some(base) = state.config.jellyfin_url.as_deref() else {
+    notify_logout_with_timeout(
+        &state.http,
+        state.config.jellyfin_url.as_deref(),
+        token,
+        device_id,
+        crate::player::jf::TEARDOWN_REQUEST_TIMEOUT,
+    )
+    .await;
+}
+
+pub async fn notify_logout_with_timeout(
+    http: &reqwest::Client,
+    base: Option<&str>,
+    token: &str,
+    device_id: &str,
+    timeout: std::time::Duration,
+) {
+    let Some(base) = base.map(|s| s.trim_end_matches('/')) else {
         return;
     };
     if token.is_empty() || token.starts_with("demo-token-") {
@@ -296,9 +313,9 @@ pub async fn notify_logout(state: &AppState, token: &str, device_id: &str) {
 
     let auth_header = build_auth_header(device_id, Some(token));
     let url = format!("{base}/Sessions/Logout");
-    let res = state
-        .http
+    let res = http
         .post(&url)
+        .timeout(timeout)
         .header("X-Emby-Authorization", &auth_header)
         .header("Authorization", &auth_header)
         .send()
@@ -375,7 +392,8 @@ pub async fn revalidate_session(
         state
             .chat
             .disconnect_session(&auth.session.user.id, &auth.session.token_hash);
-        crate::player::stop_session_handles(state, &auth.session.token_hash).await;
+        let drained = state.player.drain_session(&auth.session.token_hash);
+        crate::player::spawn_teardown(state, drained);
         return Err(ApiError::Unauthorized(
             "Session expired or revoked in Jellyfin".into(),
         ));
@@ -427,7 +445,8 @@ pub async fn revalidate_session(
         state
             .chat
             .disconnect_session(&auth.session.user.id, &auth.session.token_hash);
-        crate::player::stop_session_handles(state, &auth.session.token_hash).await;
+        let drained = state.player.drain_session(&auth.session.token_hash);
+        crate::player::spawn_teardown(state, drained);
         return Err(ApiError::Unauthorized(
             "Jellyfin account is disabled".into(),
         ));

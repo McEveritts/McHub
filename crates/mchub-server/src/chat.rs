@@ -1667,29 +1667,68 @@ async fn handle_ws(state: Arc<AppState>, auth: AuthUser, mut socket: WebSocket) 
                 }
             }
             _ = keepalive.tick() => {
+                enum KeepaliveStatus {
+                    Valid,
+                    SessionMissing,
+                    Banned,
+                    Error,
+                }
                 let db = state.db.clone();
                 let token_hash = auth.session.token_hash.clone();
                 let uid_check = uid.clone();
-                let valid = tokio::task::spawn_blocking(move || -> ApiResult<bool> {
+                let status = tokio::task::spawn_blocking(move || -> ApiResult<KeepaliveStatus> {
                     if db.get_session(&token_hash)?.is_none() {
-                        return Ok(false);
+                        return Ok(KeepaliveStatus::SessionMissing);
                     }
                     if db.get_active_ban(&uid_check)?.is_some() {
                         let _ = db.delete_session(&token_hash);
-                        return Ok(false);
+                        return Ok(KeepaliveStatus::Banned);
                     }
-                    Ok(true)
+                    Ok(KeepaliveStatus::Valid)
                 })
                 .await
-                .is_ok_and(|res| matches!(res, Ok(true)));
-                if !valid {
-                    let _ = socket
-                        .send(Message::Close(Some(CloseFrame {
-                            code: WS_CLOSE_SESSION_REVOKED_CODE,
-                            reason: Utf8Bytes::from_static("session_revoked"),
-                        })))
-                        .await;
-                    break;
+                .unwrap_or(Ok(KeepaliveStatus::Error))
+                .unwrap_or(KeepaliveStatus::Error);
+                match status {
+                    KeepaliveStatus::Valid => {}
+                    KeepaliveStatus::Banned => {
+                        state
+                            .session_validation_cache
+                            .invalidate(&auth.session.token_hash);
+                        state
+                            .session_last_seen_throttle
+                            .invalidate(&auth.session.token_hash);
+                        let mut drained = state.player.drain_user(&uid);
+                        drained.extend(state.player.drain_session(&auth.session.token_hash));
+                        crate::player::spawn_teardown(&state, drained);
+                        let _ = socket
+                            .send(Message::Close(Some(CloseFrame {
+                                code: WS_CLOSE_SESSION_REVOKED_CODE,
+                                reason: Utf8Bytes::from_static("session_revoked"),
+                            })))
+                            .await;
+                        break;
+                    }
+                    KeepaliveStatus::SessionMissing => {
+                        let drained = state.player.drain_session(&auth.session.token_hash);
+                        crate::player::spawn_teardown(&state, drained);
+                        let _ = socket
+                            .send(Message::Close(Some(CloseFrame {
+                                code: WS_CLOSE_SESSION_REVOKED_CODE,
+                                reason: Utf8Bytes::from_static("session_revoked"),
+                            })))
+                            .await;
+                        break;
+                    }
+                    KeepaliveStatus::Error => {
+                        let _ = socket
+                            .send(Message::Close(Some(CloseFrame {
+                                code: WS_CLOSE_SESSION_REVOKED_CODE,
+                                reason: Utf8Bytes::from_static("session_revoked"),
+                            })))
+                            .await;
+                        break;
+                    }
                 }
                 if socket.send(Message::Ping(Bytes::new())).await.is_err() {
                     break;

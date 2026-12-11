@@ -7,7 +7,9 @@ use crate::jellyfin;
 use crate::player::jf::{compare_channel_numbers, episode_neighbors};
 use crate::player::not_playable;
 use crate::player::proxy::serve_static_bytes_with_range;
-use crate::player::registry::{generate_handle, StoredSubtitleTrack, StreamHandle, UpstreamStream};
+use crate::player::registry::{
+    generate_handle, new_cancel_signal, StoredSubtitleTrack, StreamHandle, UpstreamStream,
+};
 use crate::state::AppState;
 use axum::body::Body;
 use axum::http::{header, HeaderMap, HeaderName, StatusCode};
@@ -530,6 +532,7 @@ pub fn start_playback(
     item_id: &str,
     req: &PlaybackStartRequest,
 ) -> ApiResult<PlaybackSession> {
+    let stamp = state.player.begin_start();
     let info = player_item(item_id, state.config.effective_jellyfin_public_url())?;
     if info.resolved_from.is_some() {
         return Err(not_playable(
@@ -624,13 +627,6 @@ pub fn start_playback(
         },
     );
 
-    if let Some(ref old_id) = req.replaces_handle {
-        let _ =
-            state
-                .player
-                .take_for_replace(old_id, &auth.session.token_hash, &auth.session.user.id);
-    }
-
     let (snap_kind, snap_title, snap_detail) = match info.item.kind {
         MediaKind::Episode => (
             MediaKind::Series,
@@ -660,43 +656,52 @@ pub fn start_playback(
         req.start_position_ticks.unwrap_or(0).max(0)
     };
     let now = Instant::now();
-    let _ = state.player.insert(StreamHandle {
-        handle: handle_id.clone(),
-        session_token_hash: auth.session.token_hash.clone(),
-        user_id: auth.session.user.id.clone(),
-        item_id: item_id.to_string(),
-        is_demo: true,
-        jf_access_token: String::new(),
-        jf_device_id: auth.session.jf_device_id.clone(),
-        play_session_id: format!("demo-{handle_id}"),
-        media_source_id: format!("demo-src-{item_id}"),
-        live_stream_id: None,
-        upstream: UpstreamStream::Demo {
-            mime_type: "video/mp4".to_string(),
-        },
-        subtitles: stored_subtitles,
-        font_attachments: HashMap::new(),
-        play_method: PlayMethodKind::DirectPlay,
-        is_live,
-        can_seek: !is_live,
-        browser: req.capabilities.browser,
-        media_kind: snap_kind,
-        media_title: snap_title,
-        media_detail: snap_detail,
-        video_codec: Some("h264".to_string()),
-        audio_codec: Some("aac".to_string()),
-        container: Some("mp4".to_string()),
-        bitrate: Some(184_000),
-        transcode_reasons: Vec::new(),
-        audio_track_codecs: HashMap::from([(1, Some("aac".to_string()))]),
-        selected_audio_index: Some(1),
-        selected_subtitle_index,
-        burn_in_subtitles: false,
-        position_ticks: start_position_ticks,
-        is_paused: false,
-        created_at: now,
-        last_activity: now,
-    });
+    let _ = state
+        .player
+        .insert_if_active(
+            StreamHandle {
+                handle: handle_id.clone(),
+                session_token_hash: auth.session.token_hash.clone(),
+                user_id: auth.session.user.id.clone(),
+                item_id: item_id.to_string(),
+                is_demo: true,
+                jf_access_token: String::new(),
+                jf_device_id: auth.session.jf_device_id.clone(),
+                play_session_id: format!("demo-{handle_id}"),
+                media_source_id: format!("demo-src-{item_id}"),
+                live_stream_id: None,
+                upstream: UpstreamStream::Demo {
+                    mime_type: "video/mp4".to_string(),
+                },
+                allowed_hls_variants: None,
+                subtitles: stored_subtitles,
+                font_attachments: HashMap::new(),
+                play_method: PlayMethodKind::DirectPlay,
+                is_live,
+                can_seek: !is_live,
+                browser: req.capabilities.browser,
+                media_kind: snap_kind,
+                media_title: snap_title,
+                media_detail: snap_detail,
+                video_codec: Some("h264".to_string()),
+                audio_codec: Some("aac".to_string()),
+                container: Some("mp4".to_string()),
+                bitrate: Some(184_000),
+                transcode_reasons: Vec::new(),
+                audio_track_codecs: HashMap::from([(1, Some("aac".to_string()))]),
+                selected_audio_index: Some(1),
+                selected_subtitle_index,
+                burn_in_subtitles: false,
+                position_ticks: start_position_ticks,
+                is_paused: false,
+                created_at: now,
+                last_activity: now,
+                cancel_tx: new_cancel_signal(),
+            },
+            stamp,
+            req.replaces_handle.as_deref(),
+        )
+        .map_err(|_| ApiError::Unauthorized("Session expired or revoked".into()))?;
 
     Ok(PlaybackSession {
         handle: handle_id.clone(),

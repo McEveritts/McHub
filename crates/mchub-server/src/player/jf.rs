@@ -9,14 +9,15 @@ use crate::auth::AuthUser;
 use crate::error::{ApiError, ApiResult};
 use crate::jellyfin::build_auth_header;
 use crate::player::hls::{
-    extract_transcode_reasons, join_path_and_query, split_hls_transcoding_url,
-    validate_jf_relative_path,
+    extract_transcode_reasons, is_safe_msid_segment, split_hls_transcoding_url,
+    validate_attachment_delivery_url, validate_subtitle_delivery_url,
 };
 use crate::player::profile::{
     build_device_profile, clamp_jellyfin_bitrate, effective_max_audio_channels,
 };
 use crate::player::registry::{
-    generate_handle, ItemSummaryMeta, StoredSubtitleTrack, StreamHandle, UpstreamStream,
+    generate_handle, new_cancel_signal, InsertOutcome, ItemSummaryMeta, PlaybackStartStamp,
+    StoredSubtitleTrack, StreamHandle, UpstreamStream,
 };
 use crate::player::{
     bad_gateway, handle_expired, no_compatible_stream, not_allowed, not_playable, rate_limited,
@@ -24,7 +25,8 @@ use crate::player::{
 };
 use crate::state::AppState;
 use axum::http::StatusCode;
-use chrono::{SecondsFormat, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
+use futures::StreamExt;
 use mchub_models::{
     is_safe_media_id, player_paths, MediaKind, MediaSegmentKind, PlayMethodKind, PlaybackEventKind,
     PlaybackEventRequest, PlaybackEventResponse, PlaybackServerStats, PlaybackSession,
@@ -36,11 +38,44 @@ use mchub_models::{
 };
 use serde::Deserialize;
 use std::cmp::Ordering;
-use std::collections::HashMap;
-use std::time::Instant;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 const PLAYER_ITEM_FIELDS: &str =
     "Chapters,Trickplay,MediaSources,MediaStreams,Overview,ParentId,Path";
+const SERIES_FALLBACK_EPISODES_LIMIT: usize = 500;
+const SEASON_EPISODES_LIMIT: usize = 500;
+const MAX_EPISODE_SCAN: usize = 5000;
+const LIVE_GUIDE_PAGE_SIZE: usize = 500;
+const MAX_LIVE_CHANNELS_SCAN: usize = 5000;
+
+/// Per-request upper bound for best-effort upstream teardown calls (`Stopped`,
+/// `/LiveStreams/Close`, `DELETE /Videos/ActiveEncodings`, `/Sessions/Logout`).
+pub const TEARDOWN_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum concurrent best-effort teardown requests per batch.
+pub const TEARDOWN_CONCURRENCY: usize = 8;
+
+/// Owned HTTP context for spawned best-effort teardown tasks (including calls dispatched from
+/// synchronous `spawn_blocking` auth code without retaining the full `AppState`).
+#[derive(Clone)]
+pub struct TeardownCtx {
+    pub http: reqwest::Client,
+    pub base: Option<String>,
+}
+
+impl TeardownCtx {
+    pub fn from_state(state: &AppState) -> Self {
+        Self {
+            http: state.http.clone(),
+            base: state
+                .config
+                .jellyfin_url
+                .as_deref()
+                .map(|s| s.trim_end_matches('/').to_string()),
+        }
+    }
+}
 
 fn jellyfin_base(state: &AppState) -> ApiResult<&str> {
     state
@@ -209,6 +244,7 @@ struct JfItemDto {
 #[serde(rename_all = "PascalCase", default)]
 struct JfItemsEnvelope {
     items: Vec<JfItemDto>,
+    total_record_count: Option<usize>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -468,16 +504,21 @@ fn select_trickplay(item: &JfItemDto) -> Option<TrickplayManifest> {
     if item.trickplay.is_empty() || !is_safe_media_id(&item.id) {
         return None;
     }
-    let default_msid = item
-        .media_sources
-        .first()
-        .map(|s| s.id.as_str())
-        .unwrap_or(item.id.as_str());
-    let by_width = item
+    let (chosen_key, by_width) = item
         .trickplay
-        .get(default_msid)
-        .or_else(|| item.trickplay.get(&item.id))
-        .or_else(|| item.trickplay.values().next())?;
+        .get_key_value(&item.id)
+        .or_else(|| {
+            item.media_sources
+                .first()
+                .filter(|s| is_safe_msid_segment(&s.id))
+                .and_then(|s| item.trickplay.get_key_value(&s.id))
+        })
+        .or_else(|| {
+            item.trickplay
+                .iter()
+                .filter(|(k, _)| is_safe_msid_segment(k))
+                .min_by(|(a, _), (b, _)| a.cmp(b))
+        })?;
 
     let mut entries: Vec<(u32, &JfTrickplayInfo)> = by_width
         .iter()
@@ -497,6 +538,12 @@ fn select_trickplay(item: &JfItemDto) -> Option<TrickplayManifest> {
         .find(|(w, _)| *w == 320)
         .or_else(|| entries.first().copied())?;
 
+    let mut sheet_url_template = player_paths::trickplay_template(&item.id, width);
+    if chosen_key != &item.id {
+        sheet_url_template.push_str("?msid=");
+        sheet_url_template.push_str(&urlencoding::encode(chosen_key));
+    }
+
     Some(TrickplayManifest {
         width: if info.width > 0 { info.width } else { width },
         height: info.height,
@@ -504,8 +551,163 @@ fn select_trickplay(item: &JfItemDto) -> Option<TrickplayManifest> {
         tile_height: info.tile_height,
         thumbnail_count: info.thumbnail_count,
         interval_ms: info.interval,
-        sheet_url_template: player_paths::trickplay_template(&item.id, width),
+        sheet_url_template,
     })
+}
+
+fn window_around_id<T>(
+    mut items: Vec<T>,
+    current_id: &str,
+    max_len: usize,
+    id_fn: impl Fn(&T) -> &str,
+) -> Vec<T> {
+    if items.len() <= max_len {
+        return items;
+    }
+    let Some(pos) = items.iter().position(|item| id_fn(item) == current_id) else {
+        items.truncate(max_len);
+        return items;
+    };
+    let half = max_len / 2;
+    let max_start = items.len() - max_len;
+    let start = pos.saturating_sub(half).min(max_start);
+    items.drain(start..start + max_len).collect()
+}
+
+fn rfc3339_gte(a: &str, b: &str) -> bool {
+    match (
+        DateTime::parse_from_rfc3339(a.trim()),
+        DateTime::parse_from_rfc3339(b.trim()),
+    ) {
+        (Ok(da), Ok(db)) => da >= db,
+        _ => a >= b,
+    }
+}
+
+fn rfc3339_eq(a: &str, b: &str) -> bool {
+    match (
+        DateTime::parse_from_rfc3339(a.trim()),
+        DateTime::parse_from_rfc3339(b.trim()),
+    ) {
+        (Ok(da), Ok(db)) => da == db,
+        _ => a == b,
+    }
+}
+
+async fn fetch_series_episodes_window(
+    state: &AppState,
+    base: &str,
+    uid: &str,
+    series_id: &str,
+    current_id: &str,
+    current_season: Option<u32>,
+    auth_header: &str,
+) -> Vec<JfItemDto> {
+    let first_url = format!(
+        "{base}/Shows/{series_id}/Episodes?userId={uid}&fields=Overview&enableUserData=true&startIndex=0&limit={MAX_PLAYER_EPISODES}"
+    );
+    let Some(first) = jf_get_optional::<JfItemsEnvelope>(state, &first_url, auth_header).await
+    else {
+        return Vec::new();
+    };
+    let mut total_hint = first.total_record_count;
+    let mut raw_fetched = first.items.len();
+    let mut all = Vec::with_capacity(raw_fetched);
+    let mut seen = HashSet::with_capacity(raw_fetched);
+    for ep in first.items {
+        if seen.insert(ep.id.clone()) {
+            all.push(ep);
+        }
+    }
+
+    let target_after = MAX_PLAYER_EPISODES / 2;
+    let has_full_window = |items: &[JfItemDto]| {
+        items
+            .iter()
+            .position(|ep| ep.id == current_id)
+            .is_some_and(|pos| {
+                let has_next_neighbor = items
+                    .iter()
+                    .skip(pos + 1)
+                    .any(|ep| current_season == Some(0) || ep.parent_index_number != Some(0));
+                has_next_neighbor
+                    && (pos + 1 < MAX_PLAYER_EPISODES
+                        || items.len().saturating_sub(pos) > target_after)
+            })
+    };
+
+    if raw_fetched >= MAX_PLAYER_EPISODES && !has_full_window(&all) {
+        while raw_fetched < MAX_EPISODE_SCAN && total_hint.is_none_or(|t| raw_fetched < t) {
+            let page_url = format!(
+                "{base}/Shows/{series_id}/Episodes?userId={uid}&fields=Overview&enableUserData=true&startIndex={raw_fetched}&limit={MAX_PLAYER_EPISODES}"
+            );
+            let Some(page) =
+                jf_get_optional::<JfItemsEnvelope>(state, &page_url, auth_header).await
+            else {
+                break;
+            };
+            if page.total_record_count.is_some() {
+                total_hint = page.total_record_count;
+            }
+            let page_len = page.items.len();
+            if page_len == 0 {
+                break;
+            }
+            raw_fetched = raw_fetched.saturating_add(page_len);
+            let mut added = 0usize;
+            for ep in page.items {
+                if seen.insert(ep.id.clone()) {
+                    all.push(ep);
+                    added += 1;
+                }
+            }
+            if added == 0 || page_len < MAX_PLAYER_EPISODES || has_full_window(&all) {
+                break;
+            }
+        }
+    }
+
+    all.retain(|ep| is_safe_media_id(&ep.id));
+    window_around_id(all, current_id, MAX_PLAYER_EPISODES, |ep| &ep.id)
+}
+
+async fn fetch_all_live_channels(
+    state: &AppState,
+    base: &str,
+    uid: &str,
+    auth_header: &str,
+) -> Vec<JfItemDto> {
+    let mut all = Vec::new();
+    let mut seen = HashSet::new();
+    let mut start_index = 0usize;
+    let mut total_hint: Option<usize> = None;
+    while start_index < MAX_LIVE_CHANNELS_SCAN && total_hint.is_none_or(|t| start_index < t) {
+        let url = format!(
+            "{base}/LiveTv/Channels?userId={uid}&startIndex={start_index}&limit={LIVE_GUIDE_PAGE_SIZE}&sortBy=SortName&addCurrentProgram=true"
+        );
+        let Some(page) = jf_get_optional::<JfItemsEnvelope>(state, &url, auth_header).await else {
+            break;
+        };
+        if page.total_record_count.is_some() {
+            total_hint = page.total_record_count;
+        }
+        let page_len = page.items.len();
+        if page_len == 0 {
+            break;
+        }
+        start_index = start_index.saturating_add(page_len);
+        let mut added = 0usize;
+        for ch in page.items {
+            if seen.insert(ch.id.clone()) {
+                all.push(ch);
+                added += 1;
+            }
+        }
+        if added == 0 || page_len < LIVE_GUIDE_PAGE_SIZE {
+            break;
+        }
+    }
+    all
 }
 
 /// Maps chapter names (case-insensitive, whole-name match) into skip segments when Jellyfin's
@@ -783,12 +985,17 @@ pub async fn fetch_player_item(
             let chosen_id = match next_up_id {
                 Some(id) => id,
                 None => {
-                    let eps_url =
-                        format!("{base}/Shows/{requested_id}/Episodes?userId={uid}&limit=50");
-                    let eps = jf_get_optional::<JfItemsEnvelope>(state, &eps_url, &auth_header)
-                        .await
-                        .map(|e| e.items)
-                        .unwrap_or_default();
+                    let eps_url = format!(
+                        "{base}/Shows/{requested_id}/Episodes?userId={uid}&limit={SERIES_FALLBACK_EPISODES_LIMIT}"
+                    );
+                    let eps = jf_get_required::<JfItemsEnvelope>(
+                        state,
+                        &eps_url,
+                        &auth_header,
+                        "This series has no playable episodes",
+                    )
+                    .await?
+                    .items;
                     eps.iter()
                         .find(|e| e.parent_index_number != Some(0) && is_safe_media_id(&e.id))
                         .or_else(|| eps.iter().find(|e| is_safe_media_id(&e.id)))
@@ -816,12 +1023,16 @@ pub async fn fetch_player_item(
                 .filter(|id| is_safe_media_id(id))
                 .ok_or_else(|| not_playable("Season is missing its parent series"))?;
             let eps_url = format!(
-                "{base}/Shows/{series_id}/Episodes?seasonId={requested_id}&userId={uid}&enableUserData=true"
+                "{base}/Shows/{series_id}/Episodes?seasonId={requested_id}&userId={uid}&enableUserData=true&limit={SEASON_EPISODES_LIMIT}"
             );
-            let eps = jf_get_optional::<JfItemsEnvelope>(state, &eps_url, &auth_header)
-                .await
-                .map(|e| e.items)
-                .unwrap_or_default();
+            let eps = jf_get_required::<JfItemsEnvelope>(
+                state,
+                &eps_url,
+                &auth_header,
+                "This season has no playable episodes",
+            )
+            .await?
+            .items;
             let chosen_id = eps
                 .iter()
                 .find(|e| {
@@ -861,15 +1072,10 @@ pub async fn fetch_player_item(
 
     let me_url = format!("{base}/Users/Me");
     let segs_url = format!("{base}/MediaSegments/{item_id}");
-    let episodes_url = if is_episode {
+    let episode_series_id = if is_episode {
         item.series_id
             .as_deref()
             .filter(|sid| is_safe_media_id(sid))
-            .map(|sid| {
-                format!(
-                    "{base}/Shows/{sid}/Episodes?userId={uid}&fields=Overview&enableUserData=true&limit={MAX_PLAYER_EPISODES}"
-                )
-            })
     } else {
         None
     };
@@ -883,13 +1089,8 @@ pub async fn fetch_player_item(
             urlencoding::encode(&now_iso)
         )
     });
-    let live_guide_url = is_live.then(|| {
-        format!(
-            "{base}/LiveTv/Channels?userId={uid}&limit=200&sortBy=SortName&addCurrentProgram=true"
-        )
-    });
 
-    let (me_res, segs_res, eps_res, live_ch_res, live_progs_res, live_guide_res) = tokio::join!(
+    let (me_res, segs_res, eps_items, live_ch_res, live_progs_res, live_guide_items) = tokio::join!(
         jf_get_optional::<JfUserMe>(state, &me_url, &auth_header),
         async {
             if is_live {
@@ -899,9 +1100,20 @@ pub async fn fetch_player_item(
             }
         },
         async {
-            match episodes_url.as_deref() {
-                Some(url) => jf_get_optional::<JfItemsEnvelope>(state, url, &auth_header).await,
-                None => None,
+            match episode_series_id {
+                Some(sid) => {
+                    fetch_series_episodes_window(
+                        state,
+                        base,
+                        &uid,
+                        sid,
+                        &item_id,
+                        item.parent_index_number,
+                        &auth_header,
+                    )
+                    .await
+                }
+                None => Vec::new(),
             }
         },
         async {
@@ -917,9 +1129,10 @@ pub async fn fetch_player_item(
             }
         },
         async {
-            match live_guide_url.as_deref() {
-                Some(url) => jf_get_optional::<JfItemsEnvelope>(state, url, &auth_header).await,
-                None => None,
+            if is_live {
+                fetch_all_live_channels(state, base, &uid, &auth_header).await
+            } else {
+                Vec::new()
             }
         },
     );
@@ -1010,10 +1223,14 @@ pub async fn fetch_player_item(
                     }
                     if let (Some(ps), Some(ce)) = (p.start_date.as_deref(), cur.end_date.as_deref())
                     {
-                        return ps >= ce;
+                        return rfc3339_gte(ps, ce);
                     }
-                    if cur.start_date.is_some() && p.start_date == cur.start_date {
-                        return false;
+                    if let (Some(ps), Some(cs)) =
+                        (p.start_date.as_deref(), cur.start_date.as_deref())
+                    {
+                        if rfc3339_eq(ps, cs) {
+                            return false;
+                        }
                     }
                     return cur.name.as_deref() != Some(pname.as_str());
                 }
@@ -1031,7 +1248,7 @@ pub async fn fetch_player_item(
             next_program_start: next_prog.and_then(|p| p.start_date.clone()),
         });
 
-        let mut raw_channels = live_guide_res.map(|e| e.items).unwrap_or_default();
+        let mut raw_channels = live_guide_items;
         raw_channels.retain(|ch| is_safe_media_id(&ch.id));
         raw_channels.sort_by(|a, b| {
             let na = a.channel_number.as_deref().or(a.number.as_deref());
@@ -1042,9 +1259,8 @@ pub async fn fetch_player_item(
                     .cmp(&b.name.to_ascii_lowercase())
             })
         });
-        let guide: Vec<PlayerQueueEntry> = raw_channels
+        let all_guide: Vec<PlayerQueueEntry> = raw_channels
             .into_iter()
-            .take(MAX_PLAYER_EPISODES)
             .map(|ch| {
                 let num = non_empty_trimmed(ch.channel_number.or(ch.number));
                 let title = match num {
@@ -1069,23 +1285,25 @@ pub async fn fetch_player_item(
                 }
             })
             .collect();
-        let (prev, next) = if guide.len() > 1 {
-            if let Some(pos) = guide.iter().position(|c| c.id == item_id) {
-                let prev_idx = (pos + guide.len() - 1) % guide.len();
-                let next_idx = (pos + 1) % guide.len();
-                (Some(guide[prev_idx].clone()), Some(guide[next_idx].clone()))
+        let (prev, next) = if all_guide.len() > 1 {
+            if let Some(pos) = all_guide.iter().position(|c| c.id == item_id) {
+                let prev_idx = (pos + all_guide.len() - 1) % all_guide.len();
+                let next_idx = (pos + 1) % all_guide.len();
+                (
+                    Some(all_guide[prev_idx].clone()),
+                    Some(all_guide[next_idx].clone()),
+                )
             } else {
                 (None, None)
             }
         } else {
             (None, None)
         };
+        let guide = window_around_id(all_guide, &item_id, MAX_PLAYER_EPISODES, |c| &c.id);
         (guide, prev, next)
     } else if is_episode {
         let series_id_fallback = item.series_id.as_deref().filter(|s| is_safe_media_id(s));
-        let queue: Vec<PlayerQueueEntry> = eps_res
-            .map(|env| env.items)
-            .unwrap_or_default()
+        let queue: Vec<PlayerQueueEntry> = eps_items
             .into_iter()
             .filter(|ep| is_safe_media_id(&ep.id))
             .take(MAX_PLAYER_EPISODES)
@@ -1238,11 +1456,45 @@ async fn resolve_item_summary(
     Ok(meta)
 }
 
+fn collect_live_stream_ids_from_value(raw: &serde_json::Value) -> Vec<String> {
+    let mut ids = Vec::new();
+    if let Some(sources) = raw.get("MediaSources").and_then(|v| v.as_array()) {
+        for src in sources {
+            if let Some(lsid) = src
+                .get("LiveStreamId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if !ids.iter().any(|existing| existing == lsid) {
+                    ids.push(lsid.to_string());
+                }
+            }
+        }
+    }
+    ids
+}
+
+/// Runs playback negotiation, registry insertion, and replaced/evicted/failed stream cleanup
+/// inside a spawned task so client disconnects cannot cancel cleanup mid-flight.
 pub async fn start_playback(
+    state: Arc<AppState>,
+    auth: AuthUser,
+    item_id: String,
+    req: PlaybackStartRequest,
+) -> ApiResult<PlaybackSession> {
+    let stamp = state.player.begin_start();
+    tokio::spawn(async move { start_playback_inner(&state, &auth, &item_id, &req, stamp).await })
+        .await
+        .map_err(|e| ApiError::Internal(format!("Playback negotiation task failed: {e}")))?
+}
+
+async fn start_playback_inner(
     state: &AppState,
     auth: &AuthUser,
     item_id: &str,
     req: &PlaybackStartRequest,
+    stamp: PlaybackStartStamp,
 ) -> ApiResult<PlaybackSession> {
     let base = jellyfin_base(state)?;
     let auth_header = build_auth_header(&auth.session.jf_device_id, Some(&auth.jf_access_token));
@@ -1323,7 +1575,7 @@ pub async fn start_playback(
     );
     dto.insert(
         "AlwaysBurnInSubtitleWhenTranscoding".into(),
-        serde_json::json!(req.burn_in_subtitles),
+        serde_json::json!(burn_in),
     );
 
     let url = format!("{base}/Items/{item_id}/PlaybackInfo");
@@ -1340,8 +1592,14 @@ pub async fn start_playback(
         })?;
 
     let status = resp.status();
-    if status == StatusCode::NOT_FOUND || status == StatusCode::BAD_REQUEST {
+    if status == StatusCode::NOT_FOUND {
         return Err(not_playable("Media item not found"));
+    }
+    if status == StatusCode::BAD_REQUEST {
+        tracing::warn!(status = 400, "Jellyfin PlaybackInfo returned HTTP 400");
+        return Err(bad_gateway(
+            "Jellyfin playback negotiation failed (HTTP 400)",
+        ));
     }
     if status == StatusCode::UNAUTHORIZED {
         return Err(ApiError::Unauthorized(
@@ -1365,8 +1623,84 @@ pub async fn start_playback(
         )));
     }
 
-    let pb: JfPlaybackInfoResponse = resp.json().await.map_err(|err| {
+    let raw_pb: serde_json::Value = resp.json().await.map_err(|err| {
         tracing::warn!(error = %err.without_url(), "Failed decoding Jellyfin PlaybackInfo JSON");
+        bad_gateway("Invalid playback negotiation response from Jellyfin")
+    })?;
+    let opened_live_stream_ids = collect_live_stream_ids_from_value(&raw_pb);
+    let ctx = TeardownCtx::from_state(state);
+
+    let (session, outcome) = match finalize_playback_info(
+        state,
+        auth,
+        item_id,
+        req,
+        item_meta,
+        burn_in,
+        enable_direct_play,
+        enable_direct_stream,
+        start_position_ticks,
+        stamp,
+        raw_pb,
+    ) {
+        Ok(ok) => ok,
+        Err(err) => {
+            if !opened_live_stream_ids.is_empty() {
+                close_live_streams_batch(
+                    &ctx,
+                    &auth.session.jf_device_id,
+                    &auth.jf_access_token,
+                    opened_live_stream_ids,
+                )
+                .await;
+            }
+            return Err(err);
+        }
+    };
+
+    if let Some(old) = outcome.replaced {
+        if !old.is_demo {
+            if old.item_id != item_id {
+                // Switching to a different item (e.g. next episode): treat as a normal stop so
+                // Jellyfin records resume/played state and releases the live stream reference.
+                old.cancel();
+                report_stopped_and_close_ctx(&ctx, &old, false).await;
+            } else {
+                // Same-item stream renegotiation: tear down the old transcode and ALWAYS release
+                // the old handle's live-stream reference (even when Jellyfin returns the same
+                // shared LiveStreamId, because AutoOpenLiveStream increments the consumer count).
+                stop_active_encodings_ctx(&ctx, &old).await;
+                if let Some(ref old_live) = old.live_stream_id {
+                    close_live_stream_raw(&ctx, &old.jf_device_id, &old.jf_access_token, old_live)
+                        .await;
+                }
+            }
+        }
+    }
+
+    if !outcome.evicted.is_empty() {
+        stop_handles_batch(&ctx, outcome.evicted, false).await;
+    }
+
+    Ok(session)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_playback_info(
+    state: &AppState,
+    auth: &AuthUser,
+    item_id: &str,
+    req: &PlaybackStartRequest,
+    item_meta: ItemSummaryMeta,
+    burn_in: bool,
+    enable_direct_play: bool,
+    enable_direct_stream: bool,
+    start_position_ticks: i64,
+    stamp: PlaybackStartStamp,
+    raw_pb: serde_json::Value,
+) -> ApiResult<(PlaybackSession, InsertOutcome)> {
+    let pb: JfPlaybackInfoResponse = serde_json::from_value(raw_pb).map_err(|err| {
+        tracing::warn!(error = %err, "Failed decoding Jellyfin PlaybackInfo payload");
         bad_gateway("Invalid playback negotiation response from Jellyfin")
     })?;
 
@@ -1550,8 +1884,7 @@ pub async fn start_playback(
                 let delivery_url = ms
                     .delivery_url
                     .as_deref()
-                    .and_then(validate_jf_relative_path)
-                    .map(|(p, q)| join_path_and_query(&p, &q));
+                    .and_then(|u| validate_subtitle_delivery_url(u, item_id, &chosen.id, ms.index));
                 let is_text = is_text_subtitle_codec(&codec_lower, ms.is_text_subtitle_stream);
                 let is_bitmap_codec = matches!(
                     codec_lower.as_str(),
@@ -1563,9 +1896,8 @@ pub async fn start_playback(
                     "dvbsub" => req.capabilities.subtitles.dvb,
                     _ => false,
                 };
-                let forced_burn = burn_in && selected_subtitle_index == Some(ms.index);
 
-                let renderer = if forced_burn && delivery == SubtitleDelivery::Encode {
+                let renderer = if delivery == SubtitleDelivery::Encode {
                     SubtitleRenderer::BurnIn
                 } else if matches!(codec_lower.as_str(), "ass" | "ssa") {
                     if req.capabilities.subtitles.ass {
@@ -1647,29 +1979,9 @@ pub async fn start_playback(
             let clean_url = att
                 .delivery_url
                 .as_deref()
-                .and_then(validate_jf_relative_path)
-                .map(|(p, q)| join_path_and_query(&p, &q));
+                .and_then(|u| validate_attachment_delivery_url(u, item_id, &chosen.id, att.index));
             font_attachments.insert(att.index, clean_url);
             fonts.push(player_paths::attachment(item_id, &handle_id, att.index));
-        }
-    }
-
-    // Stop the replaced handle's active encodings (and close its live stream if changed)
-    // WITHOUT reporting `Stopped` so the Jellyfin playback session stays uninterrupted.
-    if let Some(ref old_handle_id) = req.replaces_handle {
-        if let Some(old) = state.player.take_for_replace(
-            old_handle_id,
-            &auth.session.token_hash,
-            &auth.session.user.id,
-        ) {
-            if !old.is_demo {
-                stop_active_encodings(state, &old).await;
-                if let Some(ref old_live) = old.live_stream_id {
-                    if live_stream_id.as_deref() != Some(old_live.as_str()) {
-                        close_live_stream(state, &old, old_live).await;
-                    }
-                }
-            }
         }
     }
 
@@ -1690,6 +2002,7 @@ pub async fn start_playback(
         media_source_id: chosen.id.clone(),
         live_stream_id,
         upstream,
+        allowed_hls_variants: None,
         subtitles: stored_subtitles,
         font_attachments,
         play_method,
@@ -1712,14 +2025,15 @@ pub async fn start_playback(
         is_paused: false,
         created_at: now,
         last_activity: now,
+        cancel_tx: new_cancel_signal(),
     };
 
-    let evicted = state.player.insert(record);
-    for old in evicted {
-        report_stopped_and_close(state, &old, false).await;
-    }
+    let outcome = state
+        .player
+        .insert_if_active(record, stamp, req.replaces_handle.as_deref())
+        .map_err(|_| ApiError::Unauthorized("Session expired or revoked".into()))?;
 
-    Ok(PlaybackSession {
+    let session = PlaybackSession {
         handle: handle_id,
         item_id: item_id.to_string(),
         media_source_id: chosen.id,
@@ -1744,7 +2058,8 @@ pub async fn start_playback(
         selected_subtitle_index,
         fonts,
         max_streaming_bitrate: req.max_streaming_bitrate,
-    })
+    };
+    Ok((session, outcome))
 }
 
 fn build_direct_upstream_path(
@@ -1798,9 +2113,9 @@ fn build_session_report_body(
     );
     map.insert(
         "PositionTicks".into(),
-        serde_json::json!(req.position_ticks.max(0)),
+        serde_json::json!(handle.position_ticks.max(0)),
     );
-    map.insert("IsPaused".into(), serde_json::json!(req.is_paused));
+    map.insert("IsPaused".into(), serde_json::json!(handle.is_paused));
     map.insert("IsMuted".into(), serde_json::json!(req.is_muted));
     map.insert(
         "VolumeLevel".into(),
@@ -1824,6 +2139,8 @@ pub async fn handle_event(
     item_id: &str,
     handle_id: &str,
     req: &PlaybackEventRequest,
+    position_ticks: Option<i64>,
+    is_paused: Option<bool>,
 ) -> ApiResult<PlaybackEventResponse> {
     if req.kind == PlaybackEventKind::Stop {
         let removed = state.player.remove_stopped(
@@ -1831,7 +2148,7 @@ pub async fn handle_event(
             &auth.session.token_hash,
             &auth.session.user.id,
             item_id,
-            req.position_ticks,
+            position_ticks,
         );
         if let Some(handle) = removed {
             report_stopped_and_close(state, &handle, req.failed).await;
@@ -1842,19 +2159,31 @@ pub async fn handle_event(
         });
     }
 
-    let handle = state
-        .player
-        .update_state(
-            handle_id,
-            &auth.session.token_hash,
-            &auth.session.user.id,
-            item_id,
-            req.position_ticks,
-            req.is_paused,
-            req.audio_stream_index,
-            req.subtitle_stream_index,
-        )
-        .ok_or_else(handle_expired)?;
+    let handle = if req.kind == PlaybackEventKind::Ping {
+        state
+            .player
+            .get_and_touch(
+                handle_id,
+                &auth.session.token_hash,
+                &auth.session.user.id,
+                item_id,
+            )
+            .ok_or_else(handle_expired)?
+    } else {
+        state
+            .player
+            .update_state(
+                handle_id,
+                &auth.session.token_hash,
+                &auth.session.user.id,
+                item_id,
+                position_ticks,
+                is_paused,
+                req.audio_stream_index,
+                req.subtitle_stream_index,
+            )
+            .ok_or_else(handle_expired)?
+    };
 
     if handle.is_demo {
         return Ok(PlaybackEventResponse {
@@ -2060,13 +2389,8 @@ pub async fn fetch_stats(
     })
 }
 
-pub async fn stop_active_encodings(state: &AppState, handle: &StreamHandle) {
-    let Some(base) = state
-        .config
-        .jellyfin_url
-        .as_deref()
-        .map(|s| s.trim_end_matches('/'))
-    else {
+pub async fn stop_active_encodings_ctx(ctx: &TeardownCtx, handle: &StreamHandle) {
+    let Some(base) = ctx.base.as_deref() else {
         return;
     };
     let auth_header = build_auth_header(&handle.jf_device_id, Some(&handle.jf_access_token));
@@ -2075,53 +2399,84 @@ pub async fn stop_active_encodings(state: &AppState, handle: &StreamHandle) {
         urlencoding::encode(&handle.jf_device_id),
         urlencoding::encode(&handle.play_session_id),
     );
-    if let Err(err) = state
+    match ctx
         .http
         .delete(&url)
+        .timeout(TEARDOWN_REQUEST_TIMEOUT)
         .header("Authorization", &auth_header)
         .send()
         .await
     {
-        tracing::debug!(error = %err.without_url(), "Best-effort DELETE /Videos/ActiveEncodings failed");
+        Ok(resp) if resp.status().is_success() => {}
+        Ok(resp) => {
+            tracing::debug!(
+                status = resp.status().as_u16(),
+                "Best-effort DELETE /Videos/ActiveEncodings returned non-success"
+            );
+        }
+        Err(err) => {
+            tracing::debug!(error = %err.without_url(), "Best-effort DELETE /Videos/ActiveEncodings failed");
+        }
     }
 }
 
-pub async fn close_live_stream(state: &AppState, handle: &StreamHandle, live_stream_id: &str) {
-    let Some(base) = state
-        .config
-        .jellyfin_url
-        .as_deref()
-        .map(|s| s.trim_end_matches('/'))
-    else {
+pub async fn close_live_stream_raw(
+    ctx: &TeardownCtx,
+    device_id: &str,
+    access_token: &str,
+    live_stream_id: &str,
+) {
+    let Some(base) = ctx.base.as_deref() else {
         return;
     };
-    let auth_header = build_auth_header(&handle.jf_device_id, Some(&handle.jf_access_token));
+    let auth_header = build_auth_header(device_id, Some(access_token));
     let url = format!(
         "{base}/LiveStreams/Close?liveStreamId={}",
         urlencoding::encode(live_stream_id)
     );
-    if let Err(err) = state
+    match ctx
         .http
         .post(&url)
+        .timeout(TEARDOWN_REQUEST_TIMEOUT)
         .header("Authorization", &auth_header)
         .send()
         .await
     {
-        tracing::debug!(error = %err.without_url(), "Best-effort POST /LiveStreams/Close failed");
+        Ok(resp) if resp.status().is_success() => {}
+        Ok(resp) => {
+            tracing::debug!(
+                status = resp.status().as_u16(),
+                "Best-effort POST /LiveStreams/Close returned non-success"
+            );
+        }
+        Err(err) => {
+            tracing::debug!(error = %err.without_url(), "Best-effort POST /LiveStreams/Close failed");
+        }
     }
 }
 
-/// Reports `/Sessions/Playing/Stopped` and closes the live stream when applicable.
-pub async fn report_stopped_and_close(state: &AppState, handle: &StreamHandle, failed: bool) {
+async fn close_live_streams_batch(
+    ctx: &TeardownCtx,
+    device_id: &str,
+    access_token: &str,
+    live_stream_ids: Vec<String>,
+) {
+    futures::stream::iter(live_stream_ids)
+        .for_each_concurrent(TEARDOWN_CONCURRENCY, |lsid| async move {
+            close_live_stream_raw(ctx, device_id, access_token, &lsid).await;
+        })
+        .await;
+}
+
+/// Reports `/Sessions/Playing/Stopped` (with `LiveStreamId` when live). On Jellyfin 12.4 a
+/// successful `Stopped` already releases one shared live-stream consumer reference, so
+/// `POST /LiveStreams/Close` is called only as a fallback when `Stopped` fails (transport error
+/// or non-2xx).
+pub async fn report_stopped_and_close_ctx(ctx: &TeardownCtx, handle: &StreamHandle, failed: bool) {
     if handle.is_demo {
         return;
     }
-    let Some(base) = state
-        .config
-        .jellyfin_url
-        .as_deref()
-        .map(|s| s.trim_end_matches('/'))
-    else {
+    let Some(base) = ctx.base.as_deref() else {
         return;
     };
     let auth_header = build_auth_header(&handle.jf_device_id, Some(&handle.jf_access_token));
@@ -2144,20 +2499,51 @@ pub async fn report_stopped_and_close(state: &AppState, handle: &StreamHandle, f
     );
     body.insert("Failed".into(), serde_json::json!(failed));
 
-    if let Err(err) = state
+    let stopped_ok = match ctx
         .http
         .post(format!("{base}/Sessions/Playing/Stopped"))
+        .timeout(TEARDOWN_REQUEST_TIMEOUT)
         .header("Authorization", &auth_header)
         .json(&serde_json::Value::Object(body))
         .send()
         .await
     {
-        tracing::debug!(error = %err.without_url(), "Best-effort POST /Sessions/Playing/Stopped failed");
-    }
+        Ok(resp) if resp.status().is_success() => true,
+        Ok(resp) => {
+            tracing::debug!(
+                status = resp.status().as_u16(),
+                "Best-effort POST /Sessions/Playing/Stopped returned non-success"
+            );
+            false
+        }
+        Err(err) => {
+            tracing::debug!(error = %err.without_url(), "Best-effort POST /Sessions/Playing/Stopped failed");
+            false
+        }
+    };
 
-    if let Some(ref lsid) = handle.live_stream_id {
-        close_live_stream(state, handle, lsid).await;
+    if !stopped_ok {
+        if let Some(ref lsid) = handle.live_stream_id {
+            close_live_stream_raw(ctx, &handle.jf_device_id, &handle.jf_access_token, lsid).await;
+        }
     }
+}
+
+/// Reports `/Sessions/Playing/Stopped` (falling back to `/LiveStreams/Close` only if `Stopped`
+/// fails) using `AppState`'s HTTP client and configured Jellyfin URL.
+pub async fn report_stopped_and_close(state: &AppState, handle: &StreamHandle, failed: bool) {
+    let ctx = TeardownCtx::from_state(state);
+    report_stopped_and_close_ctx(&ctx, handle, failed).await;
+}
+
+/// Runs [`report_stopped_and_close_ctx`] across a batch of drained handles with bounded
+/// concurrency ([`TEARDOWN_CONCURRENCY`]).
+pub async fn stop_handles_batch(ctx: &TeardownCtx, handles: Vec<StreamHandle>, failed: bool) {
+    futures::stream::iter(handles)
+        .for_each_concurrent(TEARDOWN_CONCURRENCY, |handle| async move {
+            report_stopped_and_close_ctx(ctx, &handle, failed).await;
+        })
+        .await;
 }
 
 #[cfg(test)]
@@ -2230,5 +2616,84 @@ mod tests {
             nums,
             vec![Some("4.1"), Some("4.2"), Some("101"), Some("206"), None]
         );
+    }
+
+    #[test]
+    fn select_trickplay_prefers_item_id_then_default_msid_then_smallest_key() {
+        let info = |w: u32| JfTrickplayInfo {
+            width: w,
+            height: 180,
+            tile_width: 5,
+            tile_height: 5,
+            thumbnail_count: 10,
+            interval: 10_000,
+        };
+        let mut item = JfItemDto {
+            id: "item1234567890abcdef1234567890ab".into(),
+            media_sources: vec![JfMediaSource {
+                id: "ms-default.1".into(),
+                ..Default::default()
+            }],
+            trickplay: HashMap::from([
+                ("z-key".into(), HashMap::from([("320".into(), info(320))])),
+                ("a-key".into(), HashMap::from([("320".into(), info(320))])),
+            ]),
+            ..Default::default()
+        };
+        // Neither item.id nor default msid present -> smallest key with ?msid=
+        let smallest = select_trickplay(&item).unwrap();
+        assert_eq!(
+            smallest.sheet_url_template,
+            "/api/hub/media/item1234567890abcdef1234567890ab/trickplay/320/{index}.jpg?msid=a-key"
+        );
+        // Default msid present -> preferred over lexicographically smaller key, with ?msid=
+        item.trickplay.insert(
+            "ms-default.1".into(),
+            HashMap::from([("320".into(), info(320))]),
+        );
+        let by_msid = select_trickplay(&item).unwrap();
+        assert_eq!(
+            by_msid.sheet_url_template,
+            "/api/hub/media/item1234567890abcdef1234567890ab/trickplay/320/{index}.jpg?msid=ms-default.1"
+        );
+        // item.id present -> preferred and omits ?msid=
+        item.trickplay
+            .insert(item.id.clone(), HashMap::from([("320".into(), info(320))]));
+        let by_item = select_trickplay(&item).unwrap();
+        assert_eq!(
+            by_item.sheet_url_template,
+            "/api/hub/media/item1234567890abcdef1234567890ab/trickplay/320/{index}.jpg"
+        );
+    }
+
+    #[test]
+    fn rfc3339_comparison_handles_offsets_and_fallback() {
+        assert!(rfc3339_gte(
+            "2026-12-11T17:30:00+01:00",
+            "2026-12-11T16:30:00.0000000Z"
+        ));
+        assert!(!rfc3339_gte(
+            "2026-12-11T17:29:59+01:00",
+            "2026-12-11T16:30:00Z"
+        ));
+        assert!(rfc3339_gte(
+            "2026-12-11T16:30:00.5Z",
+            "2026-12-11T16:30:00.1000000Z"
+        ));
+        assert!(rfc3339_eq(
+            "2026-12-11T17:00:00+01:00",
+            "2026-12-11T16:00:00.000Z"
+        ));
+        assert!(rfc3339_gte("not-a-date-b", "not-a-date-a"));
+    }
+
+    #[test]
+    fn window_around_id_centers_within_bounds() {
+        let items: Vec<String> = (0..300).map(|i| format!("ep-{i}")).collect();
+        let win = window_around_id(items, "ep-250", 200, String::as_str);
+        assert_eq!(win.len(), 200);
+        assert_eq!(win.first().unwrap(), "ep-100");
+        assert_eq!(win.last().unwrap(), "ep-299");
+        assert!(win.iter().any(|id| id == "ep-250"));
     }
 }

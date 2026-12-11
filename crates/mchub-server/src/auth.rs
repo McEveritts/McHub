@@ -113,7 +113,9 @@ pub fn load_auth_user(state: &AppState, headers: &HeaderMap) -> ApiResult<AuthUs
         state.session_validation_cache.invalidate(&token_hash);
         state.session_last_seen_throttle.invalidate(&token_hash);
         state.chat.disconnect_user_sessions(&session.user.id);
-        let _ = state.player.drain_user(&session.user.id);
+        let mut drained = state.player.drain_user(&session.user.id);
+        drained.extend(state.player.drain_session(&token_hash));
+        crate::player::spawn_teardown(state, drained);
         return Err(ApiError::Forbidden(crate::moderation::format_ban_message(
             &ban,
         )));
@@ -131,7 +133,8 @@ pub fn load_auth_user(state: &AppState, headers: &HeaderMap) -> ApiResult<AuthUs
         Err(err) => {
             tracing::warn!(error = %err, "Failed to decrypt Jellyfin session token; revoking session");
             let _ = state.db.delete_session(&token_hash);
-            let _ = state.player.drain_session(&token_hash);
+            let drained = state.player.drain_session(&token_hash);
+            crate::player::spawn_teardown(state, drained);
             return Err(ApiError::Unauthorized("Session invalid".into()));
         }
     };
@@ -557,13 +560,19 @@ async fn logout_handler(
         if let Ok(Some(session)) = state.db.get_session(&token_hash) {
             let _ = state.db.delete_session(&token_hash);
             state.chat.disconnect_session(&session.user.id, &token_hash);
-            crate::player::stop_session_handles(&state, &token_hash).await;
-            if let Ok(jf_token) = state.crypto.decrypt_str(&session.jf_token_enc) {
-                crate::jellyfin::notify_logout(&state, &jf_token, &session.jf_device_id).await;
-            }
+            let handles = state.player.drain_session(&token_hash);
+            let logouts = match state.crypto.decrypt_str(&session.jf_token_enc) {
+                Ok(jf_token) => vec![crate::player::DeferredJfLogout {
+                    token: jf_token,
+                    device_id: session.jf_device_id,
+                }],
+                Err(_) => Vec::new(),
+            };
+            crate::player::spawn_teardown_then_logout(&state, handles, logouts);
         } else {
             let _ = state.db.delete_session(&token_hash);
-            crate::player::stop_session_handles(&state, &token_hash).await;
+            let handles = state.player.drain_session(&token_hash);
+            crate::player::spawn_teardown(&state, handles);
         }
     }
 
@@ -691,11 +700,15 @@ async fn revoke_session_handler(
     state
         .chat
         .disconnect_session(&auth.session.user.id, &target.token_hash);
-    crate::player::stop_session_handles(&state, &target.token_hash).await;
-
-    if let Ok(jf_token) = state.crypto.decrypt_str(&target.jf_token_enc) {
-        crate::jellyfin::notify_logout(&state, &jf_token, &target.jf_device_id).await;
-    }
+    let handles = state.player.drain_session(&target.token_hash);
+    let logouts = match state.crypto.decrypt_str(&target.jf_token_enc) {
+        Ok(jf_token) => vec![crate::player::DeferredJfLogout {
+            token: jf_token,
+            device_id: target.jf_device_id,
+        }],
+        Err(_) => Vec::new(),
+    };
+    crate::player::spawn_teardown_then_logout(&state, handles, logouts);
 
     let payload = RevokeSessionResponse {
         ok: true,
@@ -741,23 +754,26 @@ async fn revoke_other_sessions_handler(
             .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
 
     let revoked_count = removed.len();
-    for row in &removed {
+    let mut handles = Vec::new();
+    let mut logouts = Vec::new();
+    for row in removed {
         state.session_validation_cache.invalidate(&row.token_hash);
         state.session_last_seen_throttle.invalidate(&row.token_hash);
         state
             .chat
             .disconnect_session(&auth.session.user.id, &row.token_hash);
-        crate::player::stop_session_handles(&state, &row.token_hash).await;
+        handles.extend(state.player.drain_session(&row.token_hash));
+        if let Ok(jf_token) = state.crypto.decrypt_str(&row.jf_token_enc) {
+            logouts.push(crate::player::DeferredJfLogout {
+                token: jf_token,
+                device_id: row.jf_device_id,
+            });
+        }
     }
     state
         .chat
         .disconnect_other_sessions(&auth.session.user.id, &auth.session.token_hash);
-
-    for row in removed {
-        if let Ok(jf_token) = state.crypto.decrypt_str(&row.jf_token_enc) {
-            crate::jellyfin::notify_logout(&state, &jf_token, &row.jf_device_id).await;
-        }
-    }
+    crate::player::spawn_teardown_then_logout(&state, handles, logouts);
 
     let payload = RevokeOtherSessionsResponse {
         ok: true,

@@ -656,21 +656,15 @@ pub fn build_device_profile(
 
     let mut subtitle_profiles = Vec::new();
     if !burn_in_subtitles {
-        for fmt in ["vtt", "subrip", "srt"] {
+        // Always declare ass/ssa as External when not burning in: Jellyfin's StreamBuilder cannot
+        // transcode ASS/SSA to VTT and would otherwise force burn-in, while McHub's text renderer
+        // fetches plain-text cues from Stream.js when jassub is unavailable.
+        for fmt in ["vtt", "subrip", "srt", "ass", "ssa"] {
             subtitle_profiles.push(SubtitleProfile {
                 format: fmt,
                 method: "External",
                 container: None,
             });
-        }
-        if caps.subtitles.ass {
-            for fmt in ["ass", "ssa"] {
-                subtitle_profiles.push(SubtitleProfile {
-                    format: fmt,
-                    method: "External",
-                    container: None,
-                });
-            }
         }
         if caps.subtitles.pgs {
             subtitle_profiles.push(SubtitleProfile {
@@ -680,11 +674,13 @@ pub fn build_device_profile(
             });
         }
         if caps.subtitles.vobsub {
-            subtitle_profiles.push(SubtitleProfile {
-                format: "vobsub",
-                method: "External",
-                container: Some("mks"),
-            });
+            for fmt in ["dvdsub", "vobsub"] {
+                subtitle_profiles.push(SubtitleProfile {
+                    format: fmt,
+                    method: "External",
+                    container: Some("mks"),
+                });
+            }
         }
         if caps.subtitles.dvb {
             subtitle_profiles.push(SubtitleProfile {
@@ -929,6 +925,10 @@ mod tests {
         assert!(profile
             .subtitle_profiles
             .iter()
+            .any(|s| s.format == "dvdsub" && s.container == Some("mks")));
+        assert!(profile
+            .subtitle_profiles
+            .iter()
             .any(|s| s.format == "vobsub" && s.container == Some("mks")));
         assert!(!profile
             .subtitle_profiles
@@ -1004,7 +1004,14 @@ mod tests {
                 .conditions
                 .iter()
                 .any(|cond| cond.property == "Width" && cond.value == "1920")));
-        assert!(!profile.subtitle_profiles.iter().any(|s| s.format == "ass"));
+        assert!(profile
+            .subtitle_profiles
+            .iter()
+            .any(|s| s.format == "ass" && s.method == "External"));
+        assert!(profile
+            .subtitle_profiles
+            .iter()
+            .any(|s| s.format == "ssa" && s.method == "External"));
     }
 
     #[test]

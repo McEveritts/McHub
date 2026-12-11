@@ -95,7 +95,7 @@ pub mod player_paths {
     pub fn stream_hls_master(item_id: &str, handle: &str) -> String {
         format!("{}master.m3u8", stream_hls_base(item_id, handle))
     }
-    /// `ext` is one of `js`, `vtt`, `ass`, `ssa`, `srt`, `sup`, `sub`, `idx`, `mks`, `dvbsub`.
+    /// `ext` is one of `js`, `vtt`, `ass`, `ssa`, `sup`, `sub`.
     pub fn subtitle(item_id: &str, handle: &str, index: i32, ext: &str) -> String {
         format!("/api/hub/media/{item_id}/subtitles/{handle}/{index}/stream.{ext}")
     }
