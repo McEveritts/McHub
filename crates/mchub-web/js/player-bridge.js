@@ -86,6 +86,42 @@ function parseErrorCode(text) {
   }
 }
 
+function extractHlsApiCode(data) {
+  const candidates = [];
+  if (typeof data?.response?.data === "string") {
+    candidates.push(data.response.data);
+  }
+  try {
+    const nd = data?.networkDetails;
+    if (nd) {
+      if (
+        (!nd.responseType || nd.responseType === "text") &&
+        typeof nd.responseText === "string"
+      ) {
+        candidates.push(nd.responseText);
+      } else if (
+        nd.response instanceof ArrayBuffer &&
+        nd.response.byteLength > 0 &&
+        nd.response.byteLength <= 4096
+      ) {
+        candidates.push(new TextDecoder().decode(nd.response));
+      }
+    }
+  } catch {
+    /* ignore InvalidStateError or decode failures */
+  }
+  if (typeof data?.response?.text === "string") {
+    candidates.push(data.response.text);
+  }
+  for (const text of candidates) {
+    const code = parseErrorCode(text);
+    if (code) {
+      return code;
+    }
+  }
+  return "";
+}
+
 function swapFreshCanvas(canvas) {
   if (!canvas || !canvas.isConnected || !canvas.parentNode) {
     return null;
@@ -326,9 +362,7 @@ export async function attachHls(
   hls.on(Hls.Events.FRAG_LOADED, () => {
     try {
       const bw = Number(hls.bandwidthEstimate);
-      if (Number.isFinite(bw) && bw > 0) {
-        onBandwidth(bw);
-      }
+      onBandwidth(Number.isFinite(bw) && bw > 0 ? bw : -1);
     } catch {
       /* ignore */
     }
@@ -340,15 +374,7 @@ export async function attachHls(
       const errType = String(data?.type ?? "");
       const details = String(data?.details ?? "");
       const statusCode = Number(data?.response?.code || 0);
-      const bodyText =
-        typeof data?.response?.data === "string"
-          ? data.response.data
-          : typeof data?.response?.text === "string"
-            ? data.response.text
-            : typeof data?.networkDetails?.responseText === "string"
-              ? data.networkDetails.responseText
-              : "";
-      const apiCode = parseErrorCode(bodyText);
+      const apiCode = extractHlsApiCode(data);
       onError(fatal, errType, details, statusCode, apiCode);
     } catch {
       /* ignore */
@@ -358,6 +384,14 @@ export async function attachHls(
   hls.loadSource(url);
   hls.attachMedia(video);
   return hls;
+}
+
+export function hlsLoadSource(hls, url) {
+  try {
+    hls?.loadSource(url);
+  } catch {
+    /* ignore */
+  }
 }
 
 export function hlsStartLoad(hls) {

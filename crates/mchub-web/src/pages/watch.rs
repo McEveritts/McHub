@@ -80,7 +80,7 @@ pub fn WatchPage() -> impl IntoView {
             when=move || item_id.get().is_some()
             fallback=move || {
                 view! {
-                    <div class="mh-player-invalid">
+                    <div class="mh-player mh-player-invalid">
                         <div class="mh-player-card">
                             <h1 class="mh-player-card-title">"Nothing to play"</h1>
                             <p class="mh-player-card-detail">
@@ -89,7 +89,7 @@ pub fn WatchPage() -> impl IntoView {
                             <div class="mh-player-card-actions">
                                 <button
                                     type="button"
-                                    class="af-v2-btn-primary"
+                                    class="mh-player-cta-primary"
                                     on:click=move |_| ctx.navigate("/")
                                 >
                                     "Back to Home"

@@ -14,14 +14,17 @@ directory and is never required to build or run McHub.
 - **Notes:** `hls.min.mjs` and `hls.worker.js` copied verbatim (trailing `sourceMappingURL` comment removed).
 
 ### jassub 2.5.38
-- **License:** MIT (`jassub-2.5.38/LICENSE`). The prebuilt Emscripten WebAssembly binaries (`wasm/jassub-worker.wasm` and `wasm/jassub-worker-modern.wasm`) statically link native subtitle libraries including:
-  - **libass** (ISC; historically associated with LGPL notices in wrappers) — https://github.com/libass/libass
-  - **GNU FriBidi** (LGPL-2.1+; see `jassub-2.5.38/LICENSE-LGPL-2.1.txt`) — https://github.com/fribidi/fribidi
-  - **FreeType** (dual-licensed under the FreeType License (FTL) or GPL-2.0; McHub elects and redistributes FreeType under the FreeType License — see `jassub-2.5.38/LICENSE-FTL.txt`) — https://freetype.org/
-  - **HarfBuzz** (Old MIT) — https://github.com/harfbuzz/harfbuzz
-  - **Brotli** (MIT) — https://github.com/google/brotli
-  - **Liberation Sans** (`default.woff2`, SIL OFL-1.1; see `jassub-2.5.38/LICENSE-OFL-1.1.txt`) — https://github.com/liberationfonts/liberation-fonts
-- **Corresponding source for jassub and WASM build scripts:** https://github.com/ThaUnknown/jassub/tree/v2.5.38
+- **License:** MIT (`jassub-2.5.38/LICENSE`). Verified against the compiled WebAssembly binaries (`wasm/jassub-worker.wasm` and `wasm/jassub-worker-modern.wasm`), the prebuilt Emscripten modules statically link:
+  - **libass** 0.17.5 (ISC; see `jassub-2.5.38/NOTICE.txt`) — https://github.com/libass/libass
+  - **GNU FriBidi** 1.0.16 (LGPL-2.1-or-later; see `jassub-2.5.38/LICENSE-LGPL-2.1.txt`) — https://github.com/fribidi/fribidi
+  - **FreeType** (dual-licensed under the FreeType License (FTL) or GPL-2.0-or-later; McHub elects and redistributes FreeType under the FreeType License — see `jassub-2.5.38/LICENSE-FTL.txt`. Portions of this software are copyright © 2026 The FreeType Project (www.freetype.org). All rights reserved.) — https://freetype.org/
+  - **HarfBuzz** 8.5.0 (Old MIT / `MIT-Modern-Variant`; see `jassub-2.5.38/NOTICE.txt`) — https://github.com/harfbuzz/harfbuzz
+  - **Brotli** (MIT; see `jassub-2.5.38/NOTICE.txt`) — https://github.com/google/brotli
+  - **zlib** (Zlib License; see `jassub-2.5.38/NOTICE.txt`) — https://zlib.net/
+  - **Emscripten runtime & sysroot** (Emscripten under MIT / NCSA — MIT elected, musl libc under MIT, and LLVM libc++/libc++abi/compiler-rt under Apache-2.0 with LLVM Exception; see `jassub-2.5.38/NOTICE.txt` and `jassub-2.5.38/LICENSE-Apache-2.0.txt`) — https://emscripten.org/
+  - *(Verified absent from these WASM builds: Fontconfig, Expat, and libunibreak.)*
+- **Bundled font:** **Liberation Sans** (`default.woff2`, SIL OFL-1.1; see `jassub-2.5.38/LICENSE-OFL-1.1.txt`) — https://github.com/liberationfonts/liberation-fonts
+- **GNU FriBidi LGPL-2.1 relinking & corresponding source:** Under LGPL-2.1 §6, the corresponding source code, pinned submodules, and Emscripten build scripts needed to modify and relink FriBidi into the jassub WebAssembly modules are available at the upstream jassub tag: https://github.com/ThaUnknown/jassub/tree/v2.5.38
 - **Tarball:** https://registry.npmjs.org/jassub/-/jassub-2.5.38.tgz
 - **Integrity:** `sha512-JlWOEobmIPLlAquiD3kEdzkyNVh8HH9nFnMhBKHmh7ORPLuqBW9VPFpUDub0rwI7KvHXHF01t7EOWo96YfWsvg==`
 - **Bundled JS dependencies** (see `jassub-2.5.38/NOTICE.txt`):
@@ -56,7 +59,7 @@ directory and is never required to build or run McHub.
 | `jassub-2.5.38/LICENSE-FTL.txt` | 6599 | `c6ddf5b4ef8c8a9eab01a08cb638b876c63d01f632211568e4446460dab77f73` |
 | `jassub-2.5.38/LICENSE-LGPL-2.1.txt` | 26419 | `20e50fe7aae3e56378ebf0417d9de904f55a0e61e4df315333e632a4d3555d95` |
 | `jassub-2.5.38/LICENSE-OFL-1.1.txt` | 4414 | `93fed46019c38bbe566b479d22148e2e8a1e85ada614accb0211c37b2c61c19b` |
-| `jassub-2.5.38/NOTICE.txt` | 1783 | `ee49fa43b62362d8965c1420198b6f5dede9f515c14b9e66bb57d9fb7be6cb7f` |
+| `jassub-2.5.38/NOTICE.txt` | 10072 | `89d1c71089b4eb53012368df2c1c1ac8561128f139ad518acc32316203188a00` |
 | `jassub-2.5.38/wasm/jassub-worker-modern.js` | 83104 | `c05b26b0e4f5e8fe064a9edf84a30e3643ac7c55b878be8d1c95406e86b7dbbf` |
 | `jassub-2.5.38/wasm/jassub-worker-modern.wasm` | 2198354 | `8707827c9063ba67742a3d85e6b6062e55aee9ac01395831b5c94d1b12d0f612` |
 | `jassub-2.5.38/wasm/jassub-worker.js` | 80383 | `904e6879dabb76e7a998776247d0d56cca67552e370c8b228d93a01d85f11681` |

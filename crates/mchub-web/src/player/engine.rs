@@ -48,13 +48,11 @@ use super::bridge;
 #[cfg(target_arch = "wasm32")]
 use super::capabilities;
 use super::controller::{
-    AspectMode, PlayerError, PlayerErrorCode, PlayerLocalPrefs, QualityPreference, SegmentAction,
-    UpNextReason, UpNextState,
+    AspectMode, PlayerError, PlayerErrorCode, PlayerLocalPrefs, PlayerStatus, QualityPreference,
+    SegmentAction, UpNextReason, UpNextState,
 };
 #[cfg(target_arch = "wasm32")]
-use super::controller::{
-    OpenOptions, PlaybackStats, PlayerController, PlayerDom, PlayerStatus, StartAt,
-};
+use super::controller::{OpenOptions, PlaybackStats, PlayerController, PlayerDom, StartAt};
 #[cfg(target_arch = "wasm32")]
 use super::media_session::{self, MediaSessionGuard};
 #[cfg(target_arch = "wasm32")]
@@ -71,6 +69,11 @@ pub(crate) const LIVE_BEHIND_THRESHOLD_SECS: f64 = 10.0;
 pub(crate) const LIVE_EDGE_FALLBACK_OFFSET_SECS: f64 = 3.0;
 #[cfg(target_arch = "wasm32")]
 const DIRECT_CANPLAY_TIMEOUT_MS: u32 = 15_000;
+/// Watchdog for HLS initial loads and retries: sits 1 s past hls.js's 20 s
+/// `manifestLoadingTimeOut` so explicit manifest timeouts get their bounded `loadSource` retry,
+/// while any silent hang escalates if neither `MANIFEST_PARSED` nor `FRAG_LOADED` arrives.
+#[cfg(target_arch = "wasm32")]
+const HLS_LOAD_WATCHDOG_MS: u32 = 21_000;
 #[cfg(target_arch = "wasm32")]
 const HLS_STALL_NUDGE_MS: u32 = 20_000;
 #[cfg(target_arch = "wasm32")]
@@ -527,6 +530,35 @@ pub(crate) fn should_short_circuit_hls_network_status(status: u16) -> bool {
     matches!(status, 401 | 403 | 404 | 429 | 504)
 }
 
+/// True for fatal hls.js manifest errors where `startLoad()` is a no-op because no levels exist
+/// yet, so retries must reload the manifest via `loadSource(url)`.
+pub(crate) fn is_hls_manifest_error(details: &str) -> bool {
+    matches!(
+        details,
+        "manifestLoadError" | "manifestLoadTimeOut" | "manifestParsingError"
+    )
+}
+
+/// Arm `DIRECT_CANPLAY_TIMEOUT_MS` only for progressive direct sources when playback is wanted
+/// and the first frame has not loaded yet.
+pub(crate) fn should_arm_direct_canplay_timeout(
+    is_progressive: bool,
+    want_play: bool,
+    ready: bool,
+) -> bool {
+    is_progressive && want_play && !ready
+}
+
+/// Whether a stream switch or error fallback should preserve the paused state rather than
+/// autoplaying the replacement stream.
+pub(crate) fn switch_preserves_paused(
+    want_play: bool,
+    video_paused: bool,
+    status: PlayerStatus,
+) -> bool {
+    !want_play && video_paused && status == PlayerStatus::Paused
+}
+
 pub(crate) fn parse_finite_i32(val: f64) -> Option<i32> {
     if !val.is_finite()
         || val.fract() != 0.0
@@ -691,6 +723,7 @@ enum BackendMode {
 #[cfg(target_arch = "wasm32")]
 struct HlsAttachment {
     handle: JsValue,
+    url: String,
     _on_manifest: Closure<dyn FnMut()>,
     _on_level: Closure<dyn FnMut(u32, u32, f64)>,
     _on_bandwidth: Closure<dyn FnMut(f64)>,
@@ -776,8 +809,12 @@ struct EngineState {
     reconnect_attempted_for: Option<String>,
     hls_network_retries: u32,
     hls_network_retry_timer: Option<Timeout>,
+    hls_load_watchdog_timer: Option<Timeout>,
+    hls_load_settled: bool,
+    hls_load_renegotiated: bool,
     hls_media_recovery_attempts: u32,
     playing_since_ms: Option<f64>,
+    direct_stream_ready: bool,
     direct_canplay_timer: Option<Timeout>,
     stall_nudge_timer: Option<Timeout>,
     stall_fatal_timer: Option<Timeout>,
@@ -822,8 +859,12 @@ impl EngineState {
             reconnect_attempted_for: None,
             hls_network_retries: 0,
             hls_network_retry_timer: None,
+            hls_load_watchdog_timer: None,
+            hls_load_settled: false,
+            hls_load_renegotiated: false,
             hls_media_recovery_attempts: 0,
             playing_since_ms: None,
+            direct_stream_ready: false,
             direct_canplay_timer: None,
             stall_nudge_timer: None,
             stall_fatal_timer: None,
@@ -850,6 +891,7 @@ impl EngineState {
         self.stall_nudge_timer = None;
         self.stall_fatal_timer = None;
         self.hls_network_retry_timer = None;
+        self.hls_load_watchdog_timer = None;
     }
 
     fn current_snapshot(&self, is_paused_override: Option<bool>) -> EventSnapshot {
@@ -900,7 +942,9 @@ impl EngineState {
         self.want_play = false;
         self.play_seq = self.play_seq.wrapping_add(1);
         self.playing_since_ms = None;
+        self.direct_stream_ready = false;
         self.hls_network_retries = 0;
+        self.hls_load_settled = false;
         self.hls_media_recovery_attempts = 0;
 
         if let Some(mut rep) = self.reporter.take() {
@@ -1402,6 +1446,18 @@ pub(super) fn attach(ctrl: PlayerController, dom: PlayerDom) {
         .pip_supported
         .try_set(bridge::is_pip_supported(&dom.video));
 
+    // Drop any previous MediaSessionGuard before installing the new one so its Drop
+    // (`clear_media_session`) cannot wipe the newly installed handlers or metadata.
+    let old_media_session = ENGINE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let state = guard.as_mut()?;
+        if state.instance_id != instance_id {
+            return None;
+        }
+        state.media_session.take()
+    });
+    drop(old_media_session);
+
     let bindings = install_dom_listeners(instance_id, ctrl, &dom);
     let ms = MediaSessionGuard::install(ctrl);
     if let Some(item) = ctrl.item.try_get_untracked().flatten() {
@@ -1447,6 +1503,11 @@ fn install_dom_listeners(instance_id: u64, ctrl: PlayerController, dom: &PlayerD
         &mut listeners,
         "loadedmetadata",
         Box::new(move || on_loaded_metadata(instance_id, ctrl)),
+    );
+    push_video(
+        &mut listeners,
+        "loadeddata",
+        Box::new(move || on_loaded_data(instance_id, ctrl)),
     );
     push_video(
         &mut listeners,
@@ -1646,6 +1707,7 @@ fn open_inner(ctrl: PlayerController, item_id: &str, opts: OpenOptions, preserve
         state.current_burn_in = false;
         state.bitmap_fallback_indices.clear();
         state.reconnect_attempted_for = None;
+        state.hls_load_renegotiated = false;
         state.up_next_dismissed = false;
         state.auto_skipped.clear();
         state.from_same_series_nav = preserve_series_nav;
@@ -2290,6 +2352,9 @@ fn attach_session_to_dom(
         if stats_open {
             reporter.set_stats_polling(ctrl, true);
         }
+        if restore.was_paused {
+            reporter.set_paused_cadence(ctrl);
+        }
         state.reporter = Some(reporter);
         state.subtitles.set_session_handle(&handle);
         record_remembered_from_session(state, &session);
@@ -2421,15 +2486,29 @@ fn attach_session_to_dom(
                 let on_manifest = {
                     let video = video.clone();
                     Closure::<dyn FnMut()>::new(move || {
-                        if !is_generation_current(instance_id, op_gen) {
+                        let live_want_play = ENGINE.with(|slot| {
+                            let mut guard = slot.borrow_mut();
+                            let state = guard.as_mut()?;
+                            if state.instance_id != instance_id || state.op_gen != op_gen {
+                                return None;
+                            }
+                            state.hls_load_settled = true;
+                            state.hls_load_watchdog_timer = None;
+                            state.hls_network_retries = 0;
+                            state.hls_network_retry_timer = None;
+                            Some(state.want_play)
+                        });
+                        let Some(live_want_play) = live_want_play else {
                             return;
-                        }
+                        };
                         video.set_playback_rate(rate);
-                        if want_play {
+                        if live_want_play {
                             attempt_play(instance_id, op_gen, ctrl, video.clone());
                         } else {
                             let _ = ctrl.switching.try_set(false);
-                            let _ = ctrl.status.try_set(PlayerStatus::Paused);
+                            if ctrl.autoplay_blocked.try_get_untracked() != Some(true) {
+                                let _ = ctrl.status.try_set(PlayerStatus::Paused);
+                            }
                         }
                     })
                 };
@@ -2453,14 +2532,19 @@ fn attach_session_to_dom(
                     ENGINE.with(|slot| {
                         if let Some(state) = slot.borrow_mut().as_mut() {
                             if state.instance_id == instance_id && state.op_gen == op_gen {
+                                state.hls_load_settled = true;
+                                state.hls_load_watchdog_timer = None;
                                 state.hls_network_retries = 0;
                                 state.hls_network_retry_timer = None;
+                                state.hls_load_renegotiated = false;
                             }
                         }
                     });
-                    let _ = ctrl
-                        .stats
-                        .try_update(|s| s.bandwidth_estimate_bps = Some(bw));
+                    if bw.is_finite() && bw > 0.0 {
+                        let _ = ctrl
+                            .stats
+                            .try_update(|s| s.bandwidth_estimate_bps = Some(bw));
+                    }
                 });
                 let on_error = Closure::<dyn FnMut(bool, String, String, u16, String)>::new(
                     move |fatal: bool,
@@ -2518,11 +2602,18 @@ fn attach_session_to_dom(
                                 if state.instance_id == instance_id && state.op_gen == op_gen {
                                     state.hls = Some(HlsAttachment {
                                         handle: hls_val,
+                                        url: url.clone(),
                                         _on_manifest: on_manifest,
                                         _on_level: on_level,
                                         _on_bandwidth: on_bandwidth,
                                         _on_error: on_error,
                                     });
+                                    if !state.hls_load_settled
+                                        && state.hls_network_retry_timer.is_none()
+                                    {
+                                        state.hls_load_watchdog_timer =
+                                            Some(make_hls_load_watchdog(instance_id, op_gen, ctrl));
+                                    }
                                 }
                             }
                         });
@@ -2626,6 +2717,36 @@ fn attach_session_to_dom(
 }
 
 #[cfg(target_arch = "wasm32")]
+fn make_direct_canplay_timer(instance_id: u64, op_gen: u64, ctrl: PlayerController) -> Timeout {
+    Timeout::new(DIRECT_CANPLAY_TIMEOUT_MS, move || {
+        trigger_fallback_or_error(
+            instance_id,
+            op_gen,
+            ctrl,
+            FallbackFailure::DirectLoadTimeout,
+            PlayerError {
+                title: "The video took too long to load".into(),
+                detail: "Direct playback didn't become ready in time. Try again.".into(),
+                recoverable: true,
+                code: PlayerErrorCode::Network,
+            },
+        );
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+fn make_hls_load_watchdog(instance_id: u64, op_gen: u64, ctrl: PlayerController) -> Timeout {
+    Timeout::new(HLS_LOAD_WATCHDOG_MS, move || {
+        escalate_hls_load_failure(
+            instance_id,
+            op_gen,
+            ctrl,
+            "The stream didn't respond in time. Check your connection and try again.",
+        );
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
 #[allow(clippy::too_many_arguments)]
 fn attach_native_src(
     instance_id: u64,
@@ -2640,28 +2761,20 @@ fn attach_native_src(
     start_direct_timeout: bool,
 ) {
     bridge::set_disable_remote_playback(video, false);
-    let pending_seek = (!is_live && start_secs > 0.25).then_some(start_secs);
-    let timer = start_direct_timeout.then(|| {
-        Timeout::new(DIRECT_CANPLAY_TIMEOUT_MS, move || {
-            trigger_fallback_or_error(
-                instance_id,
-                op_gen,
-                ctrl,
-                FallbackFailure::DirectLoadTimeout,
-                PlayerError {
-                    title: "The video took too long to load".into(),
-                    detail: "Direct playback didn't become ready in time. Try again.".into(),
-                    recoverable: true,
-                    code: PlayerErrorCode::Network,
-                },
-            );
-        })
+    video.set_preload(if start_direct_timeout {
+        "auto"
+    } else {
+        "metadata"
     });
+    let pending_seek = (!is_live && start_secs > 0.25).then_some(start_secs);
+    let timer = should_arm_direct_canplay_timeout(start_direct_timeout, want_play, false)
+        .then(|| make_direct_canplay_timer(instance_id, op_gen, ctrl));
     ENGINE.with(|slot| {
         if let Some(state) = slot.borrow_mut().as_mut() {
             if state.instance_id == instance_id && state.op_gen == op_gen {
                 state.pending_seek_secs = pending_seek;
                 state.want_play = want_play;
+                state.direct_stream_ready = false;
                 state.direct_canplay_timer = timer;
             }
         }
@@ -2687,6 +2800,17 @@ fn attempt_play(instance_id: u64, op_gen: u64, ctrl: PlayerController, video: Ht
         }
         state.want_play = true;
         state.play_seq = state.play_seq.wrapping_add(1);
+        let is_progressive = state.hls.is_none()
+            && matches!(
+                state.session.as_ref().map(|s| &s.stream),
+                Some(PlaybackStream::Progressive { .. })
+            );
+        let ready = state.direct_stream_ready || video.ready_state() >= 2;
+        if state.direct_canplay_timer.is_none()
+            && should_arm_direct_canplay_timeout(is_progressive, true, ready)
+        {
+            state.direct_canplay_timer = Some(make_direct_canplay_timer(instance_id, op_gen, ctrl));
+        }
         Some(state.play_seq)
     }) else {
         return;
@@ -2717,6 +2841,9 @@ fn attempt_play(instance_id: u64, op_gen: u64, ctrl: PlayerController, video: Ht
                 }
                 state.want_play = false;
                 state.direct_canplay_timer = None;
+                if let Some(rep) = state.reporter.as_mut() {
+                    rep.set_paused_cadence(ctrl);
+                }
                 true
             });
             if still_current_seq {
@@ -2732,6 +2859,7 @@ fn attempt_play(instance_id: u64, op_gen: u64, ctrl: PlayerController, video: Ht
                         && state.play_seq == my_seq
                     {
                         state.want_play = false;
+                        state.direct_canplay_timer = None;
                     }
                 }
             });
@@ -2808,6 +2936,7 @@ fn start_inner(
             });
         }
         let _ = ctrl.autoplay_blocked.try_set(false);
+        let _ = ctrl.status.try_set(PlayerStatus::Loading);
         attempt_play(instance_id, op_gen, ctrl, video);
         return;
     }
@@ -2835,6 +2964,7 @@ fn start_inner(
             state.bitmap_fallback_indices.clear();
         }
         state.reconnect_attempted_for = None;
+        state.hls_load_renegotiated = false;
         state.up_next_dismissed = false;
         state.auto_skipped.clear();
         let cid = state
@@ -2956,15 +3086,8 @@ fn build_current_switch_spec(
         let session = state.session.as_ref()?;
         let snap = state.current_snapshot(None);
         let subtitle_stream_index = Some(snap.subtitle_stream_index.unwrap_or(-1));
-        let start_sent = state
-            .reporter
-            .as_ref()
-            .is_some_and(SessionReporter::start_sent);
-        let was_paused = if reason == PlaybackStartReason::ErrorFallback && !start_sent {
-            false
-        } else {
-            snap.is_paused && ctrl.status.try_get_untracked() == Some(PlayerStatus::Paused)
-        };
+        let status = ctrl.status.try_get_untracked().unwrap_or_default();
+        let was_paused = switch_preserves_paused(state.want_play, snap.is_paused, status);
         Some(SwitchSpec {
             item_id: session.item_id.clone(),
             start_position_ticks: (!session.is_live).then_some(secs_to_ticks(snap.position_secs)),
@@ -3115,7 +3238,7 @@ pub(super) fn pause(ctrl: PlayerController) {
         return;
     }
     let instance_id = ctrl.instance_id();
-    let video = ENGINE.with(|slot| {
+    let pause_info = ENGINE.with(|slot| {
         let mut guard = slot.borrow_mut();
         let state = guard.as_mut()?;
         if state.instance_id != instance_id {
@@ -3123,10 +3246,27 @@ pub(super) fn pause(ctrl: PlayerController) {
         }
         state.want_play = false;
         state.play_seq = state.play_seq.wrapping_add(1);
-        state.dom.as_ref().map(|d| d.video.clone())
+        state.direct_canplay_timer = None;
+        if let Some(rep) = state.reporter.as_mut() {
+            if !rep.start_sent() {
+                rep.set_paused_cadence(ctrl);
+            }
+        }
+        let has_session = state.session.is_some();
+        Some((has_session, state.dom.as_ref().map(|d| d.video.clone())))
     });
-    if let Some(video) = video {
-        let _ = video.pause();
+    if let Some((has_session, video)) = pause_info {
+        if let Some(video) = video {
+            let _ = video.pause();
+        }
+        if has_session
+            && ctrl.status.try_get_untracked() == Some(PlayerStatus::Loading)
+            && ctrl.autoplay_blocked.try_get_untracked() != Some(true)
+        {
+            let _ = ctrl.switching.try_set(false);
+            let _ = ctrl.status.try_set(PlayerStatus::Paused);
+            sync_behind_live(instance_id, ctrl);
+        }
     }
 }
 
@@ -3428,12 +3568,15 @@ pub(super) fn set_volume(ctrl: PlayerController, volume: f64) {
     } else {
         1.0
     };
-    let unmute = clamped > 0.0 && ctrl.muted.try_get_untracked() == Some(true);
-    let next_muted = if unmute {
-        false
-    } else {
-        ctrl.muted.try_get_untracked().unwrap_or(false)
-    };
+    let prev_vol = ctrl.volume.try_get_untracked().unwrap_or(1.0);
+    let prev_muted = ctrl.muted.try_get_untracked().unwrap_or(false);
+    let unmute = clamped > 0.0 && prev_muted;
+    let next_muted = if unmute { false } else { prev_muted };
+    let vol_changed = (prev_vol - clamped).abs() > 0.001;
+    let mute_changed = next_muted != prev_muted;
+    if !vol_changed && !mute_changed {
+        return;
+    }
     let _ = ctrl.volume.try_set(clamped);
     if unmute {
         let _ = ctrl.muted.try_set(false);
@@ -3471,6 +3614,9 @@ pub(super) fn set_volume(ctrl: PlayerController, volume: f64) {
 pub(super) fn set_muted(ctrl: PlayerController, muted: bool) {
     if is_preview_active(ctrl) {
         preview::set_muted(ctrl, muted);
+        return;
+    }
+    if ctrl.muted.try_get_untracked() == Some(muted) {
         return;
     }
     let _ = ctrl.muted.try_set(muted);
@@ -4237,6 +4383,9 @@ fn on_loaded_metadata(instance_id: u64, ctrl: PlayerController) {
         if state.instance_id != instance_id {
             return None;
         }
+        if !state.want_play {
+            state.direct_canplay_timer = None;
+        }
         let video = state.dom.as_ref()?.video.clone();
         let offset = state
             .session
@@ -4260,6 +4409,29 @@ fn on_loaded_metadata(instance_id: u64, ctrl: PlayerController) {
 }
 
 #[cfg(target_arch = "wasm32")]
+fn on_loaded_data(instance_id: u64, ctrl: PlayerController) {
+    let info = ENGINE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let state = guard.as_mut()?;
+        if state.instance_id != instance_id {
+            return None;
+        }
+        state.direct_stream_ready = true;
+        state.direct_canplay_timer = None;
+        let paused = state.dom.as_ref().map(|d| d.video.paused()).unwrap_or(true);
+        let want_play = state.want_play;
+        Some((paused, want_play))
+    });
+    let Some((paused, want_play)) = info else {
+        return;
+    };
+    if want_play && paused {
+        return;
+    }
+    let _ = ctrl.switching.try_set(false);
+}
+
+#[cfg(target_arch = "wasm32")]
 fn on_can_play(instance_id: u64, ctrl: PlayerController) {
     let info = ENGINE.with(|slot| {
         let mut guard = slot.borrow_mut();
@@ -4267,6 +4439,7 @@ fn on_can_play(instance_id: u64, ctrl: PlayerController) {
         if state.instance_id != instance_id {
             return None;
         }
+        state.direct_stream_ready = true;
         state.direct_canplay_timer = None;
         state.stall_nudge_timer = None;
         state.stall_fatal_timer = None;
@@ -4307,11 +4480,15 @@ fn on_playing(instance_id: u64, ctrl: PlayerController) {
         }
         state.want_play = false;
         state.start_position_applied = true;
+        state.direct_stream_ready = true;
         state.direct_canplay_timer = None;
         state.stall_nudge_timer = None;
         state.stall_fatal_timer = None;
         state.hls_network_retries = 0;
         state.hls_network_retry_timer = None;
+        state.hls_load_watchdog_timer = None;
+        state.hls_load_settled = true;
+        state.hls_load_renegotiated = false;
         state.reconnect_attempted_for = None;
         if state.playing_since_ms.is_none() {
             state.playing_since_ms = Some(js_sys::Date::now());
@@ -4389,8 +4566,8 @@ fn on_pause(instance_id: u64, ctrl: PlayerController) {
         if let Some(rep) = state.reporter.as_mut() {
             if rep.start_sent() {
                 rep.send_now(mchub_models::PlaybackEventKind::Pause, snap, false);
-                rep.set_paused_cadence(ctrl);
             }
+            rep.set_paused_cadence(ctrl);
         }
         if let Some(ms) = state.media_session.as_ref() {
             ms.set_playback_state("paused");
@@ -5065,6 +5242,7 @@ fn on_hls_error(
                 );
                 return;
             }
+            let is_manifest = is_hls_manifest_error(details);
             let scheduled = ENGINE.with(|slot| {
                 let mut guard = slot.borrow_mut();
                 let Some(state) = guard.as_mut() else {
@@ -5073,34 +5251,40 @@ fn on_hls_error(
                 if state.instance_id != instance_id || state.op_gen != op_gen {
                     return false;
                 }
+                state.hls_load_watchdog_timer = None;
                 let Some(delay_ms) = hls_network_backoff_ms(state.hls_network_retries) else {
                     return false;
                 };
                 state.hls_network_retries += 1;
                 state.hls_network_retry_timer = Some(Timeout::new(delay_ms, move || {
-                    ENGINE.with(|inner| {
-                        if let Some(st) = inner.borrow().as_ref() {
-                            if st.instance_id == instance_id && st.op_gen == op_gen {
-                                if let Some(hls) = st.hls.as_ref() {
-                                    bridge::hls_start_load(&hls.handle);
-                                }
-                            }
+                    let target = ENGINE.with(|inner| {
+                        let mut inner_guard = inner.borrow_mut();
+                        let st = inner_guard.as_mut()?;
+                        if st.instance_id != instance_id || st.op_gen != op_gen {
+                            return None;
                         }
+                        let hls = st.hls.as_ref()?;
+                        st.hls_load_settled = false;
+                        st.hls_load_watchdog_timer =
+                            Some(make_hls_load_watchdog(instance_id, op_gen, ctrl));
+                        Some((hls.handle.clone(), hls.url.clone()))
                     });
+                    if let Some((handle, url)) = target {
+                        if is_manifest {
+                            bridge::hls_load_source(&handle, &url);
+                        } else {
+                            bridge::hls_start_load(&handle);
+                        }
+                    }
                 }));
                 true
             });
             if !scheduled {
-                set_fatal_error(
+                escalate_hls_load_failure(
                     instance_id,
                     op_gen,
                     ctrl,
-                    PlayerError {
-                        title: "Couldn't load the stream".into(),
-                        detail: "Check your connection and try again to resume playback.".into(),
-                        recoverable: true,
-                        code: PlayerErrorCode::Network,
-                    },
+                    "Check your connection and try again to resume playback.",
                 );
             }
         }
@@ -5152,6 +5336,44 @@ fn on_hls_error(
 }
 
 #[cfg(target_arch = "wasm32")]
+fn escalate_hls_load_failure(instance_id: u64, op_gen: u64, ctrl: PlayerController, detail: &str) {
+    let can_renegotiate = ENGINE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let state = guard.as_mut()?;
+        if state.instance_id != instance_id || state.op_gen != op_gen {
+            return None;
+        }
+        state.clear_watchdogs();
+        if !state.hls_load_renegotiated && state.session.is_some() {
+            state.hls_load_renegotiated = true;
+            Some(true)
+        } else {
+            Some(false)
+        }
+    });
+    let Some(can_renegotiate) = can_renegotiate else {
+        return;
+    };
+    if can_renegotiate {
+        if let Some(spec) = build_current_switch_spec(ctrl, PlaybackStartReason::Reconnect, true) {
+            begin_negotiation(ctrl, spec);
+            return;
+        }
+    }
+    set_fatal_error(
+        instance_id,
+        op_gen,
+        ctrl,
+        PlayerError {
+            title: "Couldn't load the stream".into(),
+            detail: detail.into(),
+            recoverable: true,
+            code: PlayerErrorCode::Network,
+        },
+    );
+}
+
+#[cfg(target_arch = "wasm32")]
 fn trigger_fallback_or_error(
     instance_id: u64,
     op_gen: u64,
@@ -5189,7 +5411,7 @@ pub(crate) fn on_handle_expired(instance_id: u64, op_gen: u64, expired_handle: &
         if state.instance_id != instance_id || state.op_gen != op_gen {
             return None;
         }
-        if state.reconnect_attempted_for.as_deref() == Some(expired_handle) {
+        if state.reconnect_attempted_for.is_some() {
             return Some((state.ctrl, false));
         }
         state.reconnect_attempted_for = Some(expired_handle.to_string());
@@ -6018,5 +6240,36 @@ mod tests {
         assert_eq!(compute_go_live_target(None, Some(100.0)), Some(97.0));
         assert_eq!(compute_go_live_target(None, Some(1.0)), Some(0.0));
         assert_eq!(compute_go_live_target(None, None), None);
+    }
+
+    #[test]
+    fn hls_manifest_error_and_direct_timeout_helpers() {
+        assert!(is_hls_manifest_error("manifestLoadError"));
+        assert!(is_hls_manifest_error("manifestLoadTimeOut"));
+        assert!(is_hls_manifest_error("manifestParsingError"));
+        assert!(!is_hls_manifest_error("manifestIncompatibleCodecsError"));
+        assert!(!is_hls_manifest_error("fragLoadError"));
+        assert!(!is_hls_manifest_error("levelLoadError"));
+
+        // Direct canplay timeout arms only for unready progressive streams when playback is wanted.
+        assert!(should_arm_direct_canplay_timeout(true, true, false));
+        assert!(!should_arm_direct_canplay_timeout(true, false, false));
+        assert!(!should_arm_direct_canplay_timeout(true, true, true));
+        assert!(!should_arm_direct_canplay_timeout(false, true, false));
+
+        // Paused switches stay paused across fallbacks/reconnects, while active loads play.
+        assert!(switch_preserves_paused(false, true, PlayerStatus::Paused));
+        assert!(!switch_preserves_paused(true, true, PlayerStatus::Paused));
+        assert!(!switch_preserves_paused(false, true, PlayerStatus::Loading));
+        assert!(!switch_preserves_paused(
+            false,
+            false,
+            PlayerStatus::Playing
+        ));
+        assert!(!switch_preserves_paused(
+            false,
+            true,
+            PlayerStatus::AwaitingStart
+        ));
     }
 }

@@ -64,6 +64,9 @@ extern "C" {
         on_error: &Function,
     ) -> Promise;
 
+    #[wasm_bindgen(js_name = hlsLoadSource)]
+    pub fn hls_load_source(hls: &JsValue, url: &str);
+
     #[wasm_bindgen(js_name = hlsStartLoad)]
     pub fn hls_start_load(hls: &JsValue);
 
