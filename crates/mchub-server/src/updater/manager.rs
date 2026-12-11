@@ -211,8 +211,13 @@ struct RollbackOptions {
 #[derive(Debug, PartialEq, Eq)]
 enum ClaimResult {
     NoRequest,
-    Claimed { claimed_path: PathBuf, bytes: Vec<u8> },
-    TooLarge { claimed_path: PathBuf },
+    Claimed {
+        claimed_path: PathBuf,
+        bytes: Vec<u8>,
+    },
+    TooLarge {
+        claimed_path: PathBuf,
+    },
 }
 
 #[derive(Debug)]
@@ -481,8 +486,8 @@ pub fn read_agent_metadata(state_dir: &Path) -> Option<AgentMetadata> {
     if ensure_dir_not_symlink(state_dir).is_err() {
         return None;
     }
-    let bytes = read_bounded_regular_file(&state_dir.join("agent.json"), MAX_AGENT_METADATA_BYTES)
-        .ok()?;
+    let bytes =
+        read_bounded_regular_file(&state_dir.join("agent.json"), MAX_AGENT_METADATA_BYTES).ok()?;
     serde_json::from_slice(&bytes).ok()
 }
 
@@ -564,9 +569,11 @@ pub fn read_previous_slot_info(root_dir: &Path, state_dir: &Path) -> Option<Upda
         db_schema_version: manifest.as_ref().map(|m| m.db_schema_version),
         updater_protocol: manifest.as_ref().map(|m| m.updater_protocol),
         snapshot_available: matching_receipt.is_some(),
-        snapshot_created_at: matching_receipt
-            .as_ref()
-            .and_then(|op| op.completed_at.clone().or_else(|| Some(op.started_at.clone()))),
+        snapshot_created_at: matching_receipt.as_ref().and_then(|op| {
+            op.completed_at
+                .clone()
+                .or_else(|| Some(op.started_at.clone()))
+        }),
         snapshot_schema_version: matching_receipt.and_then(|op| op.snapshot_schema_version),
     })
 }
@@ -711,7 +718,12 @@ pub fn check_layout_ok(
     state_dir: &Path,
     service_name: &str,
 ) -> std::result::Result<(), (String, String)> {
-    let legacy_err = || ("legacy_layout".to_string(), LAYOUT_LEGACY_MESSAGE.to_string());
+    let legacy_err = || {
+        (
+            "legacy_layout".to_string(),
+            LAYOUT_LEGACY_MESSAGE.to_string(),
+        )
+    };
     let not_installed_err = || {
         (
             "updater_not_installed".to_string(),
@@ -726,7 +738,8 @@ pub fn check_layout_ok(
     if ensure_dir_not_symlink(&releases_dir).is_err() {
         return Err(legacy_err());
     }
-    let current_tag = resolve_slot_symlink(root_dir, &root_dir.join("current")).ok_or_else(legacy_err)?;
+    let current_tag =
+        resolve_slot_symlink(root_dir, &root_dir.join("current")).ok_or_else(legacy_err)?;
     let slot_dir = releases_dir.join(&current_tag);
     if ensure_dir_not_symlink(&slot_dir).is_err() {
         return Err(legacy_err());
@@ -783,7 +796,8 @@ pub fn atomic_write_file(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
 
     if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp_path);
-        return Err(err).with_context(|| format!("Failed to write temp file {}", tmp_path.display()));
+        return Err(err)
+            .with_context(|| format!("Failed to write temp file {}", tmp_path.display()));
     }
 
     if let Err(err) = fs::rename(&tmp_path, path) {
@@ -855,9 +869,12 @@ pub fn prune_old_slots(
     let max_incoming_age = Duration::from_secs(STALE_INCOMING_MAX_AGE_SECS);
     let mut slots: Vec<(ParsedVersion, String)> = Vec::new();
 
-    for entry_res in fs::read_dir(releases_dir)
-        .with_context(|| format!("Failed to list releases directory {}", releases_dir.display()))?
-    {
+    for entry_res in fs::read_dir(releases_dir).with_context(|| {
+        format!(
+            "Failed to list releases directory {}",
+            releases_dir.display()
+        )
+    })? {
         let entry = match entry_res {
             Ok(e) => e,
             Err(_) => continue,
@@ -1183,9 +1200,7 @@ fn cmd_helper(args: &[String]) -> i32 {
             let (Some(data_dir), Some(max_raw)) =
                 (flags.get("--data-dir"), flags.get("--max-schema"))
             else {
-                eprintln!(
-                    "Usage: release _helper find-backup --data-dir <dir> --max-schema <n>"
-                );
+                eprintln!("Usage: release _helper find-backup --data-dir <dir> --max-schema <n>");
                 return EXIT_CONFIG_ERROR;
             };
             let Ok(max_schema) = max_raw.parse::<i64>() else {
@@ -1285,7 +1300,12 @@ fn cmd_status(args: &[String]) -> i32 {
     let agent = read_agent_metadata(&cfg.state_dir);
     let journal = read_recovery_journal(&cfg.state_dir);
     let recovery = is_recovery_required(journal.as_ref());
-    let layout = check_layout_ok(&cfg.root_dir, &cfg.data_dir, &cfg.state_dir, &cfg.service_name);
+    let layout = check_layout_ok(
+        &cfg.root_dir,
+        &cfg.data_dir,
+        &cfg.state_dir,
+        &cfg.service_name,
+    );
     let recent_receipts = read_recent_receipts(&cfg.state_dir, 10);
 
     if as_json {
@@ -1337,10 +1357,7 @@ fn cmd_status(args: &[String]) -> i32 {
             "Previous slot: {}",
             previous
                 .as_ref()
-                .map(|p| format!(
-                    "{} (snapshot_available={})",
-                    p.tag, p.snapshot_available
-                ))
+                .map(|p| format!("{} (snapshot_available={})", p.tag, p.snapshot_available))
                 .unwrap_or_else(|| "<none>".to_string())
         );
         println!(
@@ -1438,10 +1455,7 @@ fn cmd_doctor(args: &[String]) -> i32 {
         ok: layout_slot_ok,
         detail: match (&current_slot, root_symlink_ok, layout_slot_ok) {
             (Some(tag), true, true) => format!("current -> releases/{tag}"),
-            (_, false, _) => format!(
-                "Symlink ancestor detected along {}",
-                releases_dir.display()
-            ),
+            (_, false, _) => format!("Symlink ancestor detected along {}", releases_dir.display()),
             _ => LAYOUT_LEGACY_MESSAGE.to_string(),
         },
     });
@@ -1720,7 +1734,10 @@ fn run_adopt(
     let active_slot_dir = match resolve_slot_symlink(root_dir, &root_dir.join("current")) {
         Some(existing_tag)
             if ensure_dir_not_symlink(&releases_dir.join(&existing_tag)).is_ok()
-                && releases_dir.join(&existing_tag).join("mchub-server").is_file() =>
+                && releases_dir
+                    .join(&existing_tag)
+                    .join("mchub-server")
+                    .is_file() =>
         {
             println!(
                 "Already adopted at {}",
@@ -1732,10 +1749,7 @@ fn run_adopt(
             let slot_dir = releases_dir.join(&current_tag);
             if ensure_dir_not_symlink(&slot_dir).is_ok() && slot_dir.join("mchub-server").is_file()
             {
-                println!(
-                    "Reusing existing release directory {}",
-                    slot_dir.display()
-                );
+                println!("Reusing existing release directory {}", slot_dir.display());
             } else {
                 let staging_dir =
                     releases_dir.join(format!(".incoming-adopt-{}", uuid::Uuid::new_v4()));
@@ -1919,7 +1933,10 @@ fn cmd_process_request(args: &[String]) -> i32 {
     let (uid, gid) = match resolve_service_ugid(&cfg.service_user, &cfg.data_dir) {
         Ok(pair) => pair,
         Err(err) => {
-            let msg = format!("Failed to resolve service user '{}': {err}", cfg.service_user);
+            let msg = format!(
+                "Failed to resolve service user '{}': {err}",
+                cfg.service_user
+            );
             eprintln!("{msg}");
             best_effort_discard_unclaimed_request(
                 &cfg.data_dir,
@@ -2250,7 +2267,10 @@ fn cmd_apply(args: &[String]) -> i32 {
     let (uid, gid) = match resolve_service_ugid(&cfg.service_user, &cfg.data_dir) {
         Ok(pair) => pair,
         Err(err) => {
-            eprintln!("Failed to resolve service user '{}': {err}", cfg.service_user);
+            eprintln!(
+                "Failed to resolve service user '{}': {err}",
+                cfg.service_user
+            );
             return EXIT_CONFIG_ERROR;
         }
     };
@@ -2339,7 +2359,10 @@ fn cmd_rollback(args: &[String]) -> i32 {
     let (uid, gid) = match resolve_service_ugid(&cfg.service_user, &cfg.data_dir) {
         Ok(pair) => pair,
         Err(err) => {
-            eprintln!("Failed to resolve service user '{}': {err}", cfg.service_user);
+            eprintln!(
+                "Failed to resolve service user '{}': {err}",
+                cfg.service_user
+            );
             return EXIT_CONFIG_ERROR;
         }
     };
@@ -2420,9 +2443,12 @@ fn execute_apply(
         return EXIT_PRE_SWAP_FAILED;
     }
 
-    if let Err((code, msg)) =
-        check_layout_ok(&cfg.root_dir, &cfg.data_dir, &cfg.state_dir, &cfg.service_name)
-    {
+    if let Err((code, msg)) = check_layout_ok(
+        &cfg.root_dir,
+        &cfg.data_dir,
+        &cfg.state_dir,
+        &cfg.service_name,
+    ) {
         tracker.finish(
             UpdateOperationState::FailedPreflight,
             EXIT_PRE_SWAP_FAILED,
@@ -2511,10 +2537,11 @@ fn execute_apply(
     let releases_res = if let Some(ref requested_tag) = opts.target_tag {
         rt.block_on(gh_client.fetch_release_by_tag_or_list(requested_tag))
     } else {
-        rt.block_on(gh_client.fetch_releases_for_channel(channel, None)).map(|res| match res {
-            FetchReleasesResult::Fetched { releases, .. } => releases,
-            FetchReleasesResult::NotModified { .. } => Vec::new(),
-        })
+        rt.block_on(gh_client.fetch_releases_for_channel(channel, None))
+            .map(|res| match res {
+                FetchReleasesResult::Fetched { releases, .. } => releases,
+                FetchReleasesResult::NotModified { .. } => Vec::new(),
+            })
     };
     let releases = match releases_res {
         Ok(releases) => releases,
@@ -2577,7 +2604,9 @@ fn execute_apply(
         tracker.finish(
             UpdateOperationState::FailedPreflight,
             EXIT_PRE_SWAP_FAILED,
-            Some(&format!("Selected tag '{tag}' failed strict tag validation")),
+            Some(&format!(
+                "Selected tag '{tag}' failed strict tag validation"
+            )),
             "invalid selected tag",
             true,
         );
@@ -2726,29 +2755,30 @@ fn execute_apply(
     let mut fetched_manifest_raw: Option<String> = None;
     let mut fetched_manifest: Option<ReleaseManifest> = None;
     if selected.has_manifest {
-        let raw_manifest = match rt.block_on(gh_client.fetch_text_asset(&tag, "release-manifest.json")) {
-            Ok(text) if text.len() <= MAX_MANIFEST_BYTES => text,
-            Ok(_) => {
-                tracker.finish(
-                    UpdateOperationState::FailedPreflight,
-                    EXIT_PRE_SWAP_FAILED,
-                    Some("release-manifest.json exceeds maximum allowed size"),
-                    "release manifest oversized",
-                    true,
-                );
-                return EXIT_PRE_SWAP_FAILED;
-            }
-            Err(err) => {
-                tracker.finish(
-                    UpdateOperationState::FailedPreflight,
-                    EXIT_PRE_SWAP_FAILED,
-                    Some(&format!("Failed to download release-manifest.json: {err}")),
-                    "release manifest fetch failed",
-                    true,
-                );
-                return EXIT_PRE_SWAP_FAILED;
-            }
-        };
+        let raw_manifest =
+            match rt.block_on(gh_client.fetch_text_asset(&tag, "release-manifest.json")) {
+                Ok(text) if text.len() <= MAX_MANIFEST_BYTES => text,
+                Ok(_) => {
+                    tracker.finish(
+                        UpdateOperationState::FailedPreflight,
+                        EXIT_PRE_SWAP_FAILED,
+                        Some("release-manifest.json exceeds maximum allowed size"),
+                        "release manifest oversized",
+                        true,
+                    );
+                    return EXIT_PRE_SWAP_FAILED;
+                }
+                Err(err) => {
+                    tracker.finish(
+                        UpdateOperationState::FailedPreflight,
+                        EXIT_PRE_SWAP_FAILED,
+                        Some(&format!("Failed to download release-manifest.json: {err}")),
+                        "release manifest fetch failed",
+                        true,
+                    );
+                    return EXIT_PRE_SWAP_FAILED;
+                }
+            };
 
         let expected_manifest_sha = match parse_sha256sums(&sums_text, "release-manifest.json") {
             Ok(sha) if is_valid_sha256_hex(&sha) => sha,
@@ -2843,7 +2873,9 @@ fn execute_apply(
         tracker.finish(
             UpdateOperationState::FailedPreflight,
             EXIT_PRE_SWAP_FAILED,
-            Some(&format!("Failed to download verified release tarball: {err}")),
+            Some(&format!(
+                "Failed to download verified release tarball: {err}"
+            )),
             "tarball download failed",
             true,
         );
@@ -2968,7 +3000,9 @@ fn execute_apply(
             tracker.finish(
                 UpdateOperationState::FailedPreflight,
                 EXIT_PRE_SWAP_FAILED,
-                Some(&format!("Failed to mark candidate binary executable: {err}")),
+                Some(&format!(
+                    "Failed to mark candidate binary executable: {err}"
+                )),
                 "chmod candidate failed",
                 true,
             );
@@ -3090,7 +3124,9 @@ fn execute_apply(
             tracker.finish(
                 UpdateOperationState::FailedPreflight,
                 EXIT_PRE_SWAP_FAILED,
-                Some("Target release schema version is unknown; cannot select a compatible snapshot"),
+                Some(
+                    "Target release schema version is unknown; cannot select a compatible snapshot",
+                ),
                 "missing target schema version",
                 true,
             );
@@ -3387,7 +3423,9 @@ fn execute_apply(
         }
         Ok(_) => {}
         Err(err) => {
-            tracker.log(&format!("warning: failed to prune old release slots: {err}"));
+            tracker.log(&format!(
+                "warning: failed to prune old release slots: {err}"
+            ));
         }
     }
     prune_old_receipts(&cfg.state_dir, DEFAULT_KEEP_RECEIPTS);
@@ -3536,8 +3574,8 @@ fn execute_rollback(
     let from_version = detect_running_version(&cfg.root_dir);
     let op_id = opts.operation_id.clone();
 
-    let target_slot = resolve_slot_symlink(&cfg.root_dir, &cfg.root_dir.join("previous")).or_else(
-        || {
+    let target_slot =
+        resolve_slot_symlink(&cfg.root_dir, &cfg.root_dir.join("previous")).or_else(|| {
             if recovery_mode {
                 existing_journal
                     .as_ref()
@@ -3546,8 +3584,7 @@ fn execute_rollback(
             } else {
                 None
             }
-        },
-    );
+        });
 
     let mut tracker = OperationTracker::new(
         cfg.state_dir.clone(),
@@ -3597,9 +3634,12 @@ fn execute_rollback(
     }
 
     if !recovery_mode {
-        if let Err((code, msg)) =
-            check_layout_ok(&cfg.root_dir, &cfg.data_dir, &cfg.state_dir, &cfg.service_name)
-        {
+        if let Err((code, msg)) = check_layout_ok(
+            &cfg.root_dir,
+            &cfg.data_dir,
+            &cfg.state_dir,
+            &cfg.service_name,
+        ) {
             tracker.finish(
                 UpdateOperationState::FailedPreflight,
                 EXIT_PRE_SWAP_FAILED,
@@ -3677,11 +3717,14 @@ fn execute_rollback(
     let target_version = strip_v(&target_tag).to_string();
     tracker.set_target(&target_tag, &target_version);
 
-    let target_schema = target_manifest.as_ref().map(|m| m.db_schema_version).or_else(|| {
-        smoke_test_build_info(&target_bin, uid, gid)
-            .ok()
-            .map(|info| info.db_schema_version)
-    });
+    let target_schema = target_manifest
+        .as_ref()
+        .map(|m| m.db_schema_version)
+        .or_else(|| {
+            smoke_test_build_info(&target_bin, uid, gid)
+                .ok()
+                .map(|info| info.db_schema_version)
+        });
 
     let matching_snapshot = find_rollback_snapshot(
         cfg,
@@ -4176,10 +4219,17 @@ fn validate_snapshot_file(
     let sym_meta = fs::symlink_metadata(snapshot_path)
         .with_context(|| format!("Failed to stat snapshot {}", snapshot_path.display()))?;
     if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
-        bail!("Snapshot {} must be a regular file", snapshot_path.display());
+        bail!(
+            "Snapshot {} must be a regular file",
+            snapshot_path.display()
+        );
     }
-    let canonical_snap = fs::canonicalize(snapshot_path)
-        .with_context(|| format!("Failed to canonicalize snapshot {}", snapshot_path.display()))?;
+    let canonical_snap = fs::canonicalize(snapshot_path).with_context(|| {
+        format!(
+            "Failed to canonicalize snapshot {}",
+            snapshot_path.display()
+        )
+    })?;
 
     let allowed_snapshots = fs::canonicalize(data_dir.join("updater").join("snapshots")).ok();
     let allowed_backups = fs::canonicalize(data_dir.join("backups")).ok();
@@ -4204,8 +4254,8 @@ fn validate_snapshot_file(
                     bail!("Snapshot meta.json must be a regular file");
                 }
                 let raw = read_bounded_regular_file(&meta_path, 16 * 1024)?;
-                let meta: SnapshotMeta = serde_json::from_slice(&raw)
-                    .context("Failed to parse snapshot meta.json")?;
+                let meta: SnapshotMeta =
+                    serde_json::from_slice(&raw).context("Failed to parse snapshot meta.json")?;
                 if !is_valid_sha256_hex(&meta.sha256) {
                     bail!("Snapshot meta.json contains invalid sha256");
                 }
@@ -4429,12 +4479,7 @@ fn snapshot_created_at_rfc3339(canonical_snap: &Path) -> Result<String> {
     Ok(DateTime::<Utc>::from(modified).to_rfc3339_opts(SecondsFormat::Millis, true))
 }
 
-fn prune_oldest_entries(
-    dir: &Path,
-    keep: usize,
-    dirs_only: bool,
-    protected_name: Option<&str>,
-) {
+fn prune_oldest_entries(dir: &Path, keep: usize, dirs_only: bool, protected_name: Option<&str>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -4479,10 +4524,13 @@ fn prune_old_receipts(state_dir: &Path, keep: usize) {
     }
 }
 
-fn helper_db_schema(self_exe: &Path, uid: u32, gid: u32, data_dir: &Path) -> Result<DbSchemaReport> {
-    let data_str = data_dir
-        .to_str()
-        .context("data_dir must be valid UTF-8")?;
+fn helper_db_schema(
+    self_exe: &Path,
+    uid: u32,
+    gid: u32,
+    data_dir: &Path,
+) -> Result<DbSchemaReport> {
+    let data_str = data_dir.to_str().context("data_dir must be valid UTF-8")?;
     let out = run_as_service_user(
         self_exe,
         uid,
@@ -4503,9 +4551,7 @@ fn helper_snapshot_db(
     data_dir: &Path,
     op_id: &str,
 ) -> Result<SnapshotMeta> {
-    let data_str = data_dir
-        .to_str()
-        .context("data_dir must be valid UTF-8")?;
+    let data_str = data_dir.to_str().context("data_dir must be valid UTF-8")?;
     let out = run_as_service_user(
         self_exe,
         uid,
@@ -4535,9 +4581,7 @@ fn helper_restore_db(
     op_id: &str,
     snapshot_path: &Path,
 ) -> Result<()> {
-    let data_str = data_dir
-        .to_str()
-        .context("data_dir must be valid UTF-8")?;
+    let data_str = data_dir.to_str().context("data_dir must be valid UTF-8")?;
     let snap_str = snapshot_path
         .to_str()
         .context("snapshot path must be valid UTF-8")?;
@@ -4588,8 +4632,7 @@ fn helper_check_snapshot(
         args.push("--max-schema");
         args.push(s);
     }
-    let out =
-        run_as_service_user(self_exe, uid, gid, &args, HELPER_SNAPSHOT_TIMEOUT_SECS).ok()?;
+    let out = run_as_service_user(self_exe, uid, gid, &args, HELPER_SNAPSHOT_TIMEOUT_SECS).ok()?;
     if !out.success() {
         return None;
     }
@@ -4639,7 +4682,10 @@ fn resolve_compatible_restore_source(
         {
             continue;
         }
-        if op.snapshot_schema_version.is_some_and(|v| v > target_schema) {
+        if op
+            .snapshot_schema_version
+            .is_some_and(|v| v > target_schema)
+        {
             continue;
         }
         if let Some(ref path_str) = op.snapshot_path {
@@ -5276,8 +5322,7 @@ fn best_effort_discard_unclaimed_request(
         detect_current_slot(fallback_root_dir),
         None,
     );
-    let preserve_journal =
-        is_recovery_required(read_recovery_journal(fallback_state_dir).as_ref());
+    let preserve_journal = is_recovery_required(read_recovery_journal(fallback_state_dir).as_ref());
     tracker.finish(
         UpdateOperationState::Rejected,
         EXIT_CONFIG_ERROR,
@@ -5708,9 +5753,7 @@ fn extract_slot_tag_under_releases(root_dir: &Path, candidate_dir: &Path) -> Opt
         let canon_cand = fs::canonicalize(candidate_dir).ok()?;
         let suffix = canon_cand.strip_prefix(&canon_root).ok()?;
         if suffix.components().count() == 2 {
-            return candidate_dir
-                .strip_prefix(&canon_root)
-                .ok();
+            return candidate_dir.strip_prefix(&canon_root).ok();
         }
         None
     });
@@ -5933,9 +5976,8 @@ fn copy_regular_file_mode(src: &Path, dst: &Path, mode: u32) -> Result<()> {
     drop(writer);
     if let Err(err) = res {
         let _ = fs::remove_file(dst);
-        return Err(err).with_context(|| {
-            format!("Failed to copy {} to {}", src.display(), dst.display())
-        });
+        return Err(err)
+            .with_context(|| format!("Failed to copy {} to {}", src.display(), dst.display()));
     }
     Ok(())
 }
@@ -5949,10 +5991,7 @@ fn copy_dir_recursive_no_symlinks(src: &Path, dst: &Path) -> Result<()> {
         let entry = entry_res?;
         let ft = entry.file_type()?;
         if ft.is_symlink() {
-            bail!(
-                "Refusing to copy symlink entry {}",
-                entry.path().display()
-            );
+            bail!("Refusing to copy symlink entry {}", entry.path().display());
         }
         let target = dst.join(entry.file_name());
         if ft.is_dir() {

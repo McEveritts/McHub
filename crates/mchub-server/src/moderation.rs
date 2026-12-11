@@ -235,77 +235,17 @@ pub async fn resolve_report(
     let action = req.action;
     let report_id_owned = report_id.trim().to_string();
 
-    let (batch, resolved_count, open_count, deleted_msg) =
-        tokio::task::spawn_blocking(move || -> ApiResult<_> {
-            let batch = db
-                .get_open_report_batch_by_report_id(&report_id_owned)?
-                .ok_or_else(|| ApiError::NotFound("Report not found.".into()))?;
-
-            if action == ReportResolveAction::MuteAuthor {
-                if batch.author.id == actor.id || batch.author.is_admin {
-                    return Err(ApiError::BadRequest("Cannot timeout an admin user.".into()));
-                }
-                let hours = applied_mute_hours.unwrap_or(DEFAULT_REPORT_MUTE_HOURS);
-                let muted_until = (Utc::now() + Duration::hours(hours))
-                    .to_rfc3339_opts(SecondsFormat::Millis, true);
-                db.upsert_user_mute(
-                    &batch.author.id,
-                    &muted_until,
-                    Some("Timed out following a message report"),
-                    &actor.id,
-                )?;
-            }
-
-            let deleted_msg = if action == ReportResolveAction::DeleteMessage {
-                if let Some(existing) = db.get_message(&batch.message_id)? {
-                    if db.delete_message(&existing.id)? {
-                        Some((existing.id, existing.channel_slug, existing.parent_id))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-
-            let resolved_count =
-                db.resolve_open_reports_for_message(&batch.message_id, action, &actor.id)?;
-            let open_count = db.count_open_report_targets()?;
-
-            let action_desc = match action {
-                ReportResolveAction::Dismiss => "dismissed".to_string(),
-                ReportResolveAction::DeleteMessage => "deleted message".to_string(),
-                ReportResolveAction::MuteAuthor => format!(
-                    "timed out author for {}h",
-                    applied_mute_hours.unwrap_or(DEFAULT_REPORT_MUTE_HOURS)
-                ),
-            };
-            let summary = format!(
-                "Resolved {} report(s) on message by {} in #{} ({action_desc})",
-                resolved_count.max(batch.open_report_count),
-                batch.author.display_name,
-                batch.channel_slug
-            );
-            let _ = db.record_audit(
-                Some(&actor),
-                "report_resolved",
-                "chat_message",
-                &batch.message_id,
-                &summary,
-                Some(&json!({
-                    "report_id": report_id_owned,
-                    "action": action.as_str(),
-                    "resolved_count": resolved_count,
-                    "mute_hours": applied_mute_hours,
-                })),
-            );
-
-            Ok((batch, resolved_count, open_count, deleted_msg))
-        })
-        .await
-        .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
+    let outcome = tokio::task::spawn_blocking(move || {
+        db.resolve_report_atomic(&report_id_owned, action, applied_mute_hours, &actor)
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
+    let crate::db::ResolvedReportOutcome {
+        batch,
+        resolved_count,
+        open_count,
+        deleted_msg,
+    } = outcome;
 
     if let Some((id, channel_slug, parent_id)) = deleted_msg {
         state.chat.broadcast(WsServerEvent::MessageDeleted {
@@ -464,11 +404,7 @@ pub async fn create_ban(
     }
     state.chat.disconnect_user_sessions(&ban.user.id);
 
-    for row in removed_sessions {
-        if let Ok(jf_token) = state.crypto.decrypt_str(&row.jf_token_enc) {
-            crate::jellyfin::notify_logout(&state, &jf_token, &row.jf_device_id).await;
-        }
-    }
+    crate::jellyfin::notify_logout_sessions(&state, removed_sessions).await;
 
     Ok(no_store_json(StatusCode::OK, ban))
 }
@@ -530,48 +466,24 @@ pub async fn purge_user_messages(
     let db = state.db.clone();
     let actor = auth.session.user.clone();
 
-    let (resolved_user_id, deleted_events) =
-        tokio::task::spawn_blocking(move || -> ApiResult<_> {
-            let target_user = db
-                .get_user(&target_id)?
-                .ok_or_else(|| ApiError::NotFound("User not found.".into()))?;
-            let messages = db.list_user_messages_for_purge(&target_user.id)?;
-            let mut deleted_events = Vec::with_capacity(messages.len());
-            for (msg_id, channel_slug, parent_id) in messages {
-                if db.delete_message(&msg_id)? {
-                    deleted_events.push((msg_id, channel_slug, parent_id));
-                }
-            }
-            let deleted_count = deleted_events.len();
-            let _ = db.record_audit(
-                Some(&actor),
-                "user_messages_purged",
-                "user",
-                &target_user.id,
-                &format!(
-                    "Purged {} chat message(s) by {} (@{})",
-                    deleted_count, target_user.display_name, target_user.username
-                ),
-                Some(&json!({ "deleted_count": deleted_count })),
-            );
-            Ok((target_user.id, deleted_events))
-        })
-        .await
-        .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
+    let outcome =
+        tokio::task::spawn_blocking(move || db.purge_user_messages_atomic(&target_id, &actor))
+            .await
+            .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
 
-    let deleted_count = deleted_events.len();
-    for (id, channel_slug, parent_id) in deleted_events {
-        state.chat.broadcast(WsServerEvent::MessageDeleted {
-            id,
-            channel_slug,
-            parent_id,
+    const PURGE_WS_CHUNK_SIZE: usize = 500;
+    let deleted_count = outcome.messages.len();
+    for chunk in outcome.messages.chunks(PURGE_WS_CHUNK_SIZE) {
+        state.chat.broadcast(WsServerEvent::MessagesPurged {
+            user_id: outcome.user_id.clone(),
+            messages: chunk.to_vec(),
         });
     }
 
     Ok(no_store_json(
         StatusCode::OK,
         PurgeUserMessagesResponse {
-            user_id: resolved_user_id,
+            user_id: outcome.user_id,
             deleted_count,
         },
     ))

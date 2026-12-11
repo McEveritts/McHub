@@ -11,10 +11,9 @@ use axum::{
 };
 use chrono::{Duration as ChronoDuration, SecondsFormat, Utc};
 use mchub_models::{
-    ApplyUpdateRequest, LoginRequest, PublicConfig, RollbackUpdateRequest,
-    SetUpdateChannelRequest, UpdateChannel, UpdateMode, UpdateOperationAccepted,
-    UpdateOperationAction, UpdateOperationState, UpdateOperationSummary, UpdateSchemaChange,
-    UpdateStatusResponse,
+    ApplyUpdateRequest, LoginRequest, PublicConfig, RollbackUpdateRequest, SetUpdateChannelRequest,
+    UpdateChannel, UpdateMode, UpdateOperationAccepted, UpdateOperationAction,
+    UpdateOperationState, UpdateOperationSummary, UpdateSchemaChange, UpdateStatusResponse,
 };
 use mchub_server::{
     backup::{list_backups, rotate_pre_migration_backups, run_backup},
@@ -85,9 +84,8 @@ async fn spawn_mock_upstream() -> MockUpstream {
     })
     .to_string();
     let stable_manifest_sha = hex::encode(Sha256::digest(stable_manifest.as_bytes()));
-    let stable_sums = format!(
-        "{fake_sha}  {stable_asset}\n{stable_manifest_sha}  release-manifest.json\n"
-    );
+    let stable_sums =
+        format!("{fake_sha}  {stable_asset}\n{stable_manifest_sha}  release-manifest.json\n");
 
     let nightly_manifest = serde_json::json!({
         "manifest": 1,
@@ -111,9 +109,8 @@ async fn spawn_mock_upstream() -> MockUpstream {
     })
     .to_string();
     let nightly_manifest_sha = hex::encode(Sha256::digest(nightly_manifest.as_bytes()));
-    let nightly_sums = format!(
-        "{fake_sha}  {nightly_asset}\n{nightly_manifest_sha}  release-manifest.json\n"
-    );
+    let nightly_sums =
+        format!("{fake_sha}  {nightly_asset}\n{nightly_manifest_sha}  release-manifest.json\n");
 
     let gh_hits = Arc::new(AtomicUsize::new(0));
     let stable_rel = serde_json::json!({
@@ -204,7 +201,10 @@ async fn spawn_mock_upstream() -> MockUpstream {
                 }
             }),
         )
-        .route("/Sessions/Logout", post(|| async { StatusCode::NO_CONTENT }))
+        .route(
+            "/Sessions/Logout",
+            post(|| async { StatusCode::NO_CONTENT }),
+        )
         .route(
             "/Users/Me",
             get(|| async {
@@ -337,7 +337,9 @@ fn seed_admin_cookie(state: &AppState) -> String {
     let exp = (Utc::now() + ChronoDuration::hours(24)).to_rfc3339_opts(SecondsFormat::Millis, true);
     state
         .db
-        .create_session(&hash, "admin-1", &enc, "dev-1", None, None, None, None, &exp, None, None)
+        .create_session(
+            &hash, "admin-1", &enc, "dev-1", None, None, None, None, &exp, None, None,
+        )
         .expect("create session");
     format!("mchub_session={raw}")
 }
@@ -461,7 +463,9 @@ async fn container_mode_checks_channels_and_sanitizes_urls() {
     let rel = checked.available.expect("stable available");
     assert_eq!(rel.tag, "v9.0.0");
     assert!(!rel.html_url.contains("evil.example.com"));
-    assert!(rel.html_url.ends_with("/McEveritts/McHub/releases/tag/v9.0.0"));
+    assert!(rel
+        .html_url
+        .ends_with("/McEveritts/McHub/releases/tag/v9.0.0"));
     assert_eq!(rel.schema_change, UpdateSchemaChange::Upgrade);
     assert_eq!(
         rel.pull_command.as_deref(),
@@ -579,7 +583,10 @@ async fn systemd_mode_queues_exclusive_request_and_reconciles_receipts() {
     assert!(status.layout_ok);
     assert!(status.capabilities.can_apply);
     assert!(status.capabilities.can_rollback);
-    assert_eq!(status.previous.as_ref().map(|p| p.tag.as_str()), Some(prev_tag));
+    assert_eq!(
+        status.previous.as_ref().map(|p| p.tag.as_str()),
+        Some(prev_tag)
+    );
     assert!(srv.root_dir.join("current").read_link().is_ok());
 
     // CAS mismatch returns 409.
@@ -636,7 +643,10 @@ async fn systemd_mode_queues_exclusive_request_and_reconciles_receipts() {
 
     // Pending operation is readable by ID; invalid traversal ID returns 400.
     let op_resp = client
-        .get(srv.url(&format!("/api/hub/admin/updates/operations/{}", accepted.operation_id)))
+        .get(srv.url(&format!(
+            "/api/hub/admin/updates/operations/{}",
+            accepted.operation_id
+        )))
         .header(header::COOKIE, &cookie)
         .send()
         .await
@@ -672,7 +682,9 @@ async fn systemd_mode_queues_exclusive_request_and_reconciles_receipts() {
     std::fs::create_dir_all(srv.state_dir.join("receipts")).expect("receipts dir");
     std::fs::create_dir_all(srv.state_dir.join("logs")).expect("logs dir");
     atomic_write_file(
-        &srv.state_dir.join("receipts").join(format!("{term_id}.json")),
+        &srv.state_dir
+            .join("receipts")
+            .join(format!("{term_id}.json")),
         &serde_json::to_vec(&receipt).expect("receipt json"),
         0o640,
     )
@@ -774,9 +786,7 @@ async fn orphaned_swapping_journal_sets_recovery_required_and_allows_rollback() 
             has_log: false,
         };
         atomic_write_file(
-            &state_dir
-                .join("receipts")
-                .join(format!("{orphan_id}.json")),
+            &state_dir.join("receipts").join(format!("{orphan_id}.json")),
             &serde_json::to_vec(&orphan_receipt).expect("receipt json"),
             0o640,
         )
@@ -859,7 +869,10 @@ fn schema_meta_allows_additive_and_rejects_breaking_or_stale_downgrade() {
         .expect("bump additive");
     }
     let reopened = Db::open(&db_path).expect("additive newer schema opens");
-    assert_eq!(reopened.schema_version().expect("ver preserved"), LATEST_SCHEMA_VERSION + 1);
+    assert_eq!(
+        reopened.schema_version().expect("ver preserved"),
+        LATEST_SCHEMA_VERSION + 1
+    );
     drop(reopened);
 
     // Breaking min_reader_version > LATEST_SCHEMA_VERSION fails closed.
@@ -900,7 +913,9 @@ fn pre_migration_backups_are_listed_and_rotated_independently() {
     let dir = state.config.backup_dir();
     for i in 0..4 {
         std::fs::write(
-            dir.join(format!("pre-migration-v9-to-v10-20261211-00000{i}-abc123.sqlite")),
+            dir.join(format!(
+                "pre-migration-v9-to-v10-20261211-00000{i}-abc123.sqlite"
+            )),
             b"stub",
         )
         .expect("write stub");
@@ -1086,8 +1101,7 @@ async fn step_up_password_gates_apply_and_never_persists_secret() {
 #[test]
 fn workspace_state_serde_json_distinguishes_absent_null_and_value() {
     let absent: mchub_models::UpdateWorkspaceStateRequest =
-        serde_json::from_str(r#"{"device_id":"d1","device_label":"Desk"}"#)
-            .expect("parse absent");
+        serde_json::from_str(r#"{"device_id":"d1","device_label":"Desk"}"#).expect("parse absent");
     assert_eq!(absent.discuss_thread_id, None);
     assert_eq!(absent.issues_detail_id, None);
 

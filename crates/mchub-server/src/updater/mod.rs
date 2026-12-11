@@ -3,7 +3,9 @@ pub mod github;
 pub mod manager;
 pub mod version;
 
-use std::collections::HashMap;
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::net::SocketAddr;
@@ -17,15 +19,17 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, SecondsFormat, Timelike, Utc};
 use mchub_models::{
     ApplyUpdateRequest, RollbackUpdateRequest, SetUpdateChannelRequest, UpdateCapabilities,
     UpdateChannel, UpdateCheckSummary, UpdateDisabledReason, UpdateMode, UpdateOperationAccepted,
     UpdateOperationAction, UpdateOperationState, UpdateOperationSummary, UpdateReleaseInfo,
     UpdateSchemaChange, UpdateSkippedRelease, UpdateStatusResponse,
 };
+use serde::Deserialize;
+use subtle::ConstantTimeEq;
 use tokio::sync::{watch, Mutex, RwLock};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::auth::{self, AuthUser, OptionalConnectInfo};
 use crate::config::Config;
@@ -52,10 +56,126 @@ const SUCCESS_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 const ERROR_CACHE_TTL: Duration = Duration::from_secs(60);
 const MANUAL_CHECK_MIN_INTERVAL: Duration = Duration::from_secs(60);
 const RECENT_RECEIPTS_LIMIT: usize = 10;
+const WEBHOOK_CHECK_MIN_INTERVAL: Duration = Duration::from_secs(60);
+const MAX_SEEN_WEBHOOK_DELIVERIES: usize = 256;
 const ORPHAN_CUTOVER_ERROR: &str =
     "Previous update manager exited unexpectedly during cutover. Run rollback to recover.";
 const ORPHAN_PRE_SWAP_ERROR: &str =
     "Previous update manager exited unexpectedly before switching release slots.";
+
+/// Daily half-open UTC maintenance window `[start_minute, end_minute)` in minutes since
+/// UTC midnight (`0..1440`). Supports overnight wrap-around when `start_minute > end_minute`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UtcMaintenanceWindow {
+    pub start_minute: u16,
+    pub end_minute: u16,
+}
+
+impl UtcMaintenanceWindow {
+    /// Returns `true` if the UTC time `(hour, minute)` falls inside `[start_minute, end_minute)`
+    /// modulo 1440 minutes.
+    pub fn contains_utc_time(&self, hour: u32, minute: u32) -> bool {
+        if hour >= 24 || minute >= 60 {
+            return false;
+        }
+        let now = (hour * 60 + minute) as u16;
+        if self.start_minute < self.end_minute {
+            now >= self.start_minute && now < self.end_minute
+        } else if self.start_minute > self.end_minute {
+            now >= self.start_minute || now < self.end_minute
+        } else {
+            false
+        }
+    }
+}
+
+impl fmt::Display for UtcMaintenanceWindow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{:02}:{:02}-{:02}:{:02}",
+            self.start_minute / 60,
+            self.start_minute % 60,
+            self.end_minute / 60,
+            self.end_minute % 60
+        )
+    }
+}
+
+fn parse_utc_hhmm(raw: &str) -> Result<u16, String> {
+    let bytes = raw.as_bytes();
+    if bytes.len() != 5 || bytes[2] != b':' {
+        return Err("expected strict HH:MM-HH:MM UTC maintenance window".to_string());
+    }
+    if !bytes[0].is_ascii_digit()
+        || !bytes[1].is_ascii_digit()
+        || !bytes[3].is_ascii_digit()
+        || !bytes[4].is_ascii_digit()
+    {
+        return Err("hours and minutes must use two ASCII digits (HH:MM-HH:MM)".to_string());
+    }
+    let hour = u16::from(bytes[0] - b'0') * 10 + u16::from(bytes[1] - b'0');
+    let minute = u16::from(bytes[3] - b'0') * 10 + u16::from(bytes[4] - b'0');
+    if hour > 23 || minute > 59 {
+        return Err("hour must be 00..=23 and minute must be 00..=59".to_string());
+    }
+    Ok(hour * 60 + minute)
+}
+
+/// Parses a strict `"HH:MM-HH:MM"` UTC maintenance window (trimmed; 2 ASCII digits per field).
+/// Overnight wrap-around windows (e.g. `"23:00-02:00"`) are allowed; equal endpoints are rejected.
+pub fn parse_utc_maintenance_window(raw: &str) -> Result<UtcMaintenanceWindow, String> {
+    let trimmed = raw.trim();
+    let Some((start_raw, end_raw)) = trimmed.split_once('-') else {
+        return Err("expected strict HH:MM-HH:MM UTC maintenance window".to_string());
+    };
+    let start_minute = parse_utc_hhmm(start_raw)?;
+    let end_minute = parse_utc_hhmm(end_raw)?;
+    if start_minute == end_minute {
+        return Err("start and end times must differ".to_string());
+    }
+    Ok(UtcMaintenanceWindow {
+        start_minute,
+        end_minute,
+    })
+}
+
+/// Computes how long the background updater loop should sleep when a daily UTC maintenance
+/// window is configured, waking shortly after the next window start (with jitter strictly
+/// shorter than the window duration) whenever that arrives sooner than the regular interval.
+pub fn duration_until_window_wake(
+    window: UtcMaintenanceWindow,
+    now: DateTime<Utc>,
+    max_interval_secs: u64,
+    jitter_seed: u64,
+) -> Duration {
+    const DAY_SECS: u64 = 24 * 60 * 60;
+    let start_sec = u64::from(window.start_minute) * 60;
+    let end_sec = u64::from(window.end_minute) * 60;
+    let window_secs = if end_sec > start_sec {
+        end_sec - start_sec
+    } else {
+        DAY_SECS - start_sec + end_sec
+    };
+    let now_sec = u64::from(now.hour()) * 3600
+        + u64::from(now.minute()) * 60
+        + u64::from(now.second()).min(59);
+    let until_next_start = if now_sec < start_sec {
+        start_sec - now_sec
+    } else {
+        DAY_SECS - now_sec + start_sec
+    };
+    let max_window_jitter = (window_secs / 4).min(300);
+    let window_jitter = if max_window_jitter == 0 {
+        0
+    } else {
+        jitter_seed % max_window_jitter
+    };
+    let step_jitter = jitter_seed % 300;
+    let base_sleep = max_interval_secs.saturating_add(step_jitter);
+    let target_wake = until_next_start.saturating_add(window_jitter);
+    Duration::from_secs(base_sleep.min(target_wake).max(1))
+}
 
 #[derive(Clone, Debug)]
 struct CachedManifest {
@@ -81,6 +201,10 @@ struct UpdaterCache {
     manifests: HashMap<String, CachedManifest>,
     global_rate_limit_until: Option<DateTime<Utc>>,
     last_manual_check: Option<Instant>,
+    last_webhook_check: HashMap<UpdateChannel, Instant>,
+    webhook_refresh_in_flight: HashSet<UpdateChannel>,
+    seen_webhook_deliveries: HashSet<String>,
+    seen_webhook_delivery_order: VecDeque<String>,
 }
 
 pub struct UpdaterService {
@@ -456,7 +580,11 @@ impl UpdaterService {
         };
 
         let last_check = UpdateCheckSummary {
-            checked_at: Some(entry.checked_at.to_rfc3339_opts(SecondsFormat::Millis, true)),
+            checked_at: Some(
+                entry
+                    .checked_at
+                    .to_rfc3339_opts(SecondsFormat::Millis, true),
+            ),
             ok: entry.ok,
             error: entry.error.clone(),
             rate_limited_until: entry
@@ -483,16 +611,14 @@ impl UpdaterService {
             let tag = selected.release.tag_name.clone();
             let hydrated = cached_manifests.get(&tag);
             let manifest = hydrated.and_then(|h| h.manifest.as_ref());
-            let asset_sha256 = hydrated
-                .and_then(|h| h.asset_sha256.clone())
-                .or_else(|| {
-                    manifest.and_then(|m| {
-                        m.artifacts
-                            .iter()
-                            .find(|a| a.name == selected.asset_name)
-                            .map(|a| a.sha256.clone())
-                    })
-                });
+            let asset_sha256 = hydrated.and_then(|h| h.asset_sha256.clone()).or_else(|| {
+                manifest.and_then(|m| {
+                    m.artifacts
+                        .iter()
+                        .find(|a| a.name == selected.asset_name)
+                        .map(|a| a.sha256.clone())
+                })
+            });
             let (is_upgrade, is_downgrade) = match &current_parsed {
                 Some(cur) => (selected.version > *cur, selected.version < *cur),
                 None => (selected.version.to_string() != current.version, false),
@@ -503,12 +629,12 @@ impl UpdaterService {
             let cand_schema = manifest.map(|m| m.db_schema_version);
             let schema_change =
                 classify_schema_change(live_schema, live_min_reader, cand_schema, is_downgrade);
-            let requires_schema_restore = matches!(
-                schema_change,
-                UpdateSchemaChange::IncompatibleDowngrade
-            ) || (is_downgrade && schema_change == UpdateSchemaChange::Unknown);
+            let requires_schema_restore =
+                matches!(schema_change, UpdateSchemaChange::IncompatibleDowngrade)
+                    || (is_downgrade && schema_change == UpdateSchemaChange::Unknown);
 
-            let protocol_ok = manifest.is_some_and(|m| m.updater_protocol >= UPDATER_PROTOCOL_VERSION);
+            let protocol_ok =
+                manifest.is_some_and(|m| m.updater_protocol >= UPDATER_PROTOCOL_VERSION);
             if mode == UpdateMode::Systemd && is_upgrade && manifest.is_some() && !protocol_ok {
                 skipped.push(UpdateSkippedRelease {
                     tag: tag.clone(),
@@ -634,17 +760,15 @@ async fn hydrate_candidate_metadata(
                 serde_json::from_str::<ReleaseManifest>(&raw_manifest)
                     .ok()
                     .filter(|m| {
-                        asset_sha256
-                            .as_deref()
-                            .is_none_or(|sha| {
-                                m.validate_for(
-                                    tag,
-                                    env!("MCHUB_EFFECTIVE_TARGET_ARCH"),
-                                    asset_name,
-                                    sha,
-                                )
-                                .is_ok()
-                            })
+                        asset_sha256.as_deref().is_none_or(|sha| {
+                            m.validate_for(
+                                tag,
+                                env!("MCHUB_EFFECTIVE_TARGET_ARCH"),
+                                asset_name,
+                                sha,
+                            )
+                            .is_ok()
+                        })
                     })
             } else {
                 warn!(tag = %tag, "Skipping release-manifest.json whose SHA-256 did not match sha256sums.txt");
@@ -729,8 +853,9 @@ fn compute_capabilities(
             UpdateCapabilities::default(),
             Some(UpdateDisabledReason {
                 code: "demo_mode".to_string(),
-                message: "Updater checks, channel changes, and host upgrades are disabled in demo mode."
-                    .to_string(),
+                message:
+                    "Updater checks, channel changes, and host upgrades are disabled in demo mode."
+                        .to_string(),
             }),
         ),
         UpdateMode::Off => (
@@ -894,8 +1019,7 @@ pub async fn reconcile_receipts_on_startup(state: Arc<AppState>) {
                 "to_version": op.to_version,
                 "exit_code": op.exit_code,
             });
-            if let Err(err) =
-                db.record_audit(None, action, "update", &op.id, &summary, Some(&meta))
+            if let Err(err) = db.record_audit(None, action, "update", &op.id, &summary, Some(&meta))
             {
                 warn!(error = %err, op_id = %op.id, "Failed to reconcile updater audit entry");
                 continue;
@@ -954,17 +1078,349 @@ pub async fn run_background_checker(state: Arc<AppState>, mut shutdown_rx: watch
         let channel = tokio::task::spawn_blocking(move || read_saved_channel(&db, &cfg))
             .await
             .unwrap_or(UpdateChannel::Stable);
+        let in_auto_window = state.config.update_auto_window.is_some_and(|window| {
+            let now = Utc::now();
+            window.contains_utc_time(now.hour(), now.minute())
+        });
         tokio::select! {
             _ = state
                 .updater
-                .refresh_channel_cache(&state.config, channel, false, false) => {}
+                .refresh_channel_cache(&state.config, channel, in_auto_window, false) => {}
             _ = shutdown_rx.changed() => break,
         }
 
-        let step_jitter = uuid::Uuid::new_v4().as_bytes()[0] as u64 % 300;
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        if let Some(window) = state.config.update_auto_window {
+            let now = Utc::now();
+            if window.contains_utc_time(now.hour(), now.minute()) {
+                maybe_queue_scheduled_upgrade(&state, channel).await;
+            }
+        }
+
+        let jitter_bytes = *uuid::Uuid::new_v4().as_bytes();
+        let jitter_seed = u64::from_le_bytes([
+            jitter_bytes[0],
+            jitter_bytes[1],
+            jitter_bytes[2],
+            jitter_bytes[3],
+            jitter_bytes[4],
+            jitter_bytes[5],
+            jitter_bytes[6],
+            jitter_bytes[7],
+        ]);
+        let sleep_dur = match state.config.update_auto_window {
+            Some(window) => {
+                duration_until_window_wake(window, Utc::now(), interval_secs, jitter_seed)
+            }
+            None => Duration::from_secs(interval_secs + (jitter_seed % 300)),
+        };
         tokio::select! {
-            _ = tokio::time::sleep(Duration::from_secs(interval_secs + step_jitter)) => {}
+            _ = tokio::time::sleep(sleep_dur) => {}
             _ = shutdown_rx.changed() => break,
+        }
+    }
+}
+
+async fn maybe_queue_scheduled_upgrade(state: &AppState, channel: UpdateChannel) {
+    let Some(window) = state.config.update_auto_window else {
+        return;
+    };
+    if detect_update_mode(&state.config) != UpdateMode::Systemd {
+        return;
+    }
+    let Ok(_action_guard) = state.updater.action_lock.try_lock() else {
+        debug!(
+            channel = channel.as_str(),
+            "Skipping scheduled auto-apply because another update action is holding the lock"
+        );
+        return;
+    };
+
+    let current = current_build_info(None);
+    let Some(current_parsed) = parse_version_lenient(&current.version) else {
+        warn!(
+            version = %current.version,
+            "Skipping scheduled auto-apply because current build version could not be parsed"
+        );
+        return;
+    };
+
+    let (selected, manifest) = {
+        let cache = state.updater.cache.read().await;
+        let Some(entry) = cache.channels.get(&channel).filter(|e| e.ok) else {
+            return;
+        };
+        let selection = select_release_for_channel(
+            &entry.releases,
+            channel,
+            &current.arch,
+            &state.config.update_allowed_authors,
+        );
+        let Some(selected) = selection.candidate else {
+            return;
+        };
+        let manifest = cache
+            .manifests
+            .get(&selected.release.tag_name)
+            .and_then(|cached| cached.manifest.clone());
+        (selected, manifest)
+    };
+
+    if channel == UpdateChannel::Stable && selected.channel != UpdateChannel::Stable {
+        debug!(
+            expected_channel = channel.as_str(),
+            candidate_channel = selected.channel.as_str(),
+            tag = %selected.release.tag_name,
+            "Skipping scheduled auto-apply due to channel mismatch"
+        );
+        return;
+    }
+    if selected.version.cmp(&current_parsed) != Ordering::Greater {
+        return;
+    }
+
+    let target_tag = selected.release.tag_name;
+    let selected_channel = selected.channel;
+    let Some(manifest) = manifest.filter(|m| m.tag == target_tag && m.channel == selected_channel)
+    else {
+        debug!(
+            channel = channel.as_str(),
+            tag = %target_tag,
+            "Skipping scheduled auto-apply because verified release manifest is unavailable"
+        );
+        return;
+    };
+    if manifest.updater_protocol < UPDATER_PROTOCOL_VERSION {
+        info!(
+            channel = channel.as_str(),
+            tag = %target_tag,
+            updater_protocol = manifest.updater_protocol,
+            required_protocol = UPDATER_PROTOCOL_VERSION,
+            "Skipping scheduled auto-apply due to unsupported updater_protocol"
+        );
+        return;
+    }
+
+    let cfg = state.config.clone();
+    let db = state.db.clone();
+    let from_version = current.version;
+    let tag_for_task = target_tag.clone();
+    let candidate_schema = manifest.db_schema_version;
+    let candidate_min_reader = manifest.db_min_reader_version;
+
+    let result = tokio::task::spawn_blocking(move || -> ApiResult<Option<String>> {
+        if read_saved_channel(&db, &cfg) != channel {
+            debug!(
+                channel = channel.as_str(),
+                tag = %tag_for_task,
+                "Skipping scheduled auto-apply because saved update channel changed"
+            );
+            return Ok(None);
+        }
+
+        let live_schema = db.schema_version()?;
+        let live_min_reader = db.schema_min_reader_version().unwrap_or(live_schema);
+        let effective_reader_floor = live_schema.min(crate::db::LATEST_SCHEMA_VERSION);
+        let schema_change =
+            classify_schema_change(live_schema, live_min_reader, Some(candidate_schema), false);
+        let schema_allowed = match schema_change {
+            UpdateSchemaChange::None => true,
+            UpdateSchemaChange::Upgrade => candidate_min_reader <= effective_reader_floor,
+            UpdateSchemaChange::CompatibleDowngrade
+            | UpdateSchemaChange::IncompatibleDowngrade
+            | UpdateSchemaChange::Unknown => false,
+        };
+        if !schema_allowed {
+            info!(
+                channel = channel.as_str(),
+                tag = %tag_for_task,
+                schema_change = schema_change.as_str(),
+                live_schema,
+                candidate_schema,
+                candidate_min_reader,
+                "Skipping scheduled auto-apply due to non-additive or incompatible database schema change"
+            );
+            return Ok(None);
+        }
+
+        if check_layout_ok(
+            &cfg.update_root_dir,
+            &cfg.data_dir,
+            &cfg.update_state_dir,
+            &cfg.update_service_name,
+        )
+        .is_err()
+        {
+            debug!(
+                channel = channel.as_str(),
+                tag = %tag_for_task,
+                "Skipping scheduled auto-apply because systemd release-slot layout check failed"
+            );
+            return Ok(None);
+        }
+
+        let journal = read_recovery_journal(&cfg.update_state_dir);
+        if is_recovery_required(journal.as_ref()) {
+            debug!(
+                channel = channel.as_str(),
+                tag = %tag_for_task,
+                "Skipping scheduled auto-apply because recovery is required"
+            );
+            return Ok(None);
+        }
+        if is_manager_lock_held(&cfg.update_state_dir) {
+            debug!(
+                channel = channel.as_str(),
+                tag = %tag_for_task,
+                "Skipping scheduled auto-apply because update manager lock is held"
+            );
+            return Ok(None);
+        }
+        if read_pending_request_as_operation(&cfg.data_dir).is_some() {
+            debug!(
+                channel = channel.as_str(),
+                tag = %tag_for_task,
+                "Skipping scheduled auto-apply because an update request is already pending"
+            );
+            return Ok(None);
+        }
+        if let Some(failed_receipt) = read_recent_receipts(&cfg.update_state_dir, RECENT_RECEIPTS_LIMIT)
+            .into_iter()
+            .find(|r| {
+                let target_version = tag_for_task.trim_start_matches('v');
+                let failed_apply = r.action == UpdateOperationAction::Apply
+                    && r.to_version
+                        .as_deref()
+                        .map(|v| v.trim_start_matches('v'))
+                        == Some(target_version)
+                    && matches!(
+                        r.state,
+                        UpdateOperationState::RolledBack
+                            | UpdateOperationState::Failed
+                            | UpdateOperationState::FailedPreflight
+                    );
+                // An operator-initiated rollback away from this tag is an explicit rejection of it.
+                let rolled_back_from_target = r.action == UpdateOperationAction::Rollback
+                    && r.state == UpdateOperationState::Succeeded
+                    && r.from_version.trim_start_matches('v') == target_version;
+                failed_apply || rolled_back_from_target
+            })
+        {
+            info!(
+                channel = channel.as_str(),
+                tag = %tag_for_task,
+                prior_operation_id = %failed_receipt.id,
+                prior_state = failed_receipt.state.as_str(),
+                "Skipping scheduled auto-apply because target tag previously failed; waiting for a newer release or manual apply"
+            );
+            let window_str = window.to_string();
+            let summary = format!(
+                "Skipped scheduled auto-apply for {tag_for_task} after prior {} outcome",
+                failed_receipt.state.as_str()
+            );
+            let meta = serde_json::json!({
+                "window": window_str,
+                "channel": channel.as_str(),
+                "target_tag": tag_for_task,
+                "prior_operation_id": failed_receipt.id,
+                "prior_state": failed_receipt.state.as_str(),
+            });
+            let _ = db.record_audit(
+                None,
+                "update_auto_apply_skipped",
+                "update",
+                &failed_receipt.id,
+                &summary,
+                Some(&meta),
+            );
+            return Ok(None);
+        }
+
+        let operation_id = uuid::Uuid::new_v4().to_string();
+        let req_file = UpdateRequestFile {
+            operation_id: operation_id.clone(),
+            action: UpdateOperationAction::Apply,
+            channel: Some(channel),
+            target_tag: Some(tag_for_task.clone()),
+            expected_current_version: from_version.clone(),
+            allow_schema_restore: false,
+            acknowledge_data_loss_since: None,
+            restore_snapshot: false,
+            requested_by: Some("auto-updater".to_string()),
+            requested_at: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+        };
+        let req_bytes = serde_json::to_vec_pretty(&req_file)?;
+        let updater_dir = cfg.updater_dir();
+        match write_request_file_exclusive(&updater_dir, &req_bytes) {
+            Ok(()) => {}
+            Err(ApiError::Conflict(_)) => {
+                debug!(
+                    channel = channel.as_str(),
+                    tag = %tag_for_task,
+                    "Skipping scheduled auto-apply because an update request is already queued"
+                );
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+        }
+
+        let window_str = window.to_string();
+        let summary = format!(
+            "Queued scheduled system update from v{from_version} to {tag_for_task} (UTC window {window_str})"
+        );
+        let meta = serde_json::json!({
+            "window": window_str,
+            "channel": channel.as_str(),
+            "from_version": from_version,
+            "target_tag": tag_for_task,
+            "operation_id": operation_id,
+        });
+        if let Err(err) = db.record_audit(
+            None,
+            "update_auto_apply_queued",
+            "update",
+            &operation_id,
+            &summary,
+            Some(&meta),
+        ) {
+            warn!(
+                error = %err,
+                operation_id = %operation_id,
+                "Failed to record scheduled auto-apply audit entry"
+            );
+        }
+        Ok(Some(operation_id))
+    })
+    .await;
+
+    match result {
+        Ok(Ok(Some(operation_id))) => {
+            info!(
+                operation_id = %operation_id,
+                channel = channel.as_str(),
+                target = %target_tag,
+                window = %window,
+                "Queued scheduled system update request"
+            );
+        }
+        Ok(Ok(None)) => {}
+        Ok(Err(err)) => {
+            warn!(
+                error = %err,
+                channel = channel.as_str(),
+                target = %target_tag,
+                "Failed to queue scheduled system update request"
+            );
+        }
+        Err(err) => {
+            warn!(
+                error = %err,
+                channel = channel.as_str(),
+                target = %target_tag,
+                "Scheduled system update task failed"
+            );
         }
     }
 }
@@ -1212,7 +1668,12 @@ async fn apply_update(
     let lock_held = tokio::task::spawn_blocking(move || is_manager_lock_held(&state_dir))
         .await
         .unwrap_or(false);
-    if status.operation.as_ref().is_some_and(|op| op.state.is_active()) || lock_held {
+    if status
+        .operation
+        .as_ref()
+        .is_some_and(|op| op.state.is_active())
+        || lock_held
+    {
         return Err(ApiError::Conflict(
             "An update operation is already in progress.".into(),
         ));
@@ -1370,7 +1831,12 @@ async fn rollback_update(
     let lock_held = tokio::task::spawn_blocking(move || is_manager_lock_held(&state_dir))
         .await
         .unwrap_or(false);
-    if status.operation.as_ref().is_some_and(|op| op.state.is_active()) || lock_held {
+    if status
+        .operation
+        .as_ref()
+        .is_some_and(|op| op.state.is_active())
+        || lock_held
+    {
         return Err(ApiError::Conflict(
             "An update operation is already in progress.".into(),
         ));
@@ -1570,5 +2036,407 @@ pub fn write_request_file_exclusive(updater_dir: &Path, bytes: &[u8]) -> ApiResu
         Err(err) => Err(ApiError::Internal(format!(
             "Failed to publish update request: {err}"
         ))),
+    }
+}
+
+#[derive(Deserialize)]
+struct GitHubReleaseWebhookPayload {
+    action: Option<String>,
+    repository: Option<GitHubWebhookRepo>,
+    release: Option<GitHubWebhookRelease>,
+}
+
+#[derive(Deserialize)]
+struct GitHubWebhookRepo {
+    full_name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GitHubWebhookRelease {
+    draft: Option<bool>,
+    prerelease: Option<bool>,
+}
+
+/// Verifies a GitHub `X-Hub-Signature-256` HMAC-SHA256 webhook signature header
+/// formatted as `"sha256=<64 hex chars>"` using constant-time byte comparison.
+pub fn verify_github_signature_256(secret: &str, body: &[u8], header_val: &str) -> bool {
+    let Some(sig_hex) = header_val.trim().strip_prefix("sha256=") else {
+        return false;
+    };
+    if sig_hex.len() != 64 {
+        return false;
+    }
+    let Ok(decoded) = hex::decode(sig_hex) else {
+        return false;
+    };
+    if decoded.len() != 32 {
+        return false;
+    }
+    let expected = crate::crypto::hmac_sha256(secret.as_bytes(), body);
+    bool::from(expected.as_slice().ct_eq(decoded.as_slice()))
+}
+
+/// Handles signed inbound GitHub `release` (and `ping`) webhooks to refresh the
+/// cached channel release metadata with per-IP rate limiting, delivery deduplication,
+/// and coalesced background dispatch.
+pub async fn github_release_webhook_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    remote: OptionalConnectInfo,
+    body: axum::body::Bytes,
+) -> ApiResult<Response> {
+    let ip = auth::client_ip_key(&state.config, &headers, remote.0);
+    if let Err(retry_secs) = state.webhook_limiter.check_and_record(&ip) {
+        return Err(ApiError::TooManyRequests(format!(
+            "Too many webhook requests. Wait {retry_secs}s and try again."
+        )));
+    }
+    if let Err(retry_secs) = state.webhook_auth_fail_limiter.check_only(&ip) {
+        return Err(ApiError::TooManyRequests(format!(
+            "Too many failed webhook authentication attempts. Wait {retry_secs}s and try again."
+        )));
+    }
+
+    let secret = state
+        .config
+        .update_webhook_secret
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            ApiError::ServiceUnavailable("MCHUB_UPDATE_WEBHOOK_SECRET is not configured".into())
+        })?;
+
+    let Some(signature) = headers
+        .get("x-hub-signature-256")
+        .and_then(|v| v.to_str().ok())
+    else {
+        state.webhook_auth_fail_limiter.record(&ip);
+        return Err(ApiError::Unauthorized("Invalid webhook signature".into()));
+    };
+    if !verify_github_signature_256(secret, &body, signature) {
+        state.webhook_auth_fail_limiter.record(&ip);
+        return Err(ApiError::Unauthorized("Invalid webhook signature".into()));
+    }
+
+    if let Some(delivery_id) = headers
+        .get("x-github-delivery")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 128)
+    {
+        let mut cache = state.updater.cache.write().await;
+        if cache.seen_webhook_deliveries.contains(delivery_id) {
+            return Ok(no_store_json(
+                StatusCode::OK,
+                serde_json::json!({
+                    "ok": true,
+                    "ignored": true,
+                    "reason": "duplicate_delivery",
+                }),
+            ));
+        }
+        if cache.seen_webhook_delivery_order.len() >= MAX_SEEN_WEBHOOK_DELIVERIES {
+            if let Some(oldest) = cache.seen_webhook_delivery_order.pop_front() {
+                cache.seen_webhook_deliveries.remove(&oldest);
+            }
+        }
+        cache
+            .seen_webhook_deliveries
+            .insert(delivery_id.to_string());
+        cache
+            .seen_webhook_delivery_order
+            .push_back(delivery_id.to_string());
+    }
+
+    let event = headers
+        .get("x-github-event")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    match event.as_str() {
+        "ping" => Ok(no_store_json(
+            StatusCode::OK,
+            serde_json::json!({ "ok": true, "event": "ping" }),
+        )),
+        "release" => {
+            let payload: GitHubReleaseWebhookPayload = serde_json::from_slice(&body)
+                .map_err(|_| ApiError::BadRequest("Invalid webhook JSON payload".into()))?;
+            let repo_matches = payload
+                .repository
+                .as_ref()
+                .and_then(|repo| repo.full_name.as_deref())
+                .map(str::trim)
+                .is_some_and(|full_name| full_name.eq_ignore_ascii_case(&state.config.update_repo));
+            if !repo_matches {
+                return Ok(no_store_json(
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "ok": true,
+                        "ignored": true,
+                        "reason": "repository_mismatch",
+                    }),
+                ));
+            }
+            let action_allowed = payload
+                .action
+                .as_deref()
+                .is_some_and(|a| matches!(a, "published" | "released" | "prereleased"));
+            let is_draft = payload.release.as_ref().and_then(|rel| rel.draft) == Some(true);
+            if !action_allowed || is_draft {
+                return Ok(no_store_json(
+                    StatusCode::OK,
+                    serde_json::json!({ "ok": true, "ignored": true }),
+                ));
+            }
+            if matches!(
+                detect_update_mode(&state.config),
+                UpdateMode::Demo | UpdateMode::Off
+            ) {
+                return Ok(no_store_json(
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "ok": true,
+                        "ignored": true,
+                        "reason": "updater_disabled",
+                    }),
+                ));
+            }
+            let channel = if payload.release.as_ref().and_then(|rel| rel.prerelease) == Some(true) {
+                UpdateChannel::Nightly
+            } else {
+                UpdateChannel::Stable
+            };
+
+            let should_spawn = {
+                let mut cache = state.updater.cache.write().await;
+                let now_inst = Instant::now();
+                let cooling_down = cache.last_webhook_check.get(&channel).is_some_and(|prev| {
+                    now_inst.duration_since(*prev) < WEBHOOK_CHECK_MIN_INTERVAL
+                });
+                if cache.webhook_refresh_in_flight.contains(&channel) || cooling_down {
+                    false
+                } else {
+                    cache.webhook_refresh_in_flight.insert(channel);
+                    cache.last_webhook_check.insert(channel, now_inst);
+                    true
+                }
+            };
+            if should_spawn {
+                let state_clone = Arc::clone(&state);
+                tokio::spawn(async move {
+                    state_clone
+                        .updater
+                        .refresh_channel_cache(&state_clone.config, channel, true, false)
+                        .await;
+                    state_clone
+                        .updater
+                        .cache
+                        .write()
+                        .await
+                        .webhook_refresh_in_flight
+                        .remove(&channel);
+                });
+            }
+            info!(
+                channel = channel.as_str(),
+                dispatched = should_spawn,
+                "Accepted GitHub release webhook"
+            );
+            Ok(no_store_json(
+                StatusCode::ACCEPTED,
+                serde_json::json!({
+                    "ok": true,
+                    "queued": should_spawn,
+                    "channel": channel,
+                }),
+            ))
+        }
+        _ => Ok(no_store_json(
+            StatusCode::OK,
+            serde_json::json!({ "ok": true, "ignored": true }),
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_utc_maintenance_window_accepts_valid_and_formats() {
+        let normal = parse_utc_maintenance_window(" 02:00-04:30 ").expect("normal window");
+        assert_eq!(
+            normal,
+            UtcMaintenanceWindow {
+                start_minute: 120,
+                end_minute: 270,
+            }
+        );
+        assert_eq!(normal.to_string(), "02:00-04:30");
+
+        let overnight = parse_utc_maintenance_window("23:00-02:00").expect("overnight window");
+        assert_eq!(
+            overnight,
+            UtcMaintenanceWindow {
+                start_minute: 23 * 60,
+                end_minute: 2 * 60,
+            }
+        );
+        assert_eq!(overnight.to_string(), "23:00-02:00");
+
+        let boundary = parse_utc_maintenance_window("00:00-23:59").expect("boundary window");
+        assert_eq!(
+            boundary,
+            UtcMaintenanceWindow {
+                start_minute: 0,
+                end_minute: 23 * 60 + 59,
+            }
+        );
+        assert_eq!(boundary.to_string(), "00:00-23:59");
+    }
+
+    #[test]
+    fn parse_utc_maintenance_window_rejects_invalid_inputs() {
+        let equal_err = parse_utc_maintenance_window("03:15-03:15").unwrap_err();
+        assert!(
+            equal_err.contains("start and end times must differ"),
+            "unexpected error: {equal_err}"
+        );
+        assert!(parse_utc_maintenance_window("00:00-00:00").is_err());
+
+        for bad in [
+            "",
+            "02:00",
+            "02:00/04:00",
+            "02:00-03:00-04:00",
+            "2:00-04:00",
+            "02:0-04:00",
+            "02:00-4:00",
+            "02:00-04:0",
+            "02:00 - 04:00",
+            "ab:00-04:00",
+            "+2:00-04:00",
+            "24:00-01:00",
+            "01:00-24:00",
+            "01:60-02:00",
+            "01:00-02:60",
+            "99:99-00:00",
+        ] {
+            assert!(
+                parse_utc_maintenance_window(bad).is_err(),
+                "expected '{bad}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn utc_maintenance_window_contains_half_open_and_wrap() {
+        let normal = parse_utc_maintenance_window("02:00-04:30").expect("normal");
+        assert!(!normal.contains_utc_time(1, 59));
+        assert!(normal.contains_utc_time(2, 0));
+        assert!(normal.contains_utc_time(3, 15));
+        assert!(normal.contains_utc_time(4, 29));
+        assert!(!normal.contains_utc_time(4, 30));
+        assert!(!normal.contains_utc_time(12, 0));
+
+        let overnight = parse_utc_maintenance_window("23:00-02:00").expect("overnight");
+        assert!(!overnight.contains_utc_time(22, 59));
+        assert!(overnight.contains_utc_time(23, 0));
+        assert!(overnight.contains_utc_time(23, 30));
+        assert!(overnight.contains_utc_time(0, 0));
+        assert!(overnight.contains_utc_time(1, 59));
+        assert!(!overnight.contains_utc_time(2, 0));
+        assert!(!overnight.contains_utc_time(12, 0));
+
+        let boundary = parse_utc_maintenance_window("00:00-23:59").expect("boundary");
+        assert!(boundary.contains_utc_time(0, 0));
+        assert!(boundary.contains_utc_time(12, 0));
+        assert!(boundary.contains_utc_time(23, 58));
+        assert!(!boundary.contains_utc_time(23, 59));
+        assert!(!boundary.contains_utc_time(24, 0));
+        assert!(!boundary.contains_utc_time(0, 60));
+    }
+
+    #[test]
+    fn verify_github_signature_256_checks_format_case_body_and_secret() {
+        let secret = "It's a Secret to Everybody";
+        let body = b"Hello, World!";
+        let digest = "757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17";
+
+        let lower = format!("sha256={digest}");
+        let upper = format!("sha256={}", digest.to_ascii_uppercase());
+        assert!(verify_github_signature_256(secret, body, &lower));
+        assert!(verify_github_signature_256(
+            secret,
+            body,
+            &format!("  {lower}  ")
+        ));
+        assert!(verify_github_signature_256(secret, body, &upper));
+
+        // Wrong or missing prefix
+        assert!(!verify_github_signature_256(secret, body, digest));
+        assert!(!verify_github_signature_256(
+            secret,
+            body,
+            &format!("sha1={digest}")
+        ));
+        assert!(!verify_github_signature_256(
+            secret,
+            body,
+            &format!("SHA256={digest}")
+        ));
+
+        // Wrong digest lengths or non-hex
+        assert!(!verify_github_signature_256(
+            secret,
+            body,
+            &format!("sha256={}", &digest[..62])
+        ));
+        assert!(!verify_github_signature_256(
+            secret,
+            body,
+            &format!("sha256={digest}00")
+        ));
+        assert!(!verify_github_signature_256(
+            secret,
+            body,
+            &format!("sha256={}", "z".repeat(64))
+        ));
+
+        // Tampered payload and wrong secret
+        assert!(!verify_github_signature_256(
+            secret,
+            b"Hello, World?",
+            &lower
+        ));
+        assert!(!verify_github_signature_256("wrong-secret", body, &lower));
+    }
+
+    #[test]
+    fn duration_until_window_wake_targets_next_window_start_and_wraps() {
+        let win = parse_utc_maintenance_window("03:00-04:00").expect("valid window");
+        let before = chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 6, 1, 2, 1, 30).unwrap();
+        let sleep = duration_until_window_wake(win, before, 12 * 3600, 60);
+        assert_eq!(sleep, Duration::from_secs(3510 + 60));
+
+        // Overnight wrap window 23:00-02:00 wakes shortly after 23:00 when closer than interval.
+        let wrap = parse_utc_maintenance_window("23:00-02:00").expect("wrap window");
+        let evening = chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 6, 1, 22, 30, 0).unwrap();
+        let wrap_sleep = duration_until_window_wake(wrap, evening, 12 * 3600, 120);
+        assert_eq!(wrap_sleep, Duration::from_secs(1800 + 120));
+
+        // Already inside window: does not spin (waits regular interval instead of 0s).
+        let inside = chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 6, 1, 23, 1, 0).unwrap();
+        let inside_sleep = duration_until_window_wake(wrap, inside, 12 * 3600, 45);
+        assert_eq!(inside_sleep, Duration::from_secs(12 * 3600 + 45));
+
+        // 1-minute window clamps jitter strictly below window duration (< 15s).
+        let tiny = parse_utc_maintenance_window("03:00-03:01").expect("tiny window");
+        let near = chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 6, 1, 2, 50, 0).unwrap();
+        let tiny_sleep = duration_until_window_wake(tiny, near, 3600, 299);
+        assert!(tiny_sleep >= Duration::from_secs(600));
+        assert!(tiny_sleep < Duration::from_secs(615));
     }
 }

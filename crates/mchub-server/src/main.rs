@@ -8,6 +8,10 @@ use tracing_subscriber::EnvFilter;
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("healthcheck") {
+        let _ = dotenvy::dotenv();
+        std::process::exit(mchub_server::metrics::run_healthcheck_cli(&args[2..]));
+    }
     if let Some(exit_code) = mchub_server::updater::manager::maybe_run_cli(&args) {
         std::process::exit(exit_code);
     }
@@ -23,10 +27,27 @@ async fn run_server() -> anyhow::Result<()> {
 
     let env_filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("mchub_server=info,tower_http=info"));
-    tracing_subscriber::fmt()
-        .with_env_filter(env_filter)
-        .with_target(false)
-        .init();
+    let log_format = std::env::var("MCHUB_LOG_FORMAT")
+        .ok()
+        .map(|v| v.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| "compact".to_string());
+    match log_format.as_str() {
+        "json" => tracing_subscriber::fmt()
+            .json()
+            .with_env_filter(env_filter)
+            .with_target(false)
+            .with_current_span(true)
+            .init(),
+        "pretty" => tracing_subscriber::fmt()
+            .pretty()
+            .with_env_filter(env_filter)
+            .with_target(false)
+            .init(),
+        _ => tracing_subscriber::fmt()
+            .with_env_filter(env_filter)
+            .with_target(false)
+            .init(),
+    }
 
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -63,14 +84,16 @@ async fn run_server() -> anyhow::Result<()> {
                 _ = prune_interval.tick() => {
                     let db = pruner_state.db.clone();
                     let res = tokio::task::spawn_blocking(move || {
-                        (
+                        let out = (
                             db.prune_expired_sessions(),
                             db.prune_expired_mutes(),
                             db.prune_expired_bans(),
                             db.prune_delivered_alert_outbox(
                                 mchub_server::webhooks::OUTBOX_DELIVERED_RETENTION_DAYS,
                             ),
-                        )
+                        );
+                        db.optimize();
+                        out
                     })
                     .await;
                     if let Ok((sess_res, mute_res, ban_res, outbox_res)) = res {
@@ -164,7 +187,22 @@ async fn run_server() -> anyhow::Result<()> {
         })
         .await
         {
-            Ok(Ok(_)) => {}
+            Ok(Ok(info)) => {
+                if *shutdown_rx.borrow() {
+                    return;
+                }
+                tokio::select! {
+                    biased;
+                    _ = shutdown_rx.changed() => {
+                        tracing::info!(filename = %info.filename, "Cancelling initial S3 backup upload on shutdown; local snapshot preserved");
+                        return;
+                    }
+                    _ = mchub_server::backup::upload_backup_to_s3_if_configured(
+                        &backup_state,
+                        &info.filename,
+                    ) => {}
+                }
+            }
             Ok(Err(err)) => tracing::warn!(error = %err, "Initial SQLite backup failed"),
             Err(err) => tracing::warn!(error = %err, "Initial SQLite backup task failed"),
         }
@@ -184,7 +222,22 @@ async fn run_server() -> anyhow::Result<()> {
                     })
                     .await
                     {
-                        Ok(Ok(_)) => {}
+                        Ok(Ok(info)) => {
+                            if *shutdown_rx.borrow() {
+                                break;
+                            }
+                            tokio::select! {
+                                biased;
+                                _ = shutdown_rx.changed() => {
+                                    tracing::info!(filename = %info.filename, "Cancelling scheduled S3 backup upload on shutdown; local snapshot preserved");
+                                    break;
+                                }
+                                _ = mchub_server::backup::upload_backup_to_s3_if_configured(
+                                    &backup_state,
+                                    &info.filename,
+                                ) => {}
+                            }
+                        }
                         Ok(Err(err)) => tracing::warn!(error = %err, "Scheduled SQLite backup failed"),
                         Err(err) => tracing::warn!(error = %err, "Scheduled SQLite backup task failed"),
                     }
@@ -231,10 +284,7 @@ async fn run_server() -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn shutdown_signal(
-    shutdown_tx: watch::Sender<bool>,
-    chat: mchub_server::chat::ChatHub,
-) {
+async fn shutdown_signal(shutdown_tx: watch::Sender<bool>, chat: mchub_server::chat::ChatHub) {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };

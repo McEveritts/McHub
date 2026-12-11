@@ -2,55 +2,332 @@
 //! - `NotificationSettingsModal`: per-kind in-app notification toggles that save immediately.
 //! - `YourDataModal`: JSON data export download and verified "Delete my McHub data" flow.
 
+use std::pin::pin;
+
+use futures::future::{select, Either};
 use gloo_timers::future::TimeoutFuture;
+use js_sys::{Array, ArrayBuffer, Function, Object, Promise, Reflect, Uint8Array};
 use leptos::prelude::*;
 use mchub_models::{
     ApiErrorResponse, DeleteAccountDataRequest, DeleteAccountDataResponse, NotificationKind,
-    NotificationPrefsResponse, UpdateNotificationPrefsRequest,
+    NotificationPrefsResponse, UpdateNotificationPrefsRequest, WebPushConfigResponse,
+    WebPushStatusResponse, WebPushSubscriptionKeys, WebPushSubscriptionRequest,
+    WebPushUnsubscribeRequest,
 };
-use wasm_bindgen::JsCast;
+use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::{spawn_local, JsFuture};
 use web_sys::{Headers, Request, RequestCache, RequestCredentials, RequestInit, Response};
 
 use crate::api::{api_get, api_post, api_put, focus_by_id};
 use crate::components::{Callout, Chip};
+use crate::dialog::trap_tab_in_element;
 use crate::icons::{Icon, IconName};
 
 const NOTIF_PREFS_CLOSE_ID: &str = "notif-prefs-modal-close";
 const YOUR_DATA_CLOSE_ID: &str = "your-data-modal-close";
+const WEB_PUSH_READY_TIMEOUT_MS: u32 = 5_000;
+const WEB_PUSH_ACTION_TIMEOUT_MS: u32 = 8_000;
 
-fn is_focusable(el: &web_sys::Element) -> bool {
-    if el.get_attribute("disabled").is_some()
-        || el.get_attribute("aria-hidden").as_deref() == Some("true")
+fn decode_base64url(input: &str) -> Option<Vec<u8>> {
+    fn decode_byte(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'-' => Some(62),
+            b'_' => Some(63),
+            _ => None,
+        }
+    }
+
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Some(Vec::new());
+    }
+    let bytes = if trimmed.contains('=') {
+        if !trimmed.len().is_multiple_of(4) {
+            return None;
+        }
+        let stripped = trimmed.trim_end_matches('=');
+        let pad_len = trimmed.len() - stripped.len();
+        if pad_len > 2 || stripped.contains('=') {
+            return None;
+        }
+        stripped.as_bytes()
+    } else {
+        trimmed.as_bytes()
+    };
+    if bytes.len() % 4 == 1 {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity((bytes.len() * 3) / 4);
+    for chunk in bytes.chunks(4) {
+        match *chunk {
+            [a, b] => {
+                let (v0, v1) = (decode_byte(a)?, decode_byte(b)?);
+                if (v1 & 0x0f) != 0 {
+                    return None;
+                }
+                out.push((v0 << 2) | (v1 >> 4));
+            }
+            [a, b, c] => {
+                let (v0, v1, v2) = (decode_byte(a)?, decode_byte(b)?, decode_byte(c)?);
+                if (v2 & 0x03) != 0 {
+                    return None;
+                }
+                out.push((v0 << 2) | (v1 >> 4));
+                out.push((v1 << 4) | (v2 >> 2));
+            }
+            [a, b, c, d] => {
+                let (v0, v1, v2, v3) = (
+                    decode_byte(a)?,
+                    decode_byte(b)?,
+                    decode_byte(c)?,
+                    decode_byte(d)?,
+                );
+                out.push((v0 << 2) | (v1 >> 4));
+                out.push((v1 << 4) | (v2 >> 2));
+                out.push((v2 << 6) | v3);
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+fn encode_base64url(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        match *chunk {
+            [b0, b1, b2] => {
+                out.push(TABLE[(b0 >> 2) as usize] as char);
+                out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+                out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+                out.push(TABLE[(b2 & 0x3f) as usize] as char);
+            }
+            [b0, b1] => {
+                out.push(TABLE[(b0 >> 2) as usize] as char);
+                out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+                out.push(TABLE[((b1 & 0x0f) << 2) as usize] as char);
+            }
+            [b0] => {
+                out.push(TABLE[(b0 >> 2) as usize] as char);
+                out.push(TABLE[((b0 & 0x03) << 4) as usize] as char);
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn js_prop(target: &JsValue, key: &str) -> Result<JsValue, String> {
+    Reflect::get(target, &JsValue::from_str(key))
+        .map_err(|_| format!("Browser push API property `{key}` is unavailable."))
+}
+
+fn js_has_defined(target: &JsValue, key: &str) -> bool {
+    let key_js = JsValue::from_str(key);
+    let present = target
+        .dyn_ref::<Object>()
+        .and_then(|obj| Reflect::has(obj, &key_js).ok())
+        .unwrap_or(false);
+    present
+        && Reflect::get(target, &key_js)
+            .ok()
+            .is_some_and(|val| !val.is_undefined() && !val.is_null())
+}
+
+fn js_call(target: &JsValue, method: &str, args: &[JsValue]) -> Result<JsValue, String> {
+    let func: Function = js_prop(target, method)?
+        .dyn_into()
+        .map_err(|_| format!("Browser push API method `{method}` is unavailable."))?;
+    let arg_list = Array::new();
+    for arg in args {
+        arg_list.push(arg);
+    }
+    Reflect::apply(&func, target, &arg_list)
+        .map_err(|_| format!("Browser push API call `{method}` failed."))
+}
+
+fn js_call_promise(target: &JsValue, method: &str, args: &[JsValue]) -> Result<Promise, String> {
+    js_call(target, method, args)?
+        .dyn_into()
+        .map_err(|_| format!("Browser push API call `{method}` did not return a Promise."))
+}
+
+fn web_push_supported() -> bool {
+    let Some(window) = web_sys::window() else {
+        return false;
+    };
+    let win_val: &JsValue = window.as_ref();
+    if Reflect::get(win_val, &JsValue::from_str("isSecureContext"))
+        .ok()
+        .and_then(|v| v.as_bool())
+        == Some(false)
     {
         return false;
     }
-    if let Some(ti) = el.get_attribute("tabindex") {
-        return ti.trim() != "-1";
+    if !js_has_defined(win_val, "PushManager") || !js_has_defined(win_val, "Notification") {
+        return false;
     }
-    let tag = el.tag_name();
-    tag.eq_ignore_ascii_case("button")
-        || tag.eq_ignore_ascii_case("input")
-        || tag.eq_ignore_ascii_case("select")
-        || tag.eq_ignore_ascii_case("textarea")
-        || (tag.eq_ignore_ascii_case("a") && el.get_attribute("href").is_some())
+    let Ok(navigator) = js_prop(win_val, "navigator") else {
+        return false;
+    };
+    js_has_defined(&navigator, "serviceWorker")
 }
 
-fn collect_focusables(root: &web_sys::Element, out: &mut Vec<web_sys::HtmlElement>) {
-    let mut child = root.first_element_child();
-    while let Some(el) = child {
-        if is_focusable(&el) {
-            if let Ok(html_el) = el.clone().dyn_into::<web_sys::HtmlElement>() {
-                if html_el.offset_parent().is_some()
-                    || html_el.get_bounding_client_rect().width() > 0.0
-                {
-                    out.push(html_el);
-                }
-            }
+fn notification_permission() -> String {
+    let Some(window) = web_sys::window() else {
+        return "default".to_string();
+    };
+    let win_val: &JsValue = window.as_ref();
+    js_prop(win_val, "Notification")
+        .and_then(|notif| js_prop(&notif, "permission"))
+        .ok()
+        .and_then(|v| v.as_string())
+        .unwrap_or_else(|| "default".to_string())
+}
+
+async fn request_notification_permission() -> Result<String, String> {
+    let window = web_sys::window().ok_or_else(|| "Browser window unavailable.".to_string())?;
+    let win_val: &JsValue = window.as_ref();
+    let notif = js_prop(win_val, "Notification")?;
+    let promise = js_call_promise(&notif, "requestPermission", &[])?;
+    let result = JsFuture::from(promise)
+        .await
+        .map_err(|_| "Could not request browser notification permission.".to_string())?;
+    Ok(result.as_string().unwrap_or_else(notification_permission))
+}
+
+async fn push_manager_ready(timeout_ms: u32) -> Result<JsValue, String> {
+    let window = web_sys::window().ok_or_else(|| "Browser window unavailable.".to_string())?;
+    let win_val: &JsValue = window.as_ref();
+    let navigator = js_prop(win_val, "navigator")?;
+    let sw = js_prop(&navigator, "serviceWorker")?;
+    let ready_promise: Promise = js_prop(&sw, "ready")?
+        .dyn_into()
+        .map_err(|_| "Service worker API is unavailable.".to_string())?;
+    let ready_fut = pin!(JsFuture::from(ready_promise));
+    let timeout_fut = pin!(TimeoutFuture::new(timeout_ms));
+    let registration = match select(ready_fut, timeout_fut).await {
+        Either::Left((res, _)) => {
+            res.map_err(|_| "Service worker registration is unavailable.".to_string())?
         }
-        collect_focusables(&el, out);
-        child = el.next_element_sibling();
+        Either::Right(_) => {
+            return Err("Service worker is not ready. Reload the page and try again.".to_string());
+        }
+    };
+    let push_manager = js_prop(&registration, "pushManager")?;
+    if push_manager.is_null() || push_manager.is_undefined() {
+        return Err("Browser push manager is unavailable.".to_string());
     }
+    Ok(push_manager)
+}
+
+async fn get_push_subscription(push_manager: &JsValue) -> Result<Option<JsValue>, String> {
+    let promise = js_call_promise(push_manager, "getSubscription", &[])?;
+    let sub = JsFuture::from(promise)
+        .await
+        .map_err(|_| "Could not inspect current browser push subscription.".to_string())?;
+    if sub.is_null() || sub.is_undefined() {
+        Ok(None)
+    } else {
+        Ok(Some(sub))
+    }
+}
+
+async fn unsubscribe_push_object(sub: &JsValue) -> Result<(), String> {
+    let promise = js_call_promise(sub, "unsubscribe", &[])?;
+    JsFuture::from(promise)
+        .await
+        .map_err(|_| "Could not unsubscribe this browser from push alerts.".to_string())?;
+    Ok(())
+}
+
+async fn subscribe_push_object(
+    push_manager: &JsValue,
+    key_bytes: &[u8],
+) -> Result<JsValue, String> {
+    let options = Object::new();
+    Reflect::set(
+        options.as_ref(),
+        &JsValue::from_str("userVisibleOnly"),
+        &JsValue::TRUE,
+    )
+    .map_err(|_| "Could not build browser push subscription options.".to_string())?;
+    let key_array = Uint8Array::from(key_bytes);
+    Reflect::set(
+        options.as_ref(),
+        &JsValue::from_str("applicationServerKey"),
+        key_array.as_ref(),
+    )
+    .map_err(|_| "Could not set application server key for browser push.".to_string())?;
+    let promise = js_call_promise(push_manager, "subscribe", &[options.into()])?;
+    JsFuture::from(promise)
+        .await
+        .map_err(|_| "Could not subscribe this browser to push alerts.".to_string())
+}
+
+fn extract_subscription_key(sub: &JsValue, name: &str) -> Result<String, String> {
+    let key_val = js_call(sub, "getKey", &[JsValue::from_str(name)])?;
+    let buf: ArrayBuffer = key_val
+        .dyn_into()
+        .map_err(|_| format!("Browser push subscription is missing the {name} key."))?;
+    let bytes = Uint8Array::new(buf.as_ref()).to_vec();
+    if bytes.is_empty() {
+        return Err(format!("Browser push subscription {name} key is empty."));
+    }
+    Ok(encode_base64url(&bytes))
+}
+
+fn extract_subscription_request(sub: &JsValue) -> Result<WebPushSubscriptionRequest, String> {
+    let endpoint = js_prop(sub, "endpoint")?
+        .as_string()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Browser push subscription is missing an endpoint.".to_string())?;
+    let p256dh = extract_subscription_key(sub, "p256dh")?;
+    let auth = extract_subscription_key(sub, "auth")?;
+    Ok(WebPushSubscriptionRequest {
+        endpoint,
+        keys: WebPushSubscriptionKeys { p256dh, auth },
+    })
+}
+
+fn extract_subscription_server_key(sub: &JsValue) -> Option<String> {
+    let options = js_prop(sub, "options").ok()?;
+    let key_val = js_prop(&options, "applicationServerKey").ok()?;
+    if key_val.is_null() || key_val.is_undefined() {
+        return None;
+    }
+    let buf: ArrayBuffer = key_val.dyn_into().ok()?;
+    let bytes = Uint8Array::new(buf.as_ref()).to_vec();
+    (!bytes.is_empty()).then(|| encode_base64url(&bytes))
+}
+
+/// Best-effort browser push cleanup invoked right before `POST /api/hub/auth/logout` so a shared
+/// device stops receiving the signed-out user's background notifications.
+pub(crate) async fn unsubscribe_current_browser_push() {
+    if !web_push_supported() {
+        return;
+    }
+    let Ok(push_manager) = push_manager_ready(1_500).await else {
+        return;
+    };
+    let Ok(Some(sub)) = get_push_subscription(&push_manager).await else {
+        return;
+    };
+    if let Ok(endpoint) = js_prop(&sub, "endpoint").map(|v| v.as_string().unwrap_or_default()) {
+        if !endpoint.is_empty() {
+            let _ = api_post::<WebPushUnsubscribeRequest, WebPushStatusResponse>(
+                "/api/hub/notifications/push/unsubscribe",
+                &WebPushUnsubscribeRequest { endpoint },
+            )
+            .await;
+        }
+    }
+    let _ = unsubscribe_push_object(&sub).await;
 }
 
 fn active_html_element() -> Option<web_sys::HtmlElement> {
@@ -74,40 +351,6 @@ fn restore_focus(trigger: StoredValue<Option<web_sys::HtmlElement>, LocalStorage
     let _ = trigger.try_set_value(None);
     if !restored {
         focus_by_id("header-account-btn");
-    }
-}
-
-fn trap_dialog_focus(ev: &leptos::ev::KeyboardEvent, dialog: &web_sys::Element) {
-    if ev.key() != "Tab" {
-        return;
-    }
-    let mut focusables = Vec::new();
-    collect_focusables(dialog, &mut focusables);
-    let (Some(first), Some(last)) = (focusables.first(), focusables.last()) else {
-        return;
-    };
-    let active = web_sys::window()
-        .and_then(|w| w.document())
-        .and_then(|d| d.active_element());
-    let active_in_dialog = active
-        .as_ref()
-        .is_some_and(|el| dialog.contains(Some(el.as_ref())));
-
-    if !active_in_dialog {
-        ev.prevent_default();
-        let target = if ev.shift_key() { last } else { first };
-        let _ = target.focus();
-        return;
-    }
-
-    if ev.shift_key() {
-        if active.as_deref() == Some(first.as_ref()) {
-            ev.prevent_default();
-            let _ = last.focus();
-        }
-    } else if active.as_deref() == Some(last.as_ref()) {
-        ev.prevent_default();
-        let _ = first.focus();
     }
 }
 
@@ -157,9 +400,122 @@ pub fn NotificationSettingsModal(open: RwSignal<bool>) -> impl IntoView {
     let load_error = RwSignal::new(None::<String>);
     let saving_kind = RwSignal::new(None::<NotificationKind>);
 
+    let push_vapid_key = RwSignal::new(None::<String>);
+    let push_subscribed = RwSignal::new(false);
+    let push_busy = RwSignal::new(false);
+    let push_denied = RwSignal::new(false);
+    let push_supported = RwSignal::new(false);
+    let push_unavailable = RwSignal::new(false);
+    let push_toggling = StoredValue::new(false);
+    let push_load_gen = StoredValue::new(0u64);
+
     let backdrop_pressed = StoredValue::new(false);
     let dialog_ref = NodeRef::<leptos::html::Div>::new();
     let trigger_el = StoredValue::new_local(None::<web_sys::HtmlElement>);
+
+    let load_push_state = move || {
+        if push_toggling.try_get_value().unwrap_or(false) {
+            return;
+        }
+        let load_gen = push_load_gen.try_get_value().unwrap_or(0).wrapping_add(1);
+        let _ = push_load_gen.try_set_value(load_gen);
+        spawn_local(async move {
+            let Ok(cfg) =
+                api_get::<WebPushConfigResponse>("/api/hub/notifications/push/config").await
+            else {
+                if push_load_gen.try_get_value() == Some(load_gen) {
+                    let _ = push_busy.try_set(false);
+                }
+                return;
+            };
+            if push_load_gen.try_get_value() != Some(load_gen) {
+                return;
+            }
+            let vapid_key = cfg
+                .enabled
+                .then_some(cfg.public_key)
+                .flatten()
+                .map(|k| k.trim().to_string())
+                .filter(|k| !k.is_empty());
+            let Some(key) = vapid_key else {
+                let _ = push_vapid_key.try_set(None);
+                let _ = push_subscribed.try_set(false);
+                let _ = push_denied.try_set(false);
+                let _ = push_unavailable.try_set(false);
+                let _ = push_busy.try_set(false);
+                return;
+            };
+
+            let supported = web_push_supported();
+            let server_key = key.clone();
+            let _ = push_vapid_key.try_set(Some(key));
+            let _ = push_supported.try_set(supported);
+            let _ = push_unavailable.try_set(false);
+            if !supported {
+                let _ = push_denied.try_set(false);
+                let _ = push_subscribed.try_set(false);
+                let _ = push_busy.try_set(false);
+                return;
+            }
+
+            let _ = push_denied.try_set(notification_permission() == "denied");
+            let _ = push_busy.try_set(true);
+            match push_manager_ready(WEB_PUSH_READY_TIMEOUT_MS).await {
+                Ok(push_manager) => {
+                    if push_load_gen.try_get_value() != Some(load_gen) {
+                        return;
+                    }
+                    match get_push_subscription(&push_manager).await {
+                        Ok(Some(sub)) => {
+                            let key_matches = extract_subscription_server_key(&sub)
+                                .is_none_or(|cur| cur == server_key);
+                            let active = if !key_matches {
+                                // Server VAPID key rotated: clear stale local subscription.
+                                let _ = unsubscribe_push_object(&sub).await;
+                                false
+                            } else if let Ok(req) = extract_subscription_request(&sub) {
+                                // Idempotent re-sync binds an existing shared-browser subscription
+                                // to the currently signed-in account.
+                                api_post::<WebPushSubscriptionRequest, WebPushStatusResponse>(
+                                    "/api/hub/notifications/push/subscribe",
+                                    &req,
+                                )
+                                .await
+                                .is_ok()
+                            } else {
+                                true
+                            };
+                            if push_load_gen.try_get_value() != Some(load_gen) {
+                                return;
+                            }
+                            let _ = push_subscribed.try_set(active);
+                        }
+                        Ok(None) => {
+                            if push_load_gen.try_get_value() != Some(load_gen) {
+                                return;
+                            }
+                            let _ = push_subscribed.try_set(false);
+                        }
+                        Err(_) => {
+                            if push_load_gen.try_get_value() != Some(load_gen) {
+                                return;
+                            }
+                            let _ = push_subscribed.try_set(false);
+                            let _ = push_unavailable.try_set(true);
+                        }
+                    }
+                }
+                Err(_) => {
+                    if push_load_gen.try_get_value() != Some(load_gen) {
+                        return;
+                    }
+                    let _ = push_subscribed.try_set(false);
+                    let _ = push_unavailable.try_set(true);
+                }
+            }
+            let _ = push_busy.try_set(false);
+        });
+    };
 
     let load_prefs = move || {
         loading.set(true);
@@ -185,6 +541,7 @@ pub fn NotificationSettingsModal(open: RwSignal<bool>) -> impl IntoView {
             load_error.set(None);
             saving_kind.set(None);
             load_prefs();
+            load_push_state();
             spawn_local(async move {
                 TimeoutFuture::new(0).await;
                 if open.try_get_untracked().unwrap_or(false) {
@@ -247,6 +604,157 @@ pub fn NotificationSettingsModal(open: RwSignal<bool>) -> impl IntoView {
         });
     };
 
+    let toggle_push = move || {
+        if push_busy.get_untracked()
+            || !push_supported.get_untracked()
+            || push_unavailable.get_untracked()
+            || push_denied.get_untracked()
+        {
+            return;
+        }
+        let Some(vapid_key) = push_vapid_key.get_untracked() else {
+            return;
+        };
+        let currently_subscribed = push_subscribed.get_untracked();
+        let next_gen = push_load_gen.try_get_value().unwrap_or(0).wrapping_add(1);
+        let _ = push_load_gen.try_set_value(next_gen);
+        let _ = push_toggling.try_set_value(true);
+        push_busy.set(true);
+        if currently_subscribed {
+            save_state.set(PrefSaveState::Saving);
+        }
+
+        spawn_local(async move {
+            let report_error = |msg: String| {
+                let _ = save_state.try_set(PrefSaveState::Failed(msg.clone()));
+                ctx.show_toast("bad", msg);
+            };
+
+            if currently_subscribed {
+                match push_manager_ready(WEB_PUSH_ACTION_TIMEOUT_MS).await {
+                    Ok(push_manager) => match get_push_subscription(&push_manager).await {
+                        Ok(Some(sub)) => {
+                            let endpoint = js_prop(&sub, "endpoint")
+                                .ok()
+                                .and_then(|v| v.as_string())
+                                .filter(|e| !e.is_empty());
+                            match unsubscribe_push_object(&sub).await {
+                                Ok(()) => {
+                                    let _ = push_subscribed.try_set(false);
+                                    if let Some(endpoint) = endpoint {
+                                        let req = WebPushUnsubscribeRequest { endpoint };
+                                        match api_post::<
+                                            WebPushUnsubscribeRequest,
+                                            WebPushStatusResponse,
+                                        >(
+                                            "/api/hub/notifications/push/unsubscribe", &req
+                                        )
+                                        .await
+                                        {
+                                            Ok(_) => {
+                                                let _ = save_state.try_set(PrefSaveState::Saved);
+                                                ctx.show_toast(
+                                                    "ok",
+                                                    "Browser push alerts disabled on this device.",
+                                                );
+                                            }
+                                            Err(err) => report_error(err.message),
+                                        }
+                                    } else {
+                                        let _ = save_state.try_set(PrefSaveState::Saved);
+                                        ctx.show_toast(
+                                            "ok",
+                                            "Browser push alerts disabled on this device.",
+                                        );
+                                    }
+                                }
+                                Err(msg) => report_error(msg),
+                            }
+                        }
+                        Ok(None) => {
+                            let _ = push_subscribed.try_set(false);
+                            let _ = save_state.try_set(PrefSaveState::Idle);
+                        }
+                        Err(msg) => report_error(msg),
+                    },
+                    Err(msg) => report_error(msg),
+                }
+            } else {
+                let perm = if notification_permission() == "granted" {
+                    "granted".to_string()
+                } else {
+                    request_notification_permission()
+                        .await
+                        .unwrap_or_else(|_| notification_permission())
+                };
+                if perm != "granted" {
+                    if perm == "denied" {
+                        let _ = push_denied.try_set(true);
+                        ctx.show_toast(
+                            "warn",
+                            "Browser notifications are blocked in your browser settings.",
+                        );
+                    }
+                    let _ = save_state.try_set(PrefSaveState::Idle);
+                    let _ = push_toggling.try_set_value(false);
+                    let _ = push_busy.try_set(false);
+                    return;
+                }
+
+                let Some(key_bytes) = decode_base64url(&vapid_key).filter(|b| !b.is_empty()) else {
+                    report_error("Server push public key is invalid.".to_string());
+                    let _ = push_toggling.try_set_value(false);
+                    let _ = push_busy.try_set(false);
+                    return;
+                };
+
+                let _ = save_state.try_set(PrefSaveState::Saving);
+                match push_manager_ready(WEB_PUSH_ACTION_TIMEOUT_MS).await {
+                    Ok(push_manager) => {
+                        match subscribe_push_object(&push_manager, &key_bytes).await {
+                            Ok(sub) => match extract_subscription_request(&sub) {
+                                Ok(req) => {
+                                    match api_post::<
+                                        WebPushSubscriptionRequest,
+                                        WebPushStatusResponse,
+                                    >(
+                                        "/api/hub/notifications/push/subscribe", &req
+                                    )
+                                    .await
+                                    {
+                                        Ok(_) => {
+                                            let _ = push_subscribed.try_set(true);
+                                            let _ = save_state.try_set(PrefSaveState::Saved);
+                                            ctx.show_toast(
+                                                "ok",
+                                                "Browser push alerts enabled on this device.",
+                                            );
+                                        }
+                                        Err(err) => {
+                                            let _ = unsubscribe_push_object(&sub).await;
+                                            let _ = push_subscribed.try_set(false);
+                                            report_error(err.message);
+                                        }
+                                    }
+                                }
+                                Err(msg) => {
+                                    let _ = unsubscribe_push_object(&sub).await;
+                                    let _ = push_subscribed.try_set(false);
+                                    report_error(msg);
+                                }
+                            },
+                            Err(msg) => report_error(msg),
+                        }
+                    }
+                    Err(msg) => report_error(msg),
+                }
+            }
+
+            let _ = push_toggling.try_set_value(false);
+            let _ = push_busy.try_set(false);
+        });
+    };
+
     view! {
         <Show when=move || open.get()>
             <div
@@ -267,9 +775,10 @@ pub fn NotificationSettingsModal(open: RwSignal<bool>) -> impl IntoView {
                     role="dialog"
                     aria-modal="true"
                     aria-labelledby="notif-prefs-modal-title"
+                    aria-describedby="notif-prefs-modal-sub"
                     on:keydown=move |ev| {
                         if let Some(el) = dialog_ref.get_untracked() {
-                            trap_dialog_focus(&ev, el.as_ref());
+                            trap_tab_in_element(&ev, el.as_ref());
                         }
                     }
                 >
@@ -278,8 +787,14 @@ pub fn NotificationSettingsModal(open: RwSignal<bool>) -> impl IntoView {
                             <h2 id="notif-prefs-modal-title" class="mh-dialog-title">
                                 "Notification settings"
                             </h2>
-                            <p class="mh-dialog-sub">
-                                "Choose which in-app notifications you receive across your devices."
+                            <p id="notif-prefs-modal-sub" class="mh-dialog-sub">
+                                {move || {
+                                    if push_vapid_key.with(Option::is_some) {
+                                        "Choose which notifications you receive in McHub and on this device."
+                                    } else {
+                                        "Choose which in-app notifications you receive across your devices."
+                                    }
+                                }}
                             </p>
                         </div>
                         <button
@@ -338,7 +853,7 @@ pub fn NotificationSettingsModal(open: RwSignal<bool>) -> impl IntoView {
                             }
 
                             view! {
-                                <div class="mh-pref-list" role="group" aria-label="In-app notification toggles">
+                                <div class="mh-pref-list" role="group" aria-label="Notification preferences">
                                     {NotificationKind::ALL
                                         .into_iter()
                                         .map(|kind| {
@@ -354,6 +869,9 @@ pub fn NotificationSettingsModal(open: RwSignal<bool>) -> impl IntoView {
                                                         ctx.notification_prefs
                                                             .with(|p| p.is_enabled(kind))
                                                             .to_string()
+                                                    }
+                                                    aria-busy=move || {
+                                                        (saving_kind.get() == Some(kind)).to_string()
                                                     }
                                                     disabled=move || saving_kind.get().is_some()
                                                     on:click=move |_| toggle_kind(kind)
@@ -378,6 +896,60 @@ pub fn NotificationSettingsModal(open: RwSignal<bool>) -> impl IntoView {
                                             }
                                         })
                                         .collect_view()}
+
+                                    <Show when=move || push_vapid_key.with(Option::is_some)>
+                                        <button
+                                            id="notif-pref-web-push"
+                                            type="button"
+                                            class="mh-pref-row"
+                                            role="switch"
+                                            aria-labelledby="notif-pref-web-push-title"
+                                            aria-describedby="notif-pref-web-push-hint"
+                                            aria-checked=move || push_subscribed.get().to_string()
+                                            aria-busy=move || push_busy.get().to_string()
+                                            aria-disabled=move || {
+                                                (push_busy.get()
+                                                    || !push_supported.get()
+                                                    || push_unavailable.get()
+                                                    || push_denied.get())
+                                                .to_string()
+                                            }
+                                            on:click=move |_| toggle_push()
+                                        >
+                                            <span class="mh-pref-copy">
+                                                <span id="notif-pref-web-push-title" class="mh-pref-title">
+                                                    "Browser push alerts"
+                                                </span>
+                                                <span id="notif-pref-web-push-hint" class="mh-pref-hint">
+                                                    {move || {
+                                                        if !push_supported.get() {
+                                                            "Not supported in this browser or context (requires HTTPS)."
+                                                        } else if push_unavailable.get() {
+                                                            "Service worker unavailable right now; reload to try again."
+                                                        } else if push_denied.get() {
+                                                            "Blocked in browser notification settings for this site."
+                                                        } else if push_subscribed.get() {
+                                                            "Enabled on this device when McHub is closed."
+                                                        } else {
+                                                            "Receive background notifications on this device for enabled alerts above."
+                                                        }
+                                                    }}
+                                                </span>
+                                            </span>
+                                            <span
+                                                class=move || {
+                                                    if push_subscribed.get() {
+                                                        "mh-switch mh-switch--on"
+                                                    } else {
+                                                        "mh-switch"
+                                                    }
+                                                }
+                                                aria-hidden="true"
+                                            >
+                                                <span class="mh-switch-thumb"></span>
+                                            </span>
+                                        </button>
+                                    </Show>
 
                                     <div class="mh-pref-row mh-pref-row--locked">
                                         <span class="mh-pref-copy">
@@ -731,7 +1303,7 @@ pub fn YourDataModal(open: RwSignal<bool>) -> impl IntoView {
                     aria-labelledby="your-data-modal-title"
                     on:keydown=move |ev| {
                         if let Some(el) = dialog_ref.get_untracked() {
-                            trap_dialog_focus(&ev, el.as_ref());
+                            trap_tab_in_element(&ev, el.as_ref());
                         }
                     }
                 >
@@ -949,7 +1521,7 @@ pub fn YourDataModal(open: RwSignal<bool>) -> impl IntoView {
 
 #[cfg(test)]
 mod tests {
-    use super::extract_disposition_filename;
+    use super::{decode_base64url, encode_base64url, extract_disposition_filename};
 
     #[test]
     fn extracts_quoted_and_unquoted_export_filenames() {
@@ -978,5 +1550,38 @@ mod tests {
             extract_disposition_filename(None, "fallback.json"),
             "fallback.json"
         );
+    }
+
+    #[test]
+    fn base64url_round_trip_and_rejection() {
+        let samples: &[&[u8]] = &[
+            b"",
+            b"f",
+            b"fo",
+            b"foo",
+            b"foob",
+            b"fooba",
+            b"foobar",
+            b"\xfb\xff\xfe\x00\x01\x02",
+        ];
+        for &sample in samples {
+            let encoded = encode_base64url(sample);
+            assert!(!encoded.contains('='));
+            assert!(!encoded.contains('+'));
+            assert!(!encoded.contains('/'));
+            assert_eq!(decode_base64url(&encoded).as_deref(), Some(sample));
+        }
+        assert_eq!(encode_base64url(b"\xfb\xff\xfe"), "-__-");
+        assert_eq!(decode_base64url("Zg==").as_deref(), Some(b"f".as_slice()));
+        assert_eq!(decode_base64url("Zm8=").as_deref(), Some(b"fo".as_slice()));
+
+        // Reject invalid lengths, non-URL alphabet, malformed padding, and non-canonical tail bits.
+        for invalid in ["A", "A===", "====", "a=aa", "ab+c", "ab/c", "AB", "Zm9"] {
+            assert_eq!(
+                decode_base64url(invalid),
+                None,
+                "expected None for {invalid:?}"
+            );
+        }
     }
 }

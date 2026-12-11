@@ -30,10 +30,18 @@ async fn get_sync_snapshot(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
 ) -> ApiResult<Json<SyncSnapshotResponse>> {
-    let uid = &auth.session.user.id;
-    let workspace_state = state.db.get_workspace_state(uid)?;
-    let drafts = state.db.list_user_drafts(uid)?;
-    let devices = state.chat.merged_devices(&state.db, uid)?;
+    let db = state.db.clone();
+    let chat = state.chat.clone();
+    let uid = auth.session.user.id;
+    let (workspace_state, drafts, devices) =
+        tokio::task::spawn_blocking(move || -> ApiResult<_> {
+            let workspace_state = db.get_workspace_state(&uid)?;
+            let drafts = db.list_user_drafts(&uid)?;
+            let devices = chat.merged_devices(&db, &uid)?;
+            Ok((workspace_state, drafts, devices))
+        })
+        .await
+        .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
 
     Ok(Json(SyncSnapshotResponse {
         state: workspace_state,
@@ -58,19 +66,27 @@ async fn update_workspace_state(
         ));
     }
 
+    let db = state.db.clone();
+    let chat = state.chat.clone();
+    let uid_for_db = auth.session.user.id.clone();
+    let (updated, devices) = tokio::task::spawn_blocking(move || -> ApiResult<_> {
+        let updated = db.update_workspace_state(&uid_for_db, &req)?;
+        chat.update_live_device_by_id(
+            &uid_for_db,
+            &updated.last_device_id,
+            &updated.last_device_label,
+            req.form_factor,
+            &updated.last_path,
+            &updated.last_activity_summary,
+            &updated.updated_at,
+        );
+        let devices = chat.merged_devices(&db, &uid_for_db).ok();
+        Ok((updated, devices))
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
+
     let uid = &auth.session.user.id;
-    let updated = state.db.update_workspace_state(uid, &req)?;
-
-    state.chat.update_live_device_by_id(
-        uid,
-        &updated.last_device_id,
-        &updated.last_device_label,
-        req.form_factor,
-        &updated.last_path,
-        &updated.last_activity_summary,
-        &updated.updated_at,
-    );
-
     state.chat.send_to_user(
         uid,
         WsServerEvent::WorkspaceStateSynced {
@@ -80,7 +96,7 @@ async fn update_workspace_state(
         },
     );
 
-    if let Ok(devices) = state.chat.merged_devices(&state.db, uid) {
+    if let Some(devices) = devices {
         state
             .chat
             .send_to_user(uid, WsServerEvent::DevicesUpdated { devices });
@@ -110,11 +126,14 @@ async fn upsert_draft(
         )));
     }
 
-    let uid = &auth.session.user.id;
-    let draft = state.db.upsert_user_draft(uid, &req)?;
+    let db = state.db.clone();
+    let uid_for_db = auth.session.user.id.clone();
+    let draft = tokio::task::spawn_blocking(move || db.upsert_user_draft(&uid_for_db, &req))
+        .await
+        .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
 
     state.chat.send_to_user(
-        uid,
+        &auth.session.user.id,
         WsServerEvent::DraftSynced {
             draft: draft.clone(),
         },
@@ -163,11 +182,16 @@ async fn delete_draft(
         None => "Browser".to_string(),
     };
 
-    let uid = &auth.session.user.id;
-    let revision = state.db.delete_user_draft(uid, &scope)?;
+    let db = state.db.clone();
+    let uid_for_db = auth.session.user.id.clone();
+    let scope_for_db = scope.clone();
+    let revision =
+        tokio::task::spawn_blocking(move || db.delete_user_draft(&uid_for_db, &scope_for_db))
+            .await
+            .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
 
     state.chat.send_to_user(
-        uid,
+        &auth.session.user.id,
         WsServerEvent::DraftCleared {
             scope: scope.clone(),
             origin_device_id,

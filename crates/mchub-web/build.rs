@@ -2,7 +2,11 @@ use std::env;
 use std::process::Command;
 
 fn main() {
-    for var in ["MCHUB_RELEASE_VERSION", "MCHUB_GIT_SHA", "MCHUB_BUILD_CHANNEL"] {
+    for var in [
+        "MCHUB_RELEASE_VERSION",
+        "MCHUB_GIT_SHA",
+        "MCHUB_BUILD_CHANNEL",
+    ] {
         println!("cargo:rerun-if-env-changed={var}");
     }
 

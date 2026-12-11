@@ -118,7 +118,7 @@
       "required": false,
       "secret": true,
       "default": "",
-      "description": "Optional 64-char hex key (32 raw bytes) or >=32-char passphrase (HKDF-SHA256) for encrypting stored Jellyfin/Jellyseerr session tokens. Auto-generated in /data/master.key (0600) if omitted."
+      "description": "Optional 64-char hex key (32 raw bytes) or >=32-char passphrase (Argon2id with persisted passphrase.salt mirrored in SQLite app_settings) for encrypting stored Jellyfin/Jellyseerr session tokens. Auto-generated in /data/master.key (0600) if omitted."
     },
     {
       "name": "MCHUB_SESSION_TTL_HOURS",
@@ -259,33 +259,131 @@
       "secret": false,
       "default": "mchub_server=info,tower_http=info",
       "description": "Server log level filter."
+    },
+    {
+      "name": "MCHUB_LOG_FORMAT",
+      "required": false,
+      "secret": false,
+      "default": "compact",
+      "description": "Server log output format: compact, pretty, or json."
+    },
+    {
+      "name": "MCHUB_METRICS_ENABLED",
+      "required": false,
+      "secret": false,
+      "default": "false",
+      "description": "Enable opt-in Prometheus text metrics at GET /metrics (direct non-proxied loopback only unless MCHUB_METRICS_TOKEN is set)."
+    },
+    {
+      "name": "MCHUB_METRICS_TOKEN",
+      "required": false,
+      "secret": true,
+      "default": "",
+      "description": "Optional >=32-char Bearer token protecting GET /metrics when MCHUB_METRICS_ENABLED=true."
+    },
+    {
+      "name": "MCHUB_BACKUP_S3_ENDPOINT",
+      "required": false,
+      "secret": false,
+      "default": "",
+      "description": "Optional S3-compatible endpoint URL for off-site AWS SigV4 SQLite backup uploads."
+    },
+    {
+      "name": "MCHUB_BACKUP_S3_BUCKET",
+      "required": false,
+      "secret": false,
+      "default": "",
+      "description": "Target bucket name for off-site SQLite backup uploads."
+    },
+    {
+      "name": "MCHUB_BACKUP_S3_REGION",
+      "required": false,
+      "secret": false,
+      "default": "us-east-1",
+      "description": "AWS SigV4 region for off-site SQLite backup uploads."
+    },
+    {
+      "name": "MCHUB_BACKUP_S3_PREFIX",
+      "required": false,
+      "secret": false,
+      "default": "mchub-backups/",
+      "description": "Optional object key prefix for off-site SQLite backup uploads."
+    },
+    {
+      "name": "MCHUB_BACKUP_S3_ACCESS_KEY_ID",
+      "required": false,
+      "secret": true,
+      "default": "",
+      "description": "Access key ID for off-site S3 SQLite backup uploads."
+    },
+    {
+      "name": "MCHUB_BACKUP_S3_SECRET_ACCESS_KEY",
+      "required": false,
+      "secret": true,
+      "default": "",
+      "description": "Secret access key for off-site S3 SQLite backup uploads."
+    },
+    {
+      "name": "MCHUB_BACKUP_S3_PATH_STYLE",
+      "required": false,
+      "secret": false,
+      "default": "true",
+      "description": "Use path-style URLs for S3-compatible backup uploads (set false for virtual-hosted style)."
+    },
+    {
+      "name": "MCHUB_WEB_PUSH_ENABLED",
+      "required": false,
+      "secret": false,
+      "default": "false",
+      "description": "Enable optional RFC 8291/8292 background PWA Web Push alerts under Account -> Notifications."
+    },
+    {
+      "name": "MCHUB_VAPID_PUBLIC_KEY",
+      "required": false,
+      "secret": false,
+      "default": "",
+      "description": "Optional unpadded base64url 65-byte P-256 VAPID public key (auto-generated into /data/vapid.key if omitted with private key)."
+    },
+    {
+      "name": "MCHUB_VAPID_PRIVATE_KEY",
+      "required": false,
+      "secret": true,
+      "default": "",
+      "description": "Optional unpadded base64url 32-byte P-256 VAPID private key paired with MCHUB_VAPID_PUBLIC_KEY."
+    },
+    {
+      "name": "MCHUB_VAPID_SUBJECT",
+      "required": false,
+      "secret": false,
+      "default": "",
+      "description": "Contact URI for VAPID JWT sub claim (mailto:... or https://...)."
     }
   ],
   "screenshots": [
     {
       "path": "docs/screenshots/home-dark.png",
       "caption": "Home hub with Continue Watching, Recently Added shelves, and Live TV (dark theme)",
-      "status": "placeholder"
+      "status": "ready"
     },
     {
       "path": "docs/screenshots/home-light.png",
       "caption": "Home hub in AetherFlow UI v2 light theme",
-      "status": "placeholder"
+      "status": "ready"
     },
     {
       "path": "docs/screenshots/discuss-desktop.png",
       "caption": "Community Chat with channels, media tags, reactions, and reply threads",
-      "status": "placeholder"
+      "status": "ready"
     },
     {
       "path": "docs/screenshots/issues-desktop.png",
       "caption": "Guided Help & Fixes workflow with device picker and Admin Operations drawer",
-      "status": "placeholder"
+      "status": "ready"
     },
     {
       "path": "docs/screenshots/mobile-dock.png",
       "caption": "Mobile & foldable layout with 5-tab bottom navigation dock",
-      "status": "placeholder"
+      "status": "ready"
     }
   ]
 }

@@ -53,6 +53,11 @@ struct DuplicateQuery {
     kind: Option<String>,
 }
 
+fn issue_for_broadcast(mut issue: IssueSummary) -> IssueSummary {
+    issue.viewer_voted = false;
+    issue
+}
+
 pub fn api_router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/", get(list_issues).post(create_issue))
@@ -83,6 +88,11 @@ async fn list_issues(
 
     let query = match params.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(q) => {
+            if let Err(retry_secs) = state.search_limiter.check_and_record(&auth.session.user.id) {
+                return Err(ApiError::TooManyRequests(format!(
+                    "Too many search requests. Wait {retry_secs}s and try again."
+                )));
+            }
             if q.chars().count() > MAX_SEARCH_QUERY_CHARS {
                 return Err(ApiError::BadRequest(format!(
                     "Search query exceeds {MAX_SEARCH_QUERY_CHARS} characters."
@@ -254,29 +264,52 @@ async fn create_issue(
         snapshot_token: None,
     };
 
-    let issue = state.db.create_issue_with_snapshot(
-        &auth.session.user.id,
-        &normalized,
-        &summary,
-        snapshot.as_ref(),
-    )?;
+    let state_for_db = Arc::clone(&state);
+    let uid = auth.session.user.id;
+    let (issue, counts, kick_outbox) = tokio::task::spawn_blocking(move || -> ApiResult<_> {
+        let issue = state_for_db.db.create_issue_with_snapshot(
+            &uid,
+            &normalized,
+            &summary,
+            snapshot.as_ref(),
+        )?;
+        let counts = state_for_db.db.issue_counts()?;
+        let alert = if issue.severity == IssueSeverity::Outage {
+            if state_for_db.db.claim_outage_alert(&issue.id)? {
+                Some(AlertEvent::OutageIssue(issue.clone()))
+            } else {
+                None
+            }
+        } else {
+            Some(AlertEvent::NewIssue(issue.clone()))
+        };
+        let kick_outbox = if let Some(ref alert_event) = alert {
+            match webhooks::enqueue_event_sync(&state_for_db, alert_event) {
+                Ok(rows) => !rows.is_empty(),
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        kind = alert_event.kind_str(),
+                        "Failed to enqueue alert into outbox"
+                    );
+                    false
+                }
+            }
+        } else {
+            false
+        };
+        Ok((issue, counts, kick_outbox))
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
 
     state.chat.broadcast(WsServerEvent::IssueCreated {
-        issue: issue.clone(),
-        counts: state.db.issue_counts()?,
+        issue: issue_for_broadcast(issue.clone()),
+        counts,
     });
 
-    let alert = if issue.severity == IssueSeverity::Outage {
-        if state.db.claim_outage_alert(&issue.id)? {
-            Some(AlertEvent::OutageIssue(issue.clone()))
-        } else {
-            None
-        }
-    } else {
-        Some(AlertEvent::NewIssue(issue.clone()))
-    };
-    if let Some(alert) = alert {
-        webhooks::enqueue_and_dispatch(Arc::clone(&state), alert).await;
+    if kick_outbox {
+        webhooks::kick_outbox_worker(Arc::clone(&state));
     }
 
     Ok((StatusCode::CREATED, Json(issue)))
@@ -326,13 +359,15 @@ async fn check_duplicates(
     Query(query): Query<DuplicateQuery>,
 ) -> ApiResult<Json<DuplicateCheckResponse>> {
     let kind = parse_optional_enum(query.kind.as_deref(), MediaKind::parse, "kind")?;
-    let title = query.title.as_deref().unwrap_or("").trim();
-    let matches = state.db.find_duplicate_issues(
-        query.item_id.as_deref(),
-        title,
-        kind,
-        &auth.session.user.id,
-    )?;
+    let item_id = query.item_id;
+    let title = query.title.unwrap_or_default().trim().to_string();
+    let db = state.db.clone();
+    let uid = auth.session.user.id;
+    let matches = tokio::task::spawn_blocking(move || {
+        db.find_duplicate_issues(item_id.as_deref(), &title, kind, &uid)
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
     Ok(Json(DuplicateCheckResponse { matches }))
 }
 
@@ -407,9 +442,12 @@ async fn update_issue(
 ) -> ApiResult<Json<IssueSummary>> {
     auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
 
-    let existing = state
-        .db
-        .get_issue(&id, &auth.session.user.id)?
+    let db = state.db.clone();
+    let id_c = id.clone();
+    let uid = auth.session.user.id.clone();
+    let existing = tokio::task::spawn_blocking(move || db.get_issue(&id_c, &uid))
+        .await
+        .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??
         .ok_or_else(|| ApiError::NotFound("Issue not found.".to_string()))?;
 
     if auth.session.user.is_admin {
@@ -424,10 +462,14 @@ async fn update_issue(
         ));
     }
 
-    if let Some(ref target_id) = existing.merged_into_id {
-        return Err(state
-            .db
-            .merged_target_conflict(target_id, "change status or details")?);
+    if let Some(target_id) = existing.merged_into_id {
+        let db = state.db.clone();
+        let conflict = tokio::task::spawn_blocking(move || {
+            db.merged_target_conflict(&target_id, "change status or details")
+        })
+        .await
+        .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
+        return Err(conflict);
     }
 
     if !is_admin {
@@ -510,88 +552,108 @@ async fn update_issue(
         _ => None,
     };
 
-    let admin_note_ref: Option<Option<&str>> =
-        admin_note_owned.as_ref().map(|inner| inner.as_deref());
+    let state_for_db = Arc::clone(&state);
+    let actor = auth.session.user;
+    let req_status = req.status;
+    let req_severity = req.severity;
+    let prev_severity = existing.severity;
+    let (updated, status_note_comment, counts, dispatch_outage) =
+        tokio::task::spawn_blocking(move || -> ApiResult<Option<_>> {
+            let admin_note_ref: Option<Option<&str>> =
+                admin_note_owned.as_ref().map(|inner| inner.as_deref());
+            let Some((updated, status_note_comment)) = state_for_db.db.update_issue(
+                &id,
+                &actor.id,
+                &actor.display_name,
+                req_status,
+                req_severity,
+                admin_note_ref,
+                status_note_body.as_deref(),
+            )?
+            else {
+                return Ok(None);
+            };
 
-    let updated = state
-        .db
-        .update_issue(
-            &id,
-            &auth.session.user.id,
-            &auth.session.user.display_name,
-            req.status,
-            req.severity,
-            admin_note_ref,
-            status_note_body.as_deref(),
-        )?
-        .ok_or_else(|| ApiError::NotFound("Issue not found.".to_string()))?;
+            if status_changed.is_some() || note_changed {
+                let title = if let Some(new_status) = status_changed {
+                    format!("{} moved to {}", updated.media_title, new_status.label())
+                } else {
+                    format!("Update on {}", updated.media_title)
+                };
+                let note = status_note_body.as_deref().unwrap_or(&updated.summary);
+                let link = format!("/issues?id={}", updated.id);
+                for uid in state_for_db.db.issue_watcher_ids(&id)? {
+                    if uid != actor.id {
+                        crate::notifications::notify_user(
+                            &state_for_db,
+                            &uid,
+                            NotificationKind::IssueStatus,
+                            &title,
+                            note,
+                            &link,
+                            Some(&actor.id),
+                        );
+                    }
+                }
+            }
 
-    if status_changed.is_some() || note_changed {
-        let title = if let Some(new_status) = status_changed {
-            format!("{} moved to {}", updated.media_title, new_status.label())
-        } else {
-            format!("Update on {}", updated.media_title)
-        };
-        let note = status_note_body.as_deref().unwrap_or(&updated.summary);
-        let link = format!("/issues?id={}", updated.id);
-        for uid in state.db.issue_watcher_ids(&id)? {
-            if uid != auth.session.user.id {
-                crate::notifications::notify_user(
-                    &state,
-                    &uid,
-                    NotificationKind::IssueStatus,
-                    &title,
-                    note,
-                    &link,
-                    Some(&auth.session.user.id),
+            if is_admin {
+                let _ = state_for_db.db.record_audit(
+                    Some(&actor),
+                    "issue_updated",
+                    "issue",
+                    &updated.id,
+                    &format!(
+                        "Updated [{}] -> {} ({})",
+                        updated.summary,
+                        updated.status.label(),
+                        updated.severity.label()
+                    ),
+                    None,
                 );
             }
-        }
-    }
 
-    if is_admin {
-        let _ = state.db.record_audit(
-            Some(&auth.session.user),
-            "issue_updated",
-            "issue",
-            &updated.id,
-            &format!(
-                "Updated [{}] -> {} ({})",
-                updated.summary,
-                updated.status.label(),
-                updated.severity.label()
-            ),
-            None,
-        );
-    }
+            let kick_outbox = if updated.severity == IssueSeverity::Outage
+                && prev_severity != IssueSeverity::Outage
+                && state_for_db.db.claim_outage_alert(&updated.id)?
+            {
+                let event = AlertEvent::OutageIssue(updated.clone());
+                match webhooks::enqueue_event_sync(&state_for_db, &event) {
+                    Ok(rows) => !rows.is_empty(),
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            kind = event.kind_str(),
+                            "Failed to enqueue outage alert into outbox"
+                        );
+                        false
+                    }
+                }
+            } else {
+                false
+            };
+            let counts = state_for_db.db.issue_counts()?;
+            Ok(Some((updated, status_note_comment, counts, kick_outbox)))
+        })
+        .await
+        .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??
+        .ok_or_else(|| ApiError::NotFound("Issue not found.".to_string()))?;
 
-    if updated.severity == IssueSeverity::Outage
-        && existing.severity != IssueSeverity::Outage
-        && state.db.claim_outage_alert(&updated.id)?
-    {
-        webhooks::enqueue_and_dispatch(
-            Arc::clone(&state),
-            AlertEvent::OutageIssue(updated.clone()),
-        )
-        .await;
+    if dispatch_outage {
+        webhooks::kick_outbox_worker(Arc::clone(&state));
     }
 
     state.chat.broadcast(WsServerEvent::IssueUpdated {
-        issue: updated.clone(),
-        counts: state.db.issue_counts()?,
+        issue: issue_for_broadcast(updated.clone()),
+        counts,
     });
 
-    if status_note_body
-        .as_deref()
-        .is_some_and(|s| !s.trim().is_empty())
-    {
-        if let Some(comment) = state.db.list_issue_comments(&id)?.into_iter().last() {
-            state.chat.broadcast(WsServerEvent::IssueCommentCreated {
-                issue_id: updated.id.clone(),
-                comment,
-                comment_count: updated.comment_count,
-            });
-        }
+    if let Some(comment) = status_note_comment {
+        state.chat.broadcast(WsServerEvent::IssueCommentCreated {
+            issue_id: updated.id.clone(),
+            comment,
+            comment_count: updated.comment_count,
+        });
     }
 
     Ok(Json(updated))
@@ -606,9 +668,12 @@ async fn delete_issue(
 ) -> ApiResult<Json<serde_json::Value>> {
     auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
 
-    let existing = state
-        .db
-        .get_issue(&id, &auth.session.user.id)?
+    let db = state.db.clone();
+    let id_c = id.clone();
+    let uid = auth.session.user.id.clone();
+    let existing = tokio::task::spawn_blocking(move || db.get_issue(&id_c, &uid))
+        .await
+        .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??
         .ok_or_else(|| ApiError::NotFound("Issue not found.".to_string()))?;
 
     let is_reporter_open =
@@ -648,7 +713,7 @@ async fn delete_issue(
     });
     for reopened in reopened_issues {
         state.chat.broadcast(WsServerEvent::IssueUpdated {
-            issue: reopened,
+            issue: issue_for_broadcast(reopened),
             counts: counts.clone(),
         });
     }
@@ -665,37 +730,60 @@ async fn vote_issue(
 ) -> ApiResult<Json<VoteResponse>> {
     auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
 
-    let target_id = state
-        .db
-        .resolve_canonical_issue_id(&id)?
-        .ok_or_else(|| ApiError::NotFound("Issue not found.".to_string()))?;
-
-    let vote = state
-        .db
-        .toggle_issue_vote(&target_id, &auth.session.user.id)?;
-    state.chat.broadcast(WsServerEvent::IssueVoted {
-        issue_id: target_id.clone(),
-        vote_count: vote.vote_count,
-        actor_id: auth.session.user.id.clone(),
-        actor_voted: vote.viewer_voted,
-        counts: state.db.issue_counts()?,
-    });
     let threshold = state.config.alert_vote_threshold;
     let has_channels = !state.config.configured_alert_channels().is_empty();
-    if vote.viewer_voted
-        && vote.vote_count >= threshold
-        && state
-            .db
-            .claim_vote_threshold_alert(&target_id, threshold, has_channels)?
-        && has_channels
-    {
-        if let Ok(Some(issue)) = state.db.get_issue(&target_id, &auth.session.user.id) {
-            webhooks::enqueue_and_dispatch(
-                Arc::clone(&state),
-                AlertEvent::VoteThreshold { issue, threshold },
-            )
-            .await;
-        }
+    let state_for_db = Arc::clone(&state);
+    let uid = auth.session.user.id.clone();
+    let (target_id, vote, counts, kick_outbox) =
+        tokio::task::spawn_blocking(move || -> ApiResult<Option<_>> {
+            let Some(target_id) = state_for_db.db.resolve_canonical_issue_id(&id)? else {
+                return Ok(None);
+            };
+            let vote = state_for_db.db.toggle_issue_vote(&target_id, &uid)?;
+            let counts = state_for_db.db.issue_counts()?;
+            let kick_outbox = if vote.viewer_voted
+                && vote.vote_count >= threshold
+                && state_for_db.db.claim_vote_threshold_alert(
+                    &target_id,
+                    threshold,
+                    has_channels,
+                )?
+                && has_channels
+            {
+                if let Some(issue) = state_for_db.db.get_issue(&target_id, &uid).ok().flatten() {
+                    let event = AlertEvent::VoteThreshold { issue, threshold };
+                    match webhooks::enqueue_event_sync(&state_for_db, &event) {
+                        Ok(rows) => !rows.is_empty(),
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                kind = event.kind_str(),
+                                "Failed to enqueue vote threshold alert into outbox"
+                            );
+                            false
+                        }
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            Ok(Some((target_id, vote, counts, kick_outbox)))
+        })
+        .await
+        .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??
+        .ok_or_else(|| ApiError::NotFound("Issue not found.".to_string()))?;
+
+    state.chat.broadcast(WsServerEvent::IssueVoted {
+        issue_id: target_id,
+        vote_count: vote.vote_count,
+        actor_id: auth.session.user.id,
+        actor_voted: vote.viewer_voted,
+        counts,
+    });
+    if kick_outbox {
+        webhooks::kick_outbox_worker(Arc::clone(&state));
     }
     Ok(Json(vote))
 }
@@ -711,9 +799,12 @@ pub async fn upload_screenshot(
     auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
     crate::moderation::ensure_not_muted(&state, &auth.session.user).await?;
 
-    let existing = state
-        .db
-        .get_issue(&id, &auth.session.user.id)?
+    let db = state.db.clone();
+    let id_c = id.clone();
+    let uid = auth.session.user.id.clone();
+    let existing = tokio::task::spawn_blocking(move || db.get_issue(&id_c, &uid))
+        .await
+        .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??
         .ok_or_else(|| ApiError::NotFound("Issue not found.".to_string()))?;
 
     if auth.session.user.is_admin {
@@ -726,10 +817,14 @@ pub async fn upload_screenshot(
         ));
     }
 
-    if let Some(ref target_id) = existing.merged_into_id {
-        return Err(state
-            .db
-            .merged_target_conflict(target_id, "change screenshots")?);
+    if let Some(target_id) = existing.merged_into_id {
+        let db = state.db.clone();
+        let conflict = tokio::task::spawn_blocking(move || {
+            db.merged_target_conflict(&target_id, "change screenshots")
+        })
+        .await
+        .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
+        return Err(conflict);
     }
 
     if !auth.session.user.is_admin {
@@ -795,7 +890,7 @@ pub async fn upload_screenshot(
         .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
 
     state.chat.broadcast(WsServerEvent::IssueUpdated {
-        issue: issue.clone(),
+        issue: issue_for_broadcast(issue.clone()),
         counts,
     });
 
@@ -860,9 +955,12 @@ pub async fn delete_screenshot(
 ) -> ApiResult<Json<serde_json::Value>> {
     auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
 
-    let existing = state
-        .db
-        .get_issue(&id, &auth.session.user.id)?
+    let db = state.db.clone();
+    let id_c = id.clone();
+    let uid = auth.session.user.id.clone();
+    let existing = tokio::task::spawn_blocking(move || db.get_issue(&id_c, &uid))
+        .await
+        .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??
         .ok_or_else(|| ApiError::NotFound("Issue not found.".to_string()))?;
 
     if auth.session.user.is_admin {
@@ -874,10 +972,14 @@ pub async fn delete_screenshot(
             "You do not have permission to remove this screenshot.".to_string(),
         ));
     }
-    if let Some(ref target_id) = existing.merged_into_id {
-        return Err(state
-            .db
-            .merged_target_conflict(target_id, "change screenshots")?);
+    if let Some(target_id) = existing.merged_into_id {
+        let db = state.db.clone();
+        let conflict = tokio::task::spawn_blocking(move || {
+            db.merged_target_conflict(&target_id, "change screenshots")
+        })
+        .await
+        .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
+        return Err(conflict);
     }
     if !auth.session.user.is_admin && existing.status != IssueStatus::Open {
         return Err(ApiError::Forbidden(
@@ -914,9 +1016,10 @@ pub async fn delete_screenshot(
     .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
 
     if let Some((issue, counts)) = updated {
-        state
-            .chat
-            .broadcast(WsServerEvent::IssueUpdated { issue, counts });
+        state.chat.broadcast(WsServerEvent::IssueUpdated {
+            issue: issue_for_broadcast(issue),
+            counts,
+        });
     }
 
     Ok(Json(serde_json::json!({ "ok": true })))
@@ -933,76 +1036,100 @@ async fn merge_issue(
     auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
     crate::admin::require_admin_revalidated(&state, &mut auth).await?;
 
-    let target_id = req.target_issue_id.trim();
+    let target_id = req.target_issue_id.trim().to_string();
     if target_id.is_empty() {
         return Err(ApiError::BadRequest("target_issue_id is required.".into()));
     }
 
-    let (merged, source_watchers) =
-        state
-            .db
-            .merge_issue(&id, target_id, &auth.session.user, req.note.as_deref())?;
-
-    let link = format!("/issues?id={}", merged.target.id);
-    let title = format!("Your report was merged into {}", merged.target.media_title);
-    let body = format!(
-        "\"{}\"{} — you'll get notified automatically when the main ticket updates.",
-        merged.target.summary,
-        req.note
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|n| format!(" ({n})"))
-            .unwrap_or_default()
-    );
-    for uid in source_watchers {
-        if uid != auth.session.user.id {
-            crate::notifications::notify_user(
-                &state,
-                &uid,
-                NotificationKind::IssueStatus,
-                &title,
-                &body,
-                &link,
-                Some(&auth.session.user.id),
-            );
-        }
-    }
-
-    let _ = state.db.record_audit(
-        Some(&auth.session.user),
-        "issue_merged",
-        "issue",
-        &merged.source.id,
-        &format!(
-            "Merged [{}] into [{}] (+{} vote(s))",
-            merged.source.summary, merged.target.summary, merged.votes_added
-        ),
-        None,
-    );
-
     let threshold = state.config.alert_vote_threshold;
     let has_channels = !state.config.configured_alert_channels().is_empty();
-    if merged.target.vote_count >= threshold
-        && state
-            .db
-            .claim_vote_threshold_alert(&merged.target.id, threshold, has_channels)?
-        && has_channels
-    {
-        webhooks::enqueue_and_dispatch(
-            Arc::clone(&state),
-            AlertEvent::VoteThreshold {
-                issue: merged.target.clone(),
-                threshold,
-            },
-        )
-        .await;
+    let state_for_db = Arc::clone(&state);
+    let actor = auth.session.user;
+    let note = req.note;
+    let (merged, counts, dispatch_threshold) =
+        tokio::task::spawn_blocking(move || -> ApiResult<_> {
+            let (merged, source_watchers) =
+                state_for_db
+                    .db
+                    .merge_issue(&id, &target_id, &actor, note.as_deref())?;
+
+            let link = format!("/issues?id={}", merged.target.id);
+            let title = format!("Your report was merged into {}", merged.target.media_title);
+            let body = format!(
+                "\"{}\"{} — you'll get notified automatically when the main ticket updates.",
+                merged.target.summary,
+                note.as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|n| format!(" ({n})"))
+                    .unwrap_or_default()
+            );
+            for uid in source_watchers {
+                if uid != actor.id {
+                    crate::notifications::notify_user(
+                        &state_for_db,
+                        &uid,
+                        NotificationKind::IssueStatus,
+                        &title,
+                        &body,
+                        &link,
+                        Some(&actor.id),
+                    );
+                }
+            }
+
+            let _ = state_for_db.db.record_audit(
+                Some(&actor),
+                "issue_merged",
+                "issue",
+                &merged.source.id,
+                &format!(
+                    "Merged [{}] into [{}] (+{} vote(s))",
+                    merged.source.summary, merged.target.summary, merged.votes_added
+                ),
+                None,
+            );
+
+            let dispatch_threshold = if merged.target.vote_count >= threshold
+                && state_for_db.db.claim_vote_threshold_alert(
+                    &merged.target.id,
+                    threshold,
+                    has_channels,
+                )?
+                && has_channels
+            {
+                let event = AlertEvent::VoteThreshold {
+                    issue: merged.target.clone(),
+                    threshold,
+                };
+                match webhooks::enqueue_event_sync(&state_for_db, &event) {
+                    Ok(rows) => !rows.is_empty(),
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            kind = event.kind_str(),
+                            "Failed to enqueue vote threshold alert into outbox"
+                        );
+                        false
+                    }
+                }
+            } else {
+                false
+            };
+            let counts = state_for_db.db.issue_counts()?;
+            Ok((merged, counts, dispatch_threshold))
+        })
+        .await
+        .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
+
+    if dispatch_threshold {
+        webhooks::kick_outbox_worker(Arc::clone(&state));
     }
 
     state.chat.broadcast(WsServerEvent::IssueMerged {
-        source: merged.source.clone(),
-        target: merged.target.clone(),
-        counts: state.db.issue_counts()?,
+        source: issue_for_broadcast(merged.source.clone()),
+        target: issue_for_broadcast(merged.target.clone()),
+        counts,
     });
 
     Ok(Json(merged))
@@ -1027,7 +1154,7 @@ async fn unmerge_issue(
             .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
 
     state.chat.broadcast(WsServerEvent::IssueUpdated {
-        issue: reopened.clone(),
+        issue: issue_for_broadcast(reopened.clone()),
         counts,
     });
     state.chat.broadcast(WsServerEvent::IssueCommentCreated {
@@ -1049,26 +1176,33 @@ async fn refresh_metadata(
     auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
     crate::admin::require_admin_revalidated(&state, &mut auth).await?;
 
-    let issue = state
-        .db
-        .get_issue(&id, &auth.session.user.id)?
+    let db = state.db.clone();
+    let uid = auth.session.user.id.clone();
+    let issue = tokio::task::spawn_blocking(move || db.get_issue(&id, &uid))
+        .await
+        .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??
         .ok_or_else(|| ApiError::NotFound("Issue not found.".to_string()))?;
-    let item_id = issue.media_item_id.as_deref().ok_or_else(|| {
+    let item_id = issue.media_item_id.ok_or_else(|| {
         ApiError::BadRequest("This ticket does not reference a Jellyfin item ID.".into())
     })?;
 
-    let resp = jellyfin::refresh_item_metadata(&state, &auth, item_id).await?;
-    let _ = state.db.record_audit(
-        Some(&auth.session.user),
-        "metadata_refreshed",
-        "issue",
-        &issue.id,
-        &format!(
-            "Triggered Jellyfin metadata refresh for {} ({item_id})",
-            issue.media_title
-        ),
-        None,
-    );
+    let resp = jellyfin::refresh_item_metadata(&state, &auth, &item_id).await?;
+    let db = state.db.clone();
+    let actor = auth.session.user;
+    let issue_id = issue.id;
+    let media_title = issue.media_title;
+    tokio::task::spawn_blocking(move || {
+        let _ = db.record_audit(
+            Some(&actor),
+            "metadata_refreshed",
+            "issue",
+            &issue_id,
+            &format!("Triggered Jellyfin metadata refresh for {media_title} ({item_id})"),
+            None,
+        );
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))?;
 
     Ok(Json(resp))
 }
@@ -1084,72 +1218,86 @@ async fn create_comment(
     auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
     crate::moderation::ensure_not_muted(&state, &auth.session.user).await?;
 
-    let issue = state
-        .db
-        .get_issue(&id, &auth.session.user.id)?
-        .ok_or_else(|| ApiError::NotFound("Issue not found.".to_string()))?;
+    let state_for_db = Arc::clone(&state);
+    let actor_id = auth.session.user.id;
+    let actor_display_name = auth.session.user.display_name;
+    let raw_body = req.body;
+    let comment = tokio::task::spawn_blocking(move || -> ApiResult<IssueComment> {
+        let issue = state_for_db
+            .db
+            .get_issue(&id, &actor_id)?
+            .ok_or_else(|| ApiError::NotFound("Issue not found.".to_string()))?;
 
-    if let Some(ref target_id) = issue.merged_into_id {
-        return Err(state.db.merged_target_conflict(target_id, "comment")?);
-    }
-
-    let body = require_trimmed(&req.body, MAX_COMMENT_BODY_CHARS, "body")?;
-
-    let comment = state
-        .db
-        .insert_issue_comment(&id, &auth.session.user.id, &body, false)?;
-
-    let comment_count = state
-        .db
-        .get_issue(&id, &auth.session.user.id)?
-        .map(|updated| updated.comment_count)
-        .unwrap_or(issue.comment_count + 1);
-
-    state.chat.broadcast(WsServerEvent::IssueCommentCreated {
-        issue_id: id.clone(),
-        comment: comment.clone(),
-        comment_count,
-    });
-
-    let link = format!("/issues?id={id}");
-    let mut notified: HashSet<String> = HashSet::new();
-    notified.insert(auth.session.user.id.clone());
-
-    let comment_title = format!("New comment on {}", issue.summary);
-    for uid in state.db.issue_watcher_ids(&id)? {
-        if notified.insert(uid.clone()) {
-            crate::notifications::notify_user(
-                &state,
-                &uid,
-                NotificationKind::IssueComment,
-                &comment_title,
-                &body,
-                &link,
-                Some(&auth.session.user.id),
-            );
+        if let Some(ref target_id) = issue.merged_into_id {
+            return Err(state_for_db
+                .db
+                .merged_target_conflict(target_id, "comment")?);
         }
-    }
 
-    let mentions = extract_mentions(&body);
-    if !mentions.is_empty() {
-        let mention_title = format!(
-            "{} mentioned you on {}",
-            auth.session.user.display_name, issue.media_title
-        );
-        for target in state.db.find_users_by_usernames(&mentions)? {
-            if notified.insert(target.id.clone()) {
+        let body = require_trimmed(&raw_body, MAX_COMMENT_BODY_CHARS, "body")?;
+
+        let comment = state_for_db
+            .db
+            .insert_issue_comment(&id, &actor_id, &body, false)?;
+
+        let comment_count = state_for_db
+            .db
+            .get_issue(&id, &actor_id)?
+            .map(|updated| updated.comment_count)
+            .unwrap_or(issue.comment_count + 1);
+
+        state_for_db
+            .chat
+            .broadcast(WsServerEvent::IssueCommentCreated {
+                issue_id: id.clone(),
+                comment: comment.clone(),
+                comment_count,
+            });
+
+        let link = format!("/issues?id={id}");
+        let mut notified: HashSet<String> = HashSet::new();
+        notified.insert(actor_id.clone());
+
+        let comment_title = format!("New comment on {}", issue.summary);
+        for uid in state_for_db.db.issue_watcher_ids(&id)? {
+            if notified.insert(uid.clone()) {
                 crate::notifications::notify_user(
-                    &state,
-                    &target.id,
-                    NotificationKind::Mention,
-                    &mention_title,
+                    &state_for_db,
+                    &uid,
+                    NotificationKind::IssueComment,
+                    &comment_title,
                     &body,
                     &link,
-                    Some(&auth.session.user.id),
+                    Some(&actor_id),
                 );
             }
         }
-    }
+
+        let mentions = extract_mentions(&body);
+        if !mentions.is_empty() {
+            let mention_title = format!(
+                "{actor_display_name} mentioned you on {}",
+                issue.media_title
+            );
+            for target in state_for_db.db.find_users_by_usernames(&mentions)? {
+                if notified.insert(target.id.clone()) {
+                    crate::notifications::notify_user(
+                        &state_for_db,
+                        &target.id,
+                        NotificationKind::Mention,
+                        &mention_title,
+                        &body,
+                        &link,
+                        Some(&actor_id),
+                    );
+                }
+            }
+        }
+
+        Ok(comment)
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
 
     Ok((StatusCode::CREATED, Json(comment)))
 }

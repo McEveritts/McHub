@@ -247,23 +247,6 @@ fn refocus_later(prev_id: String) {
     });
 }
 
-/// Keep Tab / Shift+Tab inside a drawer whose first and last stops are known.
-fn trap_tab(ev: &web_sys::KeyboardEvent, drawer_id: &str, first: &str, last: &str) {
-    if ev.key() != "Tab" {
-        return;
-    }
-    let current = active_id();
-    if ev.shift_key() {
-        if current == first || current == drawer_id {
-            ev.prevent_default();
-            focus_by_id(last);
-        }
-    } else if current == last {
-        ev.prevent_default();
-        focus_by_id(first);
-    }
-}
-
 #[component]
 pub fn IssuesPage() -> impl IntoView {
     let ctx = crate::app();
@@ -331,13 +314,12 @@ pub fn IssuesPage() -> impl IntoView {
     let pending_focus_issue_id = RwSignal::new(None::<String>);
     let pending_detail_focus = RwSignal::new(None::<&'static str>);
     let docked_two_pane = RwSignal::new(is_docked_two_pane());
-    let resize_handle = window_event_listener(leptos::ev::resize, move |_| {
+    crate::dialog::use_debounced_resize(100, move || {
         let next = is_docked_two_pane();
         if docked_two_pane.try_get_untracked() != Some(next) {
             let _ = docked_two_pane.try_set(next);
         }
     });
-    on_cleanup(move || resize_handle.remove());
 
     let playback_suggestion = RwSignal::new(None::<PlaybackSuggestion>);
     let playback_dismissed = RwSignal::new(false);
@@ -991,15 +973,66 @@ pub fn IssuesPage() -> impl IntoView {
             }
         }
         let q = filter_q_debounced.get_untracked();
-        let qt = q.trim().to_ascii_lowercase();
-        if !qt.is_empty() {
-            let hit = issue.summary.to_ascii_lowercase().contains(&qt)
-                || issue.media_title.to_ascii_lowercase().contains(&qt)
-                || issue.description.to_ascii_lowercase().contains(&qt)
-                || issue
-                    .symptom
-                    .as_deref()
-                    .is_some_and(|s| s.to_ascii_lowercase().contains(&qt));
+        let q = q.trim();
+        if !q.is_empty() {
+            // Mirror the server search contract (`build_fts5_match_query` + FTS5 unicode61):
+            // AND of word-prefix tokens across every indexed column, 1-char tokens dropped when
+            // longer ones exist, and a case-insensitive substring fallback for CJK or
+            // punctuation/emoji-only queries (where the server falls back to `LIKE`).
+            let fields: [Option<&str>; 6] = [
+                Some(issue.summary.as_str()),
+                Some(issue.media_title.as_str()),
+                issue.media_detail.as_deref(),
+                issue.symptom.as_deref(),
+                Some(issue.description.as_str()),
+                issue.platform_details.as_deref(),
+            ];
+            let is_cjk = |c: char| {
+                matches!(
+                    c as u32,
+                    0x3040..=0x30FF
+                        | 0x3400..=0x4DBF
+                        | 0x4E00..=0x9FFF
+                        | 0xAC00..=0xD7AF
+                        | 0xF900..=0xFAFF
+                        | 0x20000..=0x2EBEF
+                )
+            };
+            let raw_tokens: Vec<String> = q
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|t| !t.is_empty())
+                .map(str::to_lowercase)
+                .collect();
+            let hit = if q.chars().any(is_cjk) || raw_tokens.is_empty() {
+                let needle = q.to_lowercase();
+                fields
+                    .iter()
+                    .flatten()
+                    .any(|f| f.to_lowercase().contains(&needle))
+            } else {
+                let has_multi_char = raw_tokens.iter().any(|t| t.chars().count() >= 2);
+                let words: Vec<String> = fields
+                    .iter()
+                    .flatten()
+                    .flat_map(|f| {
+                        f.split(|c: char| !c.is_alphanumeric())
+                            .filter(|w| !w.is_empty())
+                            .map(str::to_lowercase)
+                            .collect::<Vec<_>>()
+                    })
+                    .collect();
+                raw_tokens
+                    .iter()
+                    .filter(|t| !has_multi_char || t.chars().count() >= 2)
+                    .take(12)
+                    .all(|token| {
+                        if token.chars().count() >= 2 {
+                            words.iter().any(|w| w.starts_with(token.as_str()))
+                        } else {
+                            words.iter().any(|w| w == token)
+                        }
+                    })
+            };
             if !hit {
                 return false;
             }
@@ -1040,7 +1073,11 @@ pub fn IssuesPage() -> impl IntoView {
                 has_loaded.try_set(true);
                 if matches_current_filters(&issue) {
                     issues.try_update(|list| {
-                        if !list.iter().any(|i| i.id == issue.id) {
+                        if let Some(existing) = list.iter_mut().find(|i| i.id == issue.id) {
+                            let voted = existing.viewer_voted;
+                            *existing = issue;
+                            existing.viewer_voted = voted;
+                        } else {
                             list.insert(0, issue);
                         }
                     });
@@ -1222,6 +1259,48 @@ pub fn IssuesPage() -> impl IntoView {
                                 }
                             }
                         });
+                    }
+                });
+            }
+            WsServerEvent::UserContentAnonymized {
+                user_id,
+                former_member,
+                removed_body,
+                resolved_issue_ids,
+            } => {
+                let resolved_set: std::collections::HashSet<&str> =
+                    resolved_issue_ids.iter().map(String::as_str).collect();
+                let anonymize_issue = |issue: &mut IssueSummary| {
+                    if issue.reporter.id == user_id {
+                        issue.reporter = former_member.clone();
+                        issue.has_playback_snapshot = false;
+                    }
+                    if resolved_set.contains(issue.id.as_str()) {
+                        issue.resolved_by = Some(former_member.display_name.clone());
+                    }
+                };
+                issues.try_update(|list| {
+                    for item in list.iter_mut() {
+                        anonymize_issue(item);
+                    }
+                });
+                duplicate_matches.try_update(|dups| {
+                    for item in dups.iter_mut() {
+                        anonymize_issue(item);
+                    }
+                });
+                detail_data.try_update(|opt| {
+                    if let Some(d) = opt {
+                        if d.issue.reporter.id == user_id {
+                            d.playback_snapshot = None;
+                        }
+                        anonymize_issue(&mut d.issue);
+                        for comment in d.comments.iter_mut() {
+                            if comment.author.id == user_id {
+                                comment.author = former_member.clone();
+                                comment.body = removed_body.clone();
+                            }
+                        }
                     }
                 });
             }
@@ -1460,7 +1539,10 @@ pub fn IssuesPage() -> impl IntoView {
     });
     on_cleanup(move || keydown_handle.remove());
 
-    let outside_handle = window_event_listener(leptos::ev::mousedown, move |ev| {
+    let outside_handle = window_event_listener(leptos::ev::pointerdown, move |ev| {
+        if !ev.is_primary() || ev.button() != 0 {
+            return;
+        }
         if suggest_open.try_get_untracked().unwrap_or(false)
             && !event_within(&ev, ".mh-suggest-field")
         {
@@ -1471,35 +1553,20 @@ pub fn IssuesPage() -> impl IntoView {
     on_cleanup(move || outside_handle.remove());
 
     let trap_report = move |ev: leptos::ev::KeyboardEvent| {
-        let last = if confirm_discard_report.get_untracked() {
-            REPORT_DISCARD_CONFIRM_ID
-        } else if form_submitting.get_untracked() {
-            REPORT_CANCEL_ID
-        } else {
-            REPORT_SUBMIT_ID
-        };
-        trap_tab(&ev, REPORT_DRAWER_ID, REPORT_CLOSE_ID, last);
+        crate::dialog::trap_tab_in_id(&ev, REPORT_DRAWER_ID);
     };
 
     let trap_detail = move |ev: leptos::ev::KeyboardEvent| {
         if is_docked_two_pane() {
             return;
         }
-        let has_body =
-            detail_error.get_untracked().is_none() && detail_data.with_untracked(Option::is_some);
-        let last = if !has_body {
-            DETAIL_CLOSE_ID
-        } else if comment_submitting.get_untracked()
-            || comment_body.with_untracked(|b| b.trim().is_empty())
-        {
-            COMMENT_INPUT_ID
-        } else {
-            COMMENT_SUBMIT_ID
-        };
-        trap_tab(&ev, DETAIL_DRAWER_ID, DETAIL_CLOSE_ID, last);
+        crate::dialog::trap_tab_in_id(&ev, DETAIL_DRAWER_ID);
     };
 
-    let backdrop_mousedown = move |ev: leptos::ev::MouseEvent| {
+    let backdrop_pointerdown = move |ev: web_sys::PointerEvent| {
+        if !ev.is_primary() || ev.button() != 0 {
+            return;
+        }
         let on_backdrop = ev.target().is_some() && ev.target() == ev.current_target();
         backdrop_pressed.set_value(on_backdrop);
     };
@@ -2444,7 +2511,7 @@ pub fn IssuesPage() -> impl IntoView {
             {move || match list_state.get() {
                 ListState::Failed => ().into_any(),
                 ListState::Skeleton => view! {
-                    <div class="af-v2-panel mh-issue-list" aria-busy="true">
+                    <div class="af-v2-panel mh-issue-list" role="status" aria-busy="true" aria-label="Loading issues">
                         <div class="af-v2-panel--pad af-v2-rows">
                             {(0..4).map(|_| view! { <div class="af-v2-skeleton" /> }).collect_view()}
                         </div>
@@ -2668,7 +2735,7 @@ pub fn IssuesPage() -> impl IntoView {
                     view! {
                         <div
                             class="mh-backdrop"
-                            on:mousedown=backdrop_mousedown
+                            on:pointerdown=backdrop_pointerdown
                             on:click=move |ev| {
                                 if backdrop_released(&ev) {
                                     close_report();
@@ -3431,7 +3498,7 @@ pub fn IssuesPage() -> impl IntoView {
                         <>
                         <div
                             class="mh-backdrop mh-issues-detail-scrim"
-                            on:mousedown=backdrop_mousedown
+                            on:pointerdown=backdrop_pointerdown
                             on:click=move |ev| {
                                 if backdrop_released(&ev) {
                                     close_detail();
@@ -3957,7 +4024,7 @@ pub fn IssuesPage() -> impl IntoView {
                                                                 view! {
                                                                     <div id=TRIAGE_BOX_ID class="mh-triage-box">
                                                                         <div class="mh-triage-head">
-                                                                            <h4 class="mh-form-step-title">"Duplicate locked"</h4>
+                                                                            <h3 class="mh-form-step-title">"Duplicate locked"</h3>
                                                                             {delete_controls(del_issue_id.clone())}
                                                                         </div>
                                                                         <p class="af-v2-hint">
@@ -3970,7 +4037,7 @@ pub fn IssuesPage() -> impl IntoView {
                                                                 view! {
                                                                     <div id=TRIAGE_BOX_ID class="mh-triage-box">
                                                                         <div class="mh-triage-head">
-                                                                            <h4 class="mh-form-step-title">"Update status & note"</h4>
+                                                                            <h3 class="mh-form-step-title">"Update status & note"</h3>
                                                                             <div class="af-v2-toolbar-group">
                                                                                 {jellyfin_admin_url.clone().map(|url| {
                                                                                     view! {
@@ -4184,9 +4251,9 @@ pub fn IssuesPage() -> impl IntoView {
                                                 }}
 
                                                 <section class="mh-form-section" aria-labelledby="issue-activity-title">
-                                                    <h4 id="issue-activity-title" class="mh-form-step-title">
+                                                    <h3 id="issue-activity-title" class="mh-form-step-title">
                                                         {format!("Activity ({comment_count})")}
-                                                    </h4>
+                                                    </h3>
                                                     <div class="mh-comments-list">
                                                         {if comments.is_empty() {
                                                             view! {

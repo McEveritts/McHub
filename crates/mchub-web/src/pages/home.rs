@@ -759,6 +759,12 @@ pub fn HomePage() -> impl IntoView {
             } => {
                 let _ = total_messages_count.try_update(|c| *c = c.saturating_sub(1));
             }
+            WsServerEvent::MessagesPurged {
+                messages: purged, ..
+            } => {
+                let root_count = purged.iter().filter(|m| m.parent_id.is_none()).count() as u64;
+                let _ = total_messages_count.try_update(|c| *c = c.saturating_sub(root_count));
+            }
             WsServerEvent::IssueCreated { counts, .. }
             | WsServerEvent::IssueUpdated { counts, .. }
             | WsServerEvent::IssueDeleted { counts, .. }

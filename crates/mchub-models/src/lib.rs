@@ -1315,6 +1315,14 @@ pub struct DeleteAccountDataResponse {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PurgedMessageRef {
+    pub id: String,
+    pub channel_slug: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[allow(clippy::large_enum_variant)]
 pub enum WsServerEvent {
@@ -1335,6 +1343,17 @@ pub enum WsServerEvent {
         id: String,
         channel_slug: String,
         parent_id: Option<String>,
+    },
+    MessagesPurged {
+        user_id: String,
+        messages: Vec<PurgedMessageRef>,
+    },
+    UserContentAnonymized {
+        user_id: String,
+        former_member: UserSummary,
+        removed_body: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        resolved_issue_ids: Vec<String>,
     },
     MessageReactionUpdated {
         message_id: String,
@@ -2673,6 +2692,63 @@ pub struct OpsStatusResponse {
     pub last_backup_at: Option<String>,
     #[serde(default)]
     pub alert_outbox: AlertOutboxHealth,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WebPushConfigResponse {
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_key: Option<String>,
+    pub subscription_count: usize,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WebPushSubscriptionKeys {
+    pub p256dh: String,
+    pub auth: String,
+}
+
+impl std::fmt::Debug for WebPushSubscriptionKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebPushSubscriptionKeys")
+            .field("p256dh", &"[REDACTED]")
+            .field("auth", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WebPushSubscriptionRequest {
+    pub endpoint: String,
+    pub keys: WebPushSubscriptionKeys,
+}
+
+impl std::fmt::Debug for WebPushSubscriptionRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebPushSubscriptionRequest")
+            .field("endpoint", &"[REDACTED]")
+            .field("keys", &self.keys)
+            .finish()
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WebPushUnsubscribeRequest {
+    pub endpoint: String,
+}
+
+impl std::fmt::Debug for WebPushUnsubscribeRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebPushUnsubscribeRequest")
+            .field("endpoint", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WebPushStatusResponse {
+    pub ok: bool,
+    pub subscription_count: usize,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

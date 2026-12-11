@@ -362,7 +362,7 @@ pub struct SelectionOutcome {
 }
 
 enum ReleaseCheck {
-    Eligible(SelectedRelease),
+    Eligible(Box<SelectedRelease>),
     SilentSkip,
     Rejected {
         reason: &'static str,
@@ -448,14 +448,14 @@ fn evaluate_release(
         UpdateChannel::Stable
     };
     let has_manifest = rel.assets.iter().any(|a| a.name == RELEASE_MANIFEST_ASSET);
-    ReleaseCheck::Eligible(SelectedRelease {
+    ReleaseCheck::Eligible(Box::new(SelectedRelease {
         release: rel.clone(),
         version,
         channel,
         asset_name,
         asset_size: (tarball.size > 0).then_some(tarball.size),
         has_manifest,
-    })
+    }))
 }
 
 fn bounded_tag_label(tag: &str) -> String {
@@ -490,7 +490,7 @@ pub fn select_release_for_channel(
                     None => true,
                 };
                 if is_newer {
-                    candidate = Some(selected);
+                    candidate = Some(*selected);
                 }
             }
             ReleaseCheck::SilentSkip => {}
@@ -538,7 +538,7 @@ pub fn find_release_by_tag(
         };
     };
     match evaluate_release(rel, None, arch, allowed_authors) {
-        ReleaseCheck::Eligible(selected) => Ok(selected),
+        ReleaseCheck::Eligible(selected) => Ok(*selected),
         ReleaseCheck::SilentSkip => Err(format!("Release '{tag}' is not eligible")),
         ReleaseCheck::Rejected { reason, detail } => {
             Err(format!("Release '{tag}' rejected ({reason}): {detail}"))
@@ -558,7 +558,10 @@ pub fn parse_sha256sums(contents: &str, target_filename: &str) -> Result<String,
         }
         let bytes = line.as_bytes();
         if bytes.len() < 67 || !bytes[..64].iter().all(|b| b.is_ascii_hexdigit()) {
-            return Err(format!("Malformed sha256sums.txt entry on line {}", idx + 1));
+            return Err(format!(
+                "Malformed sha256sums.txt entry on line {}",
+                idx + 1
+            ));
         }
         let hash_hex = &line[..64];
         let rest = &line[64..];
@@ -684,7 +687,9 @@ mod tests {
             draft: false,
             prerelease,
             published_at: Some("2026-01-01T00:00:00Z".to_string()),
-            html_url: Some(format!("https://github.com/McEveritts/McHub/releases/tag/{tag}")),
+            html_url: Some(format!(
+                "https://github.com/McEveritts/McHub/releases/tag/{tag}"
+            )),
             body: Some("notes".to_string()),
             author: author.map(|login| GitHubAuthor {
                 login: login.to_string(),
@@ -899,7 +904,12 @@ mod tests {
             make_release("v0.2.2", Some("attacker"), false, &[]),
             make_release("bad-tag", Some("mceveritts"), false, &[]),
             make_valid_release("v0.2.3", arch, true),
-            make_release("v0.2.4", Some("McEveritts"), false, &[("sha256sums.txt", 10)]),
+            make_release(
+                "v0.2.4",
+                Some("McEveritts"),
+                false,
+                &[("sha256sums.txt", 10)],
+            ),
             make_valid_release("v0.1.8-nightly.2.1", arch, true),
             make_valid_release("v0.1.8-nightly.10.1", arch, true),
             make_valid_release("v0.1.7", arch, false),
@@ -907,8 +917,14 @@ mod tests {
         ];
 
         let stable = select_release_for_channel(&releases, UpdateChannel::Stable, arch, &allowed());
-        assert_eq!(stable.candidate.as_ref().unwrap().release.tag_name, "v0.1.7");
-        assert_eq!(stable.candidate.as_ref().unwrap().channel, UpdateChannel::Stable);
+        assert_eq!(
+            stable.candidate.as_ref().unwrap().release.tag_name,
+            "v0.1.7"
+        );
+        assert_eq!(
+            stable.candidate.as_ref().unwrap().channel,
+            UpdateChannel::Stable
+        );
         assert!(stable.candidate.as_ref().unwrap().has_manifest);
         let reasons: Vec<(&str, &str)> = stable
             .skipped
@@ -956,7 +972,11 @@ mod tests {
             "v0.1.8"
         );
         assert_eq!(
-            nightly_upgrades_to_stable.candidate.as_ref().unwrap().channel,
+            nightly_upgrades_to_stable
+                .candidate
+                .as_ref()
+                .unwrap()
+                .channel,
             UpdateChannel::Stable
         );
     }

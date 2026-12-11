@@ -1,22 +1,105 @@
 #!/usr/bin/env python3
 """Post-build Trunk hook that externalizes inline <script type="module"> blocks
-into content-hashed .js files so dist/index.html complies with strict
-`script-src 'self' 'wasm-unsafe-eval'` CSP without 'unsafe-inline'.
+into content-hashed .js files (so dist/index.html complies with strict
+`script-src 'self' 'wasm-unsafe-eval'` CSP without 'unsafe-inline') and emits
+precompressed deterministic `.gz` (and, when brotli is available, `.br`)
+sidecars for eligible static assets.
 """
 
 from __future__ import annotations
 
 import base64
+import gzip
 import hashlib
 import os
 import re
+import shutil
+import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 INLINE_MODULE_RE = re.compile(
     r"<script\b([^>]*)>(.*?)</script>",
     re.IGNORECASE | re.DOTALL,
 )
+
+COMPRESSIBLE_SUFFIXES = frozenset(
+    {".js", ".wasm", ".css", ".svg", ".html", ".json", ".webmanifest"}
+)
+MIN_COMPRESS_BYTES = 256
+
+
+def _resolve_brotli_compressor() -> tuple[Callable[[Path, bytes], bytes] | None, str]:
+    try:
+        import brotli  # type: ignore[import-not-found]
+    except ImportError:
+        brotli_bin = shutil.which("brotli")
+        if brotli_bin is None:
+            return None, "none"
+
+        def _compress_cli(path: Path, _raw: bytes) -> bytes:
+            return subprocess.run(
+                [brotli_bin, "--best", "--stdout", "--", str(path)],
+                check=True,
+                stdout=subprocess.PIPE,
+            ).stdout
+
+        return _compress_cli, "cli"
+
+    def _compress_module(_path: Path, raw: bytes) -> bytes:
+        return brotli.compress(raw, quality=11)
+
+    return _compress_module, "python"
+
+
+def _write_or_remove_sidecar(sidecar: Path, compressed: bytes | None, raw_len: int) -> bool:
+    if compressed is not None and len(compressed) < raw_len:
+        if sidecar.is_symlink():
+            sidecar.unlink()
+        sidecar.write_bytes(compressed)
+        return True
+    if sidecar.is_file() and not sidecar.is_symlink():
+        sidecar.unlink(missing_ok=True)
+    return False
+
+
+def _generate_sidecars(dist_dir: Path) -> tuple[int, int, str]:
+    compress_br, br_backend = _resolve_brotli_compressor()
+    gz_written = 0
+    br_written = 0
+
+    for root, dirnames, filenames in os.walk(dist_dir, followlinks=False):
+        root_path = Path(root)
+        dirnames[:] = sorted(
+            d for d in dirnames if not d.startswith(".") and not (root_path / d).is_symlink()
+        )
+        for filename in sorted(filenames):
+            if filename.startswith("."):
+                continue
+            path = root_path / filename
+            if path.is_symlink() or not path.is_file():
+                continue
+            if path.suffix.lower() not in COMPRESSIBLE_SUFFIXES:
+                continue
+
+            raw = path.read_bytes()
+            gz_path = path.with_name(f"{path.name}.gz")
+            br_path = path.with_name(f"{path.name}.br")
+            if len(raw) < MIN_COMPRESS_BYTES:
+                _write_or_remove_sidecar(gz_path, None, len(raw))
+                _write_or_remove_sidecar(br_path, None, len(raw))
+                continue
+
+            gz_bytes = gzip.compress(raw, compresslevel=9, mtime=0)
+            if _write_or_remove_sidecar(gz_path, gz_bytes, len(raw)):
+                gz_written += 1
+
+            br_bytes = compress_br(path, raw) if compress_br is not None else None
+            if _write_or_remove_sidecar(br_path, br_bytes, len(raw)):
+                br_written += 1
+
+    return gz_written, br_written, br_backend
 
 
 def main() -> int:
@@ -56,6 +139,11 @@ def main() -> int:
 
     index_path.write_text(updated, encoding="utf-8")
     print(f"[finalize_dist] externalized {extracted} inline script(s) in {index_path}")
+    gz_written, br_written, br_backend = _generate_sidecars(dist_dir)
+    br_suffix = "" if br_backend != "none" else " (brotli unavailable)"
+    print(
+        f"[finalize_dist] wrote {gz_written} .gz and {br_written} .br sidecar(s) in {dist_dir}{br_suffix}"
+    )
     return 0
 
 

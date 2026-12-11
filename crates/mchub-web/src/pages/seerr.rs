@@ -220,7 +220,10 @@ pub fn SeerrPage() -> impl IntoView {
     });
     on_cleanup(move || keydown_handle.remove());
 
-    let outside_handle = window_event_listener(leptos::ev::mousedown, move |ev| {
+    let outside_handle = window_event_listener(leptos::ev::pointerdown, move |ev| {
+        if !ev.is_primary() || ev.button() != 0 {
+            return;
+        }
         if more_open.try_get_untracked().unwrap_or(false) && !event_within(&ev, ".mh-seerr-more") {
             more_open.set(false);
         }
@@ -731,7 +734,7 @@ pub fn SeerrPage() -> impl IntoView {
                     view! {
                         <div
                             class="mh-backdrop"
-                            on:mousedown=move |ev| {
+                            on:pointerdown=move |ev| {
                                 let on_backdrop = ev.target().is_some()
                                     && ev.target() == ev.current_target();
                                 backdrop_pressed.set_value(on_backdrop);

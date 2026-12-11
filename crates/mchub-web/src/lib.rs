@@ -5,6 +5,7 @@ pub mod admin_pulse;
 pub mod admin_updates;
 pub mod api;
 pub mod components;
+pub mod dialog;
 pub mod icons;
 pub mod modals;
 pub mod pages;
@@ -14,9 +15,10 @@ pub mod shell;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
+use std::panic::AssertUnwindSafe;
 
 use gloo_events::EventListener;
-use gloo_timers::future::TimeoutFuture;
+use gloo_timers::callback::Timeout;
 use leptos::prelude::*;
 use mchub_models::{
     AdminReportsResponse, Announcement, AnnouncementsResponse, ChannelsResponse, ConnectedDevice,
@@ -35,6 +37,9 @@ const TEXT_SIZE_STORAGE_KEY: &str = "mchub_text_size";
 const DEVICE_ID_STORAGE_KEY: &str = "mchub_device_id";
 const SIDEBAR_STORAGE_KEY: &str = "mchub_sidebar";
 const TOAST_DURATION_MS: u32 = 4_500;
+const TOAST_ERROR_DURATION_MS: u32 = 5_500;
+const TOAST_RESUME_MIN_MS: u32 = 800;
+const MAX_QUEUED_TOASTS: usize = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Route {
@@ -103,6 +108,24 @@ impl Route {
     }
 }
 
+pub(crate) fn page_title_for_route(is_authenticated: Option<bool>, path: &str) -> &'static str {
+    let route = Route::from_path(path);
+    if route == Route::Login || is_authenticated == Some(false) {
+        return "Sign in — McHub";
+    }
+    if is_authenticated != Some(true) {
+        return "McHub";
+    }
+    match route {
+        Route::Home => "Home — McHub",
+        Route::Seerr => "Requests — McHub",
+        Route::Discuss => "Chat — McHub",
+        Route::Issues => "Help & Fixes — McHub",
+        Route::Guide => "TV & App Setup — McHub",
+        Route::Login => "Sign in — McHub",
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingDiscussDraft {
     pub channel: String,
@@ -123,6 +146,86 @@ pub struct ToastItem {
     pub message: String,
     pub action_label: Option<String>,
     pub on_action: Option<Callback<()>>,
+    pub on_expire: Option<Callback<()>>,
+}
+
+fn default_toast_duration_ms(tone: &str) -> u32 {
+    if tone == "bad" {
+        TOAST_ERROR_DURATION_MS
+    } else {
+        TOAST_DURATION_MS
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct QueuedToast {
+    pub(crate) item: ToastItem,
+    pub(crate) duration_ms: u32,
+}
+
+/// Pure FIFO queue backing `AppContext::toast` with consecutive duplicate suppression
+/// and bounded waiting capacity (`MAX_QUEUED_TOASTS`, dropping the oldest waiting entry).
+#[derive(Clone, Default)]
+pub(crate) struct ToastQueueState {
+    pending: VecDeque<QueuedToast>,
+}
+
+impl ToastQueueState {
+    /// Returns `(display_immediately, evicted_to_expire)`.
+    pub(crate) fn enqueue(
+        &mut self,
+        active: Option<&ToastItem>,
+        incoming: QueuedToast,
+    ) -> (Option<QueuedToast>, Vec<ToastItem>) {
+        let Some(current) = active else {
+            return (Some(incoming), Vec::new());
+        };
+        if incoming.item.on_action.is_none() {
+            let tail = self.pending.back().map_or(current, |entry| &entry.item);
+            if tail.on_action.is_none()
+                && tail.tone == incoming.item.tone
+                && tail.message == incoming.item.message
+            {
+                return (None, Vec::new());
+            }
+        }
+        let mut evicted = Vec::new();
+        while self.pending.len() >= MAX_QUEUED_TOASTS {
+            let drop_idx = self
+                .pending
+                .iter()
+                .position(|entry| entry.item.on_action.is_none())
+                .unwrap_or(0);
+            if let Some(removed) = self.pending.remove(drop_idx) {
+                evicted.push(removed.item);
+            }
+        }
+        self.pending.push_back(incoming);
+        (None, evicted)
+    }
+
+    pub(crate) fn pop_next(&mut self) -> Option<QueuedToast> {
+        self.pending.pop_front()
+    }
+
+    pub(crate) fn drain_all(&mut self) -> Vec<ToastItem> {
+        self.pending.drain(..).map(|entry| entry.item).collect()
+    }
+}
+
+#[derive(Default)]
+struct ToastTimerState {
+    timeout: Option<Timeout>,
+    started_at_ms: Option<f64>,
+    remaining_ms: u32,
+    paused_hover: bool,
+    paused_focus: bool,
+}
+
+impl ToastTimerState {
+    fn is_paused(&self) -> bool {
+        self.paused_hover || self.paused_focus
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -497,6 +600,7 @@ pub struct AppContext {
     pub server_updated_version: RwSignal<Option<String>>,
     pub server_update_dismissed: RwSignal<bool>,
     boot_build_id: RwSignal<Option<String>>,
+    chrome_hydrated_for: RwSignal<Option<String>>,
     pub announcements: RwSignal<Vec<Announcement>>,
     pub notifications: RwSignal<Vec<NotificationItem>>,
     pub notification_prefs: RwSignal<NotificationPrefs>,
@@ -518,7 +622,8 @@ pub struct AppContext {
     pub last_remote_sync_label: RwSignal<Option<String>>,
     pub continuity_resume: RwSignal<Option<(String, String, String)>>,
     suppress_route_sync: RwSignal<bool>,
-    toast_seq: RwSignal<u64>,
+    toast_queue: RwSignal<ToastQueueState>,
+    toast_timer: StoredValue<RefCell<ToastTimerState>, LocalStorage>,
     ws_out_seq: RwSignal<u64>,
     ws_outbound_queue: StoredValue<RefCell<VecDeque<WsClientEvent>>, LocalStorage>,
     pending_sync: StoredValue<RefCell<PendingSyncQueue>, LocalStorage>,
@@ -567,6 +672,7 @@ impl AppContext {
 
     pub fn clear_session_state(&self) {
         let _ = self.session.try_set(None);
+        let _ = self.chrome_hydrated_for.try_set(None);
         let _ = self.auth_loading.try_set(false);
         let _ = self.ws_connected.try_set(false);
         let _ = self.online_users.try_set(Vec::new());
@@ -588,6 +694,7 @@ impl AppContext {
         let _ = self.connected_devices.try_set(Vec::new());
         let _ = self.last_remote_sync_label.try_set(None);
         let _ = self.continuity_resume.try_set(None);
+        self.clear_toasts();
         let _ = self
             .ws_outbound_queue
             .try_with_value(|q| q.borrow_mut().clear());
@@ -617,7 +724,6 @@ impl AppContext {
             )
         };
 
-        let _ = self.toast.try_set(None);
         let _ = self.session_expired_notice.try_set(Some(
             "Your session ended. Please sign in again.".to_string(),
         ));
@@ -931,7 +1037,14 @@ impl AppContext {
         }
 
         if state.revision > 0 {
-            if !pending_theme && (state.theme == "light" || state.theme == "dark") {
+            let local_id = self.local_device_id();
+            let has_local_theme = read_storage(THEME_STORAGE_KEY).is_some();
+            let should_apply_synced_theme = !pending_theme
+                && (state.theme == "light" || state.theme == "dark")
+                && (has_local_theme
+                    || state.theme == "light"
+                    || (!state.last_device_id.is_empty() && state.last_device_id != local_id));
+            if should_apply_synced_theme {
                 apply_theme_to_dom(&state.theme);
                 save_storage(THEME_STORAGE_KEY, &state.theme);
                 self.theme.set(state.theme.clone());
@@ -942,7 +1055,6 @@ impl AppContext {
                 self.text_size.set(state.text_size.clone());
             }
 
-            let local_id = self.local_device_id();
             let current_path = self.path.get_untracked();
             if !state.last_device_id.is_empty()
                 && state.last_device_id != local_id
@@ -975,7 +1087,14 @@ impl AppContext {
     }
 
     pub fn show_toast(&self, tone: &str, message: impl Into<String>) {
-        self.show_toast_inner(tone, message.into(), None, None, TOAST_DURATION_MS);
+        self.show_toast_inner(
+            tone,
+            message.into(),
+            None,
+            None,
+            None,
+            default_toast_duration_ms(tone),
+        );
     }
 
     pub fn show_toast_with_action(
@@ -991,8 +1110,205 @@ impl AppContext {
             message.into(),
             Some(action_label.into()),
             Some(on_action),
+            None,
             duration_ms,
         );
+    }
+
+    /// Shows an actionable toast whose `on_expire` callback fires only if the toast leaves the
+    /// screen without its action button being invoked (respecting FIFO delay and hover/focus pause).
+    pub fn show_toast_with_action_and_expire(
+        &self,
+        tone: &str,
+        message: impl Into<String>,
+        action_label: impl Into<String>,
+        on_action: Callback<()>,
+        on_expire: Callback<()>,
+        duration_ms: u32,
+    ) {
+        self.show_toast_inner(
+            tone,
+            message.into(),
+            Some(action_label.into()),
+            Some(on_action),
+            Some(on_expire),
+            duration_ms,
+        );
+    }
+
+    fn cancel_toast_timer(&self, reset_hover: bool) {
+        let old_timeout = self
+            .toast_timer
+            .try_with_value(|slot| {
+                let mut state = slot.borrow_mut();
+                state.started_at_ms = None;
+                state.remaining_ms = 0;
+                if reset_hover {
+                    state.paused_hover = false;
+                }
+                state.paused_focus = false;
+                state.timeout.take()
+            })
+            .flatten();
+        drop(old_timeout);
+    }
+
+    fn arm_toast_timer(&self, duration_ms: u32) {
+        let already_paused = self
+            .toast_timer
+            .try_with_value(|slot| {
+                let mut state = slot.borrow_mut();
+                if state.is_paused() {
+                    state.started_at_ms = None;
+                    state.remaining_ms = duration_ms.max(TOAST_RESUME_MIN_MS);
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+        if already_paused {
+            return;
+        }
+        // Force Rust 2021 to capture the full `AssertUnwindSafe` wrapper so `gloo-timers` 0.4's
+        // unwind-safety bound stays satisfied under unwind builds.
+        let ctx = AssertUnwindSafe(*self);
+        let timeout = Timeout::new(duration_ms, move || {
+            let _ = &ctx;
+            ctx.0.dismiss_toast();
+        });
+        let now_ms = js_sys::Date::now();
+        let old_timeout = self
+            .toast_timer
+            .try_with_value(|slot| {
+                let mut state = slot.borrow_mut();
+                state.started_at_ms = Some(now_ms);
+                state.remaining_ms = duration_ms;
+                state.timeout.replace(timeout)
+            })
+            .flatten();
+        drop(old_timeout);
+    }
+
+    fn clear_toasts(&self) {
+        self.cancel_toast_timer(true);
+        let prev_active = self.toast.try_get_untracked().flatten();
+        let queued = self
+            .toast_queue
+            .try_update(ToastQueueState::drain_all)
+            .unwrap_or_default();
+        let _ = self.toast.try_set(None);
+        if let Some(item) = prev_active {
+            if let Some(cb) = item.on_expire {
+                let _ = cb.try_run(());
+            }
+        }
+        for item in queued {
+            if let Some(cb) = item.on_expire {
+                let _ = cb.try_run(());
+            }
+        }
+    }
+
+    pub fn dismiss_toast(&self) {
+        self.dismiss_toast_inner(true);
+    }
+
+    /// Dismisses the active toast because the user triggered its action callback (skips `on_expire`).
+    pub fn dismiss_toast_after_action(&self) {
+        self.dismiss_toast_inner(false);
+    }
+
+    fn dismiss_toast_inner(&self, fire_expire: bool) {
+        let prev_active = self.toast.try_get_untracked().flatten();
+        let next = self
+            .toast_queue
+            .try_update(ToastQueueState::pop_next)
+            .flatten();
+        self.cancel_toast_timer(true);
+        match next {
+            Some(entry) => {
+                if self.toast.try_set(Some(entry.item)).is_none() {
+                    self.arm_toast_timer(entry.duration_ms);
+                }
+            }
+            None => {
+                let _ = self.toast.try_set(None);
+            }
+        }
+        if fire_expire {
+            if let Some(item) = prev_active {
+                if let Some(cb) = item.on_expire {
+                    let _ = cb.try_run(());
+                }
+            }
+        }
+    }
+
+    pub fn set_toast_hover_paused(&self, paused: bool) {
+        self.set_toast_pause_flag(true, paused);
+    }
+
+    pub fn set_toast_focus_paused(&self, paused: bool) {
+        self.set_toast_pause_flag(false, paused);
+    }
+
+    fn set_toast_pause_flag(&self, is_hover: bool, paused: bool) {
+        if paused {
+            let now_ms = js_sys::Date::now();
+            let old_timeout = self
+                .toast_timer
+                .try_with_value(|slot| {
+                    let mut state = slot.borrow_mut();
+                    let was_paused = state.is_paused();
+                    if is_hover {
+                        state.paused_hover = true;
+                    } else {
+                        state.paused_focus = true;
+                    }
+                    if was_paused || state.timeout.is_none() {
+                        return None;
+                    }
+                    let elapsed_ms = state.started_at_ms.map_or(0, |started| {
+                        (now_ms - started).clamp(0.0, f64::from(u32::MAX)) as u32
+                    });
+                    state.remaining_ms = state
+                        .remaining_ms
+                        .saturating_sub(elapsed_ms)
+                        .max(TOAST_RESUME_MIN_MS);
+                    state.started_at_ms = None;
+                    state.timeout.take()
+                })
+                .flatten();
+            drop(old_timeout);
+            return;
+        }
+
+        let has_active_toast = self
+            .toast
+            .try_with_untracked(Option::is_some)
+            .unwrap_or(false);
+        let remaining = self
+            .toast_timer
+            .try_with_value(|slot| {
+                let mut state = slot.borrow_mut();
+                if is_hover {
+                    state.paused_hover = false;
+                } else {
+                    state.paused_focus = false;
+                }
+                if !has_active_toast || state.is_paused() || state.timeout.is_some() {
+                    None
+                } else {
+                    Some(state.remaining_ms.max(TOAST_RESUME_MIN_MS))
+                }
+            })
+            .flatten();
+        if !has_active_toast {
+            self.cancel_toast_timer(true);
+        } else if let Some(ms) = remaining {
+            self.arm_toast_timer(ms);
+        }
     }
 
     fn show_toast_inner(
@@ -1001,6 +1317,7 @@ impl AppContext {
         message: String,
         action_label: Option<String>,
         on_action: Option<Callback<()>>,
+        on_expire: Option<Callback<()>>,
         duration_ms: u32,
     ) {
         // Avoid flashing a raw 401 error toast over the friendly session-ended banner on /login.
@@ -1013,23 +1330,35 @@ impl AppContext {
         {
             return;
         }
-        let seq = self.toast_seq.get_untracked().wrapping_add(1);
-        self.toast_seq.set(seq);
-        self.toast.set(Some(ToastItem {
-            tone: tone.to_string(),
-            message,
-            action_label,
-            on_action,
-        }));
-
-        let toast = self.toast;
-        let toast_seq = self.toast_seq;
-        spawn_local(async move {
-            TimeoutFuture::new(duration_ms).await;
-            if toast_seq.get_untracked() == seq {
-                toast.set(None);
+        let incoming = QueuedToast {
+            item: ToastItem {
+                tone: tone.to_string(),
+                message,
+                action_label,
+                on_action,
+                on_expire,
+            },
+            duration_ms,
+        };
+        let Some(active) = self.toast.try_get_untracked() else {
+            return;
+        };
+        let Some((immediate, evicted)) = self
+            .toast_queue
+            .try_update(|queue| queue.enqueue(active.as_ref(), incoming))
+        else {
+            return;
+        };
+        if let Some(next) = immediate {
+            if self.toast.try_set(Some(next.item)).is_none() {
+                self.arm_toast_timer(next.duration_ms);
             }
-        });
+        }
+        for item in evicted {
+            if let Some(cb) = item.on_expire {
+                let _ = cb.try_run(());
+            }
+        }
     }
 
     pub fn send_ws(&self, event: WsClientEvent) {
@@ -1111,11 +1440,12 @@ impl AppContext {
                             if ctx
                                 .toast
                                 .try_with_untracked(|t| {
-                                    t.as_ref().is_some_and(|item| item.message == "Back online.")
+                                    t.as_ref()
+                                        .is_some_and(|item| item.message == "Back online.")
                                 })
                                 .unwrap_or(false)
                             {
-                                let _ = ctx.toast.try_set(None);
+                                ctx.dismiss_toast();
                             }
                         }
                     }
@@ -1135,8 +1465,41 @@ impl AppContext {
     }
 
     fn hydrate_hub_chrome_inner(&self, is_initial_boot: bool) {
+        let Some(started_uid) = self
+            .session
+            .try_with_untracked(|s| s.as_ref().map(|x| x.user.id.clone()))
+            .flatten()
+        else {
+            return;
+        };
+        let boot_uid = if is_initial_boot {
+            let already_hydrated = self
+                .chrome_hydrated_for
+                .try_with_untracked(|id| id.as_deref() == Some(started_uid.as_str()))
+                .unwrap_or(false);
+            if already_hydrated {
+                return;
+            }
+            let _ = self.chrome_hydrated_for.try_set(Some(started_uid.clone()));
+            Some(started_uid.clone())
+        } else {
+            None
+        };
         let ctx = *self;
         spawn_local(async move {
+            let is_same_user = || {
+                ctx.session
+                    .try_with_untracked(|s| s.as_ref().is_some_and(|x| x.user.id == started_uid))
+                    .unwrap_or(false)
+            };
+            let is_same_admin = || {
+                ctx.session
+                    .try_with_untracked(|s| {
+                        s.as_ref()
+                            .is_some_and(|x| x.user.id == started_uid && x.user.is_admin)
+                    })
+                    .unwrap_or(false)
+            };
             let (ann_res, notif_res, chan_res, iss_res, sync_res) = futures::future::join5(
                 api::api_get::<AnnouncementsResponse>("/api/hub/announcements"),
                 api::api_get::<NotificationsResponse>("/api/hub/notifications?limit=30"),
@@ -1146,8 +1509,23 @@ impl AppContext {
             )
             .await;
 
-            if ctx.session.try_get_untracked().flatten().is_none() {
+            if !is_same_user() {
                 return;
+            }
+            let any_ok = ann_res.is_ok()
+                || notif_res.is_ok()
+                || chan_res.is_ok()
+                || iss_res.is_ok()
+                || sync_res.is_ok();
+            if let Some(uid) = boot_uid {
+                if !any_ok {
+                    let _ = ctx.chrome_hydrated_for.try_update(|slot| {
+                        if slot.as_deref() == Some(uid.as_str()) {
+                            *slot = None;
+                        }
+                    });
+                    return;
+                }
             }
             if let Ok(ann) = ann_res {
                 let _ = ctx.announcements.try_set(ann.announcements);
@@ -1177,40 +1555,33 @@ impl AppContext {
             if let Ok(snap) = sync_res {
                 ctx.apply_sync_snapshot(snap);
             }
-            let is_admin = ctx
-                .session
-                .try_get_untracked()
-                .flatten()
-                .is_some_and(|s| s.user.is_admin);
-            if is_admin {
+            if is_same_admin() {
                 if let Ok(rep) = api::api_get::<AdminReportsResponse>(
                     "/api/hub/admin/reports?status=open&limit=1",
                 )
                 .await
                 {
-                    let _ = ctx.open_reports_count.try_set(rep.open_count);
+                    if is_same_admin() {
+                        let _ = ctx.open_reports_count.try_set(rep.open_count);
+                    }
                 }
                 let is_demo = ctx
                     .config
                     .try_get_untracked()
                     .flatten()
                     .is_some_and(|c| c.demo_mode);
-                if !is_demo
-                    && ctx
-                        .session
-                        .try_get_untracked()
-                        .flatten()
-                        .is_some_and(|s| s.user.is_admin)
-                {
+                if !is_demo && is_same_admin() {
                     if let Ok(upd) =
                         api::api_get::<UpdateStatusResponse>("/api/hub/admin/updates").await
                     {
-                        let tag = if upd.mode != UpdateMode::Demo && upd.update_available {
-                            upd.available.map(|r| r.tag)
-                        } else {
-                            None
-                        };
-                        let _ = ctx.update_available_tag.try_set(tag);
+                        if is_same_admin() {
+                            let tag = if upd.mode != UpdateMode::Demo && upd.update_available {
+                                upd.available.map(|r| r.tag)
+                            } else {
+                                None
+                            };
+                            let _ = ctx.update_available_tag.try_set(tag);
+                        }
                     }
                 }
             }
@@ -1218,7 +1589,6 @@ impl AppContext {
     }
 
     pub fn finish_account_deleted(&self) {
-        let _ = self.toast.try_set(None);
         let _ = self.session_expired_notice.try_set(None);
         let _ = self.account_deleted_notice.try_set(Some(
             "Your McHub data has been deleted. Your media account stays — sign in again anytime to start fresh."
@@ -1233,6 +1603,7 @@ impl AppContext {
     pub fn logout(&self) {
         let ctx = *self;
         spawn_local(async move {
+            account::unsubscribe_current_browser_push().await;
             let _ = api::api_post_empty::<serde_json::Value>("/api/hub/auth/logout").await;
             ctx.session_expired_notice.set(None);
             ctx.account_deleted_notice.set(None);
@@ -1278,13 +1649,19 @@ pub(crate) fn apply_theme_to_dom(theme: &str) {
         let _ = root.set_attribute("data-theme", normalized);
         let _ = root.set_attribute("class", if normalized == "dark" { "dark" } else { "" });
     }
-    if let Ok(Some(meta)) = doc.query_selector("meta[name='theme-color']") {
-        let color = if normalized == "light" {
-            "#f4f6fa"
-        } else {
-            "#07090e"
-        };
-        let _ = meta.set_attribute("content", color);
+    let color = if normalized == "light" {
+        "#f4f6fa"
+    } else {
+        "#07090e"
+    };
+    for selector in [
+        "meta[name='theme-color'][media*='dark']",
+        "meta[name='theme-color'][media*='light']",
+        "meta[name='theme-color']:not([media])",
+    ] {
+        if let Ok(Some(meta)) = doc.query_selector(selector) {
+            let _ = meta.set_attribute("content", color);
+        }
     }
 }
 
@@ -1312,11 +1689,26 @@ fn load_or_create_device_id() -> String {
     generated
 }
 
+fn default_system_theme() -> String {
+    let prefers_light = web_sys::window()
+        .and_then(|w| {
+            w.match_media("(prefers-color-scheme: light)")
+                .ok()
+                .flatten()
+        })
+        .is_some_and(|mql| mql.matches());
+    if prefers_light {
+        "light".to_string()
+    } else {
+        "dark".to_string()
+    }
+}
+
 #[component]
 pub fn App() -> impl IntoView {
     let initial_theme = read_storage(THEME_STORAGE_KEY)
         .filter(|v| v == "light" || v == "dark")
-        .unwrap_or_else(|| "dark".to_string());
+        .unwrap_or_else(default_system_theme);
     apply_theme_to_dom(&initial_theme);
 
     let initial_text_size = read_storage(TEXT_SIZE_STORAGE_KEY)
@@ -1355,6 +1747,7 @@ pub fn App() -> impl IntoView {
         server_updated_version: RwSignal::new(None),
         server_update_dismissed: RwSignal::new(false),
         boot_build_id: RwSignal::new(None),
+        chrome_hydrated_for: RwSignal::new(None),
         announcements: RwSignal::new(Vec::new()),
         notifications: RwSignal::new(Vec::new()),
         notification_prefs: RwSignal::new(NotificationPrefs::default()),
@@ -1376,7 +1769,8 @@ pub fn App() -> impl IntoView {
         last_remote_sync_label: RwSignal::new(None),
         continuity_resume: RwSignal::new(None),
         suppress_route_sync: RwSignal::new(false),
-        toast_seq: RwSignal::new(0),
+        toast_queue: RwSignal::new(ToastQueueState::default()),
+        toast_timer: StoredValue::new_local(RefCell::new(ToastTimerState::default())),
         ws_out_seq: RwSignal::new(0),
         ws_outbound_queue: StoredValue::new_local(RefCell::new(VecDeque::new())),
         pending_sync: StoredValue::new_local(RefCell::new(PendingSyncQueue::default())),
@@ -1386,12 +1780,33 @@ pub fn App() -> impl IntoView {
     api::set_unauthorized_handler(move || {
         ctx.handle_session_expired();
     });
-    on_cleanup(api::clear_unauthorized_handler);
+    on_cleanup(move || {
+        ctx.cancel_toast_timer(true);
+        api::clear_unauthorized_handler();
+    });
 
     // Persist sidebar expansion preference.
     Effect::new(move |_| {
         let expanded = ctx.sidebar_expanded.get();
         save_storage(SIDEBAR_STORAGE_KEY, if expanded { "true" } else { "false" });
+    });
+
+    // Keep `document.title` synchronized with auth status and active route.
+    Effect::new(move |_| {
+        let has_session = ctx.session.with(Option::is_some);
+        let is_authenticated = if has_session {
+            Some(true)
+        } else if ctx.auth_loading.get() {
+            None
+        } else {
+            Some(false)
+        };
+        let title = ctx
+            .path
+            .with(|path| page_title_for_route(is_authenticated, path));
+        if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+            doc.set_title(title);
+        }
     });
 
     // Sync client-side router with browser Back / Forward navigation.
@@ -1478,9 +1893,11 @@ mod tests {
         }
 
         // Partial echo (older state) must NOT clear the queue.
-        let mut stale = UserWorkspaceState::default();
-        stale.theme = "light".to_string();
-        stale.last_path = "/".to_string();
+        let stale = UserWorkspaceState {
+            theme: "light".to_string(),
+            last_path: "/".to_string(),
+            ..Default::default()
+        };
         q.ack_workspace_synced(&stale, "dev-1", "dev-1");
         assert_eq!(q.events_to_replay().len(), 1);
 
@@ -1561,5 +1978,110 @@ mod tests {
         q.ack_draft_synced(&local_map["chat:tv"], "dev-1");
         q.ack_draft_cleared("chat:movies", "dev-1", "dev-1");
         assert!(q.events_to_replay().is_empty());
+    }
+
+    fn make_toast(tone: &str, message: &str) -> QueuedToast {
+        QueuedToast {
+            item: ToastItem {
+                tone: tone.to_string(),
+                message: message.to_string(),
+                action_label: None,
+                on_action: None,
+                on_expire: None,
+            },
+            duration_ms: default_toast_duration_ms(tone),
+        }
+    }
+
+    #[test]
+    fn toast_queue_preserves_fifo_dedups_consecutive_and_caps_capacity() {
+        let mut queue = ToastQueueState::default();
+
+        let (first, _) = queue.enqueue(None, make_toast("ok", "Saved"));
+        let first = first.expect("first toast displays immediately");
+        assert_eq!(first.duration_ms, TOAST_DURATION_MS);
+        let active = first.item;
+
+        // Consecutive duplicate matching the active toast is dropped.
+        assert!(queue
+            .enqueue(Some(&active), make_toast("ok", "Saved"))
+            .0
+            .is_none());
+
+        // Same text with a different tone is distinct and queued with error duration.
+        assert!(queue
+            .enqueue(Some(&active), make_toast("bad", "Saved"))
+            .0
+            .is_none());
+        // Consecutive duplicate matching the tail of the queue is dropped.
+        assert!(queue
+            .enqueue(Some(&active), make_toast("bad", "Saved"))
+            .0
+            .is_none());
+        // Non-consecutive repeat is allowed.
+        assert!(queue
+            .enqueue(Some(&active), make_toast("ok", "Saved"))
+            .0
+            .is_none());
+
+        let next_a = queue.pop_next().expect("second toast");
+        assert_eq!(next_a.item.tone, "bad");
+        assert_eq!(next_a.item.message, "Saved");
+        assert_eq!(next_a.duration_ms, TOAST_ERROR_DURATION_MS);
+
+        let next_b = queue.pop_next().expect("third toast");
+        assert_eq!(next_b.item.tone, "ok");
+        assert_eq!(next_b.item.message, "Saved");
+        assert!(queue.pop_next().is_none());
+
+        // Overflow drops the oldest queued waiting item while keeping MAX_QUEUED_TOASTS entries.
+        for idx in 1..=(MAX_QUEUED_TOASTS + 2) {
+            assert!(queue
+                .enqueue(Some(&active), make_toast("ok", &format!("msg-{idx}")))
+                .0
+                .is_none());
+        }
+        // Duplicate at the tail of a full queue does not evict the oldest entry.
+        assert!(queue
+            .enqueue(
+                Some(&active),
+                make_toast("ok", &format!("msg-{}", MAX_QUEUED_TOASTS + 2)),
+            )
+            .0
+            .is_none());
+
+        let drained: Vec<String> = std::iter::from_fn(|| queue.pop_next())
+            .map(|entry| entry.item.message)
+            .collect();
+        assert_eq!(drained, vec!["msg-3", "msg-4", "msg-5", "msg-6", "msg-7"]);
+    }
+
+    #[test]
+    fn page_title_for_route_maps_auth_state_and_known_paths() {
+        assert_eq!(page_title_for_route(Some(false), "/"), "Sign in — McHub");
+        assert_eq!(
+            page_title_for_route(Some(false), "/issues"),
+            "Sign in — McHub"
+        );
+        assert_eq!(page_title_for_route(None, "/"), "McHub");
+        assert_eq!(page_title_for_route(None, "/login"), "Sign in — McHub");
+        assert_eq!(page_title_for_route(Some(true), "/"), "Home — McHub");
+        assert_eq!(
+            page_title_for_route(Some(true), "/seerr/movie/42"),
+            "Requests — McHub"
+        );
+        assert_eq!(
+            page_title_for_route(Some(true), "/discuss?channel=tv"),
+            "Chat — McHub"
+        );
+        assert_eq!(
+            page_title_for_route(Some(true), "/issues"),
+            "Help & Fixes — McHub"
+        );
+        assert_eq!(
+            page_title_for_route(Some(true), "/guide"),
+            "TV & App Setup — McHub"
+        );
+        assert_eq!(page_title_for_route(Some(true), "/unknown"), "Home — McHub");
     }
 }

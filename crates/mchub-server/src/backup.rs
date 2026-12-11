@@ -1,15 +1,25 @@
+use std::fmt;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use mchub_models::{BackupFileInfo, BackupStatusResponse, UserSummary};
+use sha2::{Digest, Sha256};
 use tracing::{info, warn};
+use url::{Host, Url};
+use zeroize::Zeroizing;
 
 use crate::{
-    config::Config,
+    config::{Config, S3BackupConfig},
+    crypto::hmac_sha256,
     error::{ApiError, ApiResult},
     state::AppState,
 };
+
+const MAX_S3_BACKUP_UPLOAD_BYTES: u64 = 512 * 1024 * 1024;
+const S3_BACKUP_CONTENT_TYPE: &str = "application/vnd.sqlite3";
+const S3_SIGNED_HEADERS: &str = "content-type;host;x-amz-content-sha256;x-amz-date";
 
 pub fn run_backup(state: &AppState, actor: Option<&UserSummary>) -> ApiResult<BackupFileInfo> {
     let _guard = state.backup_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -229,11 +239,461 @@ fn scan_backup_files(dir: &Path, prefix: &str) -> Vec<BackupFileInfo> {
     out.into_iter().map(|(_, info)| info).collect()
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub struct SignedS3Put {
+    pub url: String,
+    pub host: String,
+    pub amz_date: String,
+    pub payload_sha256: String,
+    pub authorization: String,
+}
+
+impl fmt::Debug for SignedS3Put {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SignedS3Put")
+            .field("url", &self.url)
+            .field("host", &self.host)
+            .field("amz_date", &self.amz_date)
+            .field("payload_sha256", &self.payload_sha256)
+            .field("authorization", &"[REDACTED]")
+            .finish()
+    }
+}
+
+fn uri_encode_s3_path(path: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(path.len());
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~' | b'/') {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+pub fn build_s3_object_target(
+    cfg: &S3BackupConfig,
+    object_key: &str,
+) -> Result<(String, String, String), String> {
+    let parsed = Url::parse(cfg.endpoint.trim())
+        .map_err(|_| "Invalid S3 backup endpoint URL".to_string())?;
+    let scheme = match parsed.scheme() {
+        "http" => "http",
+        "https" => "https",
+        _ => return Err("S3 backup endpoint must use http or https scheme".to_string()),
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("S3 backup endpoint must not contain embedded credentials".to_string());
+    }
+    if parsed.query().is_some() {
+        return Err("S3 backup endpoint must not contain a query string".to_string());
+    }
+    if parsed.fragment().is_some() {
+        return Err("S3 backup endpoint must not contain a fragment".to_string());
+    }
+    let host = parsed
+        .host()
+        .ok_or_else(|| "S3 backup endpoint must include a host".to_string())?;
+    if cfg.bucket.is_empty() || cfg.bucket.contains('/') {
+        return Err("S3 backup bucket name is invalid".to_string());
+    }
+
+    let non_default_port = parsed
+        .port()
+        .filter(|&port| !matches!((scheme, port), ("http", 80) | ("https", 443)));
+
+    let raw_base = parsed.path().trim_end_matches('/');
+    let base_path = if raw_base.is_empty() || raw_base.starts_with('/') {
+        raw_base.to_string()
+    } else {
+        format!("/{raw_base}")
+    };
+    let encoded_key = uri_encode_s3_path(object_key);
+
+    let (target_host, canonical_uri) = if cfg.path_style {
+        let host_str = match host {
+            Host::Domain(domain) => {
+                if domain.is_empty() {
+                    return Err("S3 backup endpoint must include a host".to_string());
+                }
+                domain.to_string()
+            }
+            Host::Ipv4(addr) => addr.to_string(),
+            Host::Ipv6(addr) => format!("[{addr}]"),
+        };
+        let encoded_bucket = uri_encode_s3_path(&cfg.bucket);
+        (
+            host_str,
+            format!("{base_path}/{encoded_bucket}/{encoded_key}"),
+        )
+    } else {
+        let domain = match host {
+            Host::Domain(domain) => {
+                if domain.is_empty() {
+                    return Err("S3 backup endpoint must include a host".to_string());
+                }
+                domain
+            }
+            Host::Ipv4(_) | Host::Ipv6(_) => {
+                return Err(
+                    "Virtual-hosted-style S3 endpoints do not support IP literal hosts; set MCHUB_BACKUP_S3_PATH_STYLE=true"
+                        .to_string(),
+                );
+            }
+        };
+        if !cfg
+            .bucket
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+        {
+            return Err(
+                "S3 backup bucket contains invalid characters for virtual-hosted-style endpoint"
+                    .to_string(),
+            );
+        }
+        let host_str = format!("{}.{domain}", cfg.bucket.to_ascii_lowercase());
+        (host_str, format!("{base_path}/{encoded_key}"))
+    };
+
+    let host_header = match non_default_port {
+        Some(port) => format!("{target_host}:{port}"),
+        None => target_host,
+    };
+    let full_url = format!("{scheme}://{host_header}{canonical_uri}");
+    Ok((full_url, host_header, canonical_uri))
+}
+
+pub fn sign_s3_put(
+    cfg: &S3BackupConfig,
+    object_key: &str,
+    payload_sha256_hex: &str,
+    now: DateTime<Utc>,
+) -> Result<SignedS3Put, String> {
+    if cfg.region.is_empty()
+        || cfg
+            .region
+            .bytes()
+            .any(|b| b.is_ascii_control() || b == b' ' || b == b'/')
+    {
+        return Err("S3 backup region is invalid".to_string());
+    }
+    if cfg.access_key_id.is_empty()
+        || cfg.secret_access_key.is_empty()
+        || cfg
+            .access_key_id
+            .bytes()
+            .any(|b| b.is_ascii_control() || b == b'/')
+    {
+        return Err("S3 backup credentials are invalid".to_string());
+    }
+    if payload_sha256_hex.bytes().any(|b| b.is_ascii_control()) {
+        return Err("S3 backup payload digest is invalid".to_string());
+    }
+
+    let (url, host, canonical_uri) = build_s3_object_target(cfg, object_key)?;
+    let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
+    let date_stamp = now.format("%Y%m%d").to_string();
+
+    let canonical_request = format!(
+        "PUT\n{canonical_uri}\n\ncontent-type:{S3_BACKUP_CONTENT_TYPE}\nhost:{host}\nx-amz-content-sha256:{payload_sha256_hex}\nx-amz-date:{amz_date}\n\n{S3_SIGNED_HEADERS}\n{payload_sha256_hex}"
+    );
+    let credential_scope = format!("{date_stamp}/{}/s3/aws4_request", cfg.region);
+    let canonical_request_hash = hex::encode(Sha256::digest(canonical_request.as_bytes()));
+    let string_to_sign =
+        format!("AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{canonical_request_hash}");
+
+    let k_secret = Zeroizing::new(format!("AWS4{}", cfg.secret_access_key));
+    let k_date = Zeroizing::new(hmac_sha256(k_secret.as_bytes(), date_stamp.as_bytes()));
+    let k_region = Zeroizing::new(hmac_sha256(k_date.as_slice(), cfg.region.as_bytes()));
+    let k_service = Zeroizing::new(hmac_sha256(k_region.as_slice(), b"s3"));
+    let k_signing = Zeroizing::new(hmac_sha256(k_service.as_slice(), b"aws4_request"));
+    let signature = hex::encode(hmac_sha256(k_signing.as_slice(), string_to_sign.as_bytes()));
+
+    let authorization = format!(
+        "AWS4-HMAC-SHA256 Credential={}/{credential_scope}, SignedHeaders={S3_SIGNED_HEADERS}, Signature={signature}",
+        cfg.access_key_id
+    );
+
+    Ok(SignedS3Put {
+        url,
+        host,
+        amz_date,
+        payload_sha256: payload_sha256_hex.to_string(),
+        authorization,
+    })
+}
+
+pub async fn upload_backup_to_s3(
+    state: &AppState,
+    cfg: &S3BackupConfig,
+    filename: &str,
+) -> Result<String, String> {
+    let config = state.config.clone();
+    let requested_name = filename.to_string();
+    let (resolved_filename, std_file, content_len, payload_sha256) =
+        tokio::task::spawn_blocking(move || {
+            use std::io::Seek as _;
+
+            let (path, info) =
+                resolve_backup_for_download(&config, &requested_name).map_err(|e| e.to_string())?;
+            let mut file =
+                fs::File::open(&path).map_err(|e| format!("Failed to open backup file: {e}"))?;
+            let meta = file
+                .metadata()
+                .map_err(|e| format!("Failed to inspect backup file metadata: {e}"))?;
+            if !meta.is_file() {
+                return Err("Backup target is not a regular file".to_string());
+            }
+            if meta.len() > MAX_S3_BACKUP_UPLOAD_BYTES {
+                return Err(format!(
+                    "Backup exceeds maximum S3 upload size of {MAX_S3_BACKUP_UPLOAD_BYTES} bytes"
+                ));
+            }
+            let mut hasher = Sha256::new();
+            let mut chunk = vec![0u8; 64 * 1024];
+            let mut total_bytes: u64 = 0;
+            loop {
+                let n = match file.read(&mut chunk) {
+                    Ok(n) => n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(format!("Failed to read backup file: {e}")),
+                };
+                if n == 0 {
+                    break;
+                }
+                total_bytes = total_bytes.saturating_add(n as u64);
+                if total_bytes > MAX_S3_BACKUP_UPLOAD_BYTES {
+                    return Err(format!(
+                        "Backup exceeds maximum S3 upload size of {MAX_S3_BACKUP_UPLOAD_BYTES} bytes"
+                    ));
+                }
+                hasher.update(&chunk[..n]);
+            }
+            file.rewind()
+                .map_err(|e| format!("Failed to rewind backup file: {e}"))?;
+            let payload_sha256 = hex::encode(hasher.finalize());
+            Ok::<_, String>((info.filename, file, total_bytes, payload_sha256))
+        })
+        .await
+        .map_err(|e| format!("Backup read task failed: {e}"))??;
+
+    let object_key = format!("{}{}", cfg.prefix, resolved_filename);
+    let signed = sign_s3_put(cfg, &object_key, &payload_sha256, Utc::now())?;
+    let async_file = tokio::fs::File::from_std(std_file);
+
+    let resp = state
+        .s3_http
+        .put(&signed.url)
+        .header(reqwest::header::CONTENT_TYPE, S3_BACKUP_CONTENT_TYPE)
+        .header(reqwest::header::CONTENT_LENGTH, content_len)
+        .header(reqwest::header::HOST, &signed.host)
+        .header("x-amz-content-sha256", &signed.payload_sha256)
+        .header("x-amz-date", &signed.amz_date)
+        .header(reqwest::header::AUTHORIZATION, &signed.authorization)
+        .body(reqwest::Body::from(async_file))
+        .send()
+        .await
+        .map_err(|e| format!("S3 backup upload request failed: {}", e.without_url()))?;
+
+    if !resp.status().is_success() {
+        return Err(format!(
+            "S3 backup upload returned HTTP {}",
+            resp.status().as_u16()
+        ));
+    }
+
+    Ok(object_key)
+}
+
+pub async fn upload_backup_to_s3_if_configured(state: &AppState, filename: &str) {
+    let Some(cfg) = state.config.backup_s3.clone() else {
+        return;
+    };
+    match upload_backup_to_s3(state, &cfg, filename).await {
+        Ok(object_key) => {
+            info!(
+                bucket = %cfg.bucket,
+                key = %object_key,
+                "Uploaded SQLite backup to S3-compatible storage"
+            );
+            let summary = format!(
+                "Uploaded SQLite backup {filename} to S3 bucket {} ({object_key})",
+                cfg.bucket
+            );
+            let metadata = serde_json::json!({
+                "bucket": cfg.bucket,
+                "key": object_key,
+            });
+            record_backup_s3_audit(
+                state.db.clone(),
+                "backup_s3_uploaded",
+                filename.to_string(),
+                summary,
+                metadata,
+            )
+            .await;
+        }
+        Err(err) => {
+            warn!(
+                bucket = %cfg.bucket,
+                filename = %filename,
+                error = %err,
+                "Off-site S3 SQLite backup upload failed; local snapshot preserved"
+            );
+            let summary = format!(
+                "Off-site S3 upload failed for SQLite backup {filename} (bucket {}): {err}",
+                cfg.bucket
+            );
+            let metadata = serde_json::json!({
+                "bucket": cfg.bucket,
+                "error": err,
+            });
+            record_backup_s3_audit(
+                state.db.clone(),
+                "backup_s3_failed",
+                filename.to_string(),
+                summary,
+                metadata,
+            )
+            .await;
+        }
+    }
+}
+
+async fn record_backup_s3_audit(
+    db: crate::db::Db,
+    action: &'static str,
+    target_id: String,
+    summary: String,
+    metadata: serde_json::Value,
+) {
+    let result = tokio::task::spawn_blocking(move || {
+        db.record_audit(
+            None,
+            action,
+            "backup",
+            &target_id,
+            &summary,
+            Some(&metadata),
+        )
+    })
+    .await;
+    match result {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            warn!(action, error = %err, "Failed to record audit entry for S3 SQLite backup");
+        }
+        Err(err) => {
+            warn!(action, error = %err, "Audit task failed for S3 SQLite backup");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::TimeZone;
     use rusqlite::Connection;
+    use std::collections::HashMap;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn sample_s3_config(endpoint: &str, path_style: bool) -> S3BackupConfig {
+        S3BackupConfig {
+            endpoint: endpoint.to_string(),
+            bucket: "mchub-backups".to_string(),
+            region: "us-east-1".to_string(),
+            prefix: "mchub-backups/".to_string(),
+            access_key_id: "AKIAIOSFODNN7EXAMPLE".to_string(),
+            secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
+            path_style,
+        }
+    }
+
+    struct CapturedHttpRequest {
+        method: String,
+        target: String,
+        headers: HashMap<String, String>,
+        body: Vec<u8>,
+    }
+
+    async fn spawn_mock_s3_server(
+        status_line: &'static str,
+        response_body: &'static [u8],
+    ) -> (SocketAddr, tokio::task::JoinHandle<CapturedHttpRequest>) {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral tcp listener");
+        let addr = listener.local_addr().expect("listener local addr");
+        let handle = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept mock s3 connection");
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let header_end = loop {
+                let n = stream.read(&mut chunk).await.expect("read request headers");
+                assert!(n > 0, "unexpected EOF while reading HTTP request headers");
+                raw.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+
+            let header_text =
+                std::str::from_utf8(&raw[..header_end - 4]).expect("valid utf-8 request headers");
+            let mut lines = header_text.split("\r\n");
+            let request_line = lines.next().expect("request line");
+            let mut parts = request_line.split_whitespace();
+            let method = parts.next().expect("http method").to_string();
+            let target = parts.next().expect("http target").to_string();
+
+            let mut headers = HashMap::new();
+            for line in lines {
+                if let Some((name, value)) = line.split_once(':') {
+                    headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+                }
+            }
+
+            let content_length: usize = headers
+                .get("content-length")
+                .expect("content-length header")
+                .parse()
+                .expect("numeric content-length");
+            let mut body = raw[header_end..].to_vec();
+            while body.len() < content_length {
+                let n = stream.read(&mut chunk).await.expect("read request body");
+                assert!(n > 0, "unexpected EOF while reading HTTP request body");
+                body.extend_from_slice(&chunk[..n]);
+            }
+            body.truncate(content_length);
+
+            let response_head = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                response_body.len()
+            );
+            stream
+                .write_all(response_head.as_bytes())
+                .await
+                .expect("write response headers");
+            stream
+                .write_all(response_body)
+                .await
+                .expect("write response body");
+            let _ = stream.shutdown().await;
+
+            CapturedHttpRequest {
+                method,
+                target,
+                headers,
+                body,
+            }
+        });
+        (addr, handle)
+    }
 
     #[test]
     fn vacuum_into_creates_valid_sqlite_backup_and_rotates() {
@@ -264,5 +724,228 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM issues", [], |r| r.get(0))
             .expect("query issues in backup");
         assert!(count > 0);
+    }
+
+    #[test]
+    fn build_s3_object_target_handles_path_style_virtual_hosted_and_encoding() {
+        let path_default_https = sample_s3_config("https://s3.example.com:443", true);
+        let (url, host, uri) =
+            build_s3_object_target(&path_default_https, "mchub-backups/snap.sqlite")
+                .expect("path-style https default port");
+        assert_eq!(host, "s3.example.com");
+        assert_eq!(uri, "/mchub-backups/mchub-backups/snap.sqlite");
+        assert_eq!(
+            url,
+            "https://s3.example.com/mchub-backups/mchub-backups/snap.sqlite"
+        );
+
+        let path_default_http = sample_s3_config("http://minio.local:80/", true);
+        let (url, host, uri) =
+            build_s3_object_target(&path_default_http, "snap.sqlite").expect("http default port");
+        assert_eq!(host, "minio.local");
+        assert_eq!(uri, "/mchub-backups/snap.sqlite");
+        assert_eq!(url, "http://minio.local/mchub-backups/snap.sqlite");
+
+        let path_custom_subpath = sample_s3_config("https://minio.example.com:9000/s3/base/", true);
+        let (url, host, uri) =
+            build_s3_object_target(&path_custom_subpath, "dir/café 100% + (test)/a~b_c-d.e")
+                .expect("path-style custom port and subpath");
+        assert_eq!(host, "minio.example.com:9000");
+        assert_eq!(
+            uri,
+            "/s3/base/mchub-backups/dir/caf%C3%A9%20100%25%20%2B%20%28test%29/a~b_c-d.e"
+        );
+        assert_eq!(
+            url,
+            "https://minio.example.com:9000/s3/base/mchub-backups/dir/caf%C3%A9%20100%25%20%2B%20%28test%29/a~b_c-d.e"
+        );
+
+        let mut virtual_cfg = sample_s3_config("https://s3.eu-central-1.amazonaws.com:443", false);
+        virtual_cfg.bucket = "mchub-prod".to_string();
+        let (url, host, uri) =
+            build_s3_object_target(&virtual_cfg, "mchub-backups/snap.sqlite").expect("vhost");
+        assert_eq!(host, "mchub-prod.s3.eu-central-1.amazonaws.com");
+        assert_eq!(uri, "/mchub-backups/snap.sqlite");
+        assert_eq!(
+            url,
+            "https://mchub-prod.s3.eu-central-1.amazonaws.com/mchub-backups/snap.sqlite"
+        );
+
+        let virtual_custom_port = sample_s3_config("https://s3.example.com:8443/sub/", false);
+        let (url, host, uri) =
+            build_s3_object_target(&virtual_custom_port, "snap.sqlite").expect("vhost custom port");
+        assert_eq!(host, "mchub-backups.s3.example.com:8443");
+        assert_eq!(uri, "/sub/snap.sqlite");
+        assert_eq!(
+            url,
+            "https://mchub-backups.s3.example.com:8443/sub/snap.sqlite"
+        );
+
+        let vhost_ipv4 = sample_s3_config("http://127.0.0.1:9000", false);
+        let err_v4 = build_s3_object_target(&vhost_ipv4, "snap.sqlite").unwrap_err();
+        assert!(err_v4.contains("MCHUB_BACKUP_S3_PATH_STYLE=true"));
+
+        let vhost_ipv6 = sample_s3_config("http://[::1]:9000", false);
+        let err_v6 = build_s3_object_target(&vhost_ipv6, "snap.sqlite").unwrap_err();
+        assert!(err_v6.contains("MCHUB_BACKUP_S3_PATH_STYLE=true"));
+
+        let path_ipv6 = sample_s3_config("http://[::1]:9000", true);
+        let (url, host, uri) =
+            build_s3_object_target(&path_ipv6, "snap.sqlite").expect("path-style ipv6");
+        assert_eq!(host, "[::1]:9000");
+        assert_eq!(uri, "/mchub-backups/snap.sqlite");
+        assert_eq!(url, "http://[::1]:9000/mchub-backups/snap.sqlite");
+
+        for invalid in [
+            "ftp://s3.example.com",
+            "https://user:pass@s3.example.com",
+            "https://s3.example.com?foo=bar",
+            "https://s3.example.com#frag",
+            "not-a-url",
+        ] {
+            assert!(
+                build_s3_object_target(&sample_s3_config(invalid, true), "snap.sqlite").is_err(),
+                "expected endpoint '{invalid}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn sign_s3_put_matches_deterministic_sigv4_vectors() {
+        let now = Utc
+            .with_ymd_and_hms(2026, 4, 15, 12, 34, 56)
+            .single()
+            .expect("valid utc timestamp");
+        let payload_sha256 = hex::encode(Sha256::digest(b"sqlite-test-payload"));
+        assert_eq!(
+            payload_sha256,
+            "1ede4ab8116ade4fbeb1ee11ef0836c88fb67e500b27b1d9d1bc4edceea2e396"
+        );
+
+        let path_cfg = sample_s3_config("https://minio.example.com:9000/s3/", true);
+        let signed_path = sign_s3_put(
+            &path_cfg,
+            "nightly/mchub backup+1~ok_2-3.sqlite",
+            &payload_sha256,
+            now,
+        )
+        .expect("sign path-style put");
+        assert_eq!(
+            signed_path.url,
+            "https://minio.example.com:9000/s3/mchub-backups/nightly/mchub%20backup%2B1~ok_2-3.sqlite"
+        );
+        assert_eq!(signed_path.host, "minio.example.com:9000");
+        assert_eq!(signed_path.amz_date, "20260415T123456Z");
+        assert_eq!(signed_path.payload_sha256, payload_sha256);
+        assert_eq!(
+            signed_path.authorization,
+            "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20260415/us-east-1/s3/aws4_request, SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date, Signature=ab8e8dd99ad36964dc5ae055e387bea55298075ad1dce2a6f5f88a5442944751"
+        );
+
+        let mut vhost_cfg = sample_s3_config("https://s3.eu-central-1.amazonaws.com:443", false);
+        vhost_cfg.bucket = "mchub-prod".to_string();
+        vhost_cfg.region = "eu-central-1".to_string();
+        let signed_vhost = sign_s3_put(
+            &vhost_cfg,
+            "mchub-backups/mchub-backup-20260415-123456-abc123.sqlite",
+            &payload_sha256,
+            now,
+        )
+        .expect("sign virtual-hosted put");
+        assert_eq!(
+            signed_vhost.url,
+            "https://mchub-prod.s3.eu-central-1.amazonaws.com/mchub-backups/mchub-backup-20260415-123456-abc123.sqlite"
+        );
+        assert_eq!(
+            signed_vhost.host,
+            "mchub-prod.s3.eu-central-1.amazonaws.com"
+        );
+        assert_eq!(
+            signed_vhost.authorization,
+            "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20260415/eu-central-1/s3/aws4_request, SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date, Signature=25a3e630237d4889cf8da36253c0704bc8d67983ee54572b6c6019e45567d249"
+        );
+    }
+
+    #[tokio::test]
+    async fn upload_backup_to_s3_streams_signed_put_and_preserves_local_file_on_error() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let cfg = Config::default_for_tests(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            temp.path().to_path_buf(),
+            temp.path().join("dist"),
+        );
+        let state = AppState::new(cfg).expect("app state");
+        let info = run_backup(&state, None).expect("create sqlite backup");
+        let backup_path = state.config.backup_dir().join(&info.filename);
+        let expected_bytes = fs::read(&backup_path).expect("read backup file");
+        let expected_sha256 = hex::encode(Sha256::digest(&expected_bytes));
+        assert!(!expected_bytes.is_empty());
+
+        let (ok_addr, ok_server) = spawn_mock_s3_server("200 OK", b"").await;
+        let mut s3_cfg = sample_s3_config(&format!("http://{ok_addr}"), true);
+        s3_cfg.bucket = "test-bucket".to_string();
+
+        let uploaded_key = upload_backup_to_s3(&state, &s3_cfg, &info.filename)
+            .await
+            .expect("upload succeeds");
+        let expected_key = format!("mchub-backups/{}", info.filename);
+        assert_eq!(uploaded_key, expected_key);
+
+        let captured = ok_server.await.expect("mock s3 server join");
+        assert_eq!(captured.method, "PUT");
+        assert_eq!(captured.target, format!("/test-bucket/{expected_key}"));
+        assert_eq!(
+            captured.headers.get("content-type").map(String::as_str),
+            Some("application/vnd.sqlite3")
+        );
+        assert_eq!(
+            captured.headers.get("host").map(String::as_str),
+            Some(ok_addr.to_string().as_str())
+        );
+        assert_eq!(
+            captured
+                .headers
+                .get("x-amz-content-sha256")
+                .map(String::as_str),
+            Some(expected_sha256.as_str())
+        );
+        let amz_date = captured
+            .headers
+            .get("x-amz-date")
+            .expect("x-amz-date header");
+        let parsed_naive = chrono::NaiveDateTime::parse_from_str(amz_date, "%Y%m%dT%H%M%SZ")
+            .expect("valid x-amz-date format");
+        let expected_signed = sign_s3_put(
+            &s3_cfg,
+            &expected_key,
+            &expected_sha256,
+            parsed_naive.and_utc(),
+        )
+        .expect("re-sign with captured timestamp");
+        let auth = captured
+            .headers
+            .get("authorization")
+            .expect("authorization header");
+        assert!(auth.starts_with("AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/"));
+        assert!(auth.contains(
+            "SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date, Signature="
+        ));
+        assert_eq!(auth, &expected_signed.authorization);
+        assert_eq!(captured.body, expected_bytes);
+
+        let (err_addr, err_server) =
+            spawn_mock_s3_server("500 Internal Server Error", b"sensitive-backend-detail").await;
+        s3_cfg.endpoint = format!("http://{err_addr}");
+        let err = upload_backup_to_s3(&state, &s3_cfg, &info.filename)
+            .await
+            .expect_err("HTTP 500 must fail upload");
+        let _ = err_server.await.expect("mock 500 server join");
+        assert_eq!(err, "S3 backup upload returned HTTP 500");
+        assert!(!err.contains("sensitive-backend-detail"));
+        assert!(backup_path.exists(), "local backup must remain preserved");
+        assert_eq!(
+            fs::read(&backup_path).expect("re-read preserved backup"),
+            expected_bytes
+        );
     }
 }

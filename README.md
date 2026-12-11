@@ -16,7 +16,17 @@
 
 ## Screenshots
 
-> *Screenshots (`docs/screenshots/`) are being prepared for the public launch and AetherFlow Marketplace listing — desktop dark/light, mobile bottom dock, and foldable dual-pane captures will appear here.*
+| Dark theme (Desktop) | Light theme (Desktop) |
+| :---: | :---: |
+| ![McHub Home in dark theme](docs/screenshots/home-dark.png) | ![McHub Home in light theme](docs/screenshots/home-light.png) |
+
+| Community Chat (`/discuss`) | Help & Fixes (`/issues`) |
+| :---: | :---: |
+| ![McHub Community Chat with channels, media tags, and reply threads](docs/screenshots/discuss-desktop.png) | ![McHub Help & Fixes workflow](docs/screenshots/issues-desktop.png) |
+
+<p align="center">
+  <img src="docs/screenshots/mobile-dock.png" alt="McHub mobile layout with 5-tab bottom navigation dock" width="320" />
+</p>
 
 ## Workspace layout
 
@@ -93,15 +103,19 @@ McHub loads environment variables from the process environment and an optional `
 | :--- | :--- | :--- | :--- |
 | `MCHUB_BIND` | Socket address and port to listen on. Keep `127.0.0.1:8080` behind a local reverse proxy; Docker sets `0.0.0.0:8080` inside the container. | `127.0.0.1:8080` (Docker: `0.0.0.0:8080`) | No |
 | `MCHUB_PUBLIC_URL` | External `http`/`https` origin used for CSRF checks, `Secure` cookies, CSP `connect-src`, and outbound alert links (e.g. `https://hub.example.com`). Logs a startup warning if unset; always set explicitly behind HTTPS. | `http://<bind>` (`0.0.0.0` / `::` maps to `localhost`) | No |
-| `MCHUB_DATA_DIR` | Directory for `mchub.sqlite`, auto-generated `master.key`, `uploads/issues/`, and `backups/`. Tightened to `0700` on Unix. | `./data` (Docker: `/data`) | No |
+| `MCHUB_DATA_DIR` | Directory for `mchub.sqlite`, auto-generated `master.key` (or `passphrase.salt` in passphrase mode), `uploads/issues/`, and `backups/`. Tightened to `0700` on Unix. | `./data` (Docker: `/data`) | No |
 | `MCHUB_DIST_DIR` | Directory containing the compiled WASM frontend (`trunk build --release`). | `./dist` (Docker: `/app/dist`) | No |
-| `MCHUB_SESSION_SECRET` | Optional AES-256-GCM token vault key. Accepts **exactly 64 hex chars** (32 raw bytes, e.g. `openssl rand -hex 32`) **or** a **passphrase >= 32 chars** (derived via HKDF-SHA256; legacy SHA-256 ciphertexts still decrypt and re-encrypt transparently). Shorter values fail startup. If omitted, McHub generates `$MCHUB_DATA_DIR/master.key` (`0600`). | Auto-generated `master.key` | **Yes** |
+| `MCHUB_SESSION_SECRET` | Optional AES-256-GCM token vault key. Accepts **exactly 64 hex chars** (32 raw bytes, e.g. `openssl rand -hex 32`) **or** a **passphrase >= 32 chars** (derived via Argon2id using a persisted random salt at `$MCHUB_DATA_DIR/passphrase.salt`, mirrored into SQLite `app_settings` so restoring `mchub.sqlite` alone into a fresh data dir keeps session decryption working; legacy HKDF-SHA256 and SHA-256 ciphertexts still decrypt on read). Shorter values fail startup. If omitted, McHub generates `$MCHUB_DATA_DIR/master.key` (`0600`). | Auto-generated `master.key` | **Yes** |
 | `MCHUB_SESSION_TTL_HOURS` | Session cookie lifetime in hours (clamped `1..=720`). | `168` (7 days) | No |
 | `MCHUB_TRUST_PROXY` | Honor `X-Forwarded-Proto`, `X-Forwarded-Host`, `X-Real-IP`, `X-Forwarded-For`, and `Forwarded` headers **only** when the direct peer IP matches `MCHUB_TRUSTED_PROXIES` (headers from untrusted peers are stripped). Enable only behind your own reverse proxy. | `false` | No |
 | `MCHUB_TRUSTED_PROXIES` | Comma-separated IP addresses or CIDRs (IPv4/IPv6) trusted as reverse proxies when `MCHUB_TRUST_PROXY=true`. Ignored when `MCHUB_TRUST_PROXY=false`. | `127.0.0.0/8,::1/128` | No |
 | `MCHUB_DEMO_MODE` | Opt-in mock mode without live Jellyfin/Jellyseerr (`alex`/`demo`, `sam`/`demo`, `admin`/`admin` as `"Taylor (Admin)"`). Refuses non-loopback binds unless `MCHUB_DEMO_ALLOW_PUBLIC=true`. Keep `false` in production. | `false` | No |
 | `MCHUB_DEMO_ALLOW_PUBLIC` | Explicitly allows `MCHUB_DEMO_MODE=true` to start on a non-loopback `MCHUB_BIND` address (logs a warning). Leave `false` in production. | `false` | No |
 | `RUST_LOG` | `tracing_subscriber` log filter expression. | `mchub_server=info,tower_http=info` | No |
+| `MCHUB_LOG_FORMAT` | Server log renderer format: `compact`, `pretty`, or `json`. Every HTTP request attaches and echoes `x-request-id` (honoring sanitized inbound headers only from peers matching `MCHUB_TRUSTED_PROXIES` when `MCHUB_TRUST_PROXY=true`, else generating UUID v4). | `compact` | No |
+| `MCHUB_METRICS_ENABLED` | Enable the Prometheus text-format scrape endpoint at `GET /metrics` (returns `404` when `false`). Without `MCHUB_METRICS_TOKEN`, only direct loopback scrapes carrying no forwarding headers (`Forwarded`, `X-Forwarded-*`, `X-Real-IP`, `Via`) are allowed (`403` otherwise, regardless of `MCHUB_TRUST_PROXY`). | `false` | No |
+| `MCHUB_METRICS_TOKEN` | Optional bearer token (minimum **32 characters**) required (`Authorization: Bearer <token>`, constant-time SHA-256 comparison) to scrape `GET /metrics` when `MCHUB_METRICS_ENABLED=true`. | — (loopback only) | **Yes** |
+| `MCHUB_UPDATE_AUTO_WINDOW` | Optional daily UTC maintenance window (`HH:MM-HH:MM`, overnight wrap supported e.g. `23:00-02:00`) for automatic upgrade-only applies on the active channel in `systemd` mode. Schedules the checker wake shortly after window start, bypasses stale release cache, and skips downgrades, channel switches, non-additive schema changes, and tags whose previous `Apply` failed or rolled back. | — (manual) | No |
 
 ### Upstream Media Services
 
@@ -124,6 +138,7 @@ McHub loads environment variables from the process environment and an optional `
 | `MCHUB_SEERR_WEBHOOK_SECRET` | Shared secret for `POST /api/hub/webhooks/seerr`. Send via `X-McHub-Secret`, `X-McHub-Webhook-Secret`, `Authorization: Bearer <secret>`, or HTTP Basic password (`?secret=` query parameter is rejected). Endpoint fails closed (`503`) when unset and is rate-limited per IP. | — (disabled) | **Yes** |
 | `MCHUB_INGEST_WEBHOOK_SECRET` | Shared secret for batched "Just Added" posts at `POST /api/hub/webhooks/just-added` (Jellyfin Webhook Plugin, Sonarr, Radarr). Accepts the same header/Basic auth methods as above (`?secret=` is rejected), fails closed (`503`) when unset, and is rate-limited per IP. | — (disabled) | **Yes** |
 | `MCHUB_INGEST_DEBOUNCE_SECS` | Debounce window in seconds before flushing batched "Just Added" Library Bot posts (clamped `1..=300`). | `12` | No |
+| `MCHUB_UPDATE_WEBHOOK_SECRET` | Optional HMAC-SHA256 secret for GitHub `release` webhooks at `POST /api/hub/webhooks/github-release` (verified via `X-Hub-Signature-256`, requires `repository.full_name` matching `MCHUB_UPDATE_REPO`, rate-limited per IP, deduplicated by `X-GitHub-Delivery`). Triggers a coalesced background update check (`202 Accepted`); fails closed (`503`) when unset. | — (disabled) | **Yes** |
 
 #### Configuring Inbound Webhooks
 
@@ -170,6 +185,17 @@ Alerts fire on new issues, `Outage` severity reports, and when an issue's `Me to
 | `MCHUB_BACKUP_ENABLED` | Enable automatic online SQLite `VACUUM INTO` backups. | `true` | No |
 | `MCHUB_BACKUP_INTERVAL_HOURS` | Hours between scheduled backups (clamped `1..=168`). | `6` | No |
 | `MCHUB_BACKUP_RETAIN_COUNT` | Number of most recent backup files kept before pruning older ones (clamped `1..=365`). | `14` | No |
+| `MCHUB_BACKUP_S3_ENDPOINT` | Optional S3-compatible endpoint URL for automatic AWS SigV4 `PUT` upload of scheduled and manual SQLite backups (AWS S3, Cloudflare R2, Backblaze B2, MinIO). When any S3 variable is set, endpoint, bucket, access key ID, and secret access key are all required; local snapshots are preserved if remote upload fails. | — (disabled) | No |
+| `MCHUB_BACKUP_S3_BUCKET` | Target bucket name for off-site SQLite backup uploads (`3..=63` lowercase ASCII letters, digits, `-`, or `.`). | — | No |
+| `MCHUB_BACKUP_S3_REGION` | AWS SigV4 signing region for off-site S3 uploads. | `us-east-1` | No |
+| `MCHUB_BACKUP_S3_PREFIX` | Optional object key prefix prepended to uploaded backup filenames. | `mchub-backups/` | No |
+| `MCHUB_BACKUP_S3_ACCESS_KEY_ID` | Access key ID used to sign off-site S3 `PUT` backup requests. | — | **Yes** |
+| `MCHUB_BACKUP_S3_SECRET_ACCESS_KEY` | Secret access key used to sign off-site S3 `PUT` backup requests. | — | **Yes** |
+| `MCHUB_BACKUP_S3_PATH_STYLE` | Use path-style S3 URLs (`true` for MinIO/R2/B2/IP endpoints; set `false` for virtual-hosted style). | `true` | No |
+| `MCHUB_WEB_PUSH_ENABLED` | Enable optional RFC 8291 (`aes128gcm`) / RFC 8292 (VAPID ES256) background browser push alerts under **Account → Notifications** (requires HTTPS). Subscriptions are encrypted at rest and automatically pruned on HTTP `404`/`410`. | `false` | No |
+| `MCHUB_VAPID_PUBLIC_KEY` | Optional unpadded base64url uncompressed 65-byte P-256 VAPID public key (must be paired with `MCHUB_VAPID_PRIVATE_KEY`; if both are omitted while enabled, McHub generates and persists `$MCHUB_DATA_DIR/vapid.key`, mode `0600`). | Auto-generated | No |
+| `MCHUB_VAPID_PRIVATE_KEY` | Optional unpadded base64url 32-byte P-256 VAPID private scalar paired with `MCHUB_VAPID_PUBLIC_KEY`. | Auto-generated | **Yes** |
+| `MCHUB_VAPID_SUBJECT` | Contact URI included in VAPID JWT `sub` (`mailto:...` or `https://...`). | HTTPS `MCHUB_PUBLIC_URL` or `mailto:admin@localhost` | No |
 | `MCHUB_RETENTION_NOTIF_READ_DAYS` | Days to retain read in-app notifications before daily pruning (clamped `1..=3650`). | `90` | No |
 | `MCHUB_RETENTION_NOTIF_UNREAD_DAYS` | Days to retain unread in-app notifications before daily pruning (clamped `1..=3650`). | `180` | No |
 | `MCHUB_RETENTION_AUDIT_DAYS` | Days to retain admin audit log entries before daily pruning (clamped `7..=3650`). | `365` | No |
@@ -181,7 +207,10 @@ Alerts fire on new issues, `Outage` severity reports, and when an issue's `Me to
 McHub exposes two unauthenticated probe endpoints for container orchestrators, load balancers, and monitoring:
 
 - **`GET /api/hub/health` (Liveness)** — Lightweight process check that does not touch SQLite or disk. Returns `200 OK` with `{"status":"ok","demo_mode":false}`. Use this for liveness probes that only need to confirm the HTTP server loop is alive.
-- **`GET /api/hub/ready` (Readiness)** — Verifies SQLite connectivity (`SELECT 1`) and confirms `$MCHUB_DIST_DIR/index.html` is present on disk. Returns `200 OK` with `{"status":"ready","checks":{"database":"ok","frontend":"ok"}}` when ready, or `503 Service Unavailable` with `{"status":"not_ready","reason":"...","checks":{...}}` when degraded. [`Dockerfile`](Dockerfile), [`Dockerfile.release`](Dockerfile.release), [`docker-compose.yml`](docker-compose.yml), and [`docs/marketplace/listing.json`](docs/marketplace/listing.json) use `/api/hub/ready` for readiness/health checks.
+- **`GET /api/hub/ready` (Readiness)** — Verifies SQLite connectivity (`SELECT 1`) and confirms `$MCHUB_DIST_DIR/index.html` is present on disk. Returns `200 OK` with `{"status":"ready","checks":{"database":"ok","frontend":"ok"}}` when ready, or `503 Service Unavailable` with `{"status":"not_ready","reason":"...","checks":{...}}` when degraded. [`Dockerfile`](Dockerfile) and [`Dockerfile.release`](Dockerfile.release) run the built-in loopback probe `mchub-server healthcheck` (no `curl` required in runtime containers; [`docker-compose.yml`](docker-compose.yml) inherits the image's `HEALTHCHECK`) against `/api/hub/ready`.
+- **`GET /metrics` (Prometheus, opt-in)** — Disabled (`404`) by default; enable via `MCHUB_METRICS_ENABLED=true`. Exports build metadata (`mchub_build_info`), in-flight/total HTTP request counters by normalized route group and status class, request duration histogram buckets, active WebSocket connections (`mchub_ws_connections_active`), and `alert_outbox` row counts. Restrict to direct loopback scrapes or protect with `MCHUB_METRICS_TOKEN`.
+
+- [`Dockerfile.distroless`](Dockerfile.distroless) provides an optional static `musl` + digest-pinned `gcr.io/distroless/static-debian12:nonroot` build (`USER 65532:65532`, no shell or libc; if migrating an existing `/data` volume from the default UID `10001` image, `chown -R 65532:65532` first). Both [`Dockerfile`](Dockerfile) and [`Dockerfile.release`](Dockerfile.release) pin multi-arch base images by OCI digest and omit `curl` in favor of `mchub-server healthcheck`.
 
 ## Backup & Restore
 
@@ -192,7 +221,7 @@ When `MCHUB_BACKUP_ENABLED=true` (the default), McHub creates consistent online 
 In addition, before applying any SQLite schema upgrade on an existing database, McHub automatically writes a pre-migration snapshot to `$MCHUB_DATA_DIR/backups/pre-migration-v<from>-to-v<to>-<YYYYMMDD-HHMMSS>-<id>.sqlite` (`0600`). Scheduled backup rotation (`MCHUB_BACKUP_RETAIN_COUNT`) only prunes `mchub-backup-*.sqlite` files, leaving `pre-migration-*.sqlite` snapshots intact for rollback.
 
 For complete disaster recovery, also back up off-host:
-- `$MCHUB_DATA_DIR/master.key` (if you do not set `MCHUB_SESSION_SECRET` — without the key, active encrypted session tokens are invalidated and users simply sign in again)
+- `$MCHUB_DATA_DIR/master.key` (if you do not set `MCHUB_SESSION_SECRET`) or `$MCHUB_DATA_DIR/passphrase.salt` (if you use a passphrase `MCHUB_SESSION_SECRET` — without it, active encrypted session tokens and Seerr links are invalidated and users simply sign in again)
 - `$MCHUB_DATA_DIR/uploads/issues/` (sanitized screenshot attachments)
 - Your `.env` / `/etc/mchub/mchub.env` configuration file
 
@@ -267,7 +296,7 @@ See [`CONTRIBUTING.md`](CONTRIBUTING.md) for toolchain setup and the enforced Ae
 ## Security notes
 
 - **Fail closed & Demo Mode guard**: When `MCHUB_DEMO_MODE=false` (the default) and `JELLYFIN_URL` is unset or unreachable, login fails closed (`503`/`502`). `MCHUB_DEMO_MODE=true` refuses to start on any non-loopback `MCHUB_BIND` unless `MCHUB_DEMO_ALLOW_PUBLIC=true` is explicitly set.
-- **Encrypted upstream credentials & strict permissions**: Plaintext passwords are used strictly in-memory during sign-in and immediately discarded. Upstream Jellyfin tokens and Jellyseerr cookies are encrypted at rest with AES-256-GCM (random 96-bit nonce per write) using either a 64-hex key, an HKDF-SHA256 key derived from a >=32-character passphrase (legacy SHA-256 ciphertexts decrypt and re-encrypt transparently), or an auto-generated `$MCHUB_DATA_DIR/master.key`. On Unix, `$MCHUB_DATA_DIR` (plus `backups/` and `uploads/issues/`) is tightened to `0700`, and `mchub.sqlite` (`-wal`/`-shm`), `master.key`, backups, and screenshots are tightened to `0600`.
+- **Encrypted upstream credentials & strict permissions**: Plaintext passwords are used strictly in-memory during sign-in and immediately discarded. Upstream Jellyfin tokens and Jellyseerr cookies are encrypted at rest with AES-256-GCM (random 96-bit nonce per write) using either a 64-hex key, an Argon2id key derived from a >=32-character passphrase plus persisted `$MCHUB_DATA_DIR/passphrase.salt` (legacy HKDF-SHA256 and SHA-256 ciphertexts still decrypt on read), or an auto-generated `$MCHUB_DATA_DIR/master.key`. On Unix, `$MCHUB_DATA_DIR` (plus `backups/` and `uploads/issues/`) is tightened to `0700`, and `mchub.sqlite` (`-wal`/`-shm`), `master.key`, `passphrase.salt`, backups, and screenshots are tightened to `0600`.
 - **Trusted-proxy CIDR handling**: When `MCHUB_TRUST_PROXY=true`, McHub honors `X-Forwarded-*`, `X-Real-IP`, and `Forwarded` headers **only** from direct peers matching `MCHUB_TRUSTED_PROXIES` (default `127.0.0.0/8,::1/128`), strips those headers on requests from any untrusted peer, and walks `X-Forwarded-For` right-to-left to select the right-most untrusted client hop.
 - **Periodic Jellyfin session revalidation & session management**: Active sessions are revalidated against Jellyfin `/Users/Me` every 15 minutes (on `/api/hub/auth/me`, `/api/hub/auth/sessions*`, WebSocket upgrades, and `/api/hub/admin/*`), immediately revoking disabled/expired Jellyfin sessions and syncing administrator role changes. Operations that use `JELLYFIN_API_KEY` force a fresh revalidation of the caller's own token first so a revoked user or demoted admin can never be masked by the service key. Users can inspect their active sessions (device label, throttled last-seen time, and `/24` or `/48` truncated IP prefix — never raw tokens) and revoke individual sessions or sign out all other devices from **Account → Signed-in sessions** (`GET /api/hub/auth/sessions`, `DELETE /api/hub/auth/sessions/:id`, `POST /api/hub/auth/sessions/revoke-others`); revoked sessions lose their WebSockets immediately (close code `4001`) and receive `401 Unauthorized` on their next request.
 - **Route separation, cookie vaulting & cache isolation**: McHub APIs live under `/api/hub/*`, keeping them separate from Jellyseerr's `/api/v1/*` and `/_next/*` routes. McHub's session cookie is never forwarded upstream, upstream `Set-Cookie` headers are absorbed server-side into the encrypted session vault, and authenticated proxied Seerr responses send `Cache-Control: private, no-store` (except content-hashed `/_next/static/*` assets) so private SSR HTML and API JSON are never cached by shared proxies. Because `/seerr-proxy/` serves Jellyseerr under McHub's origin, only proxy a Jellyseerr instance you operate and trust.

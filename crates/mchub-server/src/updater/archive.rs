@@ -167,7 +167,10 @@ pub fn verify_elf_arch(binary_path: &Path, expected_arch: &str) -> Result<()> {
     }
 
     if &buf[0..4] != b"\x7fELF" {
-        bail!("Binary {} does not have ELF magic bytes", binary_path.display());
+        bail!(
+            "Binary {} does not have ELF magic bytes",
+            binary_path.display()
+        );
     }
     if buf[4] != 2 {
         bail!(
@@ -522,8 +525,12 @@ fn extract_tar_stream<R: Read>(
                 if pending_pax.is_some() {
                     bail!("Duplicate consecutive PAX extended header ('x') in release archive");
                 }
-                let payload =
-                    read_metadata_payload(reader, header_size, MAX_PAX_BYTES, "PAX extended header")?;
+                let payload = read_metadata_payload(
+                    reader,
+                    header_size,
+                    MAX_PAX_BYTES,
+                    "PAX extended header",
+                )?;
                 let parsed = parse_pax_records(&payload, false)?;
                 let mut overrides = PaxOverrides::default();
                 parsed.apply_into(&mut overrides);
@@ -562,8 +569,8 @@ fn extract_tar_stream<R: Read>(
                 if payload.is_empty() {
                     bail!("GNU LongName header in release archive is empty");
                 }
-                let long_name = String::from_utf8(payload)
-                    .context("GNU LongName header is not valid UTF-8")?;
+                let long_name =
+                    String::from_utf8(payload).context("GNU LongName header is not valid UTF-8")?;
                 pending_gnu_longname = Some(long_name);
                 continue;
             }
@@ -686,8 +693,9 @@ fn extract_tar_stream<R: Read>(
                     file.sync_all()
                         .context("Failed to sync extracted mchub-server binary")?;
                 } else {
-                    file.flush()
-                        .with_context(|| format!("Failed to flush extracted file '{normalized}'"))?;
+                    file.flush().with_context(|| {
+                        format!("Failed to flush extracted file '{normalized}'")
+                    })?;
                 }
 
                 file.set_permissions(fs::Permissions::from_mode(mode))
@@ -919,8 +927,7 @@ fn header_raw_path_bytes(header: &[u8; TAR_BLOCK_SIZE]) -> Vec<u8> {
 }
 
 fn extract_header_path(header: &[u8; TAR_BLOCK_SIZE]) -> Result<String> {
-    String::from_utf8(header_raw_path_bytes(header))
-        .context("Tar header path is not valid UTF-8")
+    String::from_utf8(header_raw_path_bytes(header)).context("Tar header path is not valid UTF-8")
 }
 
 fn parse_pax_records(data: &[u8], is_global: bool) -> Result<ParsedPax> {
@@ -983,8 +990,8 @@ fn parse_pax_records(data: &[u8], is_global: bool) -> Result<ParsedPax> {
                     if val_bytes.contains(&0) {
                         bail!("PAX path contains NUL byte");
                     }
-                    let path = std::str::from_utf8(val_bytes)
-                        .context("PAX path is not valid UTF-8")?;
+                    let path =
+                        std::str::from_utf8(val_bytes).context("PAX path is not valid UTF-8")?;
                     parsed.path = Some(Some(path.to_owned()));
                 }
             }
@@ -995,11 +1002,9 @@ fn parse_pax_records(data: &[u8], is_global: bool) -> Result<ParsedPax> {
                     if val_bytes.is_empty() || !val_bytes.iter().all(u8::is_ascii_digit) {
                         bail!("PAX size must be a base-10 non-negative integer");
                     }
-                    let size_str = std::str::from_utf8(val_bytes)
-                        .context("PAX size is not valid UTF-8")?;
-                    let size = size_str
-                        .parse::<u64>()
-                        .context("PAX size overflows u64")?;
+                    let size_str =
+                        std::str::from_utf8(val_bytes).context("PAX size is not valid UTF-8")?;
+                    let size = size_str.parse::<u64>().context("PAX size overflows u64")?;
                     parsed.size = Some(Some(size));
                 }
             }
@@ -1167,8 +1172,8 @@ fn ensure_dir_components(dest_dir: &Path, components: &[String]) -> Result<PathB
 #[cfg(unix)]
 fn verify_extracted_layout(dest_dir: &Path, expected_arch: &str) -> Result<()> {
     let bin_path = dest_dir.join("mchub-server");
-    let bin_meta =
-        fs::symlink_metadata(&bin_path).context("Extracted release archive is missing mchub-server")?;
+    let bin_meta = fs::symlink_metadata(&bin_path)
+        .context("Extracted release archive is missing mchub-server")?;
     if bin_meta.file_type().is_symlink() || !bin_meta.file_type().is_file() {
         bail!("Extracted mchub-server is not a regular file");
     }
@@ -1240,7 +1245,10 @@ mod tests {
         size: u64,
         linkname: &str,
     ) -> [u8; TAR_BLOCK_SIZE] {
-        assert!(name.len() <= 100, "test header name exceeds 100 bytes: {name}");
+        assert!(
+            name.len() <= 100,
+            "test header name exceeds 100 bytes: {name}"
+        );
         assert!(linkname.len() <= 100, "test linkname exceeds 100 bytes");
 
         let mut header = [0u8; TAR_BLOCK_SIZE];

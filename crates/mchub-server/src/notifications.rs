@@ -11,17 +11,21 @@ use axum::{
 use base64::Engine as _;
 use mchub_models::{
     NotificationKind, NotificationPrefsResponse, NotificationReadResponse, NotificationsResponse,
-    UpdateNotificationPrefsRequest, WsServerEvent,
+    UpdateNotificationPrefsRequest, WebPushConfigResponse, WebPushStatusResponse,
+    WebPushSubscriptionRequest, WebPushUnsubscribeRequest, WsServerEvent,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tracing::warn;
+use zeroize::Zeroizing;
 
 use crate::{
     auth::{self, AuthUser},
+    crypto::Crypto,
     error::{ApiError, ApiResult},
     state::AppState,
+    webpush,
 };
 
 #[derive(Debug, Deserialize)]
@@ -88,6 +92,14 @@ pub fn notify_user(
             state
                 .chat
                 .send_to_user(user_id, WsServerEvent::NotificationCreated { notification });
+            crate::webpush::dispatch_notification(
+                state,
+                user_id,
+                &clean_title,
+                &clean_body,
+                link_path,
+                kind.as_str(),
+            );
         }
         Err(err) => {
             warn!(error = %err, user_id = %user_id, "Failed to persist notification");
@@ -102,8 +114,176 @@ pub fn api_router() -> Router<Arc<AppState>> {
             "/prefs",
             get(get_notification_prefs).put(update_notification_prefs),
         )
+        .route("/push/config", get(get_web_push_config))
+        .route("/push/subscribe", post(subscribe_web_push))
+        .route("/push/unsubscribe", post(unsubscribe_web_push))
         .route("/read-all", post(mark_all_read))
         .route("/{id}/read", post(mark_one_read))
+}
+
+async fn get_web_push_config(
+    State(state): State<Arc<AppState>>,
+    mut auth: AuthUser,
+) -> ApiResult<Response> {
+    crate::jellyfin::revalidate_session(&state, &mut auth, false).await?;
+
+    let payload = match state.web_push.as_ref() {
+        Some(service) => {
+            let db = state.db.clone();
+            let uid = auth.session.user.id.clone();
+            let subscription_count =
+                tokio::task::spawn_blocking(move || db.count_web_push_subscriptions(&uid))
+                    .await
+                    .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
+            WebPushConfigResponse {
+                enabled: true,
+                public_key: Some(service.public_key().to_string()),
+                subscription_count,
+            }
+        }
+        None => WebPushConfigResponse {
+            enabled: false,
+            public_key: None,
+            subscription_count: 0,
+        },
+    };
+
+    let mut resp = (StatusCode::OK, Json(payload)).into_response();
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(resp)
+}
+
+async fn subscribe_web_push(
+    State(state): State<Arc<AppState>>,
+    mut auth: AuthUser,
+    headers: HeaderMap,
+    remote: auth::OptionalConnectInfo,
+    Json(req): Json<WebPushSubscriptionRequest>,
+) -> ApiResult<Response> {
+    auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
+    crate::jellyfin::revalidate_session(&state, &mut auth, false).await?;
+    if let Err(retry_secs) = state
+        .push_sub_limiter
+        .check_and_record(&auth.session.user.id)
+    {
+        return Err(ApiError::TooManyRequests(format!(
+            "Too many push subscription updates. Wait {retry_secs}s and try again."
+        )));
+    }
+
+    let Some(service) = state.web_push.as_ref() else {
+        return Err(ApiError::ServiceUnavailable(
+            "Web Push notifications are not enabled".into(),
+        ));
+    };
+
+    let normalized_endpoint =
+        webpush::validate_push_endpoint(&req.endpoint, service.allow_insecure_loopback())
+            .map_err(ApiError::BadRequest)?;
+    let p256dh_trimmed = req.keys.p256dh.trim();
+    let auth_trimmed = req.keys.auth.trim();
+    webpush::decode_p256dh(p256dh_trimmed).map_err(ApiError::BadRequest)?;
+    let _auth_decoded =
+        Zeroizing::new(webpush::decode_auth_secret(auth_trimmed).map_err(ApiError::BadRequest)?);
+
+    let endpoint_str = normalized_endpoint.as_str();
+    let endpoint_hash = Crypto::hash_token(endpoint_str);
+    let endpoint_enc = state
+        .crypto
+        .encrypt_str(endpoint_str)
+        .map_err(|e| ApiError::Internal(format!("Failed to encrypt Web Push endpoint: {e}")))?;
+    let p256dh_enc = state
+        .crypto
+        .encrypt_str(p256dh_trimmed)
+        .map_err(|e| ApiError::Internal(format!("Failed to encrypt Web Push p256dh key: {e}")))?;
+    let auth_enc = state
+        .crypto
+        .encrypt_str(auth_trimmed)
+        .map_err(|e| ApiError::Internal(format!("Failed to encrypt Web Push auth secret: {e}")))?;
+    let user_agent = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(256).collect::<String>());
+
+    let db = state.db.clone();
+    let uid = auth.session.user.id.clone();
+    let subscription_count = tokio::task::spawn_blocking(move || {
+        db.upsert_web_push_subscription(
+            &uid,
+            &endpoint_hash,
+            &endpoint_enc,
+            &p256dh_enc,
+            &auth_enc,
+            user_agent.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
+
+    let mut resp = (
+        StatusCode::OK,
+        Json(WebPushStatusResponse {
+            ok: true,
+            subscription_count,
+        }),
+    )
+        .into_response();
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(resp)
+}
+
+async fn unsubscribe_web_push(
+    State(state): State<Arc<AppState>>,
+    mut auth: AuthUser,
+    headers: HeaderMap,
+    remote: auth::OptionalConnectInfo,
+    Json(req): Json<WebPushUnsubscribeRequest>,
+) -> ApiResult<Response> {
+    auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
+    crate::jellyfin::revalidate_session(&state, &mut auth, false).await?;
+    if let Err(retry_secs) = state
+        .push_sub_limiter
+        .check_and_record(&auth.session.user.id)
+    {
+        return Err(ApiError::TooManyRequests(format!(
+            "Too many push subscription updates. Wait {retry_secs}s and try again."
+        )));
+    }
+
+    let trimmed = req.endpoint.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 {
+        return Err(ApiError::BadRequest(
+            "Push endpoint URL must be between 1 and 2048 bytes".to_string(),
+        ));
+    }
+
+    let normalized = url::Url::parse(trimmed)
+        .map(|u| u.as_str().to_string())
+        .unwrap_or_else(|_| trimmed.to_string());
+    let endpoint_hash = Crypto::hash_token(&normalized);
+    let db = state.db.clone();
+    let uid = auth.session.user.id.clone();
+    let subscription_count = tokio::task::spawn_blocking(move || {
+        db.delete_web_push_subscription_for_user(&uid, &endpoint_hash)
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
+
+    let mut resp = (
+        StatusCode::OK,
+        Json(WebPushStatusResponse {
+            ok: true,
+            subscription_count,
+        }),
+    )
+        .into_response();
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(resp)
 }
 
 async fn get_notification_prefs(
@@ -171,8 +351,12 @@ async fn list_notifications(
     Query(query): Query<ListNotificationsQuery>,
 ) -> ApiResult<Json<NotificationsResponse>> {
     let limit = query.limit.unwrap_or(30).clamp(1, 100);
+    let db = state.db.clone();
+    let uid = auth.session.user.id;
     let (notifications, unread_count) =
-        state.db.list_notifications(&auth.session.user.id, limit)?;
+        tokio::task::spawn_blocking(move || db.list_notifications(&uid, limit))
+            .await
+            .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
     Ok(Json(NotificationsResponse {
         notifications,
         unread_count,
@@ -188,9 +372,13 @@ async fn mark_one_read(
 ) -> ApiResult<Json<NotificationReadResponse>> {
     auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
 
-    let (found, unread_count) = state
-        .db
-        .mark_notification_read(&auth.session.user.id, &id)?;
+    let db = state.db.clone();
+    let uid = auth.session.user.id.clone();
+    let id_c = id.clone();
+    let (found, unread_count) =
+        tokio::task::spawn_blocking(move || db.mark_notification_read(&uid, &id_c))
+            .await
+            .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
     if !found {
         return Err(ApiError::NotFound("Notification not found.".to_string()));
     }
@@ -217,9 +405,11 @@ async fn mark_all_read(
 ) -> ApiResult<Json<NotificationReadResponse>> {
     auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
 
-    state
-        .db
-        .mark_all_notifications_read(&auth.session.user.id)?;
+    let db = state.db.clone();
+    let uid = auth.session.user.id.clone();
+    tokio::task::spawn_blocking(move || db.mark_all_notifications_read(&uid))
+        .await
+        .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
 
     state.chat.send_to_user(
         &auth.session.user.id,
@@ -275,81 +465,87 @@ pub async fn seerr_webhook_handler(
         ));
     }
 
-    let mut target_user_ids: Vec<String> = Vec::new();
-    if let Some(req_info) = payload.request.as_ref() {
-        let candidates = [
-            req_info.requested_by_username.as_deref(),
-            req_info
-                .requested_by_email
-                .as_deref()
-                .and_then(|e| e.split('@').next()),
-        ];
-        for candidate in candidates.into_iter().flatten() {
-            if let Some(user) = state.db.find_user_by_name_or_display(candidate)? {
-                target_user_ids.push(user.id);
-                break;
+    let notified = tokio::task::spawn_blocking(move || -> ApiResult<usize> {
+        let mut target_user_ids: Vec<String> = Vec::new();
+        if let Some(req_info) = payload.request.as_ref() {
+            let candidates = [
+                req_info.requested_by_username.as_deref(),
+                req_info
+                    .requested_by_email
+                    .as_deref()
+                    .and_then(|e| e.split('@').next()),
+            ];
+            for candidate in candidates.into_iter().flatten() {
+                if let Some(user) = state.db.find_user_by_name_or_display(candidate)? {
+                    target_user_ids.push(user.id);
+                    break;
+                }
             }
         }
-    }
 
-    if target_user_ids.is_empty() {
-        target_user_ids = state.db.list_admin_user_ids()?;
-    }
+        if target_user_ids.is_empty() {
+            target_user_ids = state.db.list_admin_user_ids()?;
+        }
 
-    let mut seen = HashSet::new();
-    target_user_ids.retain(|id| seen.insert(id.clone()));
+        let mut seen = HashSet::new();
+        target_user_ids.retain(|id| seen.insert(id.clone()));
 
-    let notif_type = payload
-        .notification_type
-        .as_deref()
-        .unwrap_or("")
-        .to_ascii_uppercase();
-    let link_path = if notif_type.contains("AVAILABLE") {
-        "/"
-    } else {
-        "/seerr"
-    };
+        let notif_type = payload
+            .notification_type
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        let link_path = if notif_type.contains("AVAILABLE") {
+            "/"
+        } else {
+            "/seerr"
+        };
 
-    let title = payload
-        .subject
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            payload
-                .event
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or("Jellyseerr update");
+        let title = payload
+            .subject
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                payload
+                    .event
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or("Jellyseerr update");
 
-    let body = payload
-        .message
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            payload
-                .event
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or("Check Seerr or your Jellyfin library for the latest status.");
+        let body = payload
+            .message
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                payload
+                    .event
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or("Check Seerr or your Jellyfin library for the latest status.");
 
-    let notified = target_user_ids.len();
-    for uid in target_user_ids {
-        notify_user(
-            &state,
-            &uid,
-            NotificationKind::SeerrAvailable,
-            title,
-            body,
-            link_path,
-            None,
-        );
-    }
+        let notified = target_user_ids.len();
+        for uid in target_user_ids {
+            notify_user(
+                &state,
+                &uid,
+                NotificationKind::SeerrAvailable,
+                title,
+                body,
+                link_path,
+                None,
+            );
+        }
+
+        Ok(notified)
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
 
     Ok((
         StatusCode::OK,

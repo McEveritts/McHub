@@ -214,11 +214,12 @@ impl GitHubClient {
             .filter(|value| !value.is_empty());
         let auth_header = match &cfg.token {
             Some(token) => {
-                let mut value = HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| {
-                    GitHubError::Policy(
-                        "GitHub token contains invalid HTTP header characters".to_string(),
-                    )
-                })?;
+                let mut value =
+                    HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| {
+                        GitHubError::Policy(
+                            "GitHub token contains invalid HTTP header characters".to_string(),
+                        )
+                    })?;
                 value.set_sensitive(true);
                 Some(value)
             }
@@ -363,7 +364,8 @@ impl GitHubClient {
                     .await?;
                 match resp.status() {
                     StatusCode::NOT_MODIFIED => Ok(FetchReleasesResult::NotModified {
-                        etag: extract_etag(resp.headers()).or_else(|| etag.map(ToString::to_string)),
+                        etag: extract_etag(resp.headers())
+                            .or_else(|| etag.map(ToString::to_string)),
                     }),
                     StatusCode::NOT_FOUND => Ok(FetchReleasesResult::Fetched {
                         releases: Vec::new(),
@@ -401,7 +403,8 @@ impl GitHubClient {
                     .await?;
                 match resp.status() {
                     StatusCode::NOT_MODIFIED => Ok(FetchReleasesResult::NotModified {
-                        etag: extract_etag(resp.headers()).or_else(|| etag.map(ToString::to_string)),
+                        etag: extract_etag(resp.headers())
+                            .or_else(|| etag.map(ToString::to_string)),
                     }),
                     StatusCode::OK => {
                         let resp_etag = extract_etag(resp.headers());
@@ -514,12 +517,9 @@ impl GitHubClient {
             .await?;
         match resp.status() {
             StatusCode::OK => {
-                let body = read_response_bounded(
-                    resp,
-                    MAX_RELEASES_JSON_BYTES,
-                    self.cfg.token.as_deref(),
-                )
-                .await?;
+                let body =
+                    read_response_bounded(resp, MAX_RELEASES_JSON_BYTES, self.cfg.token.as_deref())
+                        .await?;
                 let release: GitHubRelease = serde_json::from_slice(&body).map_err(|err| {
                     GitHubError::Parse(format!("Failed to parse GitHub release JSON: {err}"))
                 })?;
@@ -795,7 +795,10 @@ pub fn parse_rate_limit_retry_at(headers: &HeaderMap, now: DateTime<Utc>) -> Opt
 
     let min_at = now + ChronoDuration::seconds(MIN_RETRY_AFTER_SECS);
     let max_at = now + ChronoDuration::seconds(MAX_RETRY_AFTER_SECS);
-    latest.map(|dt| dt.clamp(min_at, max_at).to_rfc3339_opts(SecondsFormat::Millis, true))
+    latest.map(|dt| {
+        dt.clamp(min_at, max_at)
+            .to_rfc3339_opts(SecondsFormat::Millis, true)
+    })
 }
 
 #[cfg(test)]
@@ -996,7 +999,12 @@ mod tests {
             FetchReleasesResult::NotModified { .. } => panic!("expected Fetched"),
         }
 
-        let first = api_req.lock().unwrap().clone().unwrap().to_ascii_lowercase();
+        let first = api_req
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap()
+            .to_ascii_lowercase();
         let second = target_req
             .lock()
             .unwrap()
@@ -1094,7 +1102,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ok_path = dir.path().join("ok.tar.gz");
         let written = ok_client
-            .download_file_verified("v0.1.8", "mchub-v0.1.8-linux-x86_64.tar.gz", &ok_path, &expected)
+            .download_file_verified(
+                "v0.1.8",
+                "mchub-v0.1.8-linux-x86_64.tar.gz",
+                &ok_path,
+                &expected,
+            )
             .await
             .unwrap();
         assert_eq!(written, payload.len() as u64);

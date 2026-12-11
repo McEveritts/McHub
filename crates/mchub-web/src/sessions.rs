@@ -14,6 +14,7 @@ use crate::api::{
     focus_by_id,
 };
 use crate::components::{Callout, Chip, EmptyState};
+use crate::dialog::trap_tab_in_element;
 use crate::icons::{Icon, IconName};
 
 const SESSIONS_CLOSE_ID: &str = "sessions-modal-close";
@@ -30,40 +31,6 @@ fn session_device_icon(device_label: &str) -> IconName {
         IconName::Laptop
     } else {
         IconName::Monitor
-    }
-}
-
-fn is_focusable(el: &web_sys::Element) -> bool {
-    if el.get_attribute("disabled").is_some()
-        || el.get_attribute("aria-hidden").as_deref() == Some("true")
-    {
-        return false;
-    }
-    if let Some(ti) = el.get_attribute("tabindex") {
-        return ti.trim() != "-1";
-    }
-    let tag = el.tag_name();
-    tag.eq_ignore_ascii_case("button")
-        || tag.eq_ignore_ascii_case("input")
-        || tag.eq_ignore_ascii_case("select")
-        || tag.eq_ignore_ascii_case("textarea")
-        || (tag.eq_ignore_ascii_case("a") && el.get_attribute("href").is_some())
-}
-
-fn collect_focusables(root: &web_sys::Element, out: &mut Vec<web_sys::HtmlElement>) {
-    let mut child = root.first_element_child();
-    while let Some(el) = child {
-        if is_focusable(&el) {
-            if let Ok(html_el) = el.clone().dyn_into::<web_sys::HtmlElement>() {
-                if html_el.offset_parent().is_some()
-                    || html_el.get_bounding_client_rect().width() > 0.0
-                {
-                    out.push(html_el);
-                }
-            }
-        }
-        collect_focusables(&el, out);
-        child = el.next_element_sibling();
     }
 }
 
@@ -88,40 +55,6 @@ fn restore_focus(trigger: StoredValue<Option<web_sys::HtmlElement>, LocalStorage
     let _ = trigger.try_set_value(None);
     if !restored {
         focus_by_id("header-account-btn");
-    }
-}
-
-fn trap_dialog_focus(ev: &leptos::ev::KeyboardEvent, dialog: &web_sys::Element) {
-    if ev.key() != "Tab" {
-        return;
-    }
-    let mut focusables = Vec::new();
-    collect_focusables(dialog, &mut focusables);
-    let (Some(first), Some(last)) = (focusables.first(), focusables.last()) else {
-        return;
-    };
-    let active = web_sys::window()
-        .and_then(|w| w.document())
-        .and_then(|d| d.active_element());
-    let active_in_dialog = active
-        .as_ref()
-        .is_some_and(|el| dialog.contains(Some(el.as_ref())));
-
-    if !active_in_dialog {
-        ev.prevent_default();
-        let target = if ev.shift_key() { last } else { first };
-        let _ = target.focus();
-        return;
-    }
-
-    if ev.shift_key() {
-        if active.as_deref() == Some(first.as_ref()) {
-            ev.prevent_default();
-            let _ = last.focus();
-        }
-    } else if active.as_deref() == Some(last.as_ref()) {
-        ev.prevent_default();
-        let _ = first.focus();
     }
 }
 
@@ -263,7 +196,7 @@ pub fn SessionsModal(open: RwSignal<bool>) -> impl IntoView {
                     aria-labelledby="sessions-modal-title"
                     on:keydown=move |ev| {
                         if let Some(el) = dialog_ref.get_untracked() {
-                            trap_dialog_focus(&ev, el.as_ref());
+                            trap_tab_in_element(&ev, el.as_ref());
                         }
                     }
                 >

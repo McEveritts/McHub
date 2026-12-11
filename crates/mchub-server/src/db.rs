@@ -10,8 +10,8 @@ use mchub_models::{
     IssueComment, IssueCounts, IssueSeverity, IssueStatus, IssueSummary, LabelCountRow,
     MarkChannelReadResponse, MediaKind, MediaRef, MergeIssueResponse, MessageReactionsResponse,
     MessageReportResponse, NotificationItem, NotificationKind, NotificationPrefs, Platform,
-    PlatformInsightRow, PlayMethodKind, PlaybackSnapshot, ReactionSummary, ReportReason,
-    ReportResolveAction, ReportStatus, SyncedDraft, UpdateNotificationPrefsRequest,
+    PlatformInsightRow, PlayMethodKind, PlaybackSnapshot, PurgedMessageRef, ReactionSummary,
+    ReportReason, ReportResolveAction, ReportStatus, SyncedDraft, UpdateNotificationPrefsRequest,
     UpdateWorkspaceStateRequest, UpsertDraftRequest, UsageInsightsResponse, UserBan, UserMute,
     UserSummary, UserWorkspaceState, VoteResponse, DEFAULT_CHANNELS, DEFAULT_CHAT_PAGE_LIMIT,
     DEFAULT_ISSUE_PAGE_LIMIT, MAX_ACTIVE_CHANNELS, MAX_ACTIVITY_SUMMARY_CHARS,
@@ -34,7 +34,9 @@ impl CustomizeConnection<Connection, rusqlite::Error> for SqlitePragmaCustomizer
             "PRAGMA busy_timeout = 5000;
              PRAGMA foreign_keys = ON;
              PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;",
+             PRAGMA synchronous = NORMAL;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -4096;",
         )
     }
 }
@@ -111,6 +113,35 @@ impl std::fmt::Debug for UserSessionRow {
     }
 }
 
+#[derive(Clone)]
+pub struct StoredWebPushSubscription {
+    pub id: String,
+    pub user_id: String,
+    pub endpoint_hash: String,
+    pub endpoint_enc: Vec<u8>,
+    pub p256dh_enc: Vec<u8>,
+    pub auth_enc: Vec<u8>,
+    pub user_agent: Option<String>,
+    pub created_at: String,
+    pub last_used_at: Option<String>,
+}
+
+impl std::fmt::Debug for StoredWebPushSubscription {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredWebPushSubscription")
+            .field("id", &self.id)
+            .field("user_id", &self.user_id)
+            .field("endpoint_hash", &"[REDACTED]")
+            .field("endpoint_enc", &"[REDACTED]")
+            .field("p256dh_enc", &"[REDACTED]")
+            .field("auth_enc", &"[REDACTED]")
+            .field("user_agent", &self.user_agent)
+            .field("created_at", &self.created_at)
+            .field("last_used_at", &self.last_used_at)
+            .finish()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct OpenReportBatch {
     pub message_id: String,
@@ -120,11 +151,39 @@ pub struct OpenReportBatch {
     pub open_report_count: usize,
 }
 
-pub const LATEST_SCHEMA_VERSION: i64 = 10;
+#[derive(Clone, Debug)]
+pub struct ResolvedReportOutcome {
+    pub batch: OpenReportBatch,
+    pub resolved_count: usize,
+    pub open_count: i64,
+    pub deleted_msg: Option<(String, String, Option<String>)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PurgedUserMessagesOutcome {
+    pub user_id: String,
+    pub messages: Vec<PurgedMessageRef>,
+}
+
+#[derive(Clone, Debug)]
+pub struct DeletedUserData {
+    pub sessions: Vec<UserSessionRow>,
+    pub anonymized_chat_count: usize,
+    pub anonymized_comment_count: usize,
+    pub anonymized_issue_count: usize,
+    pub resolved_issue_ids: Vec<String>,
+    pub former_member: UserSummary,
+}
+
+pub const LATEST_SCHEMA_VERSION: i64 = 12;
 /// Minimum binary schema version permitted to read a database written by this version.
 /// Shipped `<= v0.1.7` (schema v9) binaries do not inspect `schema_meta` and refuse any
-/// `user_version > 9`; future additive migrations `v11+` may set `MIN_READER_SCHEMA_VERSION = 10`.
+/// `user_version > 9`. Schema v11 is additive: bundled SQLite 3.54.1 compiles FTS5, so
+/// v10 binaries inserting, updating, or deleting `chat_messages` or `issues` continue
+/// executing the sync triggers transparently. Schema v12 is also additive: it adds the
+/// optional `web_push_subscriptions` table without altering existing tables.
 pub const MIN_READER_SCHEMA_VERSION: i64 = 10;
+pub const MAX_WEB_PUSH_SUBSCRIPTIONS_PER_USER: usize = 10;
 pub const PRE_MIGRATION_RETAIN_COUNT: usize = 5;
 pub const SYSTEM_BOT_USER_ID: &str = "system-mchub-bot";
 pub const FORMER_MEMBER_USER_ID: &str = "system-former-member";
@@ -383,6 +442,9 @@ impl Db {
 
         let db = Self { pool };
         db.init_schema(path)?;
+        if let Ok(conn) = db.conn() {
+            let _ = conn.execute_batch("PRAGMA optimize = 0x10002;");
+        }
         tighten_db_file_permissions(path);
         Ok(db)
     }
@@ -397,6 +459,27 @@ impl Db {
         let conn = self.conn()?;
         let ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         Ok(read_schema_min_reader_for_version(&conn, ver).unwrap_or(ver))
+    }
+
+    pub fn peek_app_setting(db_path: &Path, key: &str) -> Option<String> {
+        if !db_path.is_file() {
+            return None;
+        }
+        let conn = Connection::open_with_flags(
+            db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .ok()?;
+        if !table_exists(&conn, "app_settings").ok()? {
+            return None;
+        }
+        conn.query_row(
+            "SELECT value FROM app_settings WHERE key = ?1",
+            params![key],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .ok()?
     }
 
     pub fn get_app_setting(&self, key: &str) -> ApiResult<Option<String>> {
@@ -431,7 +514,38 @@ impl Db {
         Ok(())
     }
 
-    pub fn audit_exists(&self, action: &str, target_type: &str, target_id: &str) -> ApiResult<bool> {
+    /// Inserts an `app_settings` row only if absent (`ON CONFLICT DO NOTHING`) and returns the
+    /// authoritative persisted value for `key`.
+    pub fn set_app_setting_if_absent(
+        &self,
+        key: &str,
+        value: &str,
+        updated_by: Option<&str>,
+    ) -> ApiResult<String> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let now = now_iso();
+        tx.execute(
+            "INSERT INTO app_settings (key, value, updated_at, updated_by)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(key) DO NOTHING",
+            params![key, value, now, updated_by],
+        )?;
+        let stored: String = tx.query_row(
+            "SELECT value FROM app_settings WHERE key = ?1",
+            params![key],
+            |r| r.get(0),
+        )?;
+        tx.commit()?;
+        Ok(stored)
+    }
+
+    pub fn audit_exists(
+        &self,
+        action: &str,
+        target_type: &str,
+        target_id: &str,
+    ) -> ApiResult<bool> {
         let conn = self.conn()?;
         let exists: bool = conn.query_row(
             "SELECT EXISTS(
@@ -447,6 +561,12 @@ impl Db {
     pub fn wal_checkpoint_passive(&self) {
         if let Ok(conn) = self.conn() {
             let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        }
+    }
+
+    pub fn optimize(&self) {
+        if let Ok(conn) = self.conn() {
+            let _ = conn.execute_batch("PRAGMA optimize;");
         }
     }
 
@@ -557,6 +677,16 @@ impl Db {
                 apply_migration_updater_settings(&tx)?;
                 tx.execute_batch("PRAGMA user_version = 10;")
                     .context("Failed to set PRAGMA user_version = 10")?;
+            }
+            if current_version < 11 {
+                apply_migration_fts5(&tx)?;
+                tx.execute_batch("PRAGMA user_version = 11;")
+                    .context("Failed to set PRAGMA user_version = 11")?;
+            }
+            if current_version < 12 {
+                apply_migration_web_push(&tx)?;
+                tx.execute_batch("PRAGMA user_version = 12;")
+                    .context("Failed to set PRAGMA user_version = 12")?;
             }
 
             upsert_schema_meta(&tx)?;
@@ -1444,6 +1574,24 @@ impl Db {
         Ok(())
     }
 
+    /// Compare-and-swap re-encryption of `sessions.seerr_cookies_enc` so lazy legacy-key
+    /// migration never clobbers a concurrent Seerr connect, disconnect, or cookie rotation.
+    pub fn compare_and_swap_session_seerr_cookies(
+        &self,
+        token_hash: &str,
+        expected_enc: &[u8],
+        new_enc: &[u8],
+    ) -> ApiResult<bool> {
+        let conn = self.conn()?;
+        let changed = conn.execute(
+            "UPDATE sessions
+             SET seerr_cookies_enc = ?1
+             WHERE token_hash = ?2 AND seerr_cookies_enc = ?3",
+            params![new_enc, token_hash, expected_enc],
+        )?;
+        Ok(changed > 0)
+    }
+
     pub fn delete_session(&self, token_hash: &str) -> ApiResult<()> {
         let conn = self.conn()?;
         conn.execute(
@@ -1516,7 +1664,7 @@ impl Db {
         keep_token_hash: &str,
     ) -> ApiResult<Vec<UserSessionRow>> {
         let mut conn = self.conn()?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let removed: Vec<UserSessionRow> = {
             let mut stmt = tx.prepare(
                 "SELECT
@@ -1559,7 +1707,7 @@ impl Db {
     /// removed session rows so callers can invalidate caches, disconnect WebSockets, and notify Jellyfin.
     pub fn delete_all_user_sessions(&self, user_id: &str) -> ApiResult<Vec<UserSessionRow>> {
         let mut conn = self.conn()?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let removed: Vec<UserSessionRow> = {
             let mut stmt = tx.prepare(
                 "SELECT
@@ -2184,13 +2332,20 @@ impl Db {
         }
 
         if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
-            let pattern = escape_like(q);
-            sql.push_str(
-                r#" AND (m.body LIKE ? ESCAPE '\' OR COALESCE(m.thread_title, '') LIKE ? ESCAPE '\' OR COALESCE(m.media_ref_json, '') LIKE ? ESCAPE '\')"#,
-            );
-            params_vec.push(Value::Text(pattern.clone()));
-            params_vec.push(Value::Text(pattern.clone()));
-            params_vec.push(Value::Text(pattern));
+            if let Some(fts_q) = build_fts5_match_query(q) {
+                sql.push_str(
+                    " AND m.rowid IN (SELECT rowid FROM chat_messages_fts WHERE chat_messages_fts MATCH ?)",
+                );
+                params_vec.push(Value::Text(fts_q));
+            } else {
+                let pattern = escape_like(q);
+                sql.push_str(
+                    r#" AND (m.body LIKE ? ESCAPE '\' OR COALESCE(m.thread_title, '') LIKE ? ESCAPE '\' OR COALESCE(m.media_ref_json, '') LIKE ? ESCAPE '\')"#,
+                );
+                params_vec.push(Value::Text(pattern.clone()));
+                params_vec.push(Value::Text(pattern.clone()));
+                params_vec.push(Value::Text(pattern));
+            }
         }
 
         sql.push_str(" ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?");
@@ -2219,6 +2374,78 @@ impl Db {
         attach_reactions(&conn, &mut pinned, viewer_id)?;
 
         Ok((messages, pinned, has_more))
+    }
+
+    pub fn search_chat_messages(
+        &self,
+        query: &str,
+        channel: Option<&str>,
+        limit: i64,
+        offset: i64,
+        viewer_id: &str,
+    ) -> ApiResult<(Vec<ChatMessage>, bool)> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok((Vec::new(), false));
+        }
+
+        let conn = self.conn()?;
+        let eff_limit = if limit <= 0 {
+            DEFAULT_CHAT_PAGE_LIMIT
+        } else {
+            limit.clamp(1, MAX_CHAT_PAGE_LIMIT)
+        };
+        let eff_offset = offset.clamp(0, 10_000);
+        let channel_slug = channel.map(str::trim).filter(|s| !s.is_empty());
+
+        let mut params_vec: Vec<Value> = Vec::new();
+        let fts_query = build_fts5_match_query(trimmed);
+        let mut sql = String::from(MESSAGE_SELECT);
+        if fts_query.is_some() {
+            sql.push_str(" INNER JOIN chat_messages_fts ON chat_messages_fts.rowid = m.rowid");
+        }
+        if channel_slug.is_none() {
+            sql.push_str(
+                " INNER JOIN channels c ON c.slug = m.channel_slug AND c.archived_at IS NULL",
+            );
+        }
+
+        let order_by = if let Some(fts_q) = fts_query {
+            sql.push_str(" WHERE chat_messages_fts MATCH ?");
+            params_vec.push(Value::Text(fts_q));
+            " ORDER BY bm25(chat_messages_fts) ASC, m.created_at DESC, m.rowid DESC LIMIT ? OFFSET ?"
+        } else {
+            let pattern = escape_like(trimmed);
+            sql.push_str(
+                r#" WHERE (m.body LIKE ? ESCAPE '\' OR COALESCE(m.thread_title, '') LIKE ? ESCAPE '\' OR COALESCE(m.media_ref_json, '') LIKE ? ESCAPE '\')"#,
+            );
+            params_vec.push(Value::Text(pattern.clone()));
+            params_vec.push(Value::Text(pattern.clone()));
+            params_vec.push(Value::Text(pattern));
+            " ORDER BY m.created_at DESC, m.rowid DESC LIMIT ? OFFSET ?"
+        };
+
+        if let Some(slug) = channel_slug {
+            sql.push_str(" AND m.channel_slug = ?");
+            params_vec.push(Value::Text(slug.to_string()));
+        }
+
+        sql.push_str(order_by);
+        params_vec.push(Value::Integer(eff_limit + 1));
+        params_vec.push(Value::Integer(eff_offset));
+
+        let mut stmt = conn.prepare(&sql)?;
+        let mut messages = stmt
+            .query_map(params_from_iter(params_vec.iter()), map_message_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let has_more = (messages.len() as i64) > eff_limit;
+        if has_more {
+            messages.truncate(eff_limit as usize);
+        }
+
+        attach_reactions(&conn, &mut messages, viewer_id)?;
+        Ok((messages, has_more))
     }
 
     pub fn get_message(&self, id: &str) -> ApiResult<Option<ChatMessage>> {
@@ -2588,17 +2815,23 @@ impl Db {
         if let Some(ref q) = filter.query {
             let trimmed = q.trim();
             if !trimmed.is_empty() {
-                let pattern = escape_like(trimmed);
-                where_clauses.push(
-                    r#"(i.summary LIKE ? ESCAPE '\'
-                        OR i.media_title LIKE ? ESCAPE '\'
-                        OR COALESCE(i.media_detail, '') LIKE ? ESCAPE '\'
-                        OR COALESCE(i.symptom, '') LIKE ? ESCAPE '\'
-                        OR i.description LIKE ? ESCAPE '\'
-                        OR COALESCE(i.platform_details, '') LIKE ? ESCAPE '\')"#,
-                );
-                for _ in 0..6 {
-                    where_params.push(Value::Text(pattern.clone()));
+                if let Some(fts_q) = build_fts5_match_query(trimmed) {
+                    where_clauses
+                        .push("i.rowid IN (SELECT rowid FROM issues_fts WHERE issues_fts MATCH ?)");
+                    where_params.push(Value::Text(fts_q));
+                } else {
+                    let pattern = escape_like(trimmed);
+                    where_clauses.push(
+                        r#"(i.summary LIKE ? ESCAPE '\'
+                            OR i.media_title LIKE ? ESCAPE '\'
+                            OR COALESCE(i.media_detail, '') LIKE ? ESCAPE '\'
+                            OR COALESCE(i.symptom, '') LIKE ? ESCAPE '\'
+                            OR i.description LIKE ? ESCAPE '\'
+                            OR COALESCE(i.platform_details, '') LIKE ? ESCAPE '\')"#,
+                    );
+                    for _ in 0..6 {
+                        where_params.push(Value::Text(pattern.clone()));
+                    }
                 }
             }
         }
@@ -2728,7 +2961,7 @@ impl Db {
         &self,
         media_item_id: Option<&str>,
         media_title: &str,
-        _media_kind: Option<MediaKind>,
+        media_kind: Option<MediaKind>,
         viewer_id: &str,
     ) -> ApiResult<Vec<IssueSummary>> {
         let item_id = media_item_id.map(str::trim).filter(|s| !s.is_empty());
@@ -2754,11 +2987,18 @@ impl Db {
             return Ok(Vec::new());
         }
 
+        let kind_clause = if let Some(kind) = media_kind {
+            params_vec.push(Value::Text(kind.as_str().to_string()));
+            "\n               AND i.media_kind = ?"
+        } else {
+            ""
+        };
+
         let sql = format!(
             "{ISSUE_SELECT}
              WHERE i.status IN ('open', 'investigating')
                AND i.merged_into_id IS NULL
-               AND ({})
+               AND ({}){kind_clause}
              ORDER BY
                (CASE
                   WHEN i.media_item_id = ? THEN 0
@@ -2932,6 +3172,63 @@ impl Db {
         )?;
         if inserted > 0 {
             Ok(Some(id))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Atomically inserts a completed or failed first-attempt `alert_outbox` record (used by
+    /// direct admin test alerts) so the background worker cannot pick up and double-send the row
+    /// between enqueue and outcome recording.
+    /// Returns `Ok(Some((id, still_pending)))`, or `Ok(None)` if `dedupe_key` already existed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_alert_outbox_with_outcome(
+        &self,
+        event_kind: &str,
+        channel: &str,
+        payload_json: &str,
+        dedupe_key: &str,
+        failure: Option<(&str, Option<i64>)>,
+        max_attempts: i64,
+        backoff_fn: impl Fn(i64) -> i64,
+    ) -> ApiResult<Option<(String, bool)>> {
+        let conn = self.conn()?;
+        let id = uuid::Uuid::new_v4().to_string();
+        let now = now_iso();
+        let (status, next_attempt_at, last_error, delivered_at, still_pending) = match failure {
+            None => ("delivered", now.clone(), None, Some(now.clone()), false),
+            Some((sanitized_error, _)) if 1 >= max_attempts => {
+                ("failed", now.clone(), Some(sanitized_error), None, false)
+            }
+            Some((sanitized_error, retry_after_secs)) => {
+                let delay_secs = retry_after_secs
+                    .unwrap_or_else(|| backoff_fn(1))
+                    .clamp(1, 86_400);
+                let next_at = (Utc::now() + Duration::seconds(delay_secs))
+                    .to_rfc3339_opts(SecondsFormat::Millis, true);
+                ("pending", next_at, Some(sanitized_error), None, true)
+            }
+        };
+        let inserted = conn.execute(
+            "INSERT OR IGNORE INTO alert_outbox (
+                id, event_kind, channel, payload_json, dedupe_key,
+                status, attempts, next_attempt_at, last_error, created_at, delivered_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?8, ?9, ?10)",
+            params![
+                id,
+                event_kind,
+                channel,
+                payload_json,
+                dedupe_key,
+                status,
+                next_attempt_at,
+                last_error,
+                now,
+                delivered_at,
+            ],
+        )?;
+        if inserted > 0 {
+            Ok(Some((id, still_pending)))
         } else {
             Ok(None)
         }
@@ -3467,7 +3764,7 @@ impl Db {
         severity: Option<IssueSeverity>,
         admin_note: Option<Option<&str>>,
         status_note_body: Option<&str>,
-    ) -> ApiResult<Option<IssueSummary>> {
+    ) -> ApiResult<Option<(IssueSummary, Option<IssueComment>)>> {
         let mut conn = self.conn()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
@@ -3582,19 +3879,45 @@ impl Db {
             )?;
         }
 
-        if let Some(note_body) = status_note_body.map(str::trim).filter(|s| !s.is_empty()) {
+        let inserted_comment = if let Some(note_body) =
+            status_note_body.map(str::trim).filter(|s| !s.is_empty())
+        {
             let comment_id = uuid::Uuid::new_v4().to_string();
             tx.execute(
-                "INSERT INTO issue_comments (id, issue_id, user_id, body, is_status_note, created_at)
-                 VALUES (?1, ?2, ?3, ?4, 1, ?5)",
-                params![comment_id, id, actor_id, note_body, now],
+                    "INSERT INTO issue_comments (id, issue_id, user_id, body, is_status_note, created_at)
+                     VALUES (?1, ?2, ?3, ?4, 1, ?5)",
+                    params![comment_id, id, actor_id, note_body, now],
+                )?;
+            let comment = tx.query_row(
+                "SELECT
+                        c.id,
+                        c.issue_id,
+                        c.body,
+                        c.is_status_note,
+                        c.created_at,
+                        u.id,
+                        u.username,
+                        u.display_name,
+                        u.is_admin,
+                        u.primary_image_tag
+                     FROM issue_comments c
+                     JOIN users u ON u.id = c.user_id
+                     WHERE c.id = ?1",
+                params![comment_id],
+                map_issue_comment_row,
             )?;
-        }
+            Some(comment)
+        } else {
+            None
+        };
+
+        let issue_sql = format!("{ISSUE_SELECT} WHERE i.id = ?");
+        let updated = tx
+            .query_row(&issue_sql, params![actor_id, id], map_issue_row)
+            .optional()?;
 
         tx.commit()?;
-        drop(conn);
-
-        self.get_issue(id, actor_id)
+        Ok(updated.map(|issue| (issue, inserted_comment)))
     }
 
     pub fn delete_issue(&self, id: &str) -> ApiResult<bool> {
@@ -4224,6 +4547,152 @@ impl Db {
         Ok((prefs, now))
     }
 
+    // ---- Web Push Subscriptions ----
+
+    pub fn count_web_push_subscriptions(&self, user_id: &str) -> ApiResult<usize> {
+        let conn = self.conn()?;
+        Ok(count_web_push_subscriptions_on(&conn, user_id)?)
+    }
+
+    pub fn list_web_push_subscriptions(
+        &self,
+        user_id: &str,
+    ) -> ApiResult<Vec<StoredWebPushSubscription>> {
+        let conn = self.conn()?;
+        let now = now_iso();
+        let mut stmt = conn.prepare(
+            "SELECT id, user_id, endpoint_hash, endpoint_enc, p256dh_enc, auth_enc,
+                    user_agent, created_at, last_used_at
+             FROM web_push_subscriptions
+             WHERE user_id = ?1
+               AND NOT EXISTS (
+                   SELECT 1 FROM user_bans b
+                   WHERE b.user_id = web_push_subscriptions.user_id
+                     AND (
+                         b.banned_until IS NULL
+                         OR COALESCE(
+                             unixepoch(b.banned_until, 'subsec') > unixepoch('now', 'subsec'),
+                             b.banned_until > ?2
+                         )
+                     )
+               )
+             ORDER BY created_at DESC, rowid DESC
+             LIMIT 20",
+        )?;
+        let rows = stmt
+            .query_map(params![user_id, now], |row| {
+                Ok(StoredWebPushSubscription {
+                    id: row.get(0)?,
+                    user_id: row.get(1)?,
+                    endpoint_hash: row.get(2)?,
+                    endpoint_enc: row.get(3)?,
+                    p256dh_enc: row.get(4)?,
+                    auth_enc: row.get(5)?,
+                    user_agent: row.get(6)?,
+                    created_at: row.get(7)?,
+                    last_used_at: row.get(8)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn upsert_web_push_subscription(
+        &self,
+        user_id: &str,
+        endpoint_hash: &str,
+        endpoint_enc: &[u8],
+        p256dh_enc: &[u8],
+        auth_enc: &[u8],
+        user_agent: Option<&str>,
+    ) -> ApiResult<usize> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let active_ban_until: Option<Option<String>> = tx
+            .query_row(
+                "SELECT banned_until FROM user_bans WHERE user_id = ?1",
+                params![user_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if active_ban_until.is_some_and(|until| !until.as_deref().is_some_and(is_expired)) {
+            return Err(ApiError::Forbidden("Account is suspended.".into()));
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        let now = now_iso();
+        tx.execute(
+            "INSERT INTO web_push_subscriptions (
+                 id, user_id, endpoint_hash, endpoint_enc, p256dh_enc, auth_enc,
+                 user_agent, created_at, last_used_at
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)
+             ON CONFLICT(endpoint_hash) DO UPDATE SET
+                 user_id = excluded.user_id,
+                 endpoint_enc = excluded.endpoint_enc,
+                 p256dh_enc = excluded.p256dh_enc,
+                 auth_enc = excluded.auth_enc,
+                 user_agent = excluded.user_agent,
+                 last_used_at = excluded.last_used_at",
+            params![
+                id,
+                user_id,
+                endpoint_hash,
+                endpoint_enc,
+                p256dh_enc,
+                auth_enc,
+                user_agent,
+                now,
+            ],
+        )?;
+        tx.execute(
+            "DELETE FROM web_push_subscriptions
+             WHERE id IN (
+                 SELECT id FROM web_push_subscriptions
+                 WHERE user_id = ?1
+                 ORDER BY COALESCE(last_used_at, created_at) DESC, rowid DESC
+                 LIMIT -1 OFFSET ?2
+             )",
+            params![user_id, MAX_WEB_PUSH_SUBSCRIPTIONS_PER_USER as i64],
+        )?;
+        let count = count_web_push_subscriptions_on(&tx, user_id)?;
+        tx.commit()?;
+        Ok(count)
+    }
+
+    pub fn delete_web_push_subscription_for_user(
+        &self,
+        user_id: &str,
+        endpoint_hash: &str,
+    ) -> ApiResult<usize> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM web_push_subscriptions WHERE user_id = ?1 AND endpoint_hash = ?2",
+            params![user_id, endpoint_hash],
+        )?;
+        let remaining = count_web_push_subscriptions_on(&tx, user_id)?;
+        tx.commit()?;
+        Ok(remaining)
+    }
+
+    pub fn delete_web_push_subscription_by_id(&self, id: &str) -> ApiResult<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "DELETE FROM web_push_subscriptions WHERE id = ?1",
+            params![id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_all_web_push_subscriptions_for_user(&self, user_id: &str) -> ApiResult<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "DELETE FROM web_push_subscriptions WHERE user_id = ?1",
+            params![user_id],
+        )?;
+        Ok(())
+    }
+
     // ---- Retention Pruning ----
 
     fn delete_in_batches(&self, sql: &str, cutoff: &str) -> ApiResult<usize> {
@@ -4536,7 +5005,7 @@ impl Db {
         }))
     }
 
-    pub fn delete_user_mchub_data(&self, user_id: &str) -> ApiResult<Vec<UserSessionRow>> {
+    pub fn delete_user_mchub_data(&self, user_id: &str) -> ApiResult<DeletedUserData> {
         if user_id == SYSTEM_BOT_USER_ID || user_id == FORMER_MEMBER_USER_ID {
             return Err(ApiError::BadRequest(
                 "System accounts cannot be deleted.".into(),
@@ -4592,7 +5061,7 @@ impl Db {
         )?;
 
         // Anonymize chat messages: author -> Former member, body -> tombstone, strip media tags & thread titles.
-        tx.execute(
+        let anonymized_chat_count = tx.execute(
             "UPDATE chat_messages
              SET user_id = ?1,
                  body = ?2,
@@ -4604,7 +5073,7 @@ impl Db {
         )?;
 
         // Anonymize issue comments: author -> Former member, body -> tombstone.
-        tx.execute(
+        let anonymized_comment_count = tx.execute(
             "UPDATE issue_comments
              SET user_id = ?1,
                  body = ?2
@@ -4613,18 +5082,32 @@ impl Db {
         )?;
 
         // Keep reported issues for the household, but anonymize the reporter (and resolved_by if it named this user).
-        tx.execute(
+        let anonymized_reported_issues = tx.execute(
             "UPDATE issues
-             SET reporter_id = ?1
+             SET reporter_id = ?1,
+                 playback_snapshot_json = NULL
              WHERE reporter_id = ?2",
             params![FORMER_MEMBER_USER_ID, user_id],
         )?;
-        tx.execute(
-            "UPDATE issues
-             SET resolved_by = ?1
-             WHERE resolved_by = ?2 OR resolved_by = ?3",
-            params![FORMER_MEMBER_DISPLAY_NAME, display_name, username],
-        )?;
+        let resolved_issue_ids: Vec<String> = {
+            let mut stmt =
+                tx.prepare("SELECT id FROM issues WHERE resolved_by = ?1 OR resolved_by = ?2")?;
+            let rows = stmt
+                .query_map(params![display_name, username], |r| r.get(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        let anonymized_resolved_issues = if resolved_issue_ids.is_empty() {
+            0
+        } else {
+            tx.execute(
+                "UPDATE issues
+                 SET resolved_by = ?1
+                 WHERE resolved_by = ?2 OR resolved_by = ?3",
+                params![FORMER_MEMBER_DISPLAY_NAME, display_name, username],
+            )?
+        };
+        let anonymized_issue_count = anonymized_reported_issues + anonymized_resolved_issues;
 
         // Preserve household announcements and satisfy user_mutes.muted_by FK before removing user row.
         tx.execute(
@@ -4667,6 +5150,10 @@ impl Db {
             params![user_id],
         )?;
         tx.execute(
+            "DELETE FROM web_push_subscriptions WHERE user_id = ?1",
+            params![user_id],
+        )?;
+        tx.execute(
             "DELETE FROM chat_reactions WHERE user_id = ?1",
             params![user_id],
         )?;
@@ -4699,8 +5186,23 @@ impl Db {
             params![audit_id, FORMER_MEMBER_DISPLAY_NAME, now],
         )?;
 
+        let former_member = build_user_summary(
+            FORMER_MEMBER_USER_ID.to_string(),
+            "former-member".to_string(),
+            FORMER_MEMBER_DISPLAY_NAME.to_string(),
+            false,
+            None,
+        );
+
         tx.commit()?;
-        Ok(sessions)
+        Ok(DeletedUserData {
+            sessions,
+            anonymized_chat_count,
+            anonymized_comment_count,
+            anonymized_issue_count,
+            resolved_issue_ids,
+            former_member,
+        })
     }
 
     // ---- Mutes, Audit Log, Usage Insights & Backups ----
@@ -5032,56 +5534,7 @@ impl Db {
         report_id: &str,
     ) -> ApiResult<Option<OpenReportBatch>> {
         let conn = self.conn()?;
-        let row: Option<(String, String, String, UserSummary)> = conn
-            .query_row(
-                "SELECT
-                    r.message_id,
-                    r.channel_slug,
-                    r.status,
-                    au.id, au.username, au.display_name, au.is_admin, au.primary_image_tag
-                 FROM message_reports r
-                 JOIN users au ON au.id = r.author_id
-                 WHERE r.id = ?1",
-                params![report_id],
-                |r| {
-                    let author = build_user_summary(
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                        r.get::<_, i64>(6)? != 0,
-                        r.get(7)?,
-                    );
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, author))
-                },
-            )
-            .optional()?;
-
-        let Some((message_id, channel_slug, status, author)) = row else {
-            return Ok(None);
-        };
-        if status != "open" {
-            return Err(ApiError::Conflict(
-                "This report has already been resolved.".into(),
-            ));
-        }
-
-        let mut stmt = conn.prepare(
-            "SELECT DISTINCT reporter_id
-             FROM message_reports
-             WHERE message_id = ?1 AND status = 'open'",
-        )?;
-        let reporter_ids: Vec<String> = stmt
-            .query_map(params![message_id], |r| r.get(0))?
-            .collect::<Result<Vec<_>, _>>()?;
-        let open_report_count = reporter_ids.len();
-
-        Ok(Some(OpenReportBatch {
-            message_id,
-            channel_slug,
-            author,
-            reporter_ids,
-            open_report_count,
-        }))
+        get_open_report_batch_by_report_id_tx(&conn, report_id)
     }
 
     pub fn resolve_open_reports_for_message(
@@ -5092,16 +5545,184 @@ impl Db {
     ) -> ApiResult<usize> {
         let conn = self.conn()?;
         let now = now_iso();
-        let changed = conn.execute(
-            "UPDATE message_reports
-             SET status = 'resolved',
-                 resolution_action = ?1,
-                 resolved_by = ?2,
-                 resolved_at = ?3
-             WHERE message_id = ?4 AND status = 'open'",
-            params![action.as_str(), resolved_by, now, message_id],
+        resolve_open_reports_for_message_tx(&conn, message_id, action, resolved_by, &now)
+    }
+
+    pub fn resolve_report_atomic(
+        &self,
+        report_id: &str,
+        action: ReportResolveAction,
+        applied_mute_hours: Option<i64>,
+        actor: &UserSummary,
+    ) -> ApiResult<ResolvedReportOutcome> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+
+        let batch = get_open_report_batch_by_report_id_tx(&tx, report_id)?
+            .ok_or_else(|| ApiError::NotFound("Report not found.".into()))?;
+        let now = now_iso();
+
+        if action == ReportResolveAction::MuteAuthor {
+            if batch.author.id == actor.id || batch.author.is_admin {
+                return Err(ApiError::BadRequest("Cannot timeout an admin user.".into()));
+            }
+            let hours = applied_mute_hours.unwrap_or(24);
+            let muted_until =
+                (Utc::now() + Duration::hours(hours)).to_rfc3339_opts(SecondsFormat::Millis, true);
+            tx.execute(
+                "INSERT INTO user_mutes (user_id, muted_until, reason, muted_by, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(user_id) DO UPDATE SET
+                    muted_until = excluded.muted_until,
+                    reason = excluded.reason,
+                    muted_by = excluded.muted_by,
+                    created_at = excluded.created_at",
+                params![
+                    batch.author.id,
+                    muted_until,
+                    Some("Timed out following a message report"),
+                    actor.id,
+                    now,
+                ],
+            )?;
+        }
+
+        let deleted_msg = if action == ReportResolveAction::DeleteMessage {
+            let existing: Option<(String, String, Option<String>)> = tx
+                .query_row(
+                    "SELECT id, channel_slug, parent_id FROM chat_messages WHERE id = ?1",
+                    params![batch.message_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            match existing {
+                Some(msg)
+                    if tx.execute("DELETE FROM chat_messages WHERE id = ?1", params![msg.0])?
+                        > 0 =>
+                {
+                    Some(msg)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        let resolved_count =
+            resolve_open_reports_for_message_tx(&tx, &batch.message_id, action, &actor.id, &now)?;
+        let open_count: i64 = tx.query_row(
+            "SELECT COUNT(DISTINCT message_id) FROM message_reports WHERE status = 'open'",
+            [],
+            |r| r.get(0),
         )?;
-        Ok(changed)
+
+        let action_desc = match action {
+            ReportResolveAction::Dismiss => "dismissed".to_string(),
+            ReportResolveAction::DeleteMessage => "deleted message".to_string(),
+            ReportResolveAction::MuteAuthor => {
+                format!("timed out author for {}h", applied_mute_hours.unwrap_or(24))
+            }
+        };
+        let summary = format!(
+            "Resolved {} report(s) on message by {} in #{} ({action_desc})",
+            resolved_count.max(batch.open_report_count),
+            batch.author.display_name,
+            batch.channel_slug
+        );
+        let metadata = serde_json::json!({
+            "report_id": report_id,
+            "action": action.as_str(),
+            "resolved_count": resolved_count,
+            "mute_hours": applied_mute_hours,
+        });
+        insert_audit_tx(
+            &tx,
+            Some(actor),
+            "report_resolved",
+            "chat_message",
+            &batch.message_id,
+            &summary,
+            Some(&metadata),
+            &now,
+        )?;
+
+        tx.commit()?;
+        Ok(ResolvedReportOutcome {
+            batch,
+            resolved_count,
+            open_count,
+            deleted_msg,
+        })
+    }
+
+    pub fn purge_user_messages_atomic(
+        &self,
+        target_user_id: &str,
+        actor: &UserSummary,
+    ) -> ApiResult<PurgedUserMessagesOutcome> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+
+        let target: Option<(String, String, String)> = tx
+            .query_row(
+                "SELECT id, username, display_name FROM users WHERE id = ?1",
+                params![target_user_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((resolved_user_id, username, display_name)) = target else {
+            return Err(ApiError::NotFound("User not found.".into()));
+        };
+
+        let messages: Vec<PurgedMessageRef> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, channel_slug, parent_id
+                 FROM chat_messages
+                 WHERE user_id = ?1
+                 ORDER BY CASE WHEN parent_id IS NULL THEN 1 ELSE 0 END ASC, created_at ASC",
+            )?;
+            let rows = stmt
+                .query_map(params![resolved_user_id], |r| {
+                    Ok(PurgedMessageRef {
+                        id: r.get(0)?,
+                        channel_slug: r.get(1)?,
+                        parent_id: r.get(2)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+
+        tx.execute(
+            "DELETE FROM chat_messages WHERE user_id = ?1 AND parent_id IS NOT NULL",
+            params![resolved_user_id],
+        )?;
+        tx.execute(
+            "DELETE FROM chat_messages WHERE user_id = ?1 AND parent_id IS NULL",
+            params![resolved_user_id],
+        )?;
+
+        let deleted_count = messages.len();
+        let now = now_iso();
+        let summary =
+            format!("Purged {deleted_count} chat message(s) by {display_name} (@{username})");
+        let metadata = serde_json::json!({ "deleted_count": deleted_count });
+        insert_audit_tx(
+            &tx,
+            Some(actor),
+            "user_messages_purged",
+            "user",
+            &resolved_user_id,
+            &summary,
+            Some(&metadata),
+            &now,
+        )?;
+
+        tx.commit()?;
+        Ok(PurgedUserMessagesOutcome {
+            user_id: resolved_user_id,
+            messages,
+        })
     }
 
     pub fn get_active_ban(&self, user_id: &str) -> ApiResult<Option<UserBan>> {
@@ -5159,10 +5780,11 @@ impl Db {
         banned_until: Option<&str>,
         banned_by: &str,
     ) -> ApiResult<UserBan> {
-        let conn = self.conn()?;
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let now = now_iso();
         let clean_reason = reason.trim();
-        conn.execute(
+        tx.execute(
             "INSERT INTO user_bans (user_id, reason, banned_until, banned_by, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(user_id) DO UPDATE SET
@@ -5172,6 +5794,11 @@ impl Db {
                 created_at = excluded.created_at",
             params![user_id, clean_reason, banned_until, banned_by, now],
         )?;
+        tx.execute(
+            "DELETE FROM web_push_subscriptions WHERE user_id = ?1",
+            params![user_id],
+        )?;
+        tx.commit()?;
         drop(conn);
         self.get_active_ban(user_id)?
             .ok_or_else(|| ApiError::Internal("Inserted ban could not be loaded".into()))
@@ -5258,124 +5885,127 @@ impl Db {
         let eff_days = window_days.clamp(1, 365);
         let cutoff =
             (Utc::now() - Duration::days(eff_days)).to_rfc3339_opts(SecondsFormat::Millis, true);
-        let conn = self.conn()?;
-        let mut stmt = conn.prepare(
-            "SELECT platform, media_kind, media_title, symptom, severity, status, merged_into_id, created_at, updated_at
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+
+        let (total_tickets, open_tickets, outage_tickets, merged_tickets, avg_res_raw): (
+            i64,
+            i64,
+            i64,
+            i64,
+            Option<f64>,
+        ) = tx.query_row(
+            "SELECT
+                 COUNT(*),
+                 COALESCE(SUM(CASE WHEN LOWER(TRIM(status, char(32, 9, 10, 11, 12, 13))) NOT IN ('resolved', 'wont_fix') THEN 1 ELSE 0 END), 0),
+                 COALESCE(SUM(CASE WHEN LOWER(TRIM(severity, char(32, 9, 10, 11, 12, 13))) = 'outage' THEN 1 ELSE 0 END), 0),
+                 COALESCE(SUM(CASE WHEN merged_into_id IS NOT NULL THEN 1 ELSE 0 END), 0),
+                 AVG(CASE
+                     WHEN LOWER(TRIM(status, char(32, 9, 10, 11, 12, 13))) = 'resolved'
+                      AND unixepoch(created_at, 'subsec') IS NOT NULL
+                      AND unixepoch(updated_at, 'subsec') IS NOT NULL
+                     THEN MAX(
+                         0,
+                         CAST(ROUND((unixepoch(updated_at, 'subsec') - unixepoch(created_at, 'subsec')) * 1000.0) AS INTEGER) / 1000
+                     ) / 3600.0
+                 END)
              FROM issues
              WHERE created_at >= ?1",
+            params![cutoff],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )?;
-        let mut rows = stmt.query(params![cutoff])?;
 
-        struct PlatAccum {
-            ticket_count: i64,
-            open_count: i64,
-            symptoms: HashMap<String, i64>,
-        }
-
-        let mut total_tickets: i64 = 0;
-        let mut open_tickets: i64 = 0;
-        let mut outage_tickets: i64 = 0;
-        let mut merged_tickets: i64 = 0;
-        let mut resolution_hours_sum: f64 = 0.0;
-        let mut resolved_count: i64 = 0;
-
-        let mut plat_map: HashMap<Platform, PlatAccum> = HashMap::new();
-        let mut symptom_map: HashMap<String, i64> = HashMap::new();
-        let mut kind_map: HashMap<String, i64> = HashMap::new();
-        let mut title_map: HashMap<String, i64> = HashMap::new();
-
-        while let Some(row) = rows.next()? {
-            let platform_raw: String = row.get(0)?;
-            let kind_raw: String = row.get(1)?;
-            let title_raw: String = row.get(2)?;
-            let symptom_raw: Option<String> = row.get(3)?;
-            let severity_raw: String = row.get(4)?;
-            let status_raw: String = row.get(5)?;
-            let merged_into: Option<String> = row.get(6)?;
-            let created_at: String = row.get(7)?;
-            let updated_at: String = row.get(8)?;
-
-            total_tickets += 1;
-            let platform = Platform::parse(&platform_raw).unwrap_or(Platform::Other);
-            let kind = MediaKind::parse(&kind_raw).unwrap_or(MediaKind::General);
-            let severity = IssueSeverity::parse(&severity_raw).unwrap_or(IssueSeverity::Normal);
-            let status = IssueStatus::parse(&status_raw).unwrap_or(IssueStatus::Open);
-
-            let is_open = matches!(status, IssueStatus::Open | IssueStatus::Investigating);
-            if is_open {
-                open_tickets += 1;
-            }
-            if severity == IssueSeverity::Outage {
-                outage_tickets += 1;
-            }
-            if merged_into.is_some() {
-                merged_tickets += 1;
-            }
-            if status == IssueStatus::Resolved {
-                if let (Ok(c_dt), Ok(u_dt)) = (
-                    DateTime::parse_from_rfc3339(&created_at),
-                    DateTime::parse_from_rfc3339(&updated_at),
-                ) {
-                    let secs = (u_dt.signed_duration_since(c_dt)).num_seconds().max(0) as f64;
-                    resolution_hours_sum += secs / 3600.0;
-                    resolved_count += 1;
-                }
-            }
-
-            let accum = plat_map.entry(platform).or_insert_with(|| PlatAccum {
-                ticket_count: 0,
-                open_count: 0,
-                symptoms: HashMap::new(),
+        if total_tickets == 0 {
+            return Ok(UsageInsightsResponse {
+                window_days: eff_days,
+                total_tickets: 0,
+                open_tickets: 0,
+                outage_tickets: 0,
+                merged_tickets: 0,
+                avg_resolution_hours: None,
+                by_platform: Vec::new(),
+                by_symptom: Vec::new(),
+                by_media_kind: Vec::new(),
+                top_media_titles: Vec::new(),
             });
-            accum.ticket_count += 1;
-            if is_open {
-                accum.open_count += 1;
-            }
+        }
 
-            if let Some(sym) = symptom_raw
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                *accum.symptoms.entry(sym.to_string()).or_insert(0) += 1;
-                *symptom_map.entry(sym.to_string()).or_insert(0) += 1;
-            }
+        let avg_resolution_hours = avg_res_raw.map(|avg| (avg * 10.0).round() / 10.0);
 
-            *kind_map.entry(kind.label().to_string()).or_insert(0) += 1;
-            let title = title_raw.trim();
-            if !title.is_empty() {
-                *title_map.entry(title.to_string()).or_insert(0) += 1;
+        let mut top_symptoms: HashMap<Platform, String> = HashMap::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT norm_platform, clean_symptom
+                 FROM (
+                     SELECT
+                         norm_platform,
+                         clean_symptom,
+                         ROW_NUMBER() OVER (
+                             PARTITION BY norm_platform
+                             ORDER BY cnt DESC, clean_symptom ASC
+                         ) AS rn
+                     FROM (
+                         SELECT
+                             CASE
+                                 WHEN LOWER(TRIM(platform, char(32, 9, 10, 11, 12, 13))) IN (
+                                     'apple_tv', 'roku', 'fire_tv', 'android_tv', 'ios',
+                                     'android', 'web', 'smart_tv', 'desktop', 'kodi'
+                                 ) THEN LOWER(TRIM(platform, char(32, 9, 10, 11, 12, 13)))
+                                 ELSE 'other'
+                             END AS norm_platform,
+                             TRIM(symptom, char(32, 9, 10, 11, 12, 13)) AS clean_symptom,
+                             COUNT(*) AS cnt
+                         FROM issues
+                         WHERE created_at >= ?1
+                           AND symptom IS NOT NULL
+                           AND TRIM(symptom, char(32, 9, 10, 11, 12, 13)) != ''
+                         GROUP BY norm_platform, clean_symptom
+                     )
+                 )
+                 WHERE rn = 1",
+            )?;
+            let mut rows = stmt.query(params![cutoff])?;
+            while let Some(row) = rows.next()? {
+                let platform_raw: String = row.get(0)?;
+                let symptom: String = row.get(1)?;
+                let platform = Platform::parse(&platform_raw).unwrap_or(Platform::Other);
+                top_symptoms.insert(platform, symptom);
             }
         }
 
-        let avg_resolution_hours = if resolved_count > 0 {
-            Some(((resolution_hours_sum / resolved_count as f64) * 10.0).round() / 10.0)
-        } else {
-            None
-        };
-
-        let mut by_platform: Vec<PlatformInsightRow> = plat_map
-            .into_iter()
-            .map(|(platform, accum)| {
-                let top_symptom = accum
-                    .symptoms
-                    .into_iter()
-                    .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
-                    .map(|(s, _)| s);
-                let share_pct = if total_tickets > 0 {
-                    (accum.ticket_count * 100 + total_tickets / 2) / total_tickets
-                } else {
-                    0
-                };
-                PlatformInsightRow {
+        let mut by_platform: Vec<PlatformInsightRow> = Vec::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT
+                     CASE
+                         WHEN LOWER(TRIM(platform, char(32, 9, 10, 11, 12, 13))) IN (
+                             'apple_tv', 'roku', 'fire_tv', 'android_tv', 'ios',
+                             'android', 'web', 'smart_tv', 'desktop', 'kodi'
+                         ) THEN LOWER(TRIM(platform, char(32, 9, 10, 11, 12, 13)))
+                         ELSE 'other'
+                     END AS norm_platform,
+                     COUNT(*) AS ticket_count,
+                     COALESCE(SUM(CASE WHEN LOWER(TRIM(status, char(32, 9, 10, 11, 12, 13))) NOT IN ('resolved', 'wont_fix') THEN 1 ELSE 0 END), 0) AS open_count
+                 FROM issues
+                 WHERE created_at >= ?1
+                 GROUP BY norm_platform",
+            )?;
+            let mut rows = stmt.query(params![cutoff])?;
+            while let Some(row) = rows.next()? {
+                let platform_raw: String = row.get(0)?;
+                let ticket_count: i64 = row.get(1)?;
+                let open_count: i64 = row.get(2)?;
+                let platform = Platform::parse(&platform_raw).unwrap_or(Platform::Other);
+                let share_pct = (ticket_count * 100 + total_tickets / 2) / total_tickets;
+                by_platform.push(PlatformInsightRow {
                     platform,
-                    ticket_count: accum.ticket_count,
-                    open_count: accum.open_count,
+                    ticket_count,
+                    open_count,
                     share_pct,
-                    top_symptom,
-                }
-            })
-            .collect();
+                    top_symptom: top_symptoms.remove(&platform),
+                });
+            }
+        }
         by_platform.sort_by(|a, b| {
             b.ticket_count
                 .cmp(&a.ticket_count)
@@ -5383,16 +6013,71 @@ impl Db {
                 .then_with(|| a.platform.label().cmp(b.platform.label()))
         });
 
-        let to_sorted_labels =
-            |map: HashMap<String, i64>, max_items: usize| -> Vec<LabelCountRow> {
-                let mut items: Vec<LabelCountRow> = map
-                    .into_iter()
-                    .map(|(label, count)| LabelCountRow { label, count })
-                    .collect();
-                items.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.label.cmp(&b.label)));
-                items.truncate(max_items);
-                items
-            };
+        let query_top_labels = |sql: &str| -> ApiResult<Vec<LabelCountRow>> {
+            let mut stmt = tx.prepare(sql)?;
+            let rows = stmt.query_map(params![cutoff], |row| {
+                Ok(LabelCountRow {
+                    label: row.get(0)?,
+                    count: row.get(1)?,
+                })
+            })?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(ApiError::from)
+        };
+
+        let by_symptom = query_top_labels(
+            "SELECT
+                 TRIM(symptom, char(32, 9, 10, 11, 12, 13)) AS label,
+                 COUNT(*) AS cnt
+             FROM issues
+             WHERE created_at >= ?1
+               AND symptom IS NOT NULL
+               AND TRIM(symptom, char(32, 9, 10, 11, 12, 13)) != ''
+             GROUP BY label
+             ORDER BY cnt DESC, label ASC
+             LIMIT 8",
+        )?;
+
+        let mut kind_map: HashMap<&'static str, i64> = HashMap::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT
+                     LOWER(TRIM(media_kind, char(32, 9, 10, 11, 12, 13))) AS norm_kind,
+                     COUNT(*) AS cnt
+                 FROM issues
+                 WHERE created_at >= ?1
+                 GROUP BY norm_kind",
+            )?;
+            let mut rows = stmt.query(params![cutoff])?;
+            while let Some(row) = rows.next()? {
+                let kind_raw: String = row.get(0)?;
+                let count: i64 = row.get(1)?;
+                let label = MediaKind::parse(&kind_raw)
+                    .unwrap_or(MediaKind::General)
+                    .label();
+                *kind_map.entry(label).or_insert(0) += count;
+            }
+        }
+        let mut by_media_kind: Vec<LabelCountRow> = kind_map
+            .into_iter()
+            .map(|(label, count)| LabelCountRow {
+                label: label.to_string(),
+                count,
+            })
+            .collect();
+        by_media_kind.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.label.cmp(&b.label)));
+        by_media_kind.truncate(8);
+
+        let top_media_titles = query_top_labels(
+            "SELECT
+                 TRIM(media_title, char(32, 9, 10, 11, 12, 13)) AS label,
+                 COUNT(*) AS cnt
+             FROM issues
+             WHERE created_at >= ?1
+               AND TRIM(media_title, char(32, 9, 10, 11, 12, 13)) != ''
+             GROUP BY label
+             ORDER BY cnt DESC, label ASC
+             LIMIT 8",
+        )?;
 
         Ok(UsageInsightsResponse {
             window_days: eff_days,
@@ -5402,9 +6087,9 @@ impl Db {
             merged_tickets,
             avg_resolution_hours,
             by_platform,
-            by_symptom: to_sorted_labels(symptom_map, 8),
-            by_media_kind: to_sorted_labels(kind_map, 8),
-            top_media_titles: to_sorted_labels(title_map, 8),
+            by_symptom,
+            by_media_kind,
+            top_media_titles,
         })
     }
 
@@ -6506,6 +7191,81 @@ fn merged_conflict_tx(conn: &Connection, target_id: &str, action: &str) -> ApiRe
     Ok(ApiError::Conflict(msg))
 }
 
+fn get_open_report_batch_by_report_id_tx(
+    conn: &Connection,
+    report_id: &str,
+) -> ApiResult<Option<OpenReportBatch>> {
+    let row: Option<(String, String, String, UserSummary)> = conn
+        .query_row(
+            "SELECT
+                r.message_id,
+                r.channel_slug,
+                r.status,
+                au.id, au.username, au.display_name, au.is_admin, au.primary_image_tag
+             FROM message_reports r
+             JOIN users au ON au.id = r.author_id
+             WHERE r.id = ?1",
+            params![report_id],
+            |r| {
+                let author = build_user_summary(
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get::<_, i64>(6)? != 0,
+                    r.get(7)?,
+                );
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, author))
+            },
+        )
+        .optional()?;
+
+    let Some((message_id, channel_slug, status, author)) = row else {
+        return Ok(None);
+    };
+    if status != "open" {
+        return Err(ApiError::Conflict(
+            "This report has already been resolved.".into(),
+        ));
+    }
+
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT reporter_id
+         FROM message_reports
+         WHERE message_id = ?1 AND status = 'open'",
+    )?;
+    let reporter_ids: Vec<String> = stmt
+        .query_map(params![message_id], |r| r.get(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let open_report_count = reporter_ids.len();
+
+    Ok(Some(OpenReportBatch {
+        message_id,
+        channel_slug,
+        author,
+        reporter_ids,
+        open_report_count,
+    }))
+}
+
+fn resolve_open_reports_for_message_tx(
+    conn: &Connection,
+    message_id: &str,
+    action: ReportResolveAction,
+    resolved_by: &str,
+    now: &str,
+) -> ApiResult<usize> {
+    let changed = conn.execute(
+        "UPDATE message_reports
+         SET status = 'resolved',
+             resolution_action = ?1,
+             resolved_by = ?2,
+             resolved_at = ?3
+         WHERE message_id = ?4 AND status = 'open'",
+        params![action.as_str(), resolved_by, now, message_id],
+    )?;
+    Ok(changed)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn insert_audit_tx(
     conn: &Connection,
@@ -6600,6 +7360,109 @@ fn apply_migration_updater_settings(conn: &Connection) -> anyhow::Result<()> {
     .context("Failed to create app_settings and schema_meta tables in migration v10")?;
 
     upsert_schema_meta(conn)?;
+    Ok(())
+}
+
+fn apply_migration_fts5(conn: &Connection) -> anyhow::Result<()> {
+    if table_exists(conn, "chat_messages")? {
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS chat_messages_fts USING fts5(
+                 body,
+                 thread_title,
+                 media_ref_json,
+                 content='chat_messages',
+                 content_rowid='rowid',
+                 prefix='2 3',
+                 tokenize='unicode61 remove_diacritics 2'
+             );
+             CREATE TRIGGER IF NOT EXISTS chat_messages_fts_ai
+             AFTER INSERT ON chat_messages BEGIN
+                 INSERT INTO chat_messages_fts(rowid, body, thread_title, media_ref_json)
+                 VALUES (new.rowid, new.body, new.thread_title, new.media_ref_json);
+             END;
+             CREATE TRIGGER IF NOT EXISTS chat_messages_fts_ad
+             AFTER DELETE ON chat_messages BEGIN
+                 INSERT INTO chat_messages_fts(chat_messages_fts, rowid, body, thread_title, media_ref_json)
+                 VALUES ('delete', old.rowid, old.body, old.thread_title, old.media_ref_json);
+             END;
+             CREATE TRIGGER IF NOT EXISTS chat_messages_fts_au
+             AFTER UPDATE OF body, thread_title, media_ref_json ON chat_messages BEGIN
+                 INSERT INTO chat_messages_fts(chat_messages_fts, rowid, body, thread_title, media_ref_json)
+                 VALUES ('delete', old.rowid, old.body, old.thread_title, old.media_ref_json);
+                 INSERT INTO chat_messages_fts(rowid, body, thread_title, media_ref_json)
+                 VALUES (new.rowid, new.body, new.thread_title, new.media_ref_json);
+             END;
+             INSERT INTO chat_messages_fts(chat_messages_fts) VALUES('rebuild');",
+        )
+        .context("Failed to create and backfill chat_messages_fts in migration v11")?;
+    }
+
+    if table_exists(conn, "issues")? {
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS issues_fts USING fts5(
+                 summary,
+                 media_title,
+                 media_detail,
+                 symptom,
+                 description,
+                 platform_details,
+                 content='issues',
+                 content_rowid='rowid',
+                 prefix='2 3',
+                 tokenize='unicode61 remove_diacritics 2'
+             );
+             CREATE TRIGGER IF NOT EXISTS issues_fts_ai
+             AFTER INSERT ON issues BEGIN
+                 INSERT INTO issues_fts(rowid, summary, media_title, media_detail, symptom, description, platform_details)
+                 VALUES (new.rowid, new.summary, new.media_title, new.media_detail, new.symptom, new.description, new.platform_details);
+             END;
+             CREATE TRIGGER IF NOT EXISTS issues_fts_ad
+             AFTER DELETE ON issues BEGIN
+                 INSERT INTO issues_fts(issues_fts, rowid, summary, media_title, media_detail, symptom, description, platform_details)
+                 VALUES ('delete', old.rowid, old.summary, old.media_title, old.media_detail, old.symptom, old.description, old.platform_details);
+             END;
+             CREATE TRIGGER IF NOT EXISTS issues_fts_au
+             AFTER UPDATE OF summary, media_title, media_detail, symptom, description, platform_details ON issues BEGIN
+                 INSERT INTO issues_fts(issues_fts, rowid, summary, media_title, media_detail, symptom, description, platform_details)
+                 VALUES ('delete', old.rowid, old.summary, old.media_title, old.media_detail, old.symptom, old.description, old.platform_details);
+                 INSERT INTO issues_fts(rowid, summary, media_title, media_detail, symptom, description, platform_details)
+                 VALUES (new.rowid, new.summary, new.media_title, new.media_detail, new.symptom, new.description, new.platform_details);
+             END;
+             INSERT INTO issues_fts(issues_fts) VALUES('rebuild');",
+        )
+        .context("Failed to create and backfill issues_fts in migration v11")?;
+    }
+    Ok(())
+}
+
+fn count_web_push_subscriptions_on(conn: &Connection, user_id: &str) -> rusqlite::Result<usize> {
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM web_push_subscriptions WHERE user_id = ?1",
+        params![user_id],
+        |row| row.get(0),
+    )?;
+    Ok(usize::try_from(count).unwrap_or(0))
+}
+
+fn apply_migration_web_push(conn: &Connection) -> anyhow::Result<()> {
+    if table_exists(conn, "users")? {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS web_push_subscriptions (
+                 id TEXT PRIMARY KEY,
+                 user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                 endpoint_hash TEXT NOT NULL UNIQUE,
+                 endpoint_enc BLOB NOT NULL,
+                 p256dh_enc BLOB NOT NULL,
+                 auth_enc BLOB NOT NULL,
+                 user_agent TEXT,
+                 created_at TEXT NOT NULL,
+                 last_used_at TEXT
+             );
+             CREATE INDEX IF NOT EXISTS idx_web_push_subscriptions_user
+                 ON web_push_subscriptions(user_id);",
+        )
+        .context("Failed to create web_push_subscriptions table in migration v12")?;
+    }
     Ok(())
 }
 
@@ -6698,6 +7561,61 @@ fn escape_like(input: &str) -> String {
     out
 }
 
+const MAX_FTS5_QUERY_TERMS: usize = 12;
+
+fn is_cjk_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3040..=0x309F // Hiragana
+            | 0x30A0..=0x30FF // Katakana
+            | 0x3400..=0x4DBF // CJK Unified Ideographs Extension A
+            | 0x4E00..=0x9FFF // CJK Unified Ideographs
+            | 0xAC00..=0xD7AF // Hangul Syllables
+            | 0xF900..=0xFAFF // CJK Compatibility Ideographs
+            | 0x20000..=0x2EBEF // CJK Unified Ideographs Extensions B–F
+    )
+}
+
+/// Converts untrusted search text into a safe SQLite FTS5 `MATCH` expression using quoted tokens
+/// joined with `AND`, capped at 12 alphanumeric runs. Prefix wildcards (`*`) are appended only to
+/// tokens of 2+ characters, and 1-character tokens are omitted when longer tokens are present to
+/// avoid expensive wide prefix scans. Returns `None` for empty/punctuation-only/emoji or CJK
+/// queries so callers fall back to an escaped `LIKE` predicate.
+pub fn build_fts5_match_query(raw: &str) -> Option<String> {
+    if raw.chars().any(is_cjk_char) {
+        return None;
+    }
+    let raw_tokens: Vec<&str> = raw
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if raw_tokens.is_empty() {
+        return None;
+    }
+    let has_multi_char = raw_tokens.iter().any(|t| t.chars().count() >= 2);
+    let mut terms = Vec::new();
+    for token in raw_tokens {
+        let len = token.chars().count();
+        if has_multi_char && len < 2 {
+            continue;
+        }
+        let escaped = token.replace('"', "\"\"");
+        if len >= 2 {
+            terms.push(format!("\"{escaped}\"*"));
+        } else {
+            terms.push(format!("\"{escaped}\""));
+        }
+        if terms.len() >= MAX_FTS5_QUERY_TERMS {
+            break;
+        }
+    }
+    if terms.is_empty() {
+        None
+    } else {
+        Some(terms.join(" AND "))
+    }
+}
+
 fn build_user_summary(
     id: String,
     username: String,
@@ -6729,40 +7647,47 @@ fn attach_reactions(
     messages: &mut [ChatMessage],
     viewer_id: &str,
 ) -> ApiResult<()> {
+    const REACTION_BATCH_SIZE: usize = 500;
+
     if messages.is_empty() {
         return Ok(());
     }
 
-    let mut ids: Vec<String> = Vec::with_capacity(messages.len());
-    for m in messages.iter() {
-        if !ids.contains(&m.id) {
-            ids.push(m.id.clone());
-        }
-    }
-
-    let placeholders = vec!["?"; ids.len()].join(", ");
-    let sql = format!(
-        "SELECT message_id, reaction, user_id
-         FROM chat_reactions
-         WHERE message_id IN ({placeholders})"
-    );
-    let mut stmt = conn.prepare(&sql)?;
-    let params_vec: Vec<Value> = ids.into_iter().map(Value::Text).collect();
-
     let mut grouped: HashMap<String, HashMap<String, (i64, bool)>> = HashMap::new();
-    let mut rows = stmt.query(params_from_iter(params_vec.iter()))?;
-    while let Some(row) = rows.next()? {
-        let msg_id: String = row.get(0)?;
-        let reaction: String = row.get(1)?;
-        let uid: String = row.get(2)?;
-        let entry = grouped
-            .entry(msg_id)
-            .or_default()
-            .entry(reaction)
-            .or_insert((0, false));
-        entry.0 += 1;
-        if !viewer_id.is_empty() && uid == viewer_id {
-            entry.1 = true;
+    {
+        let mut seen = std::collections::HashSet::with_capacity(messages.len());
+        let ids: Vec<&str> = messages
+            .iter()
+            .map(|m| m.id.as_str())
+            .filter(|id| seen.insert(*id))
+            .collect();
+
+        for chunk in ids.chunks(REACTION_BATCH_SIZE) {
+            let placeholders = (2..=chunk.len() + 1)
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT message_id, reaction, COUNT(*) AS cnt,
+                        MAX(CASE WHEN ?1 != '' AND user_id = ?1 THEN 1 ELSE 0 END) AS viewer_reacted
+                 FROM chat_reactions
+                 WHERE message_id IN ({placeholders})
+                 GROUP BY message_id, reaction"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let mut rows = stmt.query(params_from_iter(
+                std::iter::once(viewer_id).chain(chunk.iter().copied()),
+            ))?;
+            while let Some(row) = rows.next()? {
+                let msg_id: String = row.get(0)?;
+                let reaction: String = row.get(1)?;
+                let count: i64 = row.get(2)?;
+                let viewer_reacted = row.get::<_, i64>(3)? != 0;
+                grouped
+                    .entry(msg_id)
+                    .or_default()
+                    .insert(reaction, (count, viewer_reacted));
+            }
         }
     }
 
@@ -7041,4 +7966,110 @@ fn map_issue_comment_row(row: &Row<'_>) -> rusqlite::Result<IssueComment> {
         is_status_note: row.get::<_, i64>(3)? != 0,
         created_at: row.get(4)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_sets_sqlite_tuning_pragmas_and_optimizes() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let db = Db::open(&temp.path().join("mchub.db")).expect("open db");
+        let conn = db.conn().expect("pooled conn");
+        let temp_store: i64 = conn
+            .query_row("PRAGMA temp_store", [], |r| r.get(0))
+            .expect("read temp_store");
+        let cache_size: i64 = conn
+            .query_row("PRAGMA cache_size", [], |r| r.get(0))
+            .expect("read cache_size");
+        drop(conn);
+
+        assert_eq!(temp_store, 2);
+        assert_eq!(cache_size, -4096);
+        db.optimize();
+    }
+
+    #[test]
+    fn build_fts5_match_query_handles_prefixes_injection_unicode_cap_and_empty() {
+        assert_eq!(
+            build_fts5_match_query("Dune: buffering"),
+            Some("\"Dune\"* AND \"buffering\"*".to_string())
+        );
+        assert_eq!(
+            build_fts5_match_query(r#"foo OR bar NOT baz NEAR/2 (x:y) "z"-w*"#),
+            Some(
+                "\"foo\"* AND \"OR\"* AND \"bar\"* AND \"NOT\"* AND \"baz\"* AND \"NEAR\"*"
+                    .to_string()
+            )
+        );
+        assert_eq!(build_fts5_match_query("x"), Some("\"x\"".to_string()));
+        assert_eq!(build_fts5_match_query("千と千尋"), None);
+        assert_eq!(
+            build_fts5_match_query("Café naïve résumé"),
+            Some("\"Café\"* AND \"naïve\"* AND \"résumé\"*".to_string())
+        );
+        assert_eq!(
+            build_fts5_match_query("t1 t2 t3 t4 t5 t6 t7 t8 t9 t10 t11 t12 t13 t14"),
+            Some(
+                "\"t1\"* AND \"t2\"* AND \"t3\"* AND \"t4\"* AND \"t5\"* AND \"t6\"* AND \"t7\"* AND \"t8\"* AND \"t9\"* AND \"t10\"* AND \"t11\"* AND \"t12\"*"
+                    .to_string()
+            )
+        );
+        assert_eq!(build_fts5_match_query(""), None);
+        assert_eq!(build_fts5_match_query("   \t\n  "), None);
+        assert_eq!(build_fts5_match_query("!!! --- ::: () \" *"), None);
+        assert_eq!(build_fts5_match_query("🍿🔥👍"), None);
+    }
+
+    #[test]
+    fn web_push_subscriptions_respect_active_bans_and_bulk_delete() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let db = Db::open(&temp.path().join("mchub.db")).expect("open db");
+        db.upsert_user("u-ban", "banneduser", "Banned User", false, None)
+            .expect("insert user");
+        db.upsert_web_push_subscription("u-ban", "hash-1", b"ep", b"p256", b"auth", None)
+            .expect("insert sub");
+        assert_eq!(
+            db.list_web_push_subscriptions("u-ban")
+                .expect("list active")
+                .len(),
+            1
+        );
+
+        // Simulate a ban row written on a rolled-back v10 binary without clearing v12 push rows.
+        db.conn()
+            .expect("conn")
+            .execute(
+                "INSERT INTO user_bans (user_id, reason, banned_until, banned_by, created_at)
+                 VALUES (?1, 'abuse', NULL, NULL, ?2)",
+                params!["u-ban", now_iso()],
+            )
+            .expect("insert ban");
+
+        assert!(
+            db.list_web_push_subscriptions("u-ban")
+                .expect("list banned")
+                .is_empty(),
+            "active ban must hide lingering subscriptions"
+        );
+        let err = db
+            .upsert_web_push_subscription("u-ban", "hash-2", b"ep2", b"p256", b"auth", None)
+            .expect_err("banned user must not upsert subscription");
+        assert!(matches!(err, ApiError::Forbidden(_)));
+
+        // Unconditional delete removes lingering rows even while banned.
+        db.delete_all_web_push_subscriptions_for_user("u-ban")
+            .expect("bulk delete");
+        let remaining: i64 = db
+            .conn()
+            .expect("conn")
+            .query_row(
+                "SELECT COUNT(*) FROM web_push_subscriptions WHERE user_id = ?1",
+                params!["u-ban"],
+                |r| r.get(0),
+            )
+            .expect("count remaining");
+        assert_eq!(remaining, 0);
+    }
 }

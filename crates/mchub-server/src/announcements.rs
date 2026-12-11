@@ -29,7 +29,11 @@ async fn list_announcements(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
 ) -> ApiResult<Json<AnnouncementsResponse>> {
-    let announcements = state.db.list_active_announcements(&auth.session.user.id)?;
+    let db = state.db.clone();
+    let uid = auth.session.user.id;
+    let announcements = tokio::task::spawn_blocking(move || db.list_active_announcements(&uid))
+        .await
+        .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
     Ok(Json(AnnouncementsResponse { announcements }))
 }
 
@@ -72,32 +76,30 @@ async fn create_announcement(
         (Utc::now() + Duration::hours(clamped)).to_rfc3339_opts(SecondsFormat::Millis, true)
     });
 
-    let created = state.db.create_announcement(
-        &auth.session.user.id,
-        title,
-        body,
-        req.tone,
-        expires_at.as_deref(),
-    )?;
-
     let db = state.db.clone();
-    let actor = auth.session.user.clone();
-    let audit_id = created.id.clone();
-    let audit_title = truncate_chars(title, 80);
-    let tone = created.tone.as_str();
-    let _ = tokio::task::spawn_blocking(move || {
-        let summary = format!("Created {tone} announcement: \"{audit_title}\"");
-        let meta = serde_json::json!({ "tone": tone });
+    let actor = auth.session.user;
+    let title = title.to_string();
+    let body = body.to_string();
+    let tone = req.tone;
+    let created = tokio::task::spawn_blocking(move || -> ApiResult<Announcement> {
+        let created =
+            db.create_announcement(&actor.id, &title, &body, tone, expires_at.as_deref())?;
+        let audit_title = truncate_chars(&title, 80);
+        let tone_str = created.tone.as_str();
+        let summary = format!("Created {tone_str} announcement: \"{audit_title}\"");
+        let meta = serde_json::json!({ "tone": tone_str });
         let _ = db.record_audit(
             Some(&actor),
             "announcement_created",
             "announcement",
-            &audit_id,
+            &created.id,
             &summary,
             Some(&meta),
         );
+        Ok(created)
     })
-    .await;
+    .await
+    .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
 
     state.chat.broadcast(WsServerEvent::AnnouncementCreated {
         announcement: created.clone(),
@@ -116,25 +118,26 @@ async fn delete_announcement(
     auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
     crate::admin::require_admin_revalidated(&state, &mut auth).await?;
 
-    if !state.db.deactivate_announcement(&id)? {
-        return Err(ApiError::NotFound("Announcement not found.".to_string()));
-    }
-
     let db = state.db.clone();
-    let actor = auth.session.user.clone();
-    let audit_id = id.clone();
-    let _ = tokio::task::spawn_blocking(move || {
-        let summary = format!("Deleted announcement {audit_id}");
+    let actor = auth.session.user;
+    let id_c = id.clone();
+    tokio::task::spawn_blocking(move || -> ApiResult<()> {
+        if !db.deactivate_announcement(&id_c)? {
+            return Err(ApiError::NotFound("Announcement not found.".to_string()));
+        }
+        let summary = format!("Deleted announcement {id_c}");
         let _ = db.record_audit(
             Some(&actor),
             "announcement_deleted",
             "announcement",
-            &audit_id,
+            &id_c,
             &summary,
             None,
         );
+        Ok(())
     })
-    .await;
+    .await
+    .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
 
     state
         .chat
@@ -152,7 +155,13 @@ async fn dismiss_announcement(
 ) -> ApiResult<Json<serde_json::Value>> {
     auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
 
-    if !state.db.dismiss_announcement(&id, &auth.session.user.id)? {
+    let db = state.db.clone();
+    let id_c = id.clone();
+    let uid = auth.session.user.id.clone();
+    let dismissed = tokio::task::spawn_blocking(move || db.dismiss_announcement(&id_c, &uid))
+        .await
+        .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
+    if !dismissed {
         return Err(ApiError::NotFound("Announcement not found.".to_string()));
     }
 

@@ -1,21 +1,64 @@
 use crate::auth::AuthUser;
 use crate::config::Config;
 use crate::error::{ApiError, ApiResult};
-use crate::state::AppState;
+use crate::state::{AppState, CacheLookup, SingleflightValueCache};
 use axum::body::Body;
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::Response;
 use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
+use futures::StreamExt;
 use mchub_models::{
-    is_safe_media_id, ActiveStreamSummary, AdminLivePulseResponse, LibrarySummary,
+    is_safe_media_id, ActiveStreamSummary, AdminLivePulseResponse, HubCounts, LibrarySummary,
     MediaHomeResponse, MediaItem, MediaKind, MediaSearchResponse, Platform, PlayMethodKind,
     PlaybackSnapshot, QuickConnectAuthorizeResponse, QuickConnectStatus, RefreshMetadataResponse,
+    UpcomingDrop,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use std::sync::Arc;
+use std::time::Duration;
 use subtle::ConstantTimeEq;
 
 const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+const MAX_JF_JSON_BYTES: usize = 2 * 1024 * 1024;
+const MAX_JF_LIST_JSON_BYTES: usize = 8 * 1024 * 1024;
+const MAX_LOGOUT_CONCURRENCY: usize = 8;
+const JF_PUBLIC_INFO_CACHE_TTL: Duration = Duration::from_secs(60);
+const JF_METADATA_NEGATIVE_TTL: Duration = Duration::from_secs(5);
+
+pub(crate) async fn read_json_bounded<T: serde::de::DeserializeOwned>(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    context: &str,
+) -> ApiResult<T> {
+    if resp
+        .content_length()
+        .is_some_and(|len| len > max_bytes as u64)
+    {
+        return Err(ApiError::BadGateway(format!(
+            "{context} response exceeded size limit"
+        )));
+    }
+    let initial_cap = resp
+        .content_length()
+        .and_then(|len| usize::try_from(len).ok())
+        .map_or(0, |len| len.min(max_bytes).min(64 * 1024));
+    let mut buf = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| ApiError::BadGateway(format!("{context} read failed: {}", e.without_url())))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(ApiError::BadGateway(format!(
+                "{context} response exceeded size limit"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&buf)
+        .map_err(|e| ApiError::BadGateway(format!("{context} decode failed: {e}")))
+}
 
 #[derive(Clone)]
 pub struct JellyfinAuthResult {
@@ -262,10 +305,12 @@ pub async fn authenticate(
         )));
     }
 
-    let body: JfAuthResponse = resp.json().await.map_err(|err| {
-        tracing::warn!(error = %err.without_url(), "Failed to decode Jellyfin auth payload");
-        ApiError::BadGateway("Invalid response from Jellyfin server".into())
-    })?;
+    let body: JfAuthResponse = read_json_bounded(resp, MAX_JF_JSON_BYTES, "Jellyfin auth")
+        .await
+        .map_err(|err| {
+            tracing::warn!(error = %err, "Failed to decode Jellyfin auth payload");
+            ApiError::BadGateway("Invalid response from Jellyfin server".into())
+        })?;
 
     let is_admin = body
         .user
@@ -307,6 +352,25 @@ pub async fn notify_logout(state: &AppState, token: &str, device_id: &str) {
     if let Err(err) = res {
         tracing::debug!(error = %err.without_url(), "Best-effort Jellyfin logout notification failed");
     }
+}
+
+pub async fn notify_logout_sessions(
+    state: &Arc<AppState>,
+    sessions: Vec<crate::db::UserSessionRow>,
+) {
+    if sessions.is_empty() {
+        return;
+    }
+    futures::stream::iter(sessions)
+        .for_each_concurrent(MAX_LOGOUT_CONCURRENCY, |row| {
+            let state = Arc::clone(state);
+            async move {
+                if let Ok(jf_token) = state.crypto.decrypt_str(&row.jf_token_enc) {
+                    notify_logout(&state, &jf_token, &row.jf_device_id).await;
+                }
+            }
+        })
+        .await;
 }
 
 /// Periodically revalidates the caller's cached Jellyfin access token and `IsAdministrator`
@@ -365,7 +429,9 @@ pub async fn revalidate_session(
             status = status.as_u16(),
             "Jellyfin rejected cached user token; revoking McHub session"
         );
-        let _ = state.db.delete_session(&auth.session.token_hash);
+        let db = state.db.clone();
+        let token_hash = auth.session.token_hash.clone();
+        let _ = tokio::task::spawn_blocking(move || db.delete_session(&token_hash)).await;
         state
             .session_validation_cache
             .invalidate(&auth.session.token_hash);
@@ -394,38 +460,51 @@ pub async fn revalidate_session(
         return Ok(());
     }
 
-    let user_dto: JfUserDto = match resp.json().await {
-        Ok(u) => u,
-        Err(err) => {
-            tracing::warn!(
-                error = %err.without_url(),
-                "Failed decoding Jellyfin /Users/Me payload during revalidation"
-            );
-            if force {
-                return Err(ApiError::BadGateway(
-                    "Invalid response from Jellyfin server".into(),
-                ));
+    let user_dto: JfUserDto =
+        match read_json_bounded(resp, MAX_JF_JSON_BYTES, "Jellyfin /Users/Me").await {
+            Ok(u) => u,
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "Failed decoding Jellyfin /Users/Me payload during revalidation"
+                );
+                if force {
+                    return Err(ApiError::BadGateway(
+                        "Invalid response from Jellyfin server".into(),
+                    ));
+                }
+                return Ok(());
             }
-            return Ok(());
-        }
-    };
+        };
 
     let is_disabled = user_dto.policy.as_ref().is_some_and(|p| p.is_disabled);
     if is_disabled {
         tracing::info!(
             user_id = %auth.session.user.id,
-            "Jellyfin account is disabled; revoking McHub session"
+            "Jellyfin account is disabled; revoking all McHub sessions"
         );
-        let _ = state.db.delete_session(&auth.session.token_hash);
+        let db = state.db.clone();
+        let user_id = auth.session.user.id.clone();
+        let removed_sessions = tokio::task::spawn_blocking(move || {
+            let removed = db.delete_all_user_sessions(&user_id);
+            let _ = db.delete_all_web_push_subscriptions_for_user(&user_id);
+            removed
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
+        for row in &removed_sessions {
+            state.session_validation_cache.invalidate(&row.token_hash);
+            state.session_last_seen_throttle.invalidate(&row.token_hash);
+        }
         state
             .session_validation_cache
             .invalidate(&auth.session.token_hash);
         state
             .session_last_seen_throttle
             .invalidate(&auth.session.token_hash);
-        state
-            .chat
-            .disconnect_session(&auth.session.user.id, &auth.session.token_hash);
+        state.chat.disconnect_user_sessions(&auth.session.user.id);
         return Err(ApiError::Unauthorized(
             "Jellyfin account is disabled".into(),
         ));
@@ -433,21 +512,37 @@ pub async fn revalidate_session(
 
     let prev_is_admin = auth.session.user.is_admin;
     let is_admin = user_dto.policy.as_ref().is_some_and(|p| p.is_administrator);
-    let image_tag = user_dto.primary_image_tag.as_deref();
     if is_admin != prev_is_admin || user_dto.name != auth.session.user.username {
-        match state.db.upsert_user(
-            &auth.session.user.id,
-            &user_dto.name,
-            &user_dto.name,
-            is_admin,
-            image_tag,
-        ) {
-            Ok(updated) => auth.session.user = updated,
-            Err(err) => {
+        let db = state.db.clone();
+        let user_id = auth.session.user.id.clone();
+        let user_name = user_dto.name.clone();
+        let image_tag = user_dto.primary_image_tag.clone();
+        let upsert_res = tokio::task::spawn_blocking(move || {
+            db.upsert_user(
+                &user_id,
+                &user_name,
+                &user_name,
+                is_admin,
+                image_tag.as_deref(),
+            )
+        })
+        .await;
+        match upsert_res {
+            Ok(Ok(updated)) => auth.session.user = updated,
+            Ok(Err(err)) => {
                 tracing::warn!(
                     error = %err,
                     user_id = %auth.session.user.id,
                     "Failed to persist revalidated Jellyfin user metadata"
+                );
+                auth.session.user.is_admin = is_admin;
+                auth.session.user.username = user_dto.name;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    user_id = %auth.session.user.id,
+                    "Blocking task failed while persisting revalidated Jellyfin user metadata"
                 );
                 auth.session.user.is_admin = is_admin;
                 auth.session.user.username = user_dto.name;
@@ -504,7 +599,10 @@ pub async fn quick_connect_status(state: &AppState) -> ApiResult<QuickConnectSta
     let url = format!("{base}/QuickConnect/Enabled");
     match state.http.get(&url).send().await {
         Ok(resp) if resp.status().is_success() => {
-            let enabled = resp.json::<bool>().await.unwrap_or(false);
+            let enabled =
+                read_json_bounded::<bool>(resp, MAX_JF_JSON_BYTES, "Jellyfin Quick Connect")
+                    .await
+                    .unwrap_or(false);
             Ok(QuickConnectStatus {
                 enabled,
                 demo_mode: false,
@@ -607,6 +705,25 @@ pub async fn authorize_quick_connect(
     })
 }
 
+fn unavailable_media_home(
+    counts: HubCounts,
+    upcoming_drops: Vec<UpcomingDrop>,
+) -> MediaHomeResponse {
+    MediaHomeResponse {
+        jellyfin_online: false,
+        jellyfin_server_name: None,
+        jellyfin_version: None,
+        jellyfin_error: Some("Media server temporarily unavailable; retrying shortly.".to_string()),
+        counts,
+        library: LibrarySummary::default(),
+        continue_watching: Vec::new(),
+        recent_movies: Vec::new(),
+        recent_shows: Vec::new(),
+        live_channels: Vec::new(),
+        upcoming_drops,
+    }
+}
+
 pub async fn fetch_home(state: &AppState, auth: &AuthUser) -> ApiResult<MediaHomeResponse> {
     let db = state.db.clone();
     let online = state.chat.online_count();
@@ -654,13 +771,36 @@ pub async fn fetch_home(state: &AppState, auth: &AuthUser) -> ApiResult<MediaHom
         });
     };
 
-    if let Some(mut cached) = state.media_home_cache.get_fresh(&auth.session.user.id) {
-        cached.counts = counts;
-        return Ok(cached);
+    let user_id = &auth.session.user.id;
+    match state.media_home_cache.get_fresh_state(user_id) {
+        CacheLookup::Hit(mut cached) => {
+            cached.counts = counts;
+            return Ok(cached);
+        }
+        CacheLookup::NegativeHit => {
+            let upcoming_drops = crate::upcoming::fetch_upcoming_drops(state, auth).await;
+            return Ok(unavailable_media_home(counts, upcoming_drops));
+        }
+        CacheLookup::Miss => {}
     }
 
+    let _fetch_guard = state.media_home_cache.lock_user_fetch(user_id).await;
+    match state.media_home_cache.get_fresh_state(user_id) {
+        CacheLookup::Hit(mut cached) => {
+            cached.counts = counts;
+            return Ok(cached);
+        }
+        CacheLookup::NegativeHit => {
+            drop(_fetch_guard);
+            let upcoming_drops = crate::upcoming::fetch_upcoming_drops(state, auth).await;
+            return Ok(unavailable_media_home(counts, upcoming_drops));
+        }
+        CacheLookup::Miss => {}
+    }
+
+    let home_cache_gen = state.media_home_cache.generation();
     let auth_header = build_auth_header(&auth.session.jf_device_id, Some(&auth.jf_access_token));
-    let uid = urlencoding::encode(&auth.session.user.id);
+    let uid = urlencoding::encode(user_id);
     let public_jf = state.config.effective_jellyfin_public_url();
 
     let info_url = format!("{base}/System/Info/Public");
@@ -696,15 +836,30 @@ pub async fn fetch_home(state: &AppState, auth: &AuthUser) -> ApiResult<MediaHom
         programs_res,
         upcoming_drops,
     ) = tokio::join!(
-        jf_get_json::<JfSystemInfoPublic>(state, &info_url, &auth_header),
-        jf_get_json::<JfItemCounts>(state, &counts_url, &auth_header),
-        jf_get_json::<JfItemsResult>(state, &resume_url, &auth_header),
-        jf_get_json::<JfItemsResult>(state, &movies_url, &auth_header),
-        jf_get_json::<JfItemsResult>(state, &shows_url, &auth_header),
-        jf_get_json::<JfItemsResult>(state, &live_url, &auth_header),
-        jf_get_json::<JfProgramsResult>(state, &programs_url, &auth_header),
+        jf_get_cached_json::<JfSystemInfoPublic>(
+            state,
+            &state.jf_public_info_cache,
+            JF_PUBLIC_INFO_CACHE_TTL,
+            &info_url,
+            &auth_header,
+            MAX_JF_JSON_BYTES,
+        ),
+        jf_get_json::<JfItemCounts>(state, &counts_url, &auth_header, MAX_JF_JSON_BYTES),
+        jf_get_json::<JfItemsResult>(state, &resume_url, &auth_header, MAX_JF_LIST_JSON_BYTES),
+        jf_get_json::<JfItemsResult>(state, &movies_url, &auth_header, MAX_JF_LIST_JSON_BYTES),
+        jf_get_json::<JfItemsResult>(state, &shows_url, &auth_header, MAX_JF_LIST_JSON_BYTES),
+        jf_get_json::<JfItemsResult>(state, &live_url, &auth_header, MAX_JF_LIST_JSON_BYTES),
+        jf_get_json::<JfProgramsResult>(state, &programs_url, &auth_header, MAX_JF_LIST_JSON_BYTES),
         crate::upcoming::fetch_upcoming_drops(state, auth),
     );
+
+    let all_jellyfin_failed = info_res.is_err()
+        && counts_res.is_err()
+        && resume_res.is_err()
+        && movies_res.is_err()
+        && shows_res.is_err()
+        && live_res.is_err()
+        && programs_res.is_err();
 
     let (jellyfin_online, jellyfin_server_name, jellyfin_version, mut jellyfin_error) =
         match info_res {
@@ -821,7 +976,11 @@ pub async fn fetch_home(state: &AppState, auth: &AuthUser) -> ApiResult<MediaHom
     if response.jellyfin_online && response.jellyfin_error.is_none() {
         state
             .media_home_cache
-            .set(&auth.session.user.id, response.clone());
+            .set_if_generation(user_id, home_cache_gen, response.clone());
+    } else if all_jellyfin_failed {
+        state
+            .media_home_cache
+            .set_negative_if_generation(user_id, home_cache_gen);
     }
 
     Ok(response)
@@ -906,7 +1065,14 @@ pub async fn search_items(
         let live_url = format!(
             "{base}/LiveTv/Channels?UserId={uid}&Limit=50&AddCurrentProgram=true&EnableUserData=true"
         );
-        return match jf_get_json::<JfItemsResult>(state, &live_url, &auth_header).await {
+        return match jf_get_json::<JfItemsResult>(
+            state,
+            &live_url,
+            &auth_header,
+            MAX_JF_LIST_JSON_BYTES,
+        )
+        .await
+        {
             Ok(res) => {
                 let needle = trimmed.to_ascii_lowercase();
                 let items = res
@@ -953,7 +1119,7 @@ pub async fn search_items(
         "{base}/Users/{uid}/Items?SearchTerm={encoded_q}&Recursive=true&IncludeItemTypes={include_types}&Limit={eff_limit}&Fields=Overview"
     );
 
-    match jf_get_json::<JfItemsResult>(state, &url, &auth_header).await {
+    match jf_get_json::<JfItemsResult>(state, &url, &auth_header, MAX_JF_LIST_JSON_BYTES).await {
         Ok(res) => {
             let items = res
                 .items
@@ -990,7 +1156,7 @@ pub async fn fetch_live_channels(state: &AppState, auth: &AuthUser) -> ApiResult
         "{base}/LiveTv/Channels?UserId={uid}&Limit=40&AddCurrentProgram=true&EnableUserData=true"
     );
 
-    match jf_get_json::<JfItemsResult>(state, &url, &auth_header).await {
+    match jf_get_json::<JfItemsResult>(state, &url, &auth_header, MAX_JF_LIST_JSON_BYTES).await {
         Ok(res) => {
             let mut channels: Vec<MediaItem> = res
                 .items
@@ -1033,13 +1199,16 @@ async fn enrich_live_channels_with_next(
         urlencoding::encode(&max_start),
     );
 
-    let programs = match jf_get_json::<JfProgramsResult>(state, &url, auth_header).await {
-        Ok(res) => res.items,
-        Err(err) => {
-            tracing::debug!(error = %err, "Best-effort LiveTv/Programs up-next lookup failed");
-            return;
-        }
-    };
+    let programs =
+        match jf_get_json::<JfProgramsResult>(state, &url, auth_header, MAX_JF_LIST_JSON_BYTES)
+            .await
+        {
+            Ok(res) => res.items,
+            Err(err) => {
+                tracing::debug!(error = %err, "Best-effort LiveTv/Programs up-next lookup failed");
+                return;
+            }
+        };
 
     apply_live_programs(channels, &programs, &min_start);
 }
@@ -1150,6 +1319,7 @@ async fn jf_get_json<T: serde::de::DeserializeOwned>(
     state: &AppState,
     url: &str,
     auth_header: &str,
+    max_bytes: usize,
 ) -> Result<T, String> {
     let resp = state
         .http
@@ -1168,9 +1338,57 @@ async fn jf_get_json<T: serde::de::DeserializeOwned>(
         return Err(format!("Jellyfin returned HTTP {}", resp.status().as_u16()));
     }
 
-    resp.json::<T>()
+    read_json_bounded(resp, max_bytes, "Jellyfin JSON")
         .await
-        .map_err(|e| format!("Failed to parse Jellyfin JSON: {}", e.without_url()))
+        .map_err(|e| e.to_string())
+}
+
+async fn jf_get_cached_json<T: serde::de::DeserializeOwned>(
+    state: &AppState,
+    cache: &SingleflightValueCache,
+    positive_ttl: Duration,
+    url: &str,
+    auth_header: &str,
+    max_bytes: usize,
+) -> Result<T, String> {
+    const NEGATIVE_ERR: &str = "Jellyfin metadata temporarily unavailable; retrying shortly.";
+    let decode_cached = |value: serde_json::Value| {
+        serde_json::from_value::<T>(value)
+            .map_err(|e| format!("Jellyfin cached JSON decode failed: {e}"))
+    };
+
+    match cache.get_fresh() {
+        CacheLookup::Hit(value) => return decode_cached(value),
+        CacheLookup::NegativeHit => return Err(NEGATIVE_ERR.to_string()),
+        CacheLookup::Miss => {}
+    }
+
+    let _fetch_guard = cache.lock_fetch().await;
+    match cache.get_fresh() {
+        CacheLookup::Hit(value) => return decode_cached(value),
+        CacheLookup::NegativeHit => return Err(NEGATIVE_ERR.to_string()),
+        CacheLookup::Miss => {}
+    }
+    let fetch_gen = cache.generation();
+
+    match jf_get_json::<serde_json::Value>(state, url, auth_header, max_bytes).await {
+        Ok(raw) => match serde_json::from_value::<T>(raw.clone()) {
+            Ok(parsed) => {
+                cache.set_if_generation(fetch_gen, raw, positive_ttl);
+                Ok(parsed)
+            }
+            Err(err) => {
+                cache.set_negative_if_generation(fetch_gen, JF_METADATA_NEGATIVE_TTL);
+                Err(format!("Jellyfin JSON decode failed: {err}"))
+            }
+        },
+        Err(err) => {
+            if !err.contains("HTTP 401") && !err.contains("HTTP 403") {
+                cache.set_negative_if_generation(fetch_gen, JF_METADATA_NEGATIVE_TTL);
+            }
+            Err(err)
+        }
+    }
 }
 
 async fn fetch_upstream_image(
@@ -1204,10 +1422,8 @@ async fn build_image_proxy_response(resp: reqwest::Response) -> ApiResult<Respon
     }
 
     let content_length = resp.content_length();
-    if let Some(len) = content_length {
-        if len as usize > MAX_IMAGE_BYTES {
-            return Err(ApiError::PayloadTooLarge("Upstream image too large".into()));
-        }
+    if content_length.is_some_and(|len| len > MAX_IMAGE_BYTES as u64) {
+        return Err(ApiError::PayloadTooLarge("Upstream image too large".into()));
     }
 
     let content_type = resp
@@ -1236,7 +1452,6 @@ async fn build_image_proxy_response(resp: reqwest::Response) -> ApiResult<Respon
         }
     };
 
-    use futures::StreamExt;
     let mut seen: usize = 0;
     let capped = resp.bytes_stream().map(move |chunk| match chunk {
         Ok(bytes) => {
@@ -1251,7 +1466,7 @@ async fn build_image_proxy_response(resp: reqwest::Response) -> ApiResult<Respon
             }
         }
         Err(err) => {
-            tracing::warn!(error = %err, "Failed streaming upstream image body");
+            tracing::warn!(error = %err.without_url(), "Failed streaming upstream image body");
             Err(std::io::Error::other(
                 "Failed to stream artwork from Jellyfin",
             ))
@@ -2456,6 +2671,21 @@ fn map_jf_session_to_snapshot(sess: &JfSessionDto, item: &JfSessionItem) -> Play
     }
 }
 
+fn session_matches_user(session: &JfSessionDto, user_id: &str, username: &str) -> bool {
+    match session
+        .user_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        Some(uid) => uid.eq_ignore_ascii_case(user_id),
+        None => session
+            .user_name
+            .as_deref()
+            .is_some_and(|u| u.eq_ignore_ascii_case(username)),
+    }
+}
+
 pub async fn fetch_user_playback_snapshot(
     state: &AppState,
     auth: &AuthUser,
@@ -2498,20 +2728,14 @@ pub async fn fetch_user_playback_snapshot(
     }
     let url = format!("{}/Sessions", jf_url.trim_end_matches('/'));
     let auth_header = service_auth_header(&state.config, auth);
-    let sessions = jf_get_json::<Vec<JfSessionDto>>(state, &url, &auth_header)
-        .await
-        .ok()?;
+    let sessions =
+        jf_get_json::<Vec<JfSessionDto>>(state, &url, &auth_header, MAX_JF_LIST_JSON_BYTES)
+            .await
+            .ok()?;
 
     let mut candidates: Vec<&JfSessionDto> = sessions
         .iter()
-        .filter(|s| {
-            s.user_id
-                .as_deref()
-                .is_some_and(|uid| uid.eq_ignore_ascii_case(&auth.session.user.id))
-                || s.user_name
-                    .as_deref()
-                    .is_some_and(|u| u.eq_ignore_ascii_case(&auth.session.user.username))
-        })
+        .filter(|s| session_matches_user(s, &auth.session.user.id, &auth.session.user.username))
         .collect();
 
     candidates.sort_by(|a, b| {
@@ -2633,8 +2857,19 @@ pub async fn fetch_admin_pulse(
 
     let base = jf_url.trim_end_matches('/');
     let auth_header = service_auth_header(&state.config, auth);
-    let sessions_res =
-        jf_get_json::<Vec<JfSessionDto>>(state, &format!("{base}/Sessions"), &auth_header).await;
+    let sessions_url = format!("{base}/Sessions");
+    let live_info_url = format!("{base}/LiveTv/Info");
+    let tuner_hosts_url = format!("{base}/LiveTv/TunerHosts");
+    let (sessions_res, live_info_res, tuner_hosts_res) = tokio::join!(
+        jf_get_json::<Vec<JfSessionDto>>(
+            state,
+            &sessions_url,
+            &auth_header,
+            MAX_JF_LIST_JSON_BYTES,
+        ),
+        jf_get_json::<JfLiveTvInfo>(state, &live_info_url, &auth_header, MAX_JF_JSON_BYTES),
+        jf_get_json::<Vec<JfTunerHost>>(state, &tuner_hosts_url, &auth_header, MAX_JF_JSON_BYTES),
+    );
 
     let Ok(sessions) = sessions_res else {
         return Ok(AdminLivePulseResponse {
@@ -2699,14 +2934,8 @@ pub async fn fetch_admin_pulse(
         });
     }
 
-    let live_info =
-        jf_get_json::<JfLiveTvInfo>(state, &format!("{base}/LiveTv/Info"), &auth_header)
-            .await
-            .ok();
-    let tuner_hosts =
-        jf_get_json::<Vec<JfTunerHost>>(state, &format!("{base}/LiveTv/TunerHosts"), &auth_header)
-            .await
-            .ok();
+    let live_info = live_info_res.ok();
+    let tuner_hosts = tuner_hosts_res.ok();
 
     let total_tuners = tuner_hosts.and_then(|hosts| {
         let sum: usize = hosts.iter().filter_map(|h| h.tuner_count).sum();
@@ -2851,5 +3080,42 @@ mod demo_svg_tests {
         let svg = render_demo_poster_svg(&hostile);
         assert!(!svg.contains("<b>"));
         assert!(svg.contains("&amp;"));
+    }
+
+    #[test]
+    fn session_matching_only_falls_back_to_username_without_user_id() {
+        let with_matching_id = JfSessionDto {
+            user_id: Some("  User-ABC ".to_string()),
+            user_name: Some("different-name".to_string()),
+            ..JfSessionDto::default()
+        };
+        assert!(session_matches_user(&with_matching_id, "user-abc", "alex"));
+
+        let with_mismatched_id_same_name = JfSessionDto {
+            user_id: Some("user-other".to_string()),
+            user_name: Some("alex".to_string()),
+            ..JfSessionDto::default()
+        };
+        assert!(!session_matches_user(
+            &with_mismatched_id_same_name,
+            "user-abc",
+            "alex"
+        ));
+
+        let without_id = JfSessionDto {
+            user_id: None,
+            user_name: Some("Alex".to_string()),
+            ..JfSessionDto::default()
+        };
+        assert!(session_matches_user(&without_id, "user-abc", "alex"));
+        assert!(!session_matches_user(&without_id, "user-abc", "sam"));
+
+        let with_blank_id = JfSessionDto {
+            user_id: Some("   \t ".to_string()),
+            user_name: Some("ALEX".to_string()),
+            ..JfSessionDto::default()
+        };
+        assert!(session_matches_user(&with_blank_id, "user-abc", "alex"));
+        assert!(!session_matches_user(&with_blank_id, "user-abc", "sam"));
     }
 }

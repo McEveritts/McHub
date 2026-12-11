@@ -1,6 +1,6 @@
 //! HTTP fetch client, URL routing helpers, WebSocket URL builder, and date/text formatting.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use mchub_models::ApiErrorResponse;
@@ -10,7 +10,8 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::JsValue;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
-    Headers, Request, RequestCache, RequestCredentials, RequestInit, Response, UrlSearchParams,
+    AbortController, AbortSignal, Headers, Request, RequestCache, RequestCredentials, RequestInit,
+    Response, UrlSearchParams,
 };
 
 #[derive(Clone, Debug)]
@@ -117,12 +118,69 @@ fn notify_if_unauthorized(path: &str, status: u16, code: &str, message: &str) {
     }
 }
 
-async fn request_json<T: DeserializeOwned>(
+/// Coordinates aborting superseded or unmounted in-flight HTTP requests.
+#[derive(Clone, Default)]
+pub struct RequestCanceler {
+    current: Rc<RefCell<Option<AbortController>>>,
+    seq: Rc<Cell<u64>>,
+}
+
+impl RequestCanceler {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn next_signal(&self) -> (u64, Option<AbortSignal>) {
+        let next = self.seq.get().wrapping_add(1);
+        self.seq.set(next);
+        let prev = self.current.borrow_mut().take();
+        if let Some(prev) = prev {
+            prev.abort();
+        }
+        let controller = AbortController::new().ok();
+        let signal = controller.as_ref().map(AbortController::signal);
+        *self.current.borrow_mut() = controller;
+        (next, signal)
+    }
+
+    fn is_current(&self, seq: u64) -> bool {
+        self.seq.get() == seq
+    }
+
+    fn clear_if_current(&self, seq: u64) {
+        if self.seq.get() == seq {
+            *self.current.borrow_mut() = None;
+        }
+    }
+
+    pub fn abort(&self) {
+        self.seq.set(self.seq.get().wrapping_add(1));
+        let prev = self.current.borrow_mut().take();
+        if let Some(prev) = prev {
+            prev.abort();
+        }
+    }
+}
+
+fn is_abort_error(err: &JsValue) -> bool {
+    err.is_object()
+        && js_sys::Reflect::get(err, &JsValue::from_str("name"))
+            .ok()
+            .and_then(|v| v.as_string())
+            .is_some_and(|name| name == "AbortError")
+}
+
+async fn request_json_with_signal<T: DeserializeOwned>(
     method: &str,
     path: &str,
     body_json: Option<String>,
-) -> Result<T, ApiErr> {
-    let window = web_sys::window().ok_or_else(|| ApiErr::network("Browser window unavailable"))?;
+    signal: Option<&AbortSignal>,
+    canceler: Option<(&RequestCanceler, u64)>,
+) -> Option<Result<T, ApiErr>> {
+    let is_stale = move || canceler.is_some_and(|(c, seq)| !c.is_current(seq));
+    let Some(window) = web_sys::window() else {
+        return Some(Err(ApiErr::network("Browser window unavailable")));
+    };
 
     let init = RequestInit::new();
     init.set_method(method);
@@ -130,9 +188,14 @@ async fn request_json<T: DeserializeOwned>(
     if method == "GET" {
         init.set_cache(RequestCache::NoStore);
     }
+    if let Some(sig) = signal {
+        init.set_signal(Some(sig));
+    }
 
-    let headers =
-        Headers::new().map_err(|_| ApiErr::network("Failed to create request headers"))?;
+    let headers = match Headers::new() {
+        Ok(h) => h,
+        Err(_) => return Some(Err(ApiErr::network("Failed to create request headers"))),
+    };
     let _ = headers.set("Accept", "application/json");
     if let Some(json) = body_json {
         let _ = headers.set("Content-Type", "application/json");
@@ -140,24 +203,48 @@ async fn request_json<T: DeserializeOwned>(
     }
     init.set_headers(&headers);
 
-    let request = Request::new_with_str_and_init(path, &init)
-        .map_err(|_| ApiErr::network("Failed to build HTTP request"))?;
+    let request = match Request::new_with_str_and_init(path, &init) {
+        Ok(req) => req,
+        Err(_) => return Some(Err(ApiErr::network("Failed to build HTTP request"))),
+    };
 
-    let resp_val = JsFuture::from(window.fetch_with_request(&request))
-        .await
-        .map_err(|_| ApiErr::network("Network request failed. Check your connection."))?;
+    let resp_val = match JsFuture::from(window.fetch_with_request(&request)).await {
+        Ok(val) => val,
+        Err(err) => {
+            if is_stale() || (signal.is_some() && is_abort_error(&err)) {
+                return None;
+            }
+            return Some(Err(ApiErr::network(
+                "Network request failed. Check your connection.",
+            )));
+        }
+    };
+    if is_stale() {
+        return None;
+    }
 
-    let resp: Response = resp_val
-        .dyn_into()
-        .map_err(|_| ApiErr::network("Invalid HTTP response object"))?;
+    let resp: Response = match resp_val.dyn_into() {
+        Ok(r) => r,
+        Err(_) => return Some(Err(ApiErr::network("Invalid HTTP response object"))),
+    };
 
     let status = resp.status();
-    let text_promise = resp
-        .text()
-        .map_err(|_| ApiErr::network("Failed to read response body"))?;
-    let text_val = JsFuture::from(text_promise)
-        .await
-        .map_err(|_| ApiErr::network("Failed to decode response body"))?;
+    let text_promise = match resp.text() {
+        Ok(p) => p,
+        Err(_) => return Some(Err(ApiErr::network("Failed to read response body"))),
+    };
+    let text_val = match JsFuture::from(text_promise).await {
+        Ok(val) => val,
+        Err(err) => {
+            if is_stale() || (signal.is_some() && is_abort_error(&err)) {
+                return None;
+            }
+            return Some(Err(ApiErr::network("Failed to decode response body")));
+        }
+    };
+    if is_stale() {
+        return None;
+    }
     let text = text_val.as_string().unwrap_or_default();
 
     if !resp.ok() {
@@ -186,18 +273,41 @@ async fn request_json<T: DeserializeOwned>(
             }
         };
         notify_if_unauthorized(path, status, &err.code, &err.message);
-        return Err(err);
+        return Some(Err(err));
     }
 
-    serde_json::from_str::<T>(&text).map_err(|err| ApiErr {
+    Some(serde_json::from_str::<T>(&text).map_err(|err| ApiErr {
         status,
         code: "decode_error".to_string(),
         message: format!("Failed to parse server response: {err}"),
-    })
+    }))
+}
+
+async fn request_json<T: DeserializeOwned>(
+    method: &str,
+    path: &str,
+    body_json: Option<String>,
+) -> Result<T, ApiErr> {
+    request_json_with_signal(method, path, body_json, None, None)
+        .await
+        .unwrap_or_else(|| Err(ApiErr::network("Request aborted.")))
 }
 
 pub async fn api_get<T: DeserializeOwned>(path: &str) -> Result<T, ApiErr> {
     request_json("GET", path, None).await
+}
+
+/// Perform a `GET` request linked to `canceler`, aborting any prior in-flight
+/// request on the same canceler. Returns `None` when aborted or superseded.
+pub async fn get_json_cancellable<T: DeserializeOwned>(
+    path: &str,
+    canceler: &RequestCanceler,
+) -> Option<Result<T, ApiErr>> {
+    let (seq, signal) = canceler.next_signal();
+    let outcome =
+        request_json_with_signal("GET", path, None, signal.as_ref(), Some((canceler, seq))).await;
+    canceler.clear_if_current(seq);
+    outcome.filter(|_| canceler.is_current(seq))
 }
 
 pub async fn api_post<B: Serialize, T: DeserializeOwned>(
