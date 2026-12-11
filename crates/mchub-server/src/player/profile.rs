@@ -2,7 +2,7 @@
 //! according to `docs/NATIVE_PLAYER.md` §6 and the Jellyfin 12.4 OpenAPI contract.
 //! Intentionally omits `ResponseProfiles` (removed in Jellyfin 12.x).
 
-use mchub_models::{ClientMediaCapabilities, VideoCodecSupport};
+use mchub_models::{ClientMediaCapabilities, CodecHdrSupport, VideoCodecSupport};
 use serde::Serialize;
 
 pub const DEFAULT_MAX_STREAMING_BITRATE: u64 = 120_000_000;
@@ -111,40 +111,45 @@ fn push_unique(out: &mut Vec<&'static str>, item: &'static str) {
 
 fn hevc_range_types(v: &VideoCodecSupport) -> String {
     let mut ranges = vec!["SDR"];
-    if v.hdr10 {
+    let hdr = if v.hevc_main10 {
+        v.effective_hevc_hdr()
+    } else {
+        CodecHdrSupport::default()
+    };
+    if hdr.hdr10 {
         push_unique(&mut ranges, "HDR10");
     }
-    if v.hdr10_plus {
+    if hdr.hdr10_plus {
         push_unique(&mut ranges, "HDR10Plus");
     }
-    if v.hlg {
+    if hdr.hlg {
         push_unique(&mut ranges, "HLG");
     }
     for &profile in &v.dolby_vision_hevc_profiles {
         match profile {
             5 => push_unique(&mut ranges, "DOVI"),
             7 => {
-                if v.hdr10 {
+                if hdr.hdr10 {
                     push_unique(&mut ranges, "DOVIWithHDR10");
                     push_unique(&mut ranges, "DOVIWithEL");
                 }
-                if v.hdr10_plus {
+                if hdr.hdr10_plus {
                     push_unique(&mut ranges, "DOVIWithHDR10Plus");
                     push_unique(&mut ranges, "DOVIWithELHDR10Plus");
                 }
-                if v.hlg {
+                if hdr.hlg {
                     push_unique(&mut ranges, "DOVIWithHLG");
                 }
                 push_unique(&mut ranges, "DOVIWithSDR");
             }
             8 => {
-                if v.hdr10 {
+                if hdr.hdr10 {
                     push_unique(&mut ranges, "DOVIWithHDR10");
                 }
-                if v.hdr10_plus {
+                if hdr.hdr10_plus {
                     push_unique(&mut ranges, "DOVIWithHDR10Plus");
                 }
-                if v.hlg {
+                if hdr.hlg {
                     push_unique(&mut ranges, "DOVIWithHLG");
                 }
                 push_unique(&mut ranges, "DOVIWithSDR");
@@ -157,24 +162,29 @@ fn hevc_range_types(v: &VideoCodecSupport) -> String {
 
 fn av1_range_types(v: &VideoCodecSupport) -> String {
     let mut ranges = vec!["SDR"];
-    if v.hdr10 {
+    let hdr = if v.av1_main10 {
+        v.effective_av1_hdr()
+    } else {
+        CodecHdrSupport::default()
+    };
+    if hdr.hdr10 {
         push_unique(&mut ranges, "HDR10");
     }
-    if v.hdr10_plus {
+    if hdr.hdr10_plus {
         push_unique(&mut ranges, "HDR10Plus");
     }
-    if v.hlg {
+    if hdr.hlg {
         push_unique(&mut ranges, "HLG");
     }
     if v.dolby_vision_av1 {
         push_unique(&mut ranges, "DOVI");
-        if v.hdr10 {
+        if hdr.hdr10 {
             push_unique(&mut ranges, "DOVIWithHDR10");
         }
-        if v.hdr10_plus {
+        if hdr.hdr10_plus {
             push_unique(&mut ranges, "DOVIWithHDR10Plus");
         }
-        if v.hlg {
+        if hdr.hlg {
             push_unique(&mut ranges, "DOVIWithHLG");
         }
         push_unique(&mut ranges, "DOVIWithSDR");
@@ -185,13 +195,14 @@ fn av1_range_types(v: &VideoCodecSupport) -> String {
 fn vp9_range_types(v: &VideoCodecSupport) -> String {
     let mut ranges = vec!["SDR"];
     if v.vp9_profile2 {
-        if v.hdr10 {
+        let hdr = v.effective_vp9_hdr();
+        if hdr.hdr10 {
             push_unique(&mut ranges, "HDR10");
         }
-        if v.hdr10_plus {
+        if hdr.hdr10_plus {
             push_unique(&mut ranges, "HDR10Plus");
         }
-        if v.hlg {
+        if hdr.hlg {
             push_unique(&mut ranges, "HLG");
         }
     }
@@ -1018,5 +1029,46 @@ mod tests {
     fn burn_in_mode_omits_external_subtitle_profiles() {
         let profile = build_device_profile(&chrome_caps(), None, true);
         assert!(profile.subtitle_profiles.is_empty());
+    }
+
+    #[test]
+    fn per_codec_hdr_does_not_leak_av1_or_vp9_hdr_into_hevc() {
+        let mut caps = chrome_caps();
+        caps.video.hevc = true;
+        caps.video.hevc_main10 = true;
+        caps.video.hevc_max_level = 153;
+        caps.video.hdr10 = true;
+        caps.video.hdr10_plus = true;
+        caps.video.hlg = true;
+        caps.video.hevc_hdr = Some(CodecHdrSupport::default());
+        caps.video.av1_hdr = Some(CodecHdrSupport {
+            hdr10: true,
+            hdr10_plus: true,
+            hlg: true,
+        });
+        caps.video.vp9_hdr = Some(CodecHdrSupport {
+            hdr10: true,
+            hdr10_plus: false,
+            hlg: true,
+        });
+
+        let profile = build_device_profile(&caps, None, false);
+        let range_for = |codec: &str| {
+            profile
+                .codec_profiles
+                .iter()
+                .find(|c| c.codec == Some(codec))
+                .unwrap()
+                .conditions
+                .iter()
+                .find(|c| c.property == "VideoRangeType")
+                .unwrap()
+                .value
+                .clone()
+        };
+
+        assert_eq!(range_for("hevc"), "SDR");
+        assert_eq!(range_for("av1"), "SDR|HDR10|HDR10Plus|HLG");
+        assert_eq!(range_for("vp9"), "SDR|HDR10|HLG");
     }
 }

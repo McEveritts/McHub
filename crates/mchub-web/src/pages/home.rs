@@ -149,11 +149,22 @@ fn is_plain_primary_click(ev: &leptos::ev::MouseEvent) -> bool {
 
 /// Clear, labeled card actions so every viewer immediately knows what each button does.
 #[component]
-fn CardActions(item: MediaItem, #[prop(optional)] show_watch: bool) -> impl IntoView {
+fn CardActions(
+    item: MediaItem,
+    #[prop(optional)] show_watch: bool,
+    #[prop(optional)] direct_resume: bool,
+) -> impl IntoView {
     let ctx = crate::app();
     let playable = is_playable_item(&item);
     let watch_id = item.id.clone();
-    let watch_href = format!("/watch/{watch_id}");
+    let should_resume = direct_resume
+        && item.kind != MediaKind::LiveTv
+        && item.played_percentage.is_none_or(|p| p > 0.0);
+    let watch_href = if should_resume {
+        format!("/watch/{watch_id}?start=resume")
+    } else {
+        format!("/watch/{watch_id}")
+    };
     let jf_url = item.jellyfin_url.clone();
     let item_for_discuss = item.clone();
     let item_for_issue = item.clone();
@@ -169,6 +180,7 @@ fn CardActions(item: MediaItem, #[prop(optional)] show_watch: bool) -> impl Into
         <div class="mh-media-actions">
             {show_watch.then(|| if playable {
                 let id_click = watch_id.clone();
+                let nav_target = watch_href.clone();
                 view! {
                     <a
                         class="mh-card-action mh-card-action--label"
@@ -178,7 +190,9 @@ fn CardActions(item: MediaItem, #[prop(optional)] show_watch: bool) -> impl Into
                         on:click=move |ev| {
                             if is_plain_primary_click(&ev) {
                                 ev.prevent_default();
-                                ctx.open_watch(&id_click);
+                                if mchub_models::is_safe_media_id(&id_click) {
+                                    ctx.navigate(&nav_target);
+                                }
                             }
                         }
                     >
@@ -260,7 +274,11 @@ fn CardActions(item: MediaItem, #[prop(optional)] show_watch: bool) -> impl Into
 }
 
 #[component]
-fn MediaCard(item: MediaItem, #[prop(optional)] wide: bool) -> impl IntoView {
+fn MediaCard(
+    item: MediaItem,
+    #[prop(optional)] wide: bool,
+    #[prop(optional)] direct_resume: bool,
+) -> impl IntoView {
     let ctx = crate::app();
     let meta = format_item_meta(&item);
     let pct = item.played_percentage.map(|p| p.clamp(0.0, 100.0));
@@ -270,7 +288,14 @@ fn MediaCard(item: MediaItem, #[prop(optional)] wide: bool) -> impl IntoView {
     let watch_aria = format!("Watch {title}");
     let playable = is_playable_item(&item);
     let watch_id = item.id.clone();
-    let watch_href = format!("/watch/{watch_id}");
+    let should_resume = direct_resume
+        && item.kind != MediaKind::LiveTv
+        && item.played_percentage.is_none_or(|p| p > 0.0);
+    let watch_href = if should_resume {
+        format!("/watch/{watch_id}?start=resume")
+    } else {
+        format!("/watch/{watch_id}")
+    };
     let jf_url = item.jellyfin_url.clone();
 
     let play_cls = if wide {
@@ -330,6 +355,7 @@ fn MediaCard(item: MediaItem, #[prop(optional)] wide: bool) -> impl IntoView {
     view! {
         <article class=card_cls>
             {if playable {
+                let nav_target = watch_href.clone();
                 view! {
                     <a
                         class="mh-media-launch"
@@ -338,7 +364,9 @@ fn MediaCard(item: MediaItem, #[prop(optional)] wide: bool) -> impl IntoView {
                         on:click=move |ev| {
                             if is_plain_primary_click(&ev) {
                                 ev.prevent_default();
-                                ctx.open_watch(&watch_id);
+                                if mchub_models::is_safe_media_id(&watch_id) {
+                                    ctx.navigate(&nav_target);
+                                }
                             }
                         }
                     >
@@ -378,7 +406,7 @@ fn MediaCard(item: MediaItem, #[prop(optional)] wide: bool) -> impl IntoView {
                     .into_any(),
                 }
             }}
-            <CardActions item=item show_watch=wide />
+            <CardActions item=item show_watch=wide direct_resume=direct_resume />
         </article>
     }
 }
@@ -1623,7 +1651,7 @@ pub fn HomePage() -> impl IntoView {
                                                 <div id="shelf-rail-cw" class="mh-media-grid mh-media-grid--wide mh-shelf-rail-wide">
                                                     {cw_items
                                                         .into_iter()
-                                                        .map(|item| view! { <MediaCard item=item wide=true /> })
+                                                        .map(|item| view! { <MediaCard item=item wide=true direct_resume=true /> })
                                                         .collect_view()}
                                                 </div>
                                             }

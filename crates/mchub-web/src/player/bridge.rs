@@ -24,8 +24,15 @@ extern "C" {
     #[wasm_bindgen(js_name = hasAudioTracks)]
     pub fn has_audio_tracks(video: &HtmlVideoElement) -> bool;
 
+    #[wasm_bindgen(js_name = listNativeAudioTracksJson)]
+    pub fn list_native_audio_tracks_json(video: &HtmlVideoElement) -> String;
+
     #[wasm_bindgen(js_name = selectNativeAudioTrack)]
-    pub fn select_native_audio_track(video: &HtmlVideoElement, ordinal: i32) -> bool;
+    pub fn select_native_audio_track(
+        video: &HtmlVideoElement,
+        ordinal: i32,
+        expected_count: usize,
+    ) -> bool;
 
     #[wasm_bindgen(js_name = decodingInfoSupported)]
     pub fn decoding_info_supported(configs_json: &str, timeout_ms: u32) -> Promise;
@@ -50,6 +57,7 @@ extern "C" {
         url: &str,
         start_position: f64,
         is_live: bool,
+        is_current: &Function,
         on_manifest_parsed: &Function,
         on_level_switched: &Function,
         on_bandwidth: &Function,
@@ -65,10 +73,16 @@ extern "C" {
     #[wasm_bindgen(js_name = hlsSwapAudioCodec)]
     pub fn hls_swap_audio_codec(hls: &JsValue);
 
+    #[wasm_bindgen(js_name = hlsLiveSyncPosition)]
+    pub fn hls_live_sync_position(hls: &JsValue) -> f64;
+
     #[wasm_bindgen(js_name = destroyHls)]
     pub fn destroy_hls(hls: &JsValue);
 
     // ----- jassub -----
+    #[wasm_bindgen(js_name = replaceCanvas)]
+    pub fn replace_canvas(canvas: &HtmlCanvasElement) -> Option<HtmlCanvasElement>;
+
     #[wasm_bindgen(js_name = createJassub)]
     pub fn create_jassub(
         video: &HtmlVideoElement,
@@ -76,6 +90,7 @@ extern "C" {
         sub_url: &str,
         fonts_json: &str,
         time_offset: f64,
+        is_current: &Function,
     ) -> Promise;
 
     #[wasm_bindgen(js_name = jassubCanvas)]
@@ -102,12 +117,14 @@ extern "C" {
 
     // ----- libbitsub -----
     #[wasm_bindgen(js_name = createBitmapSubtitle)]
+    #[allow(clippy::too_many_arguments)]
     pub fn create_bitmap_subtitle(
         format: &str,
         video: &HtmlVideoElement,
         canvas: &HtmlCanvasElement,
         sub_url: &str,
         time_offset: f64,
+        is_current: &Function,
         on_loaded: &Function,
         on_error: &Function,
     ) -> Promise;

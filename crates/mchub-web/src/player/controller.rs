@@ -342,6 +342,8 @@ pub struct PlayerController {
     /// Live DVR window when seekable; `None` when not seekable.
     pub seekable: RwSignal<Option<(f64, f64)>>,
     pub is_live: RwSignal<bool>,
+    /// True while a live stream is paused or lagged more than ~10 s behind the live edge.
+    pub behind_live: RwSignal<bool>,
     pub seeking: RwSignal<bool>,
 
     // ----- audio -----
@@ -418,6 +420,7 @@ impl PlayerController {
             buffered: RwSignal::new(Vec::new()),
             seekable: RwSignal::new(None),
             is_live: RwSignal::new(false),
+            behind_live: RwSignal::new(false),
             seeking: RwSignal::new(false),
             volume: RwSignal::new(prefs.volume),
             muted: RwSignal::new(prefs.muted),
@@ -550,6 +553,11 @@ impl PlayerController {
     pub fn seek_by(&self, delta_secs: f64) {
         let target = self.position_secs.try_get_untracked().unwrap_or(0.0) + delta_secs;
         self.seek_to(target);
+    }
+
+    /// Jump a live stream back to the live edge and resume playback.
+    pub fn go_live(&self) {
+        super::engine::go_live(*self);
     }
 
     /// Step one frame while paused (`forward = false` steps back).

@@ -67,6 +67,8 @@ use super::session::{self, EventSnapshot, SessionReporter};
 use super::subtitles::SubtitleManager;
 
 pub(crate) const UP_NEXT_LEAD_SECS: f64 = 25.0;
+pub(crate) const LIVE_BEHIND_THRESHOLD_SECS: f64 = 10.0;
+pub(crate) const LIVE_EDGE_FALLBACK_OFFSET_SECS: f64 = 3.0;
 #[cfg(target_arch = "wasm32")]
 const DIRECT_CANPLAY_TIMEOUT_MS: u32 = 15_000;
 #[cfg(target_arch = "wasm32")]
@@ -459,6 +461,182 @@ pub(crate) fn evaluate_overlays(
     }
 }
 
+pub(crate) fn compute_behind_live(
+    is_live: bool,
+    paused: bool,
+    current_time: f64,
+    live_edge: Option<f64>,
+) -> bool {
+    if !is_live {
+        return false;
+    }
+    if paused {
+        return true;
+    }
+    match live_edge {
+        Some(edge) if edge.is_finite() && current_time.is_finite() => {
+            edge - current_time > LIVE_BEHIND_THRESHOLD_SECS
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn compute_go_live_target(
+    hls_live_sync: Option<f64>,
+    seekable_end: Option<f64>,
+) -> Option<f64> {
+    if let Some(sync) = hls_live_sync.filter(|s| s.is_finite() && *s >= 0.0) {
+        return Some(sync);
+    }
+    seekable_end
+        .filter(|e| e.is_finite() && *e >= 0.0)
+        .map(|e| (e - LIVE_EDGE_FALLBACK_OFFSET_SECS).max(0.0))
+}
+
+pub(crate) fn effective_snapshot_position(
+    pending_seek: Option<f64>,
+    start_position_applied: bool,
+    session_is_live: bool,
+    session_start_ticks: i64,
+    video_time: Option<f64>,
+    transcoding_offset_ticks: i64,
+    ctrl_pos: f64,
+) -> f64 {
+    if let Some(pending) = pending_seek.filter(|s| s.is_finite() && *s >= 0.0) {
+        return pending;
+    }
+    if !start_position_applied && !session_is_live && session_start_ticks > 0 {
+        return ticks_to_secs(session_start_ticks).max(0.0);
+    }
+    match video_time {
+        Some(t) => {
+            let base = if t.is_finite() && t > 0.0 { t } else { 0.0 };
+            (base + ticks_to_secs(transcoding_offset_ticks)).max(0.0)
+        }
+        None => {
+            if ctrl_pos.is_finite() && ctrl_pos >= 0.0 {
+                ctrl_pos
+            } else {
+                0.0
+            }
+        }
+    }
+}
+
+pub(crate) fn should_short_circuit_hls_network_status(status: u16) -> bool {
+    matches!(status, 401 | 403 | 404 | 429 | 504)
+}
+
+pub(crate) fn parse_finite_i32(val: f64) -> Option<i32> {
+    if !val.is_finite()
+        || val.fract() != 0.0
+        || val < f64::from(i32::MIN)
+        || val > f64::from(i32::MAX)
+    {
+        return None;
+    }
+    Some(val as i32)
+}
+
+#[derive(Clone, Debug, Default, serde::Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub(crate) struct NativeAudioTrackInfo {
+    pub language: String,
+    pub label: String,
+}
+
+fn canonical_audio_lang(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase().replace('_', "-");
+    let primary = trimmed.split('-').next().unwrap_or("");
+    match primary {
+        "" | "und" | "unk" => String::new(),
+        "eng" => "en".to_string(),
+        "jpn" => "ja".to_string(),
+        "spa" => "es".to_string(),
+        "fre" | "fra" => "fr".to_string(),
+        "ger" | "deu" => "de".to_string(),
+        "ita" => "it".to_string(),
+        "por" => "pt".to_string(),
+        "rus" => "ru".to_string(),
+        "chi" | "zho" => "zh".to_string(),
+        "kor" => "ko".to_string(),
+        "ara" => "ar".to_string(),
+        "hin" => "hi".to_string(),
+        "dut" | "nld" => "nl".to_string(),
+        "swe" => "sv".to_string(),
+        "nor" | "nob" | "nno" => "no".to_string(),
+        "dan" => "da".to_string(),
+        "fin" => "fi".to_string(),
+        "pol" => "pl".to_string(),
+        "tur" => "tr".to_string(),
+        "cze" | "ces" => "cs".to_string(),
+        "hun" => "hu".to_string(),
+        "gre" | "ell" => "el".to_string(),
+        "heb" => "he".to_string(),
+        "tha" => "th".to_string(),
+        "vie" => "vi".to_string(),
+        "ind" => "id".to_string(),
+        "ukr" => "uk".to_string(),
+        "rum" | "ron" => "ro".to_string(),
+        "cat" => "ca".to_string(),
+        "hrv" => "hr".to_string(),
+        "srp" => "sr".to_string(),
+        "slk" | "slo" => "sk".to_string(),
+        "slv" => "sl".to_string(),
+        "bul" => "bg".to_string(),
+        "fas" | "per" => "fa".to_string(),
+        "msa" | "may" => "ms".to_string(),
+        "fil" | "tgl" => "tl".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Match `target_index` against Safari/WebKit's `video.audioTracks` list.
+/// Returns `Some(ordinal)` only when the native list has more than one track, has the exact same
+/// length as `expected`, and every track is consistent in language and label; otherwise `None`
+/// forces safe server renegotiation.
+pub(crate) fn match_native_audio_track(
+    native: &[NativeAudioTrackInfo],
+    expected: &[PlayerAudioTrack],
+    target_index: i32,
+) -> Option<usize> {
+    if expected.len() <= 1 || native.len() != expected.len() {
+        return None;
+    }
+    let target_ordinal = expected.iter().position(|t| t.index == target_index)?;
+    for (nat, exp) in native.iter().zip(expected.iter()) {
+        let nat_lang = canonical_audio_lang(&nat.language);
+        let exp_lang = exp
+            .language
+            .as_deref()
+            .map(canonical_audio_lang)
+            .unwrap_or_default();
+        if !nat_lang.is_empty() && !exp_lang.is_empty() && nat_lang != exp_lang {
+            return None;
+        }
+        let nat_label = nat.label.trim().to_ascii_lowercase();
+        let exp_title = exp
+            .title
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let exp_display = exp.display_title.trim().to_ascii_lowercase();
+        if !nat_label.is_empty() {
+            if !exp_title.is_empty() {
+                if nat_label != exp_title && nat_label != exp_display {
+                    return None;
+                }
+            } else if nat_lang.is_empty()
+                && !exp_display.is_empty()
+                && !exp_display.contains(&nat_label)
+            {
+                return None;
+            }
+        }
+    }
+    Some(target_ordinal)
+}
+
 #[cfg(target_arch = "wasm32")]
 fn is_burn_in_session(session: &PlaybackSession, forced: bool) -> bool {
     if forced {
@@ -533,7 +711,7 @@ struct DomBindings {
     _resize_cb: Option<Closure<dyn FnMut(js_sys::Array)>>,
     airplay_dispose: JsValue,
     _airplay_cb: Option<Closure<dyn FnMut(bool)>>,
-    _api_closures: Vec<JsValue>,
+    _api_closures: Vec<Box<dyn std::any::Any>>,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -557,6 +735,18 @@ struct PendingSwitchRestore {
 }
 
 #[cfg(target_arch = "wasm32")]
+#[derive(Clone, Debug, Default)]
+struct SavedSelection {
+    media_source_id: Option<String>,
+    audio_stream_index: Option<i32>,
+    subtitle_stream_index: Option<i32>,
+    secondary_subtitle: Option<i32>,
+    burn_in_subtitles: bool,
+    explicit_audio: bool,
+    explicit_subtitle: bool,
+}
+
+#[cfg(target_arch = "wasm32")]
 struct EngineState {
     instance_id: u64,
     ctrl: PlayerController,
@@ -568,6 +758,7 @@ struct EngineState {
     caps: Option<ClientMediaCapabilities>,
     pending_open: Option<OpenOptions>,
     pending_attach: Option<(PlaybackSession, PendingSwitchRestore)>,
+    saved_selection: Option<SavedSelection>,
     canonical_item_id: Option<String>,
     session: Option<PlaybackSession>,
     reporter: Option<SessionReporter>,
@@ -577,7 +768,11 @@ struct EngineState {
     current_burn_in: bool,
     bitmap_fallback_indices: HashSet<i32>,
     pending_seek_secs: Option<f64>,
+    start_position_applied: bool,
     suppress_next_seek_event: bool,
+    want_play: bool,
+    play_seq: u64,
+    bitrate_abort: Option<web_sys::AbortController>,
     reconnect_attempted_for: Option<String>,
     hls_network_retries: u32,
     hls_network_retry_timer: Option<Timeout>,
@@ -609,6 +804,7 @@ impl EngineState {
             caps: None,
             pending_open: None,
             pending_attach: None,
+            saved_selection: None,
             canonical_item_id: None,
             session: None,
             reporter: None,
@@ -618,7 +814,11 @@ impl EngineState {
             current_burn_in: false,
             bitmap_fallback_indices: HashSet::new(),
             pending_seek_secs: None,
+            start_position_applied: false,
             suppress_next_seek_event: false,
+            want_play: false,
+            play_seq: 0,
+            bitrate_abort: None,
             reconnect_attempted_for: None,
             hls_network_retries: 0,
             hls_network_retry_timer: None,
@@ -638,6 +838,9 @@ impl EngineState {
     }
 
     fn bump_gen(&mut self) -> u64 {
+        if let Some(ac) = self.bitrate_abort.take() {
+            ac.abort();
+        }
         self.op_gen = self.op_gen.wrapping_add(1);
         self.op_gen
     }
@@ -652,13 +855,23 @@ impl EngineState {
     fn current_snapshot(&self, is_paused_override: Option<bool>) -> EventSnapshot {
         let paused = is_paused_override
             .unwrap_or_else(|| self.dom.as_ref().map(|d| d.video.paused()).unwrap_or(true));
-        let offset = self
-            .session
-            .as_ref()
-            .map_or(0, |s| s.transcoding_offset_ticks);
-        let pos = self.dom.as_ref().map_or_else(
-            || self.ctrl.position_secs.try_get_untracked().unwrap_or(0.0),
-            |d| session::media_timeline_secs(d.video.current_time(), offset),
+        let (is_live, start_ticks, offset) = self.session.as_ref().map_or((false, 0, 0), |s| {
+            (
+                s.is_live,
+                s.start_position_ticks,
+                s.transcoding_offset_ticks,
+            )
+        });
+        let video_time = self.dom.as_ref().map(|d| d.video.current_time());
+        let ctrl_pos = self.ctrl.position_secs.try_get_untracked().unwrap_or(0.0);
+        let pos = effective_snapshot_position(
+            self.pending_seek_secs,
+            self.start_position_applied,
+            is_live,
+            start_ticks,
+            video_time,
+            offset,
+            ctrl_pos,
         );
         EventSnapshot {
             position_secs: pos,
@@ -672,17 +885,26 @@ impl EngineState {
     }
 
     fn detach_stream(&mut self, report_stop: bool, failed: bool) {
+        let stop_snap =
+            (report_stop && self.reporter.is_some()).then(|| self.current_snapshot(None));
         self.clear_watchdogs();
-        self.pending_attach = None;
+        if let Some(ac) = self.bitrate_abort.take() {
+            ac.abort();
+        }
+        if let Some((pending_sess, _)) = self.pending_attach.take() {
+            send_orphan_stop(&pending_sess.item_id, &pending_sess.handle);
+        }
         self.pending_seek_secs = None;
+        self.start_position_applied = false;
         self.suppress_next_seek_event = false;
+        self.want_play = false;
+        self.play_seq = self.play_seq.wrapping_add(1);
         self.playing_since_ms = None;
         self.hls_network_retries = 0;
         self.hls_media_recovery_attempts = 0;
 
         if let Some(mut rep) = self.reporter.take() {
-            if report_stop {
-                let snap = self.current_snapshot(None);
+            if let Some(snap) = stop_snap {
                 rep.send_stop(snap, failed);
             } else {
                 rep.retire_replaced();
@@ -691,6 +913,7 @@ impl EngineState {
         self.hls = None;
         self.subtitles.clear_all(self.ctrl, self.dom.as_mut());
         if let Some(dom) = self.dom.as_ref() {
+            bridge::set_disable_remote_playback(&dom.video, false);
             bridge::detach_video_element(&dom.video);
         }
         self.session = None;
@@ -698,6 +921,22 @@ impl EngineState {
         if let Some(ms) = self.media_session.as_ref() {
             ms.set_playback_state("none");
         }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn exit_presentation_modes(dom: &PlayerDom) {
+    if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+        if doc.fullscreen_element().is_some() {
+            doc.exit_fullscreen();
+        }
+    }
+    if bridge::is_webkit_displaying_fullscreen(&dom.video) {
+        let _ = bridge::webkit_exit_fullscreen(&dom.video);
+    }
+    bridge::unlock_orientation();
+    if bridge::is_in_pip(&dom.video) {
+        bridge::exit_pip();
     }
 }
 
@@ -718,6 +957,7 @@ fn ensure_engine(ctrl: PlayerController) {
                 preview::close(prev.ctrl);
             }
             if let Some(dom) = prev.dom.as_ref() {
+                exit_presentation_modes(dom);
                 bridge::clear_element_controller_api(&dom.root);
             }
             prev.live_refresh_timer = None;
@@ -750,6 +990,17 @@ pub(crate) fn is_generation_current(instance_id: u64, op_gen: u64) -> bool {
 }
 
 #[cfg(target_arch = "wasm32")]
+pub(crate) fn is_primary_sub_gen_current(instance_id: u64, op_gen: u64, sub_gen: u64) -> bool {
+    ENGINE.with(|slot| {
+        slot.borrow().as_ref().is_some_and(|s| {
+            s.instance_id == instance_id
+                && s.op_gen == op_gen
+                && s.subtitles.is_primary_gen(sub_gen)
+        })
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
 fn apply_aspect_css(video: &HtmlVideoElement, aspect: AspectMode) {
     let _ =
         web_sys::HtmlElement::style(video).set_property("object-fit", aspect_object_fit(aspect));
@@ -765,6 +1016,7 @@ fn reset_timeline_signals(ctrl: PlayerController) {
     let _ = ctrl.buffered.try_set(Vec::new());
     let _ = ctrl.seekable.try_set(None);
     let _ = ctrl.is_live.try_set(false);
+    let _ = ctrl.behind_live.try_set(false);
     let _ = ctrl.seeking.try_set(false);
     let _ = ctrl.active_cues.try_set(Vec::new());
     let _ = ctrl.secondary_cues.try_set(Vec::new());
@@ -847,44 +1099,45 @@ fn record_remembered_from_session(state: &mut EngineState, session: &PlaybackSes
 // ---------------------------------------------------------------------------------------------
 
 #[cfg(target_arch = "wasm32")]
-fn build_element_api(ctrl: PlayerController) -> (JsValue, Vec<JsValue>) {
+fn build_element_api(ctrl: PlayerController) -> (JsValue, Vec<Box<dyn std::any::Any>>) {
     let obj = js_sys::Object::new();
-    let mut keep: Vec<JsValue> = Vec::new();
+    let mut keep: Vec<Box<dyn std::any::Any>> = Vec::new();
 
     fn push_fn0(
         obj: &js_sys::Object,
-        keep: &mut Vec<JsValue>,
+        keep: &mut Vec<Box<dyn std::any::Any>>,
         name: &str,
         f: impl FnMut() + 'static,
     ) {
         let cb = Closure::<dyn FnMut()>::new(f);
         let _ = js_sys::Reflect::set(obj, &JsValue::from_str(name), cb.as_ref());
-        keep.push(cb.into_js_value());
+        keep.push(Box::new(cb));
     }
     fn push_fn1_f64(
         obj: &js_sys::Object,
-        keep: &mut Vec<JsValue>,
+        keep: &mut Vec<Box<dyn std::any::Any>>,
         name: &str,
         f: impl FnMut(f64) + 'static,
     ) {
         let cb = Closure::<dyn FnMut(f64)>::new(f);
         let _ = js_sys::Reflect::set(obj, &JsValue::from_str(name), cb.as_ref());
-        keep.push(cb.into_js_value());
+        keep.push(Box::new(cb));
     }
     fn push_fn1_val(
         obj: &js_sys::Object,
-        keep: &mut Vec<JsValue>,
+        keep: &mut Vec<Box<dyn std::any::Any>>,
         name: &str,
         f: impl FnMut(JsValue) + 'static,
     ) {
         let cb = Closure::<dyn FnMut(JsValue)>::new(f);
         let _ = js_sys::Reflect::set(obj, &JsValue::from_str(name), cb.as_ref());
-        keep.push(cb.into_js_value());
+        keep.push(Box::new(cb));
     }
 
     push_fn0(&obj, &mut keep, "play", move || ctrl.play());
     push_fn0(&obj, &mut keep, "pause", move || ctrl.pause());
     push_fn0(&obj, &mut keep, "togglePlay", move || ctrl.toggle_play());
+    push_fn0(&obj, &mut keep, "goLive", move || ctrl.go_live());
     push_fn0(&obj, &mut keep, "skipSegment", move || ctrl.skip_segment());
     push_fn0(&obj, &mut keep, "playNext", move || ctrl.play_next());
     push_fn0(&obj, &mut keep, "playPrevious", move || {
@@ -895,17 +1148,35 @@ fn build_element_api(ctrl: PlayerController) -> (JsValue, Vec<JsValue>) {
     });
     push_fn0(&obj, &mut keep, "retry", move || ctrl.retry());
 
-    push_fn1_f64(&obj, &mut keep, "seekTo", move |s| ctrl.seek_to(s));
-    push_fn1_f64(&obj, &mut keep, "seekBy", move |d| ctrl.seek_by(d));
-    push_fn1_f64(&obj, &mut keep, "setVolume", move |v| ctrl.set_volume(v));
+    push_fn1_f64(&obj, &mut keep, "seekTo", move |s| {
+        if s.is_finite() {
+            ctrl.seek_to(s);
+        }
+    });
+    push_fn1_f64(&obj, &mut keep, "seekBy", move |d| {
+        if d.is_finite() {
+            ctrl.seek_by(d);
+        }
+    });
+    push_fn1_f64(&obj, &mut keep, "setVolume", move |v| {
+        if v.is_finite() {
+            ctrl.set_volume(v);
+        }
+    });
     push_fn1_f64(&obj, &mut keep, "setPlaybackRate", move |r| {
-        ctrl.set_playback_rate(r);
+        if r.is_finite() {
+            ctrl.set_playback_rate(r);
+        }
     });
     push_fn1_f64(&obj, &mut keep, "setSubtitleOffset", move |s| {
-        ctrl.set_subtitle_offset(s);
+        if s.is_finite() {
+            ctrl.set_subtitle_offset(s);
+        }
     });
     push_fn1_f64(&obj, &mut keep, "selectAudio", move |i| {
-        ctrl.select_audio(i as i32);
+        if let Some(idx) = parse_finite_i32(i) {
+            ctrl.select_audio(idx);
+        }
     });
 
     push_fn1_val(&obj, &mut keep, "setMuted", move |v| {
@@ -915,26 +1186,24 @@ fn build_element_api(ctrl: PlayerController) -> (JsValue, Vec<JsValue>) {
         ctrl.set_stats_open(v.as_bool().unwrap_or(false));
     });
     push_fn1_val(&obj, &mut keep, "selectSubtitle", move |v| {
-        let idx = if v.is_null() || v.is_undefined() {
-            None
-        } else {
-            v.as_f64().map(|n| n as i32)
-        };
-        ctrl.select_subtitle(idx);
+        if v.is_null() || v.is_undefined() {
+            ctrl.select_subtitle(None);
+        } else if let Some(idx) = v.as_f64().and_then(parse_finite_i32) {
+            ctrl.select_subtitle(Some(idx));
+        }
     });
     push_fn1_val(&obj, &mut keep, "selectSecondarySubtitle", move |v| {
-        let idx = if v.is_null() || v.is_undefined() {
-            None
-        } else {
-            v.as_f64().map(|n| n as i32)
-        };
-        ctrl.select_secondary_subtitle(idx);
+        if v.is_null() || v.is_undefined() {
+            ctrl.select_secondary_subtitle(None);
+        } else if let Some(idx) = v.as_f64().and_then(parse_finite_i32) {
+            ctrl.select_secondary_subtitle(Some(idx));
+        }
     });
     push_fn1_val(&obj, &mut keep, "setQuality", move |v| {
-        if let Some(bps) = v.as_f64().filter(|n| n.is_finite() && *n > 0.0) {
-            ctrl.set_quality(QualityPreference::MaxBitrate(bps as u64));
-        } else {
+        if v.is_null() || v.is_undefined() || v.as_string().as_deref() == Some("auto") {
             ctrl.set_quality(QualityPreference::Auto);
+        } else if let Some(bps) = v.as_f64().filter(|n| n.is_finite() && *n > 0.0) {
+            ctrl.set_quality(QualityPreference::MaxBitrate(bps as u64));
         }
     });
     push_fn1_val(&obj, &mut keep, "selectVersion", move |v| {
@@ -951,17 +1220,17 @@ fn build_element_api(ctrl: PlayerController) -> (JsValue, Vec<JsValue>) {
         ctrl.set_aspect(mode);
     });
     push_fn1_val(&obj, &mut keep, "start", move |v| {
-        let at = if let Some(s) = v.as_string() {
-            match s.as_str() {
+        if let Some(s) = v.as_string() {
+            let at = match s.as_str() {
                 "resume" => StartAt::Resume,
                 _ => StartAt::Beginning,
-            }
-        } else if let Some(secs) = v.as_f64() {
-            StartAt::Seconds(secs)
-        } else {
-            StartAt::Beginning
-        };
-        ctrl.start(at);
+            };
+            ctrl.start(at);
+        } else if v.is_null() || v.is_undefined() {
+            ctrl.start(StartAt::Beginning);
+        } else if let Some(secs) = v.as_f64().filter(|n| n.is_finite() && *n >= 0.0) {
+            ctrl.start(StartAt::Seconds(secs));
+        }
     });
     push_fn1_val(&obj, &mut keep, "playItem", move |v| {
         if let Some(id) = v.as_string() {
@@ -1062,6 +1331,7 @@ fn build_element_api(ctrl: PlayerController) -> (JsValue, Vec<JsValue>) {
             "positionSecs": ctrl.position_secs.try_get_untracked().unwrap_or(0.0),
             "durationSecs": ctrl.duration_secs.try_get_untracked().flatten(),
             "isLive": ctrl.is_live.try_get_untracked().unwrap_or(false),
+            "behindLive": ctrl.behind_live.try_get_untracked().unwrap_or(false),
             "switching": ctrl.switching.try_get_untracked().unwrap_or(false),
             "playMethod": play_method,
             "engine": stats.engine,
@@ -1098,7 +1368,7 @@ fn build_element_api(ctrl: PlayerController) -> (JsValue, Vec<JsValue>) {
         .to_string()
     });
     let _ = js_sys::Reflect::set(&obj, &JsValue::from_str("snapshot"), snapshot_cb.as_ref());
-    keep.push(snapshot_cb.into_js_value());
+    keep.push(Box::new(snapshot_cb));
 
     (obj.into(), keep)
 }
@@ -1280,6 +1550,15 @@ fn install_dom_listeners(instance_id: u64, ctrl: PlayerController, dom: &PlayerD
         listeners.push(EventListener::new(win_target, "pagehide", move |_| {
             on_pagehide(instance_id);
         }));
+        listeners.push(EventListener::new(win_target, "pageshow", move |ev| {
+            let persisted = js_sys::Reflect::get(ev.as_ref(), &JsValue::from_str("persisted"))
+                .ok()
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if persisted {
+                on_pageshow_persisted(instance_id, ctrl);
+            }
+        }));
         if let Some(document) = window.document() {
             let doc_target: &web_sys::EventTarget = document.as_ref();
             listeners.push(EventListener::new(
@@ -1354,7 +1633,7 @@ fn open_inner(ctrl: PlayerController, item_id: &str, opts: OpenOptions, preserve
         preview::close(ctrl);
     }
 
-    let (op_gen, dom_clone) = ENGINE.with(|slot| {
+    let op_gen = ENGINE.with(|slot| {
         let mut guard = slot.borrow_mut();
         let state = guard.as_mut().expect("engine initialized");
         let gen = state.bump_gen();
@@ -1362,6 +1641,7 @@ fn open_inner(ctrl: PlayerController, item_id: &str, opts: OpenOptions, preserve
         state.detach_stream(!was_preview, false);
         state.canonical_item_id = None;
         state.pending_open = None;
+        state.saved_selection = None;
         state.fallback = FallbackFlags::default();
         state.current_burn_in = false;
         state.bitmap_fallback_indices.clear();
@@ -1375,20 +1655,33 @@ fn open_inner(ctrl: PlayerController, item_id: &str, opts: OpenOptions, preserve
             state.last_subtitle = None;
         }
         state.mode = BackendMode::Real;
-        (gen, state.dom.clone())
+        gen
     });
 
-    // Write requested_item_id synchronously before any async fetch (§7.11).
-    let _ = ctrl.requested_item_id.try_set(Some(item_id.to_string()));
     reset_timeline_signals(ctrl);
     let _ = ctrl.error.try_set(None);
     let _ = ctrl.item.try_set(None);
+
+    if !is_safe_media_id(item_id) {
+        let _ = ctrl.requested_item_id.try_set(None);
+        let _ = ctrl.error.try_set(Some(PlayerError {
+            title: "This title isn't available to play".into(),
+            detail: "The media link isn't valid.".into(),
+            recoverable: false,
+            code: PlayerErrorCode::NotFound,
+        }));
+        let _ = ctrl.status.try_set(PlayerStatus::Error);
+        return;
+    }
+
+    // Write requested_item_id synchronously before any async fetch (§7.11).
+    let _ = ctrl.requested_item_id.try_set(Some(item_id.to_string()));
     let _ = ctrl.status.try_set(PlayerStatus::LoadingItem);
 
     if item_id.starts_with("preview-") {
         match ctrl.demo_mode() {
             Some(true) => {
-                enter_preview(instance_id, ctrl, dom_clone, item_id, opts);
+                enter_preview(instance_id, ctrl, item_id, opts);
                 return;
             }
             Some(false) => {}
@@ -1407,7 +1700,7 @@ fn open_inner(ctrl: PlayerController, item_id: &str, opts: OpenOptions, preserve
                         return;
                     }
                     if should_use_preview(demo, &id_owned) {
-                        enter_preview(instance_id, ctrl, dom_clone, &id_owned, opts);
+                        enter_preview(instance_id, ctrl, &id_owned, opts);
                     } else {
                         fetch_and_open_real(instance_id, op_gen, ctrl, id_owned, opts).await;
                     }
@@ -1417,17 +1710,6 @@ fn open_inner(ctrl: PlayerController, item_id: &str, opts: OpenOptions, preserve
         }
     }
 
-    if !is_safe_media_id(item_id) {
-        let _ = ctrl.error.try_set(Some(PlayerError {
-            title: "This title isn't available to play".into(),
-            detail: "The media link isn't valid.".into(),
-            recoverable: false,
-            code: PlayerErrorCode::NotFound,
-        }));
-        let _ = ctrl.status.try_set(PlayerStatus::Error);
-        return;
-    }
-
     let id_owned = item_id.to_string();
     spawn_local(async move {
         fetch_and_open_real(instance_id, op_gen, ctrl, id_owned, opts).await;
@@ -1435,19 +1717,15 @@ fn open_inner(ctrl: PlayerController, item_id: &str, opts: OpenOptions, preserve
 }
 
 #[cfg(target_arch = "wasm32")]
-fn enter_preview(
-    instance_id: u64,
-    ctrl: PlayerController,
-    dom: Option<PlayerDom>,
-    item_id: &str,
-    opts: OpenOptions,
-) {
-    ENGINE.with(|slot| {
-        if let Some(state) = slot.borrow_mut().as_mut() {
-            if state.instance_id == instance_id {
-                state.mode = BackendMode::Preview;
-            }
+fn enter_preview(instance_id: u64, ctrl: PlayerController, item_id: &str, opts: OpenOptions) {
+    let dom = ENGINE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let state = guard.as_mut()?;
+        if state.instance_id != instance_id {
+            return None;
         }
+        state.mode = BackendMode::Preview;
+        state.dom.clone()
     });
     if let Some(dom) = dom {
         preview::attach(ctrl, dom);
@@ -1567,7 +1845,12 @@ fn refresh_live_program(instance_id: u64, ctrl: PlayerController, item_id: Strin
 }
 
 #[cfg(target_arch = "wasm32")]
-async fn resolve_max_bitrate(ctrl: PlayerController, quality: QualityPreference) -> Option<u64> {
+async fn resolve_max_bitrate(
+    instance_id: u64,
+    op_gen: u64,
+    ctrl: PlayerController,
+    quality: QualityPreference,
+) -> Option<u64> {
     match quality {
         QualityPreference::MaxBitrate(bps) => Some(bps),
         QualityPreference::Auto => {
@@ -1580,7 +1863,10 @@ async fn resolve_max_bitrate(ctrl: PlayerController, quality: QualityPreference)
                 let _ = ctrl.estimated_auto_bitrate.try_set(Some(bps));
                 return Some(bps);
             }
-            let measured = run_bitrate_test().await;
+            let measured = run_bitrate_test(instance_id, op_gen).await;
+            if !is_generation_current(instance_id, op_gen) {
+                return None;
+            }
             if let Some(bps) = measured {
                 CACHED_AUTO_BITRATE_MEM.with(|c| *c.borrow_mut() = Some(bps));
                 prefs::save_cached_auto_bitrate(bps);
@@ -1592,16 +1878,41 @@ async fn resolve_max_bitrate(ctrl: PlayerController, quality: QualityPreference)
 }
 
 #[cfg(target_arch = "wasm32")]
-async fn run_bitrate_test() -> Option<u64> {
+async fn run_bitrate_test(instance_id: u64, op_gen: u64) -> Option<u64> {
     let window = web_sys::window()?;
     let perf = window.performance()?;
-    let mut best: Option<u64> = None;
+    let abort = web_sys::AbortController::new().ok();
+    let stored = ENGINE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let Some(state) = guard.as_mut() else {
+            return false;
+        };
+        if state.instance_id != instance_id || state.op_gen != op_gen {
+            return false;
+        }
+        if let Some(prev) = state.bitrate_abort.take() {
+            prev.abort();
+        }
+        state.bitrate_abort = abort.clone();
+        true
+    });
+    if !stored {
+        return None;
+    }
 
+    let mut best: Option<u64> = None;
     for size in BITRATE_PROBE_STAGES {
+        if !is_generation_current(instance_id, op_gen) {
+            best = None;
+            break;
+        }
         let init = RequestInit::new();
         init.set_method("GET");
         init.set_credentials(RequestCredentials::Include);
         init.set_cache(RequestCache::NoStore);
+        if let Some(ac) = abort.as_ref() {
+            init.set_signal(Some(&ac.signal()));
+        }
         let url = player_paths::bitrate_test(size);
         let Ok(req) = Request::new_with_str_and_init(&url, &init) else {
             break;
@@ -1610,6 +1921,10 @@ async fn run_bitrate_test() -> Option<u64> {
         let Ok(resp_val) = JsFuture::from(window.fetch_with_request(&req)).await else {
             break;
         };
+        if !is_generation_current(instance_id, op_gen) {
+            best = None;
+            break;
+        }
         let Ok(resp) = resp_val.dyn_into::<Response>() else {
             break;
         };
@@ -1622,6 +1937,10 @@ async fn run_bitrate_test() -> Option<u64> {
         let Ok(buf_val) = JsFuture::from(buf_promise).await else {
             break;
         };
+        if !is_generation_current(instance_id, op_gen) {
+            best = None;
+            break;
+        }
         let elapsed_ms = perf.now() - started;
         let byte_len = js_sys::ArrayBuffer::from(buf_val).byte_length() as u64;
         if let Some(bps) = prefs::compute_auto_bitrate_bps(byte_len, elapsed_ms) {
@@ -1631,6 +1950,14 @@ async fn run_bitrate_test() -> Option<u64> {
             break;
         }
     }
+
+    ENGINE.with(|slot| {
+        if let Some(state) = slot.borrow_mut().as_mut() {
+            if state.instance_id == instance_id && state.op_gen == op_gen {
+                state.bitrate_abort = None;
+            }
+        }
+    });
     best
 }
 
@@ -1661,6 +1988,15 @@ fn begin_negotiation(ctrl: PlayerController, spec: SwitchSpec) {
         }
         let gen = state.bump_gen();
         state.clear_watchdogs();
+        state.saved_selection = Some(SavedSelection {
+            media_source_id: spec.media_source_id.clone(),
+            audio_stream_index: spec.audio_stream_index,
+            subtitle_stream_index: spec.subtitle_stream_index,
+            secondary_subtitle: spec.restore.secondary_subtitle,
+            burn_in_subtitles: spec.burn_in_subtitles,
+            explicit_audio: spec.explicit_audio,
+            explicit_subtitle: spec.explicit_subtitle,
+        });
         if !spec.is_switch {
             state.detach_stream(true, false);
         }
@@ -1697,7 +2033,7 @@ fn begin_negotiation(ctrl: PlayerController, spec: SwitchSpec) {
         if !is_generation_current(instance_id, op_gen) {
             return;
         }
-        let max_streaming_bitrate = resolve_max_bitrate(ctrl, quality).await;
+        let max_streaming_bitrate = resolve_max_bitrate(instance_id, op_gen, ctrl, quality).await;
         if !is_generation_current(instance_id, op_gen) {
             return;
         }
@@ -1765,13 +2101,21 @@ fn begin_negotiation(ctrl: PlayerController, spec: SwitchSpec) {
                     replaces_handle: Some(session.handle.clone()),
                     reason: PlaybackStartReason::TrackChange,
                 });
-                if let Ok(switched) = api::api_post::<_, PlaybackSession>(&url, &re_req).await {
-                    if !is_generation_current(instance_id, op_gen) {
-                        send_orphan_stop(&switched.item_id, &switched.handle);
-                        return;
+                match api::api_post::<_, PlaybackSession>(&url, &re_req).await {
+                    Ok(switched) => {
+                        if !is_generation_current(instance_id, op_gen) {
+                            send_orphan_stop(&switched.item_id, &switched.handle);
+                            return;
+                        }
+                        session = switched;
+                        burn_in = is_burn_in_session(&session, want_burn_in);
                     }
-                    session = switched;
-                    burn_in = is_burn_in_session(&session, want_burn_in);
+                    Err(_) => {
+                        if !is_generation_current(instance_id, op_gen) {
+                            send_orphan_stop(&session.item_id, &session.handle);
+                            return;
+                        }
+                    }
                 }
             }
         }
@@ -1795,10 +2139,7 @@ fn send_orphan_stop(item_id: &str, handle: &str) {
         return;
     }
     let url = player_paths::playback_events(item_id, handle);
-    let payload = mchub_models::PlaybackEventRequest {
-        kind: mchub_models::PlaybackEventKind::Stop,
-        ..Default::default()
-    };
+    let payload = serde_json::json!({ "kind": "stop" });
     spawn_local(async move {
         let _ = api::api_post::<_, mchub_models::PlaybackEventResponse>(&url, &payload).await;
     });
@@ -1918,27 +2259,51 @@ fn attach_session_to_dom(
     let offset_secs = ctrl.subtitle_offset_secs.try_get_untracked().unwrap_or(0.0);
     let stats_open = ctrl.stats_open.try_get_untracked().unwrap_or(false);
 
+    enum AttachOutcome {
+        Attached(HtmlVideoElement, bool, bool),
+        Deferred,
+        Stale,
+    }
+
     let (video, is_ios, managed_mse) = match ENGINE.with(|slot| {
         let mut guard = slot.borrow_mut();
-        let state = guard.as_mut()?;
+        let Some(state) = guard.as_mut() else {
+            return AttachOutcome::Stale;
+        };
         if state.instance_id != instance_id || state.op_gen != op_gen {
-            return None;
+            return AttachOutcome::Stale;
         }
         if state.dom.is_none() {
-            state.pending_attach = Some((session.clone(), restore));
-            return None;
+            if let Some((prev_pending, _)) =
+                state.pending_attach.replace((session.clone(), restore))
+            {
+                send_orphan_stop(&prev_pending.item_id, &prev_pending.handle);
+            }
+            return AttachOutcome::Deferred;
         }
         // Replace old stream without emitting `Stop` (initial already detached before fetch;
         // switches retired the old handle server-side via `replaces_handle`).
         state.detach_stream(false, false);
 
-        let mut reporter = SessionReporter::new(instance_id, op_gen, item_id, handle.clone());
+        let mut reporter =
+            SessionReporter::new(instance_id, op_gen, item_id.clone(), handle.clone());
         if stats_open {
             reporter.set_stats_polling(ctrl, true);
         }
         state.reporter = Some(reporter);
         state.subtitles.set_session_handle(&handle);
         record_remembered_from_session(state, &session);
+        state.want_play = !restore.was_paused;
+        state.start_position_applied = is_live || start_secs <= 0.25;
+        state.saved_selection = Some(SavedSelection {
+            media_source_id: Some(session.media_source_id.clone()),
+            audio_stream_index: selected_audio,
+            subtitle_stream_index: Some(selected_sub.unwrap_or(-1)),
+            secondary_subtitle: next_secondary,
+            burn_in_subtitles: state.current_burn_in,
+            explicit_audio: true,
+            explicit_subtitle: true,
+        });
         state.session = Some(session.clone());
         let is_ios = state.caps.as_ref().is_some_and(|c| c.is_ios);
         let managed_mse = state.caps.as_ref().is_some_and(|c| c.managed_mse);
@@ -1953,20 +2318,30 @@ fn attach_session_to_dom(
                 &fonts,
                 is_ios,
                 offset_secs,
+                false,
             );
-            state
-                .subtitles
-                .activate_secondary(instance_id, op_gen, ctrl, secondary_track.as_ref());
-            Some((dom.video.clone(), is_ios, managed_mse))
+            state.subtitles.activate_secondary(
+                instance_id,
+                op_gen,
+                ctrl,
+                secondary_track.as_ref(),
+                false,
+            );
+            AttachOutcome::Attached(dom.video.clone(), is_ios, managed_mse)
         } else {
-            None
+            AttachOutcome::Deferred
         }
     }) {
-        Some(v) => v,
-        None => return,
+        AttachOutcome::Attached(v, is_ios, managed_mse) => (v, is_ios, managed_mse),
+        AttachOutcome::Deferred => return,
+        AttachOutcome::Stale => {
+            send_orphan_stop(&item_id, &handle);
+            return;
+        }
     };
 
     let _ = ctrl.is_live.try_set(is_live);
+    let _ = ctrl.behind_live.try_set(false);
     let _ = ctrl.duration_secs.try_set(runtime_secs);
     let _ = ctrl
         .seekable
@@ -2111,17 +2486,22 @@ fn attach_session_to_dom(
                 } else {
                     start_secs
                 };
+                let is_current = Closure::<dyn FnMut() -> bool>::new(move || {
+                    is_generation_current(instance_id, op_gen)
+                });
                 let attach_res = JsFuture::from(bridge::attach_hls(
                     &video,
                     &url,
                     start_pos,
                     is_live,
+                    is_current.as_ref().unchecked_ref(),
                     on_manifest.as_ref().unchecked_ref(),
                     on_level.as_ref().unchecked_ref(),
                     on_bandwidth.as_ref().unchecked_ref(),
                     on_error.as_ref().unchecked_ref(),
                 ))
                 .await;
+                drop(is_current);
 
                 match attach_res {
                     Ok(hls_val) if !hls_val.is_null() && !hls_val.is_undefined() => {
@@ -2147,10 +2527,59 @@ fn attach_session_to_dom(
                             }
                         });
                     }
-                    _ => {
+                    Err(err) => {
                         if !is_generation_current(instance_id, op_gen) {
                             return;
                         }
+                        web_sys::console::warn_2(
+                            &JsValue::from_str("[mchub-player] hls.js module failed to load:"),
+                            &err,
+                        );
+                        bridge::set_disable_remote_playback(&video, false);
+                        let can_native = ENGINE.with(|slot| {
+                            slot.borrow()
+                                .as_ref()
+                                .and_then(|s| s.caps.as_ref())
+                                .is_some_and(|c| c.native_hls)
+                        });
+                        if can_native {
+                            let _ = ctrl.stats.try_set(PlaybackStats {
+                                engine: "Native HLS".into(),
+                                ..PlaybackStats::default()
+                            });
+                            attach_native_src(
+                                instance_id,
+                                op_gen,
+                                ctrl,
+                                &video,
+                                &url,
+                                start_secs,
+                                is_live,
+                                want_play,
+                                rate,
+                                false,
+                            );
+                        } else {
+                            set_fatal_error(
+                                instance_id,
+                                op_gen,
+                                ctrl,
+                                PlayerError {
+                                    title: "Couldn't load the video player".into(),
+                                    detail:
+                                        "Check your connection and try again to download the streaming engine."
+                                            .into(),
+                                    recoverable: true,
+                                    code: PlayerErrorCode::Network,
+                                },
+                            );
+                        }
+                    }
+                    Ok(_) => {
+                        if !is_generation_current(instance_id, op_gen) {
+                            return;
+                        }
+                        bridge::set_disable_remote_playback(&video, false);
                         let can_native = ENGINE.with(|slot| {
                             slot.borrow()
                                 .as_ref()
@@ -2210,6 +2639,7 @@ fn attach_native_src(
     playback_rate: f64,
     start_direct_timeout: bool,
 ) {
+    bridge::set_disable_remote_playback(video, false);
     let pending_seek = (!is_live && start_secs > 0.25).then_some(start_secs);
     let timer = start_direct_timeout.then(|| {
         Timeout::new(DIRECT_CANPLAY_TIMEOUT_MS, move || {
@@ -2231,6 +2661,7 @@ fn attach_native_src(
         if let Some(state) = slot.borrow_mut().as_mut() {
             if state.instance_id == instance_id && state.op_gen == op_gen {
                 state.pending_seek_secs = pending_seek;
+                state.want_play = want_play;
                 state.direct_canplay_timer = timer;
             }
         }
@@ -2248,8 +2679,23 @@ fn attach_native_src(
 
 #[cfg(target_arch = "wasm32")]
 fn attempt_play(instance_id: u64, op_gen: u64, ctrl: PlayerController, video: HtmlVideoElement) {
+    let Some(my_seq) = ENGINE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let state = guard.as_mut()?;
+        if state.instance_id != instance_id || state.op_gen != op_gen {
+            return None;
+        }
+        state.want_play = true;
+        state.play_seq = state.play_seq.wrapping_add(1);
+        Some(state.play_seq)
+    }) else {
+        return;
+    };
+    // Invoke video.play() synchronously inside the caller's gesture turn; await the resulting
+    // Promise asynchronously so transient user activation is never lost across a microtask hop.
+    let play_promise = bridge::play_video(&video);
     spawn_local(async move {
-        let err_name = JsFuture::from(bridge::play_video(&video))
+        let err_name = JsFuture::from(play_promise)
             .await
             .ok()
             .and_then(|v| v.as_string())
@@ -2258,22 +2704,53 @@ fn attempt_play(instance_id: u64, op_gen: u64, ctrl: PlayerController, video: Ht
             return;
         }
         if err_name == "NotAllowedError" {
+            let still_current_seq = ENGINE.with(|slot| {
+                let mut guard = slot.borrow_mut();
+                let Some(state) = guard.as_mut() else {
+                    return false;
+                };
+                if state.instance_id != instance_id
+                    || state.op_gen != op_gen
+                    || state.play_seq != my_seq
+                {
+                    return false;
+                }
+                state.want_play = false;
+                state.direct_canplay_timer = None;
+                true
+            });
+            if still_current_seq {
+                let _ = ctrl.switching.try_set(false);
+                let _ = ctrl.autoplay_blocked.try_set(true);
+                let _ = ctrl.status.try_set(PlayerStatus::AwaitingStart);
+            }
+        } else if !err_name.is_empty() {
             ENGINE.with(|slot| {
                 if let Some(state) = slot.borrow_mut().as_mut() {
-                    if state.instance_id == instance_id && state.op_gen == op_gen {
-                        state.direct_canplay_timer = None;
+                    if state.instance_id == instance_id
+                        && state.op_gen == op_gen
+                        && state.play_seq == my_seq
+                    {
+                        state.want_play = false;
                     }
                 }
             });
-            let _ = ctrl.switching.try_set(false);
-            let _ = ctrl.autoplay_blocked.try_set(true);
-            let _ = ctrl.status.try_set(PlayerStatus::AwaitingStart);
         }
     });
 }
 
 #[cfg(target_arch = "wasm32")]
 pub(super) fn start(ctrl: PlayerController, at: StartAt) {
+    start_inner(ctrl, at, PlaybackStartReason::Initial, false);
+}
+
+#[cfg(target_arch = "wasm32")]
+fn start_inner(
+    ctrl: PlayerController,
+    at: StartAt,
+    reason: PlaybackStartReason,
+    preserve_bitmap_fallbacks: bool,
+) {
     if is_preview_active(ctrl) {
         preview::start(ctrl, at);
         return;
@@ -2283,13 +2760,20 @@ pub(super) fn start(ctrl: PlayerController, at: StartAt) {
     };
     let instance_id = ctrl.instance_id();
 
-    // If playback is already negotiated and only paused for browser autoplay policy, resume the
-    // attached media element in response to the user gesture instead of renegotiating.
+    // If playback is already negotiated with a live handle and only paused for browser autoplay
+    // policy, resume the attached media element in response to the user gesture instead of
+    // renegotiating.
     let resume_attached = if ctrl.autoplay_blocked.try_get_untracked() == Some(true) {
         ENGINE.with(|slot| {
             let guard = slot.borrow();
             let state = guard.as_ref()?;
-            if state.instance_id != instance_id || state.session.is_none() {
+            if state.instance_id != instance_id
+                || state.session.is_none()
+                || state
+                    .reporter
+                    .as_ref()
+                    .is_none_or(SessionReporter::stop_sent)
+            {
                 return None;
             }
             Some((state.op_gen, state.dom.as_ref()?.video.clone()))
@@ -2302,10 +2786,26 @@ pub(super) fn start(ctrl: PlayerController, at: StartAt) {
             if !ctrl.is_live.try_get_untracked().unwrap_or(false) && video.current_time() > 0.5 {
                 video.set_current_time(0.0);
             }
+            ENGINE.with(|slot| {
+                if let Some(state) = slot.borrow_mut().as_mut() {
+                    if state.instance_id == instance_id && state.op_gen == op_gen {
+                        state.pending_seek_secs = None;
+                        state.start_position_applied = true;
+                    }
+                }
+            });
         } else if let StartAt::Seconds(secs) = at {
             if !ctrl.is_live.try_get_untracked().unwrap_or(false) && secs.is_finite() {
                 video.set_current_time(secs.max(0.0));
             }
+            ENGINE.with(|slot| {
+                if let Some(state) = slot.borrow_mut().as_mut() {
+                    if state.instance_id == instance_id && state.op_gen == op_gen {
+                        state.pending_seek_secs = None;
+                        state.start_position_applied = true;
+                    }
+                }
+            });
         }
         let _ = ctrl.autoplay_blocked.try_set(false);
         attempt_play(instance_id, op_gen, ctrl, video);
@@ -2324,15 +2824,16 @@ pub(super) fn start(ctrl: PlayerController, at: StartAt) {
         }
     };
 
-    let (item_id, pending, rate) = match ENGINE.with(|slot| {
+    let (item_id, pending, saved, rate) = match ENGINE.with(|slot| {
         let mut guard = slot.borrow_mut();
         let state = guard.as_mut()?;
         if state.instance_id != instance_id {
             return None;
         }
         state.fallback = FallbackFlags::default();
-        state.current_burn_in = false;
-        state.bitmap_fallback_indices.clear();
+        if !preserve_bitmap_fallbacks {
+            state.bitmap_fallback_indices.clear();
+        }
         state.reconnect_attempted_for = None;
         state.up_next_dismissed = false;
         state.auto_skipped.clear();
@@ -2340,10 +2841,17 @@ pub(super) fn start(ctrl: PlayerController, at: StartAt) {
             .canonical_item_id
             .clone()
             .unwrap_or_else(|| item.item.id.clone());
-        let pending = state.pending_open.take().unwrap_or_default();
+        let pending = state.pending_open.take();
+        let saved = state.saved_selection.clone();
+        state.current_burn_in = if pending.is_some() {
+            false
+        } else {
+            saved.as_ref().is_some_and(|s| s.burn_in_subtitles)
+        };
         Some((
             cid,
             pending,
+            saved,
             ctrl.playback_rate.try_get_untracked().unwrap_or(1.0),
         ))
     }) {
@@ -2351,27 +2859,82 @@ pub(super) fn start(ctrl: PlayerController, at: StartAt) {
         None => return,
     };
 
-    let media_source_id = pending
-        .media_source_id
-        .or_else(|| ctrl.selected_version.try_get_untracked().flatten());
+    let (
+        media_source_id,
+        audio_stream_index,
+        subtitle_stream_index,
+        burn_in_subtitles,
+        explicit_audio,
+        explicit_subtitle,
+        secondary_subtitle,
+        effective_reason,
+    ) = if let Some(pending) = pending {
+        (
+            pending
+                .media_source_id
+                .or_else(|| ctrl.selected_version.try_get_untracked().flatten()),
+            pending.audio_index,
+            pending.subtitle_index,
+            false,
+            pending.audio_index.is_some(),
+            pending.subtitle_index.is_some(),
+            None,
+            reason,
+        )
+    } else if let Some(saved) = saved {
+        (
+            saved
+                .media_source_id
+                .or_else(|| ctrl.selected_version.try_get_untracked().flatten()),
+            saved
+                .audio_stream_index
+                .or_else(|| ctrl.selected_audio.try_get_untracked().flatten()),
+            saved.subtitle_stream_index,
+            saved.burn_in_subtitles,
+            saved.explicit_audio,
+            saved.explicit_subtitle,
+            saved
+                .secondary_subtitle
+                .or_else(|| ctrl.secondary_subtitle.try_get_untracked().flatten()),
+            if reason == PlaybackStartReason::Initial
+                && (saved.explicit_audio || saved.explicit_subtitle)
+            {
+                PlaybackStartReason::Reconnect
+            } else {
+                reason
+            },
+        )
+    } else {
+        (
+            ctrl.selected_version.try_get_untracked().flatten(),
+            ctrl.selected_audio.try_get_untracked().flatten(),
+            ctrl.selected_subtitle.try_get_untracked().flatten(),
+            false,
+            false,
+            false,
+            ctrl.secondary_subtitle.try_get_untracked().flatten(),
+            reason,
+        )
+    };
+
     begin_negotiation(
         ctrl,
         SwitchSpec {
             item_id,
             start_position_ticks: (!is_live).then_some(secs_to_ticks(start_secs)),
             media_source_id,
-            audio_stream_index: pending.audio_index,
-            subtitle_stream_index: pending.subtitle_index,
-            burn_in_subtitles: false,
+            audio_stream_index,
+            subtitle_stream_index,
+            burn_in_subtitles,
             replaces_handle: None,
-            reason: PlaybackStartReason::Initial,
+            reason: effective_reason,
             is_switch: false,
-            explicit_audio: pending.audio_index.is_some(),
-            explicit_subtitle: pending.subtitle_index.is_some(),
+            explicit_audio,
+            explicit_subtitle,
             restore: PendingSwitchRestore {
                 was_paused: false,
                 playback_rate: rate,
-                secondary_subtitle: None,
+                secondary_subtitle,
             },
         },
     );
@@ -2425,6 +2988,9 @@ fn build_current_switch_spec(
 
 #[cfg(target_arch = "wasm32")]
 pub(super) fn play_item(ctrl: PlayerController, item_id: &str, at: Option<StartAt>) {
+    if !is_safe_media_id(item_id) {
+        return;
+    }
     ensure_engine(ctrl);
     let id_owned = item_id.to_string();
     let preserve_series = !is_preview_active(ctrl);
@@ -2492,16 +3058,50 @@ pub(super) fn play(ctrl: PlayerController) {
         }
         PlayerStatus::Paused | PlayerStatus::Loading | PlayerStatus::Buffering => {
             let instance_id = ctrl.instance_id();
+            enum PlayTarget {
+                Resume(u64, HtmlVideoElement),
+                Renegotiate(f64, bool),
+                None,
+            }
             let target = ENGINE.with(|slot| {
                 let guard = slot.borrow();
-                let state = guard.as_ref()?;
-                if state.instance_id != instance_id || state.session.is_none() {
-                    return None;
+                let Some(state) = guard.as_ref() else {
+                    return PlayTarget::None;
+                };
+                if state.instance_id != instance_id {
+                    return PlayTarget::None;
                 }
-                Some((state.op_gen, state.dom.as_ref()?.video.clone()))
+                let retired = state.session.is_none()
+                    || state
+                        .reporter
+                        .as_ref()
+                        .is_none_or(SessionReporter::stop_sent);
+                if retired {
+                    if ctrl.item.try_with_untracked(Option::is_some) == Some(true) {
+                        let is_live = ctrl.is_live.try_get_untracked().unwrap_or(false);
+                        let pos = state.current_snapshot(Some(true)).position_secs;
+                        return PlayTarget::Renegotiate(pos, is_live);
+                    }
+                    return PlayTarget::None;
+                }
+                match state.dom.as_ref() {
+                    Some(dom) => PlayTarget::Resume(state.op_gen, dom.video.clone()),
+                    None => PlayTarget::None,
+                }
             });
-            if let Some((op_gen, video)) = target {
-                attempt_play(instance_id, op_gen, ctrl, video);
+            match target {
+                PlayTarget::Resume(op_gen, video) => {
+                    attempt_play(instance_id, op_gen, ctrl, video);
+                }
+                PlayTarget::Renegotiate(pos, is_live) => {
+                    let at = if is_live {
+                        StartAt::Beginning
+                    } else {
+                        StartAt::Seconds(pos)
+                    };
+                    start_inner(ctrl, at, PlaybackStartReason::Reconnect, true);
+                }
+                PlayTarget::None => {}
             }
         }
         _ => {}
@@ -2516,9 +3116,14 @@ pub(super) fn pause(ctrl: PlayerController) {
     }
     let instance_id = ctrl.instance_id();
     let video = ENGINE.with(|slot| {
-        let guard = slot.borrow();
-        let state = guard.as_ref()?;
-        (state.instance_id == instance_id).then(|| state.dom.as_ref().map(|d| d.video.clone()))?
+        let mut guard = slot.borrow_mut();
+        let state = guard.as_mut()?;
+        if state.instance_id != instance_id {
+            return None;
+        }
+        state.want_play = false;
+        state.play_seq = state.play_seq.wrapping_add(1);
+        state.dom.as_ref().map(|d| d.video.clone())
     });
     if let Some(video) = video {
         let _ = video.pause();
@@ -2526,19 +3131,215 @@ pub(super) fn pause(ctrl: PlayerController) {
 }
 
 #[cfg(target_arch = "wasm32")]
+fn retire_session_to_awaiting_start(instance_id: u64, ctrl: PlayerController, report_stop: bool) {
+    let retired = ENGINE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let state = guard.as_mut()?;
+        if state.instance_id != instance_id || state.mode != BackendMode::Real {
+            return None;
+        }
+        let is_live = state.session.as_ref()?.is_live;
+        let pos = state.current_snapshot(Some(true)).position_secs;
+        state.bump_gen();
+        state.detach_stream(report_stop, false);
+        Some((pos, is_live))
+    });
+    let Some((pos, is_live)) = retired else {
+        return;
+    };
+    if !is_live {
+        let _ = ctrl.position_secs.try_set(pos);
+        let resume_ticks = secs_to_ticks(pos);
+        let _ = ctrl.item.try_update(|opt| {
+            if let Some(item) = opt.as_mut() {
+                item.item.resume_position_ticks = resume_ticks;
+            }
+        });
+    }
+    let _ = ctrl.session.try_set(None);
+    let _ = ctrl.switching.try_set(false);
+    let _ = ctrl.autoplay_blocked.try_set(false);
+    let _ = ctrl.behind_live.try_set(false);
+    let _ = ctrl.status.try_set(PlayerStatus::AwaitingStart);
+}
+
+#[cfg(target_arch = "wasm32")]
 pub(crate) fn stop_from_media_session(ctrl: PlayerController) {
-    pause(ctrl);
+    if is_preview_active(ctrl) {
+        preview::pause(ctrl);
+        return;
+    }
+    retire_session_to_awaiting_start(ctrl.instance_id(), ctrl, true);
+}
+
+#[cfg(target_arch = "wasm32")]
+fn on_pageshow_persisted(instance_id: u64, ctrl: PlayerController) {
+    if ctrl.status.try_get_untracked() == Some(PlayerStatus::Ended) {
+        return;
+    }
+    let needs_retire = ENGINE.with(|slot| {
+        let guard = slot.borrow();
+        let Some(state) = guard.as_ref() else {
+            return false;
+        };
+        state.instance_id == instance_id
+            && state.mode == BackendMode::Real
+            && state.session.is_some()
+            && state
+                .reporter
+                .as_ref()
+                .is_none_or(SessionReporter::stop_sent)
+    });
+    if needs_retire {
+        retire_session_to_awaiting_start(instance_id, ctrl, false);
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn video_seekable_end(video: &HtmlVideoElement) -> Option<f64> {
+    let ranges = video.seekable();
+    let len = ranges.length();
+    if len == 0 {
+        return None;
+    }
+    ranges
+        .end(len - 1)
+        .ok()
+        .filter(|end| end.is_finite() && *end >= 0.0)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn live_edge_secs(
+    hls: Option<&HlsAttachment>,
+    video: &HtmlVideoElement,
+) -> (Option<f64>, Option<f64>) {
+    let hls_sync = hls
+        .map(|h| bridge::hls_live_sync_position(&h.handle))
+        .filter(|p| p.is_finite() && *p >= 0.0);
+    let seekable_end = video_seekable_end(video);
+    (hls_sync, seekable_end)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn sync_behind_live(instance_id: u64, ctrl: PlayerController) {
+    let next = ENGINE.with(|slot| {
+        let guard = slot.borrow();
+        let state = guard.as_ref()?;
+        if state.instance_id != instance_id {
+            return None;
+        }
+        let is_live = state.session.as_ref().is_some_and(|s| s.is_live);
+        if !is_live {
+            return Some(false);
+        }
+        let dom = state.dom.as_ref()?;
+        let (hls_sync, seekable_end) = live_edge_secs(state.hls.as_ref(), &dom.video);
+        let edge = hls_sync.or(seekable_end);
+        Some(compute_behind_live(
+            true,
+            dom.video.paused(),
+            dom.video.current_time(),
+            edge,
+        ))
+    });
+    if let Some(behind) = next {
+        if ctrl.behind_live.try_get_untracked() != Some(behind) {
+            let _ = ctrl.behind_live.try_set(behind);
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(super) fn go_live(ctrl: PlayerController) {
+    if is_preview_active(ctrl) {
+        preview::go_live(ctrl);
+        return;
+    }
+    if ctrl.is_live.try_get_untracked() != Some(true) {
+        return;
+    }
     let instance_id = ctrl.instance_id();
-    ENGINE.with(|slot| {
-        if let Some(state) = slot.borrow_mut().as_mut() {
-            if state.instance_id == instance_id && state.mode == BackendMode::Real {
-                let snap = state.current_snapshot(Some(true));
-                if let Some(rep) = state.reporter.as_mut() {
-                    rep.send_stop(snap, false);
-                }
+    enum LiveAction {
+        Jump {
+            op_gen: u64,
+            video: HtmlVideoElement,
+            target: Option<f64>,
+            offset_ticks: i64,
+        },
+        Restart,
+        None,
+    }
+    let action = ENGINE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let Some(state) = guard.as_mut() else {
+            return LiveAction::None;
+        };
+        if state.instance_id != instance_id {
+            return LiveAction::None;
+        }
+        let retired = state.session.is_none()
+            || state
+                .reporter
+                .as_ref()
+                .is_none_or(SessionReporter::stop_sent);
+        if retired {
+            return LiveAction::Restart;
+        }
+        let Some(session) = state.session.as_ref() else {
+            return LiveAction::Restart;
+        };
+        if !session.is_live {
+            return LiveAction::None;
+        }
+        let Some(dom) = state.dom.as_ref() else {
+            return LiveAction::None;
+        };
+        let (hls_sync, seekable_end) = live_edge_secs(state.hls.as_ref(), &dom.video);
+        let target = compute_go_live_target(hls_sync, seekable_end);
+        if let Some(t) = target {
+            if (dom.video.current_time() - t).abs() > 0.25 {
+                state.suppress_next_seek_event = true;
             }
         }
+        LiveAction::Jump {
+            op_gen: state.op_gen,
+            video: dom.video.clone(),
+            target,
+            offset_ticks: session.transcoding_offset_ticks,
+        }
     });
+
+    match action {
+        LiveAction::None => {}
+        LiveAction::Restart => {
+            start_inner(
+                ctrl,
+                StartAt::Beginning,
+                PlaybackStartReason::Reconnect,
+                true,
+            );
+        }
+        LiveAction::Jump {
+            op_gen,
+            video,
+            target,
+            offset_ticks,
+        } => {
+            if let Some(t) = target {
+                if (video.current_time() - t).abs() > 0.25 {
+                    video.set_current_time(t);
+                }
+                let _ = ctrl
+                    .position_secs
+                    .try_set(session::media_timeline_secs(t, offset_ticks));
+            }
+            let _ = ctrl.behind_live.try_set(false);
+            let _ = ctrl.autoplay_blocked.try_set(false);
+            if video.paused() || ctrl.status.try_get_untracked() != Some(PlayerStatus::Playing) {
+                attempt_play(instance_id, op_gen, ctrl, video);
+            }
+        }
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -2552,8 +3353,8 @@ pub(super) fn seek_to(ctrl: PlayerController, secs: f64) {
     }
     let instance_id = ctrl.instance_id();
     let target_info = ENGINE.with(|slot| {
-        let guard = slot.borrow();
-        let state = guard.as_ref()?;
+        let mut guard = slot.borrow_mut();
+        let state = guard.as_mut()?;
         if state.instance_id != instance_id {
             return None;
         }
@@ -2562,7 +3363,10 @@ pub(super) fn seek_to(ctrl: PlayerController, secs: f64) {
             return None;
         }
         let video = state.dom.as_ref()?.video.clone();
-        Some((video, session.transcoding_offset_ticks))
+        let offset = session.transcoding_offset_ticks;
+        state.pending_seek_secs = None;
+        state.start_position_applied = true;
+        Some((video, offset))
     });
     let Some((video, offset_ticks)) = target_info else {
         return;
@@ -2772,20 +3576,35 @@ pub(super) fn select_audio(ctrl: PlayerController, index: i32) {
         }
         if can_in_place {
             let video = state.dom.as_ref()?.video.clone();
-            if bridge::select_native_audio_track(&video, ordinal as i32) {
-                if let Some(sess) = state.session.as_mut() {
-                    sess.selected_audio_index = Some(index);
+            let raw_native = bridge::list_native_audio_tracks_json(&video);
+            let native_tracks =
+                serde_json::from_str::<Vec<NativeAudioTrackInfo>>(&raw_native).unwrap_or_default();
+            if let Some(matched_ordinal) =
+                match_native_audio_track(&native_tracks, &session.audio_tracks, index)
+            {
+                if bridge::select_native_audio_track(
+                    &video,
+                    matched_ordinal as i32,
+                    session.audio_tracks.len(),
+                ) {
+                    if let Some(sess) = state.session.as_mut() {
+                        sess.selected_audio_index = Some(index);
+                    }
+                    if let Some(saved) = state.saved_selection.as_mut() {
+                        saved.audio_stream_index = Some(index);
+                        saved.explicit_audio = true;
+                    }
+                    let mut snap = state.current_snapshot(None);
+                    snap.audio_stream_index = Some(index);
+                    if let Some(rep) = state.reporter.as_ref().filter(|r| r.start_sent()) {
+                        rep.send_now(
+                            mchub_models::PlaybackEventKind::AudioTrackChange,
+                            snap,
+                            false,
+                        );
+                    }
+                    return Some(true);
                 }
-                let mut snap = state.current_snapshot(None);
-                snap.audio_stream_index = Some(index);
-                if let Some(rep) = state.reporter.as_ref().filter(|r| r.start_sent()) {
-                    rep.send_now(
-                        mchub_models::PlaybackEventKind::AudioTrackChange,
-                        snap,
-                        false,
-                    );
-                }
-                return Some(true);
             }
         }
         Some(false)
@@ -2812,6 +3631,9 @@ pub(super) fn select_audio(ctrl: PlayerController, index: i32) {
 pub(super) fn select_subtitle(ctrl: PlayerController, index: Option<i32>) {
     if is_preview_active(ctrl) {
         preview::select_subtitle(ctrl, index);
+        return;
+    }
+    if ctrl.selected_subtitle.try_get_untracked().flatten() == index {
         return;
     }
     let instance_id = ctrl.instance_id();
@@ -2889,6 +3711,7 @@ pub(super) fn select_subtitle(ctrl: PlayerController, index: Option<i32>) {
             state.subtitles.clear_secondary(ctrl);
         }
         if let Some(dom) = state.dom.as_mut() {
+            let is_playing = !dom.video.paused() && !dom.video.ended();
             state.subtitles.activate_primary(
                 instance_id,
                 op_gen,
@@ -2898,10 +3721,19 @@ pub(super) fn select_subtitle(ctrl: PlayerController, index: Option<i32>) {
                 &fonts,
                 is_ios,
                 offset_secs,
+                is_playing,
             );
         }
         if let Some(sess) = state.session.as_mut() {
             sess.selected_subtitle_index = index;
+        }
+        if let Some(saved) = state.saved_selection.as_mut() {
+            saved.subtitle_stream_index = Some(index.unwrap_or(-1));
+            saved.burn_in_subtitles = false;
+            saved.explicit_subtitle = true;
+            if clear_secondary {
+                saved.secondary_subtitle = None;
+            }
         }
         let mut snap = state.current_snapshot(None);
         snap.subtitle_stream_index = index;
@@ -2974,9 +3806,16 @@ pub(super) fn select_secondary_subtitle(ctrl: PlayerController, index: Option<i3
             None => None,
         };
         let op_gen = state.op_gen;
+        let is_playing = state
+            .dom
+            .as_ref()
+            .is_some_and(|d| !d.video.paused() && !d.video.ended());
         state
             .subtitles
-            .activate_secondary(instance_id, op_gen, ctrl, track.as_ref());
+            .activate_secondary(instance_id, op_gen, ctrl, track.as_ref(), is_playing);
+        if let Some(saved) = state.saved_selection.as_mut() {
+            saved.secondary_subtitle = index;
+        }
         true
     });
     if accepted {
@@ -3246,12 +4085,23 @@ pub(super) fn update_prefs(ctrl: PlayerController, next: PlayerLocalPrefs) {
         preview::update_prefs(ctrl, sanitized);
         return;
     }
+    let prev_volume = ctrl.volume.try_get_untracked().unwrap_or(1.0);
+    let prev_muted = ctrl.muted.try_get_untracked().unwrap_or(false);
+    let prev_aspect = ctrl.aspect.try_get_untracked().unwrap_or_default();
     let prev_quality = ctrl.quality.try_get_untracked().unwrap_or_default();
+
     let _ = ctrl.prefs.try_set(sanitized.clone());
     prefs::schedule_save_prefs(sanitized.clone());
-    set_volume(ctrl, sanitized.volume);
-    set_muted(ctrl, sanitized.muted);
-    set_aspect(ctrl, sanitized.aspect);
+
+    if (sanitized.volume - prev_volume).abs() > 0.001 {
+        set_volume(ctrl, sanitized.volume);
+    }
+    if sanitized.muted != prev_muted || ctrl.muted.try_get_untracked() != Some(sanitized.muted) {
+        set_muted(ctrl, sanitized.muted);
+    }
+    if sanitized.aspect != prev_aspect {
+        set_aspect(ctrl, sanitized.aspect);
+    }
     if sanitized.quality != prev_quality {
         set_quality(ctrl, sanitized.quality);
     }
@@ -3265,15 +4115,29 @@ pub(super) fn set_stats_open(ctrl: PlayerController, open: bool) {
         return;
     }
     let instance_id = ctrl.instance_id();
-    ENGINE.with(|slot| {
-        if let Some(state) = slot.borrow_mut().as_mut() {
-            if state.instance_id == instance_id {
-                if let Some(rep) = state.reporter.as_mut() {
-                    rep.set_stats_polling(ctrl, open);
-                }
-            }
+    let refresh_info = ENGINE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let state = guard.as_mut()?;
+        if state.instance_id != instance_id {
+            return None;
         }
+        if let Some(rep) = state.reporter.as_mut() {
+            rep.set_stats_polling(ctrl, open);
+        }
+        if !open {
+            return None;
+        }
+        let video = state.dom.as_ref()?.video.clone();
+        let offset = state
+            .session
+            .as_ref()
+            .map_or(0, |s| s.transcoding_offset_ticks);
+        let pos = session::media_timeline_secs(video.current_time(), offset);
+        Some((video, pos, offset))
     });
+    if let Some((video, pos, offset)) = refresh_info {
+        update_buffer_and_quality(ctrl, &video, pos, offset);
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -3289,7 +4153,7 @@ pub(super) fn retry(ctrl: PlayerController) {
         } else {
             StartAt::Seconds(pos)
         };
-        start(ctrl, at);
+        start_inner(ctrl, at, PlaybackStartReason::Reconnect, true);
     } else if let Some(id) = ctrl.requested_item_id.try_get_untracked().flatten() {
         open(
             ctrl,
@@ -3325,6 +4189,7 @@ pub(super) fn close(ctrl: PlayerController) {
         state.live_refresh_timer = None;
         state.detach_stream(state.mode == BackendMode::Real, false);
         if let Some(dom) = state.dom.as_ref() {
+            exit_presentation_modes(dom);
             bridge::clear_element_controller_api(&dom.root);
         }
         state.dom_bindings = None;
@@ -3335,6 +4200,9 @@ pub(super) fn close(ctrl: PlayerController) {
     let _ = ctrl.session.try_set(None);
     let _ = ctrl.switching.try_set(false);
     let _ = ctrl.autoplay_blocked.try_set(false);
+    let _ = ctrl.fullscreen.try_set(false);
+    let _ = ctrl.pip.try_set(false);
+    let _ = ctrl.behind_live.try_set(false);
     let _ = ctrl.active_cues.try_set(Vec::new());
     let _ = ctrl.secondary_cues.try_set(Vec::new());
     let _ = ctrl.active_segment.try_set(None);
@@ -3374,17 +4242,18 @@ fn on_loaded_metadata(instance_id: u64, ctrl: PlayerController) {
             .session
             .as_ref()
             .map_or(0, |s| s.transcoding_offset_ticks);
-        let pending = state.pending_seek_secs.take();
-        if pending.is_some() {
-            state.suppress_next_seek_event = true;
-        }
-        Some((video, pending, offset))
-    });
-    if let Some((video, Some(target), offset)) = seek_action {
-        let el_target = (target - ticks_to_secs(offset)).max(0.0);
+        let pending = state.pending_seek_secs.take()?;
+        let el_target = (pending - ticks_to_secs(offset)).max(0.0);
         if (video.current_time() - el_target).abs() > 0.25 {
-            video.set_current_time(el_target);
+            state.suppress_next_seek_event = true;
+            Some((video, el_target))
+        } else {
+            state.start_position_applied = true;
+            None
         }
+    });
+    if let Some((video, el_target)) = seek_action {
+        video.set_current_time(el_target);
     }
     sync_duration(instance_id, ctrl);
     on_video_resize(instance_id, ctrl);
@@ -3392,7 +4261,7 @@ fn on_loaded_metadata(instance_id: u64, ctrl: PlayerController) {
 
 #[cfg(target_arch = "wasm32")]
 fn on_can_play(instance_id: u64, ctrl: PlayerController) {
-    let paused = ENGINE.with(|slot| {
+    let info = ENGINE.with(|slot| {
         let mut guard = slot.borrow_mut();
         let state = guard.as_mut()?;
         if state.instance_id != instance_id {
@@ -3401,10 +4270,21 @@ fn on_can_play(instance_id: u64, ctrl: PlayerController) {
         state.direct_canplay_timer = None;
         state.stall_nudge_timer = None;
         state.stall_fatal_timer = None;
-        Some(state.dom.as_ref().map(|d| d.video.paused()).unwrap_or(true))
+        let paused = state.dom.as_ref().map(|d| d.video.paused()).unwrap_or(true);
+        let want_play = state.want_play;
+        if paused && !want_play {
+            state.subtitles.stop_raf();
+        }
+        Some((paused, want_play))
     });
+    let Some((paused, want_play)) = info else {
+        return;
+    };
+    if want_play && paused {
+        return;
+    }
     let _ = ctrl.switching.try_set(false);
-    if paused == Some(true)
+    if paused
         && matches!(
             ctrl.status.try_get_untracked(),
             Some(PlayerStatus::Loading | PlayerStatus::Buffering)
@@ -3425,6 +4305,8 @@ fn on_playing(instance_id: u64, ctrl: PlayerController) {
         if state.instance_id != instance_id || state.session.is_none() {
             return false;
         }
+        state.want_play = false;
+        state.start_position_applied = true;
         state.direct_canplay_timer = None;
         state.stall_nudge_timer = None;
         state.stall_fatal_timer = None;
@@ -3434,6 +4316,7 @@ fn on_playing(instance_id: u64, ctrl: PlayerController) {
         if state.playing_since_ms.is_none() {
             state.playing_since_ms = Some(js_sys::Date::now());
         }
+        state.subtitles.start_raf_if_needed(instance_id, ctrl);
         let snap = state.current_snapshot(Some(false));
         if let Some(rep) = state.reporter.as_mut() {
             if !rep.start_sent() {
@@ -3463,6 +4346,7 @@ fn on_playing(instance_id: u64, ctrl: PlayerController) {
         return;
     }
     media_session::acquire_wake_lock();
+    sync_behind_live(instance_id, ctrl);
     let _ = ctrl.switching.try_set(false);
     let _ = ctrl.autoplay_blocked.try_set(false);
     let _ = ctrl.status.try_set(PlayerStatus::Playing);
@@ -3496,6 +4380,8 @@ fn on_pause(instance_id: u64, ctrl: PlayerController) {
         {
             return false;
         }
+        state.want_play = false;
+        state.subtitles.stop_raf();
         state.stall_nudge_timer = None;
         state.stall_fatal_timer = None;
         state.playing_since_ms = None;
@@ -3515,6 +4401,7 @@ fn on_pause(instance_id: u64, ctrl: PlayerController) {
         return;
     }
     media_session::release_wake_lock();
+    sync_behind_live(instance_id, ctrl);
     let _ = ctrl.status.try_set(PlayerStatus::Paused);
 }
 
@@ -3574,6 +4461,7 @@ fn on_seeked(instance_id: u64, ctrl: PlayerController) {
         if state.instance_id != instance_id || state.session.is_none() {
             return None;
         }
+        state.start_position_applied = true;
         let snap = state.current_snapshot(None);
         let suppressed = std::mem::take(&mut state.suppress_next_seek_event);
         if !suppressed {
@@ -3597,6 +4485,7 @@ fn on_seeked(instance_id: u64, ctrl: PlayerController) {
     });
     if let Some(pos) = pos {
         let _ = ctrl.position_secs.try_set(pos);
+        sync_behind_live(instance_id, ctrl);
         refresh_overlays_now(instance_id, ctrl);
     }
 }
@@ -3616,6 +4505,9 @@ fn on_time_update(instance_id: u64, ctrl: PlayerController) {
             .map_or(0, |s| s.transcoding_offset_ticks);
         let is_live = state.session.as_ref().is_some_and(|s| s.is_live);
         let pos = session::media_timeline_secs(video.current_time(), offset);
+        if !state.start_position_applied && pos > 0.25 {
+            state.start_position_applied = true;
+        }
         if let Some(started_ms) = state.playing_since_ms {
             if js_sys::Date::now() - started_ms >= HEALTHY_RESET_SECS * 1000.0 {
                 state.hls_media_recovery_attempts = 0;
@@ -3632,6 +4524,7 @@ fn on_time_update(instance_id: u64, ctrl: PlayerController) {
     };
     let _ = ctrl.position_secs.try_set(pos);
     update_buffer_and_quality(ctrl, &video, pos, offset);
+    sync_behind_live(instance_id, ctrl);
     refresh_overlays_now(instance_id, ctrl);
 }
 
@@ -3653,6 +4546,7 @@ fn sync_buffered(instance_id: u64, ctrl: PlayerController) {
     });
     if let Some((video, pos, offset)) = info {
         update_buffer_and_quality(ctrl, &video, pos, offset);
+        sync_behind_live(instance_id, ctrl);
     }
 }
 
@@ -3680,7 +4574,12 @@ fn update_buffer_and_quality(
             }
         }
     }
-    let _ = ctrl.buffered.try_set(ranges);
+    if ctrl.buffered.try_with_untracked(|cur| cur != &ranges) == Some(true) {
+        let _ = ctrl.buffered.try_set(ranges);
+    }
+    if ctrl.stats_open.try_get_untracked() != Some(true) {
+        return;
+    }
     let q = bridge::read_playback_quality(video);
     let dropped = q.get(0).as_f64().unwrap_or(0.0).max(0.0) as u32;
     let total = q.get(1).as_f64().unwrap_or(0.0).max(0.0) as u32;
@@ -3833,54 +4732,49 @@ fn on_webkit_fullscreen(instance_id: u64, ctrl: PlayerController, entering: bool
 
 #[cfg(target_arch = "wasm32")]
 fn refresh_overlays_now(instance_id: u64, ctrl: PlayerController) {
-    let Some((segments, next, autoplay_server)) = ctrl
-        .item
-        .try_with_untracked(|item| {
-            item.as_ref().map(|i| {
-                (
-                    i.segments.clone(),
-                    i.next.clone(),
-                    i.prefs.enable_next_episode_auto_play,
-                )
-            })
-        })
-        .flatten()
-    else {
-        return;
-    };
     let pos = ctrl.position_secs.try_get_untracked().unwrap_or(0.0);
     let dur = ctrl.duration_secs.try_get_untracked().flatten();
     let is_live = ctrl.is_live.try_get_untracked().unwrap_or(false);
-    let local_prefs = ctrl.prefs.try_get_untracked().unwrap_or_default();
 
-    let outcome = ENGINE.with(|slot| {
-        let mut guard = slot.borrow_mut();
-        let state = guard.as_mut()?;
-        if state.instance_id != instance_id {
-            return None;
-        }
-        let out = evaluate_overlays(
-            pos,
-            dur,
-            is_live,
-            &segments,
-            next.as_ref(),
-            autoplay_server,
-            &local_prefs,
-            &state.auto_skipped,
-            state.up_next_dismissed,
-        );
-        if out.auto_skip_to_secs.is_some() {
-            let ticks = secs_to_ticks(pos);
-            if let Some(seg) = segments
-                .iter()
-                .find(|s| s.start_ticks <= ticks && ticks < s.end_ticks)
-            {
-                state.auto_skipped.push(seg.start_ticks);
-            }
-        }
-        Some(out)
-    });
+    let outcome = ctrl
+        .item
+        .try_with_untracked(|item| {
+            let item = item.as_ref()?;
+            ctrl.prefs
+                .try_with_untracked(|local_prefs| {
+                    ENGINE.with(|slot| {
+                        let mut guard = slot.borrow_mut();
+                        let state = guard.as_mut()?;
+                        if state.instance_id != instance_id {
+                            return None;
+                        }
+                        let out = evaluate_overlays(
+                            pos,
+                            dur,
+                            is_live,
+                            &item.segments,
+                            item.next.as_ref(),
+                            item.prefs.enable_next_episode_auto_play,
+                            local_prefs,
+                            &state.auto_skipped,
+                            state.up_next_dismissed,
+                        );
+                        if out.auto_skip_to_secs.is_some() {
+                            let ticks = secs_to_ticks(pos);
+                            if let Some(seg) = item
+                                .segments
+                                .iter()
+                                .find(|s| s.start_ticks <= ticks && ticks < s.end_ticks)
+                            {
+                                state.auto_skipped.push(seg.start_ticks);
+                            }
+                        }
+                        Some(out)
+                    })
+                })
+                .flatten()
+        })
+        .flatten();
     let Some(outcome) = outcome else {
         return;
     };
@@ -3913,6 +4807,8 @@ fn on_video_ended(instance_id: u64, ctrl: PlayerController) {
         if state.instance_id != instance_id || state.session.is_none() {
             return None;
         }
+        state.want_play = false;
+        state.subtitles.stop_raf();
         state.clear_watchdogs();
         state.playing_since_ms = None;
         let snap = state.current_snapshot(Some(true));
@@ -3928,6 +4824,7 @@ fn on_video_ended(instance_id: u64, ctrl: PlayerController) {
         return;
     };
     media_session::release_wake_lock();
+    let _ = ctrl.behind_live.try_set(false);
     let _ = ctrl.active_cues.try_set(Vec::new());
     let _ = ctrl.secondary_cues.try_set(Vec::new());
     let _ = ctrl.active_segment.try_set(None);
@@ -4003,6 +4900,10 @@ fn on_video_error(instance_id: u64, ctrl: PlayerController) {
     let Some((op_gen, handle, url, media_err_code)) = info else {
         return;
     };
+    if media_err_code == 1 {
+        // MEDIA_ERR_ABORTED: expected during load/seek/detach; skip media probing.
+        return;
+    }
 
     spawn_local(async move {
         if !url.is_empty() {
@@ -4016,7 +4917,7 @@ fn on_video_error(instance_id: u64, ctrl: PlayerController) {
                             on_handle_expired(instance_id, op_gen, &handle);
                             return;
                         }
-                        if probe.status == 429 || probe.status == 502 || probe.status == 503 {
+                        if matches!(probe.status, 401 | 403 | 404 | 429 | 502 | 503 | 504) {
                             let mapped = map_api_error(&ApiErr {
                                 status: probe.status,
                                 code: probe.code,
@@ -4115,6 +5016,19 @@ fn on_hls_error(
             return;
         }
     }
+    if err_type == "networkError" && matches!(status_code, 401 | 403) {
+        set_fatal_error(
+            instance_id,
+            op_gen,
+            ctrl,
+            map_api_error(&ApiErr {
+                status: status_code,
+                code: api_code.to_string(),
+                message: String::new(),
+            }),
+        );
+        return;
+    }
     if !fatal {
         return;
     }
@@ -4138,13 +5052,13 @@ fn on_hls_error(
 
     match err_type {
         "networkError" => {
-            if status_code == 429 {
+            if should_short_circuit_hls_network_status(status_code) {
                 set_fatal_error(
                     instance_id,
                     op_gen,
                     ctrl,
                     map_api_error(&ApiErr {
-                        status: 429,
+                        status: status_code,
                         code: api_code.to_string(),
                         message: String::new(),
                     }),
@@ -4344,22 +5258,41 @@ pub(crate) fn on_text_cues_loaded(
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn refresh_subtitles_from_raf(instance_id: u64, op_gen: u64, ctrl: PlayerController) {
+pub(crate) fn refresh_subtitles_from_raf(
+    instance_id: u64,
+    ctrl: PlayerController,
+    should_refresh: bool,
+) -> bool {
     ENGINE.with(|slot| {
-        if let Some(state) = slot.borrow().as_ref() {
-            if state.instance_id == instance_id && state.op_gen == op_gen {
-                let offset = state
-                    .session
-                    .as_ref()
-                    .map_or(0, |s| s.transcoding_offset_ticks);
-                let pos = state.dom.as_ref().map_or_else(
-                    || ctrl.position_secs.try_get_untracked().unwrap_or(0.0),
-                    |d| session::media_timeline_secs(d.video.current_time(), offset),
-                );
-                state.subtitles.refresh_text_cues(ctrl, pos);
-            }
+        let mut guard = slot.borrow_mut();
+        let Some(state) = guard.as_mut() else {
+            return false;
+        };
+        if state.instance_id != instance_id
+            || state.session.is_none()
+            || !state.subtitles.has_text_tracks()
+        {
+            state.subtitles.stop_raf();
+            return false;
         }
-    });
+        let Some(dom) = state.dom.as_ref() else {
+            state.subtitles.stop_raf();
+            return false;
+        };
+        if dom.video.paused() || dom.video.ended() {
+            state.subtitles.stop_raf();
+            return false;
+        }
+        if should_refresh {
+            let offset = state
+                .session
+                .as_ref()
+                .map_or(0, |s| s.transcoding_offset_ticks);
+            let pos = session::media_timeline_secs(dom.video.current_time(), offset);
+            state.subtitles.refresh_text_cues(ctrl, pos);
+        }
+        true
+    })
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -4368,27 +5301,43 @@ pub(crate) fn on_jassub_ready(
     op_gen: u64,
     sub_gen: u64,
     handle: JsValue,
-    canvas: Option<HtmlCanvasElement>,
+    owner_canvas: HtmlCanvasElement,
+    new_canvas: Option<HtmlCanvasElement>,
 ) {
-    let accepted = ENGINE.with(|slot| {
-        let mut guard = slot.borrow_mut();
-        let Some(state) = guard.as_mut() else {
-            return false;
-        };
-        if state.instance_id != instance_id || state.op_gen != op_gen {
-            return false;
+    let effective_canvas = new_canvas.unwrap_or(owner_canvas);
+    let mut stale_handle = Some(handle);
+    ENGINE.with(|slot| {
+        if let Some(state) = slot.borrow_mut().as_mut() {
+            if state.instance_id == instance_id {
+                let h = stale_handle.take().expect("jassub handle present");
+                if state.op_gen == op_gen {
+                    let aspect = state.ctrl.aspect.try_get_untracked().unwrap_or_default();
+                    state.subtitles.finish_jassub_ready(
+                        sub_gen,
+                        h,
+                        effective_canvas,
+                        state.dom.as_mut(),
+                        aspect,
+                    );
+                } else {
+                    let fresh = bridge::destroy_jassub(&h);
+                    if let Some(dom) = state.dom.as_mut() {
+                        super::subtitles::replace_canvas_if_same(
+                            &mut dom.ass_canvas,
+                            &effective_canvas,
+                            fresh,
+                        );
+                    } else if let Some(c) = fresh {
+                        c.remove();
+                    }
+                }
+            }
         }
-        let aspect = state.ctrl.aspect.try_get_untracked().unwrap_or_default();
-        state.subtitles.finish_jassub_ready(
-            sub_gen,
-            handle.clone(),
-            canvas,
-            state.dom.as_mut(),
-            aspect,
-        )
     });
-    if !accepted {
-        let _ = bridge::destroy_jassub(&handle);
+    if let Some(h) = stale_handle {
+        if let Some(c) = bridge::destroy_jassub(&h) {
+            c.remove();
+        }
     }
 }
 
@@ -4397,23 +5346,49 @@ pub(crate) fn on_jassub_failed(
     instance_id: u64,
     op_gen: u64,
     sub_gen: u64,
+    owner_canvas: HtmlCanvasElement,
     replacement: Option<HtmlCanvasElement>,
     fallback_track: PlayerSubtitleTrack,
 ) {
     ENGINE.with(|slot| {
         if let Some(state) = slot.borrow_mut().as_mut() {
             if state.instance_id != instance_id {
+                if let Some(c) = replacement {
+                    c.remove();
+                }
                 return;
             }
-            if let (Some(dom), Some(c)) = (state.dom.as_mut(), replacement) {
-                dom.ass_canvas = c;
+            if let Some(dom) = state.dom.as_mut() {
+                super::subtitles::replace_canvas_if_same(
+                    &mut dom.ass_canvas,
+                    &owner_canvas,
+                    replacement,
+                );
+            } else if let Some(c) = replacement {
+                c.remove();
             }
             if state.op_gen == op_gen && state.subtitles.is_primary_gen(sub_gen) {
                 let ctrl = state.ctrl;
-                state
-                    .subtitles
-                    .activate_text_primary(instance_id, op_gen, ctrl, &fallback_track);
+                let is_ios = state.caps.as_ref().is_some_and(|c| c.is_ios);
+                if is_ios {
+                    if let Some(dom) = state.dom.as_ref() {
+                        super::subtitles::ensure_ios_text_track(&dom.video, &fallback_track);
+                    }
+                }
+                let is_playing = state
+                    .dom
+                    .as_ref()
+                    .is_some_and(|d| !d.video.paused() && !d.video.ended());
+                state.subtitles.activate_text_primary(
+                    instance_id,
+                    op_gen,
+                    ctrl,
+                    &fallback_track,
+                    is_playing,
+                );
             }
+        } else if let Some(c) = replacement {
+            c.remove();
         }
     });
 }
@@ -4424,37 +5399,61 @@ pub(crate) fn on_bitmap_ready(
     op_gen: u64,
     sub_gen: u64,
     handle: JsValue,
+    owner_canvas: HtmlCanvasElement,
     on_loaded: Closure<dyn FnMut()>,
     on_error: Closure<dyn FnMut(String)>,
 ) {
-    let attached = ENGINE.with(|slot| {
-        let mut guard = slot.borrow_mut();
-        let Some(state) = guard.as_mut() else {
-            return false;
-        };
-        if state.instance_id != instance_id || state.op_gen != op_gen {
-            return false;
+    let mut stale_handle = Some(handle);
+    let mut keep_loaded = Some(on_loaded);
+    let mut keep_error = Some(on_error);
+    ENGINE.with(|slot| {
+        if let Some(state) = slot.borrow_mut().as_mut() {
+            if state.instance_id == instance_id {
+                let h = stale_handle.take().expect("bitmap handle present");
+                if state.op_gen == op_gen {
+                    let loaded = keep_loaded.take().expect("on_loaded closure present");
+                    let error = keep_error.take().expect("on_error closure present");
+                    state.subtitles.finish_bitmap_ready(
+                        sub_gen,
+                        h,
+                        owner_canvas,
+                        loaded,
+                        error,
+                        state.dom.as_mut(),
+                    );
+                } else {
+                    let fresh = bridge::destroy_bitmap_subtitle(&h);
+                    if let Some(dom) = state.dom.as_mut() {
+                        super::subtitles::replace_canvas_if_same(
+                            &mut dom.bitmap_canvas,
+                            &owner_canvas,
+                            fresh,
+                        );
+                    } else if let Some(c) = fresh {
+                        c.remove();
+                    }
+                }
+            }
         }
-        state.subtitles.finish_bitmap_ready(
-            sub_gen,
-            handle.clone(),
-            on_loaded,
-            on_error,
-            state.dom.as_mut(),
-        );
-        true
     });
-    if !attached {
-        let _ = bridge::destroy_bitmap_subtitle(&handle);
+    if let Some(h) = stale_handle {
+        if let Some(c) = bridge::destroy_bitmap_subtitle(&h) {
+            c.remove();
+        }
     }
+    drop(keep_loaded);
+    drop(keep_error);
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn on_bitmap_failed(instance_id: u64, op_gen: u64, track_index: i32) {
+pub(crate) fn on_bitmap_failed(instance_id: u64, op_gen: u64, sub_gen: u64, track_index: i32) {
     let ctrl_opt = ENGINE.with(|slot| {
         let mut guard = slot.borrow_mut();
         let state = guard.as_mut()?;
-        if state.instance_id != instance_id || state.op_gen != op_gen {
+        if state.instance_id != instance_id
+            || state.op_gen != op_gen
+            || !state.subtitles.is_primary_gen(sub_gen)
+        {
             return None;
         }
         let ctrl = state.ctrl;
@@ -4510,6 +5509,8 @@ pub(super) fn play(_ctrl: super::controller::PlayerController) {}
 pub(super) fn pause(_ctrl: super::controller::PlayerController) {}
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn seek_to(_ctrl: super::controller::PlayerController, _secs: f64) {}
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn go_live(_ctrl: super::controller::PlayerController) {}
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn frame_step(_ctrl: super::controller::PlayerController, _forward: bool) {}
 #[cfg(not(target_arch = "wasm32"))]
@@ -4856,5 +5857,166 @@ mod tests {
         let up = ending.up_next.unwrap();
         assert_eq!(up.reason, UpNextReason::Outro);
         assert_eq!(up.countdown_secs, Some(15));
+    }
+
+    #[test]
+    fn snapshot_position_prefers_pending_seek_and_unapplied_session_start() {
+        // Pending seek overrides video.currentTime == 0.
+        assert_eq!(
+            effective_snapshot_position(
+                Some(2700.0),
+                false,
+                false,
+                2700 * TICKS_PER_SECOND,
+                Some(0.0),
+                0,
+                0.0
+            ),
+            2700.0
+        );
+        // Before start position is applied, session.start_position_ticks is preserved.
+        assert_eq!(
+            effective_snapshot_position(
+                None,
+                false,
+                false,
+                2700 * TICKS_PER_SECOND,
+                Some(0.0),
+                0,
+                0.0
+            ),
+            2700.0
+        );
+        // Once start position is applied, video.currentTime + offset is used.
+        assert_eq!(
+            effective_snapshot_position(
+                None,
+                true,
+                false,
+                2700 * TICKS_PER_SECOND,
+                Some(42.5),
+                10 * TICKS_PER_SECOND,
+                0.0
+            ),
+            52.5
+        );
+        // Live sessions never synthesize start_position_ticks.
+        assert_eq!(
+            effective_snapshot_position(
+                None,
+                false,
+                true,
+                2700 * TICKS_PER_SECOND,
+                Some(12.0),
+                0,
+                0.0
+            ),
+            12.0
+        );
+    }
+
+    #[test]
+    fn native_audio_matching_requires_unambiguous_multi_track_alignment() {
+        let tracks = vec![
+            PlayerAudioTrack {
+                index: 1,
+                display_title: "English - AAC - Stereo".into(),
+                language: Some("eng".into()),
+                title: Some("Main".into()),
+                ..PlayerAudioTrack::default()
+            },
+            PlayerAudioTrack {
+                index: 2,
+                display_title: "Japanese - AAC - Stereo".into(),
+                language: Some("jpn".into()),
+                title: Some("Original".into()),
+                ..PlayerAudioTrack::default()
+            },
+        ];
+        // Exact match with BCP-47 2-letter codes and matching labels.
+        let matching = vec![
+            NativeAudioTrackInfo {
+                language: "en-US".into(),
+                label: "Main".into(),
+            },
+            NativeAudioTrackInfo {
+                language: "ja".into(),
+                label: "Original".into(),
+            },
+        ];
+        assert_eq!(match_native_audio_track(&matching, &tracks, 2), Some(1));
+
+        // Omitted unsupported track (different length) rejects in-place switching.
+        assert_eq!(match_native_audio_track(&matching[..1], &tracks, 1), None);
+
+        // Single-track lists never switch in place.
+        assert_eq!(
+            match_native_audio_track(&matching[..1], &tracks[..1], 1),
+            None
+        );
+
+        // Swapped languages reject in-place switching.
+        let swapped_lang = vec![matching[1].clone(), matching[0].clone()];
+        assert_eq!(match_native_audio_track(&swapped_lang, &tracks, 1), None);
+
+        // Swapped labels within the same language reject in-place switching.
+        let same_lang_tracks = vec![
+            PlayerAudioTrack {
+                index: 1,
+                display_title: "English - Main".into(),
+                language: Some("eng".into()),
+                title: Some("Main".into()),
+                ..PlayerAudioTrack::default()
+            },
+            PlayerAudioTrack {
+                index: 2,
+                display_title: "English - Commentary".into(),
+                language: Some("eng".into()),
+                title: Some("Commentary".into()),
+                ..PlayerAudioTrack::default()
+            },
+        ];
+        let swapped_labels = vec![
+            NativeAudioTrackInfo {
+                language: "en".into(),
+                label: "Commentary".into(),
+            },
+            NativeAudioTrackInfo {
+                language: "en".into(),
+                label: "Main".into(),
+            },
+        ];
+        assert_eq!(
+            match_native_audio_track(&swapped_labels, &same_lang_tracks, 2),
+            None
+        );
+    }
+
+    #[test]
+    fn finite_i32_and_hls_status_and_live_edge_helpers() {
+        assert_eq!(parse_finite_i32(3.0), Some(3));
+        assert_eq!(parse_finite_i32(-1.0), Some(-1));
+        assert_eq!(parse_finite_i32(f64::NAN), None);
+        assert_eq!(parse_finite_i32(f64::INFINITY), None);
+        assert_eq!(parse_finite_i32(1.5), None);
+
+        assert!(should_short_circuit_hls_network_status(401));
+        assert!(should_short_circuit_hls_network_status(403));
+        assert!(should_short_circuit_hls_network_status(404));
+        assert!(should_short_circuit_hls_network_status(429));
+        assert!(should_short_circuit_hls_network_status(504));
+        assert!(!should_short_circuit_hls_network_status(502));
+        assert!(!should_short_circuit_hls_network_status(503));
+        assert!(!should_short_circuit_hls_network_status(0));
+
+        assert!(!compute_behind_live(false, true, 0.0, Some(100.0)));
+        assert!(compute_behind_live(true, true, 100.0, Some(100.0)));
+        assert!(!compute_behind_live(true, false, 95.0, Some(100.0)));
+        assert!(compute_behind_live(true, false, 89.0, Some(100.0)));
+
+        assert_eq!(compute_go_live_target(Some(92.0), Some(100.0)), Some(92.0));
+        assert_eq!(compute_go_live_target(None, Some(100.0)), Some(97.0));
+        assert_eq!(compute_go_live_target(None, Some(1.0)), Some(0.0));
+        assert_eq!(compute_go_live_target(None, None), None);
     }
 }

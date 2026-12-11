@@ -17,16 +17,16 @@ directory and is never required to build or run McHub.
 - **License:** MIT (`jassub-2.5.38/LICENSE`). The prebuilt Emscripten WebAssembly binaries (`wasm/jassub-worker.wasm` and `wasm/jassub-worker-modern.wasm`) statically link native subtitle libraries including:
   - **libass** (ISC; historically associated with LGPL notices in wrappers) — https://github.com/libass/libass
   - **GNU FriBidi** (LGPL-2.1+; see `jassub-2.5.38/LICENSE-LGPL-2.1.txt`) — https://github.com/fribidi/fribidi
-  - **FreeType** (FreeType License / GPL-2.0 dual-licensed; see `jassub-2.5.38/LICENSE-FTL.txt` and `jassub-2.5.38/LICENSE-GPL-2.0.txt`) — https://freetype.org/
+  - **FreeType** (dual-licensed under the FreeType License (FTL) or GPL-2.0; McHub elects and redistributes FreeType under the FreeType License — see `jassub-2.5.38/LICENSE-FTL.txt`) — https://freetype.org/
   - **HarfBuzz** (Old MIT) — https://github.com/harfbuzz/harfbuzz
   - **Brotli** (MIT) — https://github.com/google/brotli
-  - **Liberation Sans** (`default.woff2`, SIL OFL-1.1) — https://github.com/liberationfonts/liberation-fonts
+  - **Liberation Sans** (`default.woff2`, SIL OFL-1.1; see `jassub-2.5.38/LICENSE-OFL-1.1.txt`) — https://github.com/liberationfonts/liberation-fonts
 - **Corresponding source for jassub and WASM build scripts:** https://github.com/ThaUnknown/jassub/tree/v2.5.38
 - **Tarball:** https://registry.npmjs.org/jassub/-/jassub-2.5.38.tgz
 - **Integrity:** `sha512-JlWOEobmIPLlAquiD3kEdzkyNVh8HH9nFnMhBKHmh7ORPLuqBW9VPFpUDub0rwI7KvHXHF01t7EOWo96YfWsvg==`
-- **Bundled JS dependencies:**
-  - `abslink` 1.3.1 (Apache-2.0)
-  - `throughput` 1.0.2 (MIT)
+- **Bundled JS dependencies** (see `jassub-2.5.38/NOTICE.txt`):
+  - `abslink` 1.3.1 (Apache-2.0; see `jassub-2.5.38/LICENSE-Apache-2.0.txt`) — https://github.com/ThaUnknown/abslink
+  - `throughput` 1.0.2 (MIT; see `jassub-2.5.38/NOTICE.txt`) — https://github.com/ThaUnknown/throughput
 - **Bundling substitutions:**
   - `rvfc-polyfill` (GPL-3.0) is replaced at bundle time with McHub's MIT-licensed `requestVideoFrameCallback` fallback shim (`scripts/player-vendor/rvfc-shim.js`).
   - `lfa-ponyfill` is replaced at bundle time with a no-op stub (`scripts/player-vendor/lfa-stub.js`) because McHub enforces `connect-src 'self'` and passes `queryFonts: false`.
@@ -52,9 +52,11 @@ directory and is never required to build or run McHub.
 | `jassub-2.5.38/jassub-worker.js` | 39947 | `38b4c08f135cc3cf8d193cf542de1b5bf124b449c5d6f2510fa0bc9601e24cfb` |
 | `jassub-2.5.38/jassub.mjs` | 13161 | `3c5308ecaffa803c24046ff84dee1ab12c2bf5e86d04db5087f08924e8ead90b` |
 | `jassub-2.5.38/LICENSE` | 1167 | `f300758600ecf59b736407f80f6dc8338a9879a062c6bcb16cc739d14814ec75` |
+| `jassub-2.5.38/LICENSE-Apache-2.0.txt` | 11358 | `cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30` |
 | `jassub-2.5.38/LICENSE-FTL.txt` | 6599 | `c6ddf5b4ef8c8a9eab01a08cb638b876c63d01f632211568e4446460dab77f73` |
-| `jassub-2.5.38/LICENSE-GPL-2.0.txt` | 17984 | `edaef632cbb643e4e7a221717a6c441a4c1a7c918e6e4d56debc3d8739b233f6` |
 | `jassub-2.5.38/LICENSE-LGPL-2.1.txt` | 26419 | `20e50fe7aae3e56378ebf0417d9de904f55a0e61e4df315333e632a4d3555d95` |
+| `jassub-2.5.38/LICENSE-OFL-1.1.txt` | 4414 | `93fed46019c38bbe566b479d22148e2e8a1e85ada614accb0211c37b2c61c19b` |
+| `jassub-2.5.38/NOTICE.txt` | 1783 | `ee49fa43b62362d8965c1420198b6f5dede9f515c14b9e66bb57d9fb7be6cb7f` |
 | `jassub-2.5.38/wasm/jassub-worker-modern.js` | 83104 | `c05b26b0e4f5e8fe064a9edf84a30e3643ac7c55b878be8d1c95406e86b7dbbf` |
 | `jassub-2.5.38/wasm/jassub-worker-modern.wasm` | 2198354 | `8707827c9063ba67742a3d85e6b6062e55aee9ac01395831b5c94d1b12d0f612` |
 | `jassub-2.5.38/wasm/jassub-worker.js` | 80383 | `904e6879dabb76e7a998776247d0d56cca67552e370c8b228d93a01d85f11681` |

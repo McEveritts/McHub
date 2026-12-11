@@ -159,8 +159,48 @@ fn parse_payload(payload: TrackEventsPayload) -> Result<Vec<SubtitleCue>, serde_
     Ok(cues)
 }
 
+/// Sorted cues paired with prefix-maximum `end_secs` so range queries run in `O(log N + k)`
+/// even when long signs/songs overlap shorter dialogue cues.
+pub(crate) struct IndexedCues {
+    cues: Vec<SubtitleCue>,
+    prefix_max_end: Vec<f64>,
+}
+
+impl IndexedCues {
+    pub(crate) fn from_sorted(cues: Vec<SubtitleCue>) -> Self {
+        let mut prefix_max_end = Vec::with_capacity(cues.len());
+        let mut max_end = f64::NEG_INFINITY;
+        for cue in &cues {
+            if cue.end_secs > max_end {
+                max_end = cue.end_secs;
+            }
+            prefix_max_end.push(max_end);
+        }
+        Self {
+            cues,
+            prefix_max_end,
+        }
+    }
+
+    pub(crate) fn active_at(&self, media_pos_secs: f64, offset_secs: f64) -> Vec<SubtitleCue> {
+        if !media_pos_secs.is_finite() || !offset_secs.is_finite() {
+            return Vec::new();
+        }
+        let query = media_pos_secs - offset_secs;
+        let upper = self.cues.partition_point(|cue| cue.start_secs <= query);
+        let lower = self.prefix_max_end[..upper].partition_point(|&max_end| max_end <= query);
+        self.cues[lower..upper]
+            .iter()
+            .filter(|cue| query < cue.end_secs)
+            .cloned()
+            .collect()
+    }
+}
+
 /// Select every cue active at `media_pos_secs - offset_secs` (§7.6).
 /// Positive `offset_secs` displays subtitles later in playback.
+/// Expects `cues` to be sorted by `start_secs`.
+#[cfg(test)]
 pub(crate) fn active_cues_at(
     cues: &[SubtitleCue],
     media_pos_secs: f64,
@@ -170,8 +210,10 @@ pub(crate) fn active_cues_at(
         return Vec::new();
     }
     let query = media_pos_secs - offset_secs;
-    cues.iter()
-        .filter(|cue| cue.start_secs <= query && query < cue.end_secs)
+    let upper = cues.partition_point(|cue| cue.start_secs <= query);
+    cues[..upper]
+        .iter()
+        .filter(|cue| query < cue.end_secs)
         .cloned()
         .collect()
 }
@@ -229,12 +271,45 @@ pub(crate) fn compute_content_box(
 }
 
 #[cfg(target_arch = "wasm32")]
+pub(crate) fn replace_canvas_if_same(
+    slot: &mut HtmlCanvasElement,
+    expected: &HtmlCanvasElement,
+    fresh: Option<HtmlCanvasElement>,
+) {
+    if slot.is_same_node(Some(expected.as_ref())) {
+        if let Some(c) = fresh {
+            *slot = c;
+        }
+    } else if let Some(c) = fresh {
+        c.remove();
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn ensure_ios_text_track(video: &HtmlVideoElement, track: &PlayerSubtitleTrack) {
+    if let Some(vtt_url) = track.vtt_url.as_deref() {
+        let showing = bridge::is_webkit_displaying_fullscreen(video);
+        bridge::set_ios_text_track(
+            video,
+            vtt_url,
+            &track.display_title,
+            track.language.as_deref().unwrap_or(""),
+            showing,
+        );
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
 enum ActivePrimary {
     None,
     Text(i32),
-    Ass(JsValue),
+    Ass {
+        handle: JsValue,
+        canvas: HtmlCanvasElement,
+    },
     Bitmap {
         handle: JsValue,
+        canvas: HtmlCanvasElement,
         _on_loaded: Closure<dyn FnMut()>,
         _on_error: Closure<dyn FnMut(String)>,
     },
@@ -263,7 +338,7 @@ impl Drop for RafLoop {
 
 #[cfg(target_arch = "wasm32")]
 pub(crate) struct SubtitleManager {
-    cache: HashMap<(String, i32), Vec<SubtitleCue>>,
+    cache: HashMap<i32, IndexedCues>,
     handle: String,
     primary_gen: u64,
     secondary_gen: u64,
@@ -301,22 +376,38 @@ impl SubtitleManager {
         self.primary_gen
     }
 
+    pub(crate) fn has_text_tracks(&self) -> bool {
+        matches!(self.primary, ActivePrimary::Text(_)) || self.secondary.is_some()
+    }
+
+    pub(crate) fn stop_raf(&mut self) {
+        self.raf = None;
+    }
+
+    pub(crate) fn start_raf_if_needed(&mut self, instance_id: u64, ctrl: PlayerController) {
+        if self.has_text_tracks() {
+            self.ensure_raf(instance_id, ctrl);
+        }
+    }
+
     pub(crate) fn clear_primary(&mut self, ctrl: PlayerController, dom: Option<&mut PlayerDom>) {
         self.primary_gen = self.primary_gen.wrapping_add(1);
         let prev = std::mem::replace(&mut self.primary, ActivePrimary::None);
         match prev {
-            ActivePrimary::Ass(handle) => {
-                if let Some(fresh) = bridge::destroy_jassub(&handle) {
-                    if let Some(dom) = dom {
-                        dom.ass_canvas = fresh;
-                    }
+            ActivePrimary::Ass { handle, canvas } => {
+                let fresh = bridge::destroy_jassub(&handle);
+                if let Some(dom) = dom {
+                    replace_canvas_if_same(&mut dom.ass_canvas, &canvas, fresh);
+                } else if let Some(c) = fresh {
+                    c.remove();
                 }
             }
-            ActivePrimary::Bitmap { handle, .. } => {
-                if let Some(fresh) = bridge::destroy_bitmap_subtitle(&handle) {
-                    if let Some(dom) = dom {
-                        dom.bitmap_canvas = fresh;
-                    }
+            ActivePrimary::Bitmap { handle, canvas, .. } => {
+                let fresh = bridge::destroy_bitmap_subtitle(&handle);
+                if let Some(dom) = dom {
+                    replace_canvas_if_same(&mut dom.bitmap_canvas, &canvas, fresh);
+                } else if let Some(c) = fresh {
+                    c.remove();
                 }
             }
             ActivePrimary::None | ActivePrimary::Text(_) => {}
@@ -356,6 +447,7 @@ impl SubtitleManager {
         fonts: &[String],
         is_ios: bool,
         offset_secs: f64,
+        is_playing: bool,
     ) {
         bridge::clear_ios_text_tracks(&dom.video);
         self.clear_primary(ctrl, Some(dom));
@@ -364,34 +456,35 @@ impl SubtitleManager {
             return;
         };
 
-        if is_ios && matches!(track.renderer, SubtitleRenderer::Text) {
-            if let Some(vtt_url) = track.vtt_url.as_deref() {
-                let showing = bridge::is_webkit_displaying_fullscreen(&dom.video);
-                bridge::set_ios_text_track(
-                    &dom.video,
-                    vtt_url,
-                    &track.display_title,
-                    track.language.as_deref().unwrap_or(""),
-                    showing,
-                );
-            }
+        if is_ios
+            && matches!(
+                track.renderer,
+                SubtitleRenderer::Text | SubtitleRenderer::Ass
+            )
+        {
+            ensure_ios_text_track(&dom.video, track);
         }
 
         match track.renderer {
             SubtitleRenderer::Text => {
-                self.activate_text_primary(instance_id, op_gen, ctrl, track);
+                self.activate_text_primary(instance_id, op_gen, ctrl, track, is_playing);
             }
             SubtitleRenderer::Ass => {
                 let Some(source_url) = track.source_url.clone() else {
-                    self.activate_text_primary(instance_id, op_gen, ctrl, track);
+                    self.activate_text_primary(instance_id, op_gen, ctrl, track, is_playing);
                     return;
                 };
                 let sub_gen = self.next_primary_gen();
                 let video = dom.video.clone();
-                let canvas = dom.ass_canvas.clone();
+                let canvas = bridge::replace_canvas(&dom.ass_canvas)
+                    .unwrap_or_else(|| dom.ass_canvas.clone());
+                dom.ass_canvas = canvas.clone();
                 let fonts_json = serde_json::to_string(fonts).unwrap_or_else(|_| "[]".to_string());
                 let fallback_track = track.clone();
                 wasm_bindgen_futures::spawn_local(async move {
+                    let is_current = Closure::<dyn FnMut() -> bool>::new(move || {
+                        super::engine::is_primary_sub_gen_current(instance_id, op_gen, sub_gen)
+                    });
                     // Positive subtitle_offset_secs delays subtitles; jassub adds timeOffset to
                     // mediaTime, so pass the negated offset.
                     let res = wasm_bindgen_futures::JsFuture::from(bridge::create_jassub(
@@ -400,19 +493,23 @@ impl SubtitleManager {
                         &source_url,
                         &fonts_json,
                         -offset_secs,
+                        is_current.as_ref().unchecked_ref(),
                     ))
                     .await;
+                    drop(is_current);
                     match res {
-                        Ok(handle) => {
+                        Ok(handle) if !handle.is_null() && !handle.is_undefined() => {
                             let new_canvas = bridge::jassub_canvas(&handle);
                             super::engine::on_jassub_ready(
                                 instance_id,
                                 op_gen,
                                 sub_gen,
                                 handle,
+                                canvas,
                                 new_canvas,
                             );
                         }
+                        Ok(_) => {}
                         Err(err) => {
                             let replacement = bridge::extract_replacement_canvas(&err);
                             web_sys::console::warn_2(
@@ -423,6 +520,7 @@ impl SubtitleManager {
                                 instance_id,
                                 op_gen,
                                 sub_gen,
+                                canvas,
                                 replacement,
                                 fallback_track,
                             );
@@ -431,22 +529,29 @@ impl SubtitleManager {
                 });
             }
             SubtitleRenderer::Bitmap => {
+                let sub_gen = self.next_primary_gen();
+                let track_index = track.index;
                 let Some(source_url) = track.source_url.clone() else {
-                    super::engine::on_bitmap_failed(instance_id, op_gen, track.index);
+                    wasm_bindgen_futures::spawn_local(async move {
+                        super::engine::on_bitmap_failed(instance_id, op_gen, sub_gen, track_index);
+                    });
                     return;
                 };
-                let sub_gen = self.next_primary_gen();
                 let format = bitmap_format_for_codec(track.codec.as_deref());
                 let video = dom.video.clone();
-                let canvas = dom.bitmap_canvas.clone();
-                let track_index = track.index;
+                let canvas = bridge::replace_canvas(&dom.bitmap_canvas)
+                    .unwrap_or_else(|| dom.bitmap_canvas.clone());
+                dom.bitmap_canvas = canvas.clone();
                 wasm_bindgen_futures::spawn_local(async move {
+                    let is_current = Closure::<dyn FnMut() -> bool>::new(move || {
+                        super::engine::is_primary_sub_gen_current(instance_id, op_gen, sub_gen)
+                    });
                     let on_loaded = Closure::<dyn FnMut()>::new(|| {});
                     let on_error = Closure::<dyn FnMut(String)>::new(move |msg: String| {
                         web_sys::console::warn_1(&JsValue::from_str(&format!(
                             "[mchub-player] libbitsub error on track {track_index}, falling back to burn-in: {msg}"
                         )));
-                        super::engine::on_bitmap_failed(instance_id, op_gen, track_index);
+                        super::engine::on_bitmap_failed(instance_id, op_gen, sub_gen, track_index);
                     });
                     let res = wasm_bindgen_futures::JsFuture::from(bridge::create_bitmap_subtitle(
                         format,
@@ -454,21 +559,25 @@ impl SubtitleManager {
                         &canvas,
                         &source_url,
                         -offset_secs,
+                        is_current.as_ref().unchecked_ref(),
                         on_loaded.as_ref().unchecked_ref(),
                         on_error.as_ref().unchecked_ref(),
                     ))
                     .await;
+                    drop(is_current);
                     match res {
-                        Ok(handle) => {
+                        Ok(handle) if !handle.is_null() && !handle.is_undefined() => {
                             super::engine::on_bitmap_ready(
                                 instance_id,
                                 op_gen,
                                 sub_gen,
                                 handle,
+                                canvas,
                                 on_loaded,
                                 on_error,
                             );
                         }
+                        Ok(_) => {}
                         Err(err) => {
                             web_sys::console::warn_2(
                                 &JsValue::from_str(
@@ -476,7 +585,12 @@ impl SubtitleManager {
                                 ),
                                 &err,
                             );
-                            super::engine::on_bitmap_failed(instance_id, op_gen, track_index);
+                            super::engine::on_bitmap_failed(
+                                instance_id,
+                                op_gen,
+                                sub_gen,
+                                track_index,
+                            );
                         }
                     }
                 });
@@ -491,16 +605,18 @@ impl SubtitleManager {
         op_gen: u64,
         ctrl: PlayerController,
         track: &PlayerSubtitleTrack,
+        is_playing: bool,
     ) {
         let Some(url) = track.events_url.clone() else {
             return;
         };
         let sub_gen = self.next_primary_gen();
         self.primary = ActivePrimary::Text(track.index);
-        self.ensure_raf(instance_id, op_gen, ctrl);
+        if is_playing {
+            self.ensure_raf(instance_id, ctrl);
+        }
 
-        let key = (self.handle.clone(), track.index);
-        if self.cache.contains_key(&key) {
+        if self.cache.contains_key(&track.index) {
             self.refresh_text_cues(ctrl, ctrl.position_secs.try_get_untracked().unwrap_or(0.0));
             return;
         }
@@ -540,6 +656,7 @@ impl SubtitleManager {
         op_gen: u64,
         ctrl: PlayerController,
         track: Option<&PlayerSubtitleTrack>,
+        is_playing: bool,
     ) {
         self.clear_secondary(ctrl);
         let Some(track) = track else {
@@ -554,10 +671,11 @@ impl SubtitleManager {
         self.secondary_gen = self.secondary_gen.wrapping_add(1);
         let sub_gen = self.secondary_gen;
         self.secondary = Some(track.index);
-        self.ensure_raf(instance_id, op_gen, ctrl);
+        if is_playing {
+            self.ensure_raf(instance_id, ctrl);
+        }
 
-        let key = (self.handle.clone(), track.index);
-        if self.cache.contains_key(&key) {
+        if self.cache.contains_key(&track.index) {
             self.refresh_text_cues(ctrl, ctrl.position_secs.try_get_untracked().unwrap_or(0.0));
             return;
         }
@@ -600,7 +718,7 @@ impl SubtitleManager {
         if self.handle != handle {
             return;
         }
-        self.cache.insert((handle, index), cues);
+        self.cache.insert(index, IndexedCues::from_sorted(cues));
         let matches_gen = if is_primary {
             self.primary_gen == sub_gen
         } else {
@@ -615,25 +733,27 @@ impl SubtitleManager {
         &mut self,
         sub_gen: u64,
         handle: JsValue,
-        canvas: Option<HtmlCanvasElement>,
+        owner_canvas: HtmlCanvasElement,
         dom: Option<&mut PlayerDom>,
         aspect: AspectMode,
-    ) -> bool {
+    ) {
         if self.primary_gen != sub_gen {
             let fresh = bridge::destroy_jassub(&handle);
-            if let (Some(dom), Some(c)) = (dom, fresh) {
-                dom.ass_canvas = c;
+            if let Some(dom) = dom {
+                replace_canvas_if_same(&mut dom.ass_canvas, &owner_canvas, fresh);
+            } else if let Some(c) = fresh {
+                c.remove();
             }
-            return false;
+            return;
         }
         if let Some(dom) = dom {
-            if let Some(c) = canvas {
-                dom.ass_canvas = c;
-            }
+            dom.ass_canvas = owner_canvas.clone();
             apply_canvas_box(&dom.video, &dom.ass_canvas, aspect, Some((&handle, true)));
         }
-        self.primary = ActivePrimary::Ass(handle);
-        true
+        self.primary = ActivePrimary::Ass {
+            handle,
+            canvas: owner_canvas,
+        };
     }
 
     pub(crate) fn is_primary_gen(&self, sub_gen: u64) -> bool {
@@ -644,19 +764,23 @@ impl SubtitleManager {
         &mut self,
         sub_gen: u64,
         handle: JsValue,
+        owner_canvas: HtmlCanvasElement,
         on_loaded: Closure<dyn FnMut()>,
         on_error: Closure<dyn FnMut(String)>,
         dom: Option<&mut PlayerDom>,
     ) {
         if self.primary_gen != sub_gen {
             let fresh = bridge::destroy_bitmap_subtitle(&handle);
-            if let (Some(dom), Some(c)) = (dom, fresh) {
-                dom.bitmap_canvas = c;
+            if let Some(dom) = dom {
+                replace_canvas_if_same(&mut dom.bitmap_canvas, &owner_canvas, fresh);
+            } else if let Some(c) = fresh {
+                c.remove();
             }
             return;
         }
         self.primary = ActivePrimary::Bitmap {
             handle,
+            canvas: owner_canvas,
             _on_loaded: on_loaded,
             _on_error: on_error,
         };
@@ -664,7 +788,9 @@ impl SubtitleManager {
 
     pub(crate) fn set_offset(&self, ctrl: PlayerController, pos_secs: f64, offset_secs: f64) {
         match &self.primary {
-            ActivePrimary::Ass(handle) => bridge::set_jassub_time_offset(handle, -offset_secs),
+            ActivePrimary::Ass { handle, .. } => {
+                bridge::set_jassub_time_offset(handle, -offset_secs);
+            }
             ActivePrimary::Bitmap { handle, .. } => {
                 bridge::set_bitmap_time_offset(handle, -offset_secs);
             }
@@ -674,13 +800,8 @@ impl SubtitleManager {
     }
 
     pub(crate) fn resize(&self, dom: &PlayerDom, aspect: AspectMode, force_repaint: bool) {
-        if let ActivePrimary::Ass(handle) = &self.primary {
-            apply_canvas_box(
-                &dom.video,
-                &dom.ass_canvas,
-                aspect,
-                Some((handle, force_repaint)),
-            );
+        if let ActivePrimary::Ass { handle, canvas } = &self.primary {
+            apply_canvas_box(&dom.video, canvas, aspect, Some((handle, force_repaint)));
         }
     }
 
@@ -689,8 +810,8 @@ impl SubtitleManager {
         let next_primary = match self.primary {
             ActivePrimary::Text(idx) => self
                 .cache
-                .get(&(self.handle.clone(), idx))
-                .map(|cues| active_cues_at(cues, pos_secs, offset))
+                .get(&idx)
+                .map(|cues| cues.active_at(pos_secs, offset))
                 .unwrap_or_default(),
             _ => Vec::new(),
         };
@@ -705,8 +826,8 @@ impl SubtitleManager {
         let next_secondary = match self.secondary {
             Some(idx) => self
                 .cache
-                .get(&(self.handle.clone(), idx))
-                .map(|cues| active_cues_at(cues, pos_secs, offset))
+                .get(&idx)
+                .map(|cues| cues.active_at(pos_secs, offset))
                 .unwrap_or_default(),
             None => Vec::new(),
         };
@@ -719,7 +840,7 @@ impl SubtitleManager {
         }
     }
 
-    fn ensure_raf(&mut self, instance_id: u64, op_gen: u64, ctrl: PlayerController) {
+    fn ensure_raf(&mut self, instance_id: u64, ctrl: PlayerController) {
         if self.raf.is_some() {
             return;
         }
@@ -734,9 +855,6 @@ impl SubtitleManager {
         let cb_slot_inner = Rc::clone(&cb_slot);
         let closure = Closure::<dyn FnMut(f64)>::new(move |ts: f64| {
             *raf_id_inner.borrow_mut() = None;
-            if !super::engine::is_generation_current(instance_id, op_gen) {
-                return;
-            }
             let should_refresh = {
                 let mut last = last_tick.borrow_mut();
                 if *last == 0.0 || ts - *last >= CUE_RAF_INTERVAL_MS {
@@ -746,8 +864,8 @@ impl SubtitleManager {
                     false
                 }
             };
-            if should_refresh {
-                super::engine::refresh_subtitles_from_raf(instance_id, op_gen, ctrl);
+            if !super::engine::refresh_subtitles_from_raf(instance_id, ctrl, should_refresh) {
+                return;
             }
             if let Some(win) = web_sys::window() {
                 if let Some(cb) = cb_slot_inner.borrow().as_ref() {
@@ -851,6 +969,48 @@ mod tests {
         assert_eq!(active_cues_at(&cues, 3.5, 2.0)[0].id, "a");
         // -0.5s offset advances the 1..3s cue so it appears at 0.5..2.5s.
         assert_eq!(active_cues_at(&cues, 0.6, -0.5)[0].id, "a");
+
+        // Indexed lookup handles long overlapping cues alongside shorter ones.
+        let overlap = IndexedCues::from_sorted(vec![
+            SubtitleCue {
+                id: "sign".into(),
+                text: "Title card".into(),
+                start_secs: 1.0,
+                end_secs: 20.0,
+            },
+            SubtitleCue {
+                id: "d1".into(),
+                text: "First".into(),
+                start_secs: 2.0,
+                end_secs: 4.0,
+            },
+            SubtitleCue {
+                id: "d2".into(),
+                text: "Second".into(),
+                start_secs: 8.0,
+                end_secs: 10.0,
+            },
+            SubtitleCue {
+                id: "later".into(),
+                text: "Later".into(),
+                start_secs: 25.0,
+                end_secs: 27.0,
+            },
+        ]);
+        let at_9: Vec<String> = overlap
+            .active_at(9.0, 0.0)
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(at_9, vec!["sign", "d2"]);
+        let at_15: Vec<String> = overlap
+            .active_at(15.0, 0.0)
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(at_15, vec!["sign"]);
+        assert!(overlap.active_at(21.0, 0.0).is_empty());
+        assert_eq!(overlap.active_at(25.0, 0.0)[0].id, "later");
     }
 
     #[test]

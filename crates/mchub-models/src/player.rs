@@ -138,6 +138,14 @@ pub enum ClientBrowserFamily {
     Other,
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct CodecHdrSupport {
+    pub hdr10: bool,
+    pub hdr10_plus: bool,
+    pub hlg: bool,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct VideoCodecSupport {
@@ -158,13 +166,65 @@ pub struct VideoCodecSupport {
     pub vp9_profile2: bool,
     pub mpeg2: bool,
     pub vc1: bool,
+    /// Legacy aggregate HDR flags kept for backwards-compatible deserialization.
+    /// Prefer per-codec [`Self::hevc_hdr`], [`Self::av1_hdr`], and [`Self::vp9_hdr`].
     pub hdr10: bool,
     pub hdr10_plus: bool,
     pub hlg: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hevc_hdr: Option<CodecHdrSupport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub av1_hdr: Option<CodecHdrSupport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vp9_hdr: Option<CodecHdrSupport>,
     /// Dolby Vision HEVC profiles the client can decode natively (e.g. `[5, 8]`).
     pub dolby_vision_hevc_profiles: Vec<u8>,
     pub dolby_vision_av1: bool,
     pub anamorphic: bool,
+}
+
+impl VideoCodecSupport {
+    fn has_per_codec_hdr(&self) -> bool {
+        self.hevc_hdr.is_some() || self.av1_hdr.is_some() || self.vp9_hdr.is_some()
+    }
+
+    fn legacy_hdr(&self) -> CodecHdrSupport {
+        CodecHdrSupport {
+            hdr10: self.hdr10,
+            hdr10_plus: self.hdr10_plus,
+            hlg: self.hlg,
+        }
+    }
+
+    pub fn effective_hevc_hdr(&self) -> CodecHdrSupport {
+        if let Some(hdr) = self.hevc_hdr {
+            hdr
+        } else if self.has_per_codec_hdr() {
+            CodecHdrSupport::default()
+        } else {
+            self.legacy_hdr()
+        }
+    }
+
+    pub fn effective_av1_hdr(&self) -> CodecHdrSupport {
+        if let Some(hdr) = self.av1_hdr {
+            hdr
+        } else if self.has_per_codec_hdr() {
+            CodecHdrSupport::default()
+        } else {
+            self.legacy_hdr()
+        }
+    }
+
+    pub fn effective_vp9_hdr(&self) -> CodecHdrSupport {
+        if let Some(hdr) = self.vp9_hdr {
+            hdr
+        } else if self.has_per_codec_hdr() {
+            CodecHdrSupport::default()
+        } else {
+            self.legacy_hdr()
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -743,5 +803,28 @@ mod tests {
         let ev: PlaybackEventRequest = serde_json::from_str(r#"{"kind":"stop"}"#).unwrap();
         assert_eq!(ev.kind, PlaybackEventKind::Stop);
         assert_eq!(ev.volume_level, 100);
+    }
+
+    #[test]
+    fn video_codec_hdr_defaults_and_per_codec_isolation() {
+        // Legacy payload without per-codec HDR objects still maps to all codecs.
+        let legacy: VideoCodecSupport =
+            serde_json::from_str(r#"{"hdr10":true,"hlg":true}"#).unwrap();
+        assert!(legacy.hevc_hdr.is_none());
+        assert!(legacy.effective_hevc_hdr().hdr10);
+        assert!(legacy.effective_hevc_hdr().hlg);
+        assert!(legacy.effective_av1_hdr().hdr10);
+        assert!(legacy.effective_vp9_hdr().hdr10);
+
+        // Per-codec HDR prevents AV1 HDR from leaking into HEVC or VP9 even if legacy flags are set.
+        let per_codec: VideoCodecSupport = serde_json::from_str(
+            r#"{"hdr10":true,"av1_hdr":{"hdr10":true,"hdr10_plus":true,"hlg":false}}"#,
+        )
+        .unwrap();
+        assert!(!per_codec.effective_hevc_hdr().hdr10);
+        assert!(!per_codec.effective_vp9_hdr().hdr10);
+        assert!(per_codec.effective_av1_hdr().hdr10);
+        assert!(per_codec.effective_av1_hdr().hdr10_plus);
+        assert!(!per_codec.effective_av1_hdr().hlg);
     }
 }

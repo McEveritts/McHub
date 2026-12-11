@@ -137,6 +137,10 @@ impl SessionReporter {
         self.start_sent
     }
 
+    pub(crate) fn stop_sent(&self) -> bool {
+        self.stop_sent
+    }
+
     pub(crate) fn mark_started_and_send(&mut self, ctrl: PlayerController, snap: EventSnapshot) {
         if self.stop_sent {
             return;

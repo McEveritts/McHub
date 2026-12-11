@@ -16,15 +16,18 @@ if (!workDir || !outRoot || !scriptVendorDir) {
 const require = createRequire(path.join(workDir, "package.json"));
 const esbuild = require("esbuild");
 
-const HLS_VER = "1.7.5";
-const JASSUB_VER = "2.5.38";
-const LIBBITSUB_VER = "1.13.3";
+const HLS_VER = process.env.HLS_VER || "1.7.5";
+const JASSUB_VER = process.env.JASSUB_VER || "2.5.38";
+const LIBBITSUB_VER = process.env.LIBBITSUB_VER || "1.13.3";
 
 const HLS_INTEGRITY =
+  process.env.HLS_INTEGRITY ||
   "sha512-QeE7+eC4fQ5LoeUbfg86tf6M5Nr9LMPMtRCRN42SsKM7AAKGjNULFFlWfKlNZDtBbFBmwQ8VM/pKIcx7TvNE5g==";
 const JASSUB_INTEGRITY =
+  process.env.JASSUB_INTEGRITY ||
   "sha512-JlWOEobmIPLlAquiD3kEdzkyNVh8HH9nFnMhBKHmh7ORPLuqBW9VPFpUDub0rwI7KvHXHF01t7EOWo96YfWsvg==";
 const LIBBITSUB_INTEGRITY =
+  process.env.LIBBITSUB_INTEGRITY ||
   "sha512-5KKffROFUIDxOD5TlgsNTzgI4UcQmHNubOJfsuaOu7T++0l0dWMP6AcfFfods9M7LFRUU8Z9XM0NwpkmX8wImg==";
 
 const unpacked = path.join(workDir, "unpacked");
@@ -120,9 +123,11 @@ for (const name of ["jassub-worker.wasm", "jassub-worker-modern.wasm"]) {
 }
 copyBin(path.join(jassubPkg, "dist/default.woff2"), path.join(jassubOut, "default.woff2"));
 copyBin(path.join(jassubPkg, "LICENSE"), path.join(jassubOut, "LICENSE"));
-copyBin(path.join(licensesSrc, "LGPL-2.1.txt"), path.join(jassubOut, "LICENSE-LGPL-2.1.txt"));
+copyBin(path.join(licensesSrc, "Apache-2.0.txt"), path.join(jassubOut, "LICENSE-Apache-2.0.txt"));
 copyBin(path.join(licensesSrc, "FTL.txt"), path.join(jassubOut, "LICENSE-FTL.txt"));
-copyBin(path.join(licensesSrc, "GPL-2.0.txt"), path.join(jassubOut, "LICENSE-GPL-2.0.txt"));
+copyBin(path.join(licensesSrc, "LGPL-2.1.txt"), path.join(jassubOut, "LICENSE-LGPL-2.1.txt"));
+copyBin(path.join(licensesSrc, "OFL-1.1.txt"), path.join(jassubOut, "LICENSE-OFL-1.1.txt"));
+copyBin(path.join(licensesSrc, "jassub-NOTICE.txt"), path.join(jassubOut, "NOTICE.txt"));
 
 // 3. libbitsub (extract inline Blob worker to a static same-origin module worker for `worker-src 'self'`,
 //    and rewrite relative pkg/pkg-compat URLs to sit beside libbitsub.mjs)
@@ -280,16 +285,16 @@ directory and is never required to build or run McHub.
 - **License:** MIT (\`jassub-${JASSUB_VER}/LICENSE\`). The prebuilt Emscripten WebAssembly binaries (\`wasm/jassub-worker.wasm\` and \`wasm/jassub-worker-modern.wasm\`) statically link native subtitle libraries including:
   - **libass** (ISC; historically associated with LGPL notices in wrappers) — https://github.com/libass/libass
   - **GNU FriBidi** (LGPL-2.1+; see \`jassub-${JASSUB_VER}/LICENSE-LGPL-2.1.txt\`) — https://github.com/fribidi/fribidi
-  - **FreeType** (FreeType License / GPL-2.0 dual-licensed; see \`jassub-${JASSUB_VER}/LICENSE-FTL.txt\` and \`jassub-${JASSUB_VER}/LICENSE-GPL-2.0.txt\`) — https://freetype.org/
+  - **FreeType** (dual-licensed under the FreeType License (FTL) or GPL-2.0; McHub elects and redistributes FreeType under the FreeType License — see \`jassub-${JASSUB_VER}/LICENSE-FTL.txt\`) — https://freetype.org/
   - **HarfBuzz** (Old MIT) — https://github.com/harfbuzz/harfbuzz
   - **Brotli** (MIT) — https://github.com/google/brotli
-  - **Liberation Sans** (\`default.woff2\`, SIL OFL-1.1) — https://github.com/liberationfonts/liberation-fonts
+  - **Liberation Sans** (\`default.woff2\`, SIL OFL-1.1; see \`jassub-${JASSUB_VER}/LICENSE-OFL-1.1.txt\`) — https://github.com/liberationfonts/liberation-fonts
 - **Corresponding source for jassub and WASM build scripts:** https://github.com/ThaUnknown/jassub/tree/v${JASSUB_VER}
 - **Tarball:** https://registry.npmjs.org/jassub/-/jassub-${JASSUB_VER}.tgz
 - **Integrity:** \`${JASSUB_INTEGRITY}\`
-- **Bundled JS dependencies:**
-  - \`abslink\` 1.3.1 (Apache-2.0)
-  - \`throughput\` 1.0.2 (MIT)
+- **Bundled JS dependencies** (see \`jassub-${JASSUB_VER}/NOTICE.txt\`):
+  - \`abslink\` 1.3.1 (Apache-2.0; see \`jassub-${JASSUB_VER}/LICENSE-Apache-2.0.txt\`) — https://github.com/ThaUnknown/abslink
+  - \`throughput\` 1.0.2 (MIT; see \`jassub-${JASSUB_VER}/NOTICE.txt\`) — https://github.com/ThaUnknown/throughput
 - **Bundling substitutions:**
   - \`rvfc-polyfill\` (GPL-3.0) is replaced at bundle time with McHub's MIT-licensed \`requestVideoFrameCallback\` fallback shim (\`scripts/player-vendor/rvfc-shim.js\`).
   - \`lfa-ponyfill\` is replaced at bundle time with a no-op stub (\`scripts/player-vendor/lfa-stub.js\`) because McHub enforces \`connect-src 'self'\` and passes \`queryFonts: false\`.

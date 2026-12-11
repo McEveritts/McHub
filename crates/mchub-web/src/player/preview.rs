@@ -66,11 +66,13 @@ const SECONDARY_CUE_LINES: [&str; 6] = [
 thread_local! {
     static TICKER: RefCell<Option<Interval>> = const { RefCell::new(None) };
     static SWITCH_TIMER: RefCell<Option<Timeout>> = const { RefCell::new(None) };
+    static SEEK_TIMER: RefCell<Option<Timeout>> = const { RefCell::new(None) };
     static DOM: RefCell<Option<PlayerDom>> = const { RefCell::new(None) };
     static PENDING: RefCell<Option<OpenOptions>> = const { RefCell::new(None) };
     static UP_NEXT_DISMISSED: Cell<bool> = const { Cell::new(false) };
     static AUTO_SKIPPED: RefCell<Vec<i64>> = const { RefCell::new(Vec::new()) };
     static BUFFER_START: Cell<f64> = const { Cell::new(0.0) };
+    static LIVE_PAUSED_AT_MS: Cell<Option<f64>> = const { Cell::new(None) };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -84,6 +86,9 @@ pub(super) fn attach(ctrl: PlayerController, dom: PlayerDom) {
 
 pub(super) fn open(ctrl: PlayerController, item_id: &str, opts: OpenOptions) {
     stop_ticker();
+    SWITCH_TIMER.with(|slot| slot.borrow_mut().take());
+    SEEK_TIMER.with(|slot| slot.borrow_mut().take());
+    LIVE_PAUSED_AT_MS.with(|cell| cell.set(None));
     reset_timeline(ctrl);
     ctrl.requested_item_id.set(Some(item_id.to_string()));
     ctrl.error.set(None);
@@ -124,6 +129,9 @@ pub(super) fn start(ctrl: PlayerController, at: StartAt) {
         return;
     };
     stop_ticker();
+    SWITCH_TIMER.with(|slot| slot.borrow_mut().take());
+    SEEK_TIMER.with(|slot| slot.borrow_mut().take());
+    LIVE_PAUSED_AT_MS.with(|cell| cell.set(None));
     ctrl.error.set(None);
     ctrl.status.set(PlayerStatus::Negotiating);
 
@@ -144,6 +152,7 @@ pub(super) fn start(ctrl: PlayerController, at: StartAt) {
     );
 
     ctrl.is_live.set(session.is_live);
+    ctrl.behind_live.set(false);
     ctrl.duration_secs.set(
         session
             .runtime_ticks
@@ -201,6 +210,9 @@ pub(super) fn start(ctrl: PlayerController, at: StartAt) {
 }
 
 pub(super) fn play_item(ctrl: PlayerController, item_id: &str, at: Option<StartAt>) {
+    if !mchub_models::is_safe_media_id(item_id) {
+        return;
+    }
     ctrl.requested_item_id.set(Some(item_id.to_string()));
     ctrl.replace_path(&format!("/watch/{item_id}"));
     open(
@@ -234,7 +246,16 @@ pub(super) fn play(ctrl: PlayerController) {
             seek_to(ctrl, 0.0);
             ctrl.status.set(PlayerStatus::Playing);
         }
-        PlayerStatus::Paused => ctrl.status.set(PlayerStatus::Playing),
+        PlayerStatus::Paused => {
+            if ctrl.is_live.get_untracked() {
+                let behind = LIVE_PAUSED_AT_MS
+                    .with(Cell::get)
+                    .is_some_and(|t| js_sys::Date::now() - t > 10_000.0);
+                ctrl.behind_live.set(behind);
+                LIVE_PAUSED_AT_MS.with(|cell| cell.set(None));
+            }
+            ctrl.status.set(PlayerStatus::Playing);
+        }
         _ => {}
     }
 }
@@ -245,6 +266,21 @@ pub(super) fn pause(ctrl: PlayerController) {
         PlayerStatus::Playing | PlayerStatus::Buffering
     ) {
         ctrl.status.set(PlayerStatus::Paused);
+        if ctrl.is_live.get_untracked() {
+            ctrl.behind_live.set(true);
+            LIVE_PAUSED_AT_MS.with(|cell| cell.set(Some(js_sys::Date::now())));
+        }
+    }
+}
+
+pub(super) fn go_live(ctrl: PlayerController) {
+    if !ctrl.is_live.get_untracked() {
+        return;
+    }
+    LIVE_PAUSED_AT_MS.with(|cell| cell.set(None));
+    ctrl.behind_live.set(false);
+    if ctrl.status.get_untracked() != PlayerStatus::Playing {
+        ctrl.status.set(PlayerStatus::Playing);
     }
 }
 
@@ -269,8 +305,9 @@ pub(super) fn seek_to(ctrl: PlayerController, secs: f64) {
     refresh_overlays(ctrl, target);
     let timer = Timeout::new(300, move || {
         let _ = ctrl.seeking.try_set(false);
+        SEEK_TIMER.with(|slot| *slot.borrow_mut() = None);
     });
-    timer.forget();
+    SEEK_TIMER.with(|slot| *slot.borrow_mut() = Some(timer));
 }
 
 pub(super) fn frame_step(ctrl: PlayerController, forward: bool) {
@@ -320,6 +357,9 @@ pub(super) fn select_audio(ctrl: PlayerController, index: i32) {
 }
 
 pub(super) fn select_subtitle(ctrl: PlayerController, index: Option<i32>) {
+    if ctrl.selected_subtitle.get_untracked() == index {
+        return;
+    }
     let renderer = index.and_then(|idx| subtitle_renderer(ctrl, idx));
     if index.is_some() && renderer.is_none() {
         return;
@@ -469,10 +509,18 @@ pub(super) fn retry(ctrl: PlayerController) {
 pub(super) fn close(ctrl: PlayerController) {
     stop_ticker();
     SWITCH_TIMER.with(|slot| slot.borrow_mut().take());
+    SEEK_TIMER.with(|slot| slot.borrow_mut().take());
+    LIVE_PAUSED_AT_MS.with(|cell| cell.set(None));
+    if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+        if doc.fullscreen_element().is_some() {
+            doc.exit_fullscreen();
+        }
+    }
     DOM.with(|slot| slot.borrow_mut().take());
     PENDING.with(|slot| slot.borrow_mut().take());
     let _ = ctrl.status.try_set(PlayerStatus::Idle);
     let _ = ctrl.session.try_set(None);
+    let _ = ctrl.behind_live.try_set(false);
     let _ = ctrl.up_next.try_set(None);
     let _ = ctrl.requested_item_id.try_set(None);
 }
@@ -489,6 +537,7 @@ fn reset_timeline(ctrl: PlayerController) {
     ctrl.buffered.set(Vec::new());
     ctrl.seekable.set(None);
     ctrl.is_live.set(false);
+    ctrl.behind_live.set(false);
     ctrl.seeking.set(false);
     ctrl.active_cues.set(Vec::new());
     ctrl.secondary_cues.set(Vec::new());

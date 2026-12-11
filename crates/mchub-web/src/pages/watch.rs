@@ -1,6 +1,8 @@
 //! `/watch/{item_id}`: full-viewport native player page.
 //!
-//! Query parameters: `t=<seconds>` starts at an explicit position (chat timestamps, deep links).
+//! Query parameters:
+//! - `t=<seconds>` starts at an explicit position (chat timestamps, deep links).
+//! - `start=resume` skips the Resume/Start-over prompt and resumes directly (Continue Watching).
 
 use leptos::prelude::*;
 use mchub_models::is_safe_media_id;
@@ -26,6 +28,24 @@ pub fn watch_start_secs(path: &str) -> Option<f64> {
         .filter(|secs| secs.is_finite() && *secs >= 0.0)
 }
 
+/// Parse the optional start intent from `/watch/{id}?...`.
+/// Explicit `t=<seconds>` takes precedence over `start=resume`.
+pub fn watch_start_at(path: &str) -> Option<StartAt> {
+    if let Some(secs) = watch_start_secs(path) {
+        return Some(StartAt::Seconds(secs));
+    }
+    let query = path.split_once('?')?.1.split('#').next()?;
+    query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .find(|(key, _)| *key == "start")
+        .and_then(|(_, value)| {
+            value
+                .eq_ignore_ascii_case("resume")
+                .then_some(StartAt::Resume)
+        })
+}
+
 #[component]
 pub fn WatchPage() -> impl IntoView {
     let ctx = crate::app();
@@ -36,15 +56,13 @@ pub fn WatchPage() -> impl IntoView {
 
     Effect::new(move |_| {
         let Some(id) = item_id.get() else {
+            controller.close();
             return;
         };
         if controller.requested_item_id.get_untracked().as_deref() == Some(id.as_str()) {
             return;
         }
-        let start = ctx
-            .path
-            .with_untracked(|path| watch_start_secs(path))
-            .map(StartAt::Seconds);
+        let start = ctx.path.with_untracked(|path| watch_start_at(path));
         controller.open(
             &id,
             OpenOptions {
@@ -101,5 +119,19 @@ mod tests {
         assert_eq!(watch_start_secs("/watch/abc?t=90.5"), Some(90.5));
         assert_eq!(watch_start_secs("/watch/abc?x=1&t=-3"), None);
         assert_eq!(watch_start_secs("/watch/abc"), None);
+        assert_eq!(
+            watch_start_at("/watch/abc?start=resume"),
+            Some(StartAt::Resume)
+        );
+        assert_eq!(
+            watch_start_at("/watch/abc?foo=1&start=resume#top"),
+            Some(StartAt::Resume)
+        );
+        assert_eq!(
+            watch_start_at("/watch/abc?start=resume&t=42.5"),
+            Some(StartAt::Seconds(42.5))
+        );
+        assert_eq!(watch_start_at("/watch/abc?start=other"), None);
+        assert_eq!(watch_start_at("/watch/abc"), None);
     }
 }

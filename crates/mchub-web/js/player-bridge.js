@@ -21,28 +21,55 @@ let hlsModulePromise = null;
 let jassubModulePromise = null;
 let libbitsubModulePromise = null;
 let wakeLockSentinel = null;
+let wakeLockWanted = false;
+let wakeLockSeq = 0;
+let wakeLockInFlight = false;
 
 function absUrl(path) {
   return new URL(path, window.location.origin).href;
 }
 
+function checkCurrent(isCurrent) {
+  if (typeof isCurrent !== "function") {
+    return true;
+  }
+  try {
+    return Boolean(isCurrent());
+  } catch {
+    return false;
+  }
+}
+
 function loadHlsModule() {
   if (!hlsModulePromise) {
-    hlsModulePromise = import(HLS_MODULE_URL).then((m) => m.default ?? m);
+    hlsModulePromise = import(HLS_MODULE_URL)
+      .then((m) => m.default ?? m)
+      .catch((err) => {
+        hlsModulePromise = null;
+        throw err;
+      });
   }
   return hlsModulePromise;
 }
 
 function loadJassubModule() {
   if (!jassubModulePromise) {
-    jassubModulePromise = import(JASSUB_MODULE_URL).then((m) => m.default ?? m);
+    jassubModulePromise = import(JASSUB_MODULE_URL)
+      .then((m) => m.default ?? m)
+      .catch((err) => {
+        jassubModulePromise = null;
+        throw err;
+      });
   }
   return jassubModulePromise;
 }
 
 function loadLibbitsubModule() {
   if (!libbitsubModulePromise) {
-    libbitsubModulePromise = import(LIBBITSUB_MODULE_URL);
+    libbitsubModulePromise = import(LIBBITSUB_MODULE_URL).catch((err) => {
+      libbitsubModulePromise = null;
+      throw err;
+    });
   }
   return libbitsubModulePromise;
 }
@@ -60,15 +87,21 @@ function parseErrorCode(text) {
 }
 
 function swapFreshCanvas(canvas) {
-  if (!canvas) {
+  if (!canvas || !canvas.isConnected || !canvas.parentNode) {
     return null;
   }
   const fresh = canvas.cloneNode(false);
   fresh.removeAttribute("style");
   fresh.removeAttribute("width");
   fresh.removeAttribute("height");
-  if (canvas.parentNode) {
-    canvas.parentNode.insertBefore(fresh, canvas);
+  canvas.parentNode.insertBefore(fresh, canvas);
+  return fresh;
+}
+
+export function replaceCanvas(canvas) {
+  const fresh = swapFreshCanvas(canvas);
+  if (fresh && canvas) {
+    canvas.remove();
   }
   return fresh;
 }
@@ -111,12 +144,41 @@ export function hasAudioTracks(video) {
   return Boolean(video && "audioTracks" in video && video.audioTracks != null);
 }
 
-export function selectNativeAudioTrack(video, ordinal) {
+export function listNativeAudioTracksJson(video) {
+  if (!hasAudioTracks(video)) {
+    return "";
+  }
+  try {
+    const tracks = video.audioTracks;
+    if (!tracks || tracks.length <= 1) {
+      return "";
+    }
+    const out = [];
+    for (let i = 0; i < tracks.length; i += 1) {
+      const t = tracks[i];
+      out.push({
+        language: typeof t?.language === "string" ? t.language : "",
+        label: typeof t?.label === "string" ? t.label : "",
+      });
+    }
+    return JSON.stringify(out);
+  } catch {
+    return "";
+  }
+}
+
+export function selectNativeAudioTrack(video, ordinal, expectedCount) {
   if (!hasAudioTracks(video)) {
     return false;
   }
   const tracks = video.audioTracks;
-  if (ordinal < 0 || ordinal >= tracks.length) {
+  if (
+    !tracks ||
+    tracks.length <= 1 ||
+    tracks.length !== expectedCount ||
+    ordinal < 0 ||
+    ordinal >= tracks.length
+  ) {
     return false;
   }
   for (let i = 0; i < tracks.length; i += 1) {
@@ -209,12 +271,21 @@ export async function attachHls(
   url,
   startPosition,
   isLive,
+  isCurrent,
   onManifestParsed,
   onLevelSwitched,
   onBandwidth,
   onError,
 ) {
-  const Hls = await loadHlsModule();
+  const Hls = await loadHlsModule().catch((err) => {
+    if (!checkCurrent(isCurrent)) {
+      return undefined;
+    }
+    throw err;
+  });
+  if (!checkCurrent(isCurrent)) {
+    return null;
+  }
   if (!Hls || typeof Hls.isSupported !== "function" || !Hls.isSupported()) {
     return null;
   }
@@ -313,6 +384,15 @@ export function hlsSwapAudioCodec(hls) {
   }
 }
 
+export function hlsLiveSyncPosition(hls) {
+  try {
+    const pos = Number(hls?.liveSyncPosition);
+    return Number.isFinite(pos) && pos >= 0 ? pos : -1;
+  } catch {
+    return -1;
+  }
+}
+
 export function destroyHls(hls) {
   try {
     hls?.destroy();
@@ -325,8 +405,16 @@ export function destroyHls(hls) {
 // jassub (ASS/SSA subtitles)
 // ---------------------------------------------------------------------------
 
-export async function createJassub(video, canvas, subUrl, fontsJson, timeOffset) {
-  const JASSUB = await loadJassubModule();
+export async function createJassub(video, canvas, subUrl, fontsJson, timeOffset, isCurrent) {
+  const JASSUB = await loadJassubModule().catch((err) => {
+    if (!checkCurrent(isCurrent)) {
+      return undefined;
+    }
+    throw err;
+  });
+  if (!checkCurrent(isCurrent)) {
+    return null;
+  }
   let fontList = [];
   try {
     const parsed = JSON.parse(fontsJson);
@@ -342,13 +430,16 @@ export async function createJassub(video, canvas, subUrl, fontsJson, timeOffset)
   }
 
   let activeCanvas = canvas;
-  if (activeCanvas?.__mchubTransferred) {
+  if (!activeCanvas || !activeCanvas.isConnected) {
+    return null;
+  }
+  if (activeCanvas.__mchubTransferred) {
     const fresh = swapFreshCanvas(activeCanvas);
+    if (!fresh) {
+      return null;
+    }
     activeCanvas.remove();
     activeCanvas = fresh;
-  }
-  if (!activeCanvas) {
-    throw new Error("ASS subtitle canvas unavailable");
   }
   activeCanvas.__mchubTransferred = true;
 
@@ -372,6 +463,9 @@ export async function createJassub(video, canvas, subUrl, fontsJson, timeOffset)
     await instance.ready;
   } catch (err) {
     const replacement = swapFreshCanvas(activeCanvas);
+    if (replacement && activeCanvas) {
+      activeCanvas.remove();
+    }
     try {
       await instance.destroy();
     } catch {
@@ -383,18 +477,20 @@ export async function createJassub(video, canvas, subUrl, fontsJson, timeOffset)
   }
 
   const handle = { instance, video, canvas: activeCanvas, destroyed: false };
-  if (video.videoWidth > 0 && video.videoHeight > 0) {
+  if (checkCurrent(isCurrent) && video.videoWidth > 0 && video.videoHeight > 0) {
     try {
       await instance.resize(true);
-      await instance.manualRender(
-        {
-          expectedDisplayTime: performance.now(),
-          mediaTime: video.currentTime || 0,
-          width: video.videoWidth,
-          height: video.videoHeight,
-        },
-        true,
-      );
+      if (checkCurrent(isCurrent)) {
+        await instance.manualRender(
+          {
+            expectedDisplayTime: performance.now(),
+            mediaTime: video.currentTime || 0,
+            width: video.videoWidth,
+            height: video.videoHeight,
+          },
+          true,
+        );
+      }
     } catch {
       /* ignore initial repaint race */
     }
@@ -468,10 +564,14 @@ export function resizeJassub(handle, forceRepaint, left, top, width, height) {
 
 export function destroyJassub(handle) {
   if (!handle || handle.destroyed) {
-    return handle?.canvas ?? null;
+    return null;
   }
   handle.destroyed = true;
-  const replacement = swapFreshCanvas(handle.canvas);
+  const oldCanvas = handle.canvas;
+  const replacement = swapFreshCanvas(oldCanvas);
+  if (replacement && oldCanvas) {
+    oldCanvas.remove();
+  }
   try {
     Promise.resolve(handle.instance?.destroy()).catch(() => {});
   } catch {
@@ -492,9 +592,38 @@ async function sniffMatroskaSub(url) {
       headers: { Range: "bytes=0-3" },
     });
     if (!resp.ok) {
+      if (resp.body && typeof resp.body.cancel === "function") {
+        resp.body.cancel().catch(() => {});
+      }
       return false;
     }
-    const buf = new Uint8Array(await resp.arrayBuffer());
+    let buf;
+    if (resp.status === 206) {
+      buf = new Uint8Array(await resp.arrayBuffer());
+    } else if (resp.body && typeof resp.body.getReader === "function") {
+      const reader = resp.body.getReader();
+      const bytes = new Uint8Array(4);
+      let filled = 0;
+      try {
+        while (filled < 4) {
+          const { value, done } = await reader.read();
+          if (done || !value) {
+            break;
+          }
+          const take = Math.min(4 - filled, value.byteLength);
+          bytes.set(value.subarray(0, take), filled);
+          filled += take;
+        }
+      } finally {
+        reader.cancel().catch(() => {});
+      }
+      buf = bytes.subarray(0, filled);
+    } else {
+      if (resp.body && typeof resp.body.cancel === "function") {
+        resp.body.cancel().catch(() => {});
+      }
+      return false;
+    }
     return (
       buf.byteLength >= 4 &&
       buf[0] === 0x1a &&
@@ -513,12 +642,18 @@ export async function createBitmapSubtitle(
   canvas,
   subUrl,
   timeOffset,
+  isCurrent,
   onLoaded,
   onError,
 ) {
-  const lib = await loadLibbitsubModule();
-  if (!canvas) {
-    throw new Error("Bitmap subtitle canvas unavailable");
+  const lib = await loadLibbitsubModule().catch((err) => {
+    if (!checkCurrent(isCurrent)) {
+      return undefined;
+    }
+    throw err;
+  });
+  if (!checkCurrent(isCurrent) || !canvas || !canvas.isConnected) {
+    return null;
   }
   const fullUrl = absUrl(subUrl);
   const opts = {
@@ -544,12 +679,25 @@ export async function createBitmapSubtitle(
 
   let renderer;
   if (format === "vobsub") {
-    if (/\.sub($|\?)/i.test(fullUrl) && (await sniffMatroskaSub(fullUrl))) {
+    const isMksSub = /\.sub($|\?)/i.test(fullUrl) && (await sniffMatroskaSub(fullUrl));
+    if (!checkCurrent(isCurrent) || !canvas.isConnected) {
+      return null;
+    }
+    if (isMksSub) {
       const resp = await fetch(fullUrl, { credentials: "include" });
+      if (!checkCurrent(isCurrent) || !canvas.isConnected) {
+        if (resp.body && typeof resp.body.cancel === "function") {
+          resp.body.cancel().catch(() => {});
+        }
+        return null;
+      }
       if (!resp.ok) {
         throw new Error(`HTTP ${resp.status} loading VobSub stream`);
       }
       opts.subContent = await resp.arrayBuffer();
+      if (!checkCurrent(isCurrent) || !canvas.isConnected) {
+        return null;
+      }
       opts.fileName = "subtitle.mks";
     } else {
       opts.subUrl = fullUrl;
@@ -582,7 +730,7 @@ export function setBitmapTimeOffset(handle, timeOffset) {
 
 export function destroyBitmapSubtitle(handle) {
   if (!handle || handle.disposed) {
-    return handle?.canvas ?? null;
+    return null;
   }
   handle.disposed = true;
   try {
@@ -595,7 +743,7 @@ export function destroyBitmapSubtitle(handle) {
   if (replacement && oldCanvas) {
     oldCanvas.remove();
   }
-  return replacement ?? oldCanvas ?? null;
+  return replacement;
 }
 
 // ---------------------------------------------------------------------------
@@ -604,6 +752,13 @@ export function destroyBitmapSubtitle(handle) {
 
 export function setIosTextTrack(video, vttUrl, label, srclang, showing) {
   if (!video) {
+    return;
+  }
+  const existing = video.querySelector(`track[${IOS_TRACK_ATTR}="1"]`);
+  if (existing && existing.getAttribute("src") === vttUrl) {
+    if (existing.track) {
+      existing.track.mode = showing ? "showing" : "disabled";
+    }
     return;
   }
   clearIosTextTracks(video);
@@ -874,11 +1029,21 @@ export async function requestWakeLock() {
   if (!wl || typeof wl.request !== "function" || document.visibilityState !== "visible") {
     return;
   }
-  if (wakeLockSentinel && !wakeLockSentinel.released) {
+  wakeLockWanted = true;
+  if ((wakeLockSentinel && !wakeLockSentinel.released) || wakeLockInFlight) {
     return;
   }
+  const seq = ++wakeLockSeq;
+  wakeLockInFlight = true;
   try {
     const sentinel = await wl.request("screen");
+    if (!wakeLockWanted || seq !== wakeLockSeq || document.visibilityState !== "visible") {
+      sentinel.release().catch(() => {});
+      return;
+    }
+    if (wakeLockSentinel && wakeLockSentinel !== sentinel && !wakeLockSentinel.released) {
+      wakeLockSentinel.release().catch(() => {});
+    }
     wakeLockSentinel = sentinel;
     sentinel.addEventListener(
       "release",
@@ -891,10 +1056,17 @@ export async function requestWakeLock() {
     );
   } catch {
     /* ignore policy/battery rejection */
+  } finally {
+    if (seq === wakeLockSeq) {
+      wakeLockInFlight = false;
+    }
   }
 }
 
 export function releaseWakeLock() {
+  wakeLockWanted = false;
+  wakeLockSeq += 1;
+  wakeLockInFlight = false;
   const sentinel = wakeLockSentinel;
   wakeLockSentinel = null;
   if (sentinel && !sentinel.released) {

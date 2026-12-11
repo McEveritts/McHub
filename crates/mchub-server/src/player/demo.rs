@@ -598,7 +598,7 @@ pub fn start_playback(
             events_url: Some(player_paths::subtitle(item_id, &handle_id, 3, "js")),
             source_url: (ass_renderer == SubtitleRenderer::Ass)
                 .then(|| player_paths::subtitle(item_id, &handle_id, 3, "ass")),
-            vtt_url: (ass_renderer == SubtitleRenderer::Text)
+            vtt_url: matches!(ass_renderer, SubtitleRenderer::Text | SubtitleRenderer::Ass)
                 .then(|| player_paths::subtitle(item_id, &handle_id, 3, "vtt")),
         },
     ];

@@ -1919,8 +1919,9 @@ fn finalize_playback_info(
 
                 let events_url = matches!(renderer, SubtitleRenderer::Text | SubtitleRenderer::Ass)
                     .then(|| player_paths::subtitle(item_id, &handle_id, ms.index, "js"));
-                let vtt_url = matches!(renderer, SubtitleRenderer::Text)
-                    .then(|| player_paths::subtitle(item_id, &handle_id, ms.index, "vtt"));
+                let vtt_url = (is_text
+                    && matches!(renderer, SubtitleRenderer::Text | SubtitleRenderer::Ass))
+                .then(|| player_paths::subtitle(item_id, &handle_id, ms.index, "vtt"));
                 let source_url = match renderer {
                     SubtitleRenderer::Ass => {
                         let ext = if codec_lower == "ssa" { "ssa" } else { "ass" };

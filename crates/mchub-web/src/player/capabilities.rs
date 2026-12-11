@@ -5,6 +5,8 @@
 #[cfg(target_arch = "wasm32")]
 use std::cell::RefCell;
 
+#[cfg(target_arch = "wasm32")]
+use mchub_models::CodecHdrSupport;
 use mchub_models::{
     AudioCodecSupport, ClientBrowserFamily, ClientMediaCapabilities, ContainerSupport, HlsSupport,
     SubtitleRendererSupport, VideoCodecSupport,
@@ -222,10 +224,16 @@ async fn probe_hdr_and_dv(video_el: &web_sys::HtmlVideoElement, video: &mut Vide
         })
     };
 
-    let candidates: [(u8, &str, &str, Option<&str>, bool); 10] = [
+    let hevc_main10_ct = if can_play(video_el, r#"video/mp4; codecs="hvc1.2.4.L120.B0""#) {
+        r#"video/mp4; codecs="hvc1.2.4.L120.B0""#
+    } else {
+        r#"video/mp4; codecs="hev1.2.4.L120.B0""#
+    };
+
+    let candidates: [(u8, &str, &str, Option<&str>, bool); 12] = [
         (
             0,
-            r#"video/mp4; codecs="hvc1.2.4.L120.B0""#,
+            hevc_main10_ct,
             "pq",
             Some("smpteSt2086"),
             video.hevc_main10,
@@ -239,14 +247,14 @@ async fn probe_hdr_and_dv(video_el: &web_sys::HtmlVideoElement, video: &mut Vide
         ),
         (
             2,
-            r#"video/mp4; codecs="vp09.02.10.10""#,
+            r#"video/mp4; codecs="vp09.02.41.10""#,
             "pq",
             Some("smpteSt2086"),
             video.vp9_profile2,
         ),
         (
             3,
-            r#"video/mp4; codecs="hvc1.2.4.L120.B0""#,
+            hevc_main10_ct,
             "pq",
             Some("smpteSt2094-40"),
             video.hevc_main10,
@@ -260,40 +268,52 @@ async fn probe_hdr_and_dv(video_el: &web_sys::HtmlVideoElement, video: &mut Vide
         ),
         (
             5,
-            r#"video/mp4; codecs="hvc1.2.4.L120.B0""#,
-            "hlg",
-            None,
-            video.hevc_main10,
+            r#"video/mp4; codecs="vp09.02.41.10""#,
+            "pq",
+            Some("smpteSt2094-40"),
+            video.vp9_profile2,
         ),
+        (6, hevc_main10_ct, "hlg", None, video.hevc_main10),
         (
-            6,
+            7,
             r#"video/mp4; codecs="av01.0.08M.10""#,
             "hlg",
             None,
             video.av1_main10,
         ),
         (
-            7,
+            8,
+            r#"video/mp4; codecs="vp09.02.41.10""#,
+            "hlg",
+            None,
+            video.vp9_profile2,
+        ),
+        (
+            9,
             r#"video/mp4; codecs="dvh1.05.06""#,
             "pq",
             None,
             video.hevc && can_play(video_el, r#"video/mp4; codecs="dvh1.05.06""#),
         ),
         (
-            8,
+            10,
             r#"video/mp4; codecs="dvh1.08.06""#,
             "pq",
             None,
             video.hevc && can_play(video_el, r#"video/mp4; codecs="dvh1.08.06""#),
         ),
         (
-            9,
+            11,
             r#"video/mp4; codecs="dav1.10.08""#,
             "pq",
             None,
             video.av1 && can_play(video_el, r#"video/mp4; codecs="dav1.10.08""#),
         ),
     ];
+    video.hevc_hdr = Some(CodecHdrSupport::default());
+    video.av1_hdr = Some(CodecHdrSupport::default());
+    video.vp9_hdr = Some(CodecHdrSupport::default());
+
     let mut slots = Vec::new();
     let mut configs = Vec::new();
     for (slot, ct, transfer, meta, enabled) in candidates {
@@ -322,20 +342,38 @@ async fn probe_hdr_and_dv(video_el: &web_sys::HtmlVideoElement, video: &mut Vide
     let Ok(raw_flags) = serde_json::from_str::<Vec<bool>>(&json) else {
         return;
     };
-    let mut flags = [false; 10];
+    let mut flags = [false; 12];
     for (slot, supported) in slots.into_iter().zip(raw_flags) {
         flags[usize::from(slot)] = supported;
     }
-    video.hdr10 = flags[0] || flags[1] || flags[2];
-    video.hdr10_plus = flags[3] || flags[4];
-    video.hlg = flags[5] || flags[6];
-    if flags[7] {
+    let hevc_hdr = CodecHdrSupport {
+        hdr10: flags[0],
+        hdr10_plus: flags[3],
+        hlg: flags[6],
+    };
+    let av1_hdr = CodecHdrSupport {
+        hdr10: flags[1],
+        hdr10_plus: flags[4],
+        hlg: flags[7],
+    };
+    let vp9_hdr = CodecHdrSupport {
+        hdr10: flags[2],
+        hdr10_plus: flags[5],
+        hlg: flags[8],
+    };
+    video.hevc_hdr = Some(hevc_hdr);
+    video.av1_hdr = Some(av1_hdr);
+    video.vp9_hdr = Some(vp9_hdr);
+    video.hdr10 = hevc_hdr.hdr10 || av1_hdr.hdr10 || vp9_hdr.hdr10;
+    video.hdr10_plus = hevc_hdr.hdr10_plus || av1_hdr.hdr10_plus || vp9_hdr.hdr10_plus;
+    video.hlg = hevc_hdr.hlg || av1_hdr.hlg || vp9_hdr.hlg;
+    if flags[9] {
         video.dolby_vision_hevc_profiles.push(5);
     }
-    if flags[8] {
+    if flags[10] {
         video.dolby_vision_hevc_profiles.push(8);
     }
-    video.dolby_vision_av1 = flags[9];
+    video.dolby_vision_av1 = flags[11];
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -367,6 +405,7 @@ pub(crate) async fn probe_capabilities() -> ClientMediaCapabilities {
     let mse = has_media_source || has_managed_media_source;
 
     let h264 = can_play(&video_el, r#"video/mp4; codecs="avc1.42E01E""#)
+        || can_play(&video_el, r#"video/mp4; codecs="avc1.4D401E""#)
         || can_play(&video_el, r#"video/mp4; codecs="avc1.640028""#);
     let h264_high10 = can_play(&video_el, r#"video/mp4; codecs="avc1.6E0028""#)
         || can_play(&video_el, r#"video/mp4; codecs="avc1.6E0033""#);
@@ -378,11 +417,14 @@ pub(crate) async fn probe_capabilities() -> ClientMediaCapabilities {
             (r#"video/mp4; codecs="avc1.64002a""#, 42),
             (r#"video/mp4; codecs="avc1.640029""#, 41),
             (r#"video/mp4; codecs="avc1.640028""#, 40),
+            (r#"video/mp4; codecs="avc1.4D401F""#, 31),
+            (r#"video/mp4; codecs="avc1.4D401E""#, 30),
+            (r#"video/mp4; codecs="avc1.42E01E""#, 30),
         ],
         |m| can_play(&video_el, m),
     );
     if h264 && h264_max_level == 0 {
-        h264_max_level = 40;
+        h264_max_level = 30;
     }
 
     let hevc = can_play(&video_el, r#"video/mp4; codecs="hvc1.1.6.L120.90""#)
@@ -393,11 +435,17 @@ pub(crate) async fn probe_capabilities() -> ClientMediaCapabilities {
         highest_supported_level(
             &[
                 (r#"video/mp4; codecs="hvc1.1.6.L186.90""#, 186),
+                (r#"video/mp4; codecs="hev1.1.6.L186.90""#, 186),
                 (r#"video/mp4; codecs="hvc1.1.6.L183.90""#, 183),
+                (r#"video/mp4; codecs="hev1.1.6.L183.90""#, 183),
                 (r#"video/mp4; codecs="hvc1.1.6.L153.90""#, 153),
+                (r#"video/mp4; codecs="hev1.1.6.L153.90""#, 153),
                 (r#"video/mp4; codecs="hvc1.1.6.L150.90""#, 150),
+                (r#"video/mp4; codecs="hev1.1.6.L150.90""#, 150),
                 (r#"video/mp4; codecs="hvc1.1.6.L123.90""#, 123),
+                (r#"video/mp4; codecs="hev1.1.6.L123.90""#, 123),
                 (r#"video/mp4; codecs="hvc1.1.6.L120.90""#, 120),
+                (r#"video/mp4; codecs="hev1.1.6.L120.90""#, 120),
             ],
             |m| can_play(&video_el, m),
         )
@@ -437,13 +485,16 @@ pub(crate) async fn probe_capabilities() -> ClientMediaCapabilities {
         vp8: can_play(&video_el, r#"video/webm; codecs="vp8""#),
         vp9: can_play(&video_el, r#"video/webm; codecs="vp9""#)
             || can_play(&video_el, r#"video/mp4; codecs="vp09.00.41.08""#),
-        vp9_profile2: can_play(&video_el, r#"video/webm; codecs="vp09.02.10.10""#)
+        vp9_profile2: can_play(&video_el, r#"video/webm; codecs="vp09.02.41.10""#)
             || can_play(&video_el, r#"video/mp4; codecs="vp09.02.41.10""#),
         mpeg2: false,
         vc1: false,
         hdr10: false,
         hdr10_plus: false,
         hlg: false,
+        hevc_hdr: None,
+        av1_hdr: None,
+        vp9_hdr: None,
         dolby_vision_hevc_profiles: Vec::new(),
         dolby_vision_av1: false,
         anamorphic: true,
@@ -460,14 +511,19 @@ pub(crate) async fn probe_capabilities() -> ClientMediaCapabilities {
         ac3: can_play_probably(&video_el, r#"audio/mp4; codecs="ac-3""#),
         eac3: can_play_probably(&video_el, r#"audio/mp4; codecs="ec-3""#),
         dts: can_play_probably(&video_el, r#"audio/mp4; codecs="dtsc""#)
-            || can_play_probably(&video_el, r#"audio/mp4; codecs="dts+""#),
+            || can_play_probably(&video_el, r#"audio/mp4; codecs="dtse""#)
+            || can_play_probably(&video_el, r#"audio/mp4; codecs="dtsh""#)
+            || can_play_probably(&video_el, r#"audio/mp4; codecs="dtsl""#)
+            || can_play_probably(&video_el, r#"audio/mp4; codecs="dtsx""#),
         truehd: can_play_probably(&video_el, r#"audio/mp4; codecs="mlpa""#),
         flac: can_play(&video_el, "audio/flac"),
-        flac_in_mp4: can_play(&video_el, r#"audio/mp4; codecs="flac""#),
+        flac_in_mp4: can_play(&video_el, r#"audio/mp4; codecs="fLaC""#)
+            || can_play(&video_el, r#"audio/mp4; codecs="flac""#),
         alac: can_play_probably(&video_el, r#"audio/mp4; codecs="alac""#),
         opus: can_play(&video_el, r#"audio/webm; codecs="opus""#)
             || can_play(&video_el, r#"audio/ogg; codecs="opus""#),
-        opus_in_mp4: can_play(&video_el, r#"audio/mp4; codecs="opus""#),
+        opus_in_mp4: can_play(&video_el, r#"audio/mp4; codecs="Opus""#)
+            || can_play(&video_el, r#"audio/mp4; codecs="opus""#),
         vorbis: can_play(&video_el, r#"audio/webm; codecs="vorbis""#)
             || can_play(&video_el, r#"audio/ogg; codecs="vorbis""#),
         pcm: can_play(&video_el, r#"audio/wav; codecs="1""#),
@@ -504,16 +560,21 @@ pub(crate) async fn probe_capabilities() -> ClientMediaCapabilities {
         can_play_mov: can_play(&video_el, "video/quicktime"),
         hls_mse_fmp4: mse
             && super::bridge::mse_is_type_supported(r#"video/mp4; codecs="avc1.42E01E,mp4a.40.2""#),
-        hls_h264: hls_check(r#"video/mp4; codecs="avc1.640028""#),
+        hls_h264: hls_check(r#"video/mp4; codecs="avc1.640028""#)
+            || hls_check(r#"video/mp4; codecs="avc1.4D401E""#)
+            || hls_check(r#"video/mp4; codecs="avc1.42E01E""#),
         hls_hevc: hls_check(r#"video/mp4; codecs="hvc1.1.6.L120.90""#),
         hls_av1: hls_check(r#"video/mp4; codecs="av01.0.08M.08""#),
         hls_aac: hls_check(r#"audio/mp4; codecs="mp4a.40.2""#),
         hls_mp3: hls_check(r#"audio/mp4; codecs="mp4a.69""#)
+            || hls_check(r#"audio/mp4; codecs="mp4a.6B""#)
             || hls_check(r#"audio/mp4; codecs="mp3""#),
         hls_ac3: audio.ac3 && hls_check(r#"audio/mp4; codecs="ac-3""#),
         hls_eac3: audio.eac3 && hls_check(r#"audio/mp4; codecs="ec-3""#),
-        hls_opus: hls_check(r#"audio/mp4; codecs="opus""#),
-        hls_flac: hls_check(r#"audio/mp4; codecs="flac""#),
+        hls_opus: hls_check(r#"audio/mp4; codecs="Opus""#)
+            || hls_check(r#"audio/mp4; codecs="opus""#),
+        hls_flac: hls_check(r#"audio/mp4; codecs="fLaC""#)
+            || hls_check(r#"audio/mp4; codecs="flac""#),
         video,
         audio,
     };

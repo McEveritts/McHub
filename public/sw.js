@@ -133,7 +133,26 @@ self.addEventListener("message", (event) => {
   if (!data || data.type !== "mchub-player-stop") {
     return;
   }
+  const source = event.source;
+  if (!source || source.type !== "window" || typeof source.url !== "string") {
+    return;
+  }
+  let sourceUrl;
+  try {
+    sourceUrl = new URL(source.url);
+  } catch (_) {
+    return;
+  }
+  if (
+    sourceUrl.origin !== self.location.origin ||
+    !sourceUrl.pathname.startsWith("/watch/")
+  ) {
+    return;
+  }
   if (typeof data.url !== "string" || typeof data.body !== "string" || data.body.length > 4096) {
+    return;
+  }
+  if (typeof TextEncoder !== "undefined" && new TextEncoder().encode(data.body).byteLength > 4096) {
     return;
   }
   let url;
@@ -144,12 +163,22 @@ self.addEventListener("message", (event) => {
   }
   if (
     url.origin !== self.location.origin ||
-    !/^\/api\/hub\/media\/[^/]+\/playback\/[0-9a-f]{32}\/events$/.test(url.pathname)
+    url.search !== "" ||
+    !/^\/api\/hub\/media\/[A-Za-z0-9_-]{1,64}\/playback\/[0-9a-f]{32}\/events$/.test(url.pathname)
   ) {
     return;
   }
+  let parsed;
+  try {
+    parsed = JSON.parse(data.body);
+  } catch (_) {
+    return;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || parsed.kind !== "stop") {
+    return;
+  }
   event.waitUntil(
-    fetch(url.href, {
+    fetch(url.origin + url.pathname, {
       method: "POST",
       credentials: "same-origin",
       headers: { "Content-Type": "application/json" },

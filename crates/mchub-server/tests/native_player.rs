@@ -757,6 +757,12 @@ async fn spawn_mock_jellyfin() -> (String, Arc<Mutex<MockRecorder>>) {
                             read_fixture("subtitles/multi-track-2023/idx4_eng_ass.Stream.ass"),
                         )
                             .into_response(),
+                        (4, "vtt") => (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "text/vtt")],
+                            "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nStyled cue\n".to_string(),
+                        )
+                            .into_response(),
                         (2, "sup") => {
                             let payload = b"PG0123456789abcdef";
                             if h.get(header::RANGE).and_then(|v| v.to_str().ok()) == Some("bytes=0-3") {
@@ -1526,10 +1532,21 @@ async fn player_end_to_end_with_mock_jellyfin() {
     rec.lock().unwrap().hostile_master_override = None;
 
     // Subtitles (.js/.vtt/.ass) and font attachment + non-subtitle/non-font index rejection
+    let ass_track = multi_session
+        .subtitle_tracks
+        .iter()
+        .find(|t| t.index == 4)
+        .unwrap();
+    assert_eq!(ass_track.renderer, SubtitleRenderer::Ass);
+    assert_eq!(
+        ass_track.vtt_url.as_deref(),
+        Some(player_paths::subtitle(ID_MULTI, &multi_session.handle, 4, "vtt").as_str())
+    );
     for (idx, ext, mime) in [
         (3, "js", "application/json"),
         (3, "vtt", "text/vtt; charset=utf-8"),
         (4, "ass", "text/plain; charset=utf-8"),
+        (4, "vtt", "text/vtt; charset=utf-8"),
     ] {
         let r = client
             .get(hub.url(&player_paths::subtitle(
@@ -1953,6 +1970,8 @@ async fn demo_mode_player_endpoints_and_queues() {
     assert!(!sess.is_live && sess.can_seek);
     assert_eq!(sess.audio_tracks.len(), 1);
     assert_eq!(sess.subtitle_tracks.len(), 2);
+    assert_eq!(sess.subtitle_tracks[1].renderer, SubtitleRenderer::Ass);
+    assert!(sess.subtitle_tracks[1].vtt_url.is_some());
 
     let direct_url = player_paths::stream_direct("demo-movie-dune2", &sess.handle);
     let r206 = client
