@@ -951,62 +951,104 @@ Files: `crates/mchub-web/src/player/ui/{mod.rs, controls.rs, seek_bar.rs, menus.
 
 **Layout.**
 
-- `/watch/*` is immersive (`Route::is_immersive`): it shows no sidebar, header, mobile nav,
-  announcement banners, or offline strip.
-- The player fills the dynamic viewport (`100dvh`) on a pure black stage in both themes.
-- OSD chrome (top bar, center transport buttons, bottom dock, seek tooltip, skip button, Up Next card, playback info card, and full-stage Resume/End/Error cards) stays dark in both themes over solid translucent scrims (`--mhp-*` scoped on `.mh-player`); no gradients or `backdrop-filter`. Anchored menus, side/bottom sheets (including `WatchPartyPanel`), and the keyboard shortcuts dialog follow the active AetherFlow v2 light/dark theme (`--af-surface-overlay`).
-- On desktop (`>= 960 px`), opening a side sheet offsets the top bar, center controls, text cues, corner action stack, and bottom dock left by the sheet width (`380 px`) so controls stay unobstructed without resizing `<video>`.
+- `/watch/*` is immersive (`Route::is_immersive`). It shows no sidebar, header, mobile nav,
+  announcement banners, offline strip, or skip link.
+- The player fills the dynamic viewport (`100dvh`) on a black stage. It stays dark in both themes:
+  the OSD, menus, sheets, cards, and the shortcuts dialog use the player's own `--mhp-*` tokens
+  over solid translucent scrims, never gradients or `backdrop-filter`.
+- **Wide and compact.** One breakpoint is shared by the CSS and Rust (`is_compact_viewport`). The
+  layout is *wide* at 960 px wide or more and taller than 520 px, and *compact* otherwise.
+  - **Wide:** Episodes, Chapters, Channels, and Chat dock on the right as non-modal
+    `role="complementary"` panels, 380 px wide. The video, subtitle canvases, and controls shrink
+    to the remaining width instead of being covered. Shortcuts keep working and the OSD isn't
+    pinned. Menus are popovers; CC and Audio anchor above their buttons, clamped to the stage
+    and clear of a docked panel.
+  - **Compact:** Chat keeps the video visible. In portrait a 16:9 video sits above the chat; in
+    landscape the chat docks beside the video (`min(380px, 44vw)`). Episodes, Chapters, Channels,
+    and menus are modal sheets: bottom sheets with a drag-down grip in portrait, and full-height
+    right sheets in short landscape.
 - Safe-area insets are respected.
 
-**OSD.** It auto-hides after 3 s of inactivity while playing. It stays visible while paused, when
-a menu or panel is open, while seeking, or while focus is inside the controls. The cursor hides
-with it.
+**OSD.**
+
+- It auto-hides after 3 s of inactivity while playing or buffering (buffering shows only the
+  spinner). It stays visible while paused, while a menu or modal sheet is open, and while
+  seeking. The cursor hides with it.
+- Only keyboard focus (`:focus-visible`) inside the controls pins it; mouse clicks don't. Tab
+  reveals hidden controls.
+- A tap on a paused frame hides the OSD so the frame can be viewed clean.
+- On desktop the centre play button hides while playing; the dock's play button stays.
 
 - **Top bar:**
-  - Back: `history.back()` when the previous entry is in-app, otherwise `/`.
-  - Title, and a subtitle such as "Series · S1 · E2 · Title".
+  - Back: `history.back()` when the previous entry is in-app, otherwise `/`. It never leaves the
+    app.
+  - Title, and a subtitle such as "Series · S1 · E2 · Title" (the full text is in `title`). The
+    document title follows the item.
   - Chat (watch-party panel).
   - Report a problem.
 - **Centre:**
   - Big play/pause (tap targets of at least 44 px).
   - Buffering spinner.
-  - Seek feedback chips ("−10 s", "+30 s").
-  - The `switching` indicator.
+  - Feedback chips ("−10 s", "+30 s", "Live TV can't seek").
+  - A status stack with "Switching stream…" and a network pill (`role="status"`) shown while
+    buffered playback continues: "You're offline" after 1.5 s offline, or "Reconnecting…" after
+    3 s without the app WebSocket.
 - **Bottom:**
   - Seek bar:
-    - buffered ranges, chapter ticks, and segment bands;
+    - buffered ranges and chapter ticks, with segment bands in their own lane below the track;
     - a hover/scrub tooltip with the trickplay thumbnail (sprite cropped by CSSOM
-      `background-position`), the time, and the chapter name;
-    - keyboard operable with `role="slider"` and `aria-valuetext`.
-  - Times: elapsed, plus remaining or total (click toggles).
-  - Controls row: play/pause, skip back/forward (labelled with the seconds), previous/next,
-    volume (button plus slider; the slider is hidden on touch), and live badge/programme
-    progress for live.
-  - Right side: subtitles (CC), audio, settings, episodes/channels panel, chapters panel, PiP,
-    AirPlay (only when available), fullscreen.
+      `background-position`), the time, and the chapter name. It also shows briefly for keyboard
+      seeks;
+    - `role="slider"` with `aria-valuetext`. `←`/`→` step by the skip lengths (Shift for the
+      larger step), PageUp/PageDown by 60 s, and Home/End jump to the ends.
+  - Times: elapsed, plus a toggle cycling total, remaining, and "Ends at hh:mm" (not on live; it
+    accounts for the playback rate). On mobile, a speed badge next to the time opens the Speed
+    menu while the rate isn't 1×.
+  - Controls row: play/pause, skip back/forward (labelled with the skip lengths),
+    previous/next, and volume (button plus slider; the slider is hidden on touch). Live TV shows
+    the LIVE badge and programme progress instead. While `behind_live`, the badge becomes a
+    "Go live" button (`aria-label="Jump to live"`).
+  - Right side: subtitles (CC), audio, settings, episodes (channels on Live TV, with a TV icon),
+    chapters, PiP, AirPlay (only when available, and in Settings below 400 px), and fullscreen.
+    CC and Settings look "indicated" while something non-default is active.
+- **Subtitles (CC) menu:** Off and each track. Tags show Forced, SDH, and the renderer only when the
+  title doesn't already say so; burned-in tracks get an amber Burn-in tag. Below the list:
+  - **Style** (subtitle appearance): size, color, background, outline (forced on when there's no
+    background), position, and font, with a preview over light and dark samples. Cues are drawn
+    with `-webkit-text-stroke` and `paint-order`, scaled to the cue size, never `text-shadow`.
+  - **Subtitle offset**, shown while a subtitle is active and disabled for burned-in tracks:
+    ±0.1 s, ±0.5 s, ±1 s, and ±5 s steps, and Reset.
+  - **Secondary subtitle** (text tracks only).
+- **Audio menu:** the audio tracks.
 - **Settings menu:**
-  - Quality (Auto and the presets, the current bitrate on the Auto row).
+  - Quality: Auto (with the current bitrate) and the presets no taller than the source, labelled
+    resolution first, with the source tier marked "Original".
   - Speed (`PLAYER_PLAYBACK_RATES`).
-  - Aspect.
-  - Subtitle appearance: size, colour, background, outline, position, font. Rendered with
-    `-webkit-text-stroke` + `paint-order`, never `text-shadow`.
-  - Subtitle offset (±0.1 s steps, reset).
-  - Secondary subtitle.
+  - Aspect ratio.
   - Version (when there are two or more).
-  - Skip segment behaviour per type.
-  - Autoplay next episode.
+  - Skip segments: Ask, Skip, or Ignore for each segment type.
+  - Skip lengths: back 5/10/15/30 s and forward 10/15/30/60 s, stored in the player prefs. The
+    skip buttons, arrow keys, seek slider, double-tap seek, and shortcuts dialog follow them.
+  - Autoplay next (episodes with a next item only).
+  - Repeat this video (session only, not on live; it suppresses Up Next).
+  - Picture-in-picture (mobile) and AirPlay (below 400 px).
   - Playback info (stats panel).
-  - Keyboard shortcuts.
+  - Keyboard shortcuts (hidden on touch-only devices).
 - **Overlays:**
   - **Resume prompt** (`AwaitingStart`): backdrop, title, "Resume from 12:14" (primary,
-    focused) and "Start over". The autoplay-blocked variant shows one big Play.
-  - **Skip button:** "Skip intro" / "Skip recap" / "Skip credits" / "Skip preview" /
-    "Skip ad", bottom-right, focusable, `Enter` activates.
-  - **Up Next card:** thumbnail, "Up next · S1 E3", title, countdown, "Play now" and "Cancel".
-    With autoplay off it shows no countdown.
-  - **End card** (no next item): "Watch again" and "Back".
-  - **Error panel:** title, detail, Try again (if recoverable), Report a problem, Back.
-  - **Stats panel** (top-left, monospace values):
+    focused), and "Start over". The watched and remaining times always add up to the runtime.
+    When the browser blocks autoplay, a card with one Play button replaces it.
+  - **Skip button:** "Skip intro" / "Skip recap" / "Skip preview" / "Skip ad", bottom-right,
+    focusable; `Enter` activates. During the credits, the Up Next card replaces it.
+  - **Up Next card:** thumbnail, "Up next · S1 E3", title, a countdown ("Paused · N s left" while
+    paused), "Play now", and "Cancel". It is width-capped, and on short landscape the centre
+    transport moves aside. With autoplay off it shows no countdown.
+  - **End card** (no next item): "Watch again" (focused) and "Back".
+  - **Error card:** the item title, the detail, Try again (when recoverable, focused), Report a
+    problem, and Back (primary and focused when the error isn't recoverable). When the browser is
+    offline, the card says so, hides Report, and retries once the connection returns.
+  - **Stats panel** (top-left, monospace values, scrollable). It is hidden behind the resume,
+    end, and error cards, and polls the server only while visible. It shows:
     - engine and play method;
     - container and video/audio codecs;
     - resolution and decoded size;
@@ -1014,48 +1056,70 @@ with it.
     - transcode reasons, humanized with `api::humanize_transcode_reason`;
     - hardware acceleration and transcode progress;
     - dropped/total frames, buffer ahead, and bandwidth estimate.
-- **Panels** (side sheet on desktop, bottom sheet on mobile):
-  - Episodes, grouped by season, with progress bars; the current episode is highlighted.
+- **Panels:**
+  - Episodes, grouped by season, with progress bars. The current row shows live progress and a
+    "Watching" or "Paused" badge. Selecting it doesn't reload the item; on compact it closes the
+    sheet.
   - Chapters, with thumbnails when available.
-  - Channels, for live TV.
-  - Chat (`player::integrations::WatchPartyPanel`).
+  - Channels, for live TV, with the same current-row behaviour.
+  - Chat (`player::integrations::WatchPartyPanel`), embedded under a single header.
 - **Text cue overlay:**
-  - Rendered from `active_cues` (primary) and `secondary_cues` (above the primary).
-  - Positioned bottom, raised, or top. It rises above the OSD when the OSD is visible.
+  - Rendered from `active_cues` (primary) and `secondary_cues` (above the primary, and smaller at
+    every size). The appearance is read once per render through a memo.
+  - The cue size scales with the player (container query units, never below 12 px).
+  - Positioned bottom, raised, or top. It rises above the OSD when the OSD is visible, and above
+    the skip button or Up Next card.
   - `white-space: pre-line`, text nodes only.
-- **Keyboard** (ignored while typing in inputs):
+- **Keyboard.** Shortcuts are ignored while typing (including IME composition) and act only while
+  Playing, Paused, or Buffering; Esc, `?`, and Tab always work. Held keys repeat only for arrow
+  seeks and volume. A focused button keeps its own Enter and Space. `Ctrl`/`Cmd+K` (global search)
+  is off on `/watch`.
 
   | Key | Action |
   | --- | --- |
   | `Space`/`K` | Play/pause |
-  | `J`/`←` | Back by the skip-back length |
-  | `L`/`→` | Forward by the skip-forward length |
+  | `J`/`←` | Back by the skip-back length (`Shift+←`: the larger step) |
+  | `L`/`→` | Forward by the skip-forward length (`Shift+→`: the larger step) |
   | `↑`/`↓` | Volume ±5 % |
   | `M` | Mute |
   | `F` | Fullscreen |
   | `C` | Cycle subtitles |
-  | `A` | Cycle audio |
+  | `A` | Cycle audio ("Only one audio track" when there's nothing to cycle) |
+  | `G` / `H` | Subtitle offset −0.1 s / +0.1 s |
   | `P` | PiP |
-  | `N` / `Shift+P` | Next / previous |
+  | `N` / `Shift+P` | Next / previous episode or channel |
   | `S` | Skip segment |
   | `0`–`9` | Seek to 0–90 % |
-  | `Home`/`End` | Start / end |
+  | `Home`/`End` | Start / end (on Live TV, `End` goes live) |
+  | `PageUp`/`PageDown` | Next / previous chapter |
   | `,`/`.` | Frame step while paused |
   | `<`/`>` | Speed down/up |
   | `I` | Stats |
   | `?` | Shortcuts help |
-  | `Esc` | Close active dialog/menu/panel, then playback info, then exit fullscreen |
+  | `Esc` | Close the shortcuts help, then step back one menu level, then close the panel, then playback info, then exit fullscreen |
+
+  The larger step is the skip length doubled, at least 30 s and at most 300 s.
 
 - **Touch:**
-  - Single tap toggles the OSD.
-  - Double tap on the left or right third seeks back or forward, with ripple feedback.
-  - On mobile (`< 768 px`), top and bottom controls show icons only (`>= 44 px` tap targets), skip back/forward and previous/next flank the centered play/pause button, Picture-in-Picture moves into the Settings menu so the bottom row stays uncrowded, the volume slider and desktop keycap badges are hidden, and menus/panels present as docked bottom sheets with a top grip bar.
-  - On desktop, clicking the empty stage toggles play/pause (delayed briefly so double-click toggles fullscreen without flickering).
+  - A single tap toggles the OSD. Taps in the centre third respond at once.
+  - A double tap on the left or right third seeks by the skip lengths, with ripple feedback. On
+    touch it never toggles fullscreen.
+  - A tap that closes a menu or sheet doesn't also toggle playback.
+  - On mobile (`< 768 px`), the top and bottom bars show icons only (`>= 44 px` tap targets),
+    skip back/forward and previous/next flank the centred play/pause button, Picture-in-picture
+    moves into Settings, and the volume slider and keycap hints are hidden.
+  - Home poster play badges are always visible on touch devices.
+- **Mouse:** clicking the empty stage toggles play/pause after 190 ms, so a double click toggles
+  fullscreen instead. Hover styles apply only on hover-capable devices.
 - **Accessibility:**
-  - Every control has an `aria-label`. Menus use `role="menu"`/`menuitemradio` with
-    `aria-checked`.
-  - An `aria-live="polite"` region announces track, speed, and quality changes.
-  - Focus is trapped in open menus and panels.
+  - Every control has an accessible name. Each menu is a `role="dialog"` holding `role="menu"`
+    lists with `menuitemradio` and `aria-checked`, and its trigger has `aria-haspopup="dialog"`.
+    `→` opens a submenu row, and the arrow keys move within radio groups (roving `tabindex`).
+  - An `aria-live="polite"` region announces track, speed, quality, fullscreen, and PiP changes.
+  - Focus is trapped in menus and modal sheets, but not in docked panels. Closing with the
+    keyboard returns focus to the trigger; closing with the pointer focuses the stage. Cards
+    focus their primary action.
+  - Touch targets are at least 44 px under `(pointer: coarse)`.
   - `prefers-reduced-motion` turns off transitions.
 - **AetherFlow contract** (`crates/mchub-web/tests/design_contract.rs`):
   - no gradients, `backdrop-filter`, `text-shadow`, or `drop-shadow`;
@@ -1099,10 +1163,12 @@ The server-side snapshot work is in `crates/mchub-server/src/issues.rs` and
 - **Watch party (`WatchPartyPanel`):**
   - Mounted by the player UI with `controller: PlayerController` and `on_close: Callback<()>`;
     fills its host container (`width: 100%; height: 100%; min-width: 0; min-height: 0`) so it fits
-    both a ~380 px desktop side sheet and a 360 px mobile bottom sheet. Carries `data-ui="v2"` so
-    shared AetherFlow v2 primitives stay styled independently of the host wrapper.
+    both the 380 px docked panel and the compact layouts ([§8](#8-player-ui)). Embedded in the
+    player it shows a single header with the channel name as its subtitle. Carries `data-ui="v2"`
+    so shared AetherFlow v2 primitives stay styled independently of the host wrapper.
   - Shows the title's default chat channel (`MediaKind::default_channel()`) in a compact live
-    view: loads the last 50 top-level messages (`GET /api/hub/chat/channels/{slug}/messages?limit=50`),
+    view: loads the last 50 top-level messages (`GET /api/hub/chat/channels/{slug}/messages?limit=50`;
+    the live list keeps 50, or up to 300 while scrolled up),
     subscribes over WebSocket (`WsClientEvent::Subscribe`), resyncs on `resync_epoch`, and handles
     `MessageCreated` (including reply-count increments), `MessageUpdated` (preserving
     `viewer_reacted`), `MessageDeleted`, `MessageReactionUpdated` (with one-click toggle on
@@ -1112,20 +1178,24 @@ The server-side snapshot work is in `crates/mchub-server/src/issues.rs` and
     cannot interrupt playback. Bodies are rendered as text nodes only (never `inner_html`),
     reusing `mchub_models::parse_message_segments` for `@mentions` and interactive spoiler toggles.
   - The composer posts via `POST /api/hub/chat/channels/{slug}/messages` with the current title's
-    `MediaRef` attached and an optional timestamp toggle chip (`at 12:34`, hidden on live TV) that
-    prefixes `[m:ss] ` or `[h:mm:ss] ` unless the draft already begins with one. Leading
-    `[m:ss]`/`[h:mm:ss]` tags in messages matching the current `item.id` render as seek buttons
-    calling `controller.seek_to` (disabled until the session is seekable; static text on live TV).
+    `MediaRef` attached and an optional timestamp toggle chip (hidden on live TV). Turning the chip
+    on latches the current position (`at 12:34`) until the message is sent or the chip is turned
+    off, and the message is prefixed with `[m:ss] ` or `[h:mm:ss] ` unless the draft already
+    begins with one. Leading `[m:ss]`/`[h:mm:ss]` tags in messages matching the current `item.id`
+    render as seek buttons calling `controller.seek_to` (disabled until the session is seekable;
+    static text on live TV). On compact layouts a seek button also closes the chat sheet so the
+    video shows.
   - Archived channels replace the composer with the compact read-only archived banner (and HTTP
     `409` responses refresh channel state). Active mute (`403`), rate-limit (`429`), validation, and
     network errors render inline inside the panel (`role="alert"`) so they stay visible even in
     fullscreen. Non-`Escape` keystrokes stop propagation inside the composer textarea so player
-    shortcuts cannot hijack typing; `Escape` invokes `on_close`.
+    shortcuts cannot hijack typing (Tab still moves focus out, and IME composition is left
+    alone); `Escape` invokes `on_close`. The composer takes focus on open only on desktop.
   - Matches `pages/discuss.rs` read tracking by calling `POST /api/hub/chat/channels/{slug}/read`
     for non-archived channels on initial bottom-scrolled load, on outbound send, when new messages
     arrive while following the bottom, and when jumping/scrolling back to the latest message.
 - **Report a problem (`report_problem`):**
-  1. Pause playback (`controller.pause()`).
+  1. Pause playback (`controller.pause()`) and leave fullscreen and Picture-in-Picture.
   2. When item metadata is loaded, set `AppContext.issue_draft` with:
      - `media_kind` (`MediaKind::Series` for episodes to match `MediaKind::ISSUE_CHOICES` and
        `/issues` media filtering, `MediaKind::LiveTv` for live channels, otherwise `item.kind`);
@@ -1134,12 +1204,22 @@ The server-side snapshot work is in `crates/mchub-server/src/issues.rs` and
        `item.title`);
      - `media_detail`, e.g. `"S01E02 · at 12:34"` for episodes (falling back to the resume position
        before a session starts), `"Channel 101 · Evening Bulletin"` for live TV, or `"at 1:02:03"`
-       for movies.
+       for movies;
+     - `platform: Web` and `from_native_player: true`;
+     - `diagnostics`: a short plain-text summary of the player state (the error, if any; engine
+       and play method; transcode reasons; codecs and resolution; and similar), with no handles
+       or URLs.
   3. Navigate to `/issues?new=1`. When `pages/issues.rs` consumes `issue_draft`, it skips hydrating
      an older synced `issue:new` draft on mount, preserves/re-triggers the
      `/api/hub/issues/playback-context` fetch even if the report drawer effect already ran while
      open, checks for duplicate reports, and highlights the "TV show" choice for both `Series` and
-     `Episode` drafts.
+     `Episode` drafts. For a draft from the player it also:
+     - preselects Web browser and applies the playback snapshot without the "Yes, use this"
+       confirmation;
+     - shows the diagnostics in a "Playback diagnostics attached from player" card and appends
+       them to the description on submit;
+     - offers a "Back to watching" link (and a toast action after submitting) that reopens
+       `/watch/{id}`.
 
   The server makes `/api/hub/issues/playback-context` prefer the user's most recent native
   player handle, whether live or stopped within the last 10 minutes, over Jellyfin session

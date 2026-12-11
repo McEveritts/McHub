@@ -14,7 +14,7 @@ All notable changes to **McHub** are documented in this file.
   - Playback is reported to Jellyfin's `/Sessions/Playing` as start, progress, ping and stopped. The stop is also reported on `pagehide`, and idle handles are reaped after 5 minutes with their Live TV streams released.
   - The Jellyfin token never reaches the browser.
 - **Player features**:
-  - resume prompt
+  - resume prompt, or a direct resume from Continue Watching (`?start=resume`)
   - audio tracks
   - text, ASS (with attached fonts) and bitmap subtitles, plus a secondary subtitle with appearance and offset settings
   - quality and bitrate cap
@@ -22,17 +22,18 @@ All notable changes to **McHub** are documented in this file.
   - playback speed and aspect ratio
   - chapters with trickplay thumbnails
   - media segments with skip intro/credits, falling back to chapter names
+  - configurable skip lengths, an "Ends at" clock and repeat
   - Up Next with autoplay
-  - episode, chapter and channel panels, with Live TV channel zapping
+  - episode, chapter and channel panels, with Live TV channel zapping and a "Go live" button after pausing
   - picture-in-picture, fullscreen and AirPlay
   - Media Session controls
   - playback info
   - full keyboard shortcuts (`?`) and touch double-tap seek
-  - an immersive watch layout in dark and light themes
+  - an immersive, always-dark watch layout: on wide screens, panels dock beside the video; on phones and tablets, they become sheets
 - **Player integrations**:
   - Home **Watch** buttons open the native player, with **Open in Jellyfin** kept as a secondary action.
   - The player has a watch-party chat panel with `[m:ss]` seek chips.
-  - **Report a problem** pauses playback and pre-fills an issue with the playback context.
+  - **Report a problem** pauses playback and pre-fills an issue with the playback context, Web browser and the player's diagnostics, with a "Back to watching" link.
 - **Demo mode playback**: Demo items play an embedded sample clip, and `preview-*` ids drive every player state without a Jellyfin server.
 - **Docs**: [`docs/NATIVE_PLAYER.md`](docs/NATIVE_PLAYER.md) covers the architecture, security model, API, Jellyfin 12.4 behaviour, UI, integrations, licensing and the parity matrix.
 
