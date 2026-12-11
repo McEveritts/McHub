@@ -431,7 +431,12 @@ impl Db {
         Ok(())
     }
 
-    pub fn audit_exists(&self, action: &str, target_type: &str, target_id: &str) -> ApiResult<bool> {
+    pub fn audit_exists(
+        &self,
+        action: &str,
+        target_type: &str,
+        target_id: &str,
+    ) -> ApiResult<bool> {
         let conn = self.conn()?;
         let exists: bool = conn.query_row(
             "SELECT EXISTS(

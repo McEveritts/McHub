@@ -53,13 +53,11 @@ fn safe_github_url(raw: &str) -> Option<String> {
 
 fn safe_https_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    trimmed
-        .starts_with("https://")
-        .then(|| trimmed.to_string())
+    trimmed.starts_with("https://").then(|| trimmed.to_string())
 }
 
 fn is_restart_status(status: u16) -> bool {
-    status == 0 || matches!(status, 502 | 503 | 504)
+    status == 0 || matches!(status, 502..=504)
 }
 
 /// Distinguishes transport/reverse-proxy gateway drops from structured JSON `ApiError`
@@ -917,7 +915,11 @@ pub fn AdminUpdatesPanel(
     };
 
     let notify_reload_available = move |tone: &'static str, ver: String, verb: &'static str| {
-        let clean = ver.trim().strip_prefix('v').unwrap_or(ver.trim()).to_string();
+        let clean = ver
+            .trim()
+            .strip_prefix('v')
+            .unwrap_or(ver.trim())
+            .to_string();
         let _ = ctx.server_update_dismissed.try_set(false);
         let _ = ctx.server_updated_version.try_set(Some(clean.clone()));
         ctx.show_toast_with_action(
@@ -929,52 +931,51 @@ pub fn AdminUpdatesPanel(
         );
     };
 
-    let finish_terminal_op = move |op: &UpdateOperationSummary,
-                                   fresh_status: Option<&UpdateStatusResponse>| {
-        remove_storage(ACTIVE_OP_STORAGE_KEY);
-        let _ = tracked_op_id.try_set(None);
-        let _ = tracked_op.try_set(Some(op.clone()));
-        let _ = just_started_op.try_set(false);
-        let _ = poll_notice.try_set(None);
-        let _ = poll_timed_out.try_set(None);
-        ctx.check_server_build_skew();
+    let finish_terminal_op =
+        move |op: &UpdateOperationSummary, fresh_status: Option<&UpdateStatusResponse>| {
+            remove_storage(ACTIVE_OP_STORAGE_KEY);
+            let _ = tracked_op_id.try_set(None);
+            let _ = tracked_op.try_set(Some(op.clone()));
+            let _ = just_started_op.try_set(false);
+            let _ = poll_notice.try_set(None);
+            let _ = poll_timed_out.try_set(None);
+            ctx.check_server_build_skew();
 
-        let reload_ver = fresh_status.and_then(build_changed_from_baseline);
-        match op.state {
-            UpdateOperationState::Succeeded => {
-                if let Some(ver) = reload_ver {
-                    let verb = match op.action {
-                        UpdateOperationAction::Apply => "updated",
-                        UpdateOperationAction::Rollback => "rolled back",
-                    };
-                    notify_reload_available("ok", ver, verb);
-                } else {
-                    let msg = match op.action {
-                        UpdateOperationAction::Apply => "Update completed.",
-                        UpdateOperationAction::Rollback => "Rollback completed.",
-                    };
-                    ctx.show_toast("ok", msg);
+            let reload_ver = fresh_status.and_then(build_changed_from_baseline);
+            match op.state {
+                UpdateOperationState::Succeeded => {
+                    if let Some(ver) = reload_ver {
+                        let verb = match op.action {
+                            UpdateOperationAction::Apply => "updated",
+                            UpdateOperationAction::Rollback => "rolled back",
+                        };
+                        notify_reload_available("ok", ver, verb);
+                    } else {
+                        let msg = match op.action {
+                            UpdateOperationAction::Apply => "Update completed.",
+                            UpdateOperationAction::Rollback => "Rollback completed.",
+                        };
+                        ctx.show_toast("ok", msg);
+                    }
+                }
+                UpdateOperationState::RolledBack => {
+                    if let Some(ver) = reload_ver {
+                        notify_reload_available("warn", ver, "rolled back");
+                    } else {
+                        ctx.show_toast("warn", "Update rolled back to the previous release slot.");
+                    }
+                }
+                UpdateOperationState::RecoveryRequired => {
+                    ctx.show_toast("bad", "Update requires manual host recovery.");
+                }
+                _ => {
+                    let msg = op.error.clone().unwrap_or_else(|| {
+                        format!("Operation {}.", op.state.label().to_lowercase())
+                    });
+                    ctx.show_toast("bad", msg);
                 }
             }
-            UpdateOperationState::RolledBack => {
-                if let Some(ver) = reload_ver {
-                    notify_reload_available("warn", ver, "rolled back");
-                } else {
-                    ctx.show_toast("warn", "Update rolled back to the previous release slot.");
-                }
-            }
-            UpdateOperationState::RecoveryRequired => {
-                ctx.show_toast("bad", "Update requires manual host recovery.");
-            }
-            _ => {
-                let msg = op
-                    .error
-                    .clone()
-                    .unwrap_or_else(|| format!("Operation {}.", op.state.label().to_lowercase()));
-                ctx.show_toast("bad", msg);
-            }
-        }
-    };
+        };
 
     let start_polling = move |op_id_opt: Option<String>, started_now: bool| {
         let Some(gen) = poll_gen.try_update(|g| {
@@ -1055,8 +1056,7 @@ pub fn AdminUpdatesPanel(
                             .operation
                             .as_ref()
                             .filter(|o| {
-                                o.state.is_active()
-                                    || wanted_id.as_deref() == Some(o.id.as_str())
+                                o.state.is_active() || wanted_id.as_deref() == Some(o.id.as_str())
                             })
                             .cloned()
                             .or_else(|| {
@@ -1080,8 +1080,8 @@ pub fn AdminUpdatesPanel(
                                     Ok(summary) => resolved = Some(summary),
                                     Err(err) if is_restart_status(err.status) => {
                                         saw_restart = true;
-                                        let _ = poll_notice
-                                            .try_set(Some(RESTARTING_LABEL.to_string()));
+                                        let _ =
+                                            poll_notice.try_set(Some(RESTARTING_LABEL.to_string()));
                                         continue;
                                     }
                                     Err(err) if err.status == 404 => {
@@ -1148,7 +1148,9 @@ pub fn AdminUpdatesPanel(
     };
 
     let load_status = move || {
-        let had_data = status_data.try_with_untracked(Option::is_some).unwrap_or(false);
+        let had_data = status_data
+            .try_with_untracked(Option::is_some)
+            .unwrap_or(false);
         if !had_data {
             let _ = initial_loading.try_set(true);
         }
@@ -1336,10 +1338,8 @@ pub fn AdminUpdatesPanel(
                     let mut rate_limited = false;
                     if can_check {
                         let _ = checking.try_set(true);
-                        match api_post_empty::<UpdateStatusResponse>(
-                            "/api/hub/admin/updates/check",
-                        )
-                        .await
+                        match api_post_empty::<UpdateStatusResponse>("/api/hub/admin/updates/check")
+                            .await
                         {
                             Ok(checked) => apply_status(checked),
                             Err(err) if err.status == 429 => {

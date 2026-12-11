@@ -617,26 +617,26 @@ impl Config {
                 "MCHUB_UPDATE_REPO must be a valid GitHub 'owner/repo' slug (got '{update_repo}')"
             );
         }
-        let update_allowed_authors: Vec<String> = match env_non_empty("MCHUB_UPDATE_ALLOWED_AUTHORS")
-        {
-            Some(raw) => {
-                let list: Vec<String> = raw
-                    .split(',')
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                if list.is_empty() {
-                    anyhow::bail!(
-                        "MCHUB_UPDATE_ALLOWED_AUTHORS must contain at least one author login"
-                    );
+        let update_allowed_authors: Vec<String> =
+            match env_non_empty("MCHUB_UPDATE_ALLOWED_AUTHORS") {
+                Some(raw) => {
+                    let list: Vec<String> = raw
+                        .split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if list.is_empty() {
+                        anyhow::bail!(
+                            "MCHUB_UPDATE_ALLOWED_AUTHORS must contain at least one author login"
+                        );
+                    }
+                    list
                 }
-                list
-            }
-            None => crate::updater::version::DEFAULT_ALLOWED_AUTHORS
-                .iter()
-                .map(|s| (*s).to_string())
-                .collect(),
-        };
+                None => crate::updater::version::DEFAULT_ALLOWED_AUTHORS
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect(),
+            };
         let update_github_token = env_non_empty("MCHUB_UPDATE_GITHUB_TOKEN");
         let update_check_interval_hours = match env_non_empty("MCHUB_UPDATE_CHECK_INTERVAL_HOURS") {
             Some(raw) => raw
@@ -653,8 +653,8 @@ impl Config {
         let update_state_dir = env_non_empty("MCHUB_UPDATE_STATE_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/var/lib/mchub-updater"));
-        let update_service_name = env_non_empty("MCHUB_UPDATE_SERVICE_NAME")
-            .unwrap_or_else(|| "mchub".to_string());
+        let update_service_name =
+            env_non_empty("MCHUB_UPDATE_SERVICE_NAME").unwrap_or_else(|| "mchub".to_string());
         if !crate::updater::version::is_valid_service_name(&update_service_name) {
             anyhow::bail!(
                 "MCHUB_UPDATE_SERVICE_NAME contains invalid characters (got '{update_service_name}')"

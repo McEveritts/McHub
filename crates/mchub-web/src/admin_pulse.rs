@@ -662,7 +662,6 @@ pub fn AdminOpsDrawer(
                         confirm_archive.try_set(None);
                     } else if let Some(cb) = dismiss_subconfirm.try_get_untracked().flatten() {
                         let _ = cb.try_run(());
-                        return;
                     } else {
                         open.try_set(false);
                     }

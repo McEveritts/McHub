@@ -456,7 +456,11 @@ impl UpdaterService {
         };
 
         let last_check = UpdateCheckSummary {
-            checked_at: Some(entry.checked_at.to_rfc3339_opts(SecondsFormat::Millis, true)),
+            checked_at: Some(
+                entry
+                    .checked_at
+                    .to_rfc3339_opts(SecondsFormat::Millis, true),
+            ),
             ok: entry.ok,
             error: entry.error.clone(),
             rate_limited_until: entry
@@ -483,16 +487,14 @@ impl UpdaterService {
             let tag = selected.release.tag_name.clone();
             let hydrated = cached_manifests.get(&tag);
             let manifest = hydrated.and_then(|h| h.manifest.as_ref());
-            let asset_sha256 = hydrated
-                .and_then(|h| h.asset_sha256.clone())
-                .or_else(|| {
-                    manifest.and_then(|m| {
-                        m.artifacts
-                            .iter()
-                            .find(|a| a.name == selected.asset_name)
-                            .map(|a| a.sha256.clone())
-                    })
-                });
+            let asset_sha256 = hydrated.and_then(|h| h.asset_sha256.clone()).or_else(|| {
+                manifest.and_then(|m| {
+                    m.artifacts
+                        .iter()
+                        .find(|a| a.name == selected.asset_name)
+                        .map(|a| a.sha256.clone())
+                })
+            });
             let (is_upgrade, is_downgrade) = match &current_parsed {
                 Some(cur) => (selected.version > *cur, selected.version < *cur),
                 None => (selected.version.to_string() != current.version, false),
@@ -503,12 +505,12 @@ impl UpdaterService {
             let cand_schema = manifest.map(|m| m.db_schema_version);
             let schema_change =
                 classify_schema_change(live_schema, live_min_reader, cand_schema, is_downgrade);
-            let requires_schema_restore = matches!(
-                schema_change,
-                UpdateSchemaChange::IncompatibleDowngrade
-            ) || (is_downgrade && schema_change == UpdateSchemaChange::Unknown);
+            let requires_schema_restore =
+                matches!(schema_change, UpdateSchemaChange::IncompatibleDowngrade)
+                    || (is_downgrade && schema_change == UpdateSchemaChange::Unknown);
 
-            let protocol_ok = manifest.is_some_and(|m| m.updater_protocol >= UPDATER_PROTOCOL_VERSION);
+            let protocol_ok =
+                manifest.is_some_and(|m| m.updater_protocol >= UPDATER_PROTOCOL_VERSION);
             if mode == UpdateMode::Systemd && is_upgrade && manifest.is_some() && !protocol_ok {
                 skipped.push(UpdateSkippedRelease {
                     tag: tag.clone(),
@@ -634,17 +636,15 @@ async fn hydrate_candidate_metadata(
                 serde_json::from_str::<ReleaseManifest>(&raw_manifest)
                     .ok()
                     .filter(|m| {
-                        asset_sha256
-                            .as_deref()
-                            .is_none_or(|sha| {
-                                m.validate_for(
-                                    tag,
-                                    env!("MCHUB_EFFECTIVE_TARGET_ARCH"),
-                                    asset_name,
-                                    sha,
-                                )
-                                .is_ok()
-                            })
+                        asset_sha256.as_deref().is_none_or(|sha| {
+                            m.validate_for(
+                                tag,
+                                env!("MCHUB_EFFECTIVE_TARGET_ARCH"),
+                                asset_name,
+                                sha,
+                            )
+                            .is_ok()
+                        })
                     })
             } else {
                 warn!(tag = %tag, "Skipping release-manifest.json whose SHA-256 did not match sha256sums.txt");
@@ -729,8 +729,9 @@ fn compute_capabilities(
             UpdateCapabilities::default(),
             Some(UpdateDisabledReason {
                 code: "demo_mode".to_string(),
-                message: "Updater checks, channel changes, and host upgrades are disabled in demo mode."
-                    .to_string(),
+                message:
+                    "Updater checks, channel changes, and host upgrades are disabled in demo mode."
+                        .to_string(),
             }),
         ),
         UpdateMode::Off => (
@@ -894,8 +895,7 @@ pub async fn reconcile_receipts_on_startup(state: Arc<AppState>) {
                 "to_version": op.to_version,
                 "exit_code": op.exit_code,
             });
-            if let Err(err) =
-                db.record_audit(None, action, "update", &op.id, &summary, Some(&meta))
+            if let Err(err) = db.record_audit(None, action, "update", &op.id, &summary, Some(&meta))
             {
                 warn!(error = %err, op_id = %op.id, "Failed to reconcile updater audit entry");
                 continue;
@@ -1212,7 +1212,12 @@ async fn apply_update(
     let lock_held = tokio::task::spawn_blocking(move || is_manager_lock_held(&state_dir))
         .await
         .unwrap_or(false);
-    if status.operation.as_ref().is_some_and(|op| op.state.is_active()) || lock_held {
+    if status
+        .operation
+        .as_ref()
+        .is_some_and(|op| op.state.is_active())
+        || lock_held
+    {
         return Err(ApiError::Conflict(
             "An update operation is already in progress.".into(),
         ));
@@ -1370,7 +1375,12 @@ async fn rollback_update(
     let lock_held = tokio::task::spawn_blocking(move || is_manager_lock_held(&state_dir))
         .await
         .unwrap_or(false);
-    if status.operation.as_ref().is_some_and(|op| op.state.is_active()) || lock_held {
+    if status
+        .operation
+        .as_ref()
+        .is_some_and(|op| op.state.is_active())
+        || lock_held
+    {
         return Err(ApiError::Conflict(
             "An update operation is already in progress.".into(),
         ));

@@ -231,10 +231,7 @@ async fn run_server() -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn shutdown_signal(
-    shutdown_tx: watch::Sender<bool>,
-    chat: mchub_server::chat::ChatHub,
-) {
+async fn shutdown_signal(shutdown_tx: watch::Sender<bool>, chat: mchub_server::chat::ChatHub) {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };

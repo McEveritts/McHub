@@ -1111,7 +1111,8 @@ impl AppContext {
                             if ctx
                                 .toast
                                 .try_with_untracked(|t| {
-                                    t.as_ref().is_some_and(|item| item.message == "Back online.")
+                                    t.as_ref()
+                                        .is_some_and(|item| item.message == "Back online.")
                                 })
                                 .unwrap_or(false)
                             {
@@ -1478,9 +1479,11 @@ mod tests {
         }
 
         // Partial echo (older state) must NOT clear the queue.
-        let mut stale = UserWorkspaceState::default();
-        stale.theme = "light".to_string();
-        stale.last_path = "/".to_string();
+        let stale = UserWorkspaceState {
+            theme: "light".to_string(),
+            last_path: "/".to_string(),
+            ..Default::default()
+        };
         q.ack_workspace_synced(&stale, "dev-1", "dev-1");
         assert_eq!(q.events_to_replay().len(), 1);
 

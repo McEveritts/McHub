@@ -282,6 +282,9 @@ jobs:
     name: Run CI checks
     needs: resolve
     if: needs.resolve.outputs.publish == 'true' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/nightly'
+    permissions:
+      contents: read
+      checks: write
     uses: ./.github/workflows/ci.yml
     with:
       ref: ${{ needs.resolve.outputs.git_sha }}

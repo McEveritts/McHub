@@ -45,8 +45,13 @@ pub fn backoff_delay_secs(completed_attempts: i64) -> i64 {
 pub enum AlertEvent {
     NewIssue(IssueSummary),
     OutageIssue(IssueSummary),
-    VoteThreshold { issue: IssueSummary, threshold: i64 },
-    TestAlert { actor_name: String },
+    VoteThreshold {
+        issue: IssueSummary,
+        threshold: i64,
+    },
+    TestAlert {
+        actor_name: String,
+    },
     SystemUpdate {
         operation_id: String,
         state_label: String,
@@ -283,22 +288,20 @@ pub fn format_alert(event: &AlertEvent, public_url: &str) -> FormattedAlert {
             operation_id,
             state_label,
             summary,
-        } => {
-            FormattedAlert {
-                title: format!("McHub update: {state_label}"),
-                body: summary.clone(),
-                link_url: Some(base.to_string()),
-                ntfy_priority: "4",
-                ntfy_tags: "warning",
-                gotify_priority: 7,
-                pushover_priority: 1,
-                discord_color: 0xD29922,
-                fields: vec![
-                    ("State".to_string(), state_label.clone(), true),
-                    ("Operation".to_string(), operation_id.clone(), true),
-                ],
-            }
-        }
+        } => FormattedAlert {
+            title: format!("McHub update: {state_label}"),
+            body: summary.clone(),
+            link_url: Some(base.to_string()),
+            ntfy_priority: "4",
+            ntfy_tags: "warning",
+            gotify_priority: 7,
+            pushover_priority: 1,
+            discord_color: 0xD29922,
+            fields: vec![
+                ("State".to_string(), state_label.clone(), true),
+                ("Operation".to_string(), operation_id.clone(), true),
+            ],
+        },
     }
 }
 
