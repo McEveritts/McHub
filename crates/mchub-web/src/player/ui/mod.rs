@@ -33,11 +33,10 @@ use self::overlays::{
     CornerActionStack, EndCardOverlay, ErrorOverlay, ResumeOverlay, ShortcutsModal, StatsPanel,
 };
 use self::panels::PlayerPanelHost;
-use self::state::{
-    active_element_is_focus_visible, is_compact_viewport, FeedbackSide, PlayerPanel, UiState,
-};
+use self::state::{active_element_is_focus_visible, FeedbackSide, PlayerPanel, UiState};
 use self::subtitles::SubtitleOverlay;
 
+pub(super) use self::state::is_compact_viewport;
 pub(crate) use self::state::leave_media_modes;
 
 const MOUSE_CLICK_DELAY_MS: u32 = 190;
@@ -105,9 +104,15 @@ pub fn PlayerSurface(controller: PlayerController) -> impl IntoView {
     });
     on_cleanup(move || resize_handle.remove());
 
-    // The engine polls server stats (§4.4) only while the Playback info panel is visible.
+    // The engine polls server stats (§4.4) only while the Playback info panel is visible
+    // and not hidden by a full-stage overlay.
     Effect::new(move |_| {
-        let open = ui.stats_open.get();
+        let status = controller.status.get();
+        let open = ui.stats_open.get()
+            && !matches!(
+                status,
+                PlayerStatus::AwaitingStart | PlayerStatus::Ended | PlayerStatus::Error
+            );
         controller.set_stats_open(open);
     });
 
@@ -233,8 +238,23 @@ pub fn PlayerSurface(controller: PlayerController) -> impl IntoView {
 
     install_keyboard_shortcuts(controller, ui);
 
-    // Dismiss floating menus when clicking outside their containers.
+    let last_pointer_xy = StoredValue::new_local(Cell::new((i32::MIN, i32::MIN)));
+    let mouse_click_seq = RwSignal::new(0u64);
+    let mouse_click_timer = StoredValue::new_local(Option::<Timeout>::None);
+    let touch_tap_seq = RwSignal::new(0u64);
+    let touch_tap_timer = StoredValue::new_local(Option::<Timeout>::None);
+    let last_touch_tap = StoredValue::new_local(Cell::new(Option::<(f64, StageThird)>::None));
+    let last_touch_ms = StoredValue::new_local(Cell::new(0.0_f64));
+    let overlay_dismissed_down = StoredValue::new_local(Cell::new(false));
+
+    // Dismiss floating menus when clicking/tapping outside their containers.
+    // Stamp `last_touch_ms` on touch pointerdown too (never reset on overlay dismissal) and
+    // remember if this pointerdown already dismissed a menu so the matching pointerup/click
+    // never toggles play/pause or hides the OSD.
     let outside_handle = window_event_listener(leptos::ev::pointerdown, move |ev: PointerEvent| {
+        if ev.pointer_type() == "touch" {
+            last_touch_ms.with_value(|c| c.set(js_sys::Date::now()));
+        }
         if ui.active_menu.try_get_untracked().flatten().is_some()
             && !event_within(&ev, ".mh-player-menu")
             && !event_within(&ev, "#mhp-btn-cc")
@@ -242,7 +262,10 @@ pub fn PlayerSurface(controller: PlayerController) -> impl IntoView {
             && !event_within(&ev, "#mhp-btn-settings")
             && !event_within(&ev, ".mh-player-rate-pill")
         {
+            overlay_dismissed_down.with_value(|c| c.set(true));
             ui.close_menu_for(false, Some(controller));
+        } else {
+            overlay_dismissed_down.with_value(|c| c.set(false));
         }
     });
     on_cleanup(move || outside_handle.remove());
@@ -272,14 +295,6 @@ pub fn PlayerSurface(controller: PlayerController) -> impl IntoView {
         pointer_up_handle.remove();
         pointer_cancel_handle.remove();
     });
-
-    let last_pointer_xy = StoredValue::new_local(Cell::new((i32::MIN, i32::MIN)));
-    let mouse_click_seq = RwSignal::new(0u64);
-    let mouse_click_timer = StoredValue::new_local(Option::<Timeout>::None);
-    let touch_tap_seq = RwSignal::new(0u64);
-    let touch_tap_timer = StoredValue::new_local(Option::<Timeout>::None);
-    let last_touch_tap = StoredValue::new_local(Cell::new(Option::<(f64, StageThird)>::None));
-    let last_touch_ms = StoredValue::new_local(Cell::new(0.0_f64));
 
     on_cleanup(move || {
         let _ = mouse_click_timer.try_update_value(|slot| slot.take());
@@ -349,6 +364,12 @@ pub fn PlayerSurface(controller: PlayerController) -> impl IntoView {
         let now = js_sys::Date::now();
         last_touch_ms.with_value(|c| c.set(now));
 
+        if overlay_dismissed_down.with_value(|c| c.replace(false)) {
+            last_touch_tap.with_value(|c| c.set(None));
+            let _ = touch_tap_timer.try_update_value(|slot| slot.take());
+            return;
+        }
+
         if ui.has_modal_overlay_untracked() {
             ui.dismiss_modal_overlays_quietly();
             last_touch_tap.with_value(|c| c.set(None));
@@ -388,8 +409,13 @@ pub fn PlayerSurface(controller: PlayerController) -> impl IntoView {
                         format!("Forward {delta} seconds")
                     });
                 } else if is_live {
-                    ui.show_feedback(FeedbackSide::Center, "Live TV can't seek", false);
-                    ui.announce("Live TV can't seek");
+                    if controller.behind_live.get_untracked() {
+                        ui.show_feedback(FeedbackSide::Center, "Can't seek — use Go live", false);
+                        ui.announce("Live TV can't seek. Select Go live to jump to live.");
+                    } else {
+                        ui.show_feedback(FeedbackSide::Center, "Live TV can't seek", false);
+                        ui.announce("Live TV can't seek");
+                    }
                 }
                 return;
             }
@@ -429,6 +455,11 @@ pub fn PlayerSurface(controller: PlayerController) -> impl IntoView {
 
     let on_stage_click = move |ev: web_sys::MouseEvent| {
         if ev.button() != 0 || is_recent_touch() {
+            return;
+        }
+        if overlay_dismissed_down.with_value(|c| c.replace(false)) {
+            ui.focus_in_osd.set(false);
+            ui.focus_stage();
             return;
         }
         if ui.has_modal_overlay_untracked() {

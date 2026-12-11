@@ -1,12 +1,12 @@
 //! Top bar, center playback/feedback HUD, and bottom transport dock.
 
-use gloo_timers::callback::Interval;
+use gloo_timers::callback::{Interval, Timeout};
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 use web_sys::{FocusEvent, HtmlInputElement, MouseEvent, PointerEvent};
 
 use crate::icons::{Icon, IconName};
-use crate::player::{AspectMode, PlayerController, PlayerStatus, QualityPreference};
+use crate::player::{AspectMode, PlayerController, PlayerStatus, QualityPreference, UpNextReason};
 
 use super::format::{
     format_ends_at, format_rate_chip, format_remaining, format_time, progress_ratio,
@@ -155,12 +155,24 @@ pub fn TopBar(controller: PlayerController, ui: UiState, visible: Signal<bool>) 
                     title="Report a problem"
                     on:click=move |_| crate::player::integrations::report_problem(controller)
                 >
-                    <Icon name=IconName::Flag />
+                    <Icon name=IconName::TriangleAlert />
                     <span class="mh-player-btn-text">"Report"</span>
                 </button>
             </div>
         </header>
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NetBannerState {
+    Offline,
+    Reconnecting,
+}
+
+fn is_browser_online() -> bool {
+    web_sys::window()
+        .map(|w| w.navigator().on_line())
+        .unwrap_or(true)
 }
 
 #[component]
@@ -169,6 +181,72 @@ pub fn CenterStageHud(
     ui: UiState,
     visible: Signal<bool>,
 ) -> impl IntoView {
+    let app_ctx = use_context::<crate::AppContext>();
+    let browser_online = RwSignal::new(is_browser_online());
+    let net_banner = RwSignal::new(Option::<NetBannerState>::None);
+    let net_seq = RwSignal::new(0u64);
+    let net_timer = StoredValue::new_local(Option::<Timeout>::None);
+
+    let offline_handle = window_event_listener(leptos::ev::offline, move |_| {
+        let _ = browser_online.try_set(false);
+    });
+    let online_handle = window_event_listener(leptos::ev::online, move |_| {
+        let _ = browser_online.try_set(true);
+    });
+    on_cleanup(move || {
+        offline_handle.remove();
+        online_handle.remove();
+        let _ = net_timer.try_update_value(|slot| slot.take());
+    });
+
+    // Debounced non-blocking network status pill while playback continues from buffer.
+    Effect::new(move |_| {
+        let online = browser_online.get();
+        let (ws_connected, has_session) = match app_ctx {
+            Some(ctx) => (ctx.ws_connected.get(), ctx.session.with(Option::is_some)),
+            None => (true, false),
+        };
+        let desired = if !online {
+            Some((NetBannerState::Offline, 1_500u32))
+        } else if has_session && !ws_connected {
+            Some((NetBannerState::Reconnecting, 3_000u32))
+        } else {
+            None
+        };
+
+        let seq = net_seq.get_untracked().wrapping_add(1);
+        net_seq.set(seq);
+        let _ = net_timer.try_update_value(|slot| slot.take());
+
+        match desired {
+            None => {
+                net_banner.set(None);
+            }
+            Some((state, delay_ms)) => {
+                if net_banner.with_untracked(Option::is_some) {
+                    net_banner.set(Some(state));
+                } else {
+                    let timer = Timeout::new(delay_ms, move || {
+                        if net_seq.try_get_untracked() == Some(seq) {
+                            let _ = net_banner.try_set(Some(state));
+                        }
+                    });
+                    let _ = net_timer.try_set_value(Some(timer));
+                }
+            }
+        }
+    });
+
+    let show_net_banner = move || {
+        if matches!(
+            controller.status.get(),
+            PlayerStatus::Error | PlayerStatus::Idle
+        ) {
+            return None;
+        }
+        net_banner.get()
+    };
+
     let status_loading_label = move || match controller.status.get() {
         PlayerStatus::LoadingItem => Some("Loading details…"),
         PlayerStatus::Negotiating => Some("Starting playback…"),
@@ -209,17 +287,55 @@ pub fn CenterStageHud(
     let skip_back_secs = move || controller.prefs.get().skip_back_secs;
     let skip_forward_secs = move || controller.prefs.get().skip_forward_secs;
 
+    let up_next_visible = move || {
+        !ui.repeat_one.get()
+            && ui.active_menu.get().is_none()
+            && controller.status.get() != PlayerStatus::Ended
+            && controller.up_next.with(|u| {
+                u.as_ref()
+                    .is_some_and(|st| st.reason != UpNextReason::Ended)
+            })
+    };
+
     view! {
         <div
             class="mh-player-center-layer"
             data-has-panel=move || ui.active_panel.get().is_some().to_string()
+            data-has-upnext=move || up_next_visible().to_string()
         >
-            <Show when=move || controller.switching.get()>
-                <div class="mh-player-switching" role="status" aria-live="polite">
-                    <span class="mh-spinner mh-player-spinner--sm" aria-hidden="true"></span>
-                    <span>"Switching stream…"</span>
-                </div>
-            </Show>
+            <div class="mh-player-status-stack">
+                <Show when=move || controller.switching.get()>
+                    <div class="mh-player-switching" role="status" aria-live="polite">
+                        <span class="mh-spinner mh-player-spinner--sm" aria-hidden="true"></span>
+                        <span>"Switching stream…"</span>
+                    </div>
+                </Show>
+
+                {move || match show_net_banner() {
+                    Some(NetBannerState::Offline) => Some(view! {
+                        <div
+                            class="mh-player-switching mh-player-network-pill"
+                            data-offline="true"
+                            role="status"
+                            aria-live="polite"
+                        >
+                            <Icon name=IconName::TriangleAlert class="af-icon--sm mh-player-network-icon" />
+                            <span>"You're offline"</span>
+                        </div>
+                    }.into_any()),
+                    Some(NetBannerState::Reconnecting) => Some(view! {
+                        <div
+                            class="mh-player-switching mh-player-network-pill"
+                            role="status"
+                            aria-live="polite"
+                        >
+                            <span class="mh-spinner mh-player-spinner--sm" aria-hidden="true"></span>
+                            <span>"Reconnecting…"</span>
+                        </div>
+                    }.into_any()),
+                    None => None,
+                }}
+            </div>
 
             {move || {
                 let fb = ui.seek_feedback.get()?;
@@ -432,7 +548,7 @@ fn LiveProgramStrip(controller: PlayerController) -> impl IntoView {
                 .flatten();
 
             Some(view! {
-                <div class="mh-player-live-strip" aria-label="Current programme">
+                <div class="mh-player-live-strip" aria-label="Current program">
                     <div class="mh-player-live-meta">
                         <span class="mh-player-live-now">
                             {live.program_title.unwrap_or_else(|| live.channel_name.clone())}
@@ -570,6 +686,7 @@ pub fn BottomBar(
             || controller.aspect.get() != AspectMode::Auto
             || ui.repeat_one.get()
             || controller.subtitle_offset_secs.get().abs() >= 0.05
+            || controller.secondary_subtitle.get().is_some()
     };
 
     let cc_open = move || matches!(ui.active_menu.get(), Some(PlayerMenu::Subtitles(_)));
@@ -610,6 +727,30 @@ pub fn BottomBar(
                             <SeekBar controller=controller ui=ui />
                             <div class="mh-player-time-mobile">
                                 <span class="mh-player-time-val">{elapsed_text}</span>
+                                <Show when=show_rate_pill>
+                                    <button
+                                        id="mhp-btn-rate-mobile"
+                                        type="button"
+                                        class="mh-player-rate-pill mh-player-rate-pill--mobile"
+                                        aria-haspopup="dialog"
+                                        aria-label=move || {
+                                            format!(
+                                                "Playback speed {}",
+                                                format_rate_chip(controller.playback_rate.get())
+                                            )
+                                        }
+                                        on:click=move |ev: MouseEvent| {
+                                            ui.toggle_menu(
+                                                PlayerMenu::Settings(SettingsView::Speed),
+                                                "mhp-btn-settings",
+                                                ev.detail() == 0,
+                                                controller,
+                                            );
+                                        }
+                                    >
+                                        {move || format_rate_chip(controller.playback_rate.get())}
+                                    </button>
+                                </Show>
                                 <button
                                     type="button"
                                     class="mh-player-time-toggle-sm"
@@ -844,13 +985,36 @@ pub fn BottomBar(
 
                     {move || {
                         if is_live() {
-                            view! {
-                                <span class="mh-player-live-badge" aria-label="Live broadcast">
-                                    <span class="mh-player-live-dot" aria-hidden="true"></span>
-                                    <span>"LIVE"</span>
-                                </span>
+                            if controller.behind_live.get() {
+                                view! {
+                                    <button
+                                        id="mhp-btn-go-live"
+                                        type="button"
+                                        class="mh-player-live-badge mh-player-live-badge--behind"
+                                        aria-label="Jump to live"
+                                        title="Jump to live"
+                                        on:click=move |ev: MouseEvent| {
+                                            controller.go_live();
+                                            ui.show_feedback(FeedbackSide::Center, "Live", false);
+                                            ui.announce("Jumped to live");
+                                            after_pointer_action(&ev, ui);
+                                            ui.bump_osd(controller);
+                                        }
+                                    >
+                                        <span class="mh-player-live-dot" aria-hidden="true"></span>
+                                        <span>"Go live"</span>
+                                    </button>
+                                }
+                                .into_any()
+                            } else {
+                                view! {
+                                    <span class="mh-player-live-badge" aria-label="Live broadcast">
+                                        <span class="mh-player-live-dot" aria-hidden="true"></span>
+                                        <span>"LIVE"</span>
+                                    </span>
+                                }
+                                .into_any()
                             }
-                            .into_any()
                         } else {
                             view! {
                                 <button
@@ -990,7 +1154,13 @@ pub fn BottomBar(
                                 ui.toggle_panel(panel, "mhp-btn-episodes", ev.detail() == 0, controller);
                             }
                         >
-                            <Icon name=IconName::ListVideo />
+                            {move || {
+                                if is_live() {
+                                    view! { <Icon name=IconName::Tv /> }.into_any()
+                                } else {
+                                    view! { <Icon name=IconName::ListVideo /> }.into_any()
+                                }
+                            }}
                         </button>
                     </Show>
 
@@ -1086,7 +1256,7 @@ pub fn BottomBar(
                         <button
                             id="mhp-btn-airplay"
                             type="button"
-                            class="mh-player-icon-btn"
+                            class="mh-player-icon-btn mh-player-airplay-btn"
                             aria-label="AirPlay"
                             title="AirPlay"
                             on:click=move |ev: MouseEvent| {

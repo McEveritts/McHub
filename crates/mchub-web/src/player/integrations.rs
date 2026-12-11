@@ -746,7 +746,7 @@ pub fn WatchPartyPanel(
     let revealed_spoilers = RwSignal::new(HashSet::<String>::new());
 
     let composer_body = RwSignal::new(String::new());
-    let include_timestamp = RwSignal::new(false);
+    let pinned_timestamp_secs = RwSignal::new(Option::<u64>::None);
     let sending = RwSignal::new(false);
     let composer_error = RwSignal::new(None::<String>);
 
@@ -756,6 +756,9 @@ pub fn WatchPartyPanel(
 
     on_cleanup(move || {
         let _ = standalone_focus_timer.try_update_value(|slot| slot.take());
+        if let Some(sub_sig) = channel_subtitle {
+            let _ = sub_sig.try_set(None);
+        }
     });
 
     // Only focus the standalone close button when not embedded; in embedded mode PlayerPanelHost
@@ -905,11 +908,15 @@ pub fn WatchPartyPanel(
                         .flatten();
                     let newest_id = resp.messages.last().map(|m| m.id.clone());
                     let archived = resp.channel.is_archived();
-                    let stored: Vec<StoredMessage> = resp
+                    let mut stored: Vec<StoredMessage> = resp
                         .messages
                         .into_iter()
                         .map(StoredMessage::from_msg)
                         .collect();
+                    if stored.len() > MAX_PANEL_MESSAGES {
+                        let excess = stored.len() - MAX_PANEL_MESSAGES;
+                        stored.drain(..excess);
+                    }
                     let _ = channel_info.try_set(Some(resp.channel));
                     let _ = messages.try_set(stored);
                     let _ = loading.try_set(false);
@@ -951,11 +958,15 @@ pub fn WatchPartyPanel(
         fetch_messages(slug, true);
     });
 
-    // Clear timestamp toggle when switching to a live broadcast.
-    Effect::new(move |_| {
-        if is_live.get() && include_timestamp.get_untracked() {
-            include_timestamp.set(false);
+    // Clear pinned timestamp when switching to a live broadcast or another item.
+    Effect::new(move |prev_item: Option<Option<String>>| {
+        let cur_item = current_match_ctx.with(|c| c.as_ref().map(|x| x.0.clone()));
+        let live = is_live.get();
+        let item_changed = prev_item.is_some_and(|p| p != cur_item);
+        if (live || item_changed) && pinned_timestamp_secs.with_untracked(Option::is_some) {
+            pinned_timestamp_secs.set(None);
         }
+        cur_item
     });
 
     // Re-sync after WebSocket reconnect or server lag close (4000 resync).
@@ -1151,8 +1162,9 @@ pub fn WatchPartyPanel(
             return;
         }
         let raw = composer_body.get_untracked();
-        let ts_secs = (include_timestamp.get_untracked() && !is_live.get_untracked())
-            .then(|| current_whole_secs.get_untracked());
+        let ts_secs = (!is_live.get_untracked())
+            .then(|| pinned_timestamp_secs.get_untracked())
+            .flatten();
         let body = compose_message_body(&raw, ts_secs);
         if body.is_empty() {
             return;
@@ -1182,7 +1194,7 @@ pub fn WatchPartyPanel(
                 Ok(msg) => {
                     let msg_id = msg.id.clone();
                     let _ = composer_body.try_set(String::new());
-                    let _ = include_timestamp.try_set(false);
+                    let _ = pinned_timestamp_secs.try_set(None);
                     if channel_slug.try_get_untracked().flatten().as_deref() == Some(slug.as_str())
                     {
                         let _ = messages.try_update(|list| {
@@ -1550,7 +1562,12 @@ pub fn WatchPartyPanel(
                                                                             format!("Start playback to jump to {title_for_tip}")
                                                                         }
                                                                     }
-                                                                    on:click=move |_| controller.seek_to(secs)
+                                                                    on:click=move |_| {
+                                                                        controller.seek_to(secs);
+                                                                        if super::ui::is_compact_viewport() {
+                                                                            on_close.run(());
+                                                                        }
+                                                                    }
                                                                 >
                                                                     <Icon name=IconName::Clock class="af-icon--sm" />
                                                                     <span>{btn_label.clone()}</span>
@@ -1743,22 +1760,40 @@ pub fn WatchPartyPanel(
                                 }
                             }))}
                             {move || (!is_live.get() && controller.item.with(Option::is_some)).then(|| {
+                                let is_pinned = move || pinned_timestamp_secs.with(Option::is_some);
                                 let ts_label = move || {
-                                    format!("at {}", format_timestamp_secs(current_whole_secs.get() as f64))
+                                    let secs = pinned_timestamp_secs
+                                        .get()
+                                        .unwrap_or_else(|| current_whole_secs.get());
+                                    format!("at {}", format_timestamp_secs(secs as f64))
                                 };
                                 view! {
                                     <button
                                         type="button"
                                         class=move || {
-                                            if include_timestamp.get() {
+                                            if is_pinned() {
                                                 "mh-wp-ts-chip mh-wp-ts-chip--active"
                                             } else {
                                                 "mh-wp-ts-chip"
                                             }
                                         }
-                                        aria-pressed=move || include_timestamp.get().to_string()
-                                        title="Include the current playback timestamp in your message"
-                                        on:click=move |_| include_timestamp.update(|v| *v = !*v)
+                                        aria-pressed=move || is_pinned().to_string()
+                                        title=move || {
+                                            if is_pinned() {
+                                                "Timestamp pinned — click to clear"
+                                            } else {
+                                                "Pin the current playback timestamp to your message"
+                                            }
+                                        }
+                                        on:click=move |_| {
+                                            pinned_timestamp_secs.update(|slot| {
+                                                if slot.is_some() {
+                                                    *slot = None;
+                                                } else {
+                                                    *slot = Some(current_whole_secs.get_untracked());
+                                                }
+                                            });
+                                        }
                                     >
                                         <Icon name=IconName::Clock class="af-icon--sm" />
                                         <span>{ts_label}</span>
@@ -1782,7 +1817,7 @@ pub fn WatchPartyPanel(
                                     }
                                 }
                                 on:keydown=move |ev: web_sys::KeyboardEvent| {
-                                    if ev.key() == "Escape" {
+                                    if matches!(ev.key().as_str(), "Escape" | "Tab") {
                                         return;
                                     }
                                     // Keep player shortcuts from intercepting keys while typing.

@@ -28,9 +28,12 @@ pub fn format_time(secs: f64) -> String {
 }
 
 /// Format remaining playback time with a leading typographic minus (`−30:16`).
+/// Uses floored whole seconds so elapsed + remaining always equals the floored duration.
 pub fn format_remaining(position_secs: f64, duration_secs: f64) -> String {
     let rem = if position_secs.is_finite() && duration_secs.is_finite() {
-        (duration_secs - position_secs).max(0.0)
+        let dur_whole = duration_secs.max(0.0).floor();
+        let pos_whole = position_secs.clamp(0.0, dur_whole).floor();
+        (dur_whole - pos_whole).max(0.0)
     } else {
         0.0
     };
@@ -255,7 +258,7 @@ pub fn segment_kind_attr(kind: MediaSegmentKind) -> &'static str {
     }
 }
 
-/// Label for a configurable per-segment behaviour choice.
+/// Label for a configurable per-segment behavior choice.
 pub fn segment_action_label(action: SegmentAction) -> &'static str {
     match action {
         SegmentAction::Ask => "Ask",
@@ -628,6 +631,61 @@ pub fn trickplay_tile(
     })
 }
 
+/// Larger seek step used when Shift is held with Left/Right arrow keys.
+pub fn shifted_skip_secs(base_secs: u32) -> u32 {
+    if base_secs < 30 {
+        30
+    } else {
+        base_secs.saturating_mul(2).min(300)
+    }
+}
+
+/// True when `word` appears in `haystack` as a whole ASCII word (case-insensitive).
+pub fn contains_whole_word_ci(haystack: &str, word: &str) -> bool {
+    if word.is_empty() {
+        return false;
+    }
+    let h = haystack.to_ascii_lowercase();
+    let w = word.to_ascii_lowercase();
+    let hb = h.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = h[start..].find(&w) {
+        let idx = start + rel;
+        let end = idx + w.len();
+        let left_ok = idx == 0 || !hb[idx - 1].is_ascii_alphanumeric();
+        let right_ok = end == hb.len() || !hb[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+/// Compute the CSS `right` offset (px) that centers a wide popover menu above its trigger button,
+/// clamped within the stage insets and clear of any docked right-hand side panel.
+pub fn compute_anchored_menu_right(
+    stage_width: f64,
+    btn_center_from_right: f64,
+    menu_width: f64,
+    panel_width: f64,
+    inset: f64,
+) -> f64 {
+    if !stage_width.is_finite()
+        || !btn_center_from_right.is_finite()
+        || !menu_width.is_finite()
+        || !panel_width.is_finite()
+        || !inset.is_finite()
+        || stage_width <= 0.0
+    {
+        return inset.max(0.0);
+    }
+    let min_right = panel_width.max(0.0) + inset.max(0.0);
+    let max_right = (stage_width - menu_width.max(0.0) - inset.max(0.0)).max(min_right);
+    let ideal = btn_center_from_right - menu_width.max(0.0) * 0.5;
+    ideal.clamp(min_right, max_right)
+}
+
 /// Clamp a seek-bar tooltip center offset (px) inside the track width so it never clips.
 pub fn clamp_tooltip_px(ratio: f64, track_width: f64, half_tip_width: f64) -> f64 {
     if !track_width.is_finite() || track_width <= 0.0 {
@@ -659,6 +717,10 @@ mod tests {
         assert_eq!(format_time(3665.0), "1:01:05");
         assert_eq!(format_remaining(734.0, 2550.0), "\u{2212}30:16");
         assert_eq!(format_remaining(3000.0, 2550.0), "\u{2212}0:00");
+        // Fractional resume seconds must stay consistent: 2:02 watched + 7:58 left == 10:00.
+        assert_eq!(format_time(122.4), "2:02");
+        assert_eq!(format_remaining(122.4, 600.0), "\u{2212}7:58");
+        assert_eq!(format_remaining(122.9, 600.9), "\u{2212}7:58");
         assert_eq!(format_time_spoken(734.0), "12 minutes 14 seconds");
         assert_eq!(format_time_spoken(3601.0), "1 hour 1 second");
     }
@@ -798,5 +860,53 @@ mod tests {
         assert_eq!(progress_ratio(100.0, 200.0, 50.0), Some(0.0));
         assert_eq!(progress_ratio(100.0, 200.0, 150.0), Some(0.5));
         assert_eq!(progress_ratio(100.0, 200.0, 250.0), Some(1.0));
+    }
+
+    #[test]
+    fn matches_whole_words_case_insensitively() {
+        assert!(contains_whole_word_ci("English (SDH) · SRT", "SDH"));
+        assert!(contains_whole_word_ci("English Forced · PGS", "forced"));
+        assert!(contains_whole_word_ci("Japanese · ASS · Full", "ASS"));
+        assert!(!contains_whole_word_ci("Classical French", "ASS"));
+        assert!(!contains_whole_word_ci("Enforced captions", "forced"));
+        assert!(!contains_whole_word_ci("English · SRT", ""));
+    }
+
+    #[test]
+    fn anchors_wide_menus_above_trigger_and_clears_docked_panel() {
+        // 1440px stage, CC button center 327px from right edge, 336px menu, no panel.
+        assert_eq!(
+            compute_anchored_menu_right(1440.0, 327.0, 336.0, 0.0, 16.0),
+            159.0
+        );
+        // Trigger near far-right edge clamps to inset (16px).
+        assert_eq!(
+            compute_anchored_menu_right(1440.0, 60.0, 336.0, 0.0, 16.0),
+            16.0
+        );
+        // Docked 380px panel clamps minimum right edge to 396px.
+        assert_eq!(
+            compute_anchored_menu_right(1440.0, 440.0, 336.0, 380.0, 16.0),
+            396.0
+        );
+        // Trigger centered clear of panel centers menu without colliding.
+        assert_eq!(
+            compute_anchored_menu_right(1440.0, 707.0, 336.0, 380.0, 16.0),
+            539.0
+        );
+        // Trigger near left edge clamps to keep left edge >= inset.
+        assert_eq!(
+            compute_anchored_menu_right(1440.0, 1400.0, 336.0, 0.0, 16.0),
+            1088.0
+        );
+    }
+
+    #[test]
+    fn computes_shifted_skip_lengths() {
+        assert_eq!(shifted_skip_secs(5), 30);
+        assert_eq!(shifted_skip_secs(10), 30);
+        assert_eq!(shifted_skip_secs(15), 30);
+        assert_eq!(shifted_skip_secs(30), 60);
+        assert_eq!(shifted_skip_secs(60), 120);
     }
 }

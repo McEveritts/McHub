@@ -7,7 +7,9 @@ use web_sys::{Element, KeyboardEvent};
 
 use crate::player::{PlayerController, PlayerStatus};
 
-use super::format::{format_rate_chip, format_rate_label, format_time};
+use super::format::{
+    format_offset, format_rate_chip, format_rate_label, format_time, shifted_skip_secs,
+};
 use super::state::{is_editable_target, FeedbackSide, UiState};
 
 fn target_is_interactive_button(ev: &KeyboardEvent) -> bool {
@@ -16,6 +18,7 @@ fn target_is_interactive_button(ev: &KeyboardEvent) -> bool {
         .is_some_and(|el| {
             let tag = el.tag_name().to_ascii_uppercase();
             matches!(tag.as_str(), "BUTTON" | "A" | "SUMMARY")
+                || el.get_attribute("role").as_deref() == Some("button")
         })
 }
 
@@ -83,7 +86,14 @@ fn cycle_audio(controller: PlayerController, ui: UiState) {
             })
             .unwrap_or_default()
     });
-    if tracks.len() < 2 {
+    if tracks.is_empty() {
+        ui.show_feedback(FeedbackSide::Center, "No audio tracks", false);
+        ui.announce("No audio tracks available");
+        return;
+    }
+    if tracks.len() == 1 {
+        ui.show_feedback(FeedbackSide::Center, "Only one audio track", false);
+        ui.announce("Only one audio track");
         return;
     }
     let current = controller.selected_audio.get_untracked();
@@ -187,11 +197,57 @@ fn clamped_seek_target(controller: PlayerController, delta_secs: f64) -> f64 {
     }
 }
 
+fn nudge_subtitle_offset(controller: PlayerController, ui: UiState, delta_secs: f64) {
+    let primary = controller.selected_subtitle.get_untracked();
+    let secondary = controller.secondary_subtitle.get_untracked();
+    if primary.is_none() && secondary.is_none() {
+        ui.show_feedback(FeedbackSide::Center, "No subtitles active", false);
+        ui.announce("No subtitles active");
+        return;
+    }
+    let burn_in_only = secondary.is_none()
+        && primary.is_some_and(|idx| {
+            controller.session.with_untracked(|s| {
+                s.as_ref().is_some_and(|x| {
+                    x.subtitle_tracks
+                        .iter()
+                        .find(|t| t.index == idx)
+                        .is_some_and(|t| t.renderer == SubtitleRenderer::BurnIn)
+                })
+            })
+        });
+    if burn_in_only {
+        ui.show_feedback(
+            FeedbackSide::Center,
+            "Burned-in subtitles can't be shifted",
+            false,
+        );
+        ui.announce("Burned-in subtitles can't be shifted");
+        return;
+    }
+    let next = (((controller.subtitle_offset_secs.get_untracked() + delta_secs) * 10.0).round()
+        / 10.0)
+        .clamp(-60.0, 60.0);
+    controller.set_subtitle_offset(next);
+    let label = format_offset(next);
+    ui.show_feedback(
+        FeedbackSide::Center,
+        format!("Subtitle offset: {label}"),
+        false,
+    );
+    ui.announce(format!("Subtitle offset {label}"));
+}
+
 fn live_seek_denied(controller: PlayerController, ui: UiState, ev: &KeyboardEvent) {
     if controller.is_live.get_untracked() {
         ev.prevent_default();
-        ui.show_feedback(FeedbackSide::Center, "Live TV can't seek", false);
-        ui.announce("Live TV can't seek");
+        if controller.behind_live.get_untracked() {
+            ui.show_feedback(FeedbackSide::Center, "Can't seek — use Go live", false);
+            ui.announce("Live TV can't seek. Select Go live to jump to live.");
+        } else {
+            ui.show_feedback(FeedbackSide::Center, "Live TV can't seek", false);
+            ui.announce("Live TV can't seek");
+        }
         ui.bump_osd(controller);
     }
 }
@@ -238,6 +294,9 @@ fn handle_keydown(controller: PlayerController, ui: UiState, ev: &KeyboardEvent)
 
     // Esc cascade (docs §8): shortcuts -> submenu step-back -> root menu -> panel -> stats -> fullscreen.
     if key == "Escape" {
+        if ev.repeat() {
+            return;
+        }
         if ui.shortcuts_open.get_untracked() {
             ev.prevent_default();
             ui.close_shortcuts_for(true, Some(controller));
@@ -264,6 +323,9 @@ fn handle_keydown(controller: PlayerController, ui: UiState, ev: &KeyboardEvent)
     }
 
     if key == "?" {
+        if ev.repeat() {
+            return;
+        }
         ev.prevent_default();
         if ui.shortcuts_open.get_untracked() {
             ui.close_shortcuts_for(true, Some(controller));
@@ -280,7 +342,20 @@ fn handle_keydown(controller: PlayerController, ui: UiState, ev: &KeyboardEvent)
     }
 
     let status = controller.status.get_untracked();
-    if matches!(status, PlayerStatus::Error | PlayerStatus::LoadingItem) {
+    if !matches!(
+        status,
+        PlayerStatus::Playing | PlayerStatus::Paused | PlayerStatus::Buffering
+    ) {
+        return;
+    }
+
+    // Ignore auto-repeat for every non-seek action; held arrow keys may repeat seeks & volume.
+    if ev.repeat()
+        && !matches!(
+            key.as_str(),
+            "ArrowLeft" | "ArrowRight" | "ArrowUp" | "ArrowDown"
+        )
+    {
         return;
     }
 
@@ -332,7 +407,12 @@ fn handle_keydown(controller: PlayerController, ui: UiState, ev: &KeyboardEvent)
         "ArrowLeft" if !on_slider => {
             if can_seek {
                 ev.prevent_default();
-                let secs: i64 = if ev.shift_key() { 30 } else { 10 };
+                let base = controller.prefs.get_untracked().skip_back_secs;
+                let secs = i64::from(if ev.shift_key() {
+                    shifted_skip_secs(base)
+                } else {
+                    base
+                });
                 let target = clamped_seek_target(controller, -(secs as f64));
                 controller.seek_to(target);
                 ui.show_seek_delta(-secs, false);
@@ -358,7 +438,12 @@ fn handle_keydown(controller: PlayerController, ui: UiState, ev: &KeyboardEvent)
         "ArrowRight" if !on_slider => {
             if can_seek {
                 ev.prevent_default();
-                let secs: i64 = if ev.shift_key() { 30 } else { 10 };
+                let base = controller.prefs.get_untracked().skip_forward_secs;
+                let secs = i64::from(if ev.shift_key() {
+                    shifted_skip_secs(base)
+                } else {
+                    base
+                });
                 let target = clamped_seek_target(controller, secs as f64);
                 controller.seek_to(target);
                 ui.show_seek_delta(secs, false);
@@ -453,7 +538,7 @@ fn handle_keydown(controller: PlayerController, ui: UiState, ev: &KeyboardEvent)
             cycle_audio(controller, ui);
             ui.bump_osd(controller);
         }
-        "p" if !ev.shift_key() => {
+        "p" | "P" if !ev.shift_key() => {
             if controller.pip_supported.get_untracked() {
                 ev.prevent_default();
                 controller.toggle_pip();
@@ -505,9 +590,25 @@ fn handle_keydown(controller: PlayerController, ui: UiState, ev: &KeyboardEvent)
                     ui.show_seek_preview(dur);
                     ui.bump_osd(controller);
                 }
+            } else if controller.is_live.get_untracked() && controller.behind_live.get_untracked() {
+                ev.prevent_default();
+                controller.go_live();
+                ui.show_feedback(FeedbackSide::Center, "Live", false);
+                ui.announce("Jumped to live");
+                ui.bump_osd(controller);
             } else {
                 live_seek_denied(controller, ui, ev);
             }
+        }
+        "g" | "G" => {
+            ev.prevent_default();
+            nudge_subtitle_offset(controller, ui, -0.1);
+            ui.bump_osd(controller);
+        }
+        "h" | "H" => {
+            ev.prevent_default();
+            nudge_subtitle_offset(controller, ui, 0.1);
+            ui.bump_osd(controller);
         }
         "," if !ev.shift_key() => {
             if status == PlayerStatus::Paused && can_seek {

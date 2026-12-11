@@ -108,12 +108,36 @@ pub fn SubtitleOverlay(controller: PlayerController, ui: UiState) -> impl IntoVi
         })
     });
 
+    // Read subtitle appearance once through a Memo so unrelated pref changes (e.g. volume)
+    // never trigger cue re-renders and individual cue lines hold no per-attribute subscriptions.
+    let appearance = Memo::new(move |_| controller.prefs.with(|p| p.subtitle_appearance));
+
+    let secondary_cues = Memo::new(move |_| {
+        let app = appearance.get();
+        controller.secondary_cues.with(|list| {
+            list.iter()
+                .cloned()
+                .map(|cue| (cue, app))
+                .collect::<Vec<_>>()
+        })
+    });
+
+    let primary_cues = Memo::new(move |_| {
+        let app = appearance.get();
+        controller.active_cues.with(|list| {
+            list.iter()
+                .cloned()
+                .map(|cue| (cue, app))
+                .collect::<Vec<_>>()
+        })
+    });
+
     view! {
         <Show when=move || has_cues.get()>
             <div
                 class="mh-player-cues"
                 aria-hidden="true"
-                data-pos=move || position_attr(controller.prefs.get().subtitle_appearance.position)
+                data-pos=move || position_attr(appearance.get().position)
                 data-osd-visible=move || ui.chrome_visible(controller).to_string()
                 data-has-panel=move || ui.active_panel.get().is_some().to_string()
                 data-has-upnext=move || upnext_visible.get().to_string()
@@ -121,38 +145,70 @@ pub fn SubtitleOverlay(controller: PlayerController, ui: UiState) -> impl IntoVi
             >
                 <div class="mh-player-cues-stack mh-player-cues-stack--secondary">
                     <For
-                        each=move || controller.secondary_cues.get()
-                        key=|cue| format!("{}:{}:{}", cue.id, cue.start_secs.to_bits(), cue.text)
-                        let:cue
+                        each=move || secondary_cues.get()
+                        key=|(cue, app)| {
+                            (
+                                cue.id.clone(),
+                                cue.start_secs.to_bits(),
+                                cue.text.clone(),
+                                size_attr(app.size),
+                                color_attr(app.color),
+                                bg_attr(app.background),
+                                edge_attr(effective_edge(*app)),
+                                font_attr(app.font),
+                            )
+                        }
+                        let:item
                     >
-                        <p
-                            class="mh-player-cue-line mh-player-cue-line--secondary"
-                            data-size=move || size_attr(controller.prefs.get().subtitle_appearance.size)
-                            data-color=move || color_attr(controller.prefs.get().subtitle_appearance.color)
-                            data-bg=move || bg_attr(controller.prefs.get().subtitle_appearance.background)
-                            data-edge=move || edge_attr(effective_edge(controller.prefs.get().subtitle_appearance))
-                            data-font=move || font_attr(controller.prefs.get().subtitle_appearance.font)
-                        >
-                            {cue.text}
-                        </p>
+                        {
+                            let (cue, app) = item;
+                            view! {
+                                <p
+                                    class="mh-player-cue-line mh-player-cue-line--secondary"
+                                    data-size=size_attr(app.size)
+                                    data-color=color_attr(app.color)
+                                    data-bg=bg_attr(app.background)
+                                    data-edge=edge_attr(effective_edge(app))
+                                    data-font=font_attr(app.font)
+                                >
+                                    {cue.text}
+                                </p>
+                            }
+                        }
                     </For>
                 </div>
                 <div class="mh-player-cues-stack mh-player-cues-stack--primary">
                     <For
-                        each=move || controller.active_cues.get()
-                        key=|cue| format!("{}:{}:{}", cue.id, cue.start_secs.to_bits(), cue.text)
-                        let:cue
+                        each=move || primary_cues.get()
+                        key=|(cue, app)| {
+                            (
+                                cue.id.clone(),
+                                cue.start_secs.to_bits(),
+                                cue.text.clone(),
+                                size_attr(app.size),
+                                color_attr(app.color),
+                                bg_attr(app.background),
+                                edge_attr(effective_edge(*app)),
+                                font_attr(app.font),
+                            )
+                        }
+                        let:item
                     >
-                        <p
-                            class="mh-player-cue-line"
-                            data-size=move || size_attr(controller.prefs.get().subtitle_appearance.size)
-                            data-color=move || color_attr(controller.prefs.get().subtitle_appearance.color)
-                            data-bg=move || bg_attr(controller.prefs.get().subtitle_appearance.background)
-                            data-edge=move || edge_attr(effective_edge(controller.prefs.get().subtitle_appearance))
-                            data-font=move || font_attr(controller.prefs.get().subtitle_appearance.font)
-                        >
-                            {cue.text}
-                        </p>
+                        {
+                            let (cue, app) = item;
+                            view! {
+                                <p
+                                    class="mh-player-cue-line"
+                                    data-size=size_attr(app.size)
+                                    data-color=color_attr(app.color)
+                                    data-bg=bg_attr(app.background)
+                                    data-edge=edge_attr(effective_edge(app))
+                                    data-font=font_attr(app.font)
+                                >
+                                    {cue.text}
+                                </p>
+                            }
+                        }
                     </For>
                 </div>
             </div>

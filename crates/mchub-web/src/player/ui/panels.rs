@@ -11,7 +11,7 @@ use web_sys::{Element, KeyboardEvent, MouseEvent, PointerEvent};
 
 use crate::icons::{Icon, IconName};
 use crate::player::integrations::WatchPartyPanel;
-use crate::player::PlayerController;
+use crate::player::{PlayerController, PlayerStatus};
 
 use super::format::{
     episode_code, episode_short_badge, format_duration_short, format_time,
@@ -28,9 +28,9 @@ const SHEET_DISMISS_DRAG_PX: f64 = 64.0;
 fn SheetThumb(
     image_url: Option<String>,
     badge: String,
-    is_current: bool,
+    #[prop(into)] is_current: Signal<bool>,
     played: bool,
-    progress_pct: Option<f32>,
+    #[prop(into)] progress_pct: Signal<Option<f32>>,
 ) -> impl IntoView {
     let failed = RwSignal::new(false);
     view! {
@@ -46,33 +46,40 @@ fn SheetThumb(
                     />
                 }
                 .into_any(),
-                _ => view! {
-                    <span class="mh-player-sheet-thumb-fallback">
-                        {if is_current {
-                            view! { <Icon name=IconName::Play class="af-icon--sm" /> }.into_any()
-                        } else {
-                            view! { <span>{badge.clone()}</span> }.into_any()
-                        }}
-                    </span>
+                _ => {
+                    let badge_text = badge.clone();
+                    view! {
+                        <span class="mh-player-sheet-thumb-fallback">
+                            {move || {
+                                if is_current.get() {
+                                    view! { <Icon name=IconName::Play class="af-icon--sm" /> }.into_any()
+                                } else {
+                                    view! { <span>{badge_text.clone()}</span> }.into_any()
+                                }
+                            }}
+                        </span>
+                    }
+                    .into_any()
                 }
-                .into_any(),
             }}
             {played.then(|| view! {
                 <span class="mh-player-thumb-done">
                     <Icon name=IconName::Check class="af-icon--sm" />
                 </span>
             })}
-            {progress_pct.filter(|p| *p > 0.5).map(|pct| {
-                let clamped = pct.clamp(0.0, 100.0);
-                view! {
-                    <span class="mh-player-thumb-bar">
-                        <span
-                            class="mh-player-thumb-bar-fill"
-                            style:width=format!("{clamped:.1}%")
-                        ></span>
-                    </span>
-                }
-            })}
+            {move || {
+                progress_pct.get().filter(|p| *p > 0.5).map(|pct| {
+                    let clamped = pct.clamp(0.0, 100.0);
+                    view! {
+                        <span class="mh-player-thumb-bar">
+                            <span
+                                class="mh-player-thumb-bar-fill"
+                                style:width=format!("{clamped:.1}%")
+                            ></span>
+                        </span>
+                    }
+                })
+            }}
         </span>
     }
 }
@@ -147,28 +154,55 @@ fn render_episode_row(
     entry: PlayerQueueEntry,
 ) -> impl IntoView {
     let id = entry.id.clone();
-    let id_cmp = id.clone();
-    let id_aria = id.clone();
-    let id_badge = id.clone();
-    let is_current_initial = current_id() == id;
+    let id_curr = id.clone();
+    let is_current = Signal::derive(move || current_id() == id_curr);
     let code = episode_code(entry.season_number, entry.episode_number, true)
         .or_else(|| entry.subtitle.clone())
         .unwrap_or_else(|| format!("Episode {}", idx + 1));
     let badge = episode_short_badge(entry.episode_number, idx);
-    let runtime = entry
-        .runtime_ticks
-        .map(format_duration_short)
-        .unwrap_or_default();
-    let pct = entry.played_percentage.or_else(|| {
+    let runtime_ticks = entry.runtime_ticks;
+    let runtime = runtime_ticks.map(format_duration_short).unwrap_or_default();
+    let static_pct = entry.played_percentage.or_else(|| {
         if entry.played {
             Some(100.0)
         } else {
-            let rt = entry.runtime_ticks?;
+            let rt = runtime_ticks?;
             if rt > 0 && entry.resume_position_ticks > 0 {
                 Some((entry.resume_position_ticks as f64 / rt as f64 * 100.0) as f32)
             } else {
                 None
             }
+        }
+    });
+    let live_pct = Signal::derive(move || {
+        if !is_current.get() {
+            return static_pct;
+        }
+        let status = controller.status.get();
+        if !matches!(
+            status,
+            PlayerStatus::Playing
+                | PlayerStatus::Paused
+                | PlayerStatus::Buffering
+                | PlayerStatus::Ended
+        ) {
+            return static_pct;
+        }
+        let dur = controller
+            .duration_secs
+            .get()
+            .filter(|d| d.is_finite() && *d > 0.0)
+            .or_else(|| {
+                runtime_ticks
+                    .map(ticks_to_secs)
+                    .filter(|d| d.is_finite() && *d > 0.0)
+            });
+        let pos = controller.position_secs.get();
+        match dur {
+            Some(d) if pos.is_finite() => {
+                Some(((pos.max(0.0) / d) * 100.0).clamp(0.0, 100.0) as f32)
+            }
+            _ => static_pct,
         }
     });
     let played = entry.played;
@@ -179,14 +213,20 @@ fn render_episode_row(
         <button
             type="button"
             class=move || {
-                if current_id() == id_cmp {
+                if is_current.get() {
                     "mh-player-ep-row mh-player-ep-row--active"
                 } else {
                     "mh-player-ep-row"
                 }
             }
-            aria-current=move || (current_id() == id_aria).then_some("true")
+            aria-current=move || is_current.get().then_some("true")
             on:click=move |ev: MouseEvent| {
+                if is_current.get_untracked() {
+                    if ui.compact_viewport.get_untracked() {
+                        ui.close_panel_for(ev.detail() == 0, Some(controller));
+                    }
+                    return;
+                }
                 controller.play_item(&id, None);
                 ui.announce(format!("Playing {announce_title}"));
                 if ui.compact_viewport.get_untracked() {
@@ -197,17 +237,21 @@ fn render_episode_row(
             <SheetThumb
                 image_url=entry.image_url
                 badge=badge
-                is_current=is_current_initial
+                is_current=is_current
                 played=played
-                progress_pct=pct
+                progress_pct=live_pct
             />
             <span class="mh-player-ep-copy">
                 <span class="mh-player-ep-meta">
                     <span>{code}</span>
                     {(!runtime.is_empty()).then(|| view! { <span>{format!(" · {runtime}")}</span> })}
                     {move || {
-                        if current_id() == id_badge {
-                            view! { <span class="mh-player-tag" data-tone="accent">"Watching"</span> }.into_any()
+                        if is_current.get() {
+                            if controller.status.get() == PlayerStatus::Paused {
+                                view! { <span class="mh-player-tag">"Paused"</span> }.into_any()
+                            } else {
+                                view! { <span class="mh-player-tag" data-tone="accent">"Watching"</span> }.into_any()
+                            }
                         } else if played {
                             view! { <span class="mh-player-tag" data-tone="ok">"Watched"</span> }.into_any()
                         } else {
@@ -366,6 +410,12 @@ fn ChannelsBody(controller: PlayerController, ui: UiState) -> impl IntoView {
                                         }
                                         aria-current=move || is_current.get().then_some("true")
                                         on:click=move |ev: MouseEvent| {
+                                            if is_current.get_untracked() {
+                                                if ui.compact_viewport.get_untracked() {
+                                                    ui.close_panel_for(ev.detail() == 0, Some(controller));
+                                                }
+                                                return;
+                                            }
                                             controller.play_item(&id, None);
                                             ui.announce(format!("Tuned to {announce_name}"));
                                             if ui.compact_viewport.get_untracked() {
@@ -383,7 +433,13 @@ fn ChannelsBody(controller: PlayerController, ui: UiState) -> impl IntoView {
                                             })}
                                         </span>
                                         <Show when=move || is_current.get()>
-                                            <span class="mh-player-tag" data-tone="accent">"Watching"</span>
+                                            {move || {
+                                                if controller.status.get() == PlayerStatus::Paused {
+                                                    view! { <span class="mh-player-tag">"Paused"</span> }.into_any()
+                                                } else {
+                                                    view! { <span class="mh-player-tag" data-tone="accent">"Watching"</span> }.into_any()
+                                                }
+                                            }}
                                         </Show>
                                     </button>
                                 }

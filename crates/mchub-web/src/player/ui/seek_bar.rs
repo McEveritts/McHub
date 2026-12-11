@@ -9,7 +9,7 @@ use crate::player::PlayerController;
 
 use super::format::{
     chapter_at, clamp_tooltip_px, format_time, format_time_spoken, segment_kind_attr,
-    segment_kind_label, trickplay_tile,
+    segment_kind_label, shifted_skip_secs, trickplay_tile,
 };
 use super::state::UiState;
 
@@ -150,15 +150,24 @@ pub fn SeekBar(controller: PlayerController, ui: UiState) -> impl IntoView {
         }
         let dur = duration();
         let pos = controller.position_secs.get_untracked();
-        // Match global ←/→ step: 10 s normally, 30 s with Shift.
-        let step = if ev.shift_key() { 30.0 } else { 10.0 };
+        let prefs = controller.prefs.get_untracked();
+        let step_back = f64::from(if ev.shift_key() {
+            shifted_skip_secs(prefs.skip_back_secs)
+        } else {
+            prefs.skip_back_secs
+        });
+        let step_fwd = f64::from(if ev.shift_key() {
+            shifted_skip_secs(prefs.skip_forward_secs)
+        } else {
+            prefs.skip_forward_secs
+        });
         let next = match ev.key().as_str() {
-            "ArrowLeft" | "ArrowDown" => Some((pos - step).clamp(0.0, dur)),
-            "ArrowRight" | "ArrowUp" => Some((pos + step).clamp(0.0, dur)),
-            "PageDown" => Some((pos - 60.0).clamp(0.0, dur)),
-            "PageUp" => Some((pos + 60.0).clamp(0.0, dur)),
-            "Home" => Some(0.0),
-            "End" => Some(dur),
+            "ArrowLeft" | "ArrowDown" => Some((pos - step_back).clamp(0.0, dur)),
+            "ArrowRight" | "ArrowUp" => Some((pos + step_fwd).clamp(0.0, dur)),
+            "PageDown" if !ev.repeat() => Some((pos - 60.0).clamp(0.0, dur)),
+            "PageUp" if !ev.repeat() => Some((pos + 60.0).clamp(0.0, dur)),
+            "Home" if !ev.repeat() => Some(0.0),
+            "End" if !ev.repeat() => Some(dur),
             _ => None,
         };
         if let Some(target) = next {

@@ -13,7 +13,7 @@ use crate::player::{PlayerController, PlayerStatus, StartAt, UpNextReason};
 use super::controls::{on_osd_focusin, on_osd_focusout};
 use super::format::{
     episode_code, episode_short_badge, format_bitrate, format_bitrate_f64, format_duration_short,
-    format_remaining, format_time, progress_ratio, segment_kind_label, segment_skip_label,
+    format_remaining, format_time, progress_ratio, segment_kind_label, segment_skip_label, MINUS,
 };
 use super::state::{exit_watch, focus_initial_in, trap_tab_focus, FeedbackSide, UiState};
 
@@ -346,9 +346,14 @@ pub fn CornerActionStack(
                                 <span class="mh-player-upnext-eyebrow">{eyebrow}</span>
                                 <h2 class="mh-player-upnext-title">{title}</h2>
                                 {countdown.map(|secs| {
+                                    let is_paused = controller.status.get() == PlayerStatus::Paused;
                                     view! {
                                         <span class="mh-player-upnext-count">
-                                            {format!("Starting in {secs} s")}
+                                            {if is_paused {
+                                                format!("Paused · {secs} s left")
+                                            } else {
+                                                format!("Starting in {secs} s")
+                                            }}
                                         </span>
                                     }
                                 })}
@@ -549,8 +554,7 @@ pub fn EndCardOverlay(controller: PlayerController) -> impl IntoView {
 
 #[component]
 pub fn ErrorOverlay(controller: PlayerController, ui: UiState) -> impl IntoView {
-    let primary_btn = NodeRef::<leptos::html::Button>::new();
-    let fallback_back_btn = NodeRef::<leptos::html::Button>::new();
+    let section_ref = NodeRef::<leptos::html::Section>::new();
     let focus_timer = StoredValue::new_local(Option::<Timeout>::None);
     let is_offline = RwSignal::new(is_navigator_offline());
 
@@ -580,12 +584,11 @@ pub fn ErrorOverlay(controller: PlayerController, ui: UiState) -> impl IntoView 
                 is_offline.set(now_offline);
             }
             let timer = Timeout::new(0, move || {
-                if let Some(btn) = primary_btn
-                    .try_get_untracked()
-                    .flatten()
-                    .or_else(|| fallback_back_btn.try_get_untracked().flatten())
-                {
-                    let _ = btn.focus();
+                if let Some(section) = section_ref.try_get_untracked().flatten() {
+                    focus_initial_in(
+                        section.as_ref(),
+                        Some("#mhp-btn-retry, #mhp-btn-error-back"),
+                    );
                 }
             });
             let _ = focus_timer.try_set_value(Some(timer));
@@ -602,6 +605,20 @@ pub fn ErrorOverlay(controller: PlayerController, ui: UiState) -> impl IntoView 
             let offline = is_offline.get() || is_navigator_offline();
             let err = controller.error.get().unwrap_or_default();
             let recoverable = offline || err.recoverable;
+            let item_meta = controller.item.with(|opt| {
+                let item = &opt.as_ref()?.item;
+                let t = item.title.trim();
+                if t.is_empty() {
+                    return None;
+                }
+                let sub = item
+                    .subtitle
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != t)
+                    .map(str::to_string);
+                Some((t.to_string(), sub))
+            });
             let title = if offline {
                 "You're offline".to_string()
             } else if err.title.trim().is_empty() {
@@ -620,53 +637,85 @@ pub fn ErrorOverlay(controller: PlayerController, ui: UiState) -> impl IntoView 
             };
 
             Some(view! {
-                <section class="mh-player-stage-overlay" role="alert" aria-label="Playback error">
+                <section
+                    node_ref=section_ref
+                    class="mh-player-stage-overlay"
+                    role="alert"
+                    aria-label="Playback error"
+                >
                     <div class="mh-player-backdrop-scrim" aria-hidden="true"></div>
                     <div class="mh-player-stage-scroll af-v2-scroll">
                         <div class="mh-player-card mh-player-card--error">
                             <span class="mh-player-error-icon" aria-hidden="true">
                                 <Icon name=IconName::CircleAlert class="af-icon--lg" />
                             </span>
+                            {item_meta.map(|(item_title, item_sub)| view! {
+                                <div class="mh-player-card-meta">
+                                    <span>{item_title}</span>
+                                    {item_sub.map(|s| view! { <span class="mh-player-card-badge">{s}</span> })}
+                                </div>
+                            })}
                             <h1 class="mh-player-card-title">{title}</h1>
                             <p class="mh-player-card-detail">{detail}</p>
                             <div class="mh-player-card-actions">
-                                {recoverable.then(|| view! {
-                                    <button
-                                        id="mhp-btn-retry"
-                                        node_ref=primary_btn
-                                        type="button"
-                                        class="mh-player-cta-primary"
-                                        on:click=move |_| controller.retry()
-                                    >
-                                        <Icon name=IconName::RefreshCw />
-                                        <span>"Try again"</span>
-                                    </button>
-                                })}
-                                {(!offline).then(|| view! {
-                                    <button
-                                        id="mhp-btn-error-report"
-                                        type="button"
-                                        class="mh-player-cta-secondary"
-                                        on:click=move |_| report_problem(controller)
-                                    >
-                                        <Icon name=IconName::Flag />
-                                        <span>"Report a problem"</span>
-                                    </button>
-                                })}
-                                <button
-                                    id="mhp-btn-error-back"
-                                    node_ref=fallback_back_btn
-                                    type="button"
-                                    class=if recoverable {
-                                        "mh-player-cta-ghost"
-                                    } else {
-                                        "mh-player-cta-primary"
+                                {if recoverable {
+                                    view! {
+                                        <button
+                                            id="mhp-btn-retry"
+                                            type="button"
+                                            class="mh-player-cta-primary"
+                                            on:click=move |_| controller.retry()
+                                        >
+                                            <Icon name=IconName::RefreshCw />
+                                            <span>"Try again"</span>
+                                        </button>
+                                        {(!offline).then(|| view! {
+                                            <button
+                                                id="mhp-btn-error-report"
+                                                type="button"
+                                                class="mh-player-cta-secondary"
+                                                on:click=move |_| report_problem(controller)
+                                            >
+                                                <Icon name=IconName::TriangleAlert />
+                                                <span>"Report a problem"</span>
+                                            </button>
+                                        })}
+                                        <button
+                                            id="mhp-btn-error-back"
+                                            type="button"
+                                            class="mh-player-cta-secondary"
+                                            on:click=move |_| exit_watch(controller)
+                                        >
+                                            <Icon name=IconName::ArrowLeft />
+                                            <span>"Back"</span>
+                                        </button>
                                     }
-                                    on:click=move |_| exit_watch(controller)
-                                >
-                                    <Icon name=IconName::ArrowLeft />
-                                    <span>"Back"</span>
-                                </button>
+                                    .into_any()
+                                } else {
+                                    view! {
+                                        <button
+                                            id="mhp-btn-error-back"
+                                            type="button"
+                                            class="mh-player-cta-primary"
+                                            on:click=move |_| exit_watch(controller)
+                                        >
+                                            <Icon name=IconName::ArrowLeft />
+                                            <span>"Back"</span>
+                                        </button>
+                                        {(!offline).then(|| view! {
+                                            <button
+                                                id="mhp-btn-error-report"
+                                                type="button"
+                                                class="mh-player-cta-secondary"
+                                                on:click=move |_| report_problem(controller)
+                                            >
+                                                <Icon name=IconName::TriangleAlert />
+                                                <span>"Report a problem"</span>
+                                            </button>
+                                        })}
+                                    }
+                                    .into_any()
+                                }}
                             </div>
                         </div>
                     </div>
@@ -684,7 +733,12 @@ pub fn StatsPanel(
 ) -> impl IntoView {
     view! {
         {move || {
-            if !ui.stats_open.get() {
+            if !ui.stats_open.get()
+                || matches!(
+                    controller.status.get(),
+                    PlayerStatus::AwaitingStart | PlayerStatus::Ended | PlayerStatus::Error
+                )
+            {
                 return None;
             }
             let stats = controller.stats.get();
@@ -954,10 +1008,8 @@ pub fn ShortcutsModal(controller: PlayerController, ui: UiState) -> impl IntoVie
                 return None;
             }
             let prefs = controller.prefs.get();
-            let skip_jl_desc = format!(
-                "Back {} s / forward {} s",
-                prefs.skip_back_secs, prefs.skip_forward_secs
-            );
+            let skip_back_desc = format!("Back {} s (Shift: larger)", prefs.skip_back_secs);
+            let skip_fwd_desc = format!("Forward {} s (Shift: larger)", prefs.skip_forward_secs);
 
             let row = |keys: &'static [&'static str], desc: String| {
                 view! {
@@ -1015,8 +1067,8 @@ pub fn ShortcutsModal(controller: PlayerController, ui: UiState) -> impl IntoVie
                             <div class="mh-player-shortcut-col">
                                 <h3 class="mh-player-shortcut-group">"Playback"</h3>
                                 {row(&["Space", "K"], "Play or pause".into())}
-                                {row(&["←", "→"], "Seek 10 s (Shift: 30 s)".into())}
-                                {row(&["J", "L"], skip_jl_desc)}
+                                {row(&["←", "J"], skip_back_desc)}
+                                {row(&["→", "L"], skip_fwd_desc)}
                                 {row(&["PgDn", "PgUp"], "Previous / next chapter (slider: ±60 s)".into())}
                                 {row(&[",", "."], "Step frame while paused".into())}
                                 {row(&["<", ">"], "Slower or faster".into())}
@@ -1032,6 +1084,7 @@ pub fn ShortcutsModal(controller: PlayerController, ui: UiState) -> impl IntoVie
                                 {row(&["↑", "↓"], "Volume up or down 5%".into())}
                                 {row(&["M"], "Mute or unmute".into())}
                                 {row(&["C"], "Cycle subtitles".into())}
+                                {row(&["G", "H"], format!("Subtitle offset {MINUS}0.1 s / +0.1 s"))}
                                 {row(&["A"], "Cycle audio track".into())}
 
                                 <h3 class="mh-player-shortcut-group mh-player-shortcut-group--spaced">

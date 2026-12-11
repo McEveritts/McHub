@@ -32,6 +32,7 @@ pub enum SettingsView {
     Speed,
     Aspect,
     Version,
+    SkipLengths,
     Segments,
 }
 
