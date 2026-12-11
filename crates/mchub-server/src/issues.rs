@@ -88,6 +88,11 @@ async fn list_issues(
 
     let query = match params.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(q) => {
+            if let Err(retry_secs) = state.search_limiter.check_and_record(&auth.session.user.id) {
+                return Err(ApiError::TooManyRequests(format!(
+                    "Too many search requests. Wait {retry_secs}s and try again."
+                )));
+            }
             if q.chars().count() > MAX_SEARCH_QUERY_CHARS {
                 return Err(ApiError::BadRequest(format!(
                     "Search query exceeds {MAX_SEARCH_QUERY_CHARS} characters."

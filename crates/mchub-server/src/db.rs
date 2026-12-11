@@ -146,10 +146,12 @@ pub struct DeletedUserData {
     pub former_member: UserSummary,
 }
 
-pub const LATEST_SCHEMA_VERSION: i64 = 10;
+pub const LATEST_SCHEMA_VERSION: i64 = 11;
 /// Minimum binary schema version permitted to read a database written by this version.
 /// Shipped `<= v0.1.7` (schema v9) binaries do not inspect `schema_meta` and refuse any
-/// `user_version > 9`; future additive migrations `v11+` may set `MIN_READER_SCHEMA_VERSION = 10`.
+/// `user_version > 9`. Schema v11 is additive: bundled SQLite 3.54.1 compiles FTS5, so
+/// v10 binaries inserting, updating, or deleting `chat_messages` or `issues` continue
+/// executing the sync triggers transparently.
 pub const MIN_READER_SCHEMA_VERSION: i64 = 10;
 pub const PRE_MIGRATION_RETAIN_COUNT: usize = 5;
 pub const SYSTEM_BOT_USER_ID: &str = "system-mchub-bot";
@@ -597,6 +599,11 @@ impl Db {
                 apply_migration_updater_settings(&tx)?;
                 tx.execute_batch("PRAGMA user_version = 10;")
                     .context("Failed to set PRAGMA user_version = 10")?;
+            }
+            if current_version < 11 {
+                apply_migration_fts5(&tx)?;
+                tx.execute_batch("PRAGMA user_version = 11;")
+                    .context("Failed to set PRAGMA user_version = 11")?;
             }
 
             upsert_schema_meta(&tx)?;
@@ -2242,13 +2249,20 @@ impl Db {
         }
 
         if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
-            let pattern = escape_like(q);
-            sql.push_str(
-                r#" AND (m.body LIKE ? ESCAPE '\' OR COALESCE(m.thread_title, '') LIKE ? ESCAPE '\' OR COALESCE(m.media_ref_json, '') LIKE ? ESCAPE '\')"#,
-            );
-            params_vec.push(Value::Text(pattern.clone()));
-            params_vec.push(Value::Text(pattern.clone()));
-            params_vec.push(Value::Text(pattern));
+            if let Some(fts_q) = build_fts5_match_query(q) {
+                sql.push_str(
+                    " AND m.rowid IN (SELECT rowid FROM chat_messages_fts WHERE chat_messages_fts MATCH ?)",
+                );
+                params_vec.push(Value::Text(fts_q));
+            } else {
+                let pattern = escape_like(q);
+                sql.push_str(
+                    r#" AND (m.body LIKE ? ESCAPE '\' OR COALESCE(m.thread_title, '') LIKE ? ESCAPE '\' OR COALESCE(m.media_ref_json, '') LIKE ? ESCAPE '\')"#,
+                );
+                params_vec.push(Value::Text(pattern.clone()));
+                params_vec.push(Value::Text(pattern.clone()));
+                params_vec.push(Value::Text(pattern));
+            }
         }
 
         sql.push_str(" ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?");
@@ -2277,6 +2291,78 @@ impl Db {
         attach_reactions(&conn, &mut pinned, viewer_id)?;
 
         Ok((messages, pinned, has_more))
+    }
+
+    pub fn search_chat_messages(
+        &self,
+        query: &str,
+        channel: Option<&str>,
+        limit: i64,
+        offset: i64,
+        viewer_id: &str,
+    ) -> ApiResult<(Vec<ChatMessage>, bool)> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok((Vec::new(), false));
+        }
+
+        let conn = self.conn()?;
+        let eff_limit = if limit <= 0 {
+            DEFAULT_CHAT_PAGE_LIMIT
+        } else {
+            limit.clamp(1, MAX_CHAT_PAGE_LIMIT)
+        };
+        let eff_offset = offset.clamp(0, 10_000);
+        let channel_slug = channel.map(str::trim).filter(|s| !s.is_empty());
+
+        let mut params_vec: Vec<Value> = Vec::new();
+        let fts_query = build_fts5_match_query(trimmed);
+        let mut sql = String::from(MESSAGE_SELECT);
+        if fts_query.is_some() {
+            sql.push_str(" INNER JOIN chat_messages_fts ON chat_messages_fts.rowid = m.rowid");
+        }
+        if channel_slug.is_none() {
+            sql.push_str(
+                " INNER JOIN channels c ON c.slug = m.channel_slug AND c.archived_at IS NULL",
+            );
+        }
+
+        let order_by = if let Some(fts_q) = fts_query {
+            sql.push_str(" WHERE chat_messages_fts MATCH ?");
+            params_vec.push(Value::Text(fts_q));
+            " ORDER BY bm25(chat_messages_fts) ASC, m.created_at DESC, m.rowid DESC LIMIT ? OFFSET ?"
+        } else {
+            let pattern = escape_like(trimmed);
+            sql.push_str(
+                r#" WHERE (m.body LIKE ? ESCAPE '\' OR COALESCE(m.thread_title, '') LIKE ? ESCAPE '\' OR COALESCE(m.media_ref_json, '') LIKE ? ESCAPE '\')"#,
+            );
+            params_vec.push(Value::Text(pattern.clone()));
+            params_vec.push(Value::Text(pattern.clone()));
+            params_vec.push(Value::Text(pattern));
+            " ORDER BY m.created_at DESC, m.rowid DESC LIMIT ? OFFSET ?"
+        };
+
+        if let Some(slug) = channel_slug {
+            sql.push_str(" AND m.channel_slug = ?");
+            params_vec.push(Value::Text(slug.to_string()));
+        }
+
+        sql.push_str(order_by);
+        params_vec.push(Value::Integer(eff_limit + 1));
+        params_vec.push(Value::Integer(eff_offset));
+
+        let mut stmt = conn.prepare(&sql)?;
+        let mut messages = stmt
+            .query_map(params_from_iter(params_vec.iter()), map_message_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let has_more = (messages.len() as i64) > eff_limit;
+        if has_more {
+            messages.truncate(eff_limit as usize);
+        }
+
+        attach_reactions(&conn, &mut messages, viewer_id)?;
+        Ok((messages, has_more))
     }
 
     pub fn get_message(&self, id: &str) -> ApiResult<Option<ChatMessage>> {
@@ -2646,17 +2732,23 @@ impl Db {
         if let Some(ref q) = filter.query {
             let trimmed = q.trim();
             if !trimmed.is_empty() {
-                let pattern = escape_like(trimmed);
-                where_clauses.push(
-                    r#"(i.summary LIKE ? ESCAPE '\'
-                        OR i.media_title LIKE ? ESCAPE '\'
-                        OR COALESCE(i.media_detail, '') LIKE ? ESCAPE '\'
-                        OR COALESCE(i.symptom, '') LIKE ? ESCAPE '\'
-                        OR i.description LIKE ? ESCAPE '\'
-                        OR COALESCE(i.platform_details, '') LIKE ? ESCAPE '\')"#,
-                );
-                for _ in 0..6 {
-                    where_params.push(Value::Text(pattern.clone()));
+                if let Some(fts_q) = build_fts5_match_query(trimmed) {
+                    where_clauses
+                        .push("i.rowid IN (SELECT rowid FROM issues_fts WHERE issues_fts MATCH ?)");
+                    where_params.push(Value::Text(fts_q));
+                } else {
+                    let pattern = escape_like(trimmed);
+                    where_clauses.push(
+                        r#"(i.summary LIKE ? ESCAPE '\'
+                            OR i.media_title LIKE ? ESCAPE '\'
+                            OR COALESCE(i.media_detail, '') LIKE ? ESCAPE '\'
+                            OR COALESCE(i.symptom, '') LIKE ? ESCAPE '\'
+                            OR i.description LIKE ? ESCAPE '\'
+                            OR COALESCE(i.platform_details, '') LIKE ? ESCAPE '\')"#,
+                    );
+                    for _ in 0..6 {
+                        where_params.push(Value::Text(pattern.clone()));
+                    }
                 }
             }
         }
@@ -7032,6 +7124,78 @@ fn apply_migration_updater_settings(conn: &Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn apply_migration_fts5(conn: &Connection) -> anyhow::Result<()> {
+    if table_exists(conn, "chat_messages")? {
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS chat_messages_fts USING fts5(
+                 body,
+                 thread_title,
+                 media_ref_json,
+                 content='chat_messages',
+                 content_rowid='rowid',
+                 prefix='2 3',
+                 tokenize='unicode61 remove_diacritics 2'
+             );
+             CREATE TRIGGER IF NOT EXISTS chat_messages_fts_ai
+             AFTER INSERT ON chat_messages BEGIN
+                 INSERT INTO chat_messages_fts(rowid, body, thread_title, media_ref_json)
+                 VALUES (new.rowid, new.body, new.thread_title, new.media_ref_json);
+             END;
+             CREATE TRIGGER IF NOT EXISTS chat_messages_fts_ad
+             AFTER DELETE ON chat_messages BEGIN
+                 INSERT INTO chat_messages_fts(chat_messages_fts, rowid, body, thread_title, media_ref_json)
+                 VALUES ('delete', old.rowid, old.body, old.thread_title, old.media_ref_json);
+             END;
+             CREATE TRIGGER IF NOT EXISTS chat_messages_fts_au
+             AFTER UPDATE OF body, thread_title, media_ref_json ON chat_messages BEGIN
+                 INSERT INTO chat_messages_fts(chat_messages_fts, rowid, body, thread_title, media_ref_json)
+                 VALUES ('delete', old.rowid, old.body, old.thread_title, old.media_ref_json);
+                 INSERT INTO chat_messages_fts(rowid, body, thread_title, media_ref_json)
+                 VALUES (new.rowid, new.body, new.thread_title, new.media_ref_json);
+             END;
+             INSERT INTO chat_messages_fts(chat_messages_fts) VALUES('rebuild');",
+        )
+        .context("Failed to create and backfill chat_messages_fts in migration v11")?;
+    }
+
+    if table_exists(conn, "issues")? {
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS issues_fts USING fts5(
+                 summary,
+                 media_title,
+                 media_detail,
+                 symptom,
+                 description,
+                 platform_details,
+                 content='issues',
+                 content_rowid='rowid',
+                 prefix='2 3',
+                 tokenize='unicode61 remove_diacritics 2'
+             );
+             CREATE TRIGGER IF NOT EXISTS issues_fts_ai
+             AFTER INSERT ON issues BEGIN
+                 INSERT INTO issues_fts(rowid, summary, media_title, media_detail, symptom, description, platform_details)
+                 VALUES (new.rowid, new.summary, new.media_title, new.media_detail, new.symptom, new.description, new.platform_details);
+             END;
+             CREATE TRIGGER IF NOT EXISTS issues_fts_ad
+             AFTER DELETE ON issues BEGIN
+                 INSERT INTO issues_fts(issues_fts, rowid, summary, media_title, media_detail, symptom, description, platform_details)
+                 VALUES ('delete', old.rowid, old.summary, old.media_title, old.media_detail, old.symptom, old.description, old.platform_details);
+             END;
+             CREATE TRIGGER IF NOT EXISTS issues_fts_au
+             AFTER UPDATE OF summary, media_title, media_detail, symptom, description, platform_details ON issues BEGIN
+                 INSERT INTO issues_fts(issues_fts, rowid, summary, media_title, media_detail, symptom, description, platform_details)
+                 VALUES ('delete', old.rowid, old.summary, old.media_title, old.media_detail, old.symptom, old.description, old.platform_details);
+                 INSERT INTO issues_fts(rowid, summary, media_title, media_detail, symptom, description, platform_details)
+                 VALUES (new.rowid, new.summary, new.media_title, new.media_detail, new.symptom, new.description, new.platform_details);
+             END;
+             INSERT INTO issues_fts(issues_fts) VALUES('rebuild');",
+        )
+        .context("Failed to create and backfill issues_fts in migration v11")?;
+    }
+    Ok(())
+}
+
 fn upsert_schema_meta(conn: &Connection) -> anyhow::Result<()> {
     let now = now_iso();
     conn.execute(
@@ -7125,6 +7289,61 @@ fn escape_like(input: &str) -> String {
     }
     out.push('%');
     out
+}
+
+const MAX_FTS5_QUERY_TERMS: usize = 12;
+
+fn is_cjk_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3040..=0x309F // Hiragana
+            | 0x30A0..=0x30FF // Katakana
+            | 0x3400..=0x4DBF // CJK Unified Ideographs Extension A
+            | 0x4E00..=0x9FFF // CJK Unified Ideographs
+            | 0xAC00..=0xD7AF // Hangul Syllables
+            | 0xF900..=0xFAFF // CJK Compatibility Ideographs
+            | 0x20000..=0x2EBEF // CJK Unified Ideographs Extensions B–F
+    )
+}
+
+/// Converts untrusted search text into a safe SQLite FTS5 `MATCH` expression using quoted tokens
+/// joined with `AND`, capped at 12 alphanumeric runs. Prefix wildcards (`*`) are appended only to
+/// tokens of 2+ characters, and 1-character tokens are omitted when longer tokens are present to
+/// avoid expensive wide prefix scans. Returns `None` for empty/punctuation-only/emoji or CJK
+/// queries so callers fall back to an escaped `LIKE` predicate.
+pub fn build_fts5_match_query(raw: &str) -> Option<String> {
+    if raw.chars().any(is_cjk_char) {
+        return None;
+    }
+    let raw_tokens: Vec<&str> = raw
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if raw_tokens.is_empty() {
+        return None;
+    }
+    let has_multi_char = raw_tokens.iter().any(|t| t.chars().count() >= 2);
+    let mut terms = Vec::new();
+    for token in raw_tokens {
+        let len = token.chars().count();
+        if has_multi_char && len < 2 {
+            continue;
+        }
+        let escaped = token.replace('"', "\"\"");
+        if len >= 2 {
+            terms.push(format!("\"{escaped}\"*"));
+        } else {
+            terms.push(format!("\"{escaped}\""));
+        }
+        if terms.len() >= MAX_FTS5_QUERY_TERMS {
+            break;
+        }
+    }
+    if terms.is_empty() {
+        None
+    } else {
+        Some(terms.join(" AND "))
+    }
 }
 
 fn build_user_summary(
@@ -7499,5 +7718,37 @@ mod tests {
         assert_eq!(temp_store, 2);
         assert_eq!(cache_size, -16384);
         db.optimize();
+    }
+
+    #[test]
+    fn build_fts5_match_query_handles_prefixes_injection_unicode_cap_and_empty() {
+        assert_eq!(
+            build_fts5_match_query("Dune: buffering"),
+            Some("\"Dune\"* AND \"buffering\"*".to_string())
+        );
+        assert_eq!(
+            build_fts5_match_query(r#"foo OR bar NOT baz NEAR/2 (x:y) "z"-w*"#),
+            Some(
+                "\"foo\"* AND \"OR\"* AND \"bar\"* AND \"NOT\"* AND \"baz\"* AND \"NEAR\"*"
+                    .to_string()
+            )
+        );
+        assert_eq!(build_fts5_match_query("x"), Some("\"x\"".to_string()));
+        assert_eq!(build_fts5_match_query("千と千尋"), None);
+        assert_eq!(
+            build_fts5_match_query("Café naïve résumé"),
+            Some("\"Café\"* AND \"naïve\"* AND \"résumé\"*".to_string())
+        );
+        assert_eq!(
+            build_fts5_match_query("t1 t2 t3 t4 t5 t6 t7 t8 t9 t10 t11 t12 t13 t14"),
+            Some(
+                "\"t1\"* AND \"t2\"* AND \"t3\"* AND \"t4\"* AND \"t5\"* AND \"t6\"* AND \"t7\"* AND \"t8\"* AND \"t9\"* AND \"t10\"* AND \"t11\"* AND \"t12\"*"
+                    .to_string()
+            )
+        );
+        assert_eq!(build_fts5_match_query(""), None);
+        assert_eq!(build_fts5_match_query("   \t\n  "), None);
+        assert_eq!(build_fts5_match_query("!!! --- ::: () \" *"), None);
+        assert_eq!(build_fts5_match_query("🍿🔥👍"), None);
     }
 }

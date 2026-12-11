@@ -13,6 +13,7 @@ pub mod ingest;
 pub mod issues;
 pub mod jellyfin;
 pub mod media;
+pub mod metrics;
 pub mod moderation;
 pub mod notifications;
 pub mod seerr;
@@ -89,6 +90,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/webhooks/just-added",
             post(ingest::just_added_webhook_handler),
         )
+        .route(
+            "/webhooks/github-release",
+            post(updater::github_release_webhook_handler),
+        )
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             auth::csrf_origin_middleware,
@@ -134,6 +139,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .with_state(Arc::clone(&state));
 
     Router::new()
+        .route("/metrics", get(metrics::metrics_handler))
         .nest("/api/hub", hub_api)
         .merge(screenshot_routes)
         .merge(seerr_proxy)
@@ -145,6 +151,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .layer(middleware::from_fn_with_state(
             strict_csp,
             security_headers_middleware,
+        ))
+        .layer(tower_http::trace::TraceLayer::new_for_http())
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            metrics::request_id_and_metrics_middleware,
         ))
         .with_state(state)
 }

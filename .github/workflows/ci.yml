@@ -16,6 +16,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   TRUNK_VERSION: "v0.22.2"
+  TRUNK_SHA256_X86_64: "26fca8a9952e46cd7d8b8b9a2e2c1786c090fc14b8e10b6678ab4d0f9f1a385f"
 
 jobs:
   lint-and-test:
@@ -28,7 +29,7 @@ jobs:
           ref: ${{ inputs.ref || '' }}
 
       - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        uses: dtolnay/rust-toolchain@be52e43a62bf64eb2a436df752ae83cd2f34e88b # 1.100.1
         with:
           components: rustfmt, clippy
 
@@ -47,6 +48,9 @@ jobs:
       - name: Run AetherFlow UI v2 design contract tests
         run: cargo test --locked -p mchub-web --test design_contract
 
+      - name: Run mchub-web library unit tests
+        run: cargo test --locked -p mchub-web --lib
+
   wasm-and-dist:
     name: WASM Check & Trunk Release Build
     runs-on: ubuntu-latest
@@ -57,7 +61,7 @@ jobs:
           ref: ${{ inputs.ref || '' }}
 
       - name: Install Rust stable with wasm32 target and clippy
-        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        uses: dtolnay/rust-toolchain@be52e43a62bf64eb2a436df752ae83cd2f34e88b # 1.100.1
         with:
           components: clippy
           targets: wasm32-unknown-unknown
@@ -77,8 +81,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          curl -fsSL "https://github.com/trunk-rs/trunk/releases/download/${TRUNK_VERSION}/trunk-x86_64-unknown-linux-gnu.tar.gz" \
-            | tar -xz -C "${HOME}/.cargo/bin"
+          tmp_tar="$(mktemp)"
+          trap 'rm -f "${tmp_tar}"' EXIT
+          curl -fsSL "https://github.com/trunk-rs/trunk/releases/download/${TRUNK_VERSION}/trunk-x86_64-unknown-linux-gnu.tar.gz" -o "${tmp_tar}"
+          printf '%s  %s\n' "${TRUNK_SHA256_X86_64}" "${tmp_tar}" | sha256sum --strict --check
+          tar -xzf "${tmp_tar}" -C "${HOME}/.cargo/bin"
           trunk --version
 
       - name: Build WASM frontend release bundle
@@ -93,6 +100,20 @@ jobs:
           name: mchub-dist
           path: dist/
           retention-days: 7
+
+  cargo-deny:
+    name: Supply Chain Policy (cargo-deny)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.ref || '' }}
+
+      - name: Run cargo-deny policy checks
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check advisories bans licenses sources
 
   security-audit:
     name: RustSec Dependency Audit

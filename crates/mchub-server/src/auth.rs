@@ -259,7 +259,9 @@ pub async fn csrf_origin_middleware(
             .unwrap_or_else(|| req.uri().path());
         let is_webhook = matches!(
             path,
-            "/api/hub/webhooks/seerr" | "/api/hub/webhooks/just-added"
+            "/api/hub/webhooks/seerr"
+                | "/api/hub/webhooks/just-added"
+                | "/api/hub/webhooks/github-release"
         );
         if !is_webhook {
             let peer = req

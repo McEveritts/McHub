@@ -2,6 +2,8 @@
 
 ARG RUST_VERSION=1-bookworm
 ARG TRUNK_VERSION=v0.22.2
+ARG TRUNK_SHA256_X86_64=26fca8a9952e46cd7d8b8b9a2e2c1786c090fc14b8e10b6678ab4d0f9f1a385f
+ARG TRUNK_SHA256_AARCH64=be7b50f2d24e9cfbaea5551be2abf3fbabac10412113213a8efe94448e514414
 ARG MCHUB_RELEASE_VERSION=
 ARG MCHUB_GIT_SHA=
 ARG MCHUB_BUILD_CHANNEL=stable
@@ -15,6 +17,8 @@ ARG MCHUB_BUILD_DATE=
 FROM --platform=$BUILDPLATFORM rust:${RUST_VERSION} AS frontend-builder
 
 ARG TRUNK_VERSION
+ARG TRUNK_SHA256_X86_64
+ARG TRUNK_SHA256_AARCH64
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl python3 \
@@ -22,12 +26,16 @@ RUN apt-get update \
     && rustup target add wasm32-unknown-unknown \
     && arch="$(uname -m)" \
     && case "${arch}" in \
-        x86_64)  trunk_target="x86_64-unknown-linux-gnu" ;; \
-        aarch64) trunk_target="aarch64-unknown-linux-gnu" ;; \
+        x86_64)  trunk_target="x86_64-unknown-linux-gnu"; trunk_sha256="${TRUNK_SHA256_X86_64}" ;; \
+        aarch64) trunk_target="aarch64-unknown-linux-gnu"; trunk_sha256="${TRUNK_SHA256_AARCH64}" ;; \
         *) echo "Unsupported build architecture for trunk: ${arch}" >&2; exit 1 ;; \
        esac \
-    && curl -fsSL "https://github.com/trunk-rs/trunk/releases/download/${TRUNK_VERSION}/trunk-${trunk_target}.tar.gz" \
-        | tar -xz -C /usr/local/bin \
+    && tmp_tar="$(mktemp)" \
+    && trap 'rm -f "${tmp_tar}"' EXIT \
+    && curl -fsSL "https://github.com/trunk-rs/trunk/releases/download/${TRUNK_VERSION}/trunk-${trunk_target}.tar.gz" -o "${tmp_tar}" \
+    && printf '%s  %s\n' "${trunk_sha256}" "${tmp_tar}" | sha256sum --strict --check \
+    && tar -xzf "${tmp_tar}" -C /usr/local/bin \
+    && rm -f "${tmp_tar}" \
     && trunk --version
 
 WORKDIR /src
@@ -78,7 +86,7 @@ RUN cargo build --release --locked -p mchub-server
 FROM debian:bookworm-slim AS runtime
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 --system mchub \
     && useradd --uid 10001 --gid 10001 --system --home-dir /app --shell /usr/sbin/nologin mchub \
@@ -106,6 +114,6 @@ EXPOSE 8080
 USER 10001:10001
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD ["curl", "-fsS", "http://127.0.0.1:8080/api/hub/ready"]
+    CMD ["/app/mchub-server", "healthcheck"]
 
 ENTRYPOINT ["/app/mchub-server"]

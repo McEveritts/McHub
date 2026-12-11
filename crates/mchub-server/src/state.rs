@@ -822,6 +822,7 @@ pub struct AppState {
     pub webhook_limiter: LoginRateLimiter,
     pub webhook_auth_fail_limiter: LoginRateLimiter,
     pub chat_limiter: LoginRateLimiter,
+    pub search_limiter: LoginRateLimiter,
     pub report_limiter: LoginRateLimiter,
     pub issue_limiter: LoginRateLimiter,
     pub issue_severity_limiter: LoginRateLimiter,
@@ -843,6 +844,7 @@ pub struct AppState {
     pub update_check_limiter: LoginRateLimiter,
     pub update_action_limiter: LoginRateLimiter,
     pub update_password_limiter: AuthRateLimiter,
+    pub metrics: Arc<crate::metrics::Metrics>,
 }
 
 impl AppState {
@@ -936,6 +938,7 @@ impl AppState {
             webhook_limiter: LoginRateLimiter::new(60, Duration::from_secs(60)),
             webhook_auth_fail_limiter: LoginRateLimiter::new(10, Duration::from_secs(60)),
             chat_limiter,
+            search_limiter: LoginRateLimiter::new(30, Duration::from_secs(60)),
             report_limiter: LoginRateLimiter::new(15, Duration::from_secs(300)),
             issue_limiter,
             issue_severity_limiter: LoginRateLimiter::new(4, Duration::from_secs(300)),
@@ -971,6 +974,7 @@ impl AppState {
                 10,
                 Duration::from_secs(900),
             ),
+            metrics: Arc::new(crate::metrics::Metrics::new()),
         }))
     }
 }

@@ -206,6 +206,10 @@ pub struct Config {
     pub update_api_base: String,
     pub update_download_base: String,
     pub update_allow_insecure_loopback: bool,
+    pub update_auto_window: Option<crate::updater::UtcMaintenanceWindow>,
+    pub update_webhook_secret: Option<String>,
+    pub metrics_enabled: bool,
+    pub metrics_token: Option<String>,
 }
 
 fn redacted_opt<T>(opt: &Option<T>) -> Option<&'static str> {
@@ -315,6 +319,13 @@ impl fmt::Debug for Config {
                 "update_allow_insecure_loopback",
                 &self.update_allow_insecure_loopback,
             )
+            .field("update_auto_window", &self.update_auto_window)
+            .field(
+                "update_webhook_secret",
+                &redacted_opt(&self.update_webhook_secret),
+            )
+            .field("metrics_enabled", &self.metrics_enabled)
+            .field("metrics_token", &redacted_opt(&self.metrics_token))
             .finish()
     }
 }
@@ -418,6 +429,10 @@ impl Config {
             update_api_base: "https://api.github.com".to_string(),
             update_download_base: "https://github.com".to_string(),
             update_allow_insecure_loopback: false,
+            update_auto_window: None,
+            update_webhook_secret: None,
+            metrics_enabled: false,
+            metrics_token: None,
         }
     }
 
@@ -681,6 +696,21 @@ impl Config {
             .map_err(anyhow::Error::msg)?,
             None => "https://github.com".to_string(),
         };
+        let update_auto_window = match env_non_empty("MCHUB_UPDATE_AUTO_WINDOW") {
+            Some(raw) => Some(
+                crate::updater::parse_utc_maintenance_window(&raw)
+                    .map_err(|msg| anyhow::anyhow!("Invalid MCHUB_UPDATE_AUTO_WINDOW: {msg}"))?,
+            ),
+            None => None,
+        };
+        let update_webhook_secret = env_non_empty("MCHUB_UPDATE_WEBHOOK_SECRET");
+        let metrics_enabled = parse_bool_env("MCHUB_METRICS_ENABLED", false);
+        let metrics_token = match env_non_empty("MCHUB_METRICS_TOKEN") {
+            Some(tok) if tok.len() < 32 => {
+                anyhow::bail!("MCHUB_METRICS_TOKEN must be at least 32 characters long");
+            }
+            other => other,
+        };
 
         let cfg = Self {
             bind_addr,
@@ -744,6 +774,10 @@ impl Config {
             update_api_base,
             update_download_base,
             update_allow_insecure_loopback: false,
+            update_auto_window,
+            update_webhook_secret,
+            metrics_enabled,
+            metrics_token,
         };
         cfg.validate_demo_guard()?;
         Ok(cfg)
@@ -898,6 +932,8 @@ mod tests {
         cfg.alert_discord_webhook_url =
             Some("https://discord.com/api/webhooks/1/secret-token".to_string());
         cfg.ingest_webhook_secret = Some("ingest-secret-xyz".to_string());
+        cfg.update_webhook_secret = Some("gh-release-webhook-secret".to_string());
+        cfg.metrics_token = Some("prom-metrics-bearer-token".to_string());
 
         let dbg = format!("{cfg:?}");
         assert!(!dbg.contains("super-secret-session-key"));
@@ -905,6 +941,8 @@ mod tests {
         assert!(!dbg.contains("telegram-bot-secret"));
         assert!(!dbg.contains("secret-token"));
         assert!(!dbg.contains("ingest-secret-xyz"));
+        assert!(!dbg.contains("gh-release-webhook-secret"));
+        assert!(!dbg.contains("prom-metrics-bearer-token"));
         assert!(dbg.contains("[REDACTED]"));
     }
 }

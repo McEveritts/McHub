@@ -8,6 +8,10 @@ use tracing_subscriber::EnvFilter;
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("healthcheck") {
+        let _ = dotenvy::dotenv();
+        std::process::exit(mchub_server::metrics::run_healthcheck_cli(&args[2..]));
+    }
     if let Some(exit_code) = mchub_server::updater::manager::maybe_run_cli(&args) {
         std::process::exit(exit_code);
     }
@@ -23,10 +27,27 @@ async fn run_server() -> anyhow::Result<()> {
 
     let env_filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("mchub_server=info,tower_http=info"));
-    tracing_subscriber::fmt()
-        .with_env_filter(env_filter)
-        .with_target(false)
-        .init();
+    let log_format = std::env::var("MCHUB_LOG_FORMAT")
+        .ok()
+        .map(|v| v.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| "compact".to_string());
+    match log_format.as_str() {
+        "json" => tracing_subscriber::fmt()
+            .json()
+            .with_env_filter(env_filter)
+            .with_target(false)
+            .with_current_span(true)
+            .init(),
+        "pretty" => tracing_subscriber::fmt()
+            .pretty()
+            .with_env_filter(env_filter)
+            .with_target(false)
+            .init(),
+        _ => tracing_subscriber::fmt()
+            .with_env_filter(env_filter)
+            .with_target(false)
+            .init(),
+    }
 
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();

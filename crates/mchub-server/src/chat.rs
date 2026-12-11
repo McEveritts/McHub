@@ -207,6 +207,13 @@ impl ChatHub {
         })
     }
 
+    pub fn active_connection_count(&self) -> usize {
+        self.conn_slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .total
+    }
+
     /// Signals every active WebSocket session to close gracefully with RFC 6455 code 1012
     /// (`service_restart`) so clients reconnect smoothly across server updates.
     pub fn close_all_for_restart(&self) {
@@ -714,10 +721,19 @@ struct ThreadQuery {
     limit: Option<i64>,
 }
 
+#[derive(Debug, Deserialize)]
+struct SearchMessagesQuery {
+    q: String,
+    channel: Option<String>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+}
+
 pub fn api_router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/users", get(list_chat_users))
         .route("/channels", get(list_channels))
+        .route("/search", get(search_messages))
         .route(
             "/channels/{slug}/messages",
             get(list_channel_messages).post(send_message),
@@ -757,6 +773,66 @@ async fn list_channels(
     Ok(Json(ChannelsResponse { channels, online }))
 }
 
+async fn search_messages(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Query(params): Query<SearchMessagesQuery>,
+) -> ApiResult<Json<serde_json::Value>> {
+    if let Err(retry_secs) = state.search_limiter.check_and_record(&auth.session.user.id) {
+        return Err(ApiError::TooManyRequests(format!(
+            "Too many search requests. Wait {retry_secs}s and try again."
+        )));
+    }
+    let trimmed = params.q.trim().to_string();
+    if trimmed.is_empty() {
+        return Err(ApiError::BadRequest(
+            "Search query must not be empty.".into(),
+        ));
+    }
+    if trimmed.chars().count() > MAX_SEARCH_QUERY_CHARS {
+        return Err(ApiError::BadRequest(format!(
+            "Search query exceeds {MAX_SEARCH_QUERY_CHARS} characters."
+        )));
+    }
+
+    let channel = match params
+        .channel
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(slug) => {
+            if !is_valid_channel_slug(slug) {
+                return Err(ApiError::BadRequest("Invalid channel slug".into()));
+            }
+            Some(slug.to_string())
+        }
+        None => None,
+    };
+
+    let limit = params.limit.unwrap_or(DEFAULT_CHAT_PAGE_LIMIT);
+    let offset = params.offset.unwrap_or(0);
+
+    let db = state.db.clone();
+    let uid = auth.session.user.id.clone();
+    let query_for_db = trimmed.clone();
+    let (messages, has_more) = tokio::task::spawn_blocking(move || -> ApiResult<_> {
+        if let Some(ref slug) = channel {
+            db.get_channel(slug)?
+                .ok_or_else(|| ApiError::NotFound(format!("Channel '{slug}' not found")))?;
+        }
+        db.search_chat_messages(&query_for_db, channel.as_deref(), limit, offset, &uid)
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
+
+    Ok(Json(serde_json::json!({
+        "query": trimmed,
+        "messages": messages,
+        "has_more": has_more,
+    })))
+}
+
 async fn list_channel_messages(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
@@ -790,6 +866,11 @@ async fn list_channel_messages(
 
     let query = match params.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(q) => {
+            if let Err(retry_secs) = state.search_limiter.check_and_record(&auth.session.user.id) {
+                return Err(ApiError::TooManyRequests(format!(
+                    "Too many search requests. Wait {retry_secs}s and try again."
+                )));
+            }
             if q.chars().count() > MAX_SEARCH_QUERY_CHARS {
                 return Err(ApiError::BadRequest(format!(
                     "Search query exceeds {MAX_SEARCH_QUERY_CHARS} characters."
