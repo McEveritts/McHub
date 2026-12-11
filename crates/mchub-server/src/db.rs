@@ -113,6 +113,35 @@ impl std::fmt::Debug for UserSessionRow {
     }
 }
 
+#[derive(Clone)]
+pub struct StoredWebPushSubscription {
+    pub id: String,
+    pub user_id: String,
+    pub endpoint_hash: String,
+    pub endpoint_enc: Vec<u8>,
+    pub p256dh_enc: Vec<u8>,
+    pub auth_enc: Vec<u8>,
+    pub user_agent: Option<String>,
+    pub created_at: String,
+    pub last_used_at: Option<String>,
+}
+
+impl std::fmt::Debug for StoredWebPushSubscription {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredWebPushSubscription")
+            .field("id", &self.id)
+            .field("user_id", &self.user_id)
+            .field("endpoint_hash", &"[REDACTED]")
+            .field("endpoint_enc", &"[REDACTED]")
+            .field("p256dh_enc", &"[REDACTED]")
+            .field("auth_enc", &"[REDACTED]")
+            .field("user_agent", &self.user_agent)
+            .field("created_at", &self.created_at)
+            .field("last_used_at", &self.last_used_at)
+            .finish()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct OpenReportBatch {
     pub message_id: String,
@@ -146,13 +175,15 @@ pub struct DeletedUserData {
     pub former_member: UserSummary,
 }
 
-pub const LATEST_SCHEMA_VERSION: i64 = 11;
+pub const LATEST_SCHEMA_VERSION: i64 = 12;
 /// Minimum binary schema version permitted to read a database written by this version.
 /// Shipped `<= v0.1.7` (schema v9) binaries do not inspect `schema_meta` and refuse any
 /// `user_version > 9`. Schema v11 is additive: bundled SQLite 3.54.1 compiles FTS5, so
 /// v10 binaries inserting, updating, or deleting `chat_messages` or `issues` continue
-/// executing the sync triggers transparently.
+/// executing the sync triggers transparently. Schema v12 is also additive: it adds the
+/// optional `web_push_subscriptions` table without altering existing tables.
 pub const MIN_READER_SCHEMA_VERSION: i64 = 10;
+pub const MAX_WEB_PUSH_SUBSCRIPTIONS_PER_USER: usize = 10;
 pub const PRE_MIGRATION_RETAIN_COUNT: usize = 5;
 pub const SYSTEM_BOT_USER_ID: &str = "system-mchub-bot";
 pub const FORMER_MEMBER_USER_ID: &str = "system-former-member";
@@ -430,6 +461,27 @@ impl Db {
         Ok(read_schema_min_reader_for_version(&conn, ver).unwrap_or(ver))
     }
 
+    pub fn peek_app_setting(db_path: &Path, key: &str) -> Option<String> {
+        if !db_path.is_file() {
+            return None;
+        }
+        let conn = Connection::open_with_flags(
+            db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .ok()?;
+        if !table_exists(&conn, "app_settings").ok()? {
+            return None;
+        }
+        conn.query_row(
+            "SELECT value FROM app_settings WHERE key = ?1",
+            params![key],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .ok()?
+    }
+
     pub fn get_app_setting(&self, key: &str) -> ApiResult<Option<String>> {
         let conn = self.conn()?;
         let value = conn
@@ -460,6 +512,32 @@ impl Db {
             params![key, value, now, updated_by],
         )?;
         Ok(())
+    }
+
+    /// Inserts an `app_settings` row only if absent (`ON CONFLICT DO NOTHING`) and returns the
+    /// authoritative persisted value for `key`.
+    pub fn set_app_setting_if_absent(
+        &self,
+        key: &str,
+        value: &str,
+        updated_by: Option<&str>,
+    ) -> ApiResult<String> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let now = now_iso();
+        tx.execute(
+            "INSERT INTO app_settings (key, value, updated_at, updated_by)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(key) DO NOTHING",
+            params![key, value, now, updated_by],
+        )?;
+        let stored: String = tx.query_row(
+            "SELECT value FROM app_settings WHERE key = ?1",
+            params![key],
+            |r| r.get(0),
+        )?;
+        tx.commit()?;
+        Ok(stored)
     }
 
     pub fn audit_exists(
@@ -604,6 +682,11 @@ impl Db {
                 apply_migration_fts5(&tx)?;
                 tx.execute_batch("PRAGMA user_version = 11;")
                     .context("Failed to set PRAGMA user_version = 11")?;
+            }
+            if current_version < 12 {
+                apply_migration_web_push(&tx)?;
+                tx.execute_batch("PRAGMA user_version = 12;")
+                    .context("Failed to set PRAGMA user_version = 12")?;
             }
 
             upsert_schema_meta(&tx)?;
@@ -4464,6 +4547,121 @@ impl Db {
         Ok((prefs, now))
     }
 
+    // ---- Web Push Subscriptions ----
+
+    pub fn count_web_push_subscriptions(&self, user_id: &str) -> ApiResult<usize> {
+        let conn = self.conn()?;
+        Ok(count_web_push_subscriptions_on(&conn, user_id)?)
+    }
+
+    pub fn list_web_push_subscriptions(
+        &self,
+        user_id: &str,
+    ) -> ApiResult<Vec<StoredWebPushSubscription>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, user_id, endpoint_hash, endpoint_enc, p256dh_enc, auth_enc,
+                    user_agent, created_at, last_used_at
+             FROM web_push_subscriptions
+             WHERE user_id = ?1
+             ORDER BY created_at DESC, rowid DESC
+             LIMIT 20",
+        )?;
+        let rows = stmt
+            .query_map(params![user_id], |row| {
+                Ok(StoredWebPushSubscription {
+                    id: row.get(0)?,
+                    user_id: row.get(1)?,
+                    endpoint_hash: row.get(2)?,
+                    endpoint_enc: row.get(3)?,
+                    p256dh_enc: row.get(4)?,
+                    auth_enc: row.get(5)?,
+                    user_agent: row.get(6)?,
+                    created_at: row.get(7)?,
+                    last_used_at: row.get(8)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn upsert_web_push_subscription(
+        &self,
+        user_id: &str,
+        endpoint_hash: &str,
+        endpoint_enc: &[u8],
+        p256dh_enc: &[u8],
+        auth_enc: &[u8],
+        user_agent: Option<&str>,
+    ) -> ApiResult<usize> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let id = uuid::Uuid::new_v4().to_string();
+        let now = now_iso();
+        tx.execute(
+            "INSERT INTO web_push_subscriptions (
+                 id, user_id, endpoint_hash, endpoint_enc, p256dh_enc, auth_enc,
+                 user_agent, created_at, last_used_at
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)
+             ON CONFLICT(endpoint_hash) DO UPDATE SET
+                 user_id = excluded.user_id,
+                 endpoint_enc = excluded.endpoint_enc,
+                 p256dh_enc = excluded.p256dh_enc,
+                 auth_enc = excluded.auth_enc,
+                 user_agent = excluded.user_agent,
+                 last_used_at = excluded.last_used_at",
+            params![
+                id,
+                user_id,
+                endpoint_hash,
+                endpoint_enc,
+                p256dh_enc,
+                auth_enc,
+                user_agent,
+                now,
+            ],
+        )?;
+        tx.execute(
+            "DELETE FROM web_push_subscriptions
+             WHERE id IN (
+                 SELECT id FROM web_push_subscriptions
+                 WHERE user_id = ?1
+                 ORDER BY COALESCE(last_used_at, created_at) DESC, rowid DESC
+                 LIMIT -1 OFFSET ?2
+             )",
+            params![user_id, MAX_WEB_PUSH_SUBSCRIPTIONS_PER_USER as i64],
+        )?;
+        let count = count_web_push_subscriptions_on(&tx, user_id)?;
+        tx.commit()?;
+        Ok(count)
+    }
+
+    pub fn delete_web_push_subscription_for_user(
+        &self,
+        user_id: &str,
+        endpoint_hash: &str,
+    ) -> ApiResult<usize> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM web_push_subscriptions WHERE user_id = ?1 AND endpoint_hash = ?2",
+            params![user_id, endpoint_hash],
+        )?;
+        let remaining = count_web_push_subscriptions_on(&tx, user_id)?;
+        tx.commit()?;
+        Ok(remaining)
+    }
+
+    pub fn delete_web_push_subscription_by_id(&self, id: &str) -> ApiResult<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "DELETE FROM web_push_subscriptions WHERE id = ?1",
+            params![id],
+        )?;
+        Ok(())
+    }
+
     // ---- Retention Pruning ----
 
     fn delete_in_batches(&self, sql: &str, cutoff: &str) -> ApiResult<usize> {
@@ -4918,6 +5116,10 @@ impl Db {
         )?;
         tx.execute(
             "DELETE FROM user_notification_prefs WHERE user_id = ?1",
+            params![user_id],
+        )?;
+        tx.execute(
+            "DELETE FROM web_push_subscriptions WHERE user_id = ?1",
             params![user_id],
         )?;
         tx.execute(
@@ -5547,10 +5749,11 @@ impl Db {
         banned_until: Option<&str>,
         banned_by: &str,
     ) -> ApiResult<UserBan> {
-        let conn = self.conn()?;
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let now = now_iso();
         let clean_reason = reason.trim();
-        conn.execute(
+        tx.execute(
             "INSERT INTO user_bans (user_id, reason, banned_until, banned_by, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(user_id) DO UPDATE SET
@@ -5560,6 +5763,11 @@ impl Db {
                 created_at = excluded.created_at",
             params![user_id, clean_reason, banned_until, banned_by, now],
         )?;
+        tx.execute(
+            "DELETE FROM web_push_subscriptions WHERE user_id = ?1",
+            params![user_id],
+        )?;
+        tx.commit()?;
         drop(conn);
         self.get_active_ban(user_id)?
             .ok_or_else(|| ApiError::Internal("Inserted ban could not be loaded".into()))
@@ -7192,6 +7400,37 @@ fn apply_migration_fts5(conn: &Connection) -> anyhow::Result<()> {
              INSERT INTO issues_fts(issues_fts) VALUES('rebuild');",
         )
         .context("Failed to create and backfill issues_fts in migration v11")?;
+    }
+    Ok(())
+}
+
+fn count_web_push_subscriptions_on(conn: &Connection, user_id: &str) -> rusqlite::Result<usize> {
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM web_push_subscriptions WHERE user_id = ?1",
+        params![user_id],
+        |row| row.get(0),
+    )?;
+    Ok(usize::try_from(count).unwrap_or(0))
+}
+
+fn apply_migration_web_push(conn: &Connection) -> anyhow::Result<()> {
+    if table_exists(conn, "users")? {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS web_push_subscriptions (
+                 id TEXT PRIMARY KEY,
+                 user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                 endpoint_hash TEXT NOT NULL UNIQUE,
+                 endpoint_enc BLOB NOT NULL,
+                 p256dh_enc BLOB NOT NULL,
+                 auth_enc BLOB NOT NULL,
+                 user_agent TEXT,
+                 created_at TEXT NOT NULL,
+                 last_used_at TEXT
+             );
+             CREATE INDEX IF NOT EXISTS idx_web_push_subscriptions_user
+                 ON web_push_subscriptions(user_id);",
+        )
+        .context("Failed to create web_push_subscriptions table in migration v12")?;
     }
     Ok(())
 }

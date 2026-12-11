@@ -2695,6 +2695,63 @@ pub struct OpsStatusResponse {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WebPushConfigResponse {
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_key: Option<String>,
+    pub subscription_count: usize,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WebPushSubscriptionKeys {
+    pub p256dh: String,
+    pub auth: String,
+}
+
+impl std::fmt::Debug for WebPushSubscriptionKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebPushSubscriptionKeys")
+            .field("p256dh", &"[REDACTED]")
+            .field("auth", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WebPushSubscriptionRequest {
+    pub endpoint: String,
+    pub keys: WebPushSubscriptionKeys,
+}
+
+impl std::fmt::Debug for WebPushSubscriptionRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebPushSubscriptionRequest")
+            .field("endpoint", &"[REDACTED]")
+            .field("keys", &self.keys)
+            .finish()
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WebPushUnsubscribeRequest {
+    pub endpoint: String,
+}
+
+impl std::fmt::Debug for WebPushUnsubscribeRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebPushUnsubscribeRequest")
+            .field("endpoint", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WebPushStatusResponse {
+    pub ok: bool,
+    pub subscription_count: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AlertTestResponse {
     pub attempted: usize,
     pub succeeded: usize,

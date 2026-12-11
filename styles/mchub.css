@@ -10036,7 +10036,8 @@ html[data-theme="light"] .mh-audit-row .mh-upd-log {
     border: 1px solid ButtonText;
   }
 
-  .mh-switch[aria-checked="true"] {
+  .mh-switch[aria-checked="true"],
+  .mh-switch.mh-switch--on {
     background: Highlight;
     border-color: Highlight;
   }
@@ -10046,7 +10047,8 @@ html[data-theme="light"] .mh-audit-row .mh-upd-log {
     background: ButtonText;
   }
 
-  .mh-switch[aria-checked="true"] .mh-switch-thumb {
+  .mh-switch[aria-checked="true"] .mh-switch-thumb,
+  .mh-switch.mh-switch--on .mh-switch-thumb {
     background: HighlightText;
   }
 

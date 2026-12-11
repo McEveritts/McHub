@@ -28,13 +28,48 @@ const TAG_LEN: usize = 16;
 pub struct Crypto {
     cipher: Arc<Aes256Gcm>,
     legacy_ciphers: Vec<Arc<Aes256Gcm>>,
+    passphrase_salt_hex: Option<String>,
 }
 
 impl Crypto {
+    pub fn uses_passphrase_secret(env_secret: Option<&str>) -> bool {
+        let Some(secret) = env_secret.map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        parse_hex_key_secret(secret).is_none() && secret.chars().count() >= MIN_PASSPHRASE_CHARS
+    }
+
+    pub fn passphrase_salt_hex(&self) -> Option<&str> {
+        self.passphrase_salt_hex.as_deref()
+    }
+
+    /// Materializes `data_dir/passphrase.salt` (mode `0600`) atomically via temp-file + link from
+    /// a persisted 32-char hex salt (e.g. mirrored inside `app_settings` on a restored SQLite
+    /// backup) only when the file does not already exist. Returns `Ok(true)` if written,
+    /// `Ok(false)` if already present.
+    pub fn restore_passphrase_salt_from_hex(
+        data_dir: &Path,
+        salt_hex: &str,
+    ) -> anyhow::Result<bool> {
+        let trimmed = salt_hex.trim();
+        let decoded = hex::decode(trimmed).context("Invalid hex passphrase salt in SQLite")?;
+        if decoded.len() != PASSPHRASE_SALT_LEN {
+            bail!(
+                "Invalid passphrase salt length in SQLite (expected {PASSPHRASE_SALT_LEN} bytes, got {})",
+                decoded.len()
+            );
+        }
+        let mut salt = [0u8; PASSPHRASE_SALT_LEN];
+        salt.copy_from_slice(&decoded);
+        ensure_data_dir(data_dir)?;
+        let salt_path = data_dir.join("passphrase.salt");
+        write_hex_file_atomic_if_absent(&salt_path, "passphrase salt", &salt)
+    }
+
     pub fn from_config(data_dir: &Path, env_secret: Option<&str>) -> anyhow::Result<Self> {
         if let Some(secret) = env_secret.map(str::trim).filter(|s| !s.is_empty()) {
             if let Some(key) = parse_hex_key_secret(secret) {
-                return Ok(Self::from_key_bytes_with_legacy(&key, &[]));
+                return Ok(Self::from_key_bytes_with_legacy(&key, &[], None));
             }
 
             if secret.chars().count() < MIN_PASSPHRASE_CHARS {
@@ -51,32 +86,39 @@ impl Crypto {
                 "passphrase salt",
                 false,
             )?;
+            let salt_hex = hex::encode(salt.as_slice());
             let key = derive_argon2id_key(secret.as_bytes(), salt.as_slice())?;
             let (hkdf_key, sha256_key) = derive_legacy_passphrase_keys(secret);
             return Ok(Self::from_key_bytes_with_legacy(
                 &key,
                 &[hkdf_key, sha256_key],
+                Some(salt_hex),
             ));
         }
 
         ensure_data_dir(data_dir)?;
         let key_path = data_dir.join("master.key");
         let key = load_or_create_hex_file::<32>(&key_path, "master key", true)?;
-        Ok(Self::from_key_bytes_with_legacy(&key, &[]))
+        Ok(Self::from_key_bytes_with_legacy(&key, &[], None))
     }
 
     pub fn from_key_bytes(mut key: [u8; 32]) -> Self {
-        let crypto = Self::from_key_bytes_with_legacy(&key, &[]);
+        let crypto = Self::from_key_bytes_with_legacy(&key, &[], None);
         key.zeroize();
         crypto
     }
 
-    fn from_key_bytes_with_legacy(key: &[u8; 32], legacy_keys: &[Zeroizing<[u8; 32]>]) -> Self {
+    fn from_key_bytes_with_legacy(
+        key: &[u8; 32],
+        legacy_keys: &[Zeroizing<[u8; 32]>],
+        passphrase_salt_hex: Option<String>,
+    ) -> Self {
         let cipher = build_cipher(key);
         let legacy_ciphers = legacy_keys.iter().map(|lk| build_cipher(lk)).collect();
         Self {
             cipher,
             legacy_ciphers,
+            passphrase_salt_hex,
         }
     }
 
@@ -344,7 +386,105 @@ fn sync_parent_dir(dir: &Path) {
     }
 }
 
-fn load_or_create_hex_file<const N: usize>(
+pub(crate) fn write_hex_file_atomic_if_absent<const N: usize>(
+    path: &Path,
+    label: &str,
+    value: &[u8; N],
+) -> anyhow::Result<bool> {
+    if path.exists() {
+        return Ok(false);
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow!("Invalid {label} path {}", path.display()))?;
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("secret");
+    let tmp_path = parent.join(format!(
+        ".{file_name}.{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let mut cleanup = TempFileCleanup::new(&tmp_path);
+
+    {
+        let mut encoded = Zeroizing::new(String::with_capacity(N * 2 + 1));
+        let hex_value = Zeroizing::new(hex::encode(value.as_slice()));
+        encoded.push_str(hex_value.as_str());
+        encoded.push('\n');
+
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path).with_context(|| {
+            format!(
+                "Failed to create temporary {label} file {}",
+                tmp_path.display()
+            )
+        })?;
+        file.write_all(encoded.as_bytes()).with_context(|| {
+            format!(
+                "Failed to write temporary {label} file {}",
+                tmp_path.display()
+            )
+        })?;
+        file.sync_all().with_context(|| {
+            format!(
+                "Failed to sync temporary {label} file {}",
+                tmp_path.display()
+            )
+        })?;
+    }
+
+    match fs::hard_link(&tmp_path, path) {
+        Ok(()) => {
+            sync_parent_dir(parent);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+            }
+            Ok(true)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
+            if path.exists() {
+                return Ok(false);
+            }
+            if let Err(rename_err) = fs::rename(&tmp_path, path) {
+                if path.exists() {
+                    return Ok(false);
+                }
+                return Err(rename_err)
+                    .with_context(|| format!("Failed to persist {label} to {}", path.display()));
+            }
+            cleanup.disarm();
+            sync_parent_dir(parent);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+            }
+            Ok(true)
+        }
+        Err(err) => {
+            Err(err).with_context(|| format!("Failed to link {label} into {}", path.display()))
+        }
+    }
+}
+
+pub(crate) fn read_hex_file_strict<const N: usize>(
+    path: &Path,
+    label: &str,
+) -> anyhow::Result<Zeroizing<[u8; N]>> {
+    read_hex_file(path, label, true)
+}
+
+pub(crate) fn load_or_create_hex_file<const N: usize>(
     path: &Path,
     label: &str,
     strict_mode: bool,

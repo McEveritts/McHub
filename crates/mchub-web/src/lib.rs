@@ -1465,7 +1465,7 @@ impl AppContext {
     }
 
     fn hydrate_hub_chrome_inner(&self, is_initial_boot: bool) {
-        if is_initial_boot {
+        let boot_uid = if is_initial_boot {
             let Some(current_uid) = self
                 .session
                 .try_with_untracked(|s| s.as_ref().map(|x| x.user.id.clone()))
@@ -1480,8 +1480,11 @@ impl AppContext {
             if already_hydrated {
                 return;
             }
-            let _ = self.chrome_hydrated_for.try_set(Some(current_uid));
-        }
+            let _ = self.chrome_hydrated_for.try_set(Some(current_uid.clone()));
+            Some(current_uid)
+        } else {
+            None
+        };
         let ctx = *self;
         spawn_local(async move {
             let (ann_res, notif_res, chan_res, iss_res, sync_res) = futures::future::join5(
@@ -1495,6 +1498,21 @@ impl AppContext {
 
             if ctx.session.try_get_untracked().flatten().is_none() {
                 return;
+            }
+            let any_ok = ann_res.is_ok()
+                || notif_res.is_ok()
+                || chan_res.is_ok()
+                || iss_res.is_ok()
+                || sync_res.is_ok();
+            if let Some(uid) = boot_uid {
+                if !any_ok {
+                    let _ = ctx.chrome_hydrated_for.try_update(|slot| {
+                        if slot.as_deref() == Some(uid.as_str()) {
+                            *slot = None;
+                        }
+                    });
+                    return;
+                }
             }
             if let Ok(ann) = ann_res {
                 let _ = ctx.announcements.try_set(ann.announcements);
@@ -1579,6 +1597,7 @@ impl AppContext {
     pub fn logout(&self) {
         let ctx = *self;
         spawn_local(async move {
+            account::unsubscribe_current_browser_push().await;
             let _ = api::api_post_empty::<serde_json::Value>("/api/hub/auth/logout").await;
             ctx.session_expired_notice.set(None);
             ctx.account_deleted_notice.set(None);

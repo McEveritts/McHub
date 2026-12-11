@@ -33,6 +33,7 @@ r2d2 = "0.8"
 r2d2_sqlite = "0.36"
 aes-gcm = "0.11"
 argon2 = { version = "0.5", default-features = false, features = ["alloc"] }
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "ecdh", "arithmetic"] }
 rand = "0.10"
 base64 = "0.23"
 hex = "0.4"

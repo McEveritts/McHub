@@ -187,7 +187,13 @@ async fn run_server() -> anyhow::Result<()> {
         })
         .await
         {
-            Ok(Ok(_)) => {}
+            Ok(Ok(info)) => {
+                mchub_server::backup::upload_backup_to_s3_if_configured(
+                    &backup_state,
+                    &info.filename,
+                )
+                .await;
+            }
             Ok(Err(err)) => tracing::warn!(error = %err, "Initial SQLite backup failed"),
             Err(err) => tracing::warn!(error = %err, "Initial SQLite backup task failed"),
         }
@@ -207,7 +213,13 @@ async fn run_server() -> anyhow::Result<()> {
                     })
                     .await
                     {
-                        Ok(Ok(_)) => {}
+                        Ok(Ok(info)) => {
+                            mchub_server::backup::upload_backup_to_s3_if_configured(
+                                &backup_state,
+                                &info.filename,
+                            )
+                            .await;
+                        }
                         Ok(Err(err)) => tracing::warn!(error = %err, "Scheduled SQLite backup failed"),
                         Err(err) => tracing::warn!(error = %err, "Scheduled SQLite backup task failed"),
                     }

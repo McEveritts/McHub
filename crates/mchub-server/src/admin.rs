@@ -282,6 +282,13 @@ async fn trigger_backup(
     let info = tokio::task::spawn_blocking(move || backup::run_backup(&state_clone, Some(&actor)))
         .await
         .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
+    if state.config.backup_s3.is_some() {
+        let upload_state = Arc::clone(&state);
+        let filename = info.filename.clone();
+        tokio::spawn(async move {
+            backup::upload_backup_to_s3_if_configured(&upload_state, &filename).await;
+        });
+    }
     Ok(Json(info))
 }
 

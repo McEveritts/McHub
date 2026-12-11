@@ -22,6 +22,7 @@ pub mod sync;
 pub mod upcoming;
 pub mod updater;
 pub mod webhooks;
+pub mod webpush;
 
 use crate::error::ApiError;
 use crate::state::AppState;

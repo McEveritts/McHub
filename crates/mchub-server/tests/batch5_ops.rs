@@ -124,10 +124,13 @@ async fn fts5_chat_and_issue_search_migration_triggers_and_archival() {
     let client = http_client();
     let cookie = login_admin(&client, &srv).await;
 
-    // Fresh DB reaches v11 with additive min_reader_version = 10.
-    assert_eq!(LATEST_SCHEMA_VERSION, 11);
+    // Fresh DB reaches LATEST_SCHEMA_VERSION with additive min_reader_version = 10.
+    const { assert!(LATEST_SCHEMA_VERSION >= 12) };
     assert_eq!(MIN_READER_SCHEMA_VERSION, 10);
-    assert_eq!(srv._state.db.schema_version().expect("version"), 11);
+    assert_eq!(
+        srv._state.db.schema_version().expect("version"),
+        LATEST_SCHEMA_VERSION
+    );
     assert_eq!(
         srv._state
             .db
@@ -427,8 +430,11 @@ async fn fts5_chat_and_issue_search_migration_triggers_and_archival() {
         .expect("simulate v10 db");
     }
 
-    let upgraded = Db::open(&db_path).expect("upgrade v10 -> v11");
-    assert_eq!(upgraded.schema_version().expect("upgraded ver"), 11);
+    let upgraded = Db::open(&db_path).expect("upgrade v10 -> latest");
+    assert_eq!(
+        upgraded.schema_version().expect("upgraded ver"),
+        LATEST_SCHEMA_VERSION
+    );
     assert_eq!(
         upgraded
             .schema_min_reader_version()
@@ -444,11 +450,12 @@ async fn fts5_chat_and_issue_search_migration_triggers_and_archival() {
         .filter_map(|e| e.ok())
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect();
+    let expected_prefix = format!("pre-migration-v10-to-v{LATEST_SCHEMA_VERSION}-");
     assert!(
         backups
             .iter()
-            .any(|name| name.starts_with("pre-migration-v10-to-v11-")),
-        "expected pre-migration-v10-to-v11 snapshot in {backups:?}"
+            .any(|name| name.starts_with(&expected_prefix)),
+        "expected {expected_prefix} snapshot in {backups:?}"
     );
     let verify_raw = Connection::open(&db_path).expect("reopen raw sqlite");
     verify_raw
@@ -771,4 +778,291 @@ async fn github_release_webhook_hmac_and_filtering() {
         .expect("duplicate json");
     assert_eq!(dup_resp["ignored"], true);
     assert_eq!(dup_resp["reason"], "duplicate_delivery");
+}
+
+#[test]
+fn passphrase_salt_restores_from_sqlite_into_fresh_data_dir() {
+    let dir_a = tempfile::tempdir().expect("dir_a");
+    let dir_b = tempfile::tempdir().expect("dir_b");
+    let dist = dir_a.path().join("dist");
+    std::fs::create_dir_all(&dist).expect("create dist");
+    let passphrase = "correct-horse-battery-staple-passphrase-2026".to_string();
+
+    let mut cfg_a = Config::default_for_tests(
+        "127.0.0.1:0".parse().expect("addr"),
+        dir_a.path().to_path_buf(),
+        dist.clone(),
+    );
+    cfg_a.session_secret = Some(passphrase.clone());
+    let state_a = AppState::new(cfg_a).expect("init state_a");
+    let salt_a =
+        std::fs::read_to_string(dir_a.path().join("passphrase.salt")).expect("read salt_a");
+    let ciphertext = state_a
+        .crypto
+        .encrypt_str("jellyfin-secret-token")
+        .expect("encrypt token");
+    let backup_info =
+        mchub_server::backup::run_backup(&state_a, None).expect("create sqlite backup");
+    drop(state_a);
+
+    // Copy only the SQLite snapshot (without passphrase.salt) into a fresh data dir.
+    let backup_src = dir_a.path().join("backups").join(&backup_info.filename);
+    std::fs::copy(&backup_src, dir_b.path().join("mchub.sqlite")).expect("copy backup");
+    assert!(!dir_b.path().join("passphrase.salt").exists());
+
+    let mut cfg_b = Config::default_for_tests(
+        "127.0.0.1:0".parse().expect("addr"),
+        dir_b.path().to_path_buf(),
+        dist,
+    );
+    cfg_b.session_secret = Some(passphrase);
+    let state_b = AppState::new(cfg_b).expect("init state_b from restored db");
+    let salt_b =
+        std::fs::read_to_string(dir_b.path().join("passphrase.salt")).expect("read restored salt");
+    assert_eq!(salt_a.trim(), salt_b.trim());
+    let decrypted = state_b
+        .crypto
+        .decrypt_str(&ciphertext)
+        .expect("decrypt original ciphertext after restore");
+    assert_eq!(decrypted, "jellyfin-secret-token");
+    drop(state_b);
+
+    // Mismatched passphrase.salt next to a restored SQLite DB refuses to boot and NEVER
+    // overwrites the authoritative salt stored inside app_settings.
+    std::fs::write(
+        dir_b.path().join("passphrase.salt"),
+        "00000000000000000000000000000000\n",
+    )
+    .expect("write mismatched salt");
+    let mut cfg_mismatch = Config::default_for_tests(
+        "127.0.0.1:0".parse().expect("addr"),
+        dir_b.path().to_path_buf(),
+        dir_a.path().join("dist"),
+    );
+    cfg_mismatch.session_secret = Some("correct-horse-battery-staple-passphrase-2026".to_string());
+    assert!(AppState::new(cfg_mismatch).is_err());
+    let preserved =
+        Db::peek_app_setting(&dir_b.path().join("mchub.sqlite"), "crypto_passphrase_salt")
+            .expect("salt preserved in sqlite");
+    assert_eq!(preserved.trim(), salt_a.trim());
+}
+
+#[tokio::test]
+async fn web_push_subscribe_dispatch_prune_and_unsubscribe() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Mutex;
+
+    let client = http_client();
+
+    // Disabled by default.
+    let disabled = spawn_test_server(|_, _| {}).await;
+    let disabled_cookie = login_admin(&client, &disabled).await;
+    let cfg_off: serde_json::Value = client
+        .get(disabled.url("/api/hub/notifications/push/config"))
+        .header("Cookie", &disabled_cookie)
+        .send()
+        .await
+        .expect("push config off")
+        .json()
+        .await
+        .expect("push config off json");
+    assert_eq!(cfg_off["enabled"], false);
+    assert_eq!(cfg_off["subscription_count"], 0);
+
+    // Stub push endpoint: first delivery returns 201 Created, second returns 410 Gone.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let captured: Arc<Mutex<Option<(String, String, usize)>>> = Arc::new(Mutex::new(None));
+    let calls_cl = Arc::clone(&calls);
+    let captured_cl = Arc::clone(&captured);
+    let push_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind push stub");
+    let push_addr = push_listener.local_addr().expect("push stub addr");
+    let push_router = axum::Router::new().fallback(
+        move |headers: axum::http::HeaderMap, body: axum::body::Bytes| {
+            let calls = Arc::clone(&calls_cl);
+            let captured = Arc::clone(&captured_cl);
+            async move {
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                let enc = headers
+                    .get("content-encoding")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default()
+                    .to_string();
+                let auth = headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default()
+                    .to_string();
+                if n == 0 {
+                    *captured.lock().await = Some((enc, auth, body.len()));
+                    StatusCode::CREATED
+                } else {
+                    StatusCode::GONE
+                }
+            }
+        },
+    );
+    tokio::spawn(async move {
+        let _ = axum::serve(push_listener, push_router).await;
+    });
+
+    let srv = spawn_test_server(|cfg, _| {
+        cfg.web_push_enabled = true;
+        cfg.web_push_allow_insecure_loopback = true;
+    })
+    .await;
+    let cookie = login_admin(&client, &srv).await;
+
+    let cfg_on: serde_json::Value = client
+        .get(srv.url("/api/hub/notifications/push/config"))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .expect("push config on")
+        .json()
+        .await
+        .expect("push config on json");
+    assert_eq!(cfg_on["enabled"], true);
+    let pub_key = cfg_on["public_key"].as_str().expect("vapid public key");
+    assert_eq!(pub_key.len(), 87);
+
+    // Valid RFC 8291 Appendix A uncompressed P-256 recipient public key and 16-byte auth secret.
+    let p256dh =
+        "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4";
+    let auth_secret = "BTBZMqHH6r4Tts7J_aSIgg";
+
+    // Metadata IP endpoint is rejected by SSRF validation even with loopback test mode enabled.
+    let ssrf_resp = client
+        .post(srv.url("/api/hub/notifications/push/subscribe"))
+        .header("Cookie", &cookie)
+        .header("Origin", &srv.origin)
+        .json(&serde_json::json!({
+            "endpoint": "https://169.254.169.254/latest/meta-data",
+            "keys": { "p256dh": p256dh, "auth": auth_secret }
+        }))
+        .send()
+        .await
+        .expect("ssrf subscribe");
+    assert_eq!(ssrf_resp.status(), StatusCode::BAD_REQUEST);
+
+    // Subscribe to loopback stub push endpoint.
+    let endpoint = format!("http://{push_addr}/push/sub-1");
+    let sub_resp = client
+        .post(srv.url("/api/hub/notifications/push/subscribe"))
+        .header("Cookie", &cookie)
+        .header("Origin", &srv.origin)
+        .json(&serde_json::json!({
+            "endpoint": endpoint,
+            "keys": { "p256dh": p256dh, "auth": auth_secret }
+        }))
+        .send()
+        .await
+        .expect("subscribe");
+    assert_eq!(sub_resp.status(), StatusCode::OK);
+    let sub_json: serde_json::Value = sub_resp.json().await.expect("sub json");
+    assert_eq!(sub_json["subscription_count"], 1);
+
+    // Fetch admin user id and trigger first notification -> 201 Created with aes128gcm + vapid.
+    let me: serde_json::Value = client
+        .get(srv.url("/api/hub/auth/me"))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .expect("auth me")
+        .json()
+        .await
+        .expect("me json");
+    let admin_id = me["user"]["id"].as_str().expect("admin id").to_string();
+
+    let state_1 = Arc::clone(&srv._state);
+    let uid_1 = admin_id.clone();
+    tokio::task::spawn_blocking(move || {
+        mchub_server::notifications::notify_user(
+            &state_1,
+            &uid_1,
+            mchub_models::NotificationKind::Mention,
+            "Mentioned in #movies",
+            "Check out the 4K stream",
+            "/discuss",
+            None,
+        );
+    })
+    .await
+    .expect("notify 1");
+
+    for _ in 0..40 {
+        if captured.lock().await.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let (enc, auth_hdr, body_len) = captured
+        .lock()
+        .await
+        .clone()
+        .expect("expected push delivery");
+    assert_eq!(enc, "aes128gcm");
+    assert!(auth_hdr.starts_with("vapid t="));
+    assert!(auth_hdr.contains(&format!(", k={pub_key}")));
+    assert!(body_len > 86);
+
+    // Second notification receives 410 Gone and automatically prunes the subscription.
+    let state_2 = Arc::clone(&srv._state);
+    tokio::task::spawn_blocking(move || {
+        mchub_server::notifications::notify_user(
+            &state_2,
+            &admin_id,
+            mchub_models::NotificationKind::Mention,
+            "Second ping",
+            "Should trigger prune",
+            "/discuss",
+            None,
+        );
+    })
+    .await
+    .expect("notify 2");
+
+    let mut pruned = false;
+    for _ in 0..40 {
+        let count = srv
+            ._state
+            .db
+            .count_web_push_subscriptions(me["user"]["id"].as_str().expect("uid"))
+            .expect("count subs");
+        if count == 0 {
+            pruned = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(pruned, "expected HTTP 410 Gone to prune stale subscription");
+
+    // Re-subscribe and unsubscribe cleanly via REST endpoint.
+    let resub = client
+        .post(srv.url("/api/hub/notifications/push/subscribe"))
+        .header("Cookie", &cookie)
+        .header("Origin", &srv.origin)
+        .json(&serde_json::json!({
+            "endpoint": endpoint,
+            "keys": { "p256dh": p256dh, "auth": auth_secret }
+        }))
+        .send()
+        .await
+        .expect("resubscribe");
+    assert_eq!(resub.status(), StatusCode::OK);
+
+    let unsub: serde_json::Value = client
+        .post(srv.url("/api/hub/notifications/push/unsubscribe"))
+        .header("Cookie", &cookie)
+        .header("Origin", &srv.origin)
+        .json(&serde_json::json!({ "endpoint": endpoint }))
+        .send()
+        .await
+        .expect("unsubscribe")
+        .json()
+        .await
+        .expect("unsub json");
+    assert_eq!(unsub["ok"], true);
+    assert_eq!(unsub["subscription_count"], 0);
 }

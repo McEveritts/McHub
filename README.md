@@ -16,7 +16,17 @@
 
 ## Screenshots
 
-> *Screenshots (`docs/screenshots/`) are being prepared for the public launch and AetherFlow Marketplace listing — desktop dark/light, mobile bottom dock, and foldable dual-pane captures will appear here.*
+| Dark theme (Desktop) | Light theme (Desktop) |
+| :---: | :---: |
+| ![McHub Home in dark theme](docs/screenshots/home-dark.png) | ![McHub Home in light theme](docs/screenshots/home-light.png) |
+
+| Community Chat (`/discuss`) | Help & Fixes (`/issues`) |
+| :---: | :---: |
+| ![McHub Community Chat with channels, media tags, and reply threads](docs/screenshots/discuss-desktop.png) | ![McHub Help & Fixes workflow](docs/screenshots/issues-desktop.png) |
+
+<p align="center">
+  <img src="docs/screenshots/mobile-dock.png" alt="McHub mobile layout with 5-tab bottom navigation dock" width="320" />
+</p>
 
 ## Workspace layout
 
@@ -95,7 +105,7 @@ McHub loads environment variables from the process environment and an optional `
 | `MCHUB_PUBLIC_URL` | External `http`/`https` origin used for CSRF checks, `Secure` cookies, CSP `connect-src`, and outbound alert links (e.g. `https://hub.example.com`). Logs a startup warning if unset; always set explicitly behind HTTPS. | `http://<bind>` (`0.0.0.0` / `::` maps to `localhost`) | No |
 | `MCHUB_DATA_DIR` | Directory for `mchub.sqlite`, auto-generated `master.key` (or `passphrase.salt` in passphrase mode), `uploads/issues/`, and `backups/`. Tightened to `0700` on Unix. | `./data` (Docker: `/data`) | No |
 | `MCHUB_DIST_DIR` | Directory containing the compiled WASM frontend (`trunk build --release`). | `./dist` (Docker: `/app/dist`) | No |
-| `MCHUB_SESSION_SECRET` | Optional AES-256-GCM token vault key. Accepts **exactly 64 hex chars** (32 raw bytes, e.g. `openssl rand -hex 32`) **or** a **passphrase >= 32 chars** (derived via Argon2id using a persisted random salt at `$MCHUB_DATA_DIR/passphrase.salt`; legacy HKDF-SHA256 and SHA-256 ciphertexts still decrypt on read). Shorter values fail startup. If omitted, McHub generates `$MCHUB_DATA_DIR/master.key` (`0600`). | Auto-generated `master.key` | **Yes** |
+| `MCHUB_SESSION_SECRET` | Optional AES-256-GCM token vault key. Accepts **exactly 64 hex chars** (32 raw bytes, e.g. `openssl rand -hex 32`) **or** a **passphrase >= 32 chars** (derived via Argon2id using a persisted random salt at `$MCHUB_DATA_DIR/passphrase.salt`, mirrored into SQLite `app_settings` so restoring `mchub.sqlite` alone into a fresh data dir keeps session decryption working; legacy HKDF-SHA256 and SHA-256 ciphertexts still decrypt on read). Shorter values fail startup. If omitted, McHub generates `$MCHUB_DATA_DIR/master.key` (`0600`). | Auto-generated `master.key` | **Yes** |
 | `MCHUB_SESSION_TTL_HOURS` | Session cookie lifetime in hours (clamped `1..=720`). | `168` (7 days) | No |
 | `MCHUB_TRUST_PROXY` | Honor `X-Forwarded-Proto`, `X-Forwarded-Host`, `X-Real-IP`, `X-Forwarded-For`, and `Forwarded` headers **only** when the direct peer IP matches `MCHUB_TRUSTED_PROXIES` (headers from untrusted peers are stripped). Enable only behind your own reverse proxy. | `false` | No |
 | `MCHUB_TRUSTED_PROXIES` | Comma-separated IP addresses or CIDRs (IPv4/IPv6) trusted as reverse proxies when `MCHUB_TRUST_PROXY=true`. Ignored when `MCHUB_TRUST_PROXY=false`. | `127.0.0.0/8,::1/128` | No |
@@ -175,6 +185,17 @@ Alerts fire on new issues, `Outage` severity reports, and when an issue's `Me to
 | `MCHUB_BACKUP_ENABLED` | Enable automatic online SQLite `VACUUM INTO` backups. | `true` | No |
 | `MCHUB_BACKUP_INTERVAL_HOURS` | Hours between scheduled backups (clamped `1..=168`). | `6` | No |
 | `MCHUB_BACKUP_RETAIN_COUNT` | Number of most recent backup files kept before pruning older ones (clamped `1..=365`). | `14` | No |
+| `MCHUB_BACKUP_S3_ENDPOINT` | Optional S3-compatible endpoint URL for automatic AWS SigV4 `PUT` upload of scheduled and manual SQLite backups (AWS S3, Cloudflare R2, Backblaze B2, MinIO). When any S3 variable is set, endpoint, bucket, access key ID, and secret access key are all required; local snapshots are preserved if remote upload fails. | — (disabled) | No |
+| `MCHUB_BACKUP_S3_BUCKET` | Target bucket name for off-site SQLite backup uploads (`3..=63` lowercase ASCII letters, digits, `-`, or `.`). | — | No |
+| `MCHUB_BACKUP_S3_REGION` | AWS SigV4 signing region for off-site S3 uploads. | `us-east-1` | No |
+| `MCHUB_BACKUP_S3_PREFIX` | Optional object key prefix prepended to uploaded backup filenames. | `mchub-backups/` | No |
+| `MCHUB_BACKUP_S3_ACCESS_KEY_ID` | Access key ID used to sign off-site S3 `PUT` backup requests. | — | **Yes** |
+| `MCHUB_BACKUP_S3_SECRET_ACCESS_KEY` | Secret access key used to sign off-site S3 `PUT` backup requests. | — | **Yes** |
+| `MCHUB_BACKUP_S3_PATH_STYLE` | Use path-style S3 URLs (`true` for MinIO/R2/B2/IP endpoints; set `false` for virtual-hosted style). | `true` | No |
+| `MCHUB_WEB_PUSH_ENABLED` | Enable optional RFC 8291 (`aes128gcm`) / RFC 8292 (VAPID ES256) background browser push alerts under **Account → Notifications** (requires HTTPS). Subscriptions are encrypted at rest and automatically pruned on HTTP `404`/`410`. | `false` | No |
+| `MCHUB_VAPID_PUBLIC_KEY` | Optional unpadded base64url uncompressed 65-byte P-256 VAPID public key (must be paired with `MCHUB_VAPID_PRIVATE_KEY`; if both are omitted while enabled, McHub generates and persists `$MCHUB_DATA_DIR/vapid.key`, mode `0600`). | Auto-generated | No |
+| `MCHUB_VAPID_PRIVATE_KEY` | Optional unpadded base64url 32-byte P-256 VAPID private scalar paired with `MCHUB_VAPID_PUBLIC_KEY`. | Auto-generated | **Yes** |
+| `MCHUB_VAPID_SUBJECT` | Contact URI included in VAPID JWT `sub` (`mailto:...` or `https://...`). | HTTPS `MCHUB_PUBLIC_URL` or `mailto:admin@localhost` | No |
 | `MCHUB_RETENTION_NOTIF_READ_DAYS` | Days to retain read in-app notifications before daily pruning (clamped `1..=3650`). | `90` | No |
 | `MCHUB_RETENTION_NOTIF_UNREAD_DAYS` | Days to retain unread in-app notifications before daily pruning (clamped `1..=3650`). | `180` | No |
 | `MCHUB_RETENTION_AUDIT_DAYS` | Days to retain admin audit log entries before daily pruning (clamped `7..=3650`). | `365` | No |
@@ -188,6 +209,8 @@ McHub exposes two unauthenticated probe endpoints for container orchestrators, l
 - **`GET /api/hub/health` (Liveness)** — Lightweight process check that does not touch SQLite or disk. Returns `200 OK` with `{"status":"ok","demo_mode":false}`. Use this for liveness probes that only need to confirm the HTTP server loop is alive.
 - **`GET /api/hub/ready` (Readiness)** — Verifies SQLite connectivity (`SELECT 1`) and confirms `$MCHUB_DIST_DIR/index.html` is present on disk. Returns `200 OK` with `{"status":"ready","checks":{"database":"ok","frontend":"ok"}}` when ready, or `503 Service Unavailable` with `{"status":"not_ready","reason":"...","checks":{...}}` when degraded. [`Dockerfile`](Dockerfile) and [`Dockerfile.release`](Dockerfile.release) run the built-in loopback probe `mchub-server healthcheck` (no `curl` required in runtime containers; [`docker-compose.yml`](docker-compose.yml) inherits the image's `HEALTHCHECK`) against `/api/hub/ready`.
 - **`GET /metrics` (Prometheus, opt-in)** — Disabled (`404`) by default; enable via `MCHUB_METRICS_ENABLED=true`. Exports build metadata (`mchub_build_info`), in-flight/total HTTP request counters by normalized route group and status class, request duration histogram buckets, active WebSocket connections (`mchub_ws_connections_active`), and `alert_outbox` row counts. Restrict to direct loopback scrapes or protect with `MCHUB_METRICS_TOKEN`.
+
+- [`Dockerfile.distroless`](Dockerfile.distroless) provides an optional static `musl` + digest-pinned `gcr.io/distroless/static-debian12:nonroot` build (`USER 65532:65532`, no shell or libc; if migrating an existing `/data` volume from the default UID `10001` image, `chown -R 65532:65532` first). Both [`Dockerfile`](Dockerfile) and [`Dockerfile.release`](Dockerfile.release) pin multi-arch base images by OCI digest and omit `curl` in favor of `mchub-server healthcheck`.
 
 ## Backup & Restore
 

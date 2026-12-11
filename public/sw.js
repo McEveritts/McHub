@@ -273,3 +273,159 @@ self.addEventListener("fetch", (event) => {
     );
   }
 });
+
+const DEFAULT_PUSH_TITLE = "McHub";
+const DEFAULT_PUSH_BODY = "New update from McHub";
+const DEFAULT_PUSH_TAG = "mchub-notification";
+const PUSH_ICON = "/icons/icon-192.png";
+const MAX_PUSH_TITLE_LEN = 160;
+const MAX_PUSH_BODY_LEN = 280;
+const MAX_PUSH_TAG_LEN = 64;
+
+function clampPushField(raw, fallback, maxLen) {
+  if (typeof raw !== "string") {
+    return fallback;
+  }
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed.slice(0, maxLen) : fallback;
+}
+
+function sanitizePushPath(raw) {
+  if (typeof raw !== "string" || !raw.startsWith("/") || raw.startsWith("//") || raw.startsWith("/\\")) {
+    return "/";
+  }
+  try {
+    const resolved = new URL(raw, self.location.origin);
+    return resolved.origin === self.location.origin ? raw : "/";
+  } catch (_) {
+    return "/";
+  }
+}
+
+self.addEventListener("push", (event) => {
+  let title = DEFAULT_PUSH_TITLE;
+  let body = DEFAULT_PUSH_BODY;
+  let url = "/";
+  let tag = DEFAULT_PUSH_TAG;
+
+  if (event.data) {
+    let parsed = null;
+    let parsedJson = false;
+    try {
+      parsed = event.data.json();
+      parsedJson = true;
+    } catch (_) {
+      parsedJson = false;
+    }
+
+    if (parsedJson && parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      title = clampPushField(parsed.title, DEFAULT_PUSH_TITLE, MAX_PUSH_TITLE_LEN);
+      body = clampPushField(parsed.body, DEFAULT_PUSH_BODY, MAX_PUSH_BODY_LEN);
+      url = sanitizePushPath(parsed.url);
+      tag = clampPushField(parsed.tag, DEFAULT_PUSH_TAG, MAX_PUSH_TAG_LEN);
+    } else {
+      try {
+        body = clampPushField(event.data.text(), DEFAULT_PUSH_BODY, MAX_PUSH_BODY_LEN);
+      } catch (_) {
+        body = DEFAULT_PUSH_BODY;
+      }
+    }
+  }
+
+  event.waitUntil(
+    self.registration.showNotification(title, {
+      body,
+      icon: PUSH_ICON,
+      badge: PUSH_ICON,
+      tag,
+      data: { url },
+    }),
+  );
+});
+
+self.addEventListener("notificationclick", (event) => {
+  event.notification.close();
+
+  const targetPath = sanitizePushPath(event.notification.data?.url);
+  const target = new URL(targetPath, self.location.origin);
+  const targetUrl = target.href;
+
+  event.waitUntil(
+    self.clients
+      .matchAll({ type: "window", includeUncontrolled: true })
+      .then(async (clientList) => {
+        const client = clientList.find((item) => {
+          try {
+            return new URL(item.url).origin === self.location.origin;
+          } catch (_) {
+            return false;
+          }
+        });
+        if (client) {
+          let currentPath = "";
+          try {
+            const current = new URL(client.url);
+            currentPath = `${current.pathname}${current.search}${current.hash}`;
+          } catch (_) {
+            currentPath = "";
+          }
+          const desiredPath = `${target.pathname}${target.search}${target.hash}`;
+          if (typeof client.focus === "function") {
+            await client.focus();
+          }
+          if (currentPath !== desiredPath && typeof client.navigate === "function") {
+            try {
+              await client.navigate(targetUrl);
+            } catch (_) {
+              // Best-effort navigation after focusing the existing same-origin tab.
+            }
+          }
+          return client;
+        }
+        if (typeof self.clients.openWindow === "function") {
+          return self.clients.openWindow(targetUrl);
+        }
+        return undefined;
+      }),
+  );
+});
+
+function bytesToBase64Url(buf) {
+  const bytes = new Uint8Array(buf);
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+self.addEventListener("pushsubscriptionchange", (event) => {
+  const appServerKey = event.oldSubscription?.options?.applicationServerKey;
+  if (!appServerKey || !self.registration?.pushManager) {
+    return;
+  }
+  event.waitUntil(
+    self.registration.pushManager
+      .subscribe({ userVisibleOnly: true, applicationServerKey: appServerKey })
+      .then((nextSub) => {
+        const p256dh = nextSub.getKey("p256dh");
+        const auth = nextSub.getKey("auth");
+        if (!nextSub.endpoint || !p256dh || !auth) {
+          return undefined;
+        }
+        return fetch("/api/hub/notifications/push/subscribe", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            endpoint: nextSub.endpoint,
+            keys: {
+              p256dh: bytesToBase64Url(p256dh),
+              auth: bytesToBase64Url(auth),
+            },
+          }),
+        });
+      })
+      .catch(() => undefined),
+  );
+});

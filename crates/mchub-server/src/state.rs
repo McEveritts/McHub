@@ -815,6 +815,8 @@ pub struct AppState {
     pub crypto: Crypto,
     pub http: reqwest::Client,
     pub proxy_http: reqwest::Client,
+    pub s3_http: reqwest::Client,
+    pub web_push: Option<Arc<crate::webpush::WebPushService>>,
     pub chat: ChatHub,
     pub login_limiter: AuthRateLimiter,
     pub seerr_connect_limiter: AuthRateLimiter,
@@ -823,6 +825,7 @@ pub struct AppState {
     pub webhook_auth_fail_limiter: LoginRateLimiter,
     pub chat_limiter: LoginRateLimiter,
     pub search_limiter: LoginRateLimiter,
+    pub push_sub_limiter: LoginRateLimiter,
     pub report_limiter: LoginRateLimiter,
     pub issue_limiter: LoginRateLimiter,
     pub issue_severity_limiter: LoginRateLimiter,
@@ -865,9 +868,41 @@ impl AppState {
         })?;
         crate::db::tighten_dir_permissions(&config.data_dir);
 
-        let crypto = Crypto::from_config(&config.data_dir, config.session_secret.as_deref())?;
         let db_path = config.data_dir.join("mchub.sqlite");
+        if Crypto::uses_passphrase_secret(config.session_secret.as_deref())
+            && !config.data_dir.join("passphrase.salt").exists()
+        {
+            if let Some(saved_salt_hex) = Db::peek_app_setting(&db_path, "crypto_passphrase_salt") {
+                let restored =
+                    Crypto::restore_passphrase_salt_from_hex(&config.data_dir, &saved_salt_hex)
+                        .context(
+                            "SQLite database contains crypto_passphrase_salt, refusing to generate a replacement passphrase.salt",
+                        )?;
+                if restored {
+                    tracing::info!(
+                        "Restored passphrase.salt from SQLite app_settings backup metadata"
+                    );
+                }
+            }
+        }
+
+        let crypto = Crypto::from_config(&config.data_dir, config.session_secret.as_deref())?;
         let db = Db::open(&db_path)?;
+        if let Some(salt_hex) = crypto.passphrase_salt_hex() {
+            let stored = db
+                .set_app_setting_if_absent("crypto_passphrase_salt", salt_hex, None)
+                .map_err(|e| {
+                    anyhow::anyhow!("Failed to mirror passphrase.salt into SQLite: {e}")
+                })?;
+            if !stored.trim().eq_ignore_ascii_case(salt_hex.trim()) {
+                anyhow::bail!(
+                    "passphrase.salt in {} does not match crypto_passphrase_salt stored in mchub.sqlite; \
+                     refusing to start and overwrite the database salt. Restore the matching passphrase.salt \
+                     (or remove the mismatched newly generated passphrase.salt so McHub restores it from SQLite).",
+                    config.data_dir.display()
+                );
+            }
+        }
         if config.demo_mode && config.jellyfin_url.is_none() {
             db.seed_demo_data()?;
         }
@@ -886,6 +921,16 @@ impl AppState {
             .user_agent(concat!("McHub/", env!("MCHUB_EFFECTIVE_VERSION")))
             .build()
             .context("Failed to build proxy HTTP client")?;
+
+        let s3_http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(120))
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(concat!("McHub/", env!("MCHUB_EFFECTIVE_VERSION")))
+            .build()
+            .context("Failed to build S3 backup HTTP client")?;
+
+        let web_push = crate::webpush::WebPushService::from_config(&config)?;
 
         let updater = crate::updater::UpdaterService::new(&config)?;
 
@@ -910,6 +955,8 @@ impl AppState {
             crypto,
             http,
             proxy_http,
+            s3_http,
+            web_push,
             chat: ChatHub::new(),
             login_limiter: AuthRateLimiter::new(
                 20,
@@ -939,6 +986,7 @@ impl AppState {
             webhook_auth_fail_limiter: LoginRateLimiter::new(10, Duration::from_secs(60)),
             chat_limiter,
             search_limiter: LoginRateLimiter::new(30, Duration::from_secs(60)),
+            push_sub_limiter: LoginRateLimiter::new(20, Duration::from_secs(60)),
             report_limiter: LoginRateLimiter::new(15, Duration::from_secs(300)),
             issue_limiter,
             issue_severity_limiter: LoginRateLimiter::new(4, Duration::from_secs(300)),

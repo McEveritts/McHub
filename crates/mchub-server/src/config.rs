@@ -144,6 +144,31 @@ pub fn parse_trusted_proxies_list(raw: &str) -> anyhow::Result<Vec<IpCidr>> {
 }
 
 #[derive(Clone)]
+pub struct S3BackupConfig {
+    pub endpoint: String,
+    pub bucket: String,
+    pub region: String,
+    pub prefix: String,
+    pub access_key_id: String,
+    pub secret_access_key: String,
+    pub path_style: bool,
+}
+
+impl fmt::Debug for S3BackupConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("S3BackupConfig")
+            .field("endpoint", &self.endpoint)
+            .field("bucket", &self.bucket)
+            .field("region", &self.region)
+            .field("prefix", &self.prefix)
+            .field("access_key_id", &"[REDACTED]")
+            .field("secret_access_key", &"[REDACTED]")
+            .field("path_style", &self.path_style)
+            .finish()
+    }
+}
+
+#[derive(Clone)]
 pub struct Config {
     pub bind_addr: SocketAddr,
     pub public_url: String,
@@ -210,6 +235,12 @@ pub struct Config {
     pub update_webhook_secret: Option<String>,
     pub metrics_enabled: bool,
     pub metrics_token: Option<String>,
+    pub backup_s3: Option<S3BackupConfig>,
+    pub web_push_enabled: bool,
+    pub web_push_vapid_public_key: Option<String>,
+    pub web_push_vapid_private_key: Option<String>,
+    pub web_push_vapid_subject: Option<String>,
+    pub web_push_allow_insecure_loopback: bool,
 }
 
 fn redacted_opt<T>(opt: &Option<T>) -> Option<&'static str> {
@@ -326,6 +357,18 @@ impl fmt::Debug for Config {
             )
             .field("metrics_enabled", &self.metrics_enabled)
             .field("metrics_token", &redacted_opt(&self.metrics_token))
+            .field("backup_s3", &self.backup_s3)
+            .field("web_push_enabled", &self.web_push_enabled)
+            .field("web_push_vapid_public_key", &self.web_push_vapid_public_key)
+            .field(
+                "web_push_vapid_private_key",
+                &redacted_opt(&self.web_push_vapid_private_key),
+            )
+            .field("web_push_vapid_subject", &self.web_push_vapid_subject)
+            .field(
+                "web_push_allow_insecure_loopback",
+                &self.web_push_allow_insecure_loopback,
+            )
             .finish()
     }
 }
@@ -433,6 +476,12 @@ impl Config {
             update_webhook_secret: None,
             metrics_enabled: false,
             metrics_token: None,
+            backup_s3: None,
+            web_push_enabled: false,
+            web_push_vapid_public_key: None,
+            web_push_vapid_private_key: None,
+            web_push_vapid_subject: None,
+            web_push_allow_insecure_loopback: false,
         }
     }
 
@@ -711,6 +760,26 @@ impl Config {
             }
             other => other,
         };
+        let backup_s3 = parse_s3_backup_config_from_env()?;
+        let web_push_enabled = parse_bool_env("MCHUB_WEB_PUSH_ENABLED", false);
+        let web_push_vapid_public_key = env_non_empty("MCHUB_VAPID_PUBLIC_KEY");
+        let web_push_vapid_private_key = env_non_empty("MCHUB_VAPID_PRIVATE_KEY");
+        if web_push_vapid_public_key.is_some() != web_push_vapid_private_key.is_some() {
+            bail!(
+                "MCHUB_VAPID_PUBLIC_KEY and MCHUB_VAPID_PRIVATE_KEY must either both be set or both be omitted"
+            );
+        }
+        let web_push_vapid_subject = match env_non_empty("MCHUB_VAPID_SUBJECT") {
+            Some(raw) => {
+                if raw.bytes().any(|b| b.is_ascii_control() || b == b' ')
+                    || (!raw.starts_with("mailto:") && !raw.starts_with("https://"))
+                {
+                    bail!("MCHUB_VAPID_SUBJECT must start with 'mailto:' or 'https://' without spaces");
+                }
+                Some(raw)
+            }
+            None => None,
+        };
 
         let cfg = Self {
             bind_addr,
@@ -778,6 +847,12 @@ impl Config {
             update_webhook_secret,
             metrics_enabled,
             metrics_token,
+            backup_s3,
+            web_push_enabled,
+            web_push_vapid_public_key,
+            web_push_vapid_private_key,
+            web_push_vapid_subject,
+            web_push_allow_insecure_loopback: false,
         };
         cfg.validate_demo_guard()?;
         Ok(cfg)
@@ -807,6 +882,107 @@ impl Config {
             build_channel: Some(build.build_channel),
         }
     }
+}
+
+fn parse_s3_backup_config_from_env() -> anyhow::Result<Option<S3BackupConfig>> {
+    let endpoint_raw = env_non_empty("MCHUB_BACKUP_S3_ENDPOINT");
+    let bucket_raw = env_non_empty("MCHUB_BACKUP_S3_BUCKET");
+    let access_key = env_non_empty("MCHUB_BACKUP_S3_ACCESS_KEY_ID");
+    let secret_key = env_non_empty("MCHUB_BACKUP_S3_SECRET_ACCESS_KEY");
+    let any_set = endpoint_raw.is_some()
+        || bucket_raw.is_some()
+        || access_key.is_some()
+        || secret_key.is_some();
+    if !any_set {
+        return Ok(None);
+    }
+    let endpoint = validate_http_url(
+        "MCHUB_BACKUP_S3_ENDPOINT",
+        endpoint_raw.as_deref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "MCHUB_BACKUP_S3_ENDPOINT is required when S3 backup settings are configured"
+            )
+        })?,
+    )?;
+    if let Ok(parsed) = Url::parse(&endpoint) {
+        if parsed.scheme() == "http" {
+            let is_lo = parsed.host_str().is_some_and(|h| {
+                h.eq_ignore_ascii_case("localhost")
+                    || h.trim_matches(|c| c == '[' || c == ']')
+                        .parse::<IpAddr>()
+                        .is_ok_and(|ip| ip.to_canonical().is_loopback())
+            });
+            if !is_lo {
+                tracing::warn!(
+                    "MCHUB_BACKUP_S3_ENDPOINT uses plaintext http:// for a non-loopback host; prefer https://"
+                );
+            }
+        }
+    }
+    let bucket = bucket_raw.ok_or_else(|| {
+        anyhow::anyhow!("MCHUB_BACKUP_S3_BUCKET is required when S3 backup settings are configured")
+    })?;
+    let valid_bucket = (3..=63).contains(&bucket.len())
+        && bucket
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+        && bucket
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphanumeric())
+        && bucket
+            .bytes()
+            .last()
+            .is_some_and(|b| b.is_ascii_alphanumeric())
+        && !bucket.contains("..");
+    if !valid_bucket {
+        bail!(
+            "MCHUB_BACKUP_S3_BUCKET must be 3..=63 lowercase alphanumeric, '-', or '.' characters"
+        );
+    }
+    let region = env_non_empty("MCHUB_BACKUP_S3_REGION").unwrap_or_else(|| "us-east-1".to_string());
+    if region.len() > 64
+        || !region
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        bail!("MCHUB_BACKUP_S3_REGION must contain only lowercase ASCII letters, digits, or '-'");
+    }
+    let raw_prefix =
+        env_non_empty("MCHUB_BACKUP_S3_PREFIX").unwrap_or_else(|| "mchub-backups/".to_string());
+    let trimmed_prefix = raw_prefix.trim_matches('/');
+    if trimmed_prefix
+        .split('/')
+        .any(|seg| seg == "." || seg == "..")
+        || trimmed_prefix.bytes().any(|b| b.is_ascii_control())
+    {
+        bail!("MCHUB_BACKUP_S3_PREFIX contains an invalid path segment");
+    }
+    let prefix = if trimmed_prefix.is_empty() {
+        String::new()
+    } else {
+        format!("{trimmed_prefix}/")
+    };
+    let access_key_id = access_key.ok_or_else(|| {
+        anyhow::anyhow!(
+            "MCHUB_BACKUP_S3_ACCESS_KEY_ID is required when S3 backup settings are configured"
+        )
+    })?;
+    let secret_access_key = secret_key.ok_or_else(|| {
+        anyhow::anyhow!(
+            "MCHUB_BACKUP_S3_SECRET_ACCESS_KEY is required when S3 backup settings are configured"
+        )
+    })?;
+    let path_style = parse_bool_env("MCHUB_BACKUP_S3_PATH_STYLE", true);
+    Ok(Some(S3BackupConfig {
+        endpoint,
+        bucket,
+        region,
+        prefix,
+        access_key_id,
+        secret_access_key,
+        path_style,
+    }))
 }
 
 fn env_non_empty(key: &str) -> Option<String> {
@@ -934,6 +1110,16 @@ mod tests {
         cfg.ingest_webhook_secret = Some("ingest-secret-xyz".to_string());
         cfg.update_webhook_secret = Some("gh-release-webhook-secret".to_string());
         cfg.metrics_token = Some("prom-metrics-bearer-token".to_string());
+        cfg.backup_s3 = Some(S3BackupConfig {
+            endpoint: "https://s3.example.com".to_string(),
+            bucket: "mchub-bucket".to_string(),
+            region: "us-east-1".to_string(),
+            prefix: "mchub/".to_string(),
+            access_key_id: "AKIAEXAMPLEACCESSKEY".to_string(),
+            secret_access_key: "super-secret-s3-key-value".to_string(),
+            path_style: true,
+        });
+        cfg.web_push_vapid_private_key = Some("vapid-private-secret-scalar".to_string());
 
         let dbg = format!("{cfg:?}");
         assert!(!dbg.contains("super-secret-session-key"));
@@ -943,6 +1129,9 @@ mod tests {
         assert!(!dbg.contains("ingest-secret-xyz"));
         assert!(!dbg.contains("gh-release-webhook-secret"));
         assert!(!dbg.contains("prom-metrics-bearer-token"));
+        assert!(!dbg.contains("AKIAEXAMPLEACCESSKEY"));
+        assert!(!dbg.contains("super-secret-s3-key-value"));
+        assert!(!dbg.contains("vapid-private-secret-scalar"));
         assert!(dbg.contains("[REDACTED]"));
     }
 }
