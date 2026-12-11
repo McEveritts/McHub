@@ -749,11 +749,6 @@ fn ToastHost() -> impl IntoView {
     }
 }
 
-/// Tracks the most recent non-immersive, non-login in-app path so `/watch` can use
-/// `history.back()` when opened from inside McHub and fall back to `/` otherwise.
-#[derive(Clone, Copy)]
-pub struct LastNonWatchPath(pub RwSignal<Option<String>>);
-
 /// Return from `/watch` to the previous McHub page when the current history entry came from
 /// an in-app non-watch, non-login page, or navigate straight to `/` otherwise.
 pub fn navigate_back_from_watch(ctx: AppContext) {
@@ -775,13 +770,6 @@ pub fn navigate_back_from_watch(ctx: AppContext) {
 fn AuthenticatedShell() -> impl IntoView {
     let ctx = crate::app();
     let is_immersive = Memo::new(move |_| ctx.route.get().is_immersive());
-    let initial_non_watch = {
-        let current = ctx.path.get_untracked();
-        let route = Route::from_path(&current);
-        (!route.is_immersive() && route != Route::Login).then_some(current)
-    };
-    let last_non_watch = RwSignal::new(initial_non_watch);
-    provide_context(LastNonWatchPath(last_non_watch));
     let ws_state = StoredValue::new_local(Rc::new(RefCell::new(WsManagerState::new())));
     let ops_drawer_open = RwSignal::new(false);
     let sessions_modal_open = RwSignal::new(false);
@@ -809,20 +797,13 @@ fn AuthenticatedShell() -> impl IntoView {
     });
     on_cleanup(move || resize_handle.remove());
 
-    // Record the latest non-immersive path and dismiss shell popovers when entering `/watch`.
+    // Dismiss shell popovers when entering `/watch`.
     Effect::new(move |_| {
-        let current = ctx.path.get();
-        let route = Route::from_path(&current);
-        if route.is_immersive() {
+        if is_immersive.get() {
             devices_open.set(false);
             account_open.set(false);
             signout_confirm.set(false);
             ctx.notif_popover_open.set(false);
-            if !ctx.can_history_back_from_watch.get_untracked() {
-                last_non_watch.set(None);
-            }
-        } else if route != Route::Login {
-            last_non_watch.set(Some(current));
         }
     });
 

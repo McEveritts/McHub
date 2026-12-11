@@ -5,7 +5,7 @@ use mchub_models::{ticks_to_secs, PlayerChapter, SubtitleRenderer, PLAYER_PLAYBA
 use wasm_bindgen::JsCast;
 use web_sys::{Element, KeyboardEvent};
 
-use crate::player::{PlayerController, PlayerStatus};
+use crate::player::{clamp_subtitle_offset, PlayerController, PlayerStatus};
 
 use super::format::{
     format_offset, format_rate_chip, format_rate_label, format_time, shifted_skip_secs,
@@ -197,6 +197,27 @@ fn clamped_seek_target(controller: PlayerController, delta_secs: f64) -> f64 {
     }
 }
 
+/// Whether the key event comes from a control in the top bar, centre row, or dock.
+fn target_in_osd(ev: &KeyboardEvent) -> bool {
+    ev.target()
+        .and_then(|t| t.dyn_into::<Element>().ok())
+        .and_then(|el| {
+            el.closest(".mh-player-top, .mh-player-center-row, .mh-player-bottom")
+                .ok()
+                .flatten()
+        })
+        .is_some()
+}
+
+/// The id of the focused element, if it has one.
+fn focused_element_id() -> Option<String> {
+    web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.active_element())
+        .map(|el| el.id())
+        .filter(|id| !id.is_empty())
+}
+
 fn nudge_subtitle_offset(controller: PlayerController, ui: UiState, delta_secs: f64) {
     let primary = controller.selected_subtitle.get_untracked();
     let secondary = controller.secondary_subtitle.get_untracked();
@@ -225,9 +246,7 @@ fn nudge_subtitle_offset(controller: PlayerController, ui: UiState, delta_secs: 
         ui.announce("Burned-in subtitles can't be shifted");
         return;
     }
-    let next = (((controller.subtitle_offset_secs.get_untracked() + delta_secs) * 10.0).round()
-        / 10.0)
-        .clamp(-60.0, 60.0);
+    let next = clamp_subtitle_offset(controller.subtitle_offset_secs.get_untracked() + delta_secs);
     controller.set_subtitle_offset(next);
     let label = format_offset(next);
     ui.show_feedback(
@@ -315,6 +334,12 @@ fn handle_keydown(controller: PlayerController, ui: UiState, ev: &KeyboardEvent)
             ev.prevent_default();
             ui.stats_open.set(false);
             ui.announce("Playback info closed");
+        } else if target_in_osd(ev) {
+            // Hand focus back to the video so the controls can auto-hide again.
+            ev.prevent_default();
+            ui.focus_in_osd.set(false);
+            ui.focus_stage();
+            ui.bump_osd(controller);
         } else if controller.fullscreen.get_untracked() {
             ev.prevent_default();
             controller.toggle_fullscreen();
@@ -330,7 +355,9 @@ fn handle_keydown(controller: PlayerController, ui: UiState, ev: &KeyboardEvent)
         if ui.shortcuts_open.get_untracked() {
             ui.close_shortcuts_for(true, Some(controller));
         } else {
-            ui.open_shortcuts(None, controller);
+            // Closing with the keyboard returns focus to whatever had it.
+            let trigger = focused_element_id();
+            ui.open_shortcuts(trigger.as_deref(), controller);
         }
         return;
     }

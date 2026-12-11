@@ -345,6 +345,7 @@ pub fn IssuesPage() -> impl IntoView {
     let form_snapshot_token = RwSignal::new(None::<String>);
     let from_player_handoff = RwSignal::new(false);
     let return_watch_item_id = RwSignal::new(None::<String>);
+    let return_watch_pos = RwSignal::new(None::<u64>);
     let player_diagnostics = RwSignal::new(None::<String>);
     let playback_seq = RwSignal::new(0u64);
     let duplicate_matches = RwSignal::new(Vec::<IssueSummary>::new());
@@ -815,6 +816,7 @@ pub fn IssuesPage() -> impl IntoView {
             && form_description.get_untracked().trim().is_empty();
         if form_is_empty {
             return_watch_item_id.set(None);
+            return_watch_pos.set(None);
             hydrate_wizard_draft();
         }
         report_open.set(true);
@@ -909,7 +911,15 @@ pub fn IssuesPage() -> impl IntoView {
             if let Ok(resp) = res {
                 if auto_apply {
                     if let Some(ref sug) = resp.suggestion {
-                        if sug.platform == Platform::Web {
+                        // Only the session for the item being reported: the latest session can
+                        // be an older one, or another item played since.
+                        let same_item = form_media_item_id
+                            .try_with_untracked(|id| {
+                                id.as_deref()
+                                    .is_some_and(|id| sug.media_item_id.as_deref() == Some(id))
+                            })
+                            .unwrap_or(false);
+                        if sug.platform == Platform::Web && same_item {
                             if form_snapshot_token.try_with_untracked(Option::is_none) == Some(true)
                             {
                                 let _ =
@@ -983,11 +993,13 @@ pub fn IssuesPage() -> impl IntoView {
                         .media_item_id
                         .filter(|id| mchub_models::is_safe_media_id(id)),
                 );
+                return_watch_pos.set(draft.return_position_secs);
             } else {
                 if let Some(pf) = draft.platform {
                     form_platform.set(Some(pf));
                 }
                 return_watch_item_id.set(None);
+                return_watch_pos.set(None);
             }
             open_report_drawer();
             if was_open && report_open_effect_ran.get_value() {
@@ -1788,7 +1800,9 @@ pub fn IssuesPage() -> impl IntoView {
             }
             None => desc,
         };
-        let watch_return_id = return_watch_item_id.get_untracked();
+        let watch_return_path = return_watch_item_id
+            .get_untracked()
+            .map(|wid| crate::watch_return_path(&wid, return_watch_pos.get_untracked()));
 
         let req = CreateIssueRequest {
             platform,
@@ -1865,12 +1879,12 @@ pub fn IssuesPage() -> impl IntoView {
                     fetch_issues(false);
                     if let Some(msg) = upload_warn {
                         ctx.show_toast("warn", format!("Reported, but photo upload failed: {msg}"));
-                    } else if let Some(wid) = watch_return_id {
+                    } else if let Some(path) = watch_return_path {
                         ctx.show_toast_with_action(
                             "ok",
                             "Reported. We'll update it here and notify you.",
                             "Back to watching",
-                            Callback::new(move |()| ctx.open_watch(&wid)),
+                            Callback::new(move |()| ctx.replace_path(&path)),
                             8_000,
                         );
                     } else {
@@ -2789,8 +2803,13 @@ pub fn IssuesPage() -> impl IntoView {
                                         </p>
                                         {move || {
                                             return_watch_item_id.get().map(|wid| {
-                                                let href = format!("/watch/{wid}");
-                                                let wid_click = wid.clone();
+                                                // Replace this entry so player Back doesn't
+                                                // reopen the report.
+                                                let href = crate::watch_return_path(
+                                                    &wid,
+                                                    return_watch_pos.get(),
+                                                );
+                                                let href_click = href.clone();
                                                 view! {
                                                     <a
                                                         href=href
@@ -2804,7 +2823,7 @@ pub fn IssuesPage() -> impl IntoView {
                                                                 && !ev.alt_key()
                                                             {
                                                                 ev.prevent_default();
-                                                                ctx.open_watch(&wid_click);
+                                                                ctx.replace_path(&href_click);
                                                             }
                                                         }
                                                     >

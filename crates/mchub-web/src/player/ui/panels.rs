@@ -7,7 +7,7 @@ use gloo_timers::callback::Timeout;
 use leptos::prelude::*;
 use mchub_models::{ticks_to_secs, PlayerQueueEntry};
 use wasm_bindgen::JsCast;
-use web_sys::{Element, KeyboardEvent, MouseEvent, PointerEvent};
+use web_sys::{Element, HtmlElement, KeyboardEvent, MouseEvent, PointerEvent};
 
 use crate::icons::{Icon, IconName};
 use crate::player::integrations::WatchPartyPanel;
@@ -477,22 +477,36 @@ pub fn PlayerPanelHost(controller: PlayerController, ui: UiState) -> impl IntoVi
             let _ = focus_timer.try_update_value(|slot| slot.take());
             return;
         };
-        let prefer = match panel {
-            PlayerPanel::Episodes | PlayerPanel::Chapters | PlayerPanel::Channels => {
-                Some("[aria-current='true'], .mh-player-sheet-body button")
-            }
-            PlayerPanel::Chat => {
-                if is_desktop_pointer() {
-                    Some(".mh-wp-input:not(:disabled)")
-                } else {
-                    Some(".mh-player-menu-close")
-                }
-            }
+        let is_list = panel != PlayerPanel::Chat;
+        let prefer = if is_list {
+            Some(".mh-player-sheet-body button")
+        } else if is_desktop_pointer() {
+            Some(".mh-wp-input:not(:disabled)")
+        } else {
+            Some(".mh-player-menu-close")
         };
         let timer = Timeout::new(0, move || {
-            if let Some(el) = sheet_ref.try_get_untracked().flatten() {
-                focus_initial_in(el.as_ref(), prefer);
+            let Some(el) = sheet_ref.try_get_untracked().flatten() else {
+                return;
+            };
+            let container: &Element = el.as_ref();
+            // Lists open on the current episode, chapter, or channel, centred, so a long season
+            // doesn't start at episode 1 (and a second Enter doesn't switch to it).
+            if is_list {
+                let current = container
+                    .query_selector(".mh-player-sheet-body [aria-current='true']")
+                    .ok()
+                    .flatten()
+                    .and_then(|row| row.dyn_into::<HtmlElement>().ok());
+                if let Some(row) = current {
+                    let opts = web_sys::ScrollIntoViewOptions::new();
+                    opts.set_block(web_sys::ScrollLogicalPosition::Center);
+                    row.scroll_into_view_with_scroll_into_view_options(&opts);
+                    let _ = row.focus();
+                    return;
+                }
             }
+            focus_initial_in(container, prefer);
         });
         let _ = focus_timer.try_set_value(Some(timer));
     });
@@ -509,7 +523,8 @@ pub fn PlayerPanelHost(controller: PlayerController, ui: UiState) -> impl IntoVi
     };
 
     let on_drag_pointer_down = move |ev: PointerEvent| {
-        if !is_portrait_bottom_sheet() {
+        // Only modal sheets drag to dismiss; docked Chat keeps its header for normal touches.
+        if !is_portrait_bottom_sheet() || !ui.is_active_panel_modal_untracked() {
             return;
         }
         if ev.button() != 0 && ev.pointer_type() == "mouse" {

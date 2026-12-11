@@ -210,7 +210,7 @@ impl UiState {
     ///
     /// Buffering behaves like Playing (spinner only, OSD not forced). Paused respects
     /// `osd_visible` so a stage tap can dismiss the OSD to inspect a clean frame. Docked side
-    /// panels no longer pin the OSD.
+    /// panels (wide panels and Chat) don't pin the OSD; compact modal sheets do, like menus.
     pub fn chrome_visible(&self, controller: PlayerController) -> bool {
         let status = controller.status.get();
         match status {
@@ -218,6 +218,10 @@ impl UiState {
                 self.osd_visible.get()
                     || self.active_menu.get().is_some()
                     || self.shortcuts_open.get()
+                    || self
+                        .active_panel
+                        .get()
+                        .is_some_and(|p| self.is_panel_modal(p))
                     || self.scrubbing.get()
                     || controller.seeking.get()
                     || self.focus_in_osd.get()
@@ -237,6 +241,7 @@ impl UiState {
                 self.osd_visible.try_get_untracked().unwrap_or(false)
                     || self.active_menu.try_get_untracked().flatten().is_some()
                     || self.shortcuts_open.try_get_untracked().unwrap_or(false)
+                    || self.is_active_panel_modal_untracked()
                     || self.scrubbing.try_get_untracked().unwrap_or(false)
                     || controller.seeking.try_get_untracked().unwrap_or(false)
                     || self.focus_in_osd.try_get_untracked().unwrap_or(false)
@@ -280,6 +285,7 @@ impl UiState {
             let pinned = !still_active
                 || ui.active_menu.try_get_untracked().flatten().is_some()
                 || ui.shortcuts_open.try_get_untracked().unwrap_or(false)
+                || ui.is_active_panel_modal_untracked()
                 || ui.scrubbing.try_get_untracked().unwrap_or(false)
                 || controller.seeking.try_get_untracked().unwrap_or(false)
                 || ui.focus_in_osd.try_get_untracked().unwrap_or(false)
@@ -399,13 +405,29 @@ impl UiState {
     }
 
     /// Open the keyboard shortcuts dialog (saving trigger focus if provided).
+    ///
+    /// An open menu or compact modal sheet closes first so two modal layers never stack; when
+    /// the dialog was opened from the keyboard, focus then returns to that menu's or sheet's
+    /// button.
     pub fn open_shortcuts(&self, trigger_id: Option<&str>, controller: PlayerController) {
-        if let Some(id) = trigger_id {
-            self.shortcuts_trigger_id.set_value(Some(id.to_string()));
-        } else {
-            self.shortcuts_trigger_id.set_value(None);
+        let mut trigger = trigger_id.map(str::to_string);
+        if self.active_menu.try_get_untracked().flatten().is_some() {
+            let menu_trigger = self
+                .menu_trigger_id
+                .try_update_value(|slot| slot.take())
+                .flatten();
+            let _ = self.active_menu.try_set(None);
+            trigger = trigger.or(menu_trigger);
         }
-        let _ = self.active_menu.try_set(None);
+        if self.is_active_panel_modal_untracked() {
+            let panel_trigger = self
+                .panel_trigger_id
+                .try_update_value(|slot| slot.take())
+                .flatten();
+            let _ = self.active_panel.try_set(None);
+            trigger = trigger.or(panel_trigger);
+        }
+        self.shortcuts_trigger_id.set_value(trigger);
         let _ = self.shortcuts_open.try_set(true);
         self.bump_osd(controller);
     }
@@ -418,10 +440,17 @@ impl UiState {
     ) {
         let trigger = trigger_slot.try_update_value(|slot| slot.take()).flatten();
         if from_keyboard {
-            if let Some(id) = trigger {
-                let timer = Timeout::new(0, move || crate::api::focus_by_id(&id));
-                let _ = self.focus_timer.try_set_value(Some(timer));
-            }
+            let ui = *self;
+            let timer = Timeout::new(0, move || {
+                if let Some(id) = trigger.as_deref() {
+                    crate::api::focus_by_id(id);
+                }
+                // No trigger, or it's gone or hidden (behind a card): don't strand focus on <body>.
+                if focus_is_lost() {
+                    ui.focus_card_or_stage();
+                }
+            });
+            let _ = self.focus_timer.try_set_value(Some(timer));
         } else {
             let _ = self.focus_timer.try_update_value(|slot| slot.take());
             let _ = self.focus_in_osd.try_set(false);
@@ -578,6 +607,56 @@ impl UiState {
             let _ = root.focus();
         }
     }
+
+    /// Once the DOM has settled, move focus off `<body>` if it was stranded there (for example
+    /// when a card's focused button went away with the card).
+    pub fn rescue_focus_soon(&self) {
+        let ui = *self;
+        let timer = Timeout::new(0, move || {
+            if focus_is_lost() {
+                ui.focus_card_or_stage();
+            }
+        });
+        let _ = self.focus_timer.try_set_value(Some(timer));
+    }
+
+    /// Focus the primary action of the resume, autoplay, end, or error card if one is up,
+    /// otherwise the player root (so Space and the arrow keys keep working).
+    pub fn focus_card_or_stage(&self) {
+        let Some(root) = self.root_ref.try_get_untracked().flatten() else {
+            return;
+        };
+        let primary = root
+            .query_selector(CARD_PRIMARY_SELECTOR)
+            .ok()
+            .flatten()
+            .and_then(|el| el.dyn_into::<HtmlElement>().ok());
+        match primary {
+            Some(button) => {
+                let _ = button.focus();
+            }
+            None => {
+                let _ = root.focus();
+            }
+        }
+    }
+}
+
+/// Each card's primary action, in the order the cards can appear.
+const CARD_PRIMARY_SELECTOR: &str = "#mhp-btn-resume, #mhp-btn-autoplay-play, #mhp-btn-end-next, \
+     #mhp-btn-watch-again, #mhp-btn-retry, #mhp-btn-error-back";
+
+/// Whether keyboard focus has fallen back to `<body>` because its element was removed or hidden.
+pub fn focus_is_lost() -> bool {
+    let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
+        return false;
+    };
+    match doc.active_element() {
+        None => true,
+        Some(active) => doc
+            .body()
+            .is_some_and(|body| body.is_same_node(Some(active.as_ref()))),
+    }
 }
 
 /// Exit fullscreen and Picture-in-Picture if either is active before leaving `/watch`.
@@ -694,14 +773,14 @@ pub fn trap_tab_focus(container: &Element, ev: &KeyboardEvent) {
     if ev.key() != "Tab" {
         return;
     }
-    let items = collect_visible(container, FOCUSABLE_SELECTOR);
+    let active = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.active_element());
+    let items = tab_stops(container, active.as_ref());
     if items.is_empty() {
         ev.prevent_default();
         return;
     }
-    let active = web_sys::window()
-        .and_then(|w| w.document())
-        .and_then(|d| d.active_element());
     let current_idx = active
         .as_ref()
         .and_then(|act| items.iter().position(|el| el.as_ref() as &Element == act));
@@ -718,6 +797,52 @@ pub fn trap_tab_focus(container: &Element, ev: &KeyboardEvent) {
     };
     ev.prevent_default();
     let _ = items[next_idx].focus();
+}
+
+/// Focusable elements in Tab order, with each `role="menu"` list of `menuitemradio` rows (the
+/// subtitle, audio, quality, speed... choices) collapsed to one stop: the focused row, else the
+/// checked one, else the first. Tab moves past a long track list; the arrow keys move within it.
+fn tab_stops(container: &Element, active: Option<&Element>) -> Vec<HtmlElement> {
+    let all = collect_visible(container, FOCUSABLE_SELECTOR);
+    let radio_group = |el: &HtmlElement| -> Option<Element> {
+        let el: &Element = el.as_ref();
+        if el.get_attribute("role").as_deref() != Some("menuitemradio") {
+            return None;
+        }
+        el.closest("[role='menu']").ok().flatten()
+    };
+    let mut out = Vec::with_capacity(all.len());
+    let mut seen: Vec<Element> = Vec::new();
+    for el in &all {
+        let Some(group) = radio_group(el) else {
+            out.push(el.clone());
+            continue;
+        };
+        if seen.iter().any(|g| g.is_same_node(Some(group.as_ref()))) {
+            continue;
+        }
+        let rows: Vec<&HtmlElement> = all
+            .iter()
+            .filter(|row| radio_group(row).is_some_and(|g| g.is_same_node(Some(group.as_ref()))))
+            .collect();
+        let pick = rows
+            .iter()
+            .find(|row| active.is_some_and(|a| row.as_ref() as &Element == a))
+            .or_else(|| {
+                rows.iter().find(|row| {
+                    (row.as_ref() as &Element)
+                        .get_attribute("aria-checked")
+                        .as_deref()
+                        == Some("true")
+                })
+            })
+            .or(rows.first());
+        if let Some(row) = pick {
+            out.push((*row).clone());
+        }
+        seen.push(group);
+    }
+    out
 }
 
 /// Support WAI-ARIA vertical arrow / Home / End focus movement inside menu lists.

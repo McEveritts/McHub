@@ -7200,6 +7200,7 @@ html[data-theme="light"] .mh-pulse-stream {
 
 .mh-report-back-watch {
   align-self: flex-start;
+  justify-self: start;
   margin-top: 6px;
   text-decoration: none;
   gap: 6px;
@@ -9582,6 +9583,12 @@ html[data-theme="light"] .mh-player {
 .mh-player-chrome--hidden {
   opacity: 0;
   pointer-events: none;
+}
+
+/* A resume, end, or error card owns the stage, so the OSD behind it must not take Tab focus. */
+.mh-player[data-card-open="true"] .mh-player-chrome--hidden,
+.mh-player[data-card-open="true"] .mh-player-center-row--hidden {
+  visibility: hidden;
 }
 
 .mh-player-top {
@@ -12213,6 +12220,10 @@ html[data-theme="light"] .mh-player {
 
   .mh-player-sheet--chat .mh-player-sheet-grip {
     display: none;
+  }
+
+  .mh-player-sheet--chat .mh-player-sheet-head {
+    touch-action: auto;
   }
 
   .mh-player[data-panel="chat"] .mh-player-bottom {

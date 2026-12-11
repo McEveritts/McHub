@@ -69,9 +69,13 @@ pub(crate) const LIVE_BEHIND_THRESHOLD_SECS: f64 = 10.0;
 pub(crate) const LIVE_EDGE_FALLBACK_OFFSET_SECS: f64 = 3.0;
 #[cfg(target_arch = "wasm32")]
 const DIRECT_CANPLAY_TIMEOUT_MS: u32 = 15_000;
-/// Watchdog for HLS initial loads and retries: sits 1 s past hls.js's 20 s
-/// `manifestLoadingTimeOut` so explicit manifest timeouts get their bounded `loadSource` retry,
-/// while any silent hang escalates if neither `MANIFEST_PARSED` nor `FRAG_LOADED` arrives.
+/// Watchdog for the initial HLS load and each manifest (`loadSource`) retry. hls.js makes one
+/// 20 s manifest attempt with no internal retries (`manifestLoadPolicy` in the bridge), so a
+/// manifest timeout arrives here as a fatal error and gets the bounded `loadSource` backoff; the
+/// watchdog sits 1 s past it and only catches silent hangs where none of `MANIFEST_PARSED`,
+/// `FRAG_LOADED` or `playing` arrives. `startLoad()` retries of playlist and fragment errors don't
+/// arm it: those loads carry hls.js's own timeouts, and a paused stream with a full buffer, or a
+/// fragment a busy transcoder is still producing, legitimately loads nothing for longer.
 #[cfg(target_arch = "wasm32")]
 const HLS_LOAD_WATCHDOG_MS: u32 = 21_000;
 #[cfg(target_arch = "wasm32")]
@@ -171,6 +175,17 @@ pub(crate) fn hls_network_backoff_ms(attempt: u32) -> Option<u32> {
         2 => Some(4_000),
         _ => None,
     }
+}
+
+/// Delay before the engine's next retry of a fatal HLS network error, or `None` to escalate.
+/// A manifest timeout gets one retry only: hls.js has already waited the full 20 s, which is
+/// enough for a slow live tuner to come up on the second try, and more identical waits would
+/// only hold back the renegotiation or the error card.
+pub(crate) fn hls_retry_delay_ms(attempt: u32, details: &str) -> Option<u32> {
+    if details == "manifestLoadTimeOut" && attempt >= 1 {
+        return None;
+    }
+    hls_network_backoff_ms(attempt)
 }
 
 /// Preview backend runs strictly when `PublicConfig.demo_mode` is true and the id starts with
@@ -3309,6 +3324,11 @@ pub(crate) fn stop_from_media_session(ctrl: PlayerController) {
         preview::pause(ctrl);
         return;
     }
+    // An ended item already reported its stop; retiring it would turn the end card into a
+    // resume prompt at the very end of the item.
+    if ctrl.status.try_get_untracked() == Some(PlayerStatus::Ended) {
+        return;
+    }
     retire_session_to_awaiting_start(ctrl.instance_id(), ctrl, true);
 }
 
@@ -3978,7 +3998,7 @@ pub(super) fn set_subtitle_offset(ctrl: PlayerController, secs: f64) {
     if !secs.is_finite() {
         return;
     }
-    let rounded = (secs.clamp(-30.0, 30.0) * 10.0).round() / 10.0;
+    let rounded = super::controller::clamp_subtitle_offset(secs);
     let _ = ctrl.subtitle_offset_secs.try_set(rounded);
     let instance_id = ctrl.instance_id();
     let pos = ctrl.position_secs.try_get_untracked().unwrap_or(0.0);
@@ -4669,6 +4689,8 @@ fn on_seeked(instance_id: u64, ctrl: PlayerController) {
 
 #[cfg(target_arch = "wasm32")]
 fn on_time_update(instance_id: u64, ctrl: PlayerController) {
+    let prev_pos = ctrl.position_secs.try_get_untracked().unwrap_or(0.0);
+    let duration = ctrl.duration_secs.try_get_untracked().flatten();
     let info = ENGINE.with(|slot| {
         let mut guard = slot.borrow_mut();
         let state = guard.as_mut()?;
@@ -4682,6 +4704,15 @@ fn on_time_update(instance_id: u64, ctrl: PlayerController) {
             .map_or(0, |s| s.transcoding_offset_ticks);
         let is_live = state.session.as_ref().is_some_and(|s| s.is_live);
         let pos = session::media_timeline_secs(video.current_time(), offset);
+        // "Repeat this video" restarts through `loop`, whose seek to the start reports its first
+        // `timeupdate` before `seeked`: treat each pass as a fresh play-through so skippable
+        // segments auto-skip again.
+        if video.loop_()
+            && pos < 1.0
+            && duration.is_some_and(|d| d.is_finite() && d > 2.0 && prev_pos >= d - 2.0)
+        {
+            state.auto_skipped.clear();
+        }
         if !state.start_position_applied && pos > 0.25 {
             state.start_position_applied = true;
         }
@@ -4690,7 +4721,6 @@ fn on_time_update(instance_id: u64, ctrl: PlayerController) {
                 state.hls_media_recovery_attempts = 0;
             }
         }
-        let duration = ctrl.duration_secs.try_get_untracked().flatten();
         if let Some(ms) = state.media_session.as_mut() {
             ms.update_position(duration, video.playback_rate(), pos, is_live, false);
         }
@@ -5027,9 +5057,10 @@ fn on_video_ended(instance_id: u64, ctrl: PlayerController) {
         .try_with_untracked(|p| p.autoplay_next)
         .flatten()
         .unwrap_or(autoplay_server);
+    // Cancelling Up Next only stops the countdown; the end card still offers the next item.
     match next {
         Some(_) if autoplay && !dismissed => play_next(ctrl),
-        Some(entry) if !dismissed => {
+        Some(entry) => {
             let _ = ctrl.status.try_set(PlayerStatus::Ended);
             let _ = ctrl.up_next.try_set(Some(UpNextState {
                 entry,
@@ -5252,7 +5283,7 @@ fn on_hls_error(
                     return false;
                 }
                 state.hls_load_watchdog_timer = None;
-                let Some(delay_ms) = hls_network_backoff_ms(state.hls_network_retries) else {
+                let Some(delay_ms) = hls_retry_delay_ms(state.hls_network_retries, details) else {
                     return false;
                 };
                 state.hls_network_retries += 1;
@@ -5264,10 +5295,13 @@ fn on_hls_error(
                             return None;
                         }
                         let hls = st.hls.as_ref()?;
-                        st.hls_load_settled = false;
-                        st.hls_load_watchdog_timer =
-                            Some(make_hls_load_watchdog(instance_id, op_gen, ctrl));
-                        Some((hls.handle.clone(), hls.url.clone()))
+                        let target = (hls.handle.clone(), hls.url.clone());
+                        if is_manifest {
+                            st.hls_load_settled = false;
+                            st.hls_load_watchdog_timer =
+                                Some(make_hls_load_watchdog(instance_id, op_gen, ctrl));
+                        }
+                        Some(target)
                     });
                     if let Some((handle, url)) = target {
                         if is_manifest {
@@ -5846,6 +5880,11 @@ mod tests {
         assert_eq!(hls_network_backoff_ms(1), Some(2_000));
         assert_eq!(hls_network_backoff_ms(2), Some(4_000));
         assert_eq!(hls_network_backoff_ms(3), None);
+        assert_eq!(hls_retry_delay_ms(0, "manifestLoadTimeOut"), Some(1_000));
+        assert_eq!(hls_retry_delay_ms(1, "manifestLoadTimeOut"), None);
+        assert_eq!(hls_retry_delay_ms(1, "manifestLoadError"), Some(2_000));
+        assert_eq!(hls_retry_delay_ms(2, "levelLoadTimeOut"), Some(4_000));
+        assert_eq!(hls_retry_delay_ms(3, "fragLoadError"), None);
     }
 
     #[test]

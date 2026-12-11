@@ -10,8 +10,9 @@ use web_sys::{Element, HtmlElement, KeyboardEvent, MouseEvent, PointerEvent};
 
 use crate::icons::{Icon, IconName};
 use crate::player::{
-    AspectMode, PlayerController, QualityPreference, SegmentAction, SubtitleAppearance,
-    SubtitleBackground, SubtitleColor, SubtitleEdge, SubtitleFont, SubtitlePosition, SubtitleSize,
+    clamp_subtitle_offset, AspectMode, PlayerController, QualityPreference, SegmentAction,
+    SubtitleAppearance, SubtitleBackground, SubtitleColor, SubtitleEdge, SubtitleFont,
+    SubtitlePosition, SubtitleSize,
 };
 
 use super::format::{
@@ -27,6 +28,22 @@ use super::state::{
 use super::subtitles::{bg_attr, color_attr, edge_attr, effective_edge, font_attr, size_attr};
 
 const SHEET_DISMISS_DRAG_PX: f64 = 64.0;
+
+/// The `data-submenu` key of the row or link that opens `menu`, for returning focus to it.
+fn submenu_key(menu: PlayerMenu) -> Option<&'static str> {
+    Some(match menu {
+        PlayerMenu::Settings(SettingsView::Quality) => "quality",
+        PlayerMenu::Settings(SettingsView::Speed) => "speed",
+        PlayerMenu::Settings(SettingsView::Aspect) => "aspect",
+        PlayerMenu::Settings(SettingsView::Version) => "version",
+        PlayerMenu::Settings(SettingsView::SkipLengths) => "skip-lengths",
+        PlayerMenu::Settings(SettingsView::Segments) => "segments",
+        PlayerMenu::Subtitles(SubtitlesView::Style) => "style",
+        PlayerMenu::Subtitles(SubtitlesView::Offset) => "offset",
+        PlayerMenu::Subtitles(SubtitlesView::Secondary) => "secondary",
+        _ => return None,
+    })
+}
 
 fn menu_aria_label(menu: PlayerMenu) -> &'static str {
     match menu {
@@ -122,6 +139,7 @@ fn SubtitlesMenu(controller: PlayerController, ui: UiState) -> impl IntoView {
                 <button
                     type="button"
                     class="mh-player-menu-link"
+                    data-submenu="style"
                     on:click=move |_| {
                         ui.active_menu
                             .set(Some(PlayerMenu::Subtitles(SubtitlesView::Style)));
@@ -231,6 +249,7 @@ fn SubtitlesMenu(controller: PlayerController, ui: UiState) -> impl IntoView {
                     role="menuitem"
                     disabled=burn_in_only
                     data-opens-submenu=move || (!burn_in_only()).then_some("true")
+                    data-submenu="offset"
                     on:click=move |_| {
                         if burn_in_only() {
                             return;
@@ -266,6 +285,7 @@ fn SubtitlesMenu(controller: PlayerController, ui: UiState) -> impl IntoView {
                     class="mh-player-menu-row mh-player-menu-row--nav"
                     role="menuitem"
                     data-opens-submenu="true"
+                    data-submenu="secondary"
                     on:click=move |_| {
                         ui.active_menu
                             .set(Some(PlayerMenu::Subtitles(SubtitlesView::Secondary)));
@@ -445,6 +465,7 @@ fn SettingsRoot(controller: PlayerController, ui: UiState) -> impl IntoView {
                 class="mh-player-menu-row mh-player-menu-row--nav"
                 role="menuitem"
                 data-opens-submenu="true"
+                data-submenu="quality"
                 on:click=move |_| go(SettingsView::Quality)
             >
                 <span class="mh-player-menu-leading">
@@ -465,6 +486,7 @@ fn SettingsRoot(controller: PlayerController, ui: UiState) -> impl IntoView {
                     class="mh-player-menu-row mh-player-menu-row--nav"
                     role="menuitem"
                     data-opens-submenu="true"
+                    data-submenu="speed"
                     on:click=move |_| go(SettingsView::Speed)
                 >
                     <span class="mh-player-menu-leading">
@@ -483,6 +505,7 @@ fn SettingsRoot(controller: PlayerController, ui: UiState) -> impl IntoView {
                 class="mh-player-menu-row mh-player-menu-row--nav"
                 role="menuitem"
                 data-opens-submenu="true"
+                data-submenu="aspect"
                 on:click=move |_| go(SettingsView::Aspect)
             >
                 <span class="mh-player-menu-leading">
@@ -501,6 +524,7 @@ fn SettingsRoot(controller: PlayerController, ui: UiState) -> impl IntoView {
                     class="mh-player-menu-row mh-player-menu-row--nav"
                     role="menuitem"
                     data-opens-submenu="true"
+                    data-submenu="version"
                     on:click=move |_| go(SettingsView::Version)
                 >
                     <span class="mh-player-menu-leading">
@@ -522,6 +546,7 @@ fn SettingsRoot(controller: PlayerController, ui: UiState) -> impl IntoView {
                     class="mh-player-menu-row mh-player-menu-row--nav"
                     role="menuitem"
                     data-opens-submenu="true"
+                    data-submenu="skip-lengths"
                     on:click=move |_| go(SettingsView::SkipLengths)
                 >
                     <span class="mh-player-menu-leading">
@@ -539,6 +564,7 @@ fn SettingsRoot(controller: PlayerController, ui: UiState) -> impl IntoView {
                     class="mh-player-menu-row mh-player-menu-row--nav"
                     role="menuitem"
                     data-opens-submenu="true"
+                    data-submenu="segments"
                     on:click=move |_| go(SettingsView::Segments)
                 >
                     <span class="mh-player-menu-leading">
@@ -1160,9 +1186,7 @@ fn SubtitleOffsetSubmenu(
         if burn_in_only() {
             return;
         }
-        let next = (((controller.subtitle_offset_secs.get_untracked() + delta) * 10.0).round()
-            / 10.0)
-            .clamp(-60.0, 60.0);
+        let next = clamp_subtitle_offset(controller.subtitle_offset_secs.get_untracked() + delta);
         controller.set_subtitle_offset(next);
         ui.announce(format!("Subtitle offset {}", format_offset(next)));
     };
@@ -1667,13 +1691,37 @@ pub fn PlayerMenuHost(controller: PlayerController, ui: UiState) -> impl IntoVie
         format!("{right_px:.1}px")
     };
 
-    Effect::new(move |_| {
+    Effect::new(move |prev_menu: Option<Option<PlayerMenu>>| {
         drag_state.with_value(|c| c.set(None));
         drag_offset_y.set(0.0);
-        let Some(menu) = ui.active_menu.get() else {
+        let current = ui.active_menu.get();
+        let Some(menu) = current else {
             let _ = focus_timer.try_update_value(|slot| slot.take());
-            return;
+            return current;
         };
+        // Stepping back from a submenu lands on the row that opened it.
+        let returning_from = prev_menu.flatten().and_then(|prev| {
+            let parent = match prev {
+                PlayerMenu::Subtitles(v) if v != SubtitlesView::Root => {
+                    PlayerMenu::Subtitles(SubtitlesView::Root)
+                }
+                PlayerMenu::Settings(v) if v != SettingsView::Root => {
+                    PlayerMenu::Settings(SettingsView::Root)
+                }
+                _ => return None,
+            };
+            (parent == menu).then(|| submenu_key(prev)).flatten()
+        });
+        if let Some(key) = returning_from {
+            let timer = Timeout::new(0, move || {
+                if let Some(el) = menu_ref.try_get_untracked().flatten() {
+                    let selector = format!("[data-submenu='{key}']:not([disabled])");
+                    focus_initial_in(el.as_ref(), Some(selector.as_str()));
+                }
+            });
+            let _ = focus_timer.try_set_value(Some(timer));
+            return current;
+        }
         let prefer = match menu {
             PlayerMenu::Subtitles(SubtitlesView::Root | SubtitlesView::Secondary)
             | PlayerMenu::Audio
@@ -1692,6 +1740,7 @@ pub fn PlayerMenuHost(controller: PlayerController, ui: UiState) -> impl IntoVie
             }
         });
         let _ = focus_timer.try_set_value(Some(timer));
+        current
     });
 
     let back_to_settings = Callback::new(move |()| {
@@ -1713,6 +1762,10 @@ pub fn PlayerMenuHost(controller: PlayerController, ui: UiState) -> impl IntoVie
         if ev.key() == "Escape" {
             ev.prevent_default();
             ev.stop_propagation();
+            // A held Esc steps back one level, not out of the menu and on to fullscreen.
+            if ev.repeat() {
+                return;
+            }
             if !ui.menu_step_back() {
                 ui.close_menu_for(true, Some(controller));
             }

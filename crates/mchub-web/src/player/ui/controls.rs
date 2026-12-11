@@ -6,7 +6,9 @@ use wasm_bindgen::JsCast;
 use web_sys::{FocusEvent, HtmlInputElement, MouseEvent, PointerEvent};
 
 use crate::icons::{Icon, IconName};
-use crate::player::{AspectMode, PlayerController, PlayerStatus, QualityPreference, UpNextReason};
+use crate::player::{
+    AspectMode, PlayerController, PlayerLocalPrefs, PlayerStatus, QualityPreference, UpNextReason,
+};
 
 use super::format::{
     format_ends_at, format_rate_chip, format_remaining, format_time, progress_ratio,
@@ -695,13 +697,20 @@ pub fn BottomBar(
             || controller.secondary_subtitle.get().is_some()
             || controller.subtitle_offset_secs.get().abs() >= 0.05
     };
+    // Lit when something in the Settings menu differs from its default. The subtitle offset and
+    // secondary subtitle live in the CC menu and light that button instead.
     let settings_modified = move || {
+        let defaults = PlayerLocalPrefs::default();
+        let prefs_modified = controller.prefs.with(|p| {
+            p.skip_back_secs != defaults.skip_back_secs
+                || p.skip_forward_secs != defaults.skip_forward_secs
+                || p.segment_actions != defaults.segment_actions
+        });
         controller.quality.get() != QualityPreference::Auto
             || (controller.playback_rate.get() - 1.0).abs() >= 0.01
             || controller.aspect.get() != AspectMode::Auto
             || ui.repeat_one.get()
-            || controller.subtitle_offset_secs.get().abs() >= 0.05
-            || controller.secondary_subtitle.get().is_some()
+            || prefs_modified
     };
 
     let cc_open = move || matches!(ui.active_menu.get(), Some(PlayerMenu::Subtitles(_)));

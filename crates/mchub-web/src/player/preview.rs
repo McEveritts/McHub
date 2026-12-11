@@ -389,7 +389,7 @@ pub(super) fn select_secondary_subtitle(ctrl: PlayerController, index: Option<i3
 pub(super) fn set_subtitle_offset(ctrl: PlayerController, secs: f64) {
     if secs.is_finite() {
         ctrl.subtitle_offset_secs
-            .set((secs.clamp(-30.0, 30.0) * 10.0).round() / 10.0);
+            .set(super::controller::clamp_subtitle_offset(secs));
         refresh_overlays(ctrl, ctrl.position_secs.get_untracked());
     }
 }
@@ -706,7 +706,7 @@ fn on_ended(ctrl: PlayerController) {
         .unwrap_or(autoplay_server);
     match next {
         Some(_) if autoplay && !UP_NEXT_DISMISSED.with(Cell::get) => play_next(ctrl),
-        Some(entry) if !UP_NEXT_DISMISSED.with(Cell::get) => {
+        Some(entry) => {
             ctrl.status.set(PlayerStatus::Ended);
             ctrl.up_next.set(Some(UpNextState {
                 entry,
@@ -752,8 +752,8 @@ fn cues_at(t: f64, lines: &[&str]) -> Vec<SubtitleCue> {
 
 fn fixture_item(item_id: &str) -> PlayerItemResponse {
     match item_id {
-        PREVIEW_LIVE_ID => live_fixture(),
         PREVIEW_MOVIE_ID => movie_fixture(),
+        id if id == PREVIEW_LIVE_ID || id.starts_with("preview-live-") => live_fixture(id),
         _ => episode_fixture(item_id),
     }
 }
@@ -900,43 +900,77 @@ fn movie_fixture() -> PlayerItemResponse {
     }
 }
 
-fn live_fixture() -> PlayerItemResponse {
-    let channels: Vec<PlayerQueueEntry> = [
-        ("101", "McHub News", "Evening Bulletin"),
-        ("102", "Harbor Sports", "Coastal League Highlights"),
-        ("103", "Classic Cinema", "Night of the Comet"),
-        ("104", "Kids Zone", "Puzzle Pals"),
-    ]
-    .into_iter()
-    .map(|(number, name, program)| PlayerQueueEntry {
-        id: format!("preview-live-{number}"),
-        title: format!("{number} · {name}"),
-        subtitle: Some(program.to_string()),
-        kind: MediaKind::LiveTv,
-        ..PlayerQueueEntry::default()
-    })
-    .collect();
+/// Demo channels: number, name, the programme on now, and the one after it.
+const LIVE_CHANNELS: [(&str, &str, &str, &str); 4] = [
+    ("101", "McHub News", "Evening Bulletin", "World Tonight"),
+    (
+        "102",
+        "Harbor Sports",
+        "Coastal League Highlights",
+        "Match Night Live",
+    ),
+    (
+        "103",
+        "Classic Cinema",
+        "Night of the Comet",
+        "The Late Double Bill",
+    ),
+    ("104", "Kids Zone", "Puzzle Pals", "Story Time"),
+];
+
+/// The current clock hour as ISO timestamps, so the demo programme bar shows real progress.
+fn current_hour_window() -> (String, String) {
+    const HOUR_MS: f64 = 3_600_000.0;
+    let start = (js_sys::Date::now() / HOUR_MS).floor() * HOUR_MS;
+    let iso = |ms: f64| -> String {
+        js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(ms))
+            .to_iso_string()
+            .into()
+    };
+    (iso(start), iso(start + HOUR_MS))
+}
+
+/// `preview-live` is channel 101; `preview-live-{number}` is that channel (zapping and the
+/// Channels panel navigate to those ids).
+fn live_fixture(item_id: &str) -> PlayerItemResponse {
+    let current = item_id
+        .strip_prefix("preview-live-")
+        .and_then(|number| LIVE_CHANNELS.iter().position(|c| c.0 == number))
+        .unwrap_or(0);
+    let channels: Vec<PlayerQueueEntry> = LIVE_CHANNELS
+        .iter()
+        .map(|(number, name, program, _)| PlayerQueueEntry {
+            id: format!("preview-live-{number}"),
+            title: format!("{number} · {name}"),
+            subtitle: Some((*program).to_string()),
+            kind: MediaKind::LiveTv,
+            ..PlayerQueueEntry::default()
+        })
+        .collect();
+    let (number, name, program, next_program) = LIVE_CHANNELS[current];
+    let (program_start, program_end) = current_hour_window();
+    let count = channels.len();
     PlayerItemResponse {
         item: PlayerItem {
-            id: PREVIEW_LIVE_ID.into(),
-            title: "McHub News".into(),
+            id: item_id.into(),
+            title: name.into(),
             kind: MediaKind::LiveTv,
-            subtitle: Some("Evening Bulletin".into()),
-            channel_number: Some("101".into()),
+            subtitle: Some(program.into()),
+            channel_number: Some(number.into()),
             ..PlayerItem::default()
         },
         live: Some(PlayerLiveInfo {
-            channel_id: PREVIEW_LIVE_ID.into(),
-            channel_name: "McHub News".into(),
-            channel_number: Some("101".into()),
-            program_title: Some("Evening Bulletin".into()),
-            program_start: Some("2026-12-11T18:00:00Z".into()),
-            program_end: Some("2026-12-11T19:00:00Z".into()),
-            next_program_title: Some("World Tonight".into()),
-            next_program_start: Some("2026-12-11T19:00:00Z".into()),
+            channel_id: item_id.into(),
+            channel_name: name.into(),
+            channel_number: Some(number.into()),
+            program_title: Some(program.into()),
+            program_start: Some(program_start),
+            program_end: Some(program_end.clone()),
+            next_program_title: Some(next_program.into()),
+            next_program_start: Some(program_end),
         }),
-        next: channels.get(1).cloned(),
-        previous: channels.last().cloned(),
+        next: channels.get((current + 1) % count).cloned(),
+        previous: channels.get((current + count - 1) % count).cloned(),
         episodes: channels,
         ..PlayerItemResponse::default()
     }

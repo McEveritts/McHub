@@ -173,6 +173,16 @@ pub fn PlayerSurface(controller: PlayerController) -> impl IntoView {
     // Buffering behaves like Playing (spinner only; OSD is not forced on stalls).
     Effect::new(move |prev_status: Option<PlayerStatus>| {
         let status = controller.status.get();
+        let is_card = |s: PlayerStatus| {
+            matches!(
+                s,
+                PlayerStatus::AwaitingStart | PlayerStatus::Ended | PlayerStatus::Error
+            )
+        };
+        // Resume, Watch again, and Try again remove their own focused button with the card.
+        if prev_status.is_some_and(is_card) && !is_card(status) {
+            ui.rescue_focus_soon();
+        }
         match status {
             PlayerStatus::Playing => {
                 if prev_status != Some(PlayerStatus::Buffering) {
@@ -199,11 +209,27 @@ pub fn PlayerSurface(controller: PlayerController) -> impl IntoView {
         status
     });
 
+    // Without a keyboard lock the browser spends the first Esc on leaving fullscreen, so close
+    // the top dialog or menu along with it instead of leaving it floating.
+    Effect::new(move |was_fullscreen: Option<bool>| {
+        let fullscreen = controller.fullscreen.get();
+        if was_fullscreen == Some(true) && !fullscreen {
+            if ui.shortcuts_open.get_untracked() {
+                ui.close_shortcuts_for(false, Some(controller));
+            } else if ui.active_menu.get_untracked().is_some() {
+                ui.close_menu_for(false, Some(controller));
+            }
+        }
+        fullscreen
+    });
+
     // Clear ephemeral interaction state and incompatible panels when switching items.
     Effect::new(move |prev_id: Option<Option<String>>| {
         let next_id = controller.requested_item_id.get();
         if prev_id.is_some_and(|p| p != next_id) {
             ui.active_menu.set(None);
+            // "Repeat this video" means this one; the next item plays normally.
+            ui.repeat_one.set(false);
             ui.scrubbing.set(false);
             ui.scrub_secs.set(None);
             ui.seek_feedback.set(None);
@@ -475,7 +501,20 @@ pub fn PlayerSurface(controller: PlayerController) -> impl IntoView {
         let seq = mouse_click_seq.get_untracked().wrapping_add(1);
         mouse_click_seq.set(seq);
         let timer = Timeout::new(MOUSE_CLICK_DELAY_MS, move || {
-            if mouse_click_seq.try_get_untracked() == Some(seq) {
+            if mouse_click_seq.try_get_untracked() != Some(seq) {
+                return;
+            }
+            // The item can end or fail during the delay; its card owns the next action then.
+            let card_owns_stage = matches!(
+                controller.status.try_get_untracked(),
+                None | Some(
+                    PlayerStatus::Idle
+                        | PlayerStatus::AwaitingStart
+                        | PlayerStatus::Ended
+                        | PlayerStatus::Error
+                )
+            );
+            if !card_owns_stage {
                 controller.toggle_play();
                 ui.bump_osd(controller);
             }
@@ -533,6 +572,7 @@ pub fn PlayerSurface(controller: PlayerController) -> impl IntoView {
             data-panel-open=move || ui.active_panel.get().is_some().to_string()
             data-panel=move || ui.active_panel.get().map(PlayerPanel::attr)
             data-menu-open=move || ui.active_menu.get().is_some().to_string()
+            data-card-open=move || stage_takes_over.get().to_string()
             data-fullscreen=move || controller.fullscreen.get().to_string()
             on:pointermove=on_root_pointer_move
             on:pointerleave=on_root_pointer_leave

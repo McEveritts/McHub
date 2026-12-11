@@ -331,7 +331,17 @@ export async function attachHls(
     startPosition: isLive ? -1 : startPosition >= 0 ? startPosition : -1,
     maxBufferLength: 30,
     backBufferLength: 90,
-    manifestLoadingTimeOut: 20000,
+    // One 20 s manifest attempt with no internal retries: the engine owns manifest retries
+    // (bounded `loadSource` backoff, then one renegotiation), so a slow or failing manifest
+    // reaches it as a fatal error instead of being retried behind its load watchdog.
+    manifestLoadPolicy: {
+      default: {
+        maxTimeToFirstByteMs: 20000,
+        maxLoadTimeMs: 20000,
+        timeoutRetry: { maxNumRetry: 0, retryDelayMs: 0, maxRetryDelayMs: 0 },
+        errorRetry: { maxNumRetry: 0, retryDelayMs: 0, maxRetryDelayMs: 0 },
+      },
+    },
     fragLoadingTimeOut: 60000,
     lowLatencyMode: false,
     xhrSetup(xhr) {

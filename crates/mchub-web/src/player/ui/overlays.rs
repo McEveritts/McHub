@@ -563,7 +563,13 @@ pub fn ErrorOverlay(controller: PlayerController, ui: UiState) -> impl IntoView 
     });
     let online_handle = window_event_listener(leptos::ev::online, move |_| {
         let _ = is_offline.try_set(false);
-        if controller.status.try_get_untracked() == Some(PlayerStatus::Error) {
+        // Only errors that offer "Try again" retry on their own; a codec or permission error
+        // would just fail the same way again.
+        let recoverable = controller
+            .error
+            .try_with_untracked(|err| err.as_ref().is_some_and(|e| e.recoverable))
+            .unwrap_or(false);
+        if recoverable && controller.status.try_get_untracked() == Some(PlayerStatus::Error) {
             ui.announce("Back online, retrying playback");
             controller.retry();
         }
@@ -1010,6 +1016,7 @@ pub fn ShortcutsModal(controller: PlayerController, ui: UiState) -> impl IntoVie
             let prefs = controller.prefs.get();
             let skip_back_desc = format!("Back {} s (Shift: larger)", prefs.skip_back_secs);
             let skip_fwd_desc = format!("Forward {} s (Shift: larger)", prefs.skip_forward_secs);
+            let is_live = controller.is_live.get();
 
             let row = |keys: &'static [&'static str], desc: String| {
                 view! {
@@ -1073,7 +1080,11 @@ pub fn ShortcutsModal(controller: PlayerController, ui: UiState) -> impl IntoVie
                                 {row(&[",", "."], "Step frame while paused".into())}
                                 {row(&["<", ">"], "Slower or faster".into())}
                                 {row(&["0–9"], "Jump to 0–90%".into())}
-                                {row(&["Home", "End"], "Start or end".into())}
+                                {if is_live {
+                                    row(&["End"], "Jump to live when behind".into())
+                                } else {
+                                    row(&["Home", "End"], "Start or end".into())
+                                }}
                                 {row(&["N"], "Next episode or channel".into())}
                                 {row(&["Shift+P"], "Previous episode or channel".into())}
                                 {row(&["S"], "Skip active segment".into())}

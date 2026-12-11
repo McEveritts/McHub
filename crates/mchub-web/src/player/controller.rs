@@ -19,6 +19,15 @@ use mchub_models::{
 use serde::{Deserialize, Serialize};
 use web_sys::{HtmlCanvasElement, HtmlElement, HtmlVideoElement};
 
+/// Largest subtitle timing offset, either way, that the menu, the `G`/`H` keys and the engine
+/// accept.
+pub const SUBTITLE_OFFSET_LIMIT_SECS: f64 = 30.0;
+
+/// Clamp a subtitle offset to [`SUBTITLE_OFFSET_LIMIT_SECS`] and round it to 0.1 s.
+pub fn clamp_subtitle_offset(secs: f64) -> f64 {
+    (secs.clamp(-SUBTITLE_OFFSET_LIMIT_SECS, SUBTITLE_OFFSET_LIMIT_SECS) * 10.0).round() / 10.0
+}
+
 /// Coarse lifecycle state the UI renders from.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PlayerStatus {

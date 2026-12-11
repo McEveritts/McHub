@@ -569,6 +569,7 @@ fn build_issue_draft(
             platform: Some(Platform::Web),
             from_native_player: true,
             diagnostics,
+            return_position_secs: None,
         };
     }
 
@@ -617,6 +618,7 @@ fn build_issue_draft(
         platform: Some(Platform::Web),
         from_native_player: true,
         diagnostics,
+        return_position_secs: effective_pos.map(|p| p.floor() as u64),
     }
 }
 
@@ -1888,6 +1890,7 @@ pub fn report_problem(controller: PlayerController) {
             platform: Some(Platform::Web),
             from_native_player: true,
             diagnostics,
+            return_position_secs: None,
         }));
     }
     ctx.navigate("/issues?new=1");

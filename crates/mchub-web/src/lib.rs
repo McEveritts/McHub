@@ -131,6 +131,18 @@ pub struct PendingIssueDraft {
     pub from_native_player: bool,
     /// Optional client-side player diagnostics (play method, codecs, bitrate, errors).
     pub diagnostics: Option<String>,
+    /// Where "Back to watching" resumes, in whole seconds; `None` for live TV or an unknown
+    /// position.
+    pub return_position_secs: Option<u64>,
+}
+
+/// The `/watch` path "Back to watching" returns to: the reported position when it's known,
+/// otherwise the saved resume point. Live TV ignores both and joins live.
+pub fn watch_return_path(item_id: &str, position_secs: Option<u64>) -> String {
+    match position_secs.filter(|p| *p >= 1) {
+        Some(pos) => format!("/watch/{item_id}?t={pos}"),
+        None => format!("/watch/{item_id}?start=resume"),
+    }
 }
 
 /// Pure history eligibility rule for the player's Back button:
@@ -1179,6 +1191,7 @@ impl AppContext {
             platform: None,
             from_native_player: false,
             diagnostics: None,
+            return_position_secs: None,
         }));
         self.navigate("/issues?new=1");
     }
@@ -1472,6 +1485,13 @@ pub fn App() -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn watch_return_path_prefers_the_reported_position() {
+        assert_eq!(watch_return_path("abc", Some(754)), "/watch/abc?t=754");
+        assert_eq!(watch_return_path("abc", Some(0)), "/watch/abc?start=resume");
+        assert_eq!(watch_return_path("abc", None), "/watch/abc?start=resume");
+    }
 
     #[test]
     fn pending_sync_queue_merges_workspace_patches_and_acks_on_match() {
