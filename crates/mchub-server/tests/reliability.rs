@@ -1312,11 +1312,11 @@ async fn jellyfin_home_cache_ingest_invalidation_image_streaming_and_media_endpo
             }),
         )
         .route(
-            "/Users/:uid/Items/Resume",
+            "/Users/{uid}/Items/Resume",
             get(|| async { Json(serde_json::json!({ "Items": [] })) }),
         )
         .route(
-            "/Users/:uid/Items",
+            "/Users/{uid}/Items",
             get(|| async {
                 Json(serde_json::json!({
                     "Items": [{
@@ -1378,7 +1378,7 @@ async fn jellyfin_home_cache_ingest_invalidation_image_streaming_and_media_endpo
             }),
         )
         .route(
-            "/Items/:item_id/Images/Primary",
+            "/Items/{item_id}/Images/Primary",
             get(move |Path(item_id): Path<String>| {
                 let png = Arc::clone(&png_item);
                 async move {
@@ -1409,7 +1409,7 @@ async fn jellyfin_home_cache_ingest_invalidation_image_streaming_and_media_endpo
             }),
         )
         .route(
-            "/Users/:user_id/Images/Primary",
+            "/Users/{user_id}/Images/Primary",
             get(move |Path(user_id): Path<String>| {
                 let png = Arc::clone(&png_avatar);
                 async move {

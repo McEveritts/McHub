@@ -1,10 +1,9 @@
 use std::collections::HashSet;
-use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::{
     body::Bytes,
-    extract::{ConnectInfo, Path, Query, State},
+    extract::{Path, Query, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::Response,
     routing::{get, post},
@@ -60,14 +59,14 @@ pub fn api_router() -> Router<Arc<AppState>> {
         .route("/playback-context", get(playback_context))
         .route("/duplicates", get(check_duplicates))
         .route(
-            "/:id",
+            "/{id}",
             get(get_issue).patch(update_issue).delete(delete_issue),
         )
-        .route("/:id/vote", post(vote_issue))
-        .route("/:id/comments", post(create_comment))
-        .route("/:id/merge", post(merge_issue))
-        .route("/:id/unmerge", post(unmerge_issue))
-        .route("/:id/refresh-metadata", post(refresh_metadata))
+        .route("/{id}/vote", post(vote_issue))
+        .route("/{id}/comments", post(create_comment))
+        .route("/{id}/merge", post(merge_issue))
+        .route("/{id}/unmerge", post(unmerge_issue))
+        .route("/{id}/refresh-metadata", post(refresh_metadata))
 }
 
 async fn list_issues(
@@ -397,12 +396,12 @@ async fn get_issue(
 async fn update_issue(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    remote: Option<ConnectInfo<SocketAddr>>,
+    remote: auth::OptionalConnectInfo,
     auth: AuthUser,
     Path(id): Path<String>,
     Json(req): Json<UpdateIssueRequest>,
 ) -> ApiResult<Json<IssueSummary>> {
-    auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.map(|c| c.0))?;
+    auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
 
     let existing = state
         .db
@@ -594,11 +593,11 @@ async fn update_issue(
 async fn delete_issue(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    remote: Option<ConnectInfo<SocketAddr>>,
+    remote: auth::OptionalConnectInfo,
     auth: AuthUser,
     Path(id): Path<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.map(|c| c.0))?;
+    auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
 
     let existing = state
         .db
@@ -698,12 +697,12 @@ async fn vote_issue(
 pub async fn upload_screenshot(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    remote: Option<ConnectInfo<SocketAddr>>,
+    remote: auth::OptionalConnectInfo,
     auth: AuthUser,
     Path(id): Path<String>,
     body: Bytes,
 ) -> ApiResult<Json<ScreenshotUploadResponse>> {
-    auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.map(|c| c.0))?;
+    auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
     crate::moderation::ensure_not_muted(&state, &auth.session.user).await?;
 
     let existing = state
@@ -845,11 +844,11 @@ pub async fn get_screenshot(
 pub async fn delete_screenshot(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    remote: Option<ConnectInfo<SocketAddr>>,
+    remote: auth::OptionalConnectInfo,
     auth: AuthUser,
     Path(id): Path<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.map(|c| c.0))?;
+    auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
 
     let existing = state
         .db
@@ -1000,12 +999,12 @@ async fn merge_issue(
 async fn unmerge_issue(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    remote: Option<ConnectInfo<SocketAddr>>,
+    remote: auth::OptionalConnectInfo,
     mut auth: AuthUser,
     Path(id): Path<String>,
 ) -> ApiResult<Json<IssueSummary>> {
     crate::admin::require_admin_revalidated(&state, &mut auth).await?;
-    auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.map(|c| c.0))?;
+    auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
 
     let db = state.db.clone();
     let actor = auth.session.user.clone();
@@ -1068,12 +1067,12 @@ async fn refresh_metadata(
 async fn create_comment(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    remote: Option<ConnectInfo<SocketAddr>>,
+    remote: auth::OptionalConnectInfo,
     auth: AuthUser,
     Path(id): Path<String>,
     Json(req): Json<CreateIssueCommentRequest>,
 ) -> ApiResult<(StatusCode, Json<IssueComment>)> {
-    auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.map(|c| c.0))?;
+    auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
     crate::moderation::ensure_not_muted(&state, &auth.session.user).await?;
 
     let issue = state

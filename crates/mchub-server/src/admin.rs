@@ -1,9 +1,8 @@
-use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::{
     body::Body,
-    extract::{ConnectInfo, Path, Query, State},
+    extract::{Path, Query, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     routing::{delete, get, patch, post},
@@ -48,24 +47,24 @@ pub fn api_router() -> Router<Arc<AppState>> {
         .route("/audit", get(get_audit_log))
         .route("/users", get(list_admin_users))
         .route(
-            "/users/:id/purge-messages",
+            "/users/{id}/purge-messages",
             post(crate::moderation::purge_user_messages),
         )
         .route("/mutes", get(list_mutes).post(create_mute))
-        .route("/mutes/:user_id", delete(delete_mute))
+        .route("/mutes/{user_id}", delete(delete_mute))
         .route("/reports", get(crate::moderation::list_reports))
         .route(
-            "/reports/:id/resolve",
+            "/reports/{id}/resolve",
             post(crate::moderation::resolve_report),
         )
         .route(
             "/bans",
             get(crate::moderation::list_bans).post(crate::moderation::create_ban),
         )
-        .route("/bans/:user_id", delete(crate::moderation::delete_ban))
+        .route("/bans/{user_id}", delete(crate::moderation::delete_ban))
         .route("/backups", get(get_backups))
         .route("/backups/run", post(trigger_backup))
-        .route("/backups/:name/download", get(download_backup))
+        .route("/backups/{name}/download", get(download_backup))
         .route("/ops-status", get(get_ops_status))
         .route("/alerts/test", post(trigger_test_alert))
         .route(
@@ -73,7 +72,7 @@ pub fn api_router() -> Router<Arc<AppState>> {
             get(list_admin_channels).post(create_admin_channel),
         )
         .route("/channels/reorder", post(reorder_admin_channels))
-        .route("/channels/:slug", patch(update_admin_channel))
+        .route("/channels/{slug}", patch(update_admin_channel))
 }
 
 pub(crate) async fn require_admin_revalidated(
@@ -369,10 +368,10 @@ async fn trigger_test_alert(
     State(state): State<Arc<AppState>>,
     mut auth: AuthUser,
     headers: HeaderMap,
-    remote: Option<ConnectInfo<SocketAddr>>,
+    remote: auth::OptionalConnectInfo,
 ) -> ApiResult<Json<AlertTestResponse>> {
     require_admin_revalidated(&state, &mut auth).await?;
-    auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.map(|c| c.0))?;
+    auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
 
     let res =
         webhooks::enqueue_and_deliver_test(&state, auth.session.user.display_name.clone()).await?;
@@ -450,10 +449,10 @@ async fn create_admin_channel(
     State(state): State<Arc<AppState>>,
     mut auth: AuthUser,
     headers: HeaderMap,
-    remote: Option<ConnectInfo<SocketAddr>>,
+    remote: auth::OptionalConnectInfo,
     Json(req): Json<CreateChannelRequest>,
 ) -> ApiResult<(StatusCode, Json<ChannelSummary>)> {
-    let peer = remote.map(|c| c.0);
+    let peer = remote.0;
     auth::verify_csrf_origin_for_peer(&state.config, &headers, peer)?;
     require_admin_revalidated(&state, &mut auth).await?;
 
@@ -490,11 +489,11 @@ async fn update_admin_channel(
     State(state): State<Arc<AppState>>,
     mut auth: AuthUser,
     headers: HeaderMap,
-    remote: Option<ConnectInfo<SocketAddr>>,
+    remote: auth::OptionalConnectInfo,
     Path(slug): Path<String>,
     Json(req): Json<UpdateChannelRequest>,
 ) -> ApiResult<Json<ChannelSummary>> {
-    let peer = remote.map(|c| c.0);
+    let peer = remote.0;
     auth::verify_csrf_origin_for_peer(&state.config, &headers, peer)?;
     require_admin_revalidated(&state, &mut auth).await?;
 
@@ -575,10 +574,10 @@ async fn reorder_admin_channels(
     State(state): State<Arc<AppState>>,
     mut auth: AuthUser,
     headers: HeaderMap,
-    remote: Option<ConnectInfo<SocketAddr>>,
+    remote: auth::OptionalConnectInfo,
     Json(req): Json<ReorderChannelsRequest>,
 ) -> ApiResult<Json<AdminChannelsResponse>> {
-    let peer = remote.map(|c| c.0);
+    let peer = remote.0;
     auth::verify_csrf_origin_for_peer(&state.config, &headers, peer)?;
     require_admin_revalidated(&state, &mut auth).await?;
 

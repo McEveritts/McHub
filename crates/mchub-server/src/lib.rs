@@ -86,7 +86,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 
     let screenshot_routes = Router::new()
         .route(
-            "/api/hub/issues/:id/screenshot",
+            "/api/hub/issues/{id}/screenshot",
             axum::routing::get(issues::get_screenshot)
                 .post(issues::upload_screenshot)
                 .delete(issues::delete_screenshot),
@@ -98,12 +98,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     let seerr_proxy = Router::new()
         .route("/seerr-proxy", any(seerr::proxy_root))
         .route("/seerr-proxy/", any(seerr::proxy_root))
-        .route("/seerr-proxy/*path", any(seerr::proxy_subpath))
-        .route("/_next/*path", any(seerr::root_passthrough))
-        .route("/api/v1/*path", any(seerr::root_passthrough))
-        .route("/imageproxy/*path", any(seerr::root_passthrough))
-        .route("/avatarproxy/*path", any(seerr::root_passthrough))
-        .route("/images/*path", any(seerr::root_passthrough))
+        .route("/seerr-proxy/{*path}", any(seerr::proxy_subpath))
+        .route("/_next/{*path}", any(seerr::root_passthrough))
+        .route("/api/v1/{*path}", any(seerr::root_passthrough))
+        .route("/imageproxy/{*path}", any(seerr::root_passthrough))
+        .route("/avatarproxy/{*path}", any(seerr::root_passthrough))
+        .route("/images/{*path}", any(seerr::root_passthrough))
         .layer(DefaultBodyLimit::max(SEERR_PROXY_MAX_BODY_BYTES));
 
     let strict_csp = HeaderValue::from_str(&build_strict_csp(state.config.public_origin.as_deref()))

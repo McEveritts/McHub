@@ -25,7 +25,7 @@ futures = "0.3"
 
 # Backend dependencies
 tokio = { version = "1.43", features = ["full"] }
-axum = { version = "0.7", features = ["ws", "macros"] }
+axum = { version = "0.8", features = ["ws", "macros"] }
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.7", features = ["fs", "limit", "trace", "set-header", "compression-gzip", "compression-br"] }
 rusqlite = { version = "0.41.1", features = ["bundled", "chrono", "fallible_uint"] }

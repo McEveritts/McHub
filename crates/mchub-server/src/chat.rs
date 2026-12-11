@@ -1,5 +1,4 @@
 use std::{
-    borrow::Cow,
     collections::{HashMap, HashSet},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -9,8 +8,9 @@ use std::{
 };
 
 use axum::{
+    body::Bytes,
     extract::{
-        ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade},
+        ws::{CloseFrame, Message, Utf8Bytes, WebSocket, WebSocketUpgrade},
         Path, Query, State,
     },
     http::{header, HeaderMap, StatusCode},
@@ -542,16 +542,16 @@ pub fn api_router() -> Router<Arc<AppState>> {
         .route("/users", get(list_chat_users))
         .route("/channels", get(list_channels))
         .route(
-            "/channels/:slug/messages",
+            "/channels/{slug}/messages",
             get(list_channel_messages).post(send_message),
         )
-        .route("/channels/:slug/read", post(mark_channel_read))
-        .route("/messages/:id/thread", get(get_thread))
-        .route("/messages/:id", patch(edit_message).delete(delete_message))
-        .route("/messages/:id/pin", patch(pin_message))
-        .route("/messages/:id/reactions", post(toggle_reaction))
+        .route("/channels/{slug}/read", post(mark_channel_read))
+        .route("/messages/{id}/thread", get(get_thread))
+        .route("/messages/{id}", patch(edit_message).delete(delete_message))
+        .route("/messages/{id}/pin", patch(pin_message))
+        .route("/messages/{id}/reactions", post(toggle_reaction))
         .route(
-            "/messages/:id/report",
+            "/messages/{id}/report",
             post(crate::moderation::report_message),
         )
 }
@@ -1146,7 +1146,7 @@ async fn delete_message(
 pub async fn ws_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    remote: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
+    remote: auth::OptionalConnectInfo,
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
     if headers.get(header::ORIGIN).is_none() {
@@ -1154,7 +1154,7 @@ pub async fn ws_handler(
             "WebSocket upgrade requires a valid same-origin Origin header.".to_string(),
         ));
     }
-    auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.map(|c| c.0))?;
+    auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
     let state_for_auth = Arc::clone(&state);
     let mut auth =
         tokio::task::spawn_blocking(move || auth::load_auth_user(&state_for_auth, &headers))
@@ -1623,7 +1623,7 @@ async fn handle_ws(state: Arc<AppState>, auth: AuthUser, mut socket: WebSocket) 
                         let _ = socket
                             .send(Message::Close(Some(CloseFrame {
                                 code: WS_CLOSE_RESYNC_CODE,
-                                reason: Cow::Borrowed("resync"),
+                                reason: Utf8Bytes::from_static("resync"),
                             })))
                             .await;
                         break;
@@ -1647,7 +1647,7 @@ async fn handle_ws(state: Arc<AppState>, auth: AuthUser, mut socket: WebSocket) 
                         let _ = socket
                             .send(Message::Close(Some(CloseFrame {
                                 code: WS_CLOSE_RESYNC_CODE,
-                                reason: Cow::Borrowed("resync"),
+                                reason: Utf8Bytes::from_static("resync"),
                             })))
                             .await;
                         break;
@@ -1660,7 +1660,7 @@ async fn handle_ws(state: Arc<AppState>, auth: AuthUser, mut socket: WebSocket) 
                     let _ = socket
                         .send(Message::Close(Some(CloseFrame {
                             code: WS_CLOSE_SESSION_REVOKED_CODE,
-                            reason: Cow::Borrowed("session_revoked"),
+                            reason: Utf8Bytes::from_static("session_revoked"),
                         })))
                         .await;
                     break;
@@ -1686,12 +1686,12 @@ async fn handle_ws(state: Arc<AppState>, auth: AuthUser, mut socket: WebSocket) 
                     let _ = socket
                         .send(Message::Close(Some(CloseFrame {
                             code: WS_CLOSE_SESSION_REVOKED_CODE,
-                            reason: Cow::Borrowed("session_revoked"),
+                            reason: Utf8Bytes::from_static("session_revoked"),
                         })))
                         .await;
                     break;
                 }
-                if socket.send(Message::Ping(Vec::new())).await.is_err() {
+                if socket.send(Message::Ping(Bytes::new())).await.is_err() {
                     break;
                 }
             }
@@ -1703,5 +1703,8 @@ async fn send_ws_event(socket: &mut WebSocket, event: &WsServerEvent) -> Result<
     let Ok(payload) = serde_json::to_string(event) else {
         return Err(());
     };
-    socket.send(Message::Text(payload)).await.map_err(|_| ())
+    socket
+        .send(Message::Text(payload.into()))
+        .await
+        .map_err(|_| ())
 }
