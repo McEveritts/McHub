@@ -708,6 +708,7 @@ pub fn NotificationBell() -> impl IntoView {
             }
         });
         ctx.unread_notifications.set(0);
+        crate::shell::schedule_popover_focus(open, popover_ref, Some(".mh-notif-item"));
         spawn_local(async move {
             let _ =
                 api_post_empty::<NotificationReadResponse>("/api/hub/notifications/read-all").await;

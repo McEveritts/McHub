@@ -182,6 +182,16 @@ pub(crate) fn handle_popover_keydown(
         focus_by_id(trigger_id);
         return;
     }
+    if key == "Tab" {
+        match container.get_attribute("role").as_deref() {
+            Some("dialog") => crate::dialog::trap_tab_in_element(ev, container),
+            Some("menu") => {
+                let _ = open.try_set(false);
+            }
+            _ => {}
+        }
+        return;
+    }
     if ev.alt_key()
         || ev.ctrl_key()
         || ev.meta_key()
@@ -1652,6 +1662,11 @@ fn AuthenticatedShell() -> impl IntoView {
                                                                                     }
                                                                                     save_pruned_devices(map);
                                                                                 });
+                                                                                schedule_popover_focus(
+                                                                                    devices_open,
+                                                                                    devices_popover_ref,
+                                                                                    None,
+                                                                                );
                                                                             }
                                                                         >
                                                                             "Clear offline"
@@ -1720,6 +1735,11 @@ fn AuthenticatedShell() -> impl IntoView {
                                                                                                     map.insert(remove_id.clone(), remove_seen.clone());
                                                                                                     save_pruned_devices(map);
                                                                                                 });
+                                                                                                schedule_popover_focus(
+                                                                                                    devices_open,
+                                                                                                    devices_popover_ref,
+                                                                                                    None,
+                                                                                                );
                                                                                             }
                                                                                         >
                                                                                             <Icon name=IconName::X class="af-icon--sm" />

@@ -2911,9 +2911,17 @@ html[data-theme="light"] .af-v2-facts {
   background-color: var(--af-v2-surface-3);
 }
 
-.mh-drawer .mh-ops-card .af-v2-facts {
+.mh-drawer .mh-ops-card .af-v2-facts,
+.mh-drawer .mh-diag-card .af-v2-facts,
+html[data-theme="light"] .mh-diag-card .af-v2-facts {
   background-color: var(--af-v2-surface-1);
   border-color: var(--af-v2-border-subtle);
+}
+
+.mh-ops-card .af-v2-icon-btn[data-variant="ghost"]:hover:not(:disabled),
+.mh-issue-screenshot .af-v2-btn[data-variant="ghost"]:not([data-tone]):hover:not(:disabled),
+.mh-ops-card > .mh-ops-bar .af-v2-chip[data-tone="neutral"] {
+  background-color: var(--af-v2-surface-3);
 }
 
 :where(html[data-theme="light"]) .mh-ops-card .af-v2-input,
@@ -2924,6 +2932,10 @@ html[data-theme="light"] .af-v2-facts {
 :where(html[data-theme="light"]) .mh-drawer .mh-triage-box .af-v2-textarea,
 :where(html[data-theme="light"]) .mh-drawer .mh-triage-box .af-v2-select {
   background-color: var(--af-v2-surface-1);
+}
+
+:where(html[data-theme="light"]) .mh-ops-card > .mh-admin-chan-confirm .af-v2-input {
+  background-color: var(--af-v2-surface-2);
 }
 
 .mh-dialog-head {
@@ -6024,8 +6036,8 @@ html[data-theme="light"] .af-v2-facts {
 
 .mh-bell-badge {
   position: absolute;
-  top: 3px;
-  right: 3px;
+  top: -3px;
+  right: -5px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -9910,14 +9922,17 @@ html[data-theme="light"] .mh-audit-row .mh-upd-log {
 
 /* 13. Stop iOS Auto-Zoom on Input Focus */
 @media (hover: none) and (pointer: coarse) {
-  input,
+  input:not(.mh-qc-input),
   textarea,
   select,
-  .af-v2-input,
+  .af-v2-input:not(.mh-qc-input),
   .af-v2-textarea,
-  .af-v2-select,
+  .af-v2-select {
+    font-size: max(16px, var(--af-ts-sm));
+  }
+
   .mh-composer-input {
-    font-size: 16px;
+    font-size: max(16px, var(--af-ts-base));
   }
 }
 
@@ -10073,7 +10088,13 @@ html[data-theme="light"] .mh-audit-row .mh-upd-log {
   .mh-symptom-chip[aria-pressed="true"],
   .mh-symptom-chip[aria-pressed="true"]:hover,
   .mh-issue-vote--active,
-  .mh-issue-vote--active:hover {
+  .mh-issue-vote--active:hover,
+  .af-header-text-btn--active,
+  .af-header-text-btn--active:hover,
+  .mh-reaction-chip--active,
+  .mh-reaction-chip--active:hover,
+  .mh-icon-picker-btn--active,
+  .mh-icon-picker-btn--active:hover {
     border: 1px solid Highlight;
     color: HighlightText;
     background: Highlight;
@@ -10088,15 +10109,37 @@ html[data-theme="light"] .mh-audit-row .mh-upd-log {
   .af-v2-tile--interactive[aria-pressed="true"] *,
   .mh-platform-tile[aria-pressed="true"] *,
   .mh-symptom-chip[aria-pressed="true"] *,
-  .mh-issue-vote--active * {
+  .mh-issue-vote--active *,
+  .af-header-text-btn--active *,
+  .mh-reaction-chip--active *,
+  .mh-icon-picker-btn--active * {
     color: HighlightText;
   }
 
   .af-nav-active::before,
   .af-mobile-nav-active::before,
-  .mh-chan-item--active::before,
+  .mh-chan-item--active::before {
+    background-color: HighlightText;
+  }
+
   .mh-issue-row--active::before {
     background-color: Highlight;
+  }
+
+  .mh-channel-choice--active {
+    border-color: Highlight;
+  }
+
+  .mh-channel-choice--active .mh-radio-dot::after,
+  .af-v2-meter-fill,
+  .mh-insight-fill {
+    forced-color-adjust: none;
+    background-color: Highlight;
+  }
+
+  .af-v2-dot {
+    forced-color-adjust: none;
+    background-color: CanvasText;
   }
 }
 
@@ -10106,14 +10149,22 @@ html[data-text-size="large"] .mh-bell-btn {
 }
 
 html[data-text-size="large"] .mh-bell-badge {
-  top: 1px;
-  right: 1px;
+  top: -3px;
+  right: -5px;
   font-size: 12px;
 }
 
 html[data-text-size="large"] .af-v2-avatar--sm {
   width: 28px;
   height: 28px;
+}
+
+html[data-text-size="large"] .mh-msg-avatar {
+  width: 36px;
+}
+
+html[data-text-size="large"] .mh-thread-pane .mh-msg-avatar {
+  width: 34px;
 }
 
 @media (hover: none) and (pointer: coarse) {
