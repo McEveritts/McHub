@@ -426,7 +426,7 @@ fn connect_ws(state: Rc<RefCell<WsManagerState>>, ctx: AppContext, gen: u64, att
                 ctx.online_users.set(online.clone());
             }
             WsServerEvent::SyncSnapshot { snapshot } => {
-                ctx.apply_sync_snapshot(snapshot.clone(), false);
+                ctx.apply_sync_snapshot(snapshot.clone());
             }
             WsServerEvent::DevicesUpdated { devices } => {
                 ctx.connected_devices.set(devices.clone());
@@ -578,16 +578,14 @@ fn connect_ws(state: Rc<RefCell<WsManagerState>>, ctx: AppContext, gen: u64, att
             WsServerEvent::NotificationPrefsUpdated { prefs } => {
                 ctx.notification_prefs.set(*prefs);
             }
-            WsServerEvent::MessageCreated { message } => {
-                if message.parent_id.is_none() {
-                    let is_self = ctx
-                        .session
-                        .try_get_untracked()
-                        .flatten()
-                        .is_some_and(|s| s.user.id == message.author.id);
-                    if !is_self && ctx.route.try_get_untracked() != Some(Route::Discuss) {
-                        ctx.unread_chat_count.update(|c| *c += 1);
-                    }
+            WsServerEvent::MessageCreated { message } if message.parent_id.is_none() => {
+                let is_self = ctx
+                    .session
+                    .try_get_untracked()
+                    .flatten()
+                    .is_some_and(|s| s.user.id == message.author.id);
+                if !is_self && ctx.route.try_get_untracked() != Some(Route::Discuss) {
+                    ctx.unread_chat_count.update(|c| *c += 1);
                 }
             }
             WsServerEvent::ChannelReadUpdated { .. }

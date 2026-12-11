@@ -69,7 +69,7 @@ async fn search_handler(
         .kind
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !MediaKind::is_all_filter(s))
     {
         Some(raw) => Some(
             MediaKind::parse(raw)

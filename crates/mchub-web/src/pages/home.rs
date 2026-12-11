@@ -729,35 +729,30 @@ pub fn HomePage() -> impl IntoView {
                 state,
                 origin_device_id,
                 ..
-            } => {
-                if origin_device_id != ctx.local_device_id()
-                    && ctx.follow_live_devices.get_untracked()
-                {
-                    let cur_q = search_query.get_untracked();
-                    let cur_k = search_kind.get_untracked();
-                    if state.home_search_query != cur_q || state.home_search_kind != cur_k {
-                        search_query.set(state.home_search_query.clone());
-                        search_kind.set(state.home_search_kind.clone());
-                        trigger_search(state.home_search_query, state.home_search_kind);
-                    }
+            } if origin_device_id != ctx.local_device_id()
+                && ctx.follow_live_devices.get_untracked() =>
+            {
+                let cur_q = search_query.get_untracked();
+                let cur_k = search_kind.get_untracked();
+                if state.home_search_query != cur_q || state.home_search_kind != cur_k {
+                    search_query.set(state.home_search_query.clone());
+                    search_kind.set(state.home_search_kind.clone());
+                    trigger_search(state.home_search_query, state.home_search_kind);
                 }
             }
-            WsServerEvent::SyncSnapshot { snapshot } => {
+            WsServerEvent::SyncSnapshot { snapshot }
                 if search_query.get_untracked().trim().is_empty()
-                    && !snapshot.state.home_search_query.trim().is_empty()
-                {
-                    search_query.set(snapshot.state.home_search_query.clone());
-                    search_kind.set(snapshot.state.home_search_kind.clone());
-                    trigger_search(
-                        snapshot.state.home_search_query,
-                        snapshot.state.home_search_kind,
-                    );
-                }
+                    && !snapshot.state.home_search_query.trim().is_empty() =>
+            {
+                search_query.set(snapshot.state.home_search_query.clone());
+                search_kind.set(snapshot.state.home_search_kind.clone());
+                trigger_search(
+                    snapshot.state.home_search_query,
+                    snapshot.state.home_search_kind,
+                );
             }
-            WsServerEvent::MessageCreated { message } => {
-                if message.parent_id.is_none() {
-                    let _ = total_messages_count.try_update(|c| *c = c.saturating_add(1));
-                }
+            WsServerEvent::MessageCreated { message } if message.parent_id.is_none() => {
+                let _ = total_messages_count.try_update(|c| *c = c.saturating_add(1));
             }
             WsServerEvent::MessageDeleted {
                 parent_id: None, ..

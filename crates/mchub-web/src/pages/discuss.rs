@@ -1665,21 +1665,18 @@ pub fn DiscussPage() -> impl IntoView {
                 state,
                 origin_device_id,
                 ..
-            } => {
-                if origin_device_id != ctx.local_device_id()
-                    && ctx.follow_live_devices.get_untracked()
+            } if origin_device_id != ctx.local_device_id()
+                && ctx.follow_live_devices.get_untracked() =>
+            {
+                let cur_ch = active_channel.get_untracked();
+                if is_valid_channel_slug(&state.discuss_channel) && state.discuss_channel != cur_ch
                 {
-                    let cur_ch = active_channel.get_untracked();
-                    if is_valid_channel_slug(&state.discuss_channel)
-                        && state.discuss_channel != cur_ch
-                    {
-                        pending_thread_open.set(state.discuss_thread_id.clone());
-                        active_channel.set(state.discuss_channel);
-                    } else if state.discuss_thread_id != active_thread_id.get_untracked() {
-                        match state.discuss_thread_id {
-                            Some(tid) => open_thread_inner(tid, false),
-                            None => close_thread_inner(false),
-                        }
+                    pending_thread_open.set(state.discuss_thread_id.clone());
+                    active_channel.set(state.discuss_channel);
+                } else if state.discuss_thread_id != active_thread_id.get_untracked() {
+                    match state.discuss_thread_id {
+                        Some(tid) => open_thread_inner(tid, false),
+                        None => close_thread_inner(false),
                     }
                 }
             }

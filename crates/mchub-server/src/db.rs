@@ -5371,7 +5371,7 @@ impl Db {
             state.home_search_query = clamp_chars(q.trim(), MAX_SEARCH_QUERY_CHARS);
         }
         if let Some(ref kind) = patch.home_search_kind {
-            state.home_search_kind = clamp_chars(kind.trim(), 32);
+            state.home_search_kind = normalize_home_search_kind(kind);
         }
         if let Some(ref ch) = patch.discuss_channel {
             let trimmed = ch.trim();
@@ -5706,6 +5706,16 @@ fn sanitize_activity_summary(raw: &str) -> String {
     }
 }
 
+/// Home stores the "All" filter as `""`; fold legacy `all`/`any` into it so the
+/// chip highlights and search requests stay valid across synced devices.
+fn normalize_home_search_kind(raw: &str) -> String {
+    if MediaKind::is_all_filter(raw) {
+        String::new()
+    } else {
+        clamp_chars(raw.trim(), 32)
+    }
+}
+
 fn load_workspace_state_conn(conn: &Connection, user_id: &str) -> ApiResult<UserWorkspaceState> {
     let row = conn
         .query_row(
@@ -5728,7 +5738,7 @@ fn load_workspace_state_conn(conn: &Connection, user_id: &str) -> ApiResult<User
                     theme: r.get(5)?,
                     text_size: r.get(6)?,
                     home_search_query: r.get(7)?,
-                    home_search_kind: r.get(8)?,
+                    home_search_kind: normalize_home_search_kind(&r.get::<_, String>(8)?),
                     discuss_channel: r.get(9)?,
                     discuss_thread_id: r.get(10)?,
                     issues_status_filter: r.get(11)?,

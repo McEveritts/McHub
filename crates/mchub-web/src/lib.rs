@@ -893,7 +893,7 @@ impl AppContext {
         }
     }
 
-    pub(crate) fn apply_sync_snapshot(&self, snap: SyncSnapshotResponse, is_initial_boot: bool) {
+    pub(crate) fn apply_sync_snapshot(&self, snap: SyncSnapshotResponse) {
         let state = snap.state;
         let has_drafts = !snap.drafts.is_empty();
 
@@ -940,7 +940,6 @@ impl AppContext {
                 && !state.last_path.is_empty()
                 && state.last_path != "/"
                 && !state.last_path.starts_with("/login")
-                && (is_initial_boot || current_path == "/")
                 && current_path == "/"
             {
                 let base_summary = if state.last_activity_summary.trim().is_empty() {
@@ -1120,7 +1119,7 @@ impl AppContext {
                     .try_set(list.counts.open + list.counts.investigating);
             }
             if let Ok(snap) = sync_res {
-                ctx.apply_sync_snapshot(snap, is_initial_boot);
+                ctx.apply_sync_snapshot(snap);
             }
             let is_admin = ctx
                 .session
