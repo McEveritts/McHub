@@ -1229,36 +1229,34 @@ pub fn IssuesPage() -> impl IntoView {
                 state,
                 origin_device_id,
                 ..
-            } => {
-                if origin_device_id != ctx.local_device_id()
-                    && ctx.follow_live_devices.get_untracked()
+            } if origin_device_id != ctx.local_device_id()
+                && ctx.follow_live_devices.get_untracked() =>
+            {
+                if filter_status.get_untracked() != state.issues_status_filter {
+                    filter_status.set(state.issues_status_filter);
+                }
+                if filter_media_kind.get_untracked() != state.issues_media_filter {
+                    filter_media_kind.set(state.issues_media_filter);
+                }
+                if filter_platform.get_untracked() != state.issues_platform_filter {
+                    filter_platform.set(state.issues_platform_filter);
+                }
+                if matches!(state.issues_sort.as_str(), "newest" | "votes" | "updated")
+                    && filter_sort.get_untracked() != state.issues_sort
                 {
-                    if filter_status.get_untracked() != state.issues_status_filter {
-                        filter_status.set(state.issues_status_filter);
-                    }
-                    if filter_media_kind.get_untracked() != state.issues_media_filter {
-                        filter_media_kind.set(state.issues_media_filter);
-                    }
-                    if filter_platform.get_untracked() != state.issues_platform_filter {
-                        filter_platform.set(state.issues_platform_filter);
-                    }
-                    if matches!(state.issues_sort.as_str(), "newest" | "votes" | "updated")
-                        && filter_sort.get_untracked() != state.issues_sort
-                    {
-                        filter_sort.set(state.issues_sort);
-                    }
-                    if filter_mine.get_untracked() != state.issues_mine_only {
-                        filter_mine.set(state.issues_mine_only);
-                    }
-                    if filter_q_input.get_untracked() != state.issues_search_query {
-                        filter_q_input.set(state.issues_search_query.clone());
-                        filter_q_debounced.set(state.issues_search_query);
-                    }
-                    if detail_id.get_untracked() != state.issues_detail_id {
-                        match state.issues_detail_id {
-                            Some(id) => open_detail_inner(id, false),
-                            None => close_detail_inner(false),
-                        }
+                    filter_sort.set(state.issues_sort);
+                }
+                if filter_mine.get_untracked() != state.issues_mine_only {
+                    filter_mine.set(state.issues_mine_only);
+                }
+                if filter_q_input.get_untracked() != state.issues_search_query {
+                    filter_q_input.set(state.issues_search_query.clone());
+                    filter_q_debounced.set(state.issues_search_query);
+                }
+                if detail_id.get_untracked() != state.issues_detail_id {
+                    match state.issues_detail_id {
+                        Some(id) => open_detail_inner(id, false),
+                        None => close_detail_inner(false),
                     }
                 }
             }

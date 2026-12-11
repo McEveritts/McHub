@@ -250,11 +250,11 @@ pub fn MediaTagChip(
                         let q = search_title.clone();
                         ctx.workspace_state.update(|ws| {
                             ws.home_search_query = q.clone();
-                            ws.home_search_kind = "all".to_string();
+                            ws.home_search_kind = String::new();
                         });
                         let mut patch = ctx.new_workspace_patch();
                         patch.home_search_query = Some(q.clone());
-                        patch.home_search_kind = Some("all".to_string());
+                        patch.home_search_kind = Some(String::new());
                         patch.last_path = Some("/".to_string());
                         patch.last_activity_summary = Some(format!("Searching “{q}”"));
                         ctx.push_workspace_patch(patch);

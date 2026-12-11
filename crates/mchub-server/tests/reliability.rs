@@ -1571,6 +1571,29 @@ async fn jellyfin_home_cache_ingest_invalidation_image_streaming_and_media_endpo
     assert_eq!(search.items.len(), 1);
     assert_eq!(search.items[0].title, "Interstellar");
 
+    // Chat media tags used to send `kind=all`; it must mean "no filter", not a 400.
+    let search_all: MediaSearchResponse = client
+        .get(srv.url("/api/hub/media/search?q=Interstellar&kind=all"))
+        .header(header::COOKIE, &cookie)
+        .send()
+        .await
+        .expect("media search all")
+        .error_for_status()
+        .expect("kind=all accepted")
+        .json()
+        .await
+        .expect("parse search all");
+    assert_eq!(search_all.items.len(), 1);
+    assert_eq!(search_all.items[0].title, "Interstellar");
+
+    let search_bogus = client
+        .get(srv.url("/api/hub/media/search?q=Interstellar&kind=bogus"))
+        .header(header::COOKIE, &cookie)
+        .send()
+        .await
+        .expect("media search bogus");
+    assert_eq!(search_bogus.status(), StatusCode::BAD_REQUEST);
+
     let live: Vec<MediaItem> = client
         .get(srv.url("/api/hub/media/live"))
         .header(header::COOKIE, &cookie)

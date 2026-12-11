@@ -807,8 +807,10 @@ mod qr {
         // Alignment patterns.
         for &ar in spec.align {
             for &ac in spec.align {
-                let overlaps_finder =
-                    (ar <= 8 && ac <= 8) || (ar <= 8 && ac >= n - 9) || (ar >= n - 9 && ac <= 8);
+                // Finder patterns sit in the top-left, top-right and bottom-left corners.
+                let (top, bottom) = (ar <= 8, ar >= n - 9);
+                let (left, right) = (ac <= 8, ac >= n - 9);
+                let overlaps_finder = (top && (left || right)) || (bottom && left);
                 if overlaps_finder {
                     continue;
                 }

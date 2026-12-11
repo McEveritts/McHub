@@ -402,6 +402,13 @@ impl MediaKind {
         }
     }
 
+    /// True when a search-filter `kind` value means "every kind": blank,
+    /// `all`, or `any`. The Home "All" chip is stored as the empty string;
+    /// older clients and synced workspace rows may still carry `all`.
+    pub fn is_all_filter(raw: &str) -> bool {
+        matches!(raw.trim().to_ascii_lowercase().as_str(), "" | "all" | "any")
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             MediaKind::Movie => "Movie",
@@ -2347,6 +2354,22 @@ mod tests {
         assert_eq!(MediaKind::Series.default_channel(), "tv");
         assert_eq!(MediaKind::Episode.default_channel(), "tv");
         assert_eq!(MediaKind::LiveTv.default_channel(), "live-tv");
+    }
+
+    #[test]
+    fn media_kind_all_filter() {
+        for raw in ["", "  ", "all", "ALL", " any "] {
+            assert!(
+                MediaKind::is_all_filter(raw),
+                "{raw:?} should mean all kinds"
+            );
+        }
+        for raw in ["movie", "series", "live_tv", "bogus"] {
+            assert!(
+                !MediaKind::is_all_filter(raw),
+                "{raw:?} is not the all filter"
+            );
+        }
     }
 
     #[test]

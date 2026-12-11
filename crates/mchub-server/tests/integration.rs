@@ -3183,6 +3183,26 @@ async fn multi_device_realtime_sync_continuity_and_issue_ws_broadcasts() {
     assert_eq!(rest_state.last_path, "/issues");
     assert_eq!(rest_state.issues_sort, "votes");
 
+    // Legacy `all` from chat media tags folds into Home's canonical "" (All chip).
+    let all_kind_resp = client
+        .put(srv.url("/api/hub/sync/state"))
+        .header(header::COOKIE, &device_c_cookie)
+        .header(header::ORIGIN, &srv.origin)
+        .json(&UpdateWorkspaceStateRequest {
+            device_id: "desktop-c".to_string(),
+            device_label: "MacBook Pro".to_string(),
+            form_factor: DeviceFormFactor::Desktop,
+            home_search_kind: Some("all".to_string()),
+            ..UpdateWorkspaceStateRequest::default()
+        })
+        .send()
+        .await
+        .expect("PUT /api/hub/sync/state kind=all");
+    assert_eq!(all_kind_resp.status(), StatusCode::OK);
+    let all_kind_state: UserWorkspaceState =
+        all_kind_resp.json().await.expect("parse all-kind state");
+    assert_eq!(all_kind_state.home_search_kind, "");
+
     wait_for_ws_event(&mut ws_b, |e| {
         matches!(
             e,
