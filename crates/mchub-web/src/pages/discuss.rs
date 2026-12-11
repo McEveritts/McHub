@@ -513,7 +513,9 @@ pub fn DiscussPage() -> impl IntoView {
 
     let search_query = RwSignal::new(String::new());
     let search_seq = RwSignal::new(0u64);
+    let channels_load_gen = RwSignal::new(0u64);
     let load_seq = RwSignal::new(0u64);
+    let older_load_gen = RwSignal::new(0u64);
 
     let stream_ref = NodeRef::<leptos::html::Div>::new();
     let thread_replies_ref = NodeRef::<leptos::html::Div>::new();
@@ -605,7 +607,7 @@ pub fn DiscussPage() -> impl IntoView {
             if let Ok(resp) =
                 api_post::<MarkChannelReadRequest, MarkChannelReadResponse>(&url, &req).await
             {
-                channels.try_update(|list| {
+                let _ = channels.try_update(|list| {
                     if let Some(ch) = list.iter_mut().find(|c| c.slug == resp.channel_slug) {
                         ch.unread_count = resp.unread_count;
                         ch.last_read_message_id = resp.last_read_message_id.clone();
@@ -630,7 +632,7 @@ pub fn DiscussPage() -> impl IntoView {
             if let Some(el) = stream_ref.try_get_untracked().flatten() {
                 el.set_scroll_top(el.scroll_height());
             }
-            has_new_messages.try_set(false);
+            let _ = has_new_messages.try_set(false);
         });
     };
 
@@ -652,10 +654,16 @@ pub fn DiscussPage() -> impl IntoView {
     };
 
     let scroll_and_highlight = move |msg_id: String| {
-        let seq = highlight_seq.get_untracked().wrapping_add(1);
-        highlight_seq.set(seq);
+        let Some(prev_seq) = highlight_seq.try_get_untracked() else {
+            return;
+        };
+        let seq = prev_seq.wrapping_add(1);
+        let _ = highlight_seq.try_set(seq);
         spawn_local(async move {
             TimeoutFuture::new(30).await;
+            if highlight_seq.try_get_untracked() != Some(seq) {
+                return;
+            }
             if let Some(el) = web_sys::window()
                 .and_then(|w| w.document())
                 .and_then(|d| d.get_element_by_id(&format!("chat-msg-{msg_id}")))
@@ -673,13 +681,23 @@ pub fn DiscussPage() -> impl IntoView {
     };
 
     let fetch_channels = move || {
+        let Some(prev_gen) = channels_load_gen.try_get_untracked() else {
+            return;
+        };
+        let token = prev_gen.wrapping_add(1);
+        let _ = channels_load_gen.try_set(token);
         spawn_local(async move {
             if let Ok(resp) = api_get::<ChannelsResponse>("/api/hub/chat/channels").await {
+                if channels_load_gen.try_get_untracked() != Some(token) {
+                    return;
+                }
                 if !resp.channels.is_empty() {
-                    let cur = active_channel.try_get_untracked().unwrap_or_default();
+                    let Some(cur) = active_channel.try_get_untracked() else {
+                        return;
+                    };
                     let cur_in_active = resp.channels.iter().any(|c| c.slug == cur);
                     let first_slug = resp.channels[0].slug.clone();
-                    channels.try_set(resp.channels);
+                    let _ = channels.try_set(resp.channels);
                     sync_unread_chat_count();
                     if !cur_in_active
                         && !opened_via_url_channel.try_get_untracked().unwrap_or(false)
@@ -693,7 +711,7 @@ pub fn DiscussPage() -> impl IntoView {
                     .is_some_and(|u| u.is_empty())
                     && !resp.online.is_empty()
                 {
-                    ctx.online_users.try_set(resp.online);
+                    let _ = ctx.online_users.try_set(resp.online);
                 }
             }
         });
@@ -702,7 +720,7 @@ pub fn DiscussPage() -> impl IntoView {
     let fetch_mention_users = move || {
         spawn_local(async move {
             if let Ok(users) = api_get::<Vec<UserSummary>>("/api/hub/chat/users").await {
-                mention_users.try_set(users);
+                let _ = mention_users.try_set(users);
             }
         });
     };
@@ -712,9 +730,11 @@ pub fn DiscussPage() -> impl IntoView {
             return;
         };
         let seq = prev_seq.wrapping_add(1);
-        load_seq.set(seq);
-        loading_messages.set(true);
-        chat_error.set(None);
+        let _ = load_seq.try_set(seq);
+        let _ = older_load_gen.try_update(|g| *g = g.wrapping_add(1));
+        let _ = loading_messages.try_set(true);
+        let _ = loading_more.try_set(false);
+        let _ = chat_error.try_set(None);
         let is_unfiltered = q.trim().is_empty();
 
         spawn_local(async move {
@@ -724,7 +744,9 @@ pub fn DiscussPage() -> impl IntoView {
                 url.push_str(&encode_uri_component(q.trim()));
             }
             let res = api_get::<ChannelMessagesResponse>(&url).await;
-            if load_seq.try_get_untracked() != Some(seq) {
+            if load_seq.try_get_untracked() != Some(seq)
+                || active_channel.try_get_untracked().as_deref() != Some(slug.as_str())
+            {
                 return;
             }
             match res {
@@ -750,17 +772,17 @@ pub fn DiscussPage() -> impl IntoView {
                         .unwrap_or(resp.channel.unread_count);
                     let had_unread = resp.channel.unread_count > 0 || prev_unread > 0;
                     if is_unfiltered && had_unread && !resp.messages.is_empty() {
-                        unread_divider.try_set(Some((
+                        let _ = unread_divider.try_set(Some((
                             resp.channel.last_read_message_id.clone(),
                             resp.last_read_at.clone(),
                         )));
                     } else if is_unfiltered {
-                        unread_divider.try_set(None);
+                        let _ = unread_divider.try_set(None);
                     }
                     let newest_id = resp.messages.last().map(|m| m.id.clone());
                     let channel_is_archived = resp.channel.is_archived();
-                    loaded_channel.try_set(Some(resp.channel.clone()));
-                    channels.try_update(|list| {
+                    let _ = loaded_channel.try_set(Some(resp.channel.clone()));
+                    let _ = channels.try_update(|list| {
                         if let Some(existing) =
                             list.iter_mut().find(|c| c.slug == resp.channel.slug)
                         {
@@ -768,12 +790,12 @@ pub fn DiscussPage() -> impl IntoView {
                         }
                     });
                     sync_unread_chat_count();
-                    messages.try_set(resp.messages);
-                    pinned.try_set(resp.pinned);
-                    has_more.try_set(resp.has_more);
-                    next_before.try_set(resp.next_before);
-                    has_newer_truncated.try_set(false);
-                    loading_messages.try_set(false);
+                    let _ = messages.try_set(resp.messages);
+                    let _ = pinned.try_set(resp.pinned);
+                    let _ = has_more.try_set(resp.has_more);
+                    let _ = next_before.try_set(resp.next_before);
+                    let _ = has_newer_truncated.try_set(false);
+                    let _ = loading_messages.try_set(false);
                     if let Some(jump_id) = pending_jump_id.try_get_untracked().flatten() {
                         let _ = pending_jump_id.try_set(None);
                         scroll_and_highlight(jump_id);
@@ -799,8 +821,8 @@ pub fn DiscussPage() -> impl IntoView {
                     }
                 }
                 Err(err) => {
-                    chat_error.try_set(Some(err.message));
-                    loading_messages.try_set(false);
+                    let _ = chat_error.try_set(Some(err.message));
+                    let _ = loading_messages.try_set(false);
                 }
             }
         });
@@ -819,6 +841,8 @@ pub fn DiscussPage() -> impl IntoView {
         let slug = active_channel.get_untracked();
         let q = search_query.get_untracked();
         let expected_seq = load_seq.get_untracked();
+        let older_token = older_load_gen.get_untracked().wrapping_add(1);
+        older_load_gen.set(older_token);
         loading_more.set(true);
 
         spawn_local(async move {
@@ -831,11 +855,14 @@ pub fn DiscussPage() -> impl IntoView {
                 url.push_str(&encode_uri_component(q.trim()));
             }
             let res = api_get::<ChannelMessagesResponse>(&url).await;
+            if older_load_gen.try_get_untracked() != Some(older_token) {
+                return;
+            }
             if load_seq.try_get_untracked() != Some(expected_seq)
                 || active_channel.try_get_untracked().as_deref() != Some(slug.as_str())
                 || search_query.try_get_untracked().as_deref() != Some(q.as_str())
             {
-                loading_more.try_set(false);
+                let _ = loading_more.try_set(false);
                 return;
             }
             match res {
@@ -847,10 +874,10 @@ pub fn DiscussPage() -> impl IntoView {
                         .flatten()
                         .map(|el| (el.scroll_height(), el.scroll_top()))
                         .unwrap_or((0, 0));
-                    has_more.try_set(resp.has_more);
-                    next_before.try_set(resp.next_before);
+                    let _ = has_more.try_set(resp.has_more);
+                    let _ = next_before.try_set(resp.next_before);
                     let mut trimmed_tail = false;
-                    messages.try_update(|existing| {
+                    let _ = messages.try_update(|existing| {
                         let mut merged = resp.messages;
                         for msg in existing.drain(..) {
                             if !merged.iter().any(|m| m.id == msg.id) {
@@ -864,7 +891,7 @@ pub fn DiscussPage() -> impl IntoView {
                         *existing = merged;
                     });
                     if trimmed_tail {
-                        has_newer_truncated.try_set(true);
+                        let _ = has_newer_truncated.try_set(true);
                     }
                     request_animation_frame(move || {
                         if let Some(el) = stream_ref.try_get_untracked().flatten() {
@@ -876,7 +903,7 @@ pub fn DiscussPage() -> impl IntoView {
                     ctx.show_toast("bad", err.message);
                 }
             }
-            loading_more.try_set(false);
+            let _ = loading_more.try_set(false);
         });
     };
 
@@ -1034,9 +1061,11 @@ pub fn DiscussPage() -> impl IntoView {
         if active_thread_id.try_get_untracked().flatten().is_none() {
             return;
         }
+        let _ = thread_seq.try_update(|s| *s = s.wrapping_add(1));
         active_thread_id.set(None);
         thread_has_more.set(false);
         thread_limit.set(INITIAL_THREAD_REPLY_LIMIT);
+        thread_loading.set(false);
         thread_loading_more.set(false);
         reply_draft_notice.set(None);
         if sync_ws {
@@ -1051,15 +1080,15 @@ pub fn DiscussPage() -> impl IntoView {
             return;
         };
         let seq = prev_seq.wrapping_add(1);
-        thread_seq.set(seq);
+        let _ = thread_seq.try_set(seq);
         let eff_limit = limit.clamp(1, MAX_THREAD_REPLY_LIMIT);
         match mode {
             ThreadFetchMode::Initial => {
-                thread_loading.set(true);
-                thread_loading_more.set(false);
+                let _ = thread_loading.try_set(true);
+                let _ = thread_loading_more.try_set(false);
             }
             ThreadFetchMode::LoadEarlier => {
-                thread_loading_more.set(true);
+                let _ = thread_loading_more.try_set(true);
             }
             ThreadFetchMode::Resync => {}
         }
@@ -1081,12 +1110,12 @@ pub fn DiscussPage() -> impl IntoView {
                         .flatten()
                         .map(|el| (el.scroll_height(), el.scroll_top()))
                         .unwrap_or((0, 0));
-                    thread_root.try_set(Some(resp.root));
-                    thread_replies.try_set(resp.replies);
-                    thread_has_more.try_set(resp.has_more);
-                    thread_limit.try_set(eff_limit);
-                    thread_loading.try_set(false);
-                    thread_loading_more.try_set(false);
+                    let _ = thread_root.try_set(Some(resp.root));
+                    let _ = thread_replies.try_set(resp.replies);
+                    let _ = thread_has_more.try_set(resp.has_more);
+                    let _ = thread_limit.try_set(eff_limit);
+                    let _ = thread_loading.try_set(false);
+                    let _ = thread_loading_more.try_set(false);
                     match mode {
                         ThreadFetchMode::Initial => scroll_thread_bottom(),
                         ThreadFetchMode::LoadEarlier => {
@@ -1114,15 +1143,15 @@ pub fn DiscussPage() -> impl IntoView {
                     }
                 }
                 Err(err) => {
-                    thread_loading.try_set(false);
-                    thread_loading_more.try_set(false);
+                    let _ = thread_loading.try_set(false);
+                    let _ = thread_loading_more.try_set(false);
                     if mode != ThreadFetchMode::Resync {
                         ctx.show_toast("bad", err.message);
                     } else if err.status == 404 {
-                        active_thread_id.try_set(None);
-                        thread_root.try_set(None);
-                        thread_replies.try_set(Vec::new());
-                        thread_has_more.try_set(false);
+                        let _ = active_thread_id.try_set(None);
+                        let _ = thread_root.try_set(None);
+                        let _ = thread_replies.try_set(Vec::new());
+                        let _ = thread_has_more.try_set(false);
                     }
                 }
             }
@@ -1239,6 +1268,12 @@ pub fn DiscussPage() -> impl IntoView {
     // Reload messages, hydrate channel draft & subscribe via WebSocket whenever active_channel changes
     Effect::new(move |_| {
         let slug = active_channel.get();
+        let _ = search_seq.try_update(|s| *s = s.wrapping_add(1));
+        let _ = older_load_gen.try_update(|g| *g = g.wrapping_add(1));
+        let _ = thread_seq.try_update(|s| *s = s.wrapping_add(1));
+        let _ = highlight_seq.try_update(|s| *s = s.wrapping_add(1));
+        loading_more.set(false);
+        thread_loading.set(false);
         unread_divider.set(None);
         reaction_picker_id.set(None);
         search_query.set(String::new());
@@ -1767,7 +1802,8 @@ pub fn DiscussPage() -> impl IntoView {
                 spawn_local(async move {
                     TimeoutFuture::new(4_100).await;
                     let cutoff = js_sys::Date::now() - 4_000.0;
-                    typing_entries.try_update(|list| list.retain(|(_, _, _, ts)| *ts >= cutoff));
+                    let _ = typing_entries
+                        .try_update(|list| list.retain(|(_, _, _, ts)| *ts >= cutoff));
                 });
             }
             WsServerEvent::WorkspaceStateSynced {
@@ -2011,19 +2047,19 @@ pub fn DiscussPage() -> impl IntoView {
                 Ok(msg) => {
                     let msg_id = msg.id.clone();
                     ctx.clear_draft(&format!("chat:{slug}"));
-                    main_draft_notice.try_set(None);
-                    composer_body.try_set(String::new());
-                    composer_thread_title.try_set(String::new());
-                    show_thread_title.try_set(false);
-                    composer_media.try_set(None);
-                    picker_open.try_set(false);
-                    mention_dismissed.try_set(false);
+                    let _ = main_draft_notice.try_set(None);
+                    let _ = composer_body.try_set(String::new());
+                    let _ = composer_thread_title.try_set(String::new());
+                    let _ = show_thread_title.try_set(false);
+                    let _ = composer_media.try_set(None);
+                    let _ = picker_open.try_set(false);
+                    let _ = mention_dismissed.try_set(false);
                     if active_channel.try_get_untracked().as_deref() == Some(slug.as_str())
                         && search_query
                             .try_get_untracked()
                             .is_some_and(|q| q.trim().is_empty())
                     {
-                        messages.try_update(|list| {
+                        let _ = messages.try_update(|list| {
                             if !list.iter().any(|m| m.id == msg.id) {
                                 list.push(msg);
                             }
@@ -2038,7 +2074,7 @@ pub fn DiscussPage() -> impl IntoView {
                     ctx.show_toast("bad", err.message);
                 }
             }
-            sending.try_set(false);
+            let _ = sending.try_set(false);
         });
     };
 
@@ -2067,13 +2103,13 @@ pub fn DiscussPage() -> impl IntoView {
             match api_post::<SendMessageRequest, ChatMessage>(&url, &req).await {
                 Ok(msg) => {
                     ctx.clear_draft(&format!("chat:thread:{root_id}"));
-                    reply_draft_notice.try_set(None);
-                    reply_body.try_set(String::new());
+                    let _ = reply_draft_notice.try_set(None);
+                    let _ = reply_body.try_set(String::new());
                     if active_thread_id.try_get_untracked().flatten().as_deref()
                         == Some(root_id.as_str())
                     {
                         let mut added = false;
-                        thread_replies.try_update(|list| {
+                        let _ = thread_replies.try_update(|list| {
                             if !list.iter().any(|r| r.id == msg.id) {
                                 list.push(msg);
                                 added = true;
@@ -2088,7 +2124,7 @@ pub fn DiscussPage() -> impl IntoView {
                     ctx.show_toast("bad", err.message);
                 }
             }
-            reply_sending.try_set(false);
+            let _ = reply_sending.try_set(false);
         });
     };
 
@@ -2118,14 +2154,14 @@ pub fn DiscussPage() -> impl IntoView {
             }
             match res {
                 Ok(resp) => {
-                    picker_results.try_set(resp.items);
+                    let _ = picker_results.try_set(resp.items);
                 }
                 Err(_) => {
-                    picker_results.try_set(Vec::new());
-                    picker_error.try_set(Some("Could not search Jellyfin".to_string()));
+                    let _ = picker_results.try_set(Vec::new());
+                    let _ = picker_error.try_set(Some("Could not search Jellyfin".to_string()));
                 }
             }
-            picker_loading.try_set(false);
+            let _ = picker_loading.try_set(false);
         });
     };
 
@@ -2157,34 +2193,34 @@ pub fn DiscussPage() -> impl IntoView {
             let req = EditMessageRequest { body };
             match api_patch::<EditMessageRequest, ChatMessage>(&url, &req).await {
                 Ok(updated) => {
-                    messages.try_update(|list| {
+                    let _ = messages.try_update(|list| {
                         if let Some(m) = list.iter_mut().find(|m| m.id == updated.id) {
                             *m = updated.clone();
                         }
                     });
-                    pinned.try_update(|list| {
+                    let _ = pinned.try_update(|list| {
                         if let Some(m) = list.iter_mut().find(|m| m.id == updated.id) {
                             *m = updated.clone();
                         }
                     });
-                    thread_replies.try_update(|list| {
+                    let _ = thread_replies.try_update(|list| {
                         if let Some(r) = list.iter_mut().find(|r| r.id == updated.id) {
                             *r = updated.clone();
                         }
                     });
-                    thread_root.try_update(|opt| {
+                    let _ = thread_root.try_update(|opt| {
                         if let Some(root) = opt {
                             if root.id == updated.id {
                                 *root = updated;
                             }
                         }
                     });
-                    editing_id.try_set(None);
-                    editing_body.try_set(String::new());
+                    let _ = editing_id.try_set(None);
+                    let _ = editing_body.try_set(String::new());
                 }
                 Err(err) => ctx.show_toast("bad", err.message),
             }
-            saving_edit.try_set(false);
+            let _ = saving_edit.try_set(false);
         });
     };
 
@@ -2196,12 +2232,12 @@ pub fn DiscussPage() -> impl IntoView {
             };
             match api_patch::<PinMessageRequest, ChatMessage>(&url, &req).await {
                 Ok(updated) => {
-                    messages.try_update(|list| {
+                    let _ = messages.try_update(|list| {
                         if let Some(m) = list.iter_mut().find(|m| m.id == updated.id) {
                             *m = updated.clone();
                         }
                     });
-                    pinned.try_update(|list| {
+                    let _ = pinned.try_update(|list| {
                         if updated.pinned {
                             if !list.iter().any(|m| m.id == updated.id) {
                                 list.insert(0, updated);
@@ -2222,15 +2258,19 @@ pub fn DiscussPage() -> impl IntoView {
             let url = format!("/api/hub/chat/messages/{id}");
             match api_delete::<serde_json::Value>(&url).await {
                 Ok(_) => {
-                    messages.try_update(|list| list.retain(|m| m.id != id));
-                    pinned.try_update(|list| list.retain(|m| m.id != id));
-                    thread_replies.try_update(|list| list.retain(|r| r.id != id));
+                    let _ = messages.try_update(|list| list.retain(|m| m.id != id));
+                    let _ = pinned.try_update(|list| list.retain(|m| m.id != id));
+                    let _ = thread_replies.try_update(|list| list.retain(|r| r.id != id));
                     if active_thread_id.try_get_untracked().flatten().as_deref()
                         == Some(id.as_str())
                     {
-                        active_thread_id.try_set(None);
-                        thread_root.try_set(None);
-                        thread_replies.try_set(Vec::new());
+                        let _ = thread_seq.try_update(|s| *s = s.wrapping_add(1));
+                        let _ = active_thread_id.try_set(None);
+                        let _ = thread_root.try_set(None);
+                        let _ = thread_replies.try_set(Vec::new());
+                        let _ = thread_has_more.try_set(false);
+                        let _ = thread_loading.try_set(false);
+                        let _ = thread_loading_more.try_set(false);
                     }
                     ctx.show_toast("ok", "Message deleted.");
                 }
@@ -2461,22 +2501,22 @@ pub fn DiscussPage() -> impl IntoView {
                             m.reactions = resp.reactions.clone();
                         }
                     };
-                    messages.try_update(|list| {
+                    let _ = messages.try_update(|list| {
                         for m in list.iter_mut() {
                             apply(m);
                         }
                     });
-                    pinned.try_update(|list| {
+                    let _ = pinned.try_update(|list| {
                         for m in list.iter_mut() {
                             apply(m);
                         }
                     });
-                    thread_root.try_update(|opt| {
+                    let _ = thread_root.try_update(|opt| {
                         if let Some(root) = opt {
                             apply(root);
                         }
                     });
-                    thread_replies.try_update(|list| {
+                    let _ = thread_replies.try_update(|list| {
                         for r in list.iter_mut() {
                             apply(r);
                         }
@@ -2641,10 +2681,13 @@ pub fn DiscussPage() -> impl IntoView {
                 .await
                 {
                     Ok(_) => {
-                        let seq = mute_seq.get_untracked().wrapping_add(1);
-                        mute_seq.set(seq);
-                        recent_mute.try_set(Some((seq, uid, display_name.clone(), mins)));
                         ctx.show_toast("ok", format!("Timed out {display_name} for {mins}m"));
+                        let Some(prev_seq) = mute_seq.try_get_untracked() else {
+                            return;
+                        };
+                        let seq = prev_seq.wrapping_add(1);
+                        let _ = mute_seq.try_set(seq);
+                        let _ = recent_mute.try_set(Some((seq, uid, display_name, mins)));
                         spawn_local(async move {
                             TimeoutFuture::new(10_000).await;
                             if recent_mute

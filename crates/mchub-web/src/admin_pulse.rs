@@ -16,7 +16,8 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::api::{
     api_delete, api_get, api_patch, api_post, api_post_empty, clean_display_name,
-    encode_uri_component, fmt_date_time, fmt_relative_time, focus_by_id, humanize_transcode_reason,
+    encode_uri_component, fmt_date_time, fmt_relative_time, focus_by_id, get_json_cancellable,
+    humanize_transcode_reason, RequestCanceler,
 };
 use crate::components::{Callout, Chip, EmptyState, KpiTile};
 use crate::icons::{Icon, IconName};
@@ -154,105 +155,10 @@ fn humanize_audit_summary(raw: &str) -> String {
         .replace("in Discuss", "in Chat")
 }
 
-fn collect_focusable_elements(root: &web_sys::Node, out: &mut Vec<web_sys::HtmlElement>) {
-    let mut child = root.first_child();
-    while let Some(node) = child {
-        if let Ok(el) = node.clone().dyn_into::<web_sys::Element>() {
-            let tag = el.tag_name();
-            let is_disabled = el.has_attribute("disabled")
-                || el.get_attribute("aria-disabled").as_deref() == Some("true");
-            let tabindex = el.get_attribute("tabindex");
-            let natively_focusable = matches!(
-                tag.as_str(),
-                "BUTTON" | "INPUT" | "SELECT" | "TEXTAREA" | "SUMMARY"
-            ) || (tag == "A" && el.has_attribute("href"));
-            let explicit_focusable = tabindex
-                .as_deref()
-                .and_then(|v| v.trim().parse::<i32>().ok())
-                .is_some_and(|n| n >= 0);
-            let negative_tabindex = tabindex.as_deref().map(str::trim) == Some("-1");
-            if !is_disabled && !negative_tabindex && (natively_focusable || explicit_focusable) {
-                let rect = el.get_bounding_client_rect();
-                if rect.width() > 0.0 && rect.height() > 0.0 {
-                    if let Ok(html) = el.clone().dyn_into::<web_sys::HtmlElement>() {
-                        out.push(html);
-                    }
-                }
-            }
-            // Skip disabled <fieldset> descendants.
-            if is_disabled && tag == "FIELDSET" {
-                child = node.next_sibling();
-                continue;
-            }
-            // Skip collapsed <details> contents beyond its <summary>.
-            if tag == "DETAILS" && !el.has_attribute("open") {
-                let mut inner = node.first_child();
-                while let Some(sub) = inner {
-                    if let Ok(sub_el) = sub.clone().dyn_into::<web_sys::Element>() {
-                        if sub_el.tag_name() == "SUMMARY" {
-                            let rect = sub_el.get_bounding_client_rect();
-                            if rect.width() > 0.0 && rect.height() > 0.0 {
-                                if let Ok(html) = sub_el.dyn_into::<web_sys::HtmlElement>() {
-                                    out.push(html);
-                                }
-                            }
-                            break;
-                        }
-                    }
-                    inner = sub.next_sibling();
-                }
-            } else {
-                collect_focusable_elements(&node, out);
-            }
-        }
-        child = node.next_sibling();
-    }
-}
-
-fn trap_dialog_tab_in_id(ev: &web_sys::KeyboardEvent, container_id: &str) {
-    if ev.key() != "Tab" {
-        return;
-    }
-    let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
-        return;
-    };
-    let Some(container) = doc.get_element_by_id(container_id) else {
-        return;
-    };
-    let mut focusables = Vec::new();
-    collect_focusable_elements(container.as_ref(), &mut focusables);
-    if focusables.is_empty() {
-        ev.prevent_default();
-        if let Ok(html) = container.dyn_into::<web_sys::HtmlElement>() {
-            let _ = html.focus();
-        }
-        return;
-    }
-    let active = doc.active_element();
-    let active_idx = active.as_ref().and_then(|act| {
-        let act_node: &web_sys::Node = act.as_ref();
-        focusables.iter().position(|el| {
-            let el_node: &web_sys::Node = el.as_ref();
-            el_node == act_node
-        })
-    });
-    if ev.shift_key() {
-        if active_idx.is_none() || active_idx == Some(0) {
-            ev.prevent_default();
-            if let Some(last) = focusables.last() {
-                let _ = last.focus();
-            }
-        }
-    } else if active_idx.is_none() || active_idx == Some(focusables.len() - 1) {
-        ev.prevent_default();
-        if let Some(first) = focusables.first() {
-            let _ = first.focus();
-        }
-    }
-}
-
-fn trap_ops_tab(ev: &web_sys::KeyboardEvent) {
-    trap_dialog_tab_in_id(ev, OPS_DRAWER_ID);
+fn is_document_hidden() -> bool {
+    web_sys::window()
+        .and_then(|w| w.document())
+        .is_some_and(|d| d.hidden())
 }
 
 #[component]
@@ -282,12 +188,38 @@ pub fn AdminOpsDrawer(
     let pulse_loading = RwSignal::new(false);
     let pulse_error = RwSignal::new(None::<String>);
     let pulse_gen = RwSignal::new(0u64);
+    let pulse_canceler = StoredValue::new_local(RequestCanceler::new());
+    let pulse_loaded = Memo::new(move |_| pulse_data.with(Option::is_some));
+    let pulse_empty_state = Memo::new(move |_| {
+        pulse_data.with(|p| match p {
+            Some(d) if d.streams.is_empty() => Some(d.jellyfin_reachable),
+            _ => None,
+        })
+    });
+    let pulse_stream_ids = Memo::new(move |_| {
+        pulse_data.with(|p| {
+            p.as_ref()
+                .map(|d| {
+                    d.streams
+                        .iter()
+                        .map(|s| s.session_id.clone())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        })
+    });
 
     // Usage Insights state
     let insights_days = RwSignal::new(30i64);
     let insights_data = RwSignal::new(None::<UsageInsightsResponse>);
     let insights_loading = RwSignal::new(false);
     let insights_error = RwSignal::new(None::<String>);
+    let insights_canceler = StoredValue::new_local(RequestCanceler::new());
+
+    on_cleanup(move || {
+        let _ = pulse_canceler.try_with_value(RequestCanceler::abort);
+        let _ = insights_canceler.try_with_value(RequestCanceler::abort);
+    });
 
     // Channels management state
     let admin_channels = RwSignal::new(Vec::<ChannelSummary>::new());
@@ -345,20 +277,28 @@ pub fn AdminOpsDrawer(
     let alert_test_result = RwSignal::new(None::<AlertTestResponse>);
 
     let load_pulse = move |silent: bool| {
+        let Some(canceler) = pulse_canceler.try_get_value() else {
+            return;
+        };
         if !silent {
-            pulse_loading.try_set(true);
+            let _ = pulse_loading.try_set(true);
         }
-        pulse_error.try_set(None);
+        let _ = pulse_error.try_set(None);
         spawn_local(async move {
-            let res = api_get::<AdminLivePulseResponse>("/api/hub/admin/pulse").await;
+            let Some(res) =
+                get_json_cancellable::<AdminLivePulseResponse>("/api/hub/admin/pulse", &canceler)
+                    .await
+            else {
+                return;
+            };
             let _ = pulse_loading.try_set(false);
             match res {
                 Ok(data) => {
-                    pulse_data.try_set(Some(data));
+                    let _ = pulse_data.try_set(Some(data));
                 }
                 Err(err) => {
                     if !silent {
-                        pulse_error.try_set(Some(err.message));
+                        let _ = pulse_error.try_set(Some(err.message));
                     }
                 }
             }
@@ -366,18 +306,24 @@ pub fn AdminOpsDrawer(
     };
 
     let load_insights = move |days: i64| {
-        insights_loading.try_set(true);
-        insights_error.try_set(None);
+        let Some(canceler) = insights_canceler.try_get_value() else {
+            return;
+        };
+        let _ = insights_loading.try_set(true);
+        let _ = insights_error.try_set(None);
         spawn_local(async move {
             let url = format!("/api/hub/admin/insights?days={days}");
-            let res = api_get::<UsageInsightsResponse>(&url).await;
+            let Some(res) = get_json_cancellable::<UsageInsightsResponse>(&url, &canceler).await
+            else {
+                return;
+            };
             let _ = insights_loading.try_set(false);
             match res {
                 Ok(data) => {
-                    insights_data.try_set(Some(data));
+                    let _ = insights_data.try_set(Some(data));
                 }
                 Err(err) => {
-                    insights_error.try_set(Some(err.message));
+                    let _ = insights_error.try_set(Some(err.message));
                 }
             }
         });
@@ -505,6 +451,15 @@ pub fn AdminOpsDrawer(
         let gen = pulse_gen.get_untracked().wrapping_add(1);
         pulse_gen.set(gen);
 
+        if !is_open || tab != OpsTab::Pulse {
+            let _ = pulse_canceler.try_with_value(RequestCanceler::abort);
+            let _ = pulse_loading.try_set(false);
+        }
+        if !is_open || tab != OpsTab::Insights {
+            let _ = insights_canceler.try_with_value(RequestCanceler::abort);
+            let _ = insights_loading.try_set(false);
+        }
+
         if !is_open {
             return;
         }
@@ -519,6 +474,9 @@ pub fn AdminOpsDrawer(
                             || active_tab.try_get_untracked() != Some(OpsTab::Pulse)
                         {
                             break;
+                        }
+                        if is_document_hidden() {
+                            continue;
                         }
                         load_pulse(true);
                     }
@@ -667,16 +625,29 @@ pub fn AdminOpsDrawer(
                     }
                 } else if ke.key() == "Tab" {
                     if edit_open {
-                        trap_dialog_tab_in_id(ke, EDIT_CHAN_DIALOG_ID);
+                        crate::dialog::trap_tab_in_id(ke, EDIT_CHAN_DIALOG_ID);
                     } else {
-                        trap_ops_tab(ke);
+                        crate::dialog::trap_tab_in_id(ke, OPS_DRAWER_ID);
                     }
                 }
             },
         );
         let listener_holder = StoredValue::new_local(Some(listener));
+        let visibility_listener = EventListener::new(&doc, "visibilitychange", move |_| {
+            if !is_document_hidden()
+                && open.try_get_untracked().unwrap_or(false)
+                && active_tab.try_get_untracked() == Some(OpsTab::Pulse)
+            {
+                let silent = pulse_data
+                    .try_with_untracked(Option::is_some)
+                    .unwrap_or(false);
+                load_pulse(silent);
+            }
+        });
+        let visibility_holder = StoredValue::new_local(Some(visibility_listener));
         on_cleanup(move || {
             listener_holder.set_value(None);
+            visibility_holder.set_value(None);
         });
     }
 
@@ -1263,7 +1234,7 @@ pub fn AdminOpsDrawer(
                                     })}
 
                                     {move || {
-                                        let Some(p) = pulse_data.get() else {
+                                        if !pulse_loaded.get() {
                                             return view! {
                                                 <div class="mh-ops-skeleton" aria-busy="true" aria-label="Loading active streams">
                                                     <div class="mh-ops-kpis">
@@ -1276,113 +1247,252 @@ pub fn AdminOpsDrawer(
                                                 </div>
                                             }
                                             .into_any();
-                                        };
-                                        let active_s = Signal::derive(move || pulse_data.get().map(|d| d.active_streams.to_string()).unwrap_or_default());
-                                        let direct_s = Signal::derive(move || pulse_data.get().map(|d| d.direct_play_count.to_string()).unwrap_or_default());
-                                        let trans_s = Signal::derive(move || pulse_data.get().map(|d| d.transcode_count.to_string()).unwrap_or_default());
-                                        let tuner_s = Signal::derive(move || {
-                                            pulse_data.get().map(|d| match (d.active_tuners, d.total_tuners) {
-                                                (Some(a), Some(t)) => format!("{a}/{t}"),
-                                                (Some(a), None) => format!("{a} live"),
-                                                _ => "Idle".to_string(),
-                                            }).unwrap_or_default()
+                                        }
+                                        let active_s = Signal::derive(move || {
+                                            pulse_data.with(|p| {
+                                                p.as_ref()
+                                                    .map(|d| d.active_streams.to_string())
+                                                    .unwrap_or_default()
+                                            })
                                         });
-                                        let tuner_caption = match (p.active_tuners, p.total_tuners) {
-                                            (Some(_), Some(_)) => "Tuners in use",
-                                            (Some(_), None) => "Active Live TV feeds",
-                                            _ => "Live TV idle",
-                                        };
-                                        let transcode_tone = if p.transcode_count > 0 { "warn" } else { "ok" };
-                                        let active_meta = if p.paused_streams > 0 {
-                                            format!("{} paused", p.paused_streams)
-                                        } else {
-                                            "Playing now".to_string()
-                                        };
-                                        let direct_meta = format!("{} direct stream", p.direct_stream_count);
-                                        let trans_meta = if p.transcode_count > 0 {
-                                            "Check server load".to_string()
-                                        } else {
-                                            "No active transcodes".to_string()
-                                        };
+                                        let direct_s = Signal::derive(move || {
+                                            pulse_data.with(|p| {
+                                                p.as_ref()
+                                                    .map(|d| d.direct_play_count.to_string())
+                                                    .unwrap_or_default()
+                                            })
+                                        });
+                                        let trans_s = Signal::derive(move || {
+                                            pulse_data.with(|p| {
+                                                p.as_ref()
+                                                    .map(|d| d.transcode_count.to_string())
+                                                    .unwrap_or_default()
+                                            })
+                                        });
+                                        let tuner_s = Signal::derive(move || {
+                                            pulse_data.with(|p| {
+                                                p.as_ref()
+                                                    .map(|d| match (d.active_tuners, d.total_tuners) {
+                                                        (Some(a), Some(t)) => format!("{a}/{t}"),
+                                                        (Some(a), None) => format!("{a} live"),
+                                                        _ => "Idle".to_string(),
+                                                    })
+                                                    .unwrap_or_default()
+                                            })
+                                        });
+                                        let tuner_caption = Signal::derive(move || {
+                                            pulse_data.with(|p| {
+                                                p.as_ref()
+                                                    .map(|d| match (d.active_tuners, d.total_tuners) {
+                                                        (Some(_), Some(_)) => "Tuners in use".to_string(),
+                                                        (Some(_), None) => "Active Live TV feeds".to_string(),
+                                                        _ => "Live TV idle".to_string(),
+                                                    })
+                                                    .unwrap_or_default()
+                                            })
+                                        });
+                                        let transcode_tone = Signal::derive(move || {
+                                            pulse_data.with(|p| {
+                                                if p.as_ref().is_some_and(|d| d.transcode_count > 0) {
+                                                    "warn".to_string()
+                                                } else {
+                                                    "ok".to_string()
+                                                }
+                                            })
+                                        });
+                                        let active_meta = Signal::derive(move || {
+                                            pulse_data.with(|p| match p {
+                                                Some(d) if d.paused_streams > 0 => {
+                                                    format!("{} paused", d.paused_streams)
+                                                }
+                                                Some(_) => "Playing now".to_string(),
+                                                None => String::new(),
+                                            })
+                                        });
+                                        let direct_meta = Signal::derive(move || {
+                                            pulse_data.with(|p| {
+                                                p.as_ref()
+                                                    .map(|d| format!("{} direct stream", d.direct_stream_count))
+                                                    .unwrap_or_default()
+                                            })
+                                        });
+                                        let trans_meta = Signal::derive(move || {
+                                            pulse_data.with(|p| match p {
+                                                Some(d) if d.transcode_count > 0 => {
+                                                    "Check server load".to_string()
+                                                }
+                                                Some(_) => "No active transcodes".to_string(),
+                                                None => String::new(),
+                                            })
+                                        });
 
                                         view! {
                                             <div class="mh-ops-kpis">
                                                 <KpiTile label="Active streams" value=active_s meta=active_meta tone="accent" dot=true />
                                                 <KpiTile label="Direct Play" value=direct_s meta=direct_meta tone="ok" dot=true />
                                                 <KpiTile label="Transcoding" value=trans_s meta=trans_meta tone=transcode_tone dot=true />
-                                                <KpiTile label="Live TV tuners" value=tuner_s meta=tuner_caption.to_string() />
+                                                <KpiTile label="Live TV tuners" value=tuner_s meta=tuner_caption />
                                             </div>
 
-                                            {if p.streams.is_empty() {
-                                                view! {
+                                            {move || match pulse_empty_state.get() {
+                                                Some(reachable) => view! {
                                                     <EmptyState
                                                         icon=IconName::Activity
-                                                        title=if p.jellyfin_reachable { "No active streams right now" } else { "Jellyfin not connected" }
-                                                        hint=if p.jellyfin_reachable {
+                                                        title=if reachable { "No active streams right now" } else { "Jellyfin not connected" }
+                                                        hint=if reachable {
                                                             "Active Jellyfin sessions will appear here with Direct Play vs. transcode breakdown."
                                                         } else {
                                                             "Configure JELLYFIN_URL and JELLYFIN_API_KEY to inspect live streams."
                                                         }
                                                     />
-                                                }.into_any()
-                                            } else {
-                                                view! {
+                                                }
+                                                .into_any(),
+                                                None => view! {
                                                     <div class="mh-pulse-list">
-                                                        {p.streams.into_iter().map(|s| {
-                                                            let method_tone = match s.play_method {
-                                                                PlayMethodKind::DirectPlay => "ok",
-                                                                PlayMethodKind::DirectStream => "accent",
-                                                                PlayMethodKind::Transcode => "warn",
-                                                                PlayMethodKind::Unknown => "neutral",
-                                                            };
-                                                            let bitrate = s.bitrate_kbps.map(|k| format!("{:.1} Mbps", k as f64 / 1000.0));
-                                                            let codecs = match (s.video_codec.as_deref(), s.audio_codec.as_deref()) {
-                                                                (Some(v), Some(a)) => Some(format!("{v} / {a}")),
-                                                                (Some(v), None) => Some(v.to_string()),
-                                                                (None, Some(a)) => Some(a.to_string()),
-                                                                _ => None,
-                                                            };
-                                                            view! {
-                                                                <article class="mh-pulse-stream">
-                                                                    <div class="mh-pulse-stream-top">
-                                                                        <div class="mh-pulse-stream-title">
-                                                                            <strong>{s.media_title}</strong>
-                                                                            {s.media_detail.map(|d| view! { <span class="mh-muted">{format!(" · {d}")}</span> })}
-                                                                        </div>
-                                                                        <div class="mh-pulse-badges">
-                                                                            <Chip tone=method_tone xs=true>{s.play_method.label()}</Chip>
-                                                                            {s.is_live.then(|| view! { <Chip tone="accent" xs=true>"Live TV"</Chip> })}
-                                                                            {s.is_paused.then(|| view! { <Chip tone="warn" xs=true>"Paused"</Chip> })}
-                                                                            {s.subtitle_burn_in.then(|| view! { <Chip tone="bad" xs=true>"Sub burn-in"</Chip> })}
-                                                                        </div>
-                                                                    </div>
-                                                                    <div class="mh-pulse-stream-meta">
-                                                                        <span>{s.username}</span>
-                                                                        <span>{format!("{} ({})", s.client_name, s.device_name)}</span>
-                                                                        {codecs.map(|c| view! { <span>{c}</span> })}
-                                                                        {bitrate.map(|b| view! { <span>{b}</span> })}
-                                                                        {s.position_label.map(|pos| view! { <span>{pos}</span> })}
-                                                                    </div>
-                                                                    {(!s.transcode_reasons.is_empty()).then(|| {
-                                                                        let reasons: Vec<String> = s
-                                                                            .transcode_reasons
-                                                                            .iter()
-                                                                            .map(|r| humanize_transcode_reason(r))
-                                                                            .filter(|r| !r.is_empty())
-                                                                            .collect();
-                                                                        view! {
-                                                                            <div class="mh-pulse-reasons">
-                                                                                {reasons.join(" · ")}
+                                                        <For
+                                                            each=move || pulse_stream_ids.get()
+                                                            key=String::clone
+                                                            children=move |sid: String| {
+                                                                let stream = Memo::new(move |_| {
+                                                                    pulse_data.with(|p| {
+                                                                        p.as_ref().and_then(|d| {
+                                                                            d.streams
+                                                                                .iter()
+                                                                                .find(|s| s.session_id == sid)
+                                                                                .cloned()
+                                                                        })
+                                                                    })
+                                                                });
+                                                                view! {
+                                                                    <article class="mh-pulse-stream">
+                                                                        <div class="mh-pulse-stream-top">
+                                                                            <div class="mh-pulse-stream-title">
+                                                                                <strong>
+                                                                                    {move || {
+                                                                                        stream.with(|opt| {
+                                                                                            opt.as_ref()
+                                                                                                .map(|s| s.media_title.clone())
+                                                                                                .unwrap_or_default()
+                                                                                        })
+                                                                                    }}
+                                                                                </strong>
+                                                                                {move || {
+                                                                                    stream.with(|opt| {
+                                                                                        opt.as_ref().and_then(|s| {
+                                                                                            s.media_detail.as_ref().map(|d| {
+                                                                                                view! { <span class="mh-muted">{format!(" · {d}")}</span> }
+                                                                                            })
+                                                                                        })
+                                                                                    })
+                                                                                }}
                                                                             </div>
-                                                                        }
-                                                                    })}
-                                                                </article>
+                                                                            <div class="mh-pulse-badges">
+                                                                                {move || {
+                                                                                    stream.with(|opt| {
+                                                                                        opt.as_ref().map(|s| {
+                                                                                            let method_tone = match s.play_method {
+                                                                                                PlayMethodKind::DirectPlay => "ok",
+                                                                                                PlayMethodKind::DirectStream => "accent",
+                                                                                                PlayMethodKind::Transcode => "warn",
+                                                                                                PlayMethodKind::Unknown => "neutral",
+                                                                                            };
+                                                                                            let method_label = s.play_method.label();
+                                                                                            let is_live = s.is_live;
+                                                                                            let is_paused = s.is_paused;
+                                                                                            let subtitle_burn_in = s.subtitle_burn_in;
+                                                                                            view! {
+                                                                                                <>
+                                                                                                    <Chip tone=method_tone xs=true>{method_label}</Chip>
+                                                                                                    {is_live.then(|| view! { <Chip tone="accent" xs=true>"Live TV"</Chip> })}
+                                                                                                    {is_paused.then(|| view! { <Chip tone="warn" xs=true>"Paused"</Chip> })}
+                                                                                                    {subtitle_burn_in.then(|| view! { <Chip tone="bad" xs=true>"Sub burn-in"</Chip> })}
+                                                                                                </>
+                                                                                            }
+                                                                                        })
+                                                                                    })
+                                                                                }}
+                                                                            </div>
+                                                                        </div>
+                                                                        <div class="mh-pulse-stream-meta">
+                                                                            <span>
+                                                                                {move || {
+                                                                                    stream.with(|opt| {
+                                                                                        opt.as_ref()
+                                                                                            .map(|s| s.username.clone())
+                                                                                            .unwrap_or_default()
+                                                                                    })
+                                                                                }}
+                                                                            </span>
+                                                                            <span>
+                                                                                {move || {
+                                                                                    stream.with(|opt| {
+                                                                                        opt.as_ref()
+                                                                                            .map(|s| format!("{} ({})", s.client_name, s.device_name))
+                                                                                            .unwrap_or_default()
+                                                                                    })
+                                                                                }}
+                                                                            </span>
+                                                                            {move || {
+                                                                                stream.with(|opt| {
+                                                                                    opt.as_ref().and_then(|s| {
+                                                                                        match (s.video_codec.as_deref(), s.audio_codec.as_deref()) {
+                                                                                            (Some(v), Some(a)) => Some(format!("{v} / {a}")),
+                                                                                            (Some(v), None) => Some(v.to_string()),
+                                                                                            (None, Some(a)) => Some(a.to_string()),
+                                                                                            _ => None,
+                                                                                        }
+                                                                                        .map(|c| view! { <span>{c}</span> })
+                                                                                    })
+                                                                                })
+                                                                            }}
+                                                                            {move || {
+                                                                                stream.with(|opt| {
+                                                                                    opt.as_ref().and_then(|s| {
+                                                                                        s.bitrate_kbps.map(|k| {
+                                                                                            view! { <span>{format!("{:.1} Mbps", k as f64 / 1000.0)}</span> }
+                                                                                        })
+                                                                                    })
+                                                                                })
+                                                                            }}
+                                                                            {move || {
+                                                                                stream.with(|opt| {
+                                                                                    opt.as_ref().and_then(|s| {
+                                                                                        s.position_label
+                                                                                            .as_ref()
+                                                                                            .map(|pos| view! { <span>{pos.clone()}</span> })
+                                                                                    })
+                                                                                })
+                                                                            }}
+                                                                        </div>
+                                                                        {move || {
+                                                                            stream.with(|opt| {
+                                                                                opt.as_ref().and_then(|s| {
+                                                                                    (!s.transcode_reasons.is_empty()).then(|| {
+                                                                                        let reasons: Vec<String> = s
+                                                                                            .transcode_reasons
+                                                                                            .iter()
+                                                                                            .map(|r| humanize_transcode_reason(r))
+                                                                                            .filter(|r| !r.is_empty())
+                                                                                            .collect();
+                                                                                        view! {
+                                                                                            <div class="mh-pulse-reasons">
+                                                                                                {reasons.join(" · ")}
+                                                                                            </div>
+                                                                                        }
+                                                                                    })
+                                                                                })
+                                                                            })
+                                                                        }}
+                                                                    </article>
+                                                                }
                                                             }
-                                                        }).collect_view()}
+                                                        />
                                                     </div>
-                                                }.into_any()
+                                                }
+                                                .into_any(),
                                             }}
-                                        }.into_any()
+                                        }
+                                        .into_any()
                                     }}
                                 </div>
                             }.into_any(),

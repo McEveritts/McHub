@@ -26,19 +26,25 @@ use crate::error::ApiError;
 use crate::state::AppState;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Request, State};
-use axum::http::{header, HeaderName, HeaderValue, Method, StatusCode};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::{Json, Router};
+use bytes::{Bytes, BytesMut};
 use mchub_models::PublicConfig;
+use std::ffi::OsString;
+use std::fs::Metadata;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::UNIX_EPOCH;
+use tokio::io::AsyncReadExt;
 use tower_http::compression::CompressionLayer;
 
 const HUB_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 const SEERR_PROXY_MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+const STATIC_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
 pub fn build_strict_csp(public_origin: Option<&str>) -> String {
     let ws_origin = public_origin.and_then(|origin| {
@@ -294,7 +300,9 @@ async fn spa_fallback(State(state): State<Arc<AppState>>, req: Request) -> Respo
 
     if !rel_path.as_os_str().is_empty() {
         let candidate = canonical_dist.join(&rel_path);
-        if let Some(resp) = try_serve_contained_file(&canonical_dist, &candidate, head_only).await {
+        if let Some(resp) =
+            try_serve_contained_file(&canonical_dist, &candidate, req.headers(), head_only).await
+        {
             return resp;
         }
 
@@ -308,7 +316,8 @@ async fn spa_fallback(State(state): State<Arc<AppState>>, req: Request) -> Respo
     }
 
     let index_candidate = canonical_dist.join("index.html");
-    if let Some(resp) = try_serve_contained_file(&canonical_dist, &index_candidate, head_only).await
+    if let Some(resp) =
+        try_serve_contained_file(&canonical_dist, &index_candidate, req.headers(), head_only).await
     {
         return resp;
     }
@@ -343,17 +352,219 @@ fn sanitize_relative_path(uri_path: &str) -> Option<PathBuf> {
     Some(out)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrecompressedEncoding {
+    Brotli,
+    Gzip,
+}
+
+impl PrecompressedEncoding {
+    fn extension_suffix(self) -> &'static str {
+        match self {
+            Self::Brotli => ".br",
+            Self::Gzip => ".gz",
+        }
+    }
+
+    fn header_value(self) -> &'static str {
+        match self {
+            Self::Brotli => "br",
+            Self::Gzip => "gzip",
+        }
+    }
+
+    fn etag_suffix(self) -> &'static str {
+        match self {
+            Self::Brotli => "-br",
+            Self::Gzip => "-gz",
+        }
+    }
+}
+
+fn parse_encoding_qvalue(params: std::str::Split<'_, char>) -> Option<f32> {
+    let mut q: f32 = 1.0;
+    for param in params {
+        let trimmed = param.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((key, val)) = trimmed.split_once('=') {
+            if key.trim().eq_ignore_ascii_case("q") {
+                let parsed = val.trim().parse::<f32>().ok()?;
+                if !parsed.is_finite() || !(0.0..=1.0).contains(&parsed) {
+                    return None;
+                }
+                q = parsed;
+            }
+        }
+    }
+    Some(q)
+}
+
+fn negotiate_precompressed_encodings(headers: &HeaderMap) -> Vec<PrecompressedEncoding> {
+    let mut br_q: Option<f32> = None;
+    let mut gzip_q: Option<f32> = None;
+
+    for value in headers.get_all(header::ACCEPT_ENCODING) {
+        let Ok(raw) = value.to_str() else {
+            continue;
+        };
+        for part in raw.split(',') {
+            let mut segments = part.split(';');
+            let Some(coding) = segments.next().map(str::trim) else {
+                continue;
+            };
+            let target = if coding.eq_ignore_ascii_case("br") {
+                &mut br_q
+            } else if coding.eq_ignore_ascii_case("gzip") {
+                &mut gzip_q
+            } else {
+                continue;
+            };
+            let Some(q) = parse_encoding_qvalue(segments) else {
+                continue;
+            };
+            *target = Some(q);
+        }
+    }
+
+    match (br_q.filter(|&q| q > 0.0), gzip_q.filter(|&q| q > 0.0)) {
+        (Some(bq), Some(gq)) if bq >= gq => {
+            vec![PrecompressedEncoding::Brotli, PrecompressedEncoding::Gzip]
+        }
+        (Some(_), Some(_)) => {
+            vec![PrecompressedEncoding::Gzip, PrecompressedEncoding::Brotli]
+        }
+        (Some(_), None) => vec![PrecompressedEncoding::Brotli],
+        (None, Some(_)) => vec![PrecompressedEncoding::Gzip],
+        (None, None) => Vec::new(),
+    }
+}
+
+fn is_compressible_extension(ext: Option<&str>) -> bool {
+    !matches!(
+        ext,
+        Some(
+            "woff2"
+                | "woff"
+                | "png"
+                | "jpg"
+                | "jpeg"
+                | "webp"
+                | "gif"
+                | "ico"
+                | "avif"
+                | "br"
+                | "gz"
+                | "zip"
+        )
+    )
+}
+
+async fn resolve_precompressed_sidecar(
+    canonical_dist: &Path,
+    canonical_file: &Path,
+    preferred: &[PrecompressedEncoding],
+) -> Option<(PathBuf, Metadata, PrecompressedEncoding)> {
+    for &encoding in preferred {
+        let mut sidecar_os = OsString::from(canonical_file.as_os_str());
+        sidecar_os.push(encoding.extension_suffix());
+        let sidecar_path = PathBuf::from(sidecar_os);
+        let Ok(sidecar_canonical) = tokio::fs::canonicalize(&sidecar_path).await else {
+            continue;
+        };
+        if !sidecar_canonical.starts_with(canonical_dist) {
+            continue;
+        }
+        let Ok(sidecar_meta) = tokio::fs::metadata(&sidecar_canonical).await else {
+            continue;
+        };
+        if sidecar_meta.is_file() && sidecar_meta.len() > 0 {
+            return Some((sidecar_canonical, sidecar_meta, encoding));
+        }
+    }
+    None
+}
+
+fn build_weak_etag(meta: &Metadata, encoding: Option<PrecompressedEncoding>) -> String {
+    let (secs, nanos) = meta
+        .modified()
+        .ok()
+        .and_then(|mtime| mtime.duration_since(UNIX_EPOCH).ok())
+        .map(|dur| (dur.as_secs(), dur.subsec_nanos()))
+        .unwrap_or((0, 0));
+    let suffix = encoding.map_or("", PrecompressedEncoding::etag_suffix);
+    format!("W/\"{:x}-{secs:x}-{nanos:x}{suffix}\"", meta.len())
+}
+
+fn strip_weak_prefix(tag: &str) -> Option<&str> {
+    let opaque = tag.strip_prefix("W/").unwrap_or(tag);
+    if opaque.len() >= 2 && opaque.starts_with('"') && opaque.ends_with('"') {
+        Some(opaque)
+    } else {
+        None
+    }
+}
+
+fn etag_matches_if_none_match(header_value: &str, current_etag: &str) -> bool {
+    let trimmed = header_value.trim();
+    if trimmed == "*" {
+        return true;
+    }
+    let Some(current_opaque) = strip_weak_prefix(current_etag.trim()) else {
+        return false;
+    };
+
+    let mut in_quotes = false;
+    let mut start = 0;
+    for (idx, ch) in trimmed.char_indices() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            ',' if !in_quotes => {
+                let candidate = trimmed[start..idx].trim();
+                if strip_weak_prefix(candidate) == Some(current_opaque) {
+                    return true;
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+
+    if in_quotes {
+        return false;
+    }
+    strip_weak_prefix(trimmed[start..].trim()) == Some(current_opaque)
+}
+
+fn file_body_stream(file: tokio::fs::File) -> Body {
+    let state = (file, BytesMut::with_capacity(STATIC_STREAM_CHUNK_BYTES));
+    let stream = futures::stream::try_unfold(state, |(mut file, mut buf)| async move {
+        if buf.capacity() == 0 {
+            buf.reserve(STATIC_STREAM_CHUNK_BYTES);
+        }
+        let read = file.read_buf(&mut buf).await?;
+        if read == 0 {
+            Ok::<_, std::io::Error>(None)
+        } else {
+            let chunk: Bytes = buf.split().freeze();
+            Ok(Some((chunk, (file, buf))))
+        }
+    });
+    Body::from_stream(stream)
+}
+
 async fn try_serve_contained_file(
     canonical_dist: &Path,
     candidate: &Path,
+    req_headers: &HeaderMap,
     head_only: bool,
 ) -> Option<Response> {
     let canonical_file = tokio::fs::canonicalize(candidate).await.ok()?;
     if !canonical_file.starts_with(canonical_dist) {
         return None;
     }
-    let meta = tokio::fs::metadata(&canonical_file).await.ok()?;
-    if !meta.is_file() {
+    if !tokio::fs::metadata(&canonical_file).await.ok()?.is_file() {
         return None;
     }
 
@@ -374,6 +585,7 @@ async fn try_serve_contained_file(
         || is_manifest
         || file_name == "pwa-register.js"
         || file_name == "seerr-bridge.js";
+    let is_compressible = is_compressible_extension(ext.as_deref());
 
     let cache_control = if is_no_cache_asset {
         "no-cache"
@@ -393,24 +605,74 @@ async fn try_serve_contained_file(
         mime.essence_str().to_string()
     };
 
+    let (serve_file, serve_meta, selected_encoding) = {
+        let (serve_path, selected_encoding) = if is_compressible {
+            let preferred = negotiate_precompressed_encodings(req_headers);
+            if let Some((path, _sidecar_meta, encoding)) =
+                resolve_precompressed_sidecar(canonical_dist, &canonical_file, &preferred).await
+            {
+                (path, Some(encoding))
+            } else {
+                (canonical_file, None)
+            }
+        } else {
+            (canonical_file, None)
+        };
+        let file = tokio::fs::File::open(&serve_path).await.ok()?;
+        let open_meta = file.metadata().await.ok()?;
+        if !open_meta.is_file() {
+            return None;
+        }
+        (file, open_meta, selected_encoding)
+    };
+
+    let etag = build_weak_etag(&serve_meta, selected_encoding);
+    let not_modified = req_headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|v| etag_matches_if_none_match(v, &etag));
+
+    if not_modified {
+        let mut builder = Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .header(header::ETAG, etag)
+            .header(header::CACHE_CONTROL, cache_control);
+
+        if is_compressible {
+            builder = builder.header(header::VARY, "Accept-Encoding");
+        }
+        if let Some(encoding) = selected_encoding {
+            builder = builder.header(header::CONTENT_ENCODING, encoding.header_value());
+        }
+        if is_sw {
+            builder = builder.header("Service-Worker-Allowed", "/");
+        }
+
+        return builder.body(Body::empty()).ok();
+    }
+
     let body = if head_only {
         Body::empty()
     } else {
-        let bytes = tokio::fs::read(&canonical_file).await.ok()?;
-        Body::from(bytes)
+        file_body_stream(serve_file)
     };
 
     let mut builder = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, content_type)
-        .header(header::CACHE_CONTROL, cache_control);
+        .header(header::CACHE_CONTROL, cache_control)
+        .header(header::ETAG, etag)
+        .header(header::CONTENT_LENGTH, serve_meta.len());
 
+    if is_compressible {
+        builder = builder.header(header::VARY, "Accept-Encoding");
+    }
+    if let Some(encoding) = selected_encoding {
+        builder = builder.header(header::CONTENT_ENCODING, encoding.header_value());
+    }
     if is_sw {
         builder = builder.header("Service-Worker-Allowed", "/");
-    }
-
-    if head_only {
-        builder = builder.header(header::CONTENT_LENGTH, meta.len());
     }
 
     builder.body(body).ok()
@@ -438,4 +700,121 @@ fn is_trunk_hashed_asset(file_name: &str) -> bool {
     !prefix.is_empty()
         && (16..=64).contains(&hash.len())
         && hash.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::NamedTempFile;
+
+    fn headers_with_accept_encoding(values: &[&str]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for value in values {
+            headers.append(
+                header::ACCEPT_ENCODING,
+                HeaderValue::from_str(value).expect("valid header value"),
+            );
+        }
+        headers
+    }
+
+    #[test]
+    fn negotiate_precompressed_encodings_respects_preference_and_weights() {
+        assert_eq!(
+            negotiate_precompressed_encodings(&headers_with_accept_encoding(&[
+                "gzip, deflate, br"
+            ])),
+            vec![PrecompressedEncoding::Brotli, PrecompressedEncoding::Gzip]
+        );
+        assert_eq!(
+            negotiate_precompressed_encodings(&headers_with_accept_encoding(&[
+                "br;q=0.8, gzip;q=0.8"
+            ])),
+            vec![PrecompressedEncoding::Brotli, PrecompressedEncoding::Gzip]
+        );
+        assert_eq!(
+            negotiate_precompressed_encodings(&headers_with_accept_encoding(&[
+                "br;q=0.5, gzip;q=0.9"
+            ])),
+            vec![PrecompressedEncoding::Gzip, PrecompressedEncoding::Brotli]
+        );
+        assert_eq!(
+            negotiate_precompressed_encodings(&headers_with_accept_encoding(&["br;q=0, gzip"])),
+            vec![PrecompressedEncoding::Gzip]
+        );
+        assert_eq!(
+            negotiate_precompressed_encodings(&headers_with_accept_encoding(&[
+                "br;q=0.0, gzip;q=0"
+            ])),
+            Vec::new()
+        );
+        assert_eq!(
+            negotiate_precompressed_encodings(&headers_with_accept_encoding(&[
+                "br;q=invalid, gzip;q=1.5, GZIP; q=0.6"
+            ])),
+            vec![PrecompressedEncoding::Gzip]
+        );
+        assert_eq!(
+            negotiate_precompressed_encodings(&HeaderMap::new()),
+            Vec::new()
+        );
+    }
+
+    #[test]
+    fn etag_matches_if_none_match_handles_rfc9110_weak_comparison() {
+        let current = "W/\"400-65000000-12ab-br\"";
+        assert!(etag_matches_if_none_match("*", current));
+        assert!(etag_matches_if_none_match(" * ", current));
+        assert!(etag_matches_if_none_match(current, current));
+        assert!(etag_matches_if_none_match(
+            "\"400-65000000-12ab-br\"",
+            current
+        ));
+        assert!(etag_matches_if_none_match(
+            "\"other\", W/\"400-65000000-12ab-br\", \"tail\"",
+            current
+        ));
+        assert!(etag_matches_if_none_match(
+            "\"has,comma\", W/\"400-65000000-12ab-br\"",
+            current
+        ));
+        assert!(etag_matches_if_none_match(
+            "\"has,comma\", \"other\"",
+            "W/\"has,comma\""
+        ));
+        assert!(!etag_matches_if_none_match(
+            "W/\"400-65000000-12ab-gz\"",
+            current
+        ));
+        assert!(!etag_matches_if_none_match(
+            "W/\"400-65000000-12ab\"",
+            current
+        ));
+        assert!(!etag_matches_if_none_match(
+            "w/\"400-65000000-12ab-br\"",
+            current
+        ));
+        assert!(!etag_matches_if_none_match("\"different\"", current));
+        assert!(!etag_matches_if_none_match("", current));
+        assert!(!etag_matches_if_none_match("\"unterminated", current));
+    }
+
+    #[test]
+    fn build_weak_etag_encodes_length_and_representation_suffix() {
+        let file = NamedTempFile::new().expect("create temp file");
+        std::fs::write(file.path(), b"hello mchub static asset").expect("write temp file");
+        let meta = std::fs::metadata(file.path()).expect("read temp metadata");
+
+        let identity = build_weak_etag(&meta, None);
+        let brotli = build_weak_etag(&meta, Some(PrecompressedEncoding::Brotli));
+        let gzip = build_weak_etag(&meta, Some(PrecompressedEncoding::Gzip));
+
+        let expected_prefix = format!("W/\"{:x}-", meta.len());
+        assert!(identity.starts_with(&expected_prefix));
+        let stem = identity.strip_suffix('"').expect("closing quote");
+        assert_eq!(brotli, format!("{stem}-br\""));
+        assert_eq!(gzip, format!("{stem}-gz\""));
+        assert_ne!(identity, brotli);
+        assert_ne!(brotli, gzip);
+    }
 }

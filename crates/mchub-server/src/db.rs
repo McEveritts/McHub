@@ -34,7 +34,9 @@ impl CustomizeConnection<Connection, rusqlite::Error> for SqlitePragmaCustomizer
             "PRAGMA busy_timeout = 5000;
              PRAGMA foreign_keys = ON;
              PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;",
+             PRAGMA synchronous = NORMAL;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -16384;",
         )
     }
 }
@@ -407,6 +409,9 @@ impl Db {
 
         let db = Self { pool };
         db.init_schema(path)?;
+        if let Ok(conn) = db.conn() {
+            let _ = conn.execute_batch("PRAGMA optimize = 0x10002;");
+        }
         tighten_db_file_permissions(path);
         Ok(db)
     }
@@ -476,6 +481,12 @@ impl Db {
     pub fn wal_checkpoint_passive(&self) {
         if let Ok(conn) = self.conn() {
             let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        }
+    }
+
+    pub fn optimize(&self) {
+        if let Ok(conn) = self.conn() {
+            let _ = conn.execute_batch("PRAGMA optimize;");
         }
     }
 
@@ -5543,124 +5554,127 @@ impl Db {
         let eff_days = window_days.clamp(1, 365);
         let cutoff =
             (Utc::now() - Duration::days(eff_days)).to_rfc3339_opts(SecondsFormat::Millis, true);
-        let conn = self.conn()?;
-        let mut stmt = conn.prepare(
-            "SELECT platform, media_kind, media_title, symptom, severity, status, merged_into_id, created_at, updated_at
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+
+        let (total_tickets, open_tickets, outage_tickets, merged_tickets, avg_res_raw): (
+            i64,
+            i64,
+            i64,
+            i64,
+            Option<f64>,
+        ) = tx.query_row(
+            "SELECT
+                 COUNT(*),
+                 COALESCE(SUM(CASE WHEN LOWER(TRIM(status, char(32, 9, 10, 11, 12, 13))) NOT IN ('resolved', 'wont_fix') THEN 1 ELSE 0 END), 0),
+                 COALESCE(SUM(CASE WHEN LOWER(TRIM(severity, char(32, 9, 10, 11, 12, 13))) = 'outage' THEN 1 ELSE 0 END), 0),
+                 COALESCE(SUM(CASE WHEN merged_into_id IS NOT NULL THEN 1 ELSE 0 END), 0),
+                 AVG(CASE
+                     WHEN LOWER(TRIM(status, char(32, 9, 10, 11, 12, 13))) = 'resolved'
+                      AND unixepoch(created_at, 'subsec') IS NOT NULL
+                      AND unixepoch(updated_at, 'subsec') IS NOT NULL
+                     THEN MAX(
+                         0,
+                         CAST(ROUND((unixepoch(updated_at, 'subsec') - unixepoch(created_at, 'subsec')) * 1000.0) AS INTEGER) / 1000
+                     ) / 3600.0
+                 END)
              FROM issues
              WHERE created_at >= ?1",
+            params![cutoff],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )?;
-        let mut rows = stmt.query(params![cutoff])?;
 
-        struct PlatAccum {
-            ticket_count: i64,
-            open_count: i64,
-            symptoms: HashMap<String, i64>,
-        }
-
-        let mut total_tickets: i64 = 0;
-        let mut open_tickets: i64 = 0;
-        let mut outage_tickets: i64 = 0;
-        let mut merged_tickets: i64 = 0;
-        let mut resolution_hours_sum: f64 = 0.0;
-        let mut resolved_count: i64 = 0;
-
-        let mut plat_map: HashMap<Platform, PlatAccum> = HashMap::new();
-        let mut symptom_map: HashMap<String, i64> = HashMap::new();
-        let mut kind_map: HashMap<String, i64> = HashMap::new();
-        let mut title_map: HashMap<String, i64> = HashMap::new();
-
-        while let Some(row) = rows.next()? {
-            let platform_raw: String = row.get(0)?;
-            let kind_raw: String = row.get(1)?;
-            let title_raw: String = row.get(2)?;
-            let symptom_raw: Option<String> = row.get(3)?;
-            let severity_raw: String = row.get(4)?;
-            let status_raw: String = row.get(5)?;
-            let merged_into: Option<String> = row.get(6)?;
-            let created_at: String = row.get(7)?;
-            let updated_at: String = row.get(8)?;
-
-            total_tickets += 1;
-            let platform = Platform::parse(&platform_raw).unwrap_or(Platform::Other);
-            let kind = MediaKind::parse(&kind_raw).unwrap_or(MediaKind::General);
-            let severity = IssueSeverity::parse(&severity_raw).unwrap_or(IssueSeverity::Normal);
-            let status = IssueStatus::parse(&status_raw).unwrap_or(IssueStatus::Open);
-
-            let is_open = matches!(status, IssueStatus::Open | IssueStatus::Investigating);
-            if is_open {
-                open_tickets += 1;
-            }
-            if severity == IssueSeverity::Outage {
-                outage_tickets += 1;
-            }
-            if merged_into.is_some() {
-                merged_tickets += 1;
-            }
-            if status == IssueStatus::Resolved {
-                if let (Ok(c_dt), Ok(u_dt)) = (
-                    DateTime::parse_from_rfc3339(&created_at),
-                    DateTime::parse_from_rfc3339(&updated_at),
-                ) {
-                    let secs = (u_dt.signed_duration_since(c_dt)).num_seconds().max(0) as f64;
-                    resolution_hours_sum += secs / 3600.0;
-                    resolved_count += 1;
-                }
-            }
-
-            let accum = plat_map.entry(platform).or_insert_with(|| PlatAccum {
-                ticket_count: 0,
-                open_count: 0,
-                symptoms: HashMap::new(),
+        if total_tickets == 0 {
+            return Ok(UsageInsightsResponse {
+                window_days: eff_days,
+                total_tickets: 0,
+                open_tickets: 0,
+                outage_tickets: 0,
+                merged_tickets: 0,
+                avg_resolution_hours: None,
+                by_platform: Vec::new(),
+                by_symptom: Vec::new(),
+                by_media_kind: Vec::new(),
+                top_media_titles: Vec::new(),
             });
-            accum.ticket_count += 1;
-            if is_open {
-                accum.open_count += 1;
-            }
+        }
 
-            if let Some(sym) = symptom_raw
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                *accum.symptoms.entry(sym.to_string()).or_insert(0) += 1;
-                *symptom_map.entry(sym.to_string()).or_insert(0) += 1;
-            }
+        let avg_resolution_hours = avg_res_raw.map(|avg| (avg * 10.0).round() / 10.0);
 
-            *kind_map.entry(kind.label().to_string()).or_insert(0) += 1;
-            let title = title_raw.trim();
-            if !title.is_empty() {
-                *title_map.entry(title.to_string()).or_insert(0) += 1;
+        let mut top_symptoms: HashMap<Platform, String> = HashMap::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT norm_platform, clean_symptom
+                 FROM (
+                     SELECT
+                         norm_platform,
+                         clean_symptom,
+                         ROW_NUMBER() OVER (
+                             PARTITION BY norm_platform
+                             ORDER BY cnt DESC, clean_symptom ASC
+                         ) AS rn
+                     FROM (
+                         SELECT
+                             CASE
+                                 WHEN LOWER(TRIM(platform, char(32, 9, 10, 11, 12, 13))) IN (
+                                     'apple_tv', 'roku', 'fire_tv', 'android_tv', 'ios',
+                                     'android', 'web', 'smart_tv', 'desktop', 'kodi'
+                                 ) THEN LOWER(TRIM(platform, char(32, 9, 10, 11, 12, 13)))
+                                 ELSE 'other'
+                             END AS norm_platform,
+                             TRIM(symptom, char(32, 9, 10, 11, 12, 13)) AS clean_symptom,
+                             COUNT(*) AS cnt
+                         FROM issues
+                         WHERE created_at >= ?1
+                           AND symptom IS NOT NULL
+                           AND TRIM(symptom, char(32, 9, 10, 11, 12, 13)) != ''
+                         GROUP BY norm_platform, clean_symptom
+                     )
+                 )
+                 WHERE rn = 1",
+            )?;
+            let mut rows = stmt.query(params![cutoff])?;
+            while let Some(row) = rows.next()? {
+                let platform_raw: String = row.get(0)?;
+                let symptom: String = row.get(1)?;
+                let platform = Platform::parse(&platform_raw).unwrap_or(Platform::Other);
+                top_symptoms.insert(platform, symptom);
             }
         }
 
-        let avg_resolution_hours = if resolved_count > 0 {
-            Some(((resolution_hours_sum / resolved_count as f64) * 10.0).round() / 10.0)
-        } else {
-            None
-        };
-
-        let mut by_platform: Vec<PlatformInsightRow> = plat_map
-            .into_iter()
-            .map(|(platform, accum)| {
-                let top_symptom = accum
-                    .symptoms
-                    .into_iter()
-                    .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
-                    .map(|(s, _)| s);
-                let share_pct = if total_tickets > 0 {
-                    (accum.ticket_count * 100 + total_tickets / 2) / total_tickets
-                } else {
-                    0
-                };
-                PlatformInsightRow {
+        let mut by_platform: Vec<PlatformInsightRow> = Vec::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT
+                     CASE
+                         WHEN LOWER(TRIM(platform, char(32, 9, 10, 11, 12, 13))) IN (
+                             'apple_tv', 'roku', 'fire_tv', 'android_tv', 'ios',
+                             'android', 'web', 'smart_tv', 'desktop', 'kodi'
+                         ) THEN LOWER(TRIM(platform, char(32, 9, 10, 11, 12, 13)))
+                         ELSE 'other'
+                     END AS norm_platform,
+                     COUNT(*) AS ticket_count,
+                     COALESCE(SUM(CASE WHEN LOWER(TRIM(status, char(32, 9, 10, 11, 12, 13))) NOT IN ('resolved', 'wont_fix') THEN 1 ELSE 0 END), 0) AS open_count
+                 FROM issues
+                 WHERE created_at >= ?1
+                 GROUP BY norm_platform",
+            )?;
+            let mut rows = stmt.query(params![cutoff])?;
+            while let Some(row) = rows.next()? {
+                let platform_raw: String = row.get(0)?;
+                let ticket_count: i64 = row.get(1)?;
+                let open_count: i64 = row.get(2)?;
+                let platform = Platform::parse(&platform_raw).unwrap_or(Platform::Other);
+                let share_pct = (ticket_count * 100 + total_tickets / 2) / total_tickets;
+                by_platform.push(PlatformInsightRow {
                     platform,
-                    ticket_count: accum.ticket_count,
-                    open_count: accum.open_count,
+                    ticket_count,
+                    open_count,
                     share_pct,
-                    top_symptom,
-                }
-            })
-            .collect();
+                    top_symptom: top_symptoms.remove(&platform),
+                });
+            }
+        }
         by_platform.sort_by(|a, b| {
             b.ticket_count
                 .cmp(&a.ticket_count)
@@ -5668,16 +5682,71 @@ impl Db {
                 .then_with(|| a.platform.label().cmp(b.platform.label()))
         });
 
-        let to_sorted_labels =
-            |map: HashMap<String, i64>, max_items: usize| -> Vec<LabelCountRow> {
-                let mut items: Vec<LabelCountRow> = map
-                    .into_iter()
-                    .map(|(label, count)| LabelCountRow { label, count })
-                    .collect();
-                items.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.label.cmp(&b.label)));
-                items.truncate(max_items);
-                items
-            };
+        let query_top_labels = |sql: &str| -> ApiResult<Vec<LabelCountRow>> {
+            let mut stmt = tx.prepare(sql)?;
+            let rows = stmt.query_map(params![cutoff], |row| {
+                Ok(LabelCountRow {
+                    label: row.get(0)?,
+                    count: row.get(1)?,
+                })
+            })?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(ApiError::from)
+        };
+
+        let by_symptom = query_top_labels(
+            "SELECT
+                 TRIM(symptom, char(32, 9, 10, 11, 12, 13)) AS label,
+                 COUNT(*) AS cnt
+             FROM issues
+             WHERE created_at >= ?1
+               AND symptom IS NOT NULL
+               AND TRIM(symptom, char(32, 9, 10, 11, 12, 13)) != ''
+             GROUP BY label
+             ORDER BY cnt DESC, label ASC
+             LIMIT 8",
+        )?;
+
+        let mut kind_map: HashMap<&'static str, i64> = HashMap::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT
+                     LOWER(TRIM(media_kind, char(32, 9, 10, 11, 12, 13))) AS norm_kind,
+                     COUNT(*) AS cnt
+                 FROM issues
+                 WHERE created_at >= ?1
+                 GROUP BY norm_kind",
+            )?;
+            let mut rows = stmt.query(params![cutoff])?;
+            while let Some(row) = rows.next()? {
+                let kind_raw: String = row.get(0)?;
+                let count: i64 = row.get(1)?;
+                let label = MediaKind::parse(&kind_raw)
+                    .unwrap_or(MediaKind::General)
+                    .label();
+                *kind_map.entry(label).or_insert(0) += count;
+            }
+        }
+        let mut by_media_kind: Vec<LabelCountRow> = kind_map
+            .into_iter()
+            .map(|(label, count)| LabelCountRow {
+                label: label.to_string(),
+                count,
+            })
+            .collect();
+        by_media_kind.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.label.cmp(&b.label)));
+        by_media_kind.truncate(8);
+
+        let top_media_titles = query_top_labels(
+            "SELECT
+                 TRIM(media_title, char(32, 9, 10, 11, 12, 13)) AS label,
+                 COUNT(*) AS cnt
+             FROM issues
+             WHERE created_at >= ?1
+               AND TRIM(media_title, char(32, 9, 10, 11, 12, 13)) != ''
+             GROUP BY label
+             ORDER BY cnt DESC, label ASC
+             LIMIT 8",
+        )?;
 
         Ok(UsageInsightsResponse {
             window_days: eff_days,
@@ -5687,9 +5756,9 @@ impl Db {
             merged_tickets,
             avg_resolution_hours,
             by_platform,
-            by_symptom: to_sorted_labels(symptom_map, 8),
-            by_media_kind: to_sorted_labels(kind_map, 8),
-            top_media_titles: to_sorted_labels(title_map, 8),
+            by_symptom,
+            by_media_kind,
+            top_media_titles,
         })
     }
 
@@ -7089,40 +7158,47 @@ fn attach_reactions(
     messages: &mut [ChatMessage],
     viewer_id: &str,
 ) -> ApiResult<()> {
+    const REACTION_BATCH_SIZE: usize = 500;
+
     if messages.is_empty() {
         return Ok(());
     }
 
-    let mut ids: Vec<String> = Vec::with_capacity(messages.len());
-    for m in messages.iter() {
-        if !ids.contains(&m.id) {
-            ids.push(m.id.clone());
-        }
-    }
-
-    let placeholders = vec!["?"; ids.len()].join(", ");
-    let sql = format!(
-        "SELECT message_id, reaction, user_id
-         FROM chat_reactions
-         WHERE message_id IN ({placeholders})"
-    );
-    let mut stmt = conn.prepare(&sql)?;
-    let params_vec: Vec<Value> = ids.into_iter().map(Value::Text).collect();
-
     let mut grouped: HashMap<String, HashMap<String, (i64, bool)>> = HashMap::new();
-    let mut rows = stmt.query(params_from_iter(params_vec.iter()))?;
-    while let Some(row) = rows.next()? {
-        let msg_id: String = row.get(0)?;
-        let reaction: String = row.get(1)?;
-        let uid: String = row.get(2)?;
-        let entry = grouped
-            .entry(msg_id)
-            .or_default()
-            .entry(reaction)
-            .or_insert((0, false));
-        entry.0 += 1;
-        if !viewer_id.is_empty() && uid == viewer_id {
-            entry.1 = true;
+    {
+        let mut seen = std::collections::HashSet::with_capacity(messages.len());
+        let ids: Vec<&str> = messages
+            .iter()
+            .map(|m| m.id.as_str())
+            .filter(|id| seen.insert(*id))
+            .collect();
+
+        for chunk in ids.chunks(REACTION_BATCH_SIZE) {
+            let placeholders = (2..=chunk.len() + 1)
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT message_id, reaction, COUNT(*) AS cnt,
+                        MAX(CASE WHEN ?1 != '' AND user_id = ?1 THEN 1 ELSE 0 END) AS viewer_reacted
+                 FROM chat_reactions
+                 WHERE message_id IN ({placeholders})
+                 GROUP BY message_id, reaction"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let mut rows = stmt.query(params_from_iter(
+                std::iter::once(viewer_id).chain(chunk.iter().copied()),
+            ))?;
+            while let Some(row) = rows.next()? {
+                let msg_id: String = row.get(0)?;
+                let reaction: String = row.get(1)?;
+                let count: i64 = row.get(2)?;
+                let viewer_reacted = row.get::<_, i64>(3)? != 0;
+                grouped
+                    .entry(msg_id)
+                    .or_default()
+                    .insert(reaction, (count, viewer_reacted));
+            }
         }
     }
 
@@ -7401,4 +7477,27 @@ fn map_issue_comment_row(row: &Row<'_>) -> rusqlite::Result<IssueComment> {
         is_status_note: row.get::<_, i64>(3)? != 0,
         created_at: row.get(4)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_sets_sqlite_tuning_pragmas_and_optimizes() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let db = Db::open(&temp.path().join("mchub.db")).expect("open db");
+        let conn = db.conn().expect("pooled conn");
+        let temp_store: i64 = conn
+            .query_row("PRAGMA temp_store", [], |r| r.get(0))
+            .expect("read temp_store");
+        let cache_size: i64 = conn
+            .query_row("PRAGMA cache_size", [], |r| r.get(0))
+            .expect("read cache_size");
+        drop(conn);
+
+        assert_eq!(temp_store, 2);
+        assert_eq!(cache_size, -16384);
+        db.optimize();
+    }
 }

@@ -5,7 +5,10 @@ use mchub_models::{MediaKind, UpcomingDrop};
 use serde::Deserialize;
 use tracing::debug;
 
-use crate::{auth::AuthUser, state::AppState};
+use crate::{
+    auth::AuthUser,
+    state::{AppState, CacheLookup},
+};
 
 const CACHE_TTL: Duration = Duration::from_secs(300);
 const MAX_DROPS: usize = 12;
@@ -89,6 +92,12 @@ struct SeerrMediaInfo {
     status: Option<i64>,
 }
 
+enum SourceFetch<T> {
+    Unconfigured,
+    Ok(T),
+    Failed { auth_error: bool },
+}
+
 pub async fn fetch_upcoming_drops(state: &AppState, auth: &AuthUser) -> Vec<UpcomingDrop> {
     let has_arr = (state.config.sonarr_url.is_some() && state.config.sonarr_api_key.is_some())
         || (state.config.radarr_url.is_some() && state.config.radarr_api_key.is_some());
@@ -98,53 +107,88 @@ pub async fn fetch_upcoming_drops(state: &AppState, auth: &AuthUser) -> Vec<Upco
     }
 
     if has_arr {
-        if let Some(cached) = state.upcoming_cache.get_fresh(CACHE_TTL) {
-            return cached;
+        match state.upcoming_cache.get_fresh_state(CACHE_TTL) {
+            CacheLookup::Hit(cached) if !cached.is_empty() => return cached,
+            CacheLookup::Hit(_) | CacheLookup::NegativeHit => {}
+            CacheLookup::Miss => {
+                let _fetch_guard = state.upcoming_cache.lock_fetch().await;
+                match state.upcoming_cache.get_fresh_state(CACHE_TTL) {
+                    CacheLookup::Hit(cached) if !cached.is_empty() => return cached,
+                    CacheLookup::Hit(_) | CacheLookup::NegativeHit => {}
+                    CacheLookup::Miss => {
+                        let (drops, any_configured, any_succeeded) =
+                            fetch_arr_calendar(state).await;
+                        if any_succeeded || !any_configured {
+                            state.upcoming_cache.set(drops.clone());
+                            if !drops.is_empty() {
+                                return drops;
+                            }
+                        } else {
+                            state.upcoming_cache.set_negative();
+                        }
+                    }
+                }
+            }
         }
-        let drops = fetch_arr_calendar(state).await;
-        if !drops.is_empty() {
-            state.upcoming_cache.set(drops.clone());
-            return drops;
-        }
-        // Cache empty vector briefly only if *arr succeeded; otherwise let Seerr fallback run.
     }
 
     if let (Some(seerr_base), Some(cookies)) = (
         state.config.jellyseerr_url.as_deref(),
         auth.seerr_cookies.as_deref(),
     ) {
-        return fetch_seerr_upcoming(state, seerr_base, cookies).await;
+        // Keep user-cookie-scoped Seerr discover results uncached globally so per-user
+        // locale/region preferences cannot bleed across accounts (still cached inside each
+        // user's own `MediaHomeCache` entry on the home view).
+        let _ = has_arr;
+        return fetch_seerr_upcoming(state, seerr_base, cookies).await.0;
     }
 
     Vec::new()
 }
 
-async fn fetch_arr_calendar(state: &AppState) -> Vec<UpcomingDrop> {
+async fn fetch_arr_calendar(state: &AppState) -> (Vec<UpcomingDrop>, bool, bool) {
     let now = Utc::now();
     let start = now.format("%Y-%m-%d").to_string();
     let end = (now + ChronoDuration::days(14))
         .format("%Y-%m-%d")
         .to_string();
 
-    let (sonarr_items, radarr_items) = tokio::join!(
+    let (sonarr_res, radarr_res) = tokio::join!(
         fetch_sonarr_calendar(state, &start, &end),
         fetch_radarr_calendar(state, &start, &end),
     );
 
+    let mut any_configured = false;
+    let mut any_succeeded = false;
     let mut drops = Vec::new();
-    drops.extend(sonarr_items);
-    drops.extend(radarr_items);
+    for res in [sonarr_res, radarr_res] {
+        match res {
+            SourceFetch::Unconfigured => {}
+            SourceFetch::Ok(items) => {
+                any_configured = true;
+                any_succeeded = true;
+                drops.extend(items);
+            }
+            SourceFetch::Failed { .. } => {
+                any_configured = true;
+            }
+        }
+    }
     drops.sort_by(|a, b| a.release_date.cmp(&b.release_date));
     drops.truncate(MAX_DROPS);
-    drops
+    (drops, any_configured, any_succeeded)
 }
 
-async fn fetch_sonarr_calendar(state: &AppState, start: &str, end: &str) -> Vec<UpcomingDrop> {
+async fn fetch_sonarr_calendar(
+    state: &AppState,
+    start: &str,
+    end: &str,
+) -> SourceFetch<Vec<UpcomingDrop>> {
     let (Some(base), Some(api_key)) = (
         state.config.sonarr_url.as_deref(),
         state.config.sonarr_api_key.as_deref(),
     ) else {
-        return Vec::new();
+        return SourceFetch::Unconfigured;
     };
 
     let url = format!("{base}/api/v3/calendar?start={start}&end={end}&includeSeries=true");
@@ -158,11 +202,11 @@ async fn fetch_sonarr_calendar(state: &AppState, start: &str, end: &str) -> Vec<
         Ok(r) if r.status().is_success() => r,
         Ok(r) => {
             debug!(status = %r.status(), "Sonarr calendar request returned non-2xx");
-            return Vec::new();
+            return SourceFetch::Failed { auth_error: false };
         }
         Err(err) => {
             debug!(error = %err.without_url(), "Sonarr calendar request failed");
-            return Vec::new();
+            return SourceFetch::Failed { auth_error: false };
         }
     };
 
@@ -173,51 +217,57 @@ async fn fetch_sonarr_calendar(state: &AppState, start: &str, end: &str) -> Vec<
             Ok(list) => list,
             Err(err) => {
                 debug!(error = %err, "Failed to parse Sonarr calendar JSON");
-                return Vec::new();
+                return SourceFetch::Failed { auth_error: false };
             }
         };
 
-    episodes
-        .into_iter()
-        .filter(|ep| !ep.has_file)
-        .filter_map(|ep| {
-            let release_date = ep.air_date_utc.or(ep.air_date)?;
-            let series_title = ep
-                .series
-                .and_then(|s| s.title)
-                .filter(|t| !t.trim().is_empty())
-                .unwrap_or_else(|| "Upcoming series".to_string());
-            let code = match (ep.season_number, ep.episode_number) {
-                (Some(s), Some(e)) => Some(format!("S{s:02}E{e:02}")),
-                (None, Some(e)) => Some(format!("Ep {e}")),
-                _ => None,
-            };
-            let detail = match (code, ep.title.as_deref().filter(|t| !t.trim().is_empty())) {
-                (Some(c), Some(t)) => Some(format!("{c} · {t}")),
-                (Some(c), None) => Some(c),
-                (None, Some(t)) => Some(t.to_string()),
-                (None, None) => None,
-            };
-            Some(UpcomingDrop {
-                id: format!("sonarr-{}", ep.id),
-                title: series_title,
-                kind: MediaKind::Episode,
-                detail,
-                release_date,
-                source: "Sonarr".to_string(),
-                monitored: ep.monitored,
-                available: false,
+    SourceFetch::Ok(
+        episodes
+            .into_iter()
+            .filter(|ep| !ep.has_file)
+            .filter_map(|ep| {
+                let release_date = ep.air_date_utc.or(ep.air_date)?;
+                let series_title = ep
+                    .series
+                    .and_then(|s| s.title)
+                    .filter(|t| !t.trim().is_empty())
+                    .unwrap_or_else(|| "Upcoming series".to_string());
+                let code = match (ep.season_number, ep.episode_number) {
+                    (Some(s), Some(e)) => Some(format!("S{s:02}E{e:02}")),
+                    (None, Some(e)) => Some(format!("Ep {e}")),
+                    _ => None,
+                };
+                let detail = match (code, ep.title.as_deref().filter(|t| !t.trim().is_empty())) {
+                    (Some(c), Some(t)) => Some(format!("{c} · {t}")),
+                    (Some(c), None) => Some(c),
+                    (None, Some(t)) => Some(t.to_string()),
+                    (None, None) => None,
+                };
+                Some(UpcomingDrop {
+                    id: format!("sonarr-{}", ep.id),
+                    title: series_title,
+                    kind: MediaKind::Episode,
+                    detail,
+                    release_date,
+                    source: "Sonarr".to_string(),
+                    monitored: ep.monitored,
+                    available: false,
+                })
             })
-        })
-        .collect()
+            .collect(),
+    )
 }
 
-async fn fetch_radarr_calendar(state: &AppState, start: &str, end: &str) -> Vec<UpcomingDrop> {
+async fn fetch_radarr_calendar(
+    state: &AppState,
+    start: &str,
+    end: &str,
+) -> SourceFetch<Vec<UpcomingDrop>> {
     let (Some(base), Some(api_key)) = (
         state.config.radarr_url.as_deref(),
         state.config.radarr_api_key.as_deref(),
     ) else {
-        return Vec::new();
+        return SourceFetch::Unconfigured;
     };
 
     let url = format!("{base}/api/v3/calendar?start={start}&end={end}");
@@ -231,11 +281,11 @@ async fn fetch_radarr_calendar(state: &AppState, start: &str, end: &str) -> Vec<
         Ok(r) if r.status().is_success() => r,
         Ok(r) => {
             debug!(status = %r.status(), "Radarr calendar request returned non-2xx");
-            return Vec::new();
+            return SourceFetch::Failed { auth_error: false };
         }
         Err(err) => {
             debug!(error = %err.without_url(), "Radarr calendar request failed");
-            return Vec::new();
+            return SourceFetch::Failed { auth_error: false };
         }
     };
 
@@ -246,38 +296,40 @@ async fn fetch_radarr_calendar(state: &AppState, start: &str, end: &str) -> Vec<
             Ok(list) => list,
             Err(err) => {
                 debug!(error = %err, "Failed to parse Radarr calendar JSON");
-                return Vec::new();
+                return SourceFetch::Failed { auth_error: false };
             }
         };
 
-    movies
-        .into_iter()
-        .filter(|m| !m.has_file)
-        .filter_map(|m| {
-            let release_date = m.digital_release.or(m.physical_release).or(m.in_cinemas)?;
-            let title = m
-                .title
-                .filter(|t| !t.trim().is_empty())
-                .unwrap_or_else(|| "Upcoming movie".to_string());
-            Some(UpcomingDrop {
-                id: format!("radarr-{}", m.id),
-                title,
-                kind: MediaKind::Movie,
-                detail: m.year.map(|y| y.to_string()),
-                release_date,
-                source: "Radarr".to_string(),
-                monitored: m.monitored,
-                available: false,
+    SourceFetch::Ok(
+        movies
+            .into_iter()
+            .filter(|m| !m.has_file)
+            .filter_map(|m| {
+                let release_date = m.digital_release.or(m.physical_release).or(m.in_cinemas)?;
+                let title = m
+                    .title
+                    .filter(|t| !t.trim().is_empty())
+                    .unwrap_or_else(|| "Upcoming movie".to_string());
+                Some(UpcomingDrop {
+                    id: format!("radarr-{}", m.id),
+                    title,
+                    kind: MediaKind::Movie,
+                    detail: m.year.map(|y| y.to_string()),
+                    release_date,
+                    source: "Radarr".to_string(),
+                    monitored: m.monitored,
+                    available: false,
+                })
             })
-        })
-        .collect()
+            .collect(),
+    )
 }
 
 async fn fetch_seerr_upcoming(
     state: &AppState,
     seerr_base: &str,
     cookies: &str,
-) -> Vec<UpcomingDrop> {
+) -> (Vec<UpcomingDrop>, bool, bool) {
     let movies_url = format!("{seerr_base}/api/v1/discover/movies/upcoming?page=1");
     let tv_url = format!("{seerr_base}/api/v1/discover/tv/upcoming?page=1");
 
@@ -288,29 +340,37 @@ async fn fetch_seerr_upcoming(
 
     let today = Utc::now().date_naive();
     let cutoff = today + ChronoDuration::days(30);
+    let mut any_succeeded = false;
+    let mut any_auth_error = false;
     let mut drops = Vec::new();
 
-    for item in movies_res {
-        if let Some(drop_item) = map_seerr_upcoming(item, MediaKind::Movie, today, cutoff) {
-            drops.push(drop_item);
-        }
-    }
-    for item in tv_res {
-        if let Some(drop_item) = map_seerr_upcoming(item, MediaKind::Series, today, cutoff) {
-            drops.push(drop_item);
+    for (res, kind) in [(movies_res, MediaKind::Movie), (tv_res, MediaKind::Series)] {
+        match res {
+            SourceFetch::Unconfigured => {}
+            SourceFetch::Ok(items) => {
+                any_succeeded = true;
+                for item in items {
+                    if let Some(drop_item) = map_seerr_upcoming(item, kind, today, cutoff) {
+                        drops.push(drop_item);
+                    }
+                }
+            }
+            SourceFetch::Failed { auth_error } => {
+                any_auth_error |= auth_error;
+            }
         }
     }
 
     drops.sort_by(|a, b| a.release_date.cmp(&b.release_date));
     drops.truncate(MAX_DROPS);
-    drops
+    (drops, any_succeeded, any_auth_error)
 }
 
 async fn fetch_seerr_discover(
     state: &AppState,
     url: &str,
     cookies: &str,
-) -> Vec<SeerrDiscoverItem> {
+) -> SourceFetch<Vec<SeerrDiscoverItem>> {
     let resp = match state
         .http
         .get(url)
@@ -320,12 +380,17 @@ async fn fetch_seerr_discover(
     {
         Ok(r) if r.status().is_success() => r,
         Ok(r) => {
-            debug!(status = %r.status(), "Seerr discover request returned non-2xx");
-            return Vec::new();
+            let status = r.status();
+            debug!(status = %status, "Seerr discover request returned non-2xx");
+            let auth_error = matches!(
+                status,
+                reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+            );
+            return SourceFetch::Failed { auth_error };
         }
         Err(err) => {
             debug!(error = %err.without_url(), "Seerr discover request failed");
-            return Vec::new();
+            return SourceFetch::Failed { auth_error: false };
         }
     };
     match crate::jellyfin::read_json_bounded::<SeerrDiscoverResponse>(
@@ -335,10 +400,10 @@ async fn fetch_seerr_discover(
     )
     .await
     {
-        Ok(r) => r.results,
+        Ok(r) => SourceFetch::Ok(r.results),
         Err(err) => {
             debug!(error = %err, "Failed to parse Seerr discover JSON");
-            Vec::new()
+            SourceFetch::Failed { auth_error: false }
         }
     }
 }

@@ -358,31 +358,79 @@ impl SessionLastSeenThrottle {
     }
 }
 
-type UpcomingEntry = (Instant, Vec<mchub_models::UpcomingDrop>);
+#[derive(Clone, Debug)]
+pub enum CacheLookup<T> {
+    Hit(T),
+    NegativeHit,
+    Miss,
+}
 
-#[derive(Clone, Default)]
+#[derive(Clone, Debug)]
+struct CachedUpcoming {
+    fetched_at: Instant,
+    items: Option<Vec<mchub_models::UpcomingDrop>>,
+}
+
+#[derive(Clone)]
 pub struct UpcomingCache {
-    inner: Arc<Mutex<Option<UpcomingEntry>>>,
+    inner: Arc<Mutex<Option<CachedUpcoming>>>,
+    in_flight: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Default for UpcomingCache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl UpcomingCache {
+    pub const NEGATIVE_TTL: Duration = Duration::from_secs(5);
+
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            inner: Arc::new(Mutex::new(None)),
+            in_flight: Arc::new(tokio::sync::Mutex::new(())),
+        }
+    }
+
+    pub async fn lock_fetch(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        Arc::clone(&self.in_flight).lock_owned().await
+    }
+
+    pub fn get_fresh_state(&self, ttl: Duration) -> CacheLookup<Vec<mchub_models::UpcomingDrop>> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = guard.as_ref() else {
+            return CacheLookup::Miss;
+        };
+        let elapsed = entry.fetched_at.elapsed();
+        match &entry.items {
+            Some(items) if elapsed < ttl => CacheLookup::Hit(items.clone()),
+            None if elapsed < Self::NEGATIVE_TTL => CacheLookup::NegativeHit,
+            _ => CacheLookup::Miss,
+        }
     }
 
     pub fn get_fresh(&self, ttl: Duration) -> Option<Vec<mchub_models::UpcomingDrop>> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let (fetched_at, items) = guard.as_ref()?;
-        if fetched_at.elapsed() < ttl {
-            Some(items.clone())
-        } else {
-            None
+        match self.get_fresh_state(ttl) {
+            CacheLookup::Hit(items) => Some(items),
+            CacheLookup::NegativeHit | CacheLookup::Miss => None,
         }
     }
 
     pub fn set(&self, items: Vec<mchub_models::UpcomingDrop>) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = Some((Instant::now(), items));
+        *guard = Some(CachedUpcoming {
+            fetched_at: Instant::now(),
+            items: Some(items),
+        });
+    }
+
+    pub fn set_negative(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(CachedUpcoming {
+            fetched_at: Instant::now(),
+            items: None,
+        });
     }
 }
 
@@ -454,36 +502,87 @@ impl PlaybackSnapshotCache {
 #[derive(Clone, Debug)]
 struct CachedMediaHomeEntry {
     fetched_at: Instant,
-    response: mchub_models::MediaHomeResponse,
+    response: Option<mchub_models::MediaHomeResponse>,
 }
 
-#[derive(Clone, Default)]
+impl CachedMediaHomeEntry {
+    fn is_fresh_at(&self, now: Instant) -> bool {
+        let ttl = if self.response.is_some() {
+            MediaHomeCache::TTL
+        } else {
+            MediaHomeCache::NEGATIVE_TTL
+        };
+        now.duration_since(self.fetched_at) < ttl
+    }
+}
+
+#[derive(Clone)]
 pub struct MediaHomeCache {
     entries: Arc<Mutex<HashMap<String, CachedMediaHomeEntry>>>,
+    generation: Arc<std::sync::atomic::AtomicU64>,
+    in_flight: KeyedAsyncLocks,
+    linked_caches: Vec<SingleflightValueCache>,
+}
+
+impl Default for MediaHomeCache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl MediaHomeCache {
     pub const TTL: Duration = Duration::from_secs(20);
+    pub const NEGATIVE_TTL: Duration = Duration::from_secs(5);
     const MAX_ENTRIES: usize = 256;
 
     pub fn new() -> Self {
-        Self::default()
+        Self::with_linked_caches(Vec::new())
     }
 
-    pub fn get_fresh(&self, user_id: &str) -> Option<mchub_models::MediaHomeResponse> {
-        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = guard.get(user_id)?;
-        if entry.fetched_at.elapsed() < Self::TTL {
-            Some(entry.response.clone())
-        } else {
-            None
+    pub(crate) fn with_linked_caches(linked_caches: Vec<SingleflightValueCache>) -> Self {
+        Self {
+            entries: Arc::new(Mutex::new(HashMap::new())),
+            generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            in_flight: KeyedAsyncLocks::new(),
+            linked_caches,
         }
     }
 
-    pub fn set(&self, user_id: &str, response: mchub_models::MediaHomeResponse) {
+    pub fn generation(&self) -> u64 {
+        let _guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        self.generation.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub async fn lock_user_fetch(&self, user_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        self.in_flight.lock_owned(user_id).await
+    }
+
+    pub fn get_fresh_state(&self, user_id: &str) -> CacheLookup<mchub_models::MediaHomeResponse> {
+        let now = Instant::now();
+        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = guard.get(user_id) else {
+            return CacheLookup::Miss;
+        };
+        if !entry.is_fresh_at(now) {
+            return CacheLookup::Miss;
+        }
+        match &entry.response {
+            Some(response) => CacheLookup::Hit(response.clone()),
+            None => CacheLookup::NegativeHit,
+        }
+    }
+
+    pub fn get_fresh(&self, user_id: &str) -> Option<mchub_models::MediaHomeResponse> {
+        match self.get_fresh_state(user_id) {
+            CacheLookup::Hit(response) => Some(response),
+            CacheLookup::NegativeHit | CacheLookup::Miss => None,
+        }
+    }
+
+    fn insert_entry(&self, user_id: &str, response: Option<mchub_models::MediaHomeResponse>) {
         let now = Instant::now();
         let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        guard.retain(|_, entry| now.duration_since(entry.fetched_at) < Self::TTL);
+        guard.retain(|_, entry| entry.is_fresh_at(now));
         if guard.len() >= Self::MAX_ENTRIES && !guard.contains_key(user_id) {
             if let Some(oldest_key) = guard
                 .iter()
@@ -502,14 +601,162 @@ impl MediaHomeCache {
         );
     }
 
-    pub fn invalidate_all(&self) {
+    pub fn set_if_generation(
+        &self,
+        user_id: &str,
+        expected_gen: u64,
+        response: mchub_models::MediaHomeResponse,
+    ) {
+        let now = Instant::now();
         let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        guard.clear();
+        if self.generation.load(std::sync::atomic::Ordering::Acquire) != expected_gen {
+            return;
+        }
+        guard.retain(|_, entry| entry.is_fresh_at(now));
+        if guard.len() >= Self::MAX_ENTRIES && !guard.contains_key(user_id) {
+            if let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, entry)| entry.fetched_at)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            }
+        }
+        guard.insert(
+            user_id.to_string(),
+            CachedMediaHomeEntry {
+                fetched_at: now,
+                response: Some(response),
+            },
+        );
+    }
+
+    pub fn set_negative_if_generation(&self, user_id: &str, expected_gen: u64) {
+        let now = Instant::now();
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if self.generation.load(std::sync::atomic::Ordering::Acquire) != expected_gen {
+            return;
+        }
+        guard.retain(|_, entry| entry.is_fresh_at(now));
+        if guard.len() >= Self::MAX_ENTRIES && !guard.contains_key(user_id) {
+            if let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, entry)| entry.fetched_at)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            }
+        }
+        guard.insert(
+            user_id.to_string(),
+            CachedMediaHomeEntry {
+                fetched_at: now,
+                response: None,
+            },
+        );
+    }
+
+    pub fn set(&self, user_id: &str, response: mchub_models::MediaHomeResponse) {
+        self.insert_entry(user_id, Some(response));
+    }
+
+    pub fn set_negative(&self, user_id: &str) {
+        self.insert_entry(user_id, None);
+    }
+
+    pub fn invalidate_all(&self) {
+        {
+            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            self.generation
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+            guard.clear();
+        }
+        for cache in &self.linked_caches {
+            cache.clear();
+        }
     }
 
     pub fn invalidate_user(&self, user_id: &str) {
         let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
         guard.remove(user_id);
+    }
+}
+
+type SingleflightValueEntry = (Instant, Duration, Option<serde_json::Value>);
+
+#[derive(Clone)]
+pub struct SingleflightValueCache {
+    inner: Arc<Mutex<(u64, Option<SingleflightValueEntry>)>>,
+    in_flight: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Default for SingleflightValueCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SingleflightValueCache {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new((0, None))),
+            in_flight: Arc::new(tokio::sync::Mutex::new(())),
+        }
+    }
+
+    pub async fn lock_fetch(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        Arc::clone(&self.in_flight).lock_owned().await
+    }
+
+    pub fn generation(&self) -> u64 {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.0
+    }
+
+    pub fn get_fresh(&self) -> CacheLookup<serde_json::Value> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((fetched_at, ttl, value)) = guard.1.as_ref() else {
+            return CacheLookup::Miss;
+        };
+        if fetched_at.elapsed() >= *ttl {
+            return CacheLookup::Miss;
+        }
+        match value {
+            Some(v) => CacheLookup::Hit(v.clone()),
+            None => CacheLookup::NegativeHit,
+        }
+    }
+
+    pub fn set(&self, value: serde_json::Value, ttl: Duration) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.1 = Some((Instant::now(), ttl, Some(value)));
+    }
+
+    pub fn set_if_generation(&self, expected_gen: u64, value: serde_json::Value, ttl: Duration) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.0 == expected_gen {
+            guard.1 = Some((Instant::now(), ttl, Some(value)));
+        }
+    }
+
+    pub fn set_negative(&self, ttl: Duration) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.1 = Some((Instant::now(), ttl, None));
+    }
+
+    pub fn set_negative_if_generation(&self, expected_gen: u64, ttl: Duration) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.0 == expected_gen {
+            guard.1 = Some((Instant::now(), ttl, None));
+        }
+    }
+
+    pub fn clear(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.0 = guard.0.wrapping_add(1);
+        guard.1 = None;
     }
 }
 
@@ -586,6 +833,7 @@ pub struct AppState {
     pub session_validation_cache: SessionValidationCache,
     pub session_last_seen_throttle: SessionLastSeenThrottle,
     pub media_home_cache: MediaHomeCache,
+    pub jf_public_info_cache: SingleflightValueCache,
     pub just_added_batcher: Arc<crate::ingest::JustAddedBatcher>,
     pub outbox_worker_lock: Arc<tokio::sync::Mutex<()>>,
     pub outbox_notify: Arc<tokio::sync::Notify>,
@@ -650,6 +898,9 @@ impl AppState {
         let just_added_batcher = crate::ingest::JustAddedBatcher::new(
             std::time::Duration::from_secs(config.ingest_debounce_secs),
         );
+        let jf_public_info_cache = SingleflightValueCache::new();
+        let media_home_cache =
+            MediaHomeCache::with_linked_caches(vec![jf_public_info_cache.clone()]);
 
         Ok(Arc::new(Self {
             config,
@@ -702,7 +953,8 @@ impl AppState {
             upcoming_cache: UpcomingCache::new(),
             session_validation_cache: SessionValidationCache::new(),
             session_last_seen_throttle: SessionLastSeenThrottle::new(),
-            media_home_cache: MediaHomeCache::new(),
+            media_home_cache,
+            jf_public_info_cache,
             just_added_batcher,
             outbox_worker_lock: Arc::new(tokio::sync::Mutex::new(())),
             outbox_notify: Arc::new(tokio::sync::Notify::new()),
@@ -858,5 +1110,123 @@ mod tests {
         );
         let entries = locks.entries.lock().unwrap();
         assert!(entries.get("user-1").unwrap().upgrade().is_none());
+    }
+
+    #[test]
+    fn singleflight_value_cache_hit_negative_expiry_and_clear() {
+        let cache = SingleflightValueCache::new();
+        assert!(matches!(cache.get_fresh(), CacheLookup::Miss));
+
+        cache.set(
+            serde_json::json!({ "name": "MockFin" }),
+            Duration::from_secs(30),
+        );
+        match cache.get_fresh() {
+            CacheLookup::Hit(value) => assert_eq!(value["name"], "MockFin"),
+            other => panic!("expected positive cache hit, got {other:?}"),
+        }
+
+        cache.clear();
+        assert!(matches!(cache.get_fresh(), CacheLookup::Miss));
+
+        cache.set_negative(Duration::from_secs(30));
+        assert!(matches!(cache.get_fresh(), CacheLookup::NegativeHit));
+
+        cache.clear();
+        assert!(matches!(cache.get_fresh(), CacheLookup::Miss));
+
+        cache.set(serde_json::json!(42), Duration::from_millis(5));
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(matches!(cache.get_fresh(), CacheLookup::Miss));
+
+        cache.set_negative(Duration::from_millis(5));
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(matches!(cache.get_fresh(), CacheLookup::Miss));
+    }
+
+    #[test]
+    fn upcoming_cache_records_negative_and_positive_entries() {
+        let cache = UpcomingCache::new();
+        let ttl = Duration::from_secs(60);
+        assert!(matches!(cache.get_fresh_state(ttl), CacheLookup::Miss));
+        assert!(cache.get_fresh(ttl).is_none());
+
+        cache.set_negative();
+        assert!(matches!(
+            cache.get_fresh_state(ttl),
+            CacheLookup::NegativeHit
+        ));
+        assert!(cache.get_fresh(ttl).is_none());
+
+        cache.set(vec![mchub_models::UpcomingDrop {
+            id: "sonarr-1".to_string(),
+            title: "Severance".to_string(),
+            kind: mchub_models::MediaKind::Episode,
+            detail: None,
+            release_date: "2026-12-12T00:00:00Z".to_string(),
+            source: "Sonarr".to_string(),
+            monitored: true,
+            available: false,
+        }]);
+        match cache.get_fresh_state(ttl) {
+            CacheLookup::Hit(items) => {
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].title, "Severance");
+            }
+            other => panic!("expected upcoming cache hit, got {other:?}"),
+        }
+        assert!(matches!(
+            cache.get_fresh_state(Duration::ZERO),
+            CacheLookup::Miss
+        ));
+    }
+
+    #[test]
+    fn media_home_cache_invalidate_user_clears_negative_entry() {
+        let linked = SingleflightValueCache::new();
+        linked.set(serde_json::json!({ "ok": true }), Duration::from_secs(60));
+        let cache = MediaHomeCache::with_linked_caches(vec![linked.clone()]);
+
+        cache.set_negative("user-a");
+        cache.set_negative("user-b");
+        assert!(matches!(
+            cache.get_fresh_state("user-a"),
+            CacheLookup::NegativeHit
+        ));
+        assert!(cache.get_fresh("user-a").is_none());
+
+        cache.invalidate_user("user-a");
+        assert!(matches!(cache.get_fresh_state("user-a"), CacheLookup::Miss));
+        assert!(matches!(
+            cache.get_fresh_state("user-b"),
+            CacheLookup::NegativeHit
+        ));
+        assert!(matches!(linked.get_fresh(), CacheLookup::Hit(_)));
+
+        cache.set(
+            "user-a",
+            mchub_models::MediaHomeResponse {
+                jellyfin_online: true,
+                jellyfin_server_name: Some("Mock".to_string()),
+                jellyfin_version: Some("10.10.7".to_string()),
+                jellyfin_error: None,
+                counts: mchub_models::HubCounts::default(),
+                library: mchub_models::LibrarySummary::default(),
+                continue_watching: Vec::new(),
+                recent_movies: Vec::new(),
+                recent_shows: Vec::new(),
+                live_channels: Vec::new(),
+                upcoming_drops: Vec::new(),
+            },
+        );
+        assert!(matches!(
+            cache.get_fresh_state("user-a"),
+            CacheLookup::Hit(_)
+        ));
+
+        cache.invalidate_all();
+        assert!(matches!(cache.get_fresh_state("user-a"), CacheLookup::Miss));
+        assert!(matches!(cache.get_fresh_state("user-b"), CacheLookup::Miss));
+        assert!(matches!(linked.get_fresh(), CacheLookup::Miss));
     }
 }

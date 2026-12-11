@@ -63,14 +63,16 @@ async fn run_server() -> anyhow::Result<()> {
                 _ = prune_interval.tick() => {
                     let db = pruner_state.db.clone();
                     let res = tokio::task::spawn_blocking(move || {
-                        (
+                        let out = (
                             db.prune_expired_sessions(),
                             db.prune_expired_mutes(),
                             db.prune_expired_bans(),
                             db.prune_delivered_alert_outbox(
                                 mchub_server::webhooks::OUTBOX_DELIVERED_RETENTION_DAYS,
                             ),
-                        )
+                        );
+                        db.optimize();
+                        out
                     })
                     .await;
                     if let Ok((sess_res, mute_res, ban_res, outbox_res)) = res {

@@ -5,6 +5,7 @@ pub mod admin_pulse;
 pub mod admin_updates;
 pub mod api;
 pub mod components;
+pub mod dialog;
 pub mod icons;
 pub mod modals;
 pub mod pages;
@@ -497,6 +498,7 @@ pub struct AppContext {
     pub server_updated_version: RwSignal<Option<String>>,
     pub server_update_dismissed: RwSignal<bool>,
     boot_build_id: RwSignal<Option<String>>,
+    chrome_hydrated_for: RwSignal<Option<String>>,
     pub announcements: RwSignal<Vec<Announcement>>,
     pub notifications: RwSignal<Vec<NotificationItem>>,
     pub notification_prefs: RwSignal<NotificationPrefs>,
@@ -567,6 +569,7 @@ impl AppContext {
 
     pub fn clear_session_state(&self) {
         let _ = self.session.try_set(None);
+        let _ = self.chrome_hydrated_for.try_set(None);
         let _ = self.auth_loading.try_set(false);
         let _ = self.ws_connected.try_set(false);
         let _ = self.online_users.try_set(Vec::new());
@@ -1136,6 +1139,23 @@ impl AppContext {
     }
 
     fn hydrate_hub_chrome_inner(&self, is_initial_boot: bool) {
+        if is_initial_boot {
+            let Some(current_uid) = self
+                .session
+                .try_with_untracked(|s| s.as_ref().map(|x| x.user.id.clone()))
+                .flatten()
+            else {
+                return;
+            };
+            let already_hydrated = self
+                .chrome_hydrated_for
+                .try_with_untracked(|id| id.as_deref() == Some(current_uid.as_str()))
+                .unwrap_or(false);
+            if already_hydrated {
+                return;
+            }
+            let _ = self.chrome_hydrated_for.try_set(Some(current_uid));
+        }
         let ctx = *self;
         spawn_local(async move {
             let (ann_res, notif_res, chan_res, iss_res, sync_res) = futures::future::join5(
@@ -1356,6 +1376,7 @@ pub fn App() -> impl IntoView {
         server_updated_version: RwSignal::new(None),
         server_update_dismissed: RwSignal::new(false),
         boot_build_id: RwSignal::new(None),
+        chrome_hydrated_for: RwSignal::new(None),
         announcements: RwSignal::new(Vec::new()),
         notifications: RwSignal::new(Vec::new()),
         notification_prefs: RwSignal::new(NotificationPrefs::default()),

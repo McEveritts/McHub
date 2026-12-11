@@ -777,10 +777,9 @@ fn AuthenticatedShell() -> impl IntoView {
 
     // Track dual-segment foldables (`data-fold="dual"`) and refresh device profile on resize.
     update_fold_dom_and_profile(ctx);
-    let resize_handle = window_event_listener(leptos::ev::resize, move |_| {
+    crate::dialog::use_debounced_resize(100, move || {
         update_fold_dom_and_profile(ctx);
     });
-    on_cleanup(move || resize_handle.remove());
 
     // Keep all three header popovers mutually exclusive even under keyboard activation (V-NEON-30).
     Effect::new(move |_| {

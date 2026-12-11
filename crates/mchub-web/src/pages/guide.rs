@@ -231,13 +231,12 @@ pub fn GuidePage() -> impl IntoView {
     };
 
     let narrow_phone = RwSignal::new(is_narrow_phone());
-    let resize_handle = window_event_listener(leptos::ev::resize, move |_| {
+    crate::dialog::use_debounced_resize(100, move || {
         let next = is_narrow_phone();
         if narrow_phone.try_get_untracked() != Some(next) {
             let _ = narrow_phone.try_set(next);
         }
     });
-    on_cleanup(move || resize_handle.remove());
 
     let render_step = move |step: GuideStep, is_web: bool| {
         match step {

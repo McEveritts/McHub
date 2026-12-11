@@ -137,13 +137,13 @@ impl WsEventThrottle {
 struct UserConnEntry {
     session_hash: String,
     is_admin: bool,
-    tx: broadcast::Sender<WsServerEvent>,
+    tx: broadcast::Sender<Arc<str>>,
     close_tx: watch::Sender<bool>,
 }
 
 #[derive(Clone)]
 pub struct ChatHub {
-    tx: broadcast::Sender<WsServerEvent>,
+    tx: broadcast::Sender<Arc<str>>,
     user_conns: Arc<Mutex<HashMap<String, HashMap<u64, UserConnEntry>>>>,
     conn_slots: Arc<Mutex<ConnectionSlots>>,
     presence: Arc<Mutex<HashMap<String, (usize, UserSummary)>>>,
@@ -359,24 +359,33 @@ impl ChatHub {
     }
 
     pub fn broadcast(&self, event: WsServerEvent) {
-        let _ = self.tx.send(event);
+        let Some(frame) = serialize_ws_event(&event) else {
+            return;
+        };
+        let _ = self.tx.send(frame);
     }
 
     pub fn send_to_user(&self, user_id: &str, event: WsServerEvent) {
-        let senders: Vec<broadcast::Sender<WsServerEvent>> = {
+        let senders: Vec<broadcast::Sender<Arc<str>>> = {
             let guard = self.user_conns.lock().unwrap_or_else(|e| e.into_inner());
             guard
                 .get(user_id)
                 .map(|conns| conns.values().map(|entry| entry.tx.clone()).collect())
                 .unwrap_or_default()
         };
+        if senders.is_empty() {
+            return;
+        }
+        let Some(frame) = serialize_ws_event(&event) else {
+            return;
+        };
         for tx in senders {
-            let _ = tx.send(event.clone());
+            let _ = tx.send(Arc::clone(&frame));
         }
     }
 
     pub fn send_to_session(&self, user_id: &str, session_hash: &str, event: WsServerEvent) {
-        let senders: Vec<broadcast::Sender<WsServerEvent>> = {
+        let senders: Vec<broadcast::Sender<Arc<str>>> = {
             let guard = self.user_conns.lock().unwrap_or_else(|e| e.into_inner());
             guard
                 .get(user_id)
@@ -389,8 +398,14 @@ impl ChatHub {
                 })
                 .unwrap_or_default()
         };
+        if senders.is_empty() {
+            return;
+        }
+        let Some(frame) = serialize_ws_event(&event) else {
+            return;
+        };
         for tx in senders {
-            let _ = tx.send(event.clone());
+            let _ = tx.send(Arc::clone(&frame));
         }
     }
 
@@ -449,7 +464,7 @@ impl ChatHub {
 
     /// Sends a real-time event exclusively to currently connected administrator sockets.
     pub fn send_to_admins(&self, event: WsServerEvent) {
-        let senders: Vec<broadcast::Sender<WsServerEvent>> = {
+        let senders: Vec<broadcast::Sender<Arc<str>>> = {
             let guard = self.user_conns.lock().unwrap_or_else(|e| e.into_inner());
             guard
                 .values()
@@ -458,8 +473,14 @@ impl ChatHub {
                 .map(|entry| entry.tx.clone())
                 .collect()
         };
+        if senders.is_empty() {
+            return;
+        }
+        let Some(frame) = serialize_ws_event(&event) else {
+            return;
+        };
         for tx in senders {
-            let _ = tx.send(event.clone());
+            let _ = tx.send(Arc::clone(&frame));
         }
     }
 
@@ -488,7 +509,7 @@ impl ChatHub {
         is_admin: bool,
     ) -> (
         UserConnGuard,
-        broadcast::Receiver<WsServerEvent>,
+        broadcast::Receiver<Arc<str>>,
         watch::Receiver<bool>,
     ) {
         let (tx, rx) = broadcast::channel(USER_CHANNEL_CAPACITY);
@@ -547,6 +568,16 @@ impl ChatHub {
             },
             snapshot,
         )
+    }
+}
+
+fn serialize_ws_event(event: &WsServerEvent) -> Option<Arc<str>> {
+    match serde_json::to_string(event) {
+        Ok(json) => Some(Arc::<str>::from(json)),
+        Err(err) => {
+            warn!(error = %err, "Failed to serialize WebSocket server event");
+            None
+        }
     }
 }
 
@@ -1998,8 +2029,15 @@ async fn handle_ws(state: Arc<AppState>, mut auth: AuthUser, mut socket: WebSock
             }
             ev = rx.recv() => {
                 match ev {
-                    Ok(event) => {
-                        if send_ws_event(&mut socket, &event).await.is_err() {
+                    Ok(frame) => {
+                        if send_ws_message(
+                            &mut socket,
+                            Message::Text(frame.as_ref().into()),
+                            WS_SEND_TIMEOUT,
+                        )
+                        .await
+                        .is_err()
+                        {
                             break;
                         }
                     }
@@ -2017,8 +2055,15 @@ async fn handle_ws(state: Arc<AppState>, mut auth: AuthUser, mut socket: WebSock
             }
             user_ev = user_rx.recv() => {
                 match user_ev {
-                    Ok(event) => {
-                        if send_ws_event(&mut socket, &event).await.is_err() {
+                    Ok(frame) => {
+                        if send_ws_message(
+                            &mut socket,
+                            Message::Text(frame.as_ref().into()),
+                            WS_SEND_TIMEOUT,
+                        )
+                        .await
+                        .is_err()
+                        {
                             break;
                         }
                     }
@@ -2232,5 +2277,27 @@ mod tests {
 
         let mut zero_throttle = WsEventThrottle::new(0, window);
         assert!(!zero_throttle.allow(start));
+    }
+
+    #[test]
+    fn broadcast_emits_preserialized_json_frame_to_subscribers() {
+        let hub = ChatHub::new();
+        let mut rx_a = hub.tx.subscribe();
+        let mut rx_b = hub.tx.subscribe();
+
+        let event = WsServerEvent::MessageDeleted {
+            id: "msg-42".to_string(),
+            channel_slug: "general".to_string(),
+            parent_id: None,
+        };
+        let expected = serde_json::to_string(&event).expect("serialize ws event");
+
+        hub.broadcast(event);
+
+        let frame_a = rx_a.try_recv().expect("subscriber A should receive frame");
+        let frame_b = rx_b.try_recv().expect("subscriber B should receive frame");
+        assert_eq!(frame_a.as_ref(), expected);
+        assert_eq!(frame_b.as_ref(), expected);
+        assert!(Arc::ptr_eq(&frame_a, &frame_b));
     }
 }

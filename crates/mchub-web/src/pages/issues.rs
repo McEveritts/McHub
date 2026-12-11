@@ -247,23 +247,6 @@ fn refocus_later(prev_id: String) {
     });
 }
 
-/// Keep Tab / Shift+Tab inside a drawer whose first and last stops are known.
-fn trap_tab(ev: &web_sys::KeyboardEvent, drawer_id: &str, first: &str, last: &str) {
-    if ev.key() != "Tab" {
-        return;
-    }
-    let current = active_id();
-    if ev.shift_key() {
-        if current == first || current == drawer_id {
-            ev.prevent_default();
-            focus_by_id(last);
-        }
-    } else if current == last {
-        ev.prevent_default();
-        focus_by_id(first);
-    }
-}
-
 #[component]
 pub fn IssuesPage() -> impl IntoView {
     let ctx = crate::app();
@@ -331,13 +314,12 @@ pub fn IssuesPage() -> impl IntoView {
     let pending_focus_issue_id = RwSignal::new(None::<String>);
     let pending_detail_focus = RwSignal::new(None::<&'static str>);
     let docked_two_pane = RwSignal::new(is_docked_two_pane());
-    let resize_handle = window_event_listener(leptos::ev::resize, move |_| {
+    crate::dialog::use_debounced_resize(100, move || {
         let next = is_docked_two_pane();
         if docked_two_pane.try_get_untracked() != Some(next) {
             let _ = docked_two_pane.try_set(next);
         }
     });
-    on_cleanup(move || resize_handle.remove());
 
     let playback_suggestion = RwSignal::new(None::<PlaybackSuggestion>);
     let playback_dismissed = RwSignal::new(false);
@@ -1517,32 +1499,14 @@ pub fn IssuesPage() -> impl IntoView {
     on_cleanup(move || outside_handle.remove());
 
     let trap_report = move |ev: leptos::ev::KeyboardEvent| {
-        let last = if confirm_discard_report.get_untracked() {
-            REPORT_DISCARD_CONFIRM_ID
-        } else if form_submitting.get_untracked() {
-            REPORT_CANCEL_ID
-        } else {
-            REPORT_SUBMIT_ID
-        };
-        trap_tab(&ev, REPORT_DRAWER_ID, REPORT_CLOSE_ID, last);
+        crate::dialog::trap_tab_in_id(&ev, REPORT_DRAWER_ID);
     };
 
     let trap_detail = move |ev: leptos::ev::KeyboardEvent| {
         if is_docked_two_pane() {
             return;
         }
-        let has_body =
-            detail_error.get_untracked().is_none() && detail_data.with_untracked(Option::is_some);
-        let last = if !has_body {
-            DETAIL_CLOSE_ID
-        } else if comment_submitting.get_untracked()
-            || comment_body.with_untracked(|b| b.trim().is_empty())
-        {
-            COMMENT_INPUT_ID
-        } else {
-            COMMENT_SUBMIT_ID
-        };
-        trap_tab(&ev, DETAIL_DRAWER_ID, DETAIL_CLOSE_ID, last);
+        crate::dialog::trap_tab_in_id(&ev, DETAIL_DRAWER_ID);
     };
 
     let backdrop_mousedown = move |ev: leptos::ev::MouseEvent| {
