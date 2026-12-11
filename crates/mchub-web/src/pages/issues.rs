@@ -973,15 +973,66 @@ pub fn IssuesPage() -> impl IntoView {
             }
         }
         let q = filter_q_debounced.get_untracked();
-        let qt = q.trim().to_ascii_lowercase();
-        if !qt.is_empty() {
-            let hit = issue.summary.to_ascii_lowercase().contains(&qt)
-                || issue.media_title.to_ascii_lowercase().contains(&qt)
-                || issue.description.to_ascii_lowercase().contains(&qt)
-                || issue
-                    .symptom
-                    .as_deref()
-                    .is_some_and(|s| s.to_ascii_lowercase().contains(&qt));
+        let q = q.trim();
+        if !q.is_empty() {
+            // Mirror the server search contract (`build_fts5_match_query` + FTS5 unicode61):
+            // AND of word-prefix tokens across every indexed column, 1-char tokens dropped when
+            // longer ones exist, and a case-insensitive substring fallback for CJK or
+            // punctuation/emoji-only queries (where the server falls back to `LIKE`).
+            let fields: [Option<&str>; 6] = [
+                Some(issue.summary.as_str()),
+                Some(issue.media_title.as_str()),
+                issue.media_detail.as_deref(),
+                issue.symptom.as_deref(),
+                Some(issue.description.as_str()),
+                issue.platform_details.as_deref(),
+            ];
+            let is_cjk = |c: char| {
+                matches!(
+                    c as u32,
+                    0x3040..=0x30FF
+                        | 0x3400..=0x4DBF
+                        | 0x4E00..=0x9FFF
+                        | 0xAC00..=0xD7AF
+                        | 0xF900..=0xFAFF
+                        | 0x20000..=0x2EBEF
+                )
+            };
+            let raw_tokens: Vec<String> = q
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|t| !t.is_empty())
+                .map(str::to_lowercase)
+                .collect();
+            let hit = if q.chars().any(is_cjk) || raw_tokens.is_empty() {
+                let needle = q.to_lowercase();
+                fields
+                    .iter()
+                    .flatten()
+                    .any(|f| f.to_lowercase().contains(&needle))
+            } else {
+                let has_multi_char = raw_tokens.iter().any(|t| t.chars().count() >= 2);
+                let words: Vec<String> = fields
+                    .iter()
+                    .flatten()
+                    .flat_map(|f| {
+                        f.split(|c: char| !c.is_alphanumeric())
+                            .filter(|w| !w.is_empty())
+                            .map(str::to_lowercase)
+                            .collect::<Vec<_>>()
+                    })
+                    .collect();
+                raw_tokens
+                    .iter()
+                    .filter(|t| !has_multi_char || t.chars().count() >= 2)
+                    .take(12)
+                    .all(|token| {
+                        if token.chars().count() >= 2 {
+                            words.iter().any(|w| w.starts_with(token.as_str()))
+                        } else {
+                            words.iter().any(|w| w == token)
+                        }
+                    })
+            };
             if !hit {
                 return false;
             }

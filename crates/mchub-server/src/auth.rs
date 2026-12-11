@@ -785,10 +785,16 @@ async fn revoke_other_sessions_handler(
     let db = state.db.clone();
     let user_id = auth.session.user.id.clone();
     let keep_hash = auth.session.token_hash.clone();
-    let removed =
-        tokio::task::spawn_blocking(move || db.delete_other_user_sessions(&user_id, &keep_hash))
-            .await
-            .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
+    let removed = tokio::task::spawn_blocking(move || -> ApiResult<_> {
+        let removed = db.delete_other_user_sessions(&user_id, &keep_hash)?;
+        // Web Push subscriptions are not bound to sessions, so a revoked device would keep
+        // receiving notification titles/bodies. Drop every subscription for this account; the
+        // current browser re-binds on its next push re-sync (Account page load).
+        db.delete_all_web_push_subscriptions_for_user(&user_id)?;
+        Ok(removed)
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
 
     let revoked_count = removed.len();
     for row in &removed {

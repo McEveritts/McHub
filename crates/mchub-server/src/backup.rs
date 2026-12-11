@@ -434,48 +434,67 @@ pub async fn upload_backup_to_s3(
 ) -> Result<String, String> {
     let config = state.config.clone();
     let requested_name = filename.to_string();
-    let (resolved_filename, bytes, payload_sha256) = tokio::task::spawn_blocking(move || {
-        let (path, info) =
-            resolve_backup_for_download(&config, &requested_name).map_err(|e| e.to_string())?;
-        let meta = fs::metadata(&path)
-            .map_err(|e| format!("Failed to inspect backup file metadata: {e}"))?;
-        if !meta.is_file() {
-            return Err("Backup target is not a regular file".to_string());
-        }
-        if meta.len() > MAX_S3_BACKUP_UPLOAD_BYTES {
-            return Err(format!(
-                "Backup exceeds maximum S3 upload size of {MAX_S3_BACKUP_UPLOAD_BYTES} bytes"
-            ));
-        }
-        let file = fs::File::open(&path).map_err(|e| format!("Failed to open backup file: {e}"))?;
-        let capacity = usize::try_from(meta.len()).unwrap_or(0);
-        let mut buf = Vec::with_capacity(capacity);
-        file.take(MAX_S3_BACKUP_UPLOAD_BYTES + 1)
-            .read_to_end(&mut buf)
-            .map_err(|e| format!("Failed to read backup file: {e}"))?;
-        if (buf.len() as u64) > MAX_S3_BACKUP_UPLOAD_BYTES {
-            return Err(format!(
-                "Backup exceeds maximum S3 upload size of {MAX_S3_BACKUP_UPLOAD_BYTES} bytes"
-            ));
-        }
-        let payload_sha256 = hex::encode(Sha256::digest(&buf));
-        Ok::<_, String>((info.filename, buf, payload_sha256))
-    })
-    .await
-    .map_err(|e| format!("Backup read task failed: {e}"))??;
+    let (resolved_filename, std_file, content_len, payload_sha256) =
+        tokio::task::spawn_blocking(move || {
+            use std::io::Seek as _;
+
+            let (path, info) =
+                resolve_backup_for_download(&config, &requested_name).map_err(|e| e.to_string())?;
+            let mut file =
+                fs::File::open(&path).map_err(|e| format!("Failed to open backup file: {e}"))?;
+            let meta = file
+                .metadata()
+                .map_err(|e| format!("Failed to inspect backup file metadata: {e}"))?;
+            if !meta.is_file() {
+                return Err("Backup target is not a regular file".to_string());
+            }
+            if meta.len() > MAX_S3_BACKUP_UPLOAD_BYTES {
+                return Err(format!(
+                    "Backup exceeds maximum S3 upload size of {MAX_S3_BACKUP_UPLOAD_BYTES} bytes"
+                ));
+            }
+            let mut hasher = Sha256::new();
+            let mut chunk = vec![0u8; 64 * 1024];
+            let mut total_bytes: u64 = 0;
+            loop {
+                let n = match file.read(&mut chunk) {
+                    Ok(n) => n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(format!("Failed to read backup file: {e}")),
+                };
+                if n == 0 {
+                    break;
+                }
+                total_bytes = total_bytes.saturating_add(n as u64);
+                if total_bytes > MAX_S3_BACKUP_UPLOAD_BYTES {
+                    return Err(format!(
+                        "Backup exceeds maximum S3 upload size of {MAX_S3_BACKUP_UPLOAD_BYTES} bytes"
+                    ));
+                }
+                hasher.update(&chunk[..n]);
+            }
+            file.rewind()
+                .map_err(|e| format!("Failed to rewind backup file: {e}"))?;
+            let payload_sha256 = hex::encode(hasher.finalize());
+            Ok::<_, String>((info.filename, file, total_bytes, payload_sha256))
+        })
+        .await
+        .map_err(|e| format!("Backup read task failed: {e}"))??;
 
     let object_key = format!("{}{}", cfg.prefix, resolved_filename);
     let signed = sign_s3_put(cfg, &object_key, &payload_sha256, Utc::now())?;
+    let async_file = tokio::fs::File::from_std(std_file);
 
     let resp = state
         .s3_http
         .put(&signed.url)
         .header(reqwest::header::CONTENT_TYPE, S3_BACKUP_CONTENT_TYPE)
+        .header(reqwest::header::CONTENT_LENGTH, content_len)
         .header(reqwest::header::HOST, &signed.host)
         .header("x-amz-content-sha256", &signed.payload_sha256)
         .header("x-amz-date", &signed.amz_date)
         .header(reqwest::header::AUTHORIZATION, &signed.authorization)
-        .body(bytes)
+        .body(reqwest::Body::from(async_file))
         .send()
         .await
         .map_err(|e| format!("S3 backup upload request failed: {}", e.without_url()))?;

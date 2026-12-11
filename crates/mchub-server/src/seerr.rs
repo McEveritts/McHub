@@ -22,7 +22,7 @@ use url::Url;
 
 use crate::{
     auth::{self, AuthUser},
-    db::{Db, SessionRecord},
+    db::SessionRecord,
     error::{ApiError, ApiResult},
     state::AppState,
 };
@@ -998,27 +998,6 @@ enum CookieRotationResult {
     SessionMissing,
 }
 
-async fn update_session_seerr_blocking(
-    db: Db,
-    token_hash: String,
-    seerr_cookies_enc: Option<Vec<u8>>,
-    seerr_username: Option<String>,
-    seerr_email: Option<String>,
-    seerr_last_error: Option<String>,
-) -> ApiResult<()> {
-    tokio::task::spawn_blocking(move || {
-        db.update_session_seerr(
-            &token_hash,
-            seerr_cookies_enc.as_deref(),
-            seerr_username.as_deref(),
-            seerr_email.as_deref(),
-            seerr_last_error.as_deref(),
-        )
-    })
-    .await
-    .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))?
-}
-
 async fn rotate_session_seerr_cookies(
     state: &AppState,
     token_hash: &str,
@@ -1097,112 +1076,133 @@ async fn get_status(
     let mut session = auth.session.clone();
 
     if query.verify {
-        if let (Some(seerr_base), Some(cookies)) = (
-            state.config.jellyseerr_url.as_deref(),
-            auth.seerr_cookies.as_deref(),
-        ) {
-            let initial_cookie_gen = state.seerr_cookie_locks.generation(&session.token_hash);
-            let me_url = format!("{seerr_base}/api/v1/auth/me");
-            match state
-                .http
-                .get(&me_url)
-                .header(reqwest::header::COOKIE, cookies)
-                .send()
+        if let Some(seerr_base) = state.config.jellyseerr_url.as_deref() {
+            let loaded = {
+                let db = state.db.clone();
+                let crypto = state.crypto.clone();
+                let cookie_locks = state.seerr_cookie_locks.clone();
+                let token_hash = session.token_hash.clone();
+                tokio::task::spawn_blocking(move || -> ApiResult<Option<(u64, Option<String>)>> {
+                    let cookie_gen = cookie_locks.generation(&token_hash);
+                    let Some(latest) = db.get_session(&token_hash)? else {
+                        return Ok(None);
+                    };
+                    let cookies = latest
+                        .seerr_cookies_enc
+                        .as_deref()
+                        .and_then(|enc| crypto.decrypt_str(enc).ok())
+                        .filter(|s| !s.is_empty());
+                    Ok(Some((cookie_gen, cookies)))
+                })
                 .await
-            {
-                Ok(resp) => {
-                    let status_code = resp.status();
-                    if status_code == StatusCode::UNAUTHORIZED
-                        || status_code == StatusCode::FORBIDDEN
-                    {
-                        let _cookie_guard = state
-                            .seerr_cookie_locks
-                            .lock_owned(&session.token_hash)
-                            .await;
-                        let db = state.db.clone();
-                        let crypto = state.crypto.clone();
-                        let token_hash = session.token_hash.clone();
-                        let checked_cookies = cookies.to_string();
-                        let (latest_session, cleared) = tokio::task::spawn_blocking(
-                            move || -> ApiResult<(Option<SessionRecord>, bool)> {
-                                let Some(mut latest) = db.get_session(&token_hash)? else {
-                                    return Ok((None, false));
-                                };
-                                let current_cookies = latest
-                                    .seerr_cookies_enc
-                                    .as_deref()
-                                    .and_then(|enc| crypto.decrypt_str(enc).ok())
-                                    .filter(|s| !s.trim().is_empty());
-                                let mut cleared = false;
-                                if current_cookies.as_deref() == Some(checked_cookies.as_str()) {
-                                    db.update_session_seerr(
-                                        &token_hash,
-                                        None,
-                                        None,
-                                        None,
-                                        Some(SEERR_EXPIRED_MSG),
-                                    )?;
-                                    latest.seerr_cookies_enc = None;
-                                    latest.seerr_username = None;
-                                    latest.seerr_email = None;
-                                    latest.seerr_last_error = Some(SEERR_EXPIRED_MSG.to_string());
-                                    cleared = true;
-                                }
-                                Ok((Some(latest), cleared))
-                            },
-                        )
-                        .await
-                        .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
-                        if cleared {
-                            state
+                .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??
+            };
+            let Some((initial_cookie_gen, current_cookies)) = loaded else {
+                return Err(ApiError::Unauthorized("Session expired or invalid".into()));
+            };
+            if let Some(cookies) = current_cookies.as_deref() {
+                let me_url = format!("{seerr_base}/api/v1/auth/me");
+                match state
+                    .http
+                    .get(&me_url)
+                    .header(reqwest::header::COOKIE, cookies)
+                    .send()
+                    .await
+                {
+                    Ok(resp) => {
+                        let status_code = resp.status();
+                        if status_code == StatusCode::UNAUTHORIZED
+                            || status_code == StatusCode::FORBIDDEN
+                        {
+                            let cookie_guard = state
                                 .seerr_cookie_locks
-                                .bump_generation(&session.token_hash);
-                        }
-                        let Some(updated) = latest_session else {
-                            return Err(ApiError::Unauthorized(
-                                "Session expired or invalid".into(),
-                            ));
-                        };
-                        session = updated;
-                    } else if status_code.is_success() {
-                        let set_cookie_values: Vec<String> = resp
-                            .headers()
-                            .get_all(header::SET_COOKIE)
-                            .iter()
-                            .filter_map(|v| v.to_str().ok().map(str::to_string))
-                            .collect();
-                        if !set_cookie_values.is_empty() {
-                            match rotate_session_seerr_cookies(
-                                &state,
-                                &session.token_hash,
-                                true,
-                                initial_cookie_gen,
-                                set_cookie_values,
-                            )
-                            .await?
-                            {
-                                CookieRotationResult::Updated(enc_opt) => {
-                                    session.seerr_cookies_enc = enc_opt;
-                                    if session.seerr_cookies_enc.is_none() {
-                                        session.seerr_username = None;
-                                        session.seerr_email = None;
+                                .lock_owned(&session.token_hash)
+                                .await;
+                            let db = state.db.clone();
+                            let crypto = state.crypto.clone();
+                            let cookie_locks = state.seerr_cookie_locks.clone();
+                            let token_hash = session.token_hash.clone();
+                            let checked_cookies = cookies.to_string();
+                            let latest_session = tokio::task::spawn_blocking(
+                                move || -> ApiResult<Option<SessionRecord>> {
+                                    let _cookie_guard = cookie_guard;
+                                    let Some(mut latest) = db.get_session(&token_hash)? else {
+                                        return Ok(None);
+                                    };
+                                    let current_cookies = latest
+                                        .seerr_cookies_enc
+                                        .as_deref()
+                                        .and_then(|enc| crypto.decrypt_str(enc).ok())
+                                        .filter(|s| !s.trim().is_empty());
+                                    if current_cookies.as_deref() == Some(checked_cookies.as_str())
+                                    {
+                                        db.update_session_seerr(
+                                            &token_hash,
+                                            None,
+                                            None,
+                                            None,
+                                            Some(SEERR_EXPIRED_MSG),
+                                        )?;
+                                        cookie_locks.bump_generation(&token_hash);
+                                        latest.seerr_cookies_enc = None;
+                                        latest.seerr_username = None;
+                                        latest.seerr_email = None;
+                                        latest.seerr_last_error =
+                                            Some(SEERR_EXPIRED_MSG.to_string());
                                     }
-                                    session.seerr_last_error = None;
-                                }
-                                CookieRotationResult::SkippedStale(latest) => {
-                                    session = *latest;
-                                }
-                                CookieRotationResult::SessionMissing => {
-                                    return Err(ApiError::Unauthorized(
-                                        "Session expired or invalid".into(),
-                                    ));
+                                    Ok(Some(latest))
+                                },
+                            )
+                            .await
+                            .map_err(|e| {
+                                ApiError::Internal(format!("Blocking task failed: {e}"))
+                            })??;
+                            let Some(updated) = latest_session else {
+                                return Err(ApiError::Unauthorized(
+                                    "Session expired or invalid".into(),
+                                ));
+                            };
+                            session = updated;
+                        } else if status_code.is_success() {
+                            let set_cookie_values: Vec<String> = resp
+                                .headers()
+                                .get_all(header::SET_COOKIE)
+                                .iter()
+                                .filter_map(|v| v.to_str().ok().map(str::to_string))
+                                .collect();
+                            if !set_cookie_values.is_empty() {
+                                match rotate_session_seerr_cookies(
+                                    &state,
+                                    &session.token_hash,
+                                    true,
+                                    initial_cookie_gen,
+                                    set_cookie_values,
+                                )
+                                .await?
+                                {
+                                    CookieRotationResult::Updated(enc_opt) => {
+                                        session.seerr_cookies_enc = enc_opt;
+                                        if session.seerr_cookies_enc.is_none() {
+                                            session.seerr_username = None;
+                                            session.seerr_email = None;
+                                        }
+                                        session.seerr_last_error = None;
+                                    }
+                                    CookieRotationResult::SkippedStale(latest) => {
+                                        session = *latest;
+                                    }
+                                    CookieRotationResult::SessionMissing => {
+                                        return Err(ApiError::Unauthorized(
+                                            "Session expired or invalid".into(),
+                                        ));
+                                    }
                                 }
                             }
                         }
                     }
-                }
-                Err(err) => {
-                    warn!(error = %err.without_url(), "Failed verifying Jellyseerr session");
+                    Err(err) => {
+                        warn!(error = %err.without_url(), "Failed verifying Jellyseerr session");
+                    }
                 }
             }
         }
@@ -1269,22 +1269,30 @@ async fn connect_seerr(
         })?;
 
     {
-        let _cookie_guard = state
+        let cookie_guard = state
             .seerr_cookie_locks
             .lock_owned(&auth.session.token_hash)
             .await;
-        update_session_seerr_blocking(
-            state.db.clone(),
-            auth.session.token_hash.clone(),
-            Some(enc.clone()),
-            outcome.username.clone(),
-            outcome.email.clone(),
-            None,
-        )
-        .await?;
-        state
-            .seerr_cookie_locks
-            .bump_generation(&auth.session.token_hash);
+        let db = state.db.clone();
+        let cookie_locks = state.seerr_cookie_locks.clone();
+        let token_hash = auth.session.token_hash.clone();
+        let enc_for_db = enc.clone();
+        let username_for_db = outcome.username.clone();
+        let email_for_db = outcome.email.clone();
+        tokio::task::spawn_blocking(move || -> ApiResult<()> {
+            let _cookie_guard = cookie_guard;
+            db.update_session_seerr(
+                &token_hash,
+                Some(&enc_for_db),
+                username_for_db.as_deref(),
+                email_for_db.as_deref(),
+                None,
+            )?;
+            cookie_locks.bump_generation(&token_hash);
+            Ok(())
+        })
+        .await
+        .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
     }
 
     let mut updated_session = auth.session.clone();
@@ -1314,22 +1322,21 @@ async fn disconnect_seerr(
     crate::jellyfin::revalidate_session(&state, &mut auth, false).await?;
 
     {
-        let _cookie_guard = state
+        let cookie_guard = state
             .seerr_cookie_locks
             .lock_owned(&auth.session.token_hash)
             .await;
-        update_session_seerr_blocking(
-            state.db.clone(),
-            auth.session.token_hash.clone(),
-            None,
-            None,
-            None,
-            None,
-        )
-        .await?;
-        state
-            .seerr_cookie_locks
-            .bump_generation(&auth.session.token_hash);
+        let db = state.db.clone();
+        let cookie_locks = state.seerr_cookie_locks.clone();
+        let token_hash = auth.session.token_hash.clone();
+        tokio::task::spawn_blocking(move || -> ApiResult<()> {
+            let _cookie_guard = cookie_guard;
+            db.update_session_seerr(&token_hash, None, None, None, None)?;
+            cookie_locks.bump_generation(&token_hash);
+            Ok(())
+        })
+        .await
+        .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
     }
 
     let mut updated_session = auth.session.clone();
@@ -1994,13 +2001,40 @@ async fn forward_to_seerr(
         }
     }
 
-    if let Some(cookies) = auth.seerr_cookies.as_deref().filter(|s| !s.is_empty()) {
+    let (initial_cookie_gen, current_seerr_cookies) = {
+        let db = state.db.clone();
+        let crypto = state.crypto.clone();
+        let cookie_locks = state.seerr_cookie_locks.clone();
+        let token_hash = auth.session.token_hash.clone();
+        match tokio::task::spawn_blocking(move || -> ApiResult<Option<(u64, Option<String>)>> {
+            let cookie_gen = cookie_locks.generation(&token_hash);
+            let Some(latest) = db.get_session(&token_hash)? else {
+                return Ok(None);
+            };
+            let cookies = latest
+                .seerr_cookies_enc
+                .as_deref()
+                .and_then(|enc| crypto.decrypt_str(enc).ok())
+                .filter(|s| !s.trim().is_empty());
+            Ok(Some((cookie_gen, cookies)))
+        })
+        .await
+        {
+            Ok(Ok(Some(pair))) => pair,
+            Ok(Ok(None)) => {
+                return ApiError::Unauthorized("Session expired or invalid".into()).into_response();
+            }
+            Ok(Err(err)) => return err.into_response(),
+            Err(e) => {
+                return ApiError::Internal(format!("Blocking task failed: {e}")).into_response();
+            }
+        }
+    };
+
+    if let Some(cookies) = current_seerr_cookies.as_deref() {
         builder = builder.header(reqwest::header::COOKIE, cookies);
     }
 
-    let initial_cookie_gen = state
-        .seerr_cookie_locks
-        .generation(&auth.session.token_hash);
     let has_body = content_length.map_or_else(
         || {
             parts.headers.contains_key(header::TRANSFER_ENCODING)
@@ -2059,7 +2093,7 @@ async fn forward_to_seerr(
         match rotate_session_seerr_cookies(
             state,
             &auth.session.token_hash,
-            auth.seerr_cookies.is_some(),
+            current_seerr_cookies.is_some(),
             initial_cookie_gen,
             set_cookie_values,
         )
@@ -2122,22 +2156,23 @@ async fn forward_to_seerr(
 
     let is_media_proxy =
         is_media_proxy_path(&canonical_target_path) || is_media_proxy_path(parts.uri.path());
-    let is_active_xml = out_headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .map(|ct| {
-            ct.split(';')
+    let is_active_xml = out_headers.get_all(header::CONTENT_TYPE).iter().any(|v| {
+        let Ok(raw) = v.to_str() else {
+            return true;
+        };
+        raw.split(',').any(|entry| {
+            let mime = entry
+                .split(';')
                 .next()
                 .unwrap_or("")
                 .trim()
-                .to_ascii_lowercase()
-        })
-        .is_some_and(|mime| {
+                .to_ascii_lowercase();
             matches!(
                 mime.as_str(),
                 "image/svg+xml" | "application/xhtml+xml" | "text/xml" | "application/xml"
             )
-        });
+        })
+    });
     if is_media_proxy {
         is_html = false;
     }
@@ -2239,26 +2274,26 @@ fn collect_connection_header_names(headers: &HeaderMap) -> HashSet<HeaderName> {
 }
 
 fn is_stripped_request_header(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "connection"
-            | "keep-alive"
-            | "proxy-authenticate"
-            | "proxy-authorization"
-            | "te"
-            | "trailer"
-            | "transfer-encoding"
-            | "upgrade"
-            | "host"
-            | "content-length"
-            | "cookie"
-            | "accept-encoding"
-            | "forwarded"
-            | "x-forwarded-host"
-            | "x-forwarded-for"
-            | "x-forwarded-proto"
-            | "x-real-ip"
-    )
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("x-forwarded-")
+        || matches!(
+            lower.as_str(),
+            "connection"
+                | "keep-alive"
+                | "proxy-authenticate"
+                | "proxy-authorization"
+                | "te"
+                | "trailer"
+                | "transfer-encoding"
+                | "upgrade"
+                | "host"
+                | "content-length"
+                | "cookie"
+                | "accept-encoding"
+                | "forwarded"
+                | "x-real-ip"
+                | "via"
+        )
 }
 
 fn is_stripped_response_header(name_lc: &str) -> bool {

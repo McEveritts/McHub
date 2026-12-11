@@ -137,13 +137,13 @@ impl WsEventThrottle {
 struct UserConnEntry {
     session_hash: String,
     is_admin: bool,
-    tx: broadcast::Sender<Arc<str>>,
+    tx: broadcast::Sender<Utf8Bytes>,
     close_tx: watch::Sender<bool>,
 }
 
 #[derive(Clone)]
 pub struct ChatHub {
-    tx: broadcast::Sender<Arc<str>>,
+    tx: broadcast::Sender<Utf8Bytes>,
     user_conns: Arc<Mutex<HashMap<String, HashMap<u64, UserConnEntry>>>>,
     conn_slots: Arc<Mutex<ConnectionSlots>>,
     presence: Arc<Mutex<HashMap<String, (usize, UserSummary)>>>,
@@ -373,7 +373,7 @@ impl ChatHub {
     }
 
     pub fn send_to_user(&self, user_id: &str, event: WsServerEvent) {
-        let senders: Vec<broadcast::Sender<Arc<str>>> = {
+        let senders: Vec<broadcast::Sender<Utf8Bytes>> = {
             let guard = self.user_conns.lock().unwrap_or_else(|e| e.into_inner());
             guard
                 .get(user_id)
@@ -387,12 +387,12 @@ impl ChatHub {
             return;
         };
         for tx in senders {
-            let _ = tx.send(Arc::clone(&frame));
+            let _ = tx.send(frame.clone());
         }
     }
 
     pub fn send_to_session(&self, user_id: &str, session_hash: &str, event: WsServerEvent) {
-        let senders: Vec<broadcast::Sender<Arc<str>>> = {
+        let senders: Vec<broadcast::Sender<Utf8Bytes>> = {
             let guard = self.user_conns.lock().unwrap_or_else(|e| e.into_inner());
             guard
                 .get(user_id)
@@ -412,7 +412,7 @@ impl ChatHub {
             return;
         };
         for tx in senders {
-            let _ = tx.send(Arc::clone(&frame));
+            let _ = tx.send(frame.clone());
         }
     }
 
@@ -471,7 +471,7 @@ impl ChatHub {
 
     /// Sends a real-time event exclusively to currently connected administrator sockets.
     pub fn send_to_admins(&self, event: WsServerEvent) {
-        let senders: Vec<broadcast::Sender<Arc<str>>> = {
+        let senders: Vec<broadcast::Sender<Utf8Bytes>> = {
             let guard = self.user_conns.lock().unwrap_or_else(|e| e.into_inner());
             guard
                 .values()
@@ -487,7 +487,7 @@ impl ChatHub {
             return;
         };
         for tx in senders {
-            let _ = tx.send(Arc::clone(&frame));
+            let _ = tx.send(frame.clone());
         }
     }
 
@@ -516,7 +516,7 @@ impl ChatHub {
         is_admin: bool,
     ) -> (
         UserConnGuard,
-        broadcast::Receiver<Arc<str>>,
+        broadcast::Receiver<Utf8Bytes>,
         watch::Receiver<bool>,
     ) {
         let (tx, rx) = broadcast::channel(USER_CHANNEL_CAPACITY);
@@ -578,9 +578,9 @@ impl ChatHub {
     }
 }
 
-fn serialize_ws_event(event: &WsServerEvent) -> Option<Arc<str>> {
+fn serialize_ws_event(event: &WsServerEvent) -> Option<Utf8Bytes> {
     match serde_json::to_string(event) {
-        Ok(json) => Some(Arc::<str>::from(json)),
+        Ok(json) => Some(Utf8Bytes::from(json)),
         Err(err) => {
             warn!(error = %err, "Failed to serialize WebSocket server event");
             None
@@ -1766,6 +1766,9 @@ async fn handle_ws(state: Arc<AppState>, mut auth: AuthUser, mut socket: WebSock
                                             drafts,
                                             devices: devices.clone(),
                                         };
+                                        state
+                                            .chat
+                                            .send_to_user(&uid, WsServerEvent::DevicesUpdated { devices });
                                         if send_ws_event(
                                             &mut socket,
                                             &WsServerEvent::SyncSnapshot { snapshot },
@@ -1775,9 +1778,6 @@ async fn handle_ws(state: Arc<AppState>, mut auth: AuthUser, mut socket: WebSock
                                         {
                                             break;
                                         }
-                                        state
-                                            .chat
-                                            .send_to_user(&uid, WsServerEvent::DevicesUpdated { devices });
                                     }
                                     _ => {
                                         warn!(user_id = %uid, "Failed loading sync snapshot over WS");
@@ -2113,7 +2113,7 @@ async fn handle_ws(state: Arc<AppState>, mut auth: AuthUser, mut socket: WebSock
                     Ok(frame) => {
                         if send_ws_message(
                             &mut socket,
-                            Message::Text(frame.as_ref().into()),
+                            Message::Text(frame),
                             WS_SEND_TIMEOUT,
                         )
                         .await
@@ -2139,7 +2139,7 @@ async fn handle_ws(state: Arc<AppState>, mut auth: AuthUser, mut socket: WebSock
                     Ok(frame) => {
                         if send_ws_message(
                             &mut socket,
-                            Message::Text(frame.as_ref().into()),
+                            Message::Text(frame),
                             WS_SEND_TIMEOUT,
                         )
                         .await
@@ -2379,6 +2379,6 @@ mod tests {
         let frame_b = rx_b.try_recv().expect("subscriber B should receive frame");
         assert_eq!(frame_a.as_ref(), expected);
         assert_eq!(frame_b.as_ref(), expected);
-        assert!(Arc::ptr_eq(&frame_a, &frame_b));
+        assert!(std::ptr::eq(frame_a.as_ptr(), frame_b.as_ptr()));
     }
 }

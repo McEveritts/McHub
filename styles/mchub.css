@@ -10189,7 +10189,8 @@ html[data-theme="light"] .mh-audit-row .mh-upd-log {
     background-color: Highlight;
   }
 
-  .mh-channel-choice--active {
+  .mh-channel-choice--active,
+  .mh-channel-choice--active:hover {
     border-color: Highlight;
   }
 
@@ -10200,7 +10201,8 @@ html[data-theme="light"] .mh-audit-row .mh-upd-log {
     background-color: Highlight;
   }
 
-  .af-v2-dot {
+  .af-v2-dot,
+  .af-v2-dot[data-tone] {
     forced-color-adjust: none;
     background-color: CanvasText;
   }

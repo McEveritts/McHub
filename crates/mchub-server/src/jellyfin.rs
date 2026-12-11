@@ -481,20 +481,30 @@ pub async fn revalidate_session(
     if is_disabled {
         tracing::info!(
             user_id = %auth.session.user.id,
-            "Jellyfin account is disabled; revoking McHub session"
+            "Jellyfin account is disabled; revoking all McHub sessions"
         );
         let db = state.db.clone();
-        let token_hash = auth.session.token_hash.clone();
-        let _ = tokio::task::spawn_blocking(move || db.delete_session(&token_hash)).await;
+        let user_id = auth.session.user.id.clone();
+        let removed_sessions = tokio::task::spawn_blocking(move || {
+            let removed = db.delete_all_user_sessions(&user_id);
+            let _ = db.delete_all_web_push_subscriptions_for_user(&user_id);
+            removed
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
+        for row in &removed_sessions {
+            state.session_validation_cache.invalidate(&row.token_hash);
+            state.session_last_seen_throttle.invalidate(&row.token_hash);
+        }
         state
             .session_validation_cache
             .invalidate(&auth.session.token_hash);
         state
             .session_last_seen_throttle
             .invalidate(&auth.session.token_hash);
-        state
-            .chat
-            .disconnect_session(&auth.session.user.id, &auth.session.token_hash);
+        state.chat.disconnect_user_sessions(&auth.session.user.id);
         return Err(ApiError::Unauthorized(
             "Jellyfin account is disabled".into(),
         ));

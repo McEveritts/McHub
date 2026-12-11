@@ -471,11 +471,12 @@ pub async fn purge_user_messages(
             .await
             .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
 
+    const PURGE_WS_CHUNK_SIZE: usize = 500;
     let deleted_count = outcome.messages.len();
-    if !outcome.messages.is_empty() {
+    for chunk in outcome.messages.chunks(PURGE_WS_CHUNK_SIZE) {
         state.chat.broadcast(WsServerEvent::MessagesPurged {
             user_id: outcome.user_id.clone(),
-            messages: outcome.messages,
+            messages: chunk.to_vec(),
         });
     }
 

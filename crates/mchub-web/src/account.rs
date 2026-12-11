@@ -423,6 +423,9 @@ pub fn NotificationSettingsModal(open: RwSignal<bool>) -> impl IntoView {
             let Ok(cfg) =
                 api_get::<WebPushConfigResponse>("/api/hub/notifications/push/config").await
             else {
+                if push_load_gen.try_get_value() == Some(load_gen) {
+                    let _ = push_busy.try_set(false);
+                }
                 return;
             };
             if push_load_gen.try_get_value() != Some(load_gen) {

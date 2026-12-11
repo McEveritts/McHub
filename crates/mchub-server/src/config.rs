@@ -904,19 +904,28 @@ fn parse_s3_backup_config_from_env() -> anyhow::Result<Option<S3BackupConfig>> {
             )
         })?,
     )?;
-    if let Ok(parsed) = Url::parse(&endpoint) {
-        if parsed.scheme() == "http" {
-            let is_lo = parsed.host_str().is_some_and(|h| {
-                h.eq_ignore_ascii_case("localhost")
-                    || h.trim_matches(|c| c == '[' || c == ']')
-                        .parse::<IpAddr>()
-                        .is_ok_and(|ip| ip.to_canonical().is_loopback())
-            });
-            if !is_lo {
-                tracing::warn!(
-                    "MCHUB_BACKUP_S3_ENDPOINT uses plaintext http:// for a non-loopback host; prefer https://"
-                );
-            }
+    let parsed = Url::parse(&endpoint)
+        .map_err(|_| anyhow::anyhow!("MCHUB_BACKUP_S3_ENDPOINT is not a valid URL"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        bail!("MCHUB_BACKUP_S3_ENDPOINT must not contain embedded credentials");
+    }
+    if parsed.query().is_some() {
+        bail!("MCHUB_BACKUP_S3_ENDPOINT must not contain a query string");
+    }
+    if parsed.fragment().is_some() {
+        bail!("MCHUB_BACKUP_S3_ENDPOINT must not contain a fragment");
+    }
+    if parsed.scheme() == "http" {
+        let is_lo = parsed.host_str().is_some_and(|h| {
+            h.eq_ignore_ascii_case("localhost")
+                || h.trim_matches(|c| c == '[' || c == ']')
+                    .parse::<IpAddr>()
+                    .is_ok_and(|ip| ip.to_canonical().is_loopback())
+        });
+        if !is_lo {
+            tracing::warn!(
+                "MCHUB_BACKUP_S3_ENDPOINT uses plaintext http:// for a non-loopback host; prefer https://"
+            );
         }
     }
     let bucket = bucket_raw.ok_or_else(|| {

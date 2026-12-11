@@ -1168,7 +1168,7 @@ async fn maybe_queue_scheduled_upgrade(state: &AppState, channel: UpdateChannel)
         (selected, manifest)
     };
 
-    if selected.channel != channel {
+    if channel == UpdateChannel::Stable && selected.channel != UpdateChannel::Stable {
         debug!(
             expected_channel = channel.as_str(),
             candidate_channel = selected.channel.as_str(),
@@ -1182,7 +1182,9 @@ async fn maybe_queue_scheduled_upgrade(state: &AppState, channel: UpdateChannel)
     }
 
     let target_tag = selected.release.tag_name;
-    let Some(manifest) = manifest.filter(|m| m.tag == target_tag && m.channel == channel) else {
+    let selected_channel = selected.channel;
+    let Some(manifest) = manifest.filter(|m| m.tag == target_tag && m.channel == selected_channel)
+    else {
         debug!(
             channel = channel.as_str(),
             tag = %target_tag,
@@ -1287,17 +1289,23 @@ async fn maybe_queue_scheduled_upgrade(state: &AppState, channel: UpdateChannel)
         if let Some(failed_receipt) = read_recent_receipts(&cfg.update_state_dir, RECENT_RECEIPTS_LIMIT)
             .into_iter()
             .find(|r| {
-                r.action == UpdateOperationAction::Apply
+                let target_version = tag_for_task.trim_start_matches('v');
+                let failed_apply = r.action == UpdateOperationAction::Apply
                     && r.to_version
                         .as_deref()
                         .map(|v| v.trim_start_matches('v'))
-                        == Some(tag_for_task.trim_start_matches('v'))
+                        == Some(target_version)
                     && matches!(
                         r.state,
                         UpdateOperationState::RolledBack
                             | UpdateOperationState::Failed
                             | UpdateOperationState::FailedPreflight
-                    )
+                    );
+                // An operator-initiated rollback away from this tag is an explicit rejection of it.
+                let rolled_back_from_target = r.action == UpdateOperationAction::Rollback
+                    && r.state == UpdateOperationState::Succeeded
+                    && r.from_version.trim_start_matches('v') == target_version;
+                failed_apply || rolled_back_from_target
             })
         {
             info!(

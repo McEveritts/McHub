@@ -760,10 +760,17 @@ impl SingleflightValueCache {
     }
 }
 
+#[derive(Default)]
+struct GenerationTracker {
+    epoch: u64,
+    next_seq: u64,
+    entries: HashMap<String, u64>,
+}
+
 #[derive(Clone, Default)]
 pub struct KeyedAsyncLocks {
     entries: Arc<Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>>,
-    generations: Arc<Mutex<HashMap<String, u64>>>,
+    generations: Arc<Mutex<GenerationTracker>>,
 }
 
 impl KeyedAsyncLocks {
@@ -776,7 +783,7 @@ impl KeyedAsyncLocks {
 
     pub fn generation(&self, key: &str) -> u64 {
         let guard = self.generations.lock().unwrap_or_else(|e| e.into_inner());
-        guard.get(key).copied().unwrap_or(0)
+        guard.entries.get(key).copied().unwrap_or(guard.epoch)
     }
 
     /// Advances the per-key generation counter (call while holding `lock_owned(key)` on
@@ -784,11 +791,14 @@ impl KeyedAsyncLocks {
     /// cookies into a newly connected account (ABA protection).
     pub fn bump_generation(&self, key: &str) {
         let mut guard = self.generations.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.len() >= Self::MAX_GENERATIONS && !guard.contains_key(key) {
-            guard.clear();
+        if guard.entries.len() >= Self::MAX_GENERATIONS && !guard.entries.contains_key(key) {
+            guard.next_seq = guard.next_seq.wrapping_add(1);
+            guard.epoch = guard.next_seq;
+            guard.entries.clear();
         }
-        let next = guard.get(key).copied().unwrap_or(0).wrapping_add(1);
-        guard.insert(key.to_string(), next);
+        guard.next_seq = guard.next_seq.wrapping_add(1);
+        let next = guard.next_seq;
+        guard.entries.insert(key.to_string(), next);
     }
 
     pub async fn lock_owned(&self, key: &str) -> tokio::sync::OwnedMutexGuard<()> {
@@ -869,10 +879,17 @@ impl AppState {
         crate::db::tighten_dir_permissions(&config.data_dir);
 
         let db_path = config.data_dir.join("mchub.sqlite");
-        if Crypto::uses_passphrase_secret(config.session_secret.as_deref())
-            && !config.data_dir.join("passphrase.salt").exists()
+        let salt_path = config.data_dir.join("passphrase.salt");
+        let early_db = if Crypto::uses_passphrase_secret(config.session_secret.as_deref())
+            && !salt_path.exists()
+            && db_path.is_file()
         {
-            if let Some(saved_salt_hex) = Db::peek_app_setting(&db_path, "crypto_passphrase_salt") {
+            let db = Db::open(&db_path)?;
+            if let Some(saved_salt_hex) =
+                db.get_app_setting("crypto_passphrase_salt").map_err(|e| {
+                    anyhow::anyhow!("Failed to read crypto_passphrase_salt from SQLite: {e}")
+                })?
+            {
                 let restored =
                     Crypto::restore_passphrase_salt_from_hex(&config.data_dir, &saved_salt_hex)
                         .context(
@@ -884,10 +901,16 @@ impl AppState {
                     );
                 }
             }
-        }
+            Some(db)
+        } else {
+            None
+        };
 
         let crypto = Crypto::from_config(&config.data_dir, config.session_secret.as_deref())?;
-        let db = Db::open(&db_path)?;
+        let db = match early_db {
+            Some(db) => db,
+            None => Db::open(&db_path)?,
+        };
         if let Some(salt_hex) = crypto.passphrase_salt_hex() {
             let stored = db
                 .set_app_setting_if_absent("crypto_passphrase_salt", salt_hex, None)
@@ -1162,6 +1185,27 @@ mod tests {
         );
         let entries = locks.entries.lock().unwrap();
         assert!(entries.get("user-1").unwrap().upgrade().is_none());
+    }
+
+    #[test]
+    fn keyed_async_locks_generation_is_monotonic_across_clear() {
+        let locks = KeyedAsyncLocks::new();
+        assert_eq!(locks.generation("victim"), 0);
+        locks.bump_generation("victim");
+        let after_first = locks.generation("victim");
+        assert!(after_first > 0);
+
+        for i in 0..=KeyedAsyncLocks::MAX_GENERATIONS {
+            locks.bump_generation(&format!("other-{i}"));
+        }
+
+        let after_clear = locks.generation("victim");
+        assert!(
+            after_clear > after_first,
+            "generation must advance past epoch after clear ({after_clear} <= {after_first})"
+        );
+        locks.bump_generation("victim");
+        assert!(locks.generation("victim") > after_clear);
     }
 
     #[test]

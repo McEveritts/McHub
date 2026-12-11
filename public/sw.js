@@ -338,6 +338,7 @@ self.addEventListener("push", (event) => {
       icon: PUSH_ICON,
       badge: PUSH_ICON,
       tag,
+      renotify: true,
       data: { url },
     }),
   );
@@ -400,32 +401,74 @@ function bytesToBase64Url(buf) {
 }
 
 self.addEventListener("pushsubscriptionchange", (event) => {
-  const appServerKey = event.oldSubscription?.options?.applicationServerKey;
-  if (!appServerKey || !self.registration?.pushManager) {
+  if (!event.newSubscription && !self.registration?.pushManager) {
     return;
   }
   event.waitUntil(
-    self.registration.pushManager
-      .subscribe({ userVisibleOnly: true, applicationServerKey: appServerKey })
-      .then((nextSub) => {
-        const p256dh = nextSub.getKey("p256dh");
-        const auth = nextSub.getKey("auth");
-        if (!nextSub.endpoint || !p256dh || !auth) {
+    (async () => {
+      let serverKeyBytes = null;
+      try {
+        const cfgResp = await fetch("/api/hub/notifications/push/config", {
+          credentials: "same-origin",
+          cache: "no-store",
+        });
+        if (cfgResp.ok) {
+          const cfg = await cfgResp.json();
+          if (cfg && cfg.enabled === false) {
+            return undefined;
+          }
+          if (cfg && cfg.enabled && typeof cfg.public_key === "string" && cfg.public_key.trim()) {
+            const b64 = cfg.public_key.trim().replace(/-/g, "+").replace(/_/g, "/");
+            const pad = "=".repeat((4 - (b64.length % 4)) % 4);
+            const raw = atob(b64 + pad);
+            serverKeyBytes = Uint8Array.from(raw, (ch) => ch.charCodeAt(0));
+          }
+        }
+      } catch (_) {
+        serverKeyBytes = null;
+      }
+
+      const appServerKey =
+        serverKeyBytes || event.oldSubscription?.options?.applicationServerKey || null;
+      let nextSub = event.newSubscription || null;
+      if (nextSub && serverKeyBytes) {
+        const curKeyBuf = nextSub.options?.applicationServerKey;
+        const curKey = curKeyBuf ? new Uint8Array(curKeyBuf) : null;
+        const matches =
+          !curKey ||
+          (curKey.length === serverKeyBytes.length &&
+            curKey.every((b, idx) => b === serverKeyBytes[idx]));
+        if (!matches) {
+          await nextSub.unsubscribe().catch(() => undefined);
+          nextSub = null;
+        }
+      }
+      if (!nextSub) {
+        if (!appServerKey || !self.registration?.pushManager) {
           return undefined;
         }
-        return fetch("/api/hub/notifications/push/subscribe", {
-          method: "POST",
-          credentials: "same-origin",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            endpoint: nextSub.endpoint,
-            keys: {
-              p256dh: bytesToBase64Url(p256dh),
-              auth: bytesToBase64Url(auth),
-            },
-          }),
+        nextSub = await self.registration.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: appServerKey,
         });
-      })
-      .catch(() => undefined),
+      }
+      const p256dh = nextSub.getKey("p256dh");
+      const auth = nextSub.getKey("auth");
+      if (!nextSub.endpoint || !p256dh || !auth) {
+        return undefined;
+      }
+      return fetch("/api/hub/notifications/push/subscribe", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          endpoint: nextSub.endpoint,
+          keys: {
+            p256dh: bytesToBase64Url(p256dh),
+            auth: bytesToBase64Url(auth),
+          },
+        }),
+      });
+    })().catch(() => undefined),
   );
 });

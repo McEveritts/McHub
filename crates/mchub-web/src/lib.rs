@@ -1225,7 +1225,7 @@ impl AppContext {
             .toast_queue
             .try_update(ToastQueueState::pop_next)
             .flatten();
-        self.cancel_toast_timer(next.is_none());
+        self.cancel_toast_timer(true);
         match next {
             Some(entry) => {
                 if self.toast.try_set(Some(entry.item)).is_none() {
@@ -1465,28 +1465,41 @@ impl AppContext {
     }
 
     fn hydrate_hub_chrome_inner(&self, is_initial_boot: bool) {
+        let Some(started_uid) = self
+            .session
+            .try_with_untracked(|s| s.as_ref().map(|x| x.user.id.clone()))
+            .flatten()
+        else {
+            return;
+        };
         let boot_uid = if is_initial_boot {
-            let Some(current_uid) = self
-                .session
-                .try_with_untracked(|s| s.as_ref().map(|x| x.user.id.clone()))
-                .flatten()
-            else {
-                return;
-            };
             let already_hydrated = self
                 .chrome_hydrated_for
-                .try_with_untracked(|id| id.as_deref() == Some(current_uid.as_str()))
+                .try_with_untracked(|id| id.as_deref() == Some(started_uid.as_str()))
                 .unwrap_or(false);
             if already_hydrated {
                 return;
             }
-            let _ = self.chrome_hydrated_for.try_set(Some(current_uid.clone()));
-            Some(current_uid)
+            let _ = self.chrome_hydrated_for.try_set(Some(started_uid.clone()));
+            Some(started_uid.clone())
         } else {
             None
         };
         let ctx = *self;
         spawn_local(async move {
+            let is_same_user = || {
+                ctx.session
+                    .try_with_untracked(|s| s.as_ref().is_some_and(|x| x.user.id == started_uid))
+                    .unwrap_or(false)
+            };
+            let is_same_admin = || {
+                ctx.session
+                    .try_with_untracked(|s| {
+                        s.as_ref()
+                            .is_some_and(|x| x.user.id == started_uid && x.user.is_admin)
+                    })
+                    .unwrap_or(false)
+            };
             let (ann_res, notif_res, chan_res, iss_res, sync_res) = futures::future::join5(
                 api::api_get::<AnnouncementsResponse>("/api/hub/announcements"),
                 api::api_get::<NotificationsResponse>("/api/hub/notifications?limit=30"),
@@ -1496,7 +1509,7 @@ impl AppContext {
             )
             .await;
 
-            if ctx.session.try_get_untracked().flatten().is_none() {
+            if !is_same_user() {
                 return;
             }
             let any_ok = ann_res.is_ok()
@@ -1542,40 +1555,33 @@ impl AppContext {
             if let Ok(snap) = sync_res {
                 ctx.apply_sync_snapshot(snap);
             }
-            let is_admin = ctx
-                .session
-                .try_get_untracked()
-                .flatten()
-                .is_some_and(|s| s.user.is_admin);
-            if is_admin {
+            if is_same_admin() {
                 if let Ok(rep) = api::api_get::<AdminReportsResponse>(
                     "/api/hub/admin/reports?status=open&limit=1",
                 )
                 .await
                 {
-                    let _ = ctx.open_reports_count.try_set(rep.open_count);
+                    if is_same_admin() {
+                        let _ = ctx.open_reports_count.try_set(rep.open_count);
+                    }
                 }
                 let is_demo = ctx
                     .config
                     .try_get_untracked()
                     .flatten()
                     .is_some_and(|c| c.demo_mode);
-                if !is_demo
-                    && ctx
-                        .session
-                        .try_get_untracked()
-                        .flatten()
-                        .is_some_and(|s| s.user.is_admin)
-                {
+                if !is_demo && is_same_admin() {
                     if let Ok(upd) =
                         api::api_get::<UpdateStatusResponse>("/api/hub/admin/updates").await
                     {
-                        let tag = if upd.mode != UpdateMode::Demo && upd.update_available {
-                            upd.available.map(|r| r.tag)
-                        } else {
-                            None
-                        };
-                        let _ = ctx.update_available_tag.try_set(tag);
+                        if is_same_admin() {
+                            let tag = if upd.mode != UpdateMode::Demo && upd.update_available {
+                                upd.available.map(|r| r.tag)
+                            } else {
+                                None
+                            };
+                            let _ = ctx.update_available_tag.try_set(tag);
+                        }
                     }
                 }
             }

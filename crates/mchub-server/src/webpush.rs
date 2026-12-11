@@ -228,11 +228,16 @@ impl WebPushService {
     }
 
     fn sender(&self, handle: &tokio::runtime::Handle) -> &mpsc::Sender<PushSubJob> {
+        const MAX_PENDING_PER_USER: usize = 32;
         self.tx.get_or_init(|| {
             let (tx, rx) = mpsc::channel::<PushSubJob>(PUSH_QUEUE_CAPACITY);
             let shared_rx = Arc::new(AsyncMutex::new(rx));
+            let user_pending: Arc<
+                StdMutex<HashMap<String, std::collections::VecDeque<PushSubJob>>>,
+            > = Arc::new(StdMutex::new(HashMap::new()));
             for _ in 0..MAX_CONCURRENT_DISPATCHES {
                 let rx_clone = Arc::clone(&shared_rx);
+                let pending_clone = Arc::clone(&user_pending);
                 handle.spawn(async move {
                     loop {
                         let next_job = {
@@ -242,17 +247,58 @@ impl WebPushService {
                         let Some(job) = next_job else {
                             break;
                         };
-                        let Some(_user_guard) = job.service.try_acquire_user_slot(&job.sub.user_id)
-                        else {
-                            tracing::debug!(
-                                subscription_id = %job.sub.id,
-                                "Per-user Web Push concurrency cap reached; dropping delivery"
-                            );
+                        let acquired = {
+                            let mut pending =
+                                pending_clone.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(user_guard) =
+                                job.service.try_acquire_user_slot(&job.sub.user_id)
+                            {
+                                Some((job, user_guard))
+                            } else {
+                                let queue = pending.entry(job.sub.user_id.clone()).or_default();
+                                if queue.len() < MAX_PENDING_PER_USER {
+                                    queue.push_back(job);
+                                } else {
+                                    tracing::debug!(
+                                        subscription_id = %job.sub.id,
+                                        "Per-user Web Push backlog cap reached; dropping delivery"
+                                    );
+                                }
+                                None
+                            }
+                        };
+                        let Some((mut current_job, user_guard)) = acquired else {
                             continue;
                         };
-                        job.service
-                            .deliver_single(job.db, job.crypto, job.sub, &job.payload)
-                            .await;
+                        let mut user_guard = Some(user_guard);
+                        loop {
+                            let uid = current_job.sub.user_id.clone();
+                            current_job
+                                .service
+                                .deliver_single(
+                                    current_job.db,
+                                    current_job.crypto,
+                                    current_job.sub,
+                                    &current_job.payload,
+                                )
+                                .await;
+                            let next_for_user = {
+                                let mut pending =
+                                    pending_clone.lock().unwrap_or_else(|e| e.into_inner());
+                                let next = pending.get_mut(&uid).and_then(|q| q.pop_front());
+                                if pending.get(&uid).is_some_and(|q| q.is_empty()) {
+                                    pending.remove(&uid);
+                                }
+                                if next.is_none() {
+                                    drop(user_guard.take());
+                                }
+                                next
+                            };
+                            match next_for_user {
+                                Some(next) => current_job = next,
+                                None => break,
+                            }
+                        }
                     }
                 });
             }
@@ -498,7 +544,15 @@ pub fn is_globally_routable_ip(ip: IpAddr) -> bool {
             let is_unique_local = (segments[0] & 0xfe00) == 0xfc00;
             let is_link_local = (segments[0] & 0xffc0) == 0xfe80;
             let is_site_local = (segments[0] & 0xffc0) == 0xfec0;
-            let is_documentation = segments[0] == 0x2001 && segments[1] == 0x0db8;
+            let is_discard =
+                segments[0] == 0x0100 && segments[1] == 0 && segments[2] == 0 && segments[3] == 0;
+            let is_documentation = (segments[0] == 0x2001 && segments[1] == 0x0db8)
+                || (segments[0] == 0x3fff && (segments[1] & 0xf000) == 0);
+            let is_benchmarking =
+                segments[0] == 0x2001 && segments[1] == 0x0002 && segments[2] == 0;
+            let is_orchid = segments[0] == 0x2001
+                && ((segments[1] & 0xfff0) == 0x0010 || (segments[1] & 0xfff0) == 0x0020);
+            let is_srv6_sid = segments[0] == 0x5f00;
             let is_teredo = segments[0] == 0x2001 && segments[1] == 0x0000;
             let is_6to4 = segments[0] == 0x2002;
             let is_nat64_well_known = segments[0] == 0x0064
@@ -510,6 +564,8 @@ pub fn is_globally_routable_ip(ip: IpAddr) -> bool {
             let is_nat64_local =
                 segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2] == 0x0001;
             let is_ipv4_compatible = segments[..6].iter().all(|&s| s == 0);
+            let is_ipv4_translated =
+                segments[..4].iter().all(|&s| s == 0) && segments[4] == 0xffff && segments[5] == 0;
 
             !(v6.is_unspecified()
                 || v6.is_loopback()
@@ -517,12 +573,17 @@ pub fn is_globally_routable_ip(ip: IpAddr) -> bool {
                 || is_unique_local
                 || is_link_local
                 || is_site_local
+                || is_discard
                 || is_documentation
+                || is_benchmarking
+                || is_orchid
+                || is_srv6_sid
                 || is_teredo
                 || is_6to4
                 || is_nat64_well_known
                 || is_nat64_local
-                || is_ipv4_compatible)
+                || is_ipv4_compatible
+                || is_ipv4_translated)
         }
     }
 }
@@ -1150,5 +1211,28 @@ mod tests {
                 "expected loopback override to keep blocking: {endpoint}"
             );
         }
+    }
+
+    #[test]
+    fn is_globally_routable_ip_blocks_ipv4_translated_and_special_ipv6() {
+        for raw in [
+            "::ffff:0:192.0.2.1",
+            "::ffff:0:10.0.0.1",
+            "100::1",
+            "2001:2::1",
+            "2001:10::1",
+            "2001:20::1",
+            "3fff::1",
+            "5f00::1",
+        ] {
+            let ip: IpAddr = raw.parse().expect("parse ipv6");
+            assert!(
+                !is_globally_routable_ip(ip),
+                "expected non-global IPv6 address to be blocked: {raw}"
+            );
+        }
+        assert!(is_globally_routable_ip(
+            "2606:4700:4700::1111".parse().expect("parse public ipv6")
+        ));
     }
 }

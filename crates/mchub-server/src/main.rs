@@ -188,11 +188,20 @@ async fn run_server() -> anyhow::Result<()> {
         .await
         {
             Ok(Ok(info)) => {
-                mchub_server::backup::upload_backup_to_s3_if_configured(
-                    &backup_state,
-                    &info.filename,
-                )
-                .await;
+                if *shutdown_rx.borrow() {
+                    return;
+                }
+                tokio::select! {
+                    biased;
+                    _ = shutdown_rx.changed() => {
+                        tracing::info!(filename = %info.filename, "Cancelling initial S3 backup upload on shutdown; local snapshot preserved");
+                        return;
+                    }
+                    _ = mchub_server::backup::upload_backup_to_s3_if_configured(
+                        &backup_state,
+                        &info.filename,
+                    ) => {}
+                }
             }
             Ok(Err(err)) => tracing::warn!(error = %err, "Initial SQLite backup failed"),
             Err(err) => tracing::warn!(error = %err, "Initial SQLite backup task failed"),
@@ -214,11 +223,20 @@ async fn run_server() -> anyhow::Result<()> {
                     .await
                     {
                         Ok(Ok(info)) => {
-                            mchub_server::backup::upload_backup_to_s3_if_configured(
-                                &backup_state,
-                                &info.filename,
-                            )
-                            .await;
+                            if *shutdown_rx.borrow() {
+                                break;
+                            }
+                            tokio::select! {
+                                biased;
+                                _ = shutdown_rx.changed() => {
+                                    tracing::info!(filename = %info.filename, "Cancelling scheduled S3 backup upload on shutdown; local snapshot preserved");
+                                    break;
+                                }
+                                _ = mchub_server::backup::upload_backup_to_s3_if_configured(
+                                    &backup_state,
+                                    &info.filename,
+                                ) => {}
+                            }
                         }
                         Ok(Err(err)) => tracing::warn!(error = %err, "Scheduled SQLite backup failed"),
                         Err(err) => tracing::warn!(error = %err, "Scheduled SQLite backup task failed"),

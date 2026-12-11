@@ -36,7 +36,7 @@ impl CustomizeConnection<Connection, rusqlite::Error> for SqlitePragmaCustomizer
              PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA temp_store = MEMORY;
-             PRAGMA cache_size = -16384;",
+             PRAGMA cache_size = -4096;",
         )
     }
 }
@@ -4559,16 +4559,28 @@ impl Db {
         user_id: &str,
     ) -> ApiResult<Vec<StoredWebPushSubscription>> {
         let conn = self.conn()?;
+        let now = now_iso();
         let mut stmt = conn.prepare(
             "SELECT id, user_id, endpoint_hash, endpoint_enc, p256dh_enc, auth_enc,
                     user_agent, created_at, last_used_at
              FROM web_push_subscriptions
              WHERE user_id = ?1
+               AND NOT EXISTS (
+                   SELECT 1 FROM user_bans b
+                   WHERE b.user_id = web_push_subscriptions.user_id
+                     AND (
+                         b.banned_until IS NULL
+                         OR COALESCE(
+                             unixepoch(b.banned_until, 'subsec') > unixepoch('now', 'subsec'),
+                             b.banned_until > ?2
+                         )
+                     )
+               )
              ORDER BY created_at DESC, rowid DESC
              LIMIT 20",
         )?;
         let rows = stmt
-            .query_map(params![user_id], |row| {
+            .query_map(params![user_id, now], |row| {
                 Ok(StoredWebPushSubscription {
                     id: row.get(0)?,
                     user_id: row.get(1)?,
@@ -4596,6 +4608,16 @@ impl Db {
     ) -> ApiResult<usize> {
         let mut conn = self.conn()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let active_ban_until: Option<Option<String>> = tx
+            .query_row(
+                "SELECT banned_until FROM user_bans WHERE user_id = ?1",
+                params![user_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if active_ban_until.is_some_and(|until| !until.as_deref().is_some_and(is_expired)) {
+            return Err(ApiError::Forbidden("Account is suspended.".into()));
+        }
         let id = uuid::Uuid::new_v4().to_string();
         let now = now_iso();
         tx.execute(
@@ -4658,6 +4680,15 @@ impl Db {
         conn.execute(
             "DELETE FROM web_push_subscriptions WHERE id = ?1",
             params![id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_all_web_push_subscriptions_for_user(&self, user_id: &str) -> ApiResult<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "DELETE FROM web_push_subscriptions WHERE user_id = ?1",
+            params![user_id],
         )?;
         Ok(())
     }
@@ -7955,7 +7986,7 @@ mod tests {
         drop(conn);
 
         assert_eq!(temp_store, 2);
-        assert_eq!(cache_size, -16384);
+        assert_eq!(cache_size, -4096);
         db.optimize();
     }
 
@@ -7989,5 +8020,56 @@ mod tests {
         assert_eq!(build_fts5_match_query("   \t\n  "), None);
         assert_eq!(build_fts5_match_query("!!! --- ::: () \" *"), None);
         assert_eq!(build_fts5_match_query("🍿🔥👍"), None);
+    }
+
+    #[test]
+    fn web_push_subscriptions_respect_active_bans_and_bulk_delete() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let db = Db::open(&temp.path().join("mchub.db")).expect("open db");
+        db.upsert_user("u-ban", "banneduser", "Banned User", false, None)
+            .expect("insert user");
+        db.upsert_web_push_subscription("u-ban", "hash-1", b"ep", b"p256", b"auth", None)
+            .expect("insert sub");
+        assert_eq!(
+            db.list_web_push_subscriptions("u-ban")
+                .expect("list active")
+                .len(),
+            1
+        );
+
+        // Simulate a ban row written on a rolled-back v10 binary without clearing v12 push rows.
+        db.conn()
+            .expect("conn")
+            .execute(
+                "INSERT INTO user_bans (user_id, reason, banned_until, banned_by, created_at)
+                 VALUES (?1, 'abuse', NULL, NULL, ?2)",
+                params!["u-ban", now_iso()],
+            )
+            .expect("insert ban");
+
+        assert!(
+            db.list_web_push_subscriptions("u-ban")
+                .expect("list banned")
+                .is_empty(),
+            "active ban must hide lingering subscriptions"
+        );
+        let err = db
+            .upsert_web_push_subscription("u-ban", "hash-2", b"ep2", b"p256", b"auth", None)
+            .expect_err("banned user must not upsert subscription");
+        assert!(matches!(err, ApiError::Forbidden(_)));
+
+        // Unconditional delete removes lingering rows even while banned.
+        db.delete_all_web_push_subscriptions_for_user("u-ban")
+            .expect("bulk delete");
+        let remaining: i64 = db
+            .conn()
+            .expect("conn")
+            .query_row(
+                "SELECT COUNT(*) FROM web_push_subscriptions WHERE user_id = ?1",
+                params!["u-ban"],
+                |r| r.get(0),
+            )
+            .expect("count remaining");
+        assert_eq!(remaining, 0);
     }
 }
