@@ -5,9 +5,11 @@
 //!   `prefs.rs`) owns every *write* to these signals and implements the command methods.
 //! - The **UI** (`player/ui/*`, `pages/watch.rs`) only *reads* signals and *calls* commands. It never
 //!   touches the `<video>` element, hls.js, jassub, or libbitsub directly.
-//! - Until the real engine lands, commands are served by [`super::preview`], which simulates
-//!   playback so the UI can be built and screenshotted in isolation. The engine replaces the
-//!   `PREVIEW` dispatch below with real implementations and deletes `preview.rs`.
+//! - Commands dispatch to [`super::engine`], which serves the real playback backend and routes
+//!   `preview-*` ids to the demo-only [`super::preview`] backend strictly when
+//!   `PublicConfig.demo_mode` is true.
+
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use leptos::prelude::*;
 use mchub_models::{
@@ -376,8 +378,22 @@ pub struct PlayerController {
 
     // ----- diagnostics & prefs -----
     pub stats: RwSignal<PlaybackStats>,
+    /// True while the Playback info (stats) panel is visible; enables 5 s server stats polling.
+    pub stats_open: RwSignal<bool>,
+    /// True when [`PlayerStatus::AwaitingStart`] was entered because browser autoplay was blocked.
+    pub autoplay_blocked: RwSignal<bool>,
+    /// Latest measured automatic-quality cap in bits/s (displayed on the Auto quality row).
+    pub estimated_auto_bitrate: RwSignal<Option<u64>>,
     pub prefs: RwSignal<PlayerLocalPrefs>,
+
+    // ----- private engine routing state -----
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    instance_id: u64,
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    app_ctx: Option<crate::AppContext>,
 }
+
+static NEXT_CONTROLLER_ID: AtomicU64 = AtomicU64::new(1);
 
 impl Default for PlayerController {
     fn default() -> Self {
@@ -387,7 +403,9 @@ impl Default for PlayerController {
 
 impl PlayerController {
     pub fn new() -> Self {
-        let prefs = PlayerLocalPrefs::default();
+        let prefs = super::prefs::load_prefs();
+        let instance_id = NEXT_CONTROLLER_ID.fetch_add(1, Ordering::Relaxed);
+        let app_ctx = use_context::<crate::AppContext>();
         Self {
             requested_item_id: RwSignal::new(None),
             status: RwSignal::new(PlayerStatus::Idle),
@@ -421,7 +439,43 @@ impl PlayerController {
             active_segment: RwSignal::new(None),
             up_next: RwSignal::new(None),
             stats: RwSignal::new(PlaybackStats::default()),
+            stats_open: RwSignal::new(false),
+            autoplay_blocked: RwSignal::new(false),
+            estimated_auto_bitrate: RwSignal::new(None),
             prefs: RwSignal::new(prefs),
+            instance_id,
+            app_ctx,
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn instance_id(&self) -> u64 {
+        self.instance_id
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn demo_mode(&self) -> Option<bool> {
+        self.app_ctx
+            .and_then(|ctx| {
+                ctx.config
+                    .try_with_untracked(|c| c.as_ref().map(|cfg| cfg.demo_mode))
+            })
+            .flatten()
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn cache_public_config(&self, cfg: mchub_models::PublicConfig) {
+        if let Some(ctx) = self.app_ctx {
+            if ctx.config.try_with_untracked(Option::is_none) == Some(true) {
+                let _ = ctx.config.try_set(Some(cfg));
+            }
+        }
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub(super) fn replace_path(&self, path: &str) {
+        if let Some(ctx) = self.app_ctx.or_else(use_context::<crate::AppContext>) {
+            ctx.replace_path(path);
         }
     }
 
@@ -449,37 +503,37 @@ impl PlayerController {
 
     /// Bind to the mounted DOM. Called once by the UI after the surface mounts.
     pub fn attach(&self, dom: PlayerDom) {
-        super::preview::attach(*self, dom);
+        super::engine::attach(*self, dom);
     }
 
     /// Load item metadata and (depending on `opts.start`) start playback.
     pub fn open(&self, item_id: &str, opts: OpenOptions) {
-        super::preview::open(*self, item_id, opts);
+        super::engine::open(*self, item_id, opts);
     }
 
     /// Start (or restart) playback of the loaded item from `at`.
     pub fn start(&self, at: StartAt) {
-        super::preview::start(*self, at);
+        super::engine::start(*self, at);
     }
 
     /// Replace the current item in place (episode list, next/previous, channel zapping).
     /// Updates the URL with `history.replaceState` to `/watch/{item_id}`.
     pub fn play_item(&self, item_id: &str, at: Option<StartAt>) {
-        super::preview::play_item(*self, item_id, at);
+        super::engine::play_item(*self, item_id, at);
     }
 
     pub fn play(&self) {
-        super::preview::play(*self);
+        super::engine::play(*self);
     }
 
     pub fn pause(&self) {
-        super::preview::pause(*self);
+        super::engine::pause(*self);
     }
 
     pub fn toggle_play(&self) {
         if matches!(
-            self.status.get_untracked(),
-            PlayerStatus::Playing | PlayerStatus::Buffering
+            self.status.try_get_untracked(),
+            Some(PlayerStatus::Playing | PlayerStatus::Buffering)
         ) {
             self.pause();
         } else {
@@ -489,114 +543,120 @@ impl PlayerController {
 
     /// Absolute seek (clamped to the seekable range).
     pub fn seek_to(&self, secs: f64) {
-        super::preview::seek_to(*self, secs);
+        super::engine::seek_to(*self, secs);
     }
 
     /// Relative seek.
     pub fn seek_by(&self, delta_secs: f64) {
-        let target = self.position_secs.get_untracked() + delta_secs;
+        let target = self.position_secs.try_get_untracked().unwrap_or(0.0) + delta_secs;
         self.seek_to(target);
     }
 
     /// Step one frame while paused (`forward = false` steps back).
     pub fn frame_step(&self, forward: bool) {
-        super::preview::frame_step(*self, forward);
+        super::engine::frame_step(*self, forward);
     }
 
     pub fn set_volume(&self, volume: f64) {
-        super::preview::set_volume(*self, volume);
+        super::engine::set_volume(*self, volume);
     }
 
     pub fn set_muted(&self, muted: bool) {
-        super::preview::set_muted(*self, muted);
+        super::engine::set_muted(*self, muted);
     }
 
     pub fn toggle_mute(&self) {
-        self.set_muted(!self.muted.get_untracked());
+        self.set_muted(!self.muted.try_get_untracked().unwrap_or(false));
     }
 
     pub fn set_playback_rate(&self, rate: f64) {
-        super::preview::set_playback_rate(*self, rate);
+        super::engine::set_playback_rate(*self, rate);
     }
 
     /// Switch audio track (may renegotiate the stream).
     pub fn select_audio(&self, index: i32) {
-        super::preview::select_audio(*self, index);
+        super::engine::select_audio(*self, index);
     }
 
     /// Switch subtitle track; `None` turns subtitles off. Burn-in tracks renegotiate.
     pub fn select_subtitle(&self, index: Option<i32>) {
-        super::preview::select_subtitle(*self, index);
+        super::engine::select_subtitle(*self, index);
     }
 
     /// Secondary text subtitle (text renderer only); `None` turns it off.
     pub fn select_secondary_subtitle(&self, index: Option<i32>) {
-        super::preview::select_secondary_subtitle(*self, index);
+        super::engine::select_secondary_subtitle(*self, index);
     }
 
     pub fn set_subtitle_offset(&self, secs: f64) {
-        super::preview::set_subtitle_offset(*self, secs);
+        super::engine::set_subtitle_offset(*self, secs);
     }
 
     pub fn set_quality(&self, quality: QualityPreference) {
-        super::preview::set_quality(*self, quality);
+        super::engine::set_quality(*self, quality);
     }
 
     /// Switch to another version (media source) of the same item.
     pub fn select_version(&self, media_source_id: &str) {
-        super::preview::select_version(*self, media_source_id);
+        super::engine::select_version(*self, media_source_id);
     }
 
     pub fn set_aspect(&self, aspect: AspectMode) {
-        super::preview::set_aspect(*self, aspect);
+        super::engine::set_aspect(*self, aspect);
     }
 
     pub fn toggle_fullscreen(&self) {
-        super::preview::toggle_fullscreen(*self);
+        super::engine::toggle_fullscreen(*self);
     }
 
     pub fn toggle_pip(&self) {
-        super::preview::toggle_pip(*self);
+        super::engine::toggle_pip(*self);
     }
 
     /// Safari AirPlay device picker.
     pub fn show_airplay_picker(&self) {
-        super::preview::show_airplay_picker(*self);
+        super::engine::show_airplay_picker(*self);
     }
 
     /// Seek to the end of [`Self::active_segment`].
     pub fn skip_segment(&self) {
-        super::preview::skip_segment(*self);
+        super::engine::skip_segment(*self);
     }
 
     pub fn play_next(&self) {
-        super::preview::play_next(*self);
+        super::engine::play_next(*self);
     }
 
     pub fn play_previous(&self) {
-        super::preview::play_previous(*self);
+        super::engine::play_previous(*self);
     }
 
     /// Hide the Up Next card and cancel any countdown for this item.
     pub fn cancel_up_next(&self) {
-        super::preview::cancel_up_next(*self);
+        super::engine::cancel_up_next(*self);
+    }
+
+    /// Notify the engine whether the Playback info (stats) panel is open (controls 5 s server
+    /// stats polling per `docs/NATIVE_PLAYER.md` §4.4).
+    pub fn set_stats_open(&self, open: bool) {
+        super::engine::set_stats_open(*self, open);
     }
 
     /// Persist new device-local preferences and apply them (volume, subtitle appearance, ...).
     pub fn update_prefs(&self, update: impl FnOnce(&mut PlayerLocalPrefs)) {
-        let mut next = self.prefs.get_untracked();
+        let mut next = self.prefs.try_get_untracked().unwrap_or_default();
         update(&mut next);
-        super::preview::update_prefs(*self, next);
+        super::engine::update_prefs(*self, next);
     }
 
     /// Retry after a recoverable error (renegotiates at the last position).
     pub fn retry(&self) {
-        super::preview::retry(*self);
+        super::engine::retry(*self);
     }
 
     /// Report `Stopped`, release the stream handle and every renderer, and detach from the DOM.
     /// Called by the page on unmount; also wired to `pagehide` by the engine.
     pub fn close(&self) {
-        super::preview::close(*self);
+        super::engine::close(*self);
     }
 }

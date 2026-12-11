@@ -1,11 +1,13 @@
-//! Preview engine: simulates playback so the player UI can be built and screenshotted without a
-//! server or real media. The real engine replaces every function here and deletes this file.
+//! Demo-only preview engine: simulates playback for `preview-*` ids when
+//! `PublicConfig.demo_mode` is true (see `docs/NATIVE_PLAYER.md` §7.10).
 //!
-//! Fixture ids (any other id plays the episode fixture):
+//! Fixture ids (any other `preview-*` id plays the episode fixture):
 //! - `preview-ep-1` … `preview-ep-8`: episodes of a fictional show (ep 2 has a resume point).
 //! - `preview-movie`: a movie with chapters and no queue.
 //! - `preview-live`: a live TV channel (not seekable) with a channel guide in `episodes`.
 //! - `preview-error`: fails with a recoverable "no compatible stream" error.
+
+#![cfg(target_arch = "wasm32")]
 
 use std::cell::{Cell, RefCell};
 
@@ -199,9 +201,8 @@ pub(super) fn start(ctrl: PlayerController, at: StartAt) {
 }
 
 pub(super) fn play_item(ctrl: PlayerController, item_id: &str, at: Option<StartAt>) {
-    if let Some(app) = use_context::<crate::AppContext>() {
-        app.replace_path(&format!("/watch/{item_id}"));
-    }
+    ctrl.requested_item_id.set(Some(item_id.to_string()));
+    ctrl.replace_path(&format!("/watch/{item_id}"));
     open(
         ctrl,
         item_id,
@@ -371,6 +372,12 @@ pub(super) fn select_version(ctrl: PlayerController, media_source_id: &str) {
 pub(super) fn set_aspect(ctrl: PlayerController, aspect: super::controller::AspectMode) {
     ctrl.aspect.set(aspect);
     ctrl.prefs.update(|p| p.aspect = aspect);
+    DOM.with(|slot| {
+        if let Some(dom) = slot.borrow().as_ref() {
+            let _ = web_sys::HtmlElement::style(&dom.video)
+                .set_property("object-fit", super::engine::aspect_object_fit(aspect));
+        }
+    });
 }
 
 pub(super) fn toggle_fullscreen(ctrl: PlayerController) {

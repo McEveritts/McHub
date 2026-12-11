@@ -597,6 +597,10 @@ Rules:
   non-empty.
 - `secondary_audio` is true only if `HTMLMediaElement.audioTracks` exists (Safari).
 - `max_audio_channels` is 6 when E-AC-3/AC-3 is supported or on desktop, otherwise 2.
+- `subtitles.ass` requires `WebAssembly`, `Worker`, and
+  `HTMLCanvasElement.prototype.transferControlToOffscreen` (used by jassub 2.5.38).
+- Dolby Vision `decodingInfo` entries are only queried when `canPlayType` recognizes the codec
+  string on that browser, avoiding spurious MIME-parser warnings.
 
 ### 7.2 Stream attachment
 
@@ -662,7 +666,13 @@ new session's tracks against the previous selection:
 - title match: +2
 - forced/SDH flags match: +1
 
-If the best match differs from the server default, renegotiate *before* attaching media.
+If the best match differs from the server default (score ≥ 2 so unrelated subtitle tracks matching
+only forced/SDH flags do not override the default), renegotiate *before* attaching media.
+
+**Additional controller signals.** Beyond the frozen skeleton surface, `PlayerController` exposes
+`stats_open: RwSignal<bool>` (paired with `set_stats_open(bool)` to start/stop the 5 s §4.4 server
+stats poll), `autoplay_blocked: RwSignal<bool>` (distinguishes an autoplay-rejected `AwaitingStart`
+from a resume prompt), and `estimated_auto_bitrate: RwSignal<Option<u64>>` (the measured Auto cap).
 
 ### 7.5 Error fallback ladder
 
@@ -692,15 +702,29 @@ lasts more than 45 s, raise a recoverable error.
     are stripped.
   - Drive `active_cues`/`secondary_cues` from `requestAnimationFrame`, throttled to about
     10 Hz, at `position - subtitle_offset_secs`.
-- **ASS:** jassub with `canvas: ass_canvas`. Options:
-  - `subUrl: source_url`, `fonts: session.fonts` plus the bundled `default.woff2`
-  - `workerUrl`/`wasmUrl`/`modernWasmUrl` under `/player/vendor/jassub-2.5.38/`
-  - `timeOffset`: the subtitle offset
+- **ASS:** jassub 2.5.38 with `canvas: ass_canvas`. Options:
+  - `subUrl: source_url`, `fonts: session.fonts` plus the bundled `default.woff2`,
+    `availableFonts: { "liberation sans": default.woff2 }`, `defaultFont: "liberation sans"`, and
+    `queryFonts: false` (under `connect-src 'self'`).
+  - `workerUrl` (`/player/vendor/jassub-2.5.38/jassub-worker.js`) plus `wasmUrl`,
+    `modernWasmUrl`, `wasmWorkerUrl`, and `modernWasmWorkerUrl` under
+    `/player/vendor/jassub-2.5.38/wasm/`.
+  - `timeOffset`: `-subtitle_offset_secs` (positive `subtitle_offset_secs` delays subtitles, while
+    jassub adds `timeOffset` to `mediaTime`).
 
-  The engine sizes and positions the canvas over the video's content box using CSSOM
-  (`style.setProperty`) and calls `resize()` when the video size changes.
-- **Bitmap:** libbitsub `PgsRenderer`/`VobSubRenderer` with `bitmap_canvas`, `source_url`, and
-  the time offset. If it fails to initialise, renegotiate with burn-in.
+  Because jassub 2.5.38 calls `transferControlToOffscreen()` once per element and removes the
+  canvas in `destroy()`, `player-bridge.js` inserts a clean clone in the same DOM slot on teardown
+  so subsequent ASS tracks attach cleanly. If jassub fails to initialise, the engine falls back to
+  text cues from `events_url` when present. The engine sizes and positions the canvas over the
+  video's content box using CSSOM (`style.setProperty`) and calls `resize()` when the video size or
+  aspect mode changes.
+- **Bitmap:** libbitsub `PgsRenderer`/`VobSubRenderer`/`DvbRenderer` with `bitmap_canvas`,
+  `source_url`, `offscreenRender: false`, and `timeOffset: -subtitle_offset_secs`. For VobSub
+  tracks served from a `.sub` URL whose first 4 bytes are the Matroska/EBML header
+  (`1A 45 DF A3`), the bridge fetches the bytes into `subContent` with `fileName: "subtitle.mks"`
+  so `VobSubRenderer` does not request a missing sibling `.idx`. On dispose, the bridge swaps in a
+  fresh clone to clear any prior GPU context lock. If initialisation or loading fails, the engine
+  renegotiates once per track with `burn_in_subtitles: true`.
 - **Burn-in:** renegotiate with `subtitle_stream_index` and `burn_in_subtitles: true`. Selecting
   another track, or Off, while burned in renegotiates without burn-in.
 - **iOS:** native fullscreen hides DOM overlays. For a text track, add
@@ -1016,15 +1040,34 @@ The script:
 
 - downloads the pinned npm tarballs;
 - verifies the npm `integrity` sha512;
-- bundles the ESM entry points with esbuild (portable Node in `~/.cache`; Node is never needed at
+- installs bundling dependencies from the committed lockfile in `scripts/player-vendor/` using
+  `npm ci --ignore-scripts` inside `~/.cache/mchub-player-vendor/work` (portable Node.js `v22.14.0`
+  verified against nodejs.org `SHASUMS256` and pinned SHA-256 digests; Node is never needed at
   build or runtime);
-- writes `public/player/vendor/THIRD_PARTY_NOTICES.md`.
+- bundles the ESM entry points with esbuild (`scripts/player-vendor/bundle.mjs`) and strips
+  trailing `sourceMappingURL` comments (maps are not shipped);
+- writes `public/player/vendor/THIRD_PARTY_NOTICES.md` with package integrities, sizes, and
+  per-file SHA-256 digests.
 
 | Library | Version | License | Files |
 | --- | --- | --- | --- |
-| hls.js | 1.7.5 | Apache-2.0 | `hls.min.mjs`, `hls.worker.js`, `LICENSE` |
-| jassub | 2.5.38 | MIT + LGPL-2.1+ (libass) + FTL/GPL (FreeType) | `jassub.mjs` (bundled), `jassub-worker.js`, `jassub-worker.wasm`, `jassub-worker-modern.wasm`, `default.woff2`, license texts, source link |
-| libbitsub | 1.13.3 | MIT | `libbitsub.mjs` (bundled), `*.wasm`, `LICENSE` |
+| hls.js | 1.7.5 | Apache-2.0 | `hls.min.mjs`, `hls.worker.js`, `LICENSE`, `LICENSE-Apache-2.0.txt` |
+| jassub | 2.5.38 | MIT + bundled `abslink` (Apache-2.0) / `throughput` (MIT); WASM statically links libass (ISC), GNU FriBidi (LGPL-2.1+), FreeType (FTL/GPL-2.0), HarfBuzz (Old MIT), Brotli (MIT); `default.woff2` is Liberation Sans (OFL-1.1) | `jassub.mjs` (bundled), `jassub-worker.js` (bundled module worker), `wasm/jassub-worker.js`, `wasm/jassub-worker-modern.js`, `wasm/jassub-worker.wasm`, `wasm/jassub-worker-modern.wasm`, `default.woff2`, `LICENSE`, `LICENSE-LGPL-2.1.txt`, `LICENSE-FTL.txt`, `LICENSE-GPL-2.0.txt`; source link in `THIRD_PARTY_NOTICES.md` |
+| libbitsub | 1.13.3 | MIT | `libbitsub.mjs` (bundled), `libbitsub-worker.js` (extracted same-origin module worker), `pkg/libbitsub.js`, `pkg/libbitsub_bg.wasm`, `pkg-compat/libbitsub.js`, `pkg-compat/libbitsub_bg.wasm`, `LICENSE` |
+
+Bundle-time adjustments recorded in `scripts/player-vendor/bundle.mjs` and
+`public/player/vendor/THIRD_PARTY_NOTICES.md`:
+
+- **`jassub` `rvfc-polyfill` substitution:** upstream depends on GPL-3.0 `rvfc-polyfill` for a pure
+  side-effect `requestVideoFrameCallback` polyfill. To keep the bundle MIT-compatible, esbuild
+  aliases it to McHub's minimal MIT fallback shim (`scripts/player-vendor/rvfc-shim.js`).
+- **`jassub` `lfa-ponyfill` stub:** aliased to a no-op (`scripts/player-vendor/lfa-stub.js`)
+  because McHub enforces `connect-src 'self'` and sets `queryFonts: false`.
+- **`libbitsub` same-origin module worker:** upstream creates a `blob:` URL worker inside
+  `dist/ts/worker.js`, which would violate `worker-src 'self'`. Under libbitsub's MIT license, the
+  bundler extracts `createWorkerScript()` verbatim into `libbitsub-worker.js`, instantiates it via
+  `new URL('./libbitsub-worker.js', import.meta.url)`, and rewrites relative `../../pkg/` and
+  `../../pkg-compat/` URLs to `./pkg/` and `./pkg-compat/`.
 
 The libraries are loaded lazily by `crates/mchub-web/js/player-bridge.js` (a wasm-bindgen module
 snippet) through `import()`. hls.js is loaded only for HLS streams, jassub only when an ASS track
