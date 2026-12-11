@@ -19,6 +19,11 @@ const esbuild = require("esbuild");
 const HLS_VER = process.env.HLS_VER || "1.7.5";
 const JASSUB_VER = process.env.JASSUB_VER || "2.5.38";
 const LIBBITSUB_VER = process.env.LIBBITSUB_VER || "1.13.3";
+// jassub does not tag npm releases upstream. This is the commit that npm published as
+// JASSUB_VER (2.5.38, published 2026-11-16); its pinned submodules are the statically
+// linked library sources referenced in the notices below.
+const JASSUB_SOURCE_COMMIT =
+  process.env.JASSUB_SOURCE_COMMIT || "fe37d397b19d328d549844f892f40aed3e5a4a9e";
 
 const HLS_INTEGRITY =
   process.env.HLS_INTEGRITY ||
@@ -285,14 +290,14 @@ directory and is never required to build or run McHub.
 - **License:** MIT (\`jassub-${JASSUB_VER}/LICENSE\`). Verified against the compiled WebAssembly binaries (\`wasm/jassub-worker.wasm\` and \`wasm/jassub-worker-modern.wasm\`), the prebuilt Emscripten modules statically link:
   - **libass** 0.17.5 (ISC; see \`jassub-${JASSUB_VER}/NOTICE.txt\`) — https://github.com/libass/libass
   - **GNU FriBidi** 1.0.16 (LGPL-2.1-or-later; see \`jassub-${JASSUB_VER}/LICENSE-LGPL-2.1.txt\`) — https://github.com/fribidi/fribidi
-  - **FreeType** (dual-licensed under the FreeType License (FTL) or GPL-2.0-or-later; McHub elects and redistributes FreeType under the FreeType License — see \`jassub-${JASSUB_VER}/LICENSE-FTL.txt\`. Portions of this software are copyright © 2026 The FreeType Project (www.freetype.org). All rights reserved.) — https://freetype.org/
+  - **FreeType** 2.14.3 (dual-licensed under the FreeType License (FTL) or GPL-2.0-or-later; McHub elects and redistributes FreeType under the FreeType License — see \`jassub-${JASSUB_VER}/LICENSE-FTL.txt\`. Portions of this software are copyright © 2026 The FreeType Project (www.freetype.org). All rights reserved.) — https://freetype.org/
   - **HarfBuzz** 8.5.0 (Old MIT / \`MIT-Modern-Variant\`; see \`jassub-${JASSUB_VER}/NOTICE.txt\`) — https://github.com/harfbuzz/harfbuzz
-  - **Brotli** (MIT; see \`jassub-${JASSUB_VER}/NOTICE.txt\`) — https://github.com/google/brotli
+  - **Brotli** 1.2.0 (MIT; see \`jassub-${JASSUB_VER}/NOTICE.txt\`) — https://github.com/google/brotli
   - **zlib** (Zlib License; see \`jassub-${JASSUB_VER}/NOTICE.txt\`) — https://zlib.net/
   - **Emscripten runtime & sysroot** (Emscripten under MIT / NCSA — MIT elected, musl libc under MIT, and LLVM libc++/libc++abi/compiler-rt under Apache-2.0 with LLVM Exception; see \`jassub-${JASSUB_VER}/NOTICE.txt\` and \`jassub-${JASSUB_VER}/LICENSE-Apache-2.0.txt\`) — https://emscripten.org/
   - *(Verified absent from these WASM builds: Fontconfig, Expat, and libunibreak.)*
 - **Bundled font:** **Liberation Sans** (\`default.woff2\`, SIL OFL-1.1; see \`jassub-${JASSUB_VER}/LICENSE-OFL-1.1.txt\`) — https://github.com/liberationfonts/liberation-fonts
-- **GNU FriBidi LGPL-2.1 relinking & corresponding source:** Under LGPL-2.1 §6, the corresponding source code, pinned submodules, and Emscripten build scripts needed to modify and relink FriBidi into the jassub WebAssembly modules are available at the upstream jassub tag: https://github.com/ThaUnknown/jassub/tree/v${JASSUB_VER}
+- **GNU FriBidi LGPL-2.1 relinking & corresponding source:** Under LGPL-2.1 §6, the corresponding source code, pinned submodules, and Emscripten build scripts needed to modify and relink FriBidi into the jassub WebAssembly modules are available in the upstream jassub source for this release (commit \`${JASSUB_SOURCE_COMMIT.slice(0, 12)}\`, published to npm as ${JASSUB_VER}; upstream does not tag releases): https://github.com/ThaUnknown/jassub/tree/${JASSUB_SOURCE_COMMIT}
 - **Tarball:** https://registry.npmjs.org/jassub/-/jassub-${JASSUB_VER}.tgz
 - **Integrity:** \`${JASSUB_INTEGRITY}\`
 - **Bundled JS dependencies** (see \`jassub-${JASSUB_VER}/NOTICE.txt\`):
@@ -304,7 +309,7 @@ directory and is never required to build or run McHub.
 
 ### libbitsub ${LIBBITSUB_VER}
 - **License:** MIT (\`libbitsub-${LIBBITSUB_VER}/LICENSE\`)
-- **Upstream:** https://github.com/altqx/libbitsub/tree/v${LIBBITSUB_VER}
+- **Upstream:** https://github.com/altqx/libbitsub/tree/${LIBBITSUB_VER}
 - **Tarball:** https://registry.npmjs.org/libbitsub/-/libbitsub-${LIBBITSUB_VER}.tgz
 - **Integrity:** \`${LIBBITSUB_INTEGRITY}\`
 - **Bundling modifications (under MIT license):**

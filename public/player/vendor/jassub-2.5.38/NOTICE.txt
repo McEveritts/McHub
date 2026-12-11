@@ -69,11 +69,13 @@ Repository: https://github.com/fribidi/fribidi
 GNU FriBidi is statically linked into the prebuilt jassub WebAssembly modules.
 Under LGPL-2.1 section 6, the corresponding source code, pinned submodules, and
 Emscripten build scripts needed to modify and relink FriBidi into the
-WebAssembly binaries are available at the upstream jassub v2.5.38 tag:
-https://github.com/ThaUnknown/jassub/tree/v2.5.38
+WebAssembly binaries are available in the upstream jassub source for this
+release. Upstream does not tag releases; npm published 2.5.38 from commit
+fe37d397b19d328d549844f892f40aed3e5a4a9e:
+https://github.com/ThaUnknown/jassub/tree/fe37d397b19d328d549844f892f40aed3e5a4a9e
 
 --------------------------------------------------------------------------------
-FreeType
+FreeType 2.14.3
 License: FreeType License (FTL) elected (dual-licensed FTL or GPL-2.0-or-later;
 see LICENSE-FTL.txt in this directory)
 Website: https://freetype.org/
@@ -111,7 +113,7 @@ AND THE COPYRIGHT HOLDER HAS NO OBLIGATION TO PROVIDE MAINTENANCE, SUPPORT,
 UPDATES, ENHANCEMENTS, OR MODIFICATIONS.
 
 --------------------------------------------------------------------------------
-Brotli
+Brotli 1.2.0
 License: MIT
 Repository: https://github.com/google/brotli
 
