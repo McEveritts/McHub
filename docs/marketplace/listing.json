@@ -11,13 +11,13 @@
     "jellyfin",
     "self-hosted"
   ],
-  "version": "0.1.6",
+  "version": "0.1.7",
   "license": "MIT",
   "repository": "https://github.com/McEveritts/McHub",
   "documentation_url": "https://github.com/McEveritts/McHub#readme",
   "icon": "assets/icon.svg",
   "container": {
-    "image": "ghcr.io/mceveritts/mchub:0.1.6",
+    "image": "ghcr.io/mceveritts/mchub:0.1.7",
     "architectures": [
       "linux/amd64",
       "linux/arm64"

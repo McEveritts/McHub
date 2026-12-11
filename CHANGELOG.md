@@ -4,6 +4,12 @@ All notable changes to **McHub** are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.7] - 2026-12-11
+
+### Changed
+- **Dependencies**: Upgraded `axum` 0.8 (`0.8.9`, migrating route paths to `{param}`/`{*wildcard}`, native async `FromRequestParts` for `AuthUser`, `OptionalConnectInfo`, and `Utf8Bytes`/`Bytes` WebSocket frames), `aes-gcm` 0.11 (`0.11.1`, replacing deprecated `from_slice` with `From`/`TryFrom`), `base64` 0.23 (`0.23.1`), and `gloo-events` 0.3 (`0.3.1`), merging Dependabot PRs #5–#8.
+- **GitHub Actions**: Upgraded Docker release workflow actions (`docker/build-push-action` v7, `docker/login-action` v4, `docker/metadata-action` v6, `docker/setup-buildx-action` v4), merging Dependabot PRs #1–#4.
+
 ## [0.1.6] - 2026-12-11
 
 ### Fixed

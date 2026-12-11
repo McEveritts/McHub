@@ -1,7 +1,7 @@
 # McHub Architecture & Shared Contracts
 
 **Example Public URL:** `https://hub.example.com`
-**Stack:** Rust (Axum 0.7 + bundled SQLite `rusqlite` WAL + AES-256-GCM + `reqwest` rustls) + Leptos 0.8 CSR WebAssembly (`mchub-web`, built with `trunk`).
+**Stack:** Rust (Axum 0.8 + bundled SQLite `rusqlite` WAL + AES-256-GCM + `reqwest` rustls) + Leptos 0.8 CSR WebAssembly (`mchub-web`, built with `trunk`).
 **Design System:** AetherFlow UI v2 ("Softened A") — flat fill-first surfaces (`--af-bg-canvas`, `--af-v2-surface-1/2/3/sunken`), faint subtle edges (`--af-v2-border-subtle`), 3-step radius scale (`6px` / `8px` / `12px`, plus `0`, `4px`, `50%`), zero CSS gradients, zero `backdrop-filter`, zero `text-shadow`/`drop-shadow()`, overlay-only `box-shadow`, 2px left-rule callouts, one solid filled primary CTA per active view, strict CSP (`style-src 'self'`, zero inline `style="..."` in Rust templates), complete dark & light theme parity, `AF Inter` self-hosted variable font, 24×24 Lucide stroke icons, >=44px/48px touch targets, foldable viewport-segment layouts, and reduced motion support.
 
 ---

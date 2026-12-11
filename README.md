@@ -21,7 +21,7 @@
 ## Workspace layout
 
 - [`crates/mchub-models`](crates/mchub-models) — Shared `serde` DTOs, validation bounds, and canonical enums compiled for both native and `wasm32-unknown-unknown`.
-- [`crates/mchub-server`](crates/mchub-server) — Axum 0.7 backend, bundled SQLite (`rusqlite` WAL), AES-256-GCM token vault, Jellyfin client, Jellyseerr SSO authenticating reverse proxy, WebSocket chat broker, sync engine, and issue tracker API.
+- [`crates/mchub-server`](crates/mchub-server) — Axum 0.8 backend, bundled SQLite (`rusqlite` WAL), AES-256-GCM token vault, Jellyfin client, Jellyseerr SSO authenticating reverse proxy, WebSocket chat broker, sync engine, and issue tracker API.
 - [`crates/mchub-web`](crates/mchub-web) — Leptos 0.8 CSR WebAssembly SPA styled via [`styles/mchub.css`](styles/mchub.css).
 - [`deploy/`](deploy) — Hardened `systemd` unit ([`mchub.service`](deploy/mchub.service)) and reverse-proxy templates ([`Caddyfile.example`](deploy/Caddyfile.example), [`nginx.conf.example`](deploy/nginx.conf.example)).
 - [`scripts/`](scripts) — `build.sh` (full WASM + native release build), `dev.sh` (local runner with optional `--demo`), and `finalize_dist.py` (Trunk CSP post-build hook).
