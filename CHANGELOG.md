@@ -4,8 +4,14 @@ All notable changes to **McHub** are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-11
+
 ### Fixed
-- **Seerr v3 / Next.js Turbopack chunk registration**: Left `/_next/*` HTML asset URLs root-relative in the `/seerr-proxy/` HTML rewriter so they load through the authenticated `/_next/*` root passthrough and match Turbopack's literal `<script src>` chunk keys instead of stalling client hydration.
+- **Seerr v3 / Next.js Turbopack chunk registration**: Left `/_next/*` HTML asset URLs root-relative in the `/seerr-proxy/` HTML rewriter so they load through the authenticated `/_next/*` root passthrough and match Turbopack's literal `<script src>` chunk keys instead of stalling client hydration, which had left the embedded Requests page frozen on the Discover spinner on every device.
+- **Chat media tag search ("Unknown media kind: all")**: Clicking a tagged movie or TV show in chat now opens Home with the canonical All filter instead of failing with `Search error: Unknown media kind: all`. `/api/hub/media/search` treats `all`/`any` as no filter (unknown kinds still return `400`), and synced workspace state folds `all`/`any` into `""` on save and load, so devices that already stored the bad value heal without a migration.
+
+### Changed
+- **Rust 1.95 clippy**: Cleared the eight `mchub-web` clippy errors (`collapsible_match`, `nonminimal_bool`, `overly_complex_bool_expr`) introduced by Rust 1.95, with no behavior change.
 
 ## [0.1.5] - 2026-12-10
 
