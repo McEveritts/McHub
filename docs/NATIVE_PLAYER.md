@@ -1185,7 +1185,9 @@ is selected, and libbitsub only for bitmap tracks.
     - live bare paths accepted.
   - Allowlist tests, Range passthrough tests (206/416/HEAD), handle ownership tests (foreign
     session → 404), CSRF tests, the reaper test, and route/path-builder parity tests.
-- **End to end** (Playwright with Chrome for Testing, McHub against the real Jellyfin 12.4).
+- **End to end** (Playwright, McHub against the real Jellyfin 12.4). The suite runs in both Chrome for
+  Testing and Firefox, which take different negotiation paths: the multi-track and PGS items
+  direct-play in Chrome but transcode over hls.js in Firefox.
   Each scenario checks Jellyfin's `/Sessions` for the play method, pause state and `Stopped`.
   It fails on any of these:
   - a cross-origin request from the page;
