@@ -3150,7 +3150,7 @@ html[data-theme="light"] .mh-diag-card .af-v2-facts {
   transition: background-color 140ms ease, border-color 140ms ease;
 }
 
-.mh-pref-row:hover:not(:disabled) {
+.mh-pref-row:hover:not(:disabled):not([aria-disabled="true"]) {
   background-color: var(--af-v2-surface-2);
   border-color: var(--af-v2-border-default);
 }
@@ -3160,8 +3160,13 @@ html[data-theme="light"] .mh-diag-card .af-v2-facts {
   outline-offset: 2px;
 }
 
-.mh-pref-row:disabled {
+.mh-pref-row:disabled,
+.mh-pref-row[aria-disabled="true"] {
   opacity: 0.65;
+  cursor: not-allowed;
+}
+
+.mh-pref-row[aria-busy="true"] {
   cursor: wait;
 }
 
@@ -3224,7 +3229,16 @@ html[data-theme="light"] .mh-diag-card .af-v2-facts {
   border-radius: 50%;
   background-color: var(--af-fg-on-accent);
   transform: translateX(0);
-  transition: transform 140ms ease;
+  transition: transform 140ms ease, background-color 140ms ease;
+}
+
+/* Keep specificity at (0, 1, 0) via :where() so @media (forced-colors: active) wins cleanly. */
+:where(html[data-theme="light"]) .mh-switch:where(:not(.mh-switch--on)) {
+  border-color: var(--af-border-control);
+}
+
+:where(html[data-theme="light"] .mh-switch:not(.mh-switch--on)) .mh-switch-thumb {
+  background-color: var(--af-fg-muted);
 }
 
 .mh-switch--on .mh-switch-thumb {
@@ -6034,10 +6048,17 @@ html[data-theme="light"] .mh-diag-card .af-v2-facts {
   border-color: var(--af-v2-border-subtle);
 }
 
+.mh-bell-icon-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
 .mh-bell-badge {
   position: absolute;
-  top: -3px;
-  right: -5px;
+  top: -8px;
+  right: -9px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -10052,6 +10073,46 @@ html[data-theme="light"] .mh-audit-row .mh-upd-log {
     background: HighlightText;
   }
 
+  .mh-pref-row:disabled,
+  .mh-pref-row[aria-disabled="true"] {
+    opacity: 1;
+    border-color: GrayText;
+    color: GrayText;
+  }
+
+  .mh-pref-row:disabled .mh-pref-title,
+  .mh-pref-row:disabled .mh-pref-hint,
+  .mh-pref-row[aria-disabled="true"] .mh-pref-title,
+  .mh-pref-row[aria-disabled="true"] .mh-pref-hint {
+    color: GrayText;
+  }
+
+  .mh-pref-row:disabled .mh-switch,
+  .mh-pref-row[aria-disabled="true"] .mh-switch {
+    background: Canvas;
+    border-color: GrayText;
+  }
+
+  .mh-pref-row:disabled .mh-switch-thumb,
+  .mh-pref-row[aria-disabled="true"] .mh-switch-thumb {
+    background: GrayText;
+  }
+
+  .mh-pref-row:disabled .mh-switch[aria-checked="true"],
+  .mh-pref-row:disabled .mh-switch.mh-switch--on,
+  .mh-pref-row[aria-disabled="true"] .mh-switch[aria-checked="true"],
+  .mh-pref-row[aria-disabled="true"] .mh-switch.mh-switch--on {
+    background: GrayText;
+    border-color: GrayText;
+  }
+
+  .mh-pref-row:disabled .mh-switch[aria-checked="true"] .mh-switch-thumb,
+  .mh-pref-row:disabled .mh-switch.mh-switch--on .mh-switch-thumb,
+  .mh-pref-row[aria-disabled="true"] .mh-switch[aria-checked="true"] .mh-switch-thumb,
+  .mh-pref-row[aria-disabled="true"] .mh-switch.mh-switch--on .mh-switch-thumb {
+    background: Canvas;
+  }
+
   :focus-visible,
   .af-v2-input:focus-visible,
   .af-v2-textarea:focus-visible,
@@ -10151,8 +10212,8 @@ html[data-text-size="large"] .mh-bell-btn {
 }
 
 html[data-text-size="large"] .mh-bell-badge {
-  top: -3px;
-  right: -5px;
+  top: -8px;
+  right: -9px;
   font-size: 12px;
 }
 

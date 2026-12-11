@@ -735,20 +735,22 @@ pub fn NotificationBell() -> impl IntoView {
                 title="Notifications"
                 on:click=move |_| open.update(|v| *v = !*v)
             >
-                <Icon name=IconName::Bell />
-                {move || {
-                    let count = ctx.unread_notifications.get();
-                    (count > 0).then(|| {
-                        let label = if count > 99 {
-                            "99+".to_string()
-                        } else {
-                            count.to_string()
-                        };
-                        view! {
-                            <span class="mh-bell-badge" aria-hidden="true">{label}</span>
-                        }
-                    })
-                }}
+                <span class="mh-bell-icon-wrap">
+                    <Icon name=IconName::Bell />
+                    {move || {
+                        let count = ctx.unread_notifications.get();
+                        (count > 0).then(|| {
+                            let label = if count > 99 {
+                                "99+".to_string()
+                            } else {
+                                count.to_string()
+                            };
+                            view! {
+                                <span class="mh-bell-badge" aria-hidden="true">{label}</span>
+                            }
+                        })
+                    }}
+                </span>
             </button>
 
             <Show when=move || open.get()>

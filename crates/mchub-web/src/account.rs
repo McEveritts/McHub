@@ -405,6 +405,7 @@ pub fn NotificationSettingsModal(open: RwSignal<bool>) -> impl IntoView {
     let push_busy = RwSignal::new(false);
     let push_denied = RwSignal::new(false);
     let push_supported = RwSignal::new(false);
+    let push_unavailable = RwSignal::new(false);
     let push_toggling = StoredValue::new(false);
     let push_load_gen = StoredValue::new(0u64);
 
@@ -437,6 +438,7 @@ pub fn NotificationSettingsModal(open: RwSignal<bool>) -> impl IntoView {
                 let _ = push_vapid_key.try_set(None);
                 let _ = push_subscribed.try_set(false);
                 let _ = push_denied.try_set(false);
+                let _ = push_unavailable.try_set(false);
                 let _ = push_busy.try_set(false);
                 return;
             };
@@ -445,6 +447,7 @@ pub fn NotificationSettingsModal(open: RwSignal<bool>) -> impl IntoView {
             let server_key = key.clone();
             let _ = push_vapid_key.try_set(Some(key));
             let _ = push_supported.try_set(supported);
+            let _ = push_unavailable.try_set(false);
             if !supported {
                 let _ = push_denied.try_set(false);
                 let _ = push_subscribed.try_set(false);
@@ -495,7 +498,7 @@ pub fn NotificationSettingsModal(open: RwSignal<bool>) -> impl IntoView {
                                 return;
                             }
                             let _ = push_subscribed.try_set(false);
-                            let _ = push_supported.try_set(false);
+                            let _ = push_unavailable.try_set(true);
                         }
                     }
                 }
@@ -504,7 +507,7 @@ pub fn NotificationSettingsModal(open: RwSignal<bool>) -> impl IntoView {
                         return;
                     }
                     let _ = push_subscribed.try_set(false);
-                    let _ = push_supported.try_set(false);
+                    let _ = push_unavailable.try_set(true);
                 }
             }
             let _ = push_busy.try_set(false);
@@ -601,6 +604,7 @@ pub fn NotificationSettingsModal(open: RwSignal<bool>) -> impl IntoView {
     let toggle_push = move || {
         if push_busy.get_untracked()
             || !push_supported.get_untracked()
+            || push_unavailable.get_untracked()
             || push_denied.get_untracked()
         {
             return;
@@ -683,6 +687,10 @@ pub fn NotificationSettingsModal(open: RwSignal<bool>) -> impl IntoView {
                 if perm != "granted" {
                     if perm == "denied" {
                         let _ = push_denied.try_set(true);
+                        ctx.show_toast(
+                            "warn",
+                            "Browser notifications are blocked in your browser settings.",
+                        );
                     }
                     let _ = save_state.try_set(PrefSaveState::Idle);
                     let _ = push_toggling.try_set_value(false);
@@ -764,6 +772,7 @@ pub fn NotificationSettingsModal(open: RwSignal<bool>) -> impl IntoView {
                     role="dialog"
                     aria-modal="true"
                     aria-labelledby="notif-prefs-modal-title"
+                    aria-describedby="notif-prefs-modal-sub"
                     on:keydown=move |ev| {
                         if let Some(el) = dialog_ref.get_untracked() {
                             trap_tab_in_element(&ev, el.as_ref());
@@ -775,10 +784,10 @@ pub fn NotificationSettingsModal(open: RwSignal<bool>) -> impl IntoView {
                             <h2 id="notif-prefs-modal-title" class="mh-dialog-title">
                                 "Notification settings"
                             </h2>
-                            <p class="mh-dialog-sub">
+                            <p id="notif-prefs-modal-sub" class="mh-dialog-sub">
                                 {move || {
                                     if push_vapid_key.with(Option::is_some) {
-                                        "Choose which in-app and browser push notifications you receive."
+                                        "Choose which notifications you receive in McHub and on this device."
                                     } else {
                                         "Choose which in-app notifications you receive across your devices."
                                     }
@@ -841,7 +850,7 @@ pub fn NotificationSettingsModal(open: RwSignal<bool>) -> impl IntoView {
                             }
 
                             view! {
-                                <div class="mh-pref-list" role="group" aria-label="In-app notification toggles">
+                                <div class="mh-pref-list" role="group" aria-label="Notification preferences">
                                     {NotificationKind::ALL
                                         .into_iter()
                                         .map(|kind| {
@@ -857,6 +866,9 @@ pub fn NotificationSettingsModal(open: RwSignal<bool>) -> impl IntoView {
                                                         ctx.notification_prefs
                                                             .with(|p| p.is_enabled(kind))
                                                             .to_string()
+                                                    }
+                                                    aria-busy=move || {
+                                                        (saving_kind.get() == Some(kind)).to_string()
                                                     }
                                                     disabled=move || saving_kind.get().is_some()
                                                     on:click=move |_| toggle_kind(kind)
@@ -888,19 +900,29 @@ pub fn NotificationSettingsModal(open: RwSignal<bool>) -> impl IntoView {
                                             type="button"
                                             class="mh-pref-row"
                                             role="switch"
+                                            aria-labelledby="notif-pref-web-push-title"
+                                            aria-describedby="notif-pref-web-push-hint"
                                             aria-checked=move || push_subscribed.get().to_string()
-                                            aria-disabled=move || push_busy.get().to_string()
-                                            disabled=move || {
-                                                !push_supported.get() || push_denied.get()
+                                            aria-busy=move || push_busy.get().to_string()
+                                            aria-disabled=move || {
+                                                (push_busy.get()
+                                                    || !push_supported.get()
+                                                    || push_unavailable.get()
+                                                    || push_denied.get())
+                                                .to_string()
                                             }
                                             on:click=move |_| toggle_push()
                                         >
                                             <span class="mh-pref-copy">
-                                                <span class="mh-pref-title">"Browser push alerts"</span>
-                                                <span class="mh-pref-hint">
+                                                <span id="notif-pref-web-push-title" class="mh-pref-title">
+                                                    "Browser push alerts"
+                                                </span>
+                                                <span id="notif-pref-web-push-hint" class="mh-pref-hint">
                                                     {move || {
                                                         if !push_supported.get() {
                                                             "Not supported in this browser or context (requires HTTPS)."
+                                                        } else if push_unavailable.get() {
+                                                            "Service worker unavailable right now; reload to try again."
                                                         } else if push_denied.get() {
                                                             "Blocked in browser notification settings for this site."
                                                         } else if push_subscribed.get() {
