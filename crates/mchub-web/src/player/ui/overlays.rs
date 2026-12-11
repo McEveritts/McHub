@@ -610,7 +610,10 @@ pub fn ErrorOverlay(controller: PlayerController, ui: UiState) -> impl IntoView 
             }
             let offline = is_offline.get() || is_navigator_offline();
             let err = controller.error.get().unwrap_or_default();
-            let recoverable = offline || err.recoverable;
+            let recoverable = err.recoverable;
+            // Only a recoverable error retries when the connection returns (see the `online`
+            // listener), so only that card turns into the offline message.
+            let offline_retry = offline && recoverable;
             let item_meta = controller.item.with(|opt| {
                 let item = &opt.as_ref()?.item;
                 let t = item.title.trim();
@@ -625,14 +628,14 @@ pub fn ErrorOverlay(controller: PlayerController, ui: UiState) -> impl IntoView 
                     .map(str::to_string);
                 Some((t.to_string(), sub))
             });
-            let title = if offline {
+            let title = if offline_retry {
                 "You're offline".to_string()
             } else if err.title.trim().is_empty() {
                 "Playback ran into a problem".to_string()
             } else {
                 err.title
             };
-            let detail = if offline {
+            let detail = if offline_retry {
                 "Check your internet connection. Playback will retry automatically once you're back online."
                     .to_string()
             } else if err.detail.trim().is_empty() {

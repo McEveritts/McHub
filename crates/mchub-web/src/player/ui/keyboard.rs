@@ -197,14 +197,17 @@ fn clamped_seek_target(controller: PlayerController, delta_secs: f64) -> f64 {
     }
 }
 
-/// Whether the key event comes from a control in the top bar, centre row, or dock.
+/// Whether the key event comes from a control in the top bar, centre row, dock, or the corner
+/// stack (skip and Up Next), all of which pin the OSD while focused.
 fn target_in_osd(ev: &KeyboardEvent) -> bool {
     ev.target()
         .and_then(|t| t.dyn_into::<Element>().ok())
         .and_then(|el| {
-            el.closest(".mh-player-top, .mh-player-center-row, .mh-player-bottom")
-                .ok()
-                .flatten()
+            el.closest(
+                ".mh-player-top, .mh-player-center-row, .mh-player-bottom, .mh-player-corner-stack",
+            )
+            .ok()
+            .flatten()
         })
         .is_some()
 }

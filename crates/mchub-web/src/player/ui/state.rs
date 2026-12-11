@@ -410,8 +410,17 @@ impl UiState {
     /// the dialog was opened from the keyboard, focus then returns to that menu's or sheet's
     /// button.
     pub fn open_shortcuts(&self, trigger_id: Option<&str>, controller: PlayerController) {
-        let mut trigger = trigger_id.map(str::to_string);
-        if self.active_menu.try_get_untracked().flatten().is_some() {
+        let closing_menu = self.active_menu.try_get_untracked().flatten().is_some();
+        let closing_sheet = self.is_active_panel_modal_untracked();
+        // Focus inside a menu or sheet that is about to close (or on its container) won't exist
+        // when the dialog closes, so that layer's own button takes its place.
+        let mut trigger = trigger_id
+            .filter(|id| {
+                !(closing_menu && element_is_within(id, "#mhp-active-menu"))
+                    && !(closing_sheet && element_is_within(id, "#mhp-side-panel"))
+            })
+            .map(str::to_string);
+        if closing_menu {
             let menu_trigger = self
                 .menu_trigger_id
                 .try_update_value(|slot| slot.take())
@@ -419,7 +428,7 @@ impl UiState {
             let _ = self.active_menu.try_set(None);
             trigger = trigger.or(menu_trigger);
         }
-        if self.is_active_panel_modal_untracked() {
+        if closing_sheet {
             let panel_trigger = self
                 .panel_trigger_id
                 .try_update_value(|slot| slot.take())
@@ -455,9 +464,11 @@ impl UiState {
             let _ = self.focus_timer.try_update_value(|slot| slot.take());
             let _ = self.focus_in_osd.try_set(false);
             self.focus_stage();
-            if let Some(ctrl) = controller {
-                self.bump_osd(ctrl);
-            }
+        }
+        // Re-arm the auto-hide timer: a dialog or menu pinned the OSD while it was open, and
+        // focus landing on the stage doesn't bump it on its own.
+        if let Some(ctrl) = controller {
+            self.bump_osd(ctrl);
         }
     }
 
@@ -645,6 +656,15 @@ impl UiState {
 /// Each card's primary action, in the order the cards can appear.
 const CARD_PRIMARY_SELECTOR: &str = "#mhp-btn-resume, #mhp-btn-autoplay-play, #mhp-btn-end-next, \
      #mhp-btn-watch-again, #mhp-btn-retry, #mhp-btn-error-back";
+
+/// Whether the element with `id` matches `container` or sits inside it.
+fn element_is_within(id: &str, container: &str) -> bool {
+    web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.get_element_by_id(id))
+        .and_then(|el| el.closest(container).ok().flatten())
+        .is_some()
+}
 
 /// Whether keyboard focus has fallen back to `<body>` because its element was removed or hidden.
 pub fn focus_is_lost() -> bool {

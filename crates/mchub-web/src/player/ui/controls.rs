@@ -698,17 +698,21 @@ pub fn BottomBar(
             || controller.subtitle_offset_secs.get().abs() >= 0.05
     };
     // Lit when something in the Settings menu differs from its default. The subtitle offset and
-    // secondary subtitle live in the CC menu and light that button instead.
+    // secondary subtitle live in the CC menu and light that button instead. Live TV's Settings
+    // menu has no speed, repeat, skip-length, or segment rows, so those don't count there.
     let settings_modified = move || {
+        let always_shown = controller.quality.get() != QualityPreference::Auto
+            || controller.aspect.get() != AspectMode::Auto;
+        if always_shown || is_live() {
+            return always_shown;
+        }
         let defaults = PlayerLocalPrefs::default();
         let prefs_modified = controller.prefs.with(|p| {
             p.skip_back_secs != defaults.skip_back_secs
                 || p.skip_forward_secs != defaults.skip_forward_secs
                 || p.segment_actions != defaults.segment_actions
         });
-        controller.quality.get() != QualityPreference::Auto
-            || (controller.playback_rate.get() - 1.0).abs() >= 0.01
-            || controller.aspect.get() != AspectMode::Auto
+        (controller.playback_rate.get() - 1.0).abs() >= 0.01
             || ui.repeat_one.get()
             || prefs_modified
     };

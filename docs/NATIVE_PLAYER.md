@@ -1075,9 +1075,9 @@ Files: `crates/mchub-web/src/player/ui/{mod.rs, controls.rs, seek_bar.rs, menus.
     next item, "Watch again" (focused) and "Back". Cancelling Up Next only stops its countdown,
     so the end card still offers the next item.
   - **Error card:** the item title, the detail, Try again (when recoverable, focused), Report a
-    problem, and Back (primary and focused when the error isn't recoverable). When the browser is
-    offline, the card says so and hides Report. A recoverable error retries once the connection
-    returns.
+    problem, and Back (primary and focused when the error isn't recoverable). Report is hidden
+    while the browser is offline. A recoverable error's card then says "You're offline" and
+    retries once the connection returns; any other error keeps its own message.
   - **Stats panel** (top-left, monospace values, scrollable). It is hidden behind the resume,
     end, and error cards, and polls the server only while visible. It shows:
     - engine and play method;

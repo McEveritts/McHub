@@ -2206,11 +2206,11 @@ pub async fn handle_event(
     // `Start` and progress-type reports set the device session's Now Playing, so they wait for a
     // stop still in flight on the same device (see `PlayerRegistry::device_report_lock`). Pings
     // don't touch Now Playing.
-    let report_lock = state.player.device_report_lock(&handle.jf_device_id);
     let _report_guard = if req.kind == PlaybackEventKind::Ping {
         None
     } else {
-        tokio::time::timeout(REPORT_ORDER_WAIT, report_lock.write())
+        let report_lock = state.player.device_report_lock(&handle.jf_device_id);
+        tokio::time::timeout(REPORT_ORDER_WAIT, report_lock.write_owned())
             .await
             .ok()
     };
