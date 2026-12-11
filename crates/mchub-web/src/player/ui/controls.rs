@@ -50,6 +50,21 @@ fn after_pointer_action(ev: &MouseEvent, ui: UiState) {
     }
 }
 
+/// Move keyboard focus to the dock's play button, or to the stage when that button is hidden
+/// (compact layouts use the centre transport instead).
+fn focus_play_button(ui: UiState) {
+    match web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.get_element_by_id("mhp-btn-play"))
+        .and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok())
+    {
+        Some(btn) if btn.offset_parent().is_some() => {
+            let _ = btn.focus();
+        }
+        _ => ui.focus_stage(),
+    }
+}
+
 #[component]
 pub fn TopBar(controller: PlayerController, ui: UiState, visible: Signal<bool>) -> impl IntoView {
     let title = move || {
@@ -997,6 +1012,12 @@ pub fn BottomBar(
                                             controller.go_live();
                                             ui.show_feedback(FeedbackSide::Center, "Live", false);
                                             ui.announce("Jumped to live");
+                                            if ev.detail() == 0 {
+                                                // This button turns back into the static badge once
+                                                // playback reaches live, which would drop keyboard
+                                                // focus; hand it to the neighbouring play button.
+                                                focus_play_button(ui);
+                                            }
                                             after_pointer_action(&ev, ui);
                                             ui.bump_osd(controller);
                                         }
