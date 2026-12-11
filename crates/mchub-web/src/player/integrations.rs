@@ -4,27 +4,34 @@
 //! here.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
+use gloo_timers::callback::Timeout;
 use gloo_timers::future::TimeoutFuture;
 use leptos::prelude::*;
 use mchub_models::{
     is_valid_channel_slug, parse_message_segments, reaction_meta, ticks_to_secs,
     ChannelMessagesResponse, ChannelSummary, ChatMessage, MarkChannelReadRequest,
     MarkChannelReadResponse, MediaKind, MediaRef, MessageReactionsResponse, MessageSegment,
-    PlayerItemResponse, ReactionSummary, SendMessageRequest, ToggleReactionRequest, WsClientEvent,
-    WsServerEvent, MAX_CHAT_BODY_CHARS, MAX_MEDIA_DETAIL_CHARS, MAX_MEDIA_TITLE_CHARS,
-    REACTION_CHOICES,
+    Platform, PlaybackSession, PlayerItemResponse, ReactionSummary, SendMessageRequest,
+    ToggleReactionRequest, WsClientEvent, WsServerEvent, MAX_CHAT_BODY_CHARS,
+    MAX_MEDIA_DETAIL_CHARS, MAX_MEDIA_TITLE_CHARS, REACTION_CHOICES,
 };
 use wasm_bindgen_futures::spawn_local;
 
-use crate::api::{api_get, api_post, clean_display_name, fmt_date_time, fmt_short_time, iso_to_ms};
+use crate::api::{
+    api_get, api_post, clean_display_name, fmt_date_time, fmt_short_time,
+    humanize_transcode_reason, iso_to_ms,
+};
 use crate::components::{Avatar, EmptyState};
 use crate::icons::{Icon, IconName};
-use crate::player::PlayerController;
+use crate::player::{PlaybackStats, PlayerController, PlayerError};
 use crate::PendingIssueDraft;
 
 /// Number of recent top-level messages loaded and retained while following the live bottom.
 const MAX_PANEL_MESSAGES: usize = 50;
+/// Upper bound on retained messages even while scrolled up on a busy channel.
+const MAX_SCROLLED_PANEL_MESSAGES: usize = 300;
 /// Distance from the bottom (px) that still counts as following the latest messages.
 const NEAR_BOTTOM_PX: i32 = 80;
 /// Consecutive same-author messages inside this window reuse compact grouping (matches discuss.rs).
@@ -61,9 +68,25 @@ impl TitleMatch {
     }
 }
 
+#[derive(Clone, Debug)]
+struct StoredMessage {
+    msg: Arc<ChatMessage>,
+    created_ms: Option<f64>,
+}
+
+impl StoredMessage {
+    fn from_msg(msg: ChatMessage) -> Self {
+        let created_ms = iso_to_ms(&msg.created_at);
+        Self {
+            msg: Arc::new(msg),
+            created_ms,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PanelRow {
-    msg: Box<ChatMessage>,
+    msg: Arc<ChatMessage>,
     compact: bool,
     title_match: TitleMatch,
 }
@@ -330,11 +353,170 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     }
 }
 
+fn format_diag_bitrate(bps: u64) -> String {
+    if bps >= 1_000_000 {
+        let mbps = bps as f64 / 1_000_000.0;
+        if (mbps - mbps.round()).abs() < 0.05 && mbps >= 10.0 {
+            format!("{} Mbps", mbps.round() as u64)
+        } else {
+            format!("{mbps:.1} Mbps")
+        }
+    } else if bps >= 1_000 {
+        format!("{} kbps", (bps as f64 / 1_000.0).round() as u64)
+    } else {
+        format!("{bps} bps")
+    }
+}
+
+/// Build a compact, plain-text player diagnostics summary for `/issues?new=1`.
+fn build_player_diagnostics(
+    session: Option<&PlaybackSession>,
+    stats: &PlaybackStats,
+    selected_audio: Option<i32>,
+    error: Option<&PlayerError>,
+) -> Option<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let transcoding = stats.server.as_ref().and_then(|s| s.transcoding.as_ref());
+
+    if let Some(err) = error {
+        let title = err.title.trim();
+        let detail = err.detail.trim();
+        if !title.is_empty() && !detail.is_empty() {
+            lines.push(format!("Error: {title} — {detail}"));
+        } else if !title.is_empty() {
+            lines.push(format!("Error: {title}"));
+        } else if !detail.is_empty() {
+            lines.push(format!("Error: {detail}"));
+        }
+    }
+
+    let play_method = stats
+        .server
+        .as_ref()
+        .map(|s| s.play_method)
+        .or_else(|| session.map(|s| s.play_method));
+    if let Some(pm) = play_method {
+        let eng = stats.engine.trim();
+        if !eng.is_empty() {
+            lines.push(format!("Playback: {eng} · {}", pm.label()));
+        } else {
+            lines.push(format!("Playback: {}", pm.label()));
+        }
+    }
+
+    let raw_reasons = transcoding
+        .map(|t| t.transcode_reasons.as_slice())
+        .filter(|r| !r.is_empty())
+        .or_else(|| {
+            session
+                .map(|s| s.transcode_reasons.as_slice())
+                .filter(|r| !r.is_empty())
+        })
+        .unwrap_or(&[]);
+    let reasons: Vec<String> = raw_reasons
+        .iter()
+        .map(|r| humanize_transcode_reason(r))
+        .filter(|r| !r.is_empty())
+        .collect();
+    if !reasons.is_empty() {
+        lines.push(format!("Transcode reasons: {}", reasons.join("; ")));
+    }
+
+    let source_video = session.and_then(|s| s.video.as_ref());
+    let mut video_parts: Vec<String> = Vec::new();
+    if let Some(c) = source_video.and_then(|v| v.codec.as_deref()) {
+        let upper = c.to_ascii_uppercase();
+        if let Some(p) = source_video.and_then(|v| v.profile.as_deref()) {
+            video_parts.push(format!("{upper} {p}"));
+        } else {
+            video_parts.push(upper);
+        }
+    }
+    if let Some((w, h)) = transcoding
+        .and_then(|t| t.width.zip(t.height))
+        .or_else(|| source_video.and_then(|v| v.width.zip(v.height)))
+        .or(stats.video_resolution)
+    {
+        video_parts.push(format!("{w}×{h}"));
+    }
+    let mut video_line = video_parts.join(" · ");
+    if let Some(tc) = transcoding {
+        if let Some(tc_codec) = tc.video_codec.as_deref() {
+            let upper = tc_codec.to_ascii_uppercase();
+            if !tc.is_video_direct {
+                if video_line.is_empty() {
+                    video_line = upper;
+                } else {
+                    video_line.push_str(&format!(" → {upper}"));
+                }
+            }
+        }
+    }
+    if !video_line.is_empty() {
+        lines.push(format!("Video: {video_line}"));
+    }
+
+    let audio_track = session.and_then(|s| {
+        selected_audio
+            .and_then(|idx| s.audio_tracks.iter().find(|t| t.index == idx))
+            .or_else(|| s.audio_tracks.first())
+    });
+    let mut audio_parts: Vec<String> = Vec::new();
+    if let Some(tr) = audio_track {
+        if let Some(c) = tr.codec.as_deref() {
+            audio_parts.push(c.to_ascii_uppercase());
+        }
+        if let Some(layout) = tr.channel_layout.as_deref() {
+            audio_parts.push(layout.to_string());
+        } else if let Some(ch) = tr.channels {
+            audio_parts.push(format!("{ch}ch"));
+        }
+    }
+    let mut audio_line = audio_parts.join(" · ");
+    if let Some(tc) = transcoding {
+        if let Some(tc_audio) = tc.audio_codec.as_deref() {
+            if !tc.is_audio_direct {
+                let upper = tc_audio.to_ascii_uppercase();
+                let ch = tc
+                    .audio_channels
+                    .map(|n| format!(" {n}ch"))
+                    .unwrap_or_default();
+                if audio_line.is_empty() {
+                    audio_line = format!("{upper}{ch}");
+                } else {
+                    audio_line.push_str(&format!(" → {upper}{ch}"));
+                }
+            }
+        }
+    }
+    if !audio_line.is_empty() {
+        lines.push(format!("Audio: {audio_line}"));
+    }
+
+    if let Some(bps) = transcoding
+        .and_then(|t| t.bitrate)
+        .or_else(|| session.and_then(|s| s.bitrate))
+        .filter(|b| *b > 0)
+    {
+        lines.push(format!("Bitrate: {}", format_diag_bitrate(bps)));
+    }
+
+    if stats.total_frames > 0 || stats.dropped_frames > 0 {
+        lines.push(format!(
+            "Dropped frames: {} / {}",
+            stats.dropped_frames, stats.total_frames
+        ));
+    }
+
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
 fn build_issue_draft(
     resp: &PlayerItemResponse,
     position_secs: f64,
     is_live_signal: bool,
     has_session: bool,
+    diagnostics: Option<String>,
 ) -> PendingIssueDraft {
     let item = &resp.item;
     let is_live = is_live_signal || resp.live.is_some() || item.kind == MediaKind::LiveTv;
@@ -384,6 +566,9 @@ fn build_issue_draft(
             media_item_id: Some(item.id.clone()),
             media_title: truncate_chars(title, MAX_MEDIA_TITLE_CHARS),
             media_detail,
+            platform: Some(Platform::Web),
+            from_native_player: true,
+            diagnostics,
         };
     }
 
@@ -429,6 +614,9 @@ fn build_issue_draft(
         media_item_id: Some(item.id.clone()),
         media_title: truncate_chars(raw_title, MAX_MEDIA_TITLE_CHARS),
         media_detail,
+        platform: Some(Platform::Web),
+        from_native_player: true,
+        diagnostics,
     }
 }
 
@@ -539,11 +727,17 @@ fn render_static_media_tag(media: &MediaRef) -> impl IntoView {
 pub fn WatchPartyPanel(
     controller: PlayerController,
     #[prop(into)] on_close: Callback<()>,
+    /// When true, the host sheet renders the single header & close button and owns initial focus.
+    #[prop(optional)]
+    embedded: bool,
+    /// Optional signal updated with the channel + watching subtitle when `embedded` is true.
+    #[prop(optional)]
+    channel_subtitle: Option<RwSignal<Option<String>>>,
 ) -> impl IntoView {
     let ctx = crate::app();
 
     let channel_info = RwSignal::new(None::<ChannelSummary>);
-    let messages = RwSignal::new(Vec::<ChatMessage>::new());
+    let messages = RwSignal::new(Vec::<StoredMessage>::new());
     let loading = RwSignal::new(true);
     let load_error = RwSignal::new(None::<String>);
     let load_seq = RwSignal::new(0u64);
@@ -558,15 +752,22 @@ pub fn WatchPartyPanel(
 
     let stream_ref = NodeRef::<leptos::html::Div>::new();
     let close_btn_ref = NodeRef::<leptos::html::Button>::new();
+    let standalone_focus_timer = StoredValue::new_local(Option::<Timeout>::None);
 
-    // Focus the close button once mounted so keyboard navigation enters the sheet without popping
-    // the touch keyboard over the video on mobile.
-    spawn_local(async move {
-        TimeoutFuture::new(0).await;
-        if let Some(btn) = close_btn_ref.try_get_untracked().flatten() {
-            let _ = btn.focus();
-        }
+    on_cleanup(move || {
+        let _ = standalone_focus_timer.try_update_value(|slot| slot.take());
     });
+
+    // Only focus the standalone close button when not embedded; in embedded mode PlayerPanelHost
+    // is the sole focus owner so timers never compete.
+    if !embedded {
+        let timer = Timeout::new(0, move || {
+            if let Some(btn) = close_btn_ref.try_get_untracked().flatten() {
+                let _ = btn.focus();
+            }
+        });
+        let _ = standalone_focus_timer.try_set_value(Some(timer));
+    }
 
     let channel_slug = Memo::new(move |_| {
         controller.item.with(|opt| {
@@ -700,12 +901,17 @@ pub fn WatchPartyPanel(
             match res {
                 Ok(resp) => {
                     let prev_newest = messages
-                        .try_with_untracked(|list| list.last().map(|m| m.id.clone()))
+                        .try_with_untracked(|list| list.last().map(|m| m.msg.id.clone()))
                         .flatten();
                     let newest_id = resp.messages.last().map(|m| m.id.clone());
                     let archived = resp.channel.is_archived();
+                    let stored: Vec<StoredMessage> = resp
+                        .messages
+                        .into_iter()
+                        .map(StoredMessage::from_msg)
+                        .collect();
                     let _ = channel_info.try_set(Some(resp.channel));
-                    let _ = messages.try_set(resp.messages);
+                    let _ = messages.try_set(stored);
                     let _ = loading.try_set(false);
                     if scroll_to_end {
                         scroll_stream_bottom();
@@ -799,11 +1005,16 @@ pub fn WatchPartyPanel(
                     let msg_id = message.id.clone();
                     let mut inserted = false;
                     messages.update(|list| {
-                        if !list.iter().any(|m| m.id == message.id) {
-                            list.push(message);
+                        if !list.iter().any(|m| m.msg.id == message.id) {
+                            list.push(StoredMessage::from_msg(message));
                             inserted = true;
-                            if follow && list.len() > MAX_PANEL_MESSAGES {
-                                let excess = list.len() - MAX_PANEL_MESSAGES;
+                            let cap = if follow {
+                                MAX_PANEL_MESSAGES
+                            } else {
+                                MAX_SCROLLED_PANEL_MESSAGES
+                            };
+                            if list.len() > cap {
+                                let excess = list.len() - cap;
                                 list.drain(..excess);
                             }
                         }
@@ -821,9 +1032,10 @@ pub fn WatchPartyPanel(
                 } else if let Some(pid) = message.parent_id {
                     let reply_ts = message.created_at;
                     messages.update(|list| {
-                        if let Some(root) = list.iter_mut().find(|m| m.id == pid) {
-                            root.reply_count += 1;
-                            root.last_reply_at = Some(reply_ts);
+                        if let Some(root) = list.iter_mut().find(|m| m.msg.id == pid) {
+                            let inner = Arc::make_mut(&mut root.msg);
+                            inner.reply_count += 1;
+                            inner.last_reply_at = Some(reply_ts);
                         }
                     });
                 }
@@ -833,10 +1045,13 @@ pub fn WatchPartyPanel(
             {
                 // Preserve viewer-specific `viewer_reacted` flags across edit/pin broadcasts.
                 messages.update(|list| {
-                    if let Some(existing) = list.iter_mut().find(|m| m.id == message.id) {
-                        let reactions = existing.reactions.clone();
-                        *existing = message;
-                        existing.reactions = reactions;
+                    if let Some(existing) = list.iter_mut().find(|m| m.msg.id == message.id) {
+                        let reactions = existing.msg.reactions.clone();
+                        let created_ms = existing.created_ms;
+                        let mut updated = message;
+                        updated.reactions = reactions;
+                        existing.msg = Arc::new(updated);
+                        existing.created_ms = created_ms;
                     }
                 });
             }
@@ -846,11 +1061,12 @@ pub fn WatchPartyPanel(
                 parent_id,
             } if ev_slug == cur_slug => {
                 if parent_id.is_none() {
-                    messages.update(|list| list.retain(|m| m.id != id));
+                    messages.update(|list| list.retain(|m| m.msg.id != id));
                 } else if let Some(pid) = parent_id {
                     messages.update(|list| {
-                        if let Some(root) = list.iter_mut().find(|m| m.id == pid) {
-                            root.reply_count = (root.reply_count - 1).max(0);
+                        if let Some(root) = list.iter_mut().find(|m| m.msg.id == pid) {
+                            let inner = Arc::make_mut(&mut root.msg);
+                            inner.reply_count = (inner.reply_count - 1).max(0);
                         }
                     });
                 }
@@ -866,9 +1082,10 @@ pub fn WatchPartyPanel(
             } if ev_slug == cur_slug => {
                 let viewer_id = viewer_id_untracked();
                 messages.update(|list| {
-                    if let Some(msg) = list.iter_mut().find(|m| m.id == message_id) {
+                    if let Some(entry) = list.iter_mut().find(|m| m.msg.id == message_id) {
+                        let inner = Arc::make_mut(&mut entry.msg);
                         apply_reaction_update(
-                            &mut msg.reactions,
+                            &mut inner.reactions,
                             &reaction,
                             count,
                             &actor_id,
@@ -905,8 +1122,8 @@ pub fn WatchPartyPanel(
             match api_post::<ToggleReactionRequest, MessageReactionsResponse>(&url, &req).await {
                 Ok(resp) => {
                     let _ = messages.try_update(|list| {
-                        if let Some(m) = list.iter_mut().find(|m| m.id == resp.message_id) {
-                            m.reactions = resp.reactions;
+                        if let Some(entry) = list.iter_mut().find(|m| m.msg.id == resp.message_id) {
+                            Arc::make_mut(&mut entry.msg).reactions = resp.reactions;
                         }
                     });
                 }
@@ -969,8 +1186,8 @@ pub fn WatchPartyPanel(
                     if channel_slug.try_get_untracked().flatten().as_deref() == Some(slug.as_str())
                     {
                         let _ = messages.try_update(|list| {
-                            if !list.iter().any(|m| m.id == msg.id) {
-                                list.push(msg);
+                            if !list.iter().any(|m| m.msg.id == msg.id) {
+                                list.push(StoredMessage::from_msg(msg));
                                 if list.len() > MAX_PANEL_MESSAGES {
                                     let excess = list.len() - MAX_PANEL_MESSAGES;
                                     list.drain(..excess);
@@ -997,8 +1214,9 @@ pub fn WatchPartyPanel(
         let match_ctx = current_match_ctx.get();
         messages.with(|list| {
             let mut out = Vec::with_capacity(list.len());
-            let mut prev: Option<(String, Option<f64>, TitleMatch, bool)> = None;
-            for msg in list {
+            let mut prev: Option<(&str, Option<f64>, TitleMatch, bool)> = None;
+            for entry in list {
+                let msg = &entry.msg;
                 let title_match = match match_ctx.as_ref() {
                     Some((iid, sid, rfrom, _)) => match_message_title(
                         msg.media_ref.as_ref(),
@@ -1008,21 +1226,21 @@ pub fn WatchPartyPanel(
                     ),
                     None => TitleMatch::None,
                 };
-                let ts = iso_to_ms(&msg.created_at);
-                let compact = match &prev {
+                let ts = entry.created_ms;
+                let compact = match prev {
                     Some((p_author, p_ts, p_match, p_pinned)) => {
-                        p_author == &msg.author.id
-                            && !*p_pinned
+                        p_author == msg.author.id.as_str()
+                            && !p_pinned
                             && !msg.pinned
                             && msg.thread_title.is_none()
-                            && *p_match == title_match
-                            && matches!((p_ts, ts), (Some(a), Some(b)) if b >= *a && b - *a <= GROUP_WINDOW_MS)
+                            && p_match == title_match
+                            && matches!((p_ts, ts), (Some(a), Some(b)) if b >= a && b - a <= GROUP_WINDOW_MS)
                     }
                     None => false,
                 };
-                prev = Some((msg.author.id.clone(), ts, title_match, msg.pinned));
+                prev = Some((msg.author.id.as_str(), ts, title_match, msg.pinned));
                 out.push(PanelRow {
-                    msg: Box::new(msg.clone()),
+                    msg: Arc::clone(msg),
                     compact,
                     title_match,
                 });
@@ -1072,6 +1290,17 @@ pub fn WatchPartyPanel(
         })
     });
 
+    if let Some(sub_sig) = channel_subtitle {
+        Effect::new(move |_| {
+            let chan = header_title.get();
+            let line = match current_title_label.get() {
+                Some(t) => format!("{chan} · {t}"),
+                None => chan,
+            };
+            let _ = sub_sig.try_set(Some(line));
+        });
+    }
+
     let can_send = Memo::new(move |_| {
         !sending.get()
             && !is_archived.get()
@@ -1080,10 +1309,16 @@ pub fn WatchPartyPanel(
     });
 
     let jump_to_latest = move |_| {
+        messages.update(|list| {
+            if list.len() > MAX_PANEL_MESSAGES {
+                let excess = list.len() - MAX_PANEL_MESSAGES;
+                list.drain(..excess);
+            }
+        });
         scroll_stream_bottom();
         if !is_archived.get_untracked() {
             if let Some(slug) = channel_slug.get_untracked() {
-                let newest = messages.with_untracked(|list| list.last().map(|m| m.id.clone()));
+                let newest = messages.with_untracked(|list| list.last().map(|m| m.msg.id.clone()));
                 mark_channel_read(slug, newest);
             }
         }
@@ -1091,47 +1326,53 @@ pub fn WatchPartyPanel(
 
     view! {
         <section
-            class="mh-watch-party"
+            class=if embedded {
+                "mh-watch-party mh-watch-party--embedded"
+            } else {
+                "mh-watch-party"
+            }
             data-ui="v2"
             aria-label=move || format!("{} chat", header_title.get())
             on:keydown=move |ev: web_sys::KeyboardEvent| {
-                if ev.key() == "Escape" {
+                if ev.key() == "Escape" && !ev.is_composing() {
                     ev.prevent_default();
                     ev.stop_propagation();
                     on_close.run(());
                 }
             }
         >
-            <header class="mh-wp-head">
-                <div class="mh-wp-head-copy">
-                    <div class="mh-wp-head-title-row">
-                        {move || view! { <Icon name=header_icon() class="af-icon--sm mh-wp-chan-icon" /> }}
-                        <h2 class="mh-wp-title">{move || header_title.get()}</h2>
-                        {move || (!ctx.ws_connected.get()).then(|| view! {
-                            <span class="mh-wp-status-tag" role="status">"Reconnecting"</span>
+            {(!embedded).then(|| view! {
+                <header class="mh-wp-head">
+                    <div class="mh-wp-head-copy">
+                        <div class="mh-wp-head-title-row">
+                            {move || view! { <Icon name=header_icon() class="af-icon--sm mh-wp-chan-icon" /> }}
+                            <h2 class="mh-wp-title">{move || header_title.get()}</h2>
+                            {move || (!ctx.ws_connected.get()).then(|| view! {
+                                <span class="mh-wp-status-tag" role="status">"Reconnecting"</span>
+                            })}
+                        </div>
+                        {move || current_title_label.get().map(|title| {
+                            let title_attr = title.clone();
+                            view! {
+                                <p class="mh-wp-subtitle" title=title_attr>
+                                    {format!("Watching {title}")}
+                                </p>
+                            }
                         })}
                     </div>
-                    {move || current_title_label.get().map(|title| {
-                        let title_attr = title.clone();
-                        view! {
-                            <p class="mh-wp-subtitle" title=title_attr>
-                                {format!("Watching {title}")}
-                            </p>
-                        }
-                    })}
-                </div>
-                <button
-                    node_ref=close_btn_ref
-                    type="button"
-                    class="af-v2-icon-btn af-v2-icon-btn--sm mh-wp-close-btn"
-                    data-variant="ghost"
-                    aria-label="Close chat"
-                    title="Close chat"
-                    on:click=move |_| on_close.run(())
-                >
-                    <Icon name=IconName::X class="af-icon--sm" />
-                </button>
-            </header>
+                    <button
+                        node_ref=close_btn_ref
+                        type="button"
+                        class="af-v2-icon-btn af-v2-icon-btn--sm mh-wp-close-btn"
+                        data-variant="ghost"
+                        aria-label="Close chat"
+                        title="Close chat"
+                        on:click=move |_| on_close.run(())
+                    >
+                        <Icon name=IconName::X class="af-icon--sm" />
+                    </button>
+                </header>
+            })}
 
             <div class="mh-wp-stream-wrap">
                 <div
@@ -1145,12 +1386,23 @@ pub fn WatchPartyPanel(
                     on:scroll=move |_| {
                         let at_bottom = stream_near_bottom();
                         following_bottom.set(at_bottom);
+                        if at_bottom {
+                            let need_trim = messages.with_untracked(|list| list.len() > MAX_PANEL_MESSAGES);
+                            if need_trim {
+                                messages.update(|list| {
+                                    if list.len() > MAX_PANEL_MESSAGES {
+                                        let excess = list.len() - MAX_PANEL_MESSAGES;
+                                        list.drain(..excess);
+                                    }
+                                });
+                            }
+                        }
                         if has_new_messages.get_untracked() && at_bottom {
                             has_new_messages.set(false);
                             if !is_archived.get_untracked() {
                                 if let Some(slug) = channel_slug.get_untracked() {
                                     let newest = messages
-                                        .with_untracked(|list| list.last().map(|m| m.id.clone()));
+                                        .with_untracked(|list| list.last().map(|m| m.msg.id.clone()));
                                     mark_channel_read(slug, newest);
                                 }
                             }
@@ -1217,7 +1469,7 @@ pub fn WatchPartyPanel(
                                     each=move || rows.get()
                                     key=PanelRow::key
                                     children=move |row| {
-                                        let msg = *row.msg;
+                                        let msg = row.msg.as_ref().clone();
                                         let msg_id = msg.id.clone();
                                         let compact = row.compact;
                                         let title_match = row.title_match;
@@ -1262,8 +1514,8 @@ pub fn WatchPartyPanel(
                                             });
                                         let body_view = match leading_ts {
                                             Some((label, secs, rest)) => {
-                                                let bracketed = format!("[{label}]");
-                                                let bracketed_static = bracketed.clone();
+                                                let static_label = label.clone();
+                                                let btn_label = label.clone();
                                                 let aria_seek = format!("Jump to {label}");
                                                 let title_seek = label.clone();
                                                 let display_rest =
@@ -1279,7 +1531,7 @@ pub fn WatchPartyPanel(
                                                         {move || if is_live.get() {
                                                             view! {
                                                                 <span class="mh-wp-ts-static">
-                                                                    {bracketed_static.clone()}
+                                                                    {static_label.clone()}
                                                                 </span>
                                                             }
                                                             .into_any()
@@ -1300,7 +1552,8 @@ pub fn WatchPartyPanel(
                                                                     }
                                                                     on:click=move |_| controller.seek_to(secs)
                                                                 >
-                                                                    {bracketed.clone()}
+                                                                    <Icon name=IconName::Clock class="af-icon--sm" />
+                                                                    <span>{btn_label.clone()}</span>
                                                                 </button>
                                                             }
                                                             .into_any()
@@ -1569,20 +1822,38 @@ pub fn WatchPartyPanel(
     }
 }
 
-/// Pause playback, populate `AppContext.issue_draft` with the active title and position (or channel
-/// and programme for live TV), and navigate to `/issues?new=1`.
+/// Pause playback, exit fullscreen/PiP, populate `AppContext.issue_draft` with the active title,
+/// position, Web platform preselection, and player diagnostics, and navigate to `/issues?new=1`.
 pub fn report_problem(controller: PlayerController) {
     controller.pause();
+    super::ui::leave_media_modes(controller);
     let Some(ctx) = use_context::<crate::AppContext>() else {
         return;
     };
+    let session = controller.session.get_untracked();
+    let stats = controller.stats.get_untracked();
+    let selected_audio = controller.selected_audio.get_untracked();
+    let error = controller.error.get_untracked();
+    let diagnostics =
+        build_player_diagnostics(session.as_ref(), &stats, selected_audio, error.as_ref());
+
     let item = controller.item.get_untracked();
     if let Some(resp) = item {
         let pos = controller.position_secs.get_untracked();
         let is_live = controller.is_live.get_untracked();
-        let has_session = controller.session.with_untracked(Option::is_some);
-        let draft = build_issue_draft(&resp, pos, is_live, has_session);
+        let draft = build_issue_draft(&resp, pos, is_live, session.is_some(), diagnostics);
         ctx.issue_draft.set(Some(draft));
+    } else {
+        let req_id = controller.requested_item_id.get_untracked();
+        ctx.issue_draft.set(Some(PendingIssueDraft {
+            media_kind: MediaKind::General,
+            media_item_id: req_id,
+            media_title: String::new(),
+            media_detail: None,
+            platform: Some(Platform::Web),
+            from_native_player: true,
+            diagnostics,
+        }));
     }
     ctx.navigate("/issues?new=1");
 }
@@ -1701,14 +1972,16 @@ mod tests {
             },
             ..PlayerItemResponse::default()
         };
-        let ep_draft = build_issue_draft(&ep, 754.0, false, true);
+        let ep_draft = build_issue_draft(&ep, 754.0, false, true, None);
         assert_eq!(ep_draft.media_kind, MediaKind::Series);
         assert_eq!(ep_draft.media_item_id.as_deref(), Some("ep-2"));
         assert_eq!(ep_draft.media_title, "Harbor Lights");
         assert_eq!(ep_draft.media_detail.as_deref(), Some("S01E02 · at 12:34"));
+        assert_eq!(ep_draft.platform, Some(Platform::Web));
+        assert!(ep_draft.from_native_player);
 
         // Before playback starts, fall back to the resume timestamp when present.
-        let ep_resume = build_issue_draft(&ep, 0.0, false, false);
+        let ep_resume = build_issue_draft(&ep, 0.0, false, false, None);
         assert_eq!(ep_resume.media_detail.as_deref(), Some("S01E02 · at 12:14"));
 
         let movie = PlayerItemResponse {
@@ -1720,10 +1993,17 @@ mod tests {
             },
             ..PlayerItemResponse::default()
         };
-        let movie_draft = build_issue_draft(&movie, 3_723.0, false, true);
+        let movie_draft = build_issue_draft(
+            &movie,
+            3_723.0,
+            false,
+            true,
+            Some("Playback: Direct".into()),
+        );
         assert_eq!(movie_draft.media_kind, MediaKind::Movie);
         assert_eq!(movie_draft.media_title, "The Long Crossing");
         assert_eq!(movie_draft.media_detail.as_deref(), Some("at 1:02:03"));
+        assert_eq!(movie_draft.diagnostics.as_deref(), Some("Playback: Direct"));
 
         let live = PlayerItemResponse {
             item: PlayerItem {
@@ -1742,13 +2022,55 @@ mod tests {
             }),
             ..PlayerItemResponse::default()
         };
-        let live_draft = build_issue_draft(&live, 420.0, true, true);
+        let live_draft = build_issue_draft(&live, 420.0, true, true, None);
         assert_eq!(live_draft.media_kind, MediaKind::LiveTv);
         assert_eq!(live_draft.media_title, "McHub News");
         assert_eq!(
             live_draft.media_detail.as_deref(),
             Some("Channel 101 · Evening Bulletin")
         );
+    }
+
+    #[test]
+    fn builds_player_diagnostics_from_session_stats_and_error() {
+        use mchub_models::{PlayMethodKind, PlayerAudioTrack, PlayerVideoStream};
+        let session = PlaybackSession {
+            play_method: PlayMethodKind::Transcode,
+            bitrate: Some(8_400_000),
+            transcode_reasons: vec!["AudioCodecNotSupported".into()],
+            video: Some(PlayerVideoStream {
+                codec: Some("hevc".into()),
+                profile: Some("Main 10".into()),
+                width: Some(1920),
+                height: Some(1080),
+                ..PlayerVideoStream::default()
+            }),
+            audio_tracks: vec![PlayerAudioTrack {
+                index: 1,
+                codec: Some("ac3".into()),
+                channel_layout: Some("5.1".into()),
+                ..PlayerAudioTrack::default()
+            }],
+            ..PlaybackSession::default()
+        };
+        let stats = PlaybackStats {
+            engine: "hls.js".into(),
+            dropped_frames: 4,
+            total_frames: 1200,
+            ..PlaybackStats::default()
+        };
+        let err = PlayerError {
+            title: "Stream interrupted".into(),
+            detail: "Connection timed out.".into(),
+            ..PlayerError::default()
+        };
+        let diag = build_player_diagnostics(Some(&session), &stats, Some(1), Some(&err)).unwrap();
+        assert!(diag.contains("Error: Stream interrupted"));
+        assert!(diag.contains("Playback: hls.js"));
+        assert!(diag.contains("HEVC Main 10"));
+        assert!(diag.contains("AC3 · 5.1"));
+        assert!(diag.contains("8.4 Mbps"));
+        assert!(diag.contains("4 / 1200"));
     }
 
     #[test]

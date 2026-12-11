@@ -1,4 +1,5 @@
-//! Accessible seek bar with buffered ranges, chapter ticks, segment bands, and trickplay preview.
+//! Accessible seek bar with buffered ranges, chapter ticks, dedicated segment lane,
+//! and hover/keyboard trickplay preview.
 
 use leptos::prelude::*;
 use mchub_models::{secs_to_ticks, ticks_to_secs};
@@ -81,9 +82,9 @@ pub fn SeekBar(controller: PlayerController, ui: UiState) -> impl IntoView {
             return;
         }
         ev.prevent_default();
+        ui.clear_seek_preview();
         if let Some(el) = slider_ref.get_untracked() {
             let _ = el.set_pointer_capture(ev.pointer_id());
-            let _ = el.focus();
         }
         if let Some((secs, ratio, width)) = compute_from_client_x(ev.client_x()) {
             ui.scrubbing.set(true);
@@ -100,6 +101,7 @@ pub fn SeekBar(controller: PlayerController, ui: UiState) -> impl IntoView {
         let Some((secs, ratio, width)) = compute_from_client_x(ev.client_x()) else {
             return;
         };
+        ui.clear_seek_preview();
         hover_state.set(Some((secs, ratio, width)));
         if ui.scrubbing.get_untracked() {
             ui.scrub_secs.set(Some(secs));
@@ -119,6 +121,8 @@ pub fn SeekBar(controller: PlayerController, ui: UiState) -> impl IntoView {
             .or_else(|| ui.scrub_secs.get_untracked());
         ui.scrubbing.set(false);
         ui.scrub_secs.set(None);
+        ui.focus_in_osd.set(false);
+        ui.pointer_down_in_chrome.set(false);
         if ev.pointer_type() == "touch" {
             hover_state.set(None);
         }
@@ -127,6 +131,7 @@ pub fn SeekBar(controller: PlayerController, ui: UiState) -> impl IntoView {
                 controller.seek_to(secs);
             }
         }
+        ui.focus_stage();
         ui.bump_osd(controller);
     };
 
@@ -140,12 +145,13 @@ pub fn SeekBar(controller: PlayerController, ui: UiState) -> impl IntoView {
     };
 
     let on_key_down = move |ev: KeyboardEvent| {
-        if !can_seek.get_untracked() {
+        if ev.is_composing() || !can_seek.get_untracked() {
             return;
         }
         let dur = duration();
         let pos = controller.position_secs.get_untracked();
-        let step = if ev.shift_key() { 30.0 } else { 5.0 };
+        // Match global ←/→ step: 10 s normally, 30 s with Shift.
+        let step = if ev.shift_key() { 30.0 } else { 10.0 };
         let next = match ev.key().as_str() {
             "ArrowLeft" | "ArrowDown" => Some((pos - step).clamp(0.0, dur)),
             "ArrowRight" | "ArrowUp" => Some((pos + step).clamp(0.0, dur)),
@@ -159,8 +165,32 @@ pub fn SeekBar(controller: PlayerController, ui: UiState) -> impl IntoView {
             ev.prevent_default();
             ev.stop_propagation();
             controller.seek_to(target);
+            ui.show_seek_preview(target);
             ui.bump_osd(controller);
         }
+    };
+
+    let on_focus_out = move |_| {
+        ui.clear_seek_preview();
+    };
+
+    let active_preview = move || -> Option<(f64, f64, f64)> {
+        if let Some(hover) = hover_state.get() {
+            return Some(hover);
+        }
+        let kbd_secs = ui.kbd_seek_preview.get()?;
+        let dur = duration();
+        if dur <= 0.0 {
+            return None;
+        }
+        let clamped = kbd_secs.clamp(0.0, dur);
+        let ratio = (clamped / dur).clamp(0.0, 1.0);
+        let track_width = slider_ref
+            .get_untracked()
+            .map(|el| el.get_bounding_client_rect().width())
+            .filter(|w| w.is_finite() && *w > 0.0)
+            .unwrap_or(0.0);
+        (track_width > 0.0).then_some((clamped, ratio, track_width))
     };
 
     let value_text = move || {
@@ -201,9 +231,10 @@ pub fn SeekBar(controller: PlayerController, ui: UiState) -> impl IntoView {
             on:pointercancel=on_pointer_cancel
             on:pointerleave=on_pointer_leave
             on:keydown=on_key_down
+            on:focusout=on_focus_out
         >
             {move || {
-                let (preview_secs, ratio, track_width) = hover_state.get()?;
+                let (preview_secs, ratio, track_width) = active_preview()?;
                 let (tile, chapter_name, seg_label) = controller.item.with(|item| {
                     let Some(item) = item.as_ref() else {
                         return (None, None, None);
@@ -286,36 +317,6 @@ pub fn SeekBar(controller: PlayerController, ui: UiState) -> impl IntoView {
                         .collect()
                 }}
 
-                {move || {
-                    let dur = duration();
-                    if dur <= 0.0 {
-                        return Vec::new();
-                    }
-                    controller.item.with(|item| {
-                        let Some(item) = item.as_ref() else {
-                            return Vec::new();
-                        };
-                        item.segments
-                            .iter()
-                            .filter_map(|seg| {
-                                let s = (ticks_to_secs(seg.start_ticks).clamp(0.0, dur) / dur) * 100.0;
-                                let e = (ticks_to_secs(seg.end_ticks).clamp(0.0, dur) / dur) * 100.0;
-                                let w = e - s;
-                                (w > 0.1).then(|| {
-                                    view! {
-                                        <span
-                                            class="mh-player-seek-segment"
-                                            data-kind=segment_kind_attr(seg.kind)
-                                            style:left=format!("{s:.3}%")
-                                            style:width=format!("{w:.3}%")
-                                        ></span>
-                                    }
-                                })
-                            })
-                            .collect()
-                    })
-                }}
-
                 <span
                     class="mh-player-seek-fill"
                     style:width=move || format!("{:.3}%", played_pct())
@@ -340,6 +341,38 @@ pub fn SeekBar(controller: PlayerController, ui: UiState) -> impl IntoView {
                                         <span
                                             class="mh-player-seek-chapter"
                                             style:left=format!("{left:.3}%")
+                                        ></span>
+                                    }
+                                })
+                            })
+                            .collect()
+                    })
+                }}
+            </div>
+
+            <div class="mh-player-seek-segments" aria-hidden="true">
+                {move || {
+                    let dur = duration();
+                    if dur <= 0.0 {
+                        return Vec::new();
+                    }
+                    controller.item.with(|item| {
+                        let Some(item) = item.as_ref() else {
+                            return Vec::new();
+                        };
+                        item.segments
+                            .iter()
+                            .filter_map(|seg| {
+                                let s = (ticks_to_secs(seg.start_ticks).clamp(0.0, dur) / dur) * 100.0;
+                                let e = (ticks_to_secs(seg.end_ticks).clamp(0.0, dur) / dur) * 100.0;
+                                let w = e - s;
+                                (w > 0.1).then(|| {
+                                    view! {
+                                        <span
+                                            class="mh-player-seek-segment"
+                                            data-kind=segment_kind_attr(seg.kind)
+                                            style:left=format!("{s:.3}%")
+                                            style:width=format!("{w:.3}%")
                                         ></span>
                                     }
                                 })

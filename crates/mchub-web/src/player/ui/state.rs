@@ -9,8 +9,19 @@ use crate::player::{PlayerController, PlayerStatus};
 
 pub const OSD_HIDE_DELAY_MS: u32 = 3_000;
 const FEEDBACK_CLEAR_DELAY_MS: u32 = 680;
+const KBD_PREVIEW_CLEAR_DELAY_MS: u32 = 1_200;
 const FOCUSABLE_SELECTOR: &str = "button:not([disabled]):not([tabindex='-1']), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex='-1'])";
 const MENU_ITEM_SELECTOR: &str = "[role='menuitem']:not([disabled]), [role='menuitemradio']:not([disabled]), [role='menuitemcheckbox']:not([disabled])";
+
+/// Active view inside the Subtitles (CC) popover.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SubtitlesView {
+    #[default]
+    Root,
+    Style,
+    Offset,
+    Secondary,
+}
 
 /// Active submenu inside the Settings popover.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -20,9 +31,6 @@ pub enum SettingsView {
     Quality,
     Speed,
     Aspect,
-    SubtitleStyle,
-    SubtitleOffset,
-    SecondarySubtitle,
     Version,
     Segments,
 }
@@ -30,18 +38,51 @@ pub enum SettingsView {
 /// Anchored popover menu above the bottom control bar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlayerMenu {
-    Subtitles,
+    Subtitles(SubtitlesView),
     Audio,
     Settings(SettingsView),
 }
 
-/// Side sheet on desktop, bottom sheet on mobile.
+/// Side sheet on desktop, docked or bottom sheet on compact viewports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlayerPanel {
     Episodes,
     Chapters,
     Channels,
     Chat,
+}
+
+impl PlayerPanel {
+    pub fn attr(self) -> &'static str {
+        match self {
+            Self::Episodes => "episodes",
+            Self::Chapters => "chapters",
+            Self::Channels => "channels",
+            Self::Chat => "chat",
+        }
+    }
+}
+
+/// Secondary time display mode cycled by clicking the time readout.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TimeDisplayMode {
+    /// Elapsed / total duration (`12:14 / 42:30`).
+    #[default]
+    Total,
+    /// Elapsed / time remaining (`12:14 / −30:16`).
+    Remaining,
+    /// Elapsed / local wall-clock end time (`12:14 / Ends at 21:45`).
+    EndsAt,
+}
+
+impl TimeDisplayMode {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Total => Self::Remaining,
+            Self::Remaining => Self::EndsAt,
+            Self::EndsAt => Self::Total,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,21 +107,31 @@ pub struct SeekFeedback {
 pub struct UiState {
     pub osd_visible: RwSignal<bool>,
     pub focus_in_osd: RwSignal<bool>,
-    pub pointer_in_chrome: RwSignal<bool>,
+    pub pointer_down_in_chrome: RwSignal<bool>,
     pub active_menu: RwSignal<Option<PlayerMenu>>,
     pub active_panel: RwSignal<Option<PlayerPanel>>,
     pub stats_open: RwSignal<bool>,
     pub shortcuts_open: RwSignal<bool>,
-    pub show_remaining: RwSignal<bool>,
+    pub time_mode: RwSignal<TimeDisplayMode>,
+    pub repeat_one: RwSignal<bool>,
     pub scrubbing: RwSignal<bool>,
     pub scrub_secs: RwSignal<Option<f64>>,
+    pub kbd_seek_preview: RwSignal<Option<f64>>,
     pub seek_feedback: RwSignal<Option<SeekFeedback>>,
+    pub compact_viewport: RwSignal<bool>,
     pub announce_a: RwSignal<String>,
     pub announce_b: RwSignal<String>,
     announce_slot: RwSignal<bool>,
     osd_seq: RwSignal<u64>,
     feedback_seq: RwSignal<u64>,
-    last_trigger_id: StoredValue<Option<String>>,
+    kbd_preview_seq: RwSignal<u64>,
+    osd_timer: StoredValue<Option<Timeout>, LocalStorage>,
+    feedback_timer: StoredValue<Option<Timeout>, LocalStorage>,
+    focus_timer: StoredValue<Option<Timeout>, LocalStorage>,
+    kbd_preview_timer: StoredValue<Option<Timeout>, LocalStorage>,
+    menu_trigger_id: StoredValue<Option<String>>,
+    panel_trigger_id: StoredValue<Option<String>>,
+    shortcuts_trigger_id: StoredValue<Option<String>>,
     pub root_ref: NodeRef<leptos::html::Div>,
 }
 
@@ -89,42 +140,115 @@ impl UiState {
         Self {
             osd_visible: RwSignal::new(true),
             focus_in_osd: RwSignal::new(false),
-            pointer_in_chrome: RwSignal::new(false),
+            pointer_down_in_chrome: RwSignal::new(false),
             active_menu: RwSignal::new(None),
             active_panel: RwSignal::new(None),
             stats_open: RwSignal::new(false),
             shortcuts_open: RwSignal::new(false),
-            show_remaining: RwSignal::new(false),
+            time_mode: RwSignal::new(TimeDisplayMode::Total),
+            repeat_one: RwSignal::new(false),
             scrubbing: RwSignal::new(false),
             scrub_secs: RwSignal::new(None),
+            kbd_seek_preview: RwSignal::new(None),
             seek_feedback: RwSignal::new(None),
+            compact_viewport: RwSignal::new(is_compact_viewport()),
             announce_a: RwSignal::new(String::new()),
             announce_b: RwSignal::new(String::new()),
             announce_slot: RwSignal::new(false),
             osd_seq: RwSignal::new(0),
             feedback_seq: RwSignal::new(0),
-            last_trigger_id: StoredValue::new(None),
+            kbd_preview_seq: RwSignal::new(0),
+            osd_timer: StoredValue::new_local(None),
+            feedback_timer: StoredValue::new_local(None),
+            focus_timer: StoredValue::new_local(None),
+            kbd_preview_timer: StoredValue::new_local(None),
+            menu_trigger_id: StoredValue::new(None),
+            panel_trigger_id: StoredValue::new(None),
+            shortcuts_trigger_id: StoredValue::new(None),
             root_ref,
         }
     }
 
-    /// True while the player's chrome bars should stay visible during active media playback.
-    pub fn chrome_visible(&self, controller: PlayerController) -> bool {
-        let status = controller.status.get();
-        if status != PlayerStatus::Playing {
-            return true;
-        }
-        self.osd_visible.get()
-            || self.active_menu.get().is_some()
-            || self.active_panel.get().is_some()
-            || self.shortcuts_open.get()
-            || self.scrubbing.get()
-            || controller.seeking.get()
-            || self.focus_in_osd.get()
-            || self.pointer_in_chrome.get()
+    /// Drop and cancel every stored UI timer (called on surface unmount).
+    pub fn clear_timers(&self) {
+        let _ = self.osd_timer.try_update_value(|slot| slot.take());
+        let _ = self.feedback_timer.try_update_value(|slot| slot.take());
+        let _ = self.focus_timer.try_update_value(|slot| slot.take());
+        let _ = self.kbd_preview_timer.try_update_value(|slot| slot.take());
     }
 
-    /// Reveal the OSD and restart the 3-second auto-hide timer.
+    /// Cancel any pending OSD auto-hide timer without changing visibility.
+    pub fn cancel_osd_timer(&self) {
+        let _ = self.osd_seq.try_update(|s| *s = s.wrapping_add(1));
+        let _ = self.osd_timer.try_update_value(|slot| slot.take());
+    }
+
+    /// Whether `panel` behaves as a modal dialog sheet (compact viewport, non-Chat).
+    pub fn is_panel_modal(&self, panel: PlayerPanel) -> bool {
+        self.compact_viewport.get() && panel != PlayerPanel::Chat
+    }
+
+    /// Untracked check for whether the currently open panel is modal.
+    pub fn is_active_panel_modal_untracked(&self) -> bool {
+        self.compact_viewport.try_get_untracked().unwrap_or(false)
+            && self
+                .active_panel
+                .try_get_untracked()
+                .flatten()
+                .is_some_and(|p| p != PlayerPanel::Chat)
+    }
+
+    /// True when a modal overlay (menu, shortcuts modal, or compact modal sheet) is open.
+    pub fn has_modal_overlay_untracked(&self) -> bool {
+        self.active_menu.try_get_untracked().flatten().is_some()
+            || self.shortcuts_open.try_get_untracked().unwrap_or(false)
+            || self.is_active_panel_modal_untracked()
+    }
+
+    /// True while the player's chrome bars should stay visible during active media playback.
+    ///
+    /// Buffering behaves like Playing (spinner only, OSD not forced). Paused respects
+    /// `osd_visible` so a stage tap can dismiss the OSD to inspect a clean frame. Docked side
+    /// panels no longer pin the OSD.
+    pub fn chrome_visible(&self, controller: PlayerController) -> bool {
+        let status = controller.status.get();
+        match status {
+            PlayerStatus::Playing | PlayerStatus::Buffering | PlayerStatus::Paused => {
+                self.osd_visible.get()
+                    || self.active_menu.get().is_some()
+                    || self.shortcuts_open.get()
+                    || self.scrubbing.get()
+                    || controller.seeking.get()
+                    || self.focus_in_osd.get()
+                    || self.pointer_down_in_chrome.get()
+            }
+            _ => true,
+        }
+    }
+
+    pub fn chrome_visible_untracked(&self, controller: PlayerController) -> bool {
+        let status = controller
+            .status
+            .try_get_untracked()
+            .unwrap_or(PlayerStatus::Idle);
+        match status {
+            PlayerStatus::Playing | PlayerStatus::Buffering | PlayerStatus::Paused => {
+                self.osd_visible.try_get_untracked().unwrap_or(false)
+                    || self.active_menu.try_get_untracked().flatten().is_some()
+                    || self.shortcuts_open.try_get_untracked().unwrap_or(false)
+                    || self.scrubbing.try_get_untracked().unwrap_or(false)
+                    || controller.seeking.try_get_untracked().unwrap_or(false)
+                    || self.focus_in_osd.try_get_untracked().unwrap_or(false)
+                    || self
+                        .pointer_down_in_chrome
+                        .try_get_untracked()
+                        .unwrap_or(false)
+            }
+            _ => true,
+        }
+    }
+
+    /// Reveal the OSD and restart the 3-second auto-hide timer while playing or buffering.
     pub fn bump_osd(&self, controller: PlayerController) {
         let _ = self.osd_visible.try_set(true);
         let next_seq = self
@@ -133,108 +257,256 @@ impl UiState {
             .unwrap_or(0)
             .wrapping_add(1);
         let _ = self.osd_seq.try_set(next_seq);
+
+        let is_active = matches!(
+            controller.status.try_get_untracked(),
+            Some(PlayerStatus::Playing | PlayerStatus::Buffering)
+        );
+        if !is_active {
+            let _ = self.osd_timer.try_update_value(|slot| slot.take());
+            return;
+        }
+
         let ui = *self;
-        Timeout::new(OSD_HIDE_DELAY_MS, move || {
+        let timer = Timeout::new(OSD_HIDE_DELAY_MS, move || {
             if ui.osd_seq.try_get_untracked() != Some(next_seq) {
                 return;
             }
-            let pinned = controller.status.try_get_untracked() != Some(PlayerStatus::Playing)
+            let still_active = matches!(
+                controller.status.try_get_untracked(),
+                Some(PlayerStatus::Playing | PlayerStatus::Buffering)
+            );
+            let pinned = !still_active
                 || ui.active_menu.try_get_untracked().flatten().is_some()
-                || ui.active_panel.try_get_untracked().flatten().is_some()
                 || ui.shortcuts_open.try_get_untracked().unwrap_or(false)
                 || ui.scrubbing.try_get_untracked().unwrap_or(false)
                 || controller.seeking.try_get_untracked().unwrap_or(false)
                 || ui.focus_in_osd.try_get_untracked().unwrap_or(false)
-                || ui.pointer_in_chrome.try_get_untracked().unwrap_or(false);
+                || ui
+                    .pointer_down_in_chrome
+                    .try_get_untracked()
+                    .unwrap_or(false);
             if !pinned {
                 let _ = ui.osd_visible.try_set(false);
             }
-        })
-        .forget();
+        });
+        let _ = self.osd_timer.try_set_value(Some(timer));
     }
 
-    /// Toggle the OSD immediately (used for single taps on touch screens).
-    pub fn toggle_osd(&self, controller: PlayerController) {
-        if self.osd_visible.get_untracked()
-            && controller.status.get_untracked() == PlayerStatus::Playing
+    /// Hide the OSD immediately during playback, buffering, or pause (when no modal overlay is open).
+    pub fn hide_osd(&self, controller: PlayerController) {
+        let status = controller.status.try_get_untracked();
+        if matches!(
+            status,
+            Some(PlayerStatus::Playing | PlayerStatus::Buffering | PlayerStatus::Paused)
+        ) && !self.has_modal_overlay_untracked()
         {
-            self.osd_seq.update(|s| *s = s.wrapping_add(1));
-            self.focus_in_osd.set(false);
-            self.pointer_in_chrome.set(false);
-            self.osd_visible.set(false);
+            self.cancel_osd_timer();
+            let _ = self.focus_in_osd.try_set(false);
+            let _ = self.pointer_down_in_chrome.try_set(false);
+            let _ = self.osd_visible.try_set(false);
+        }
+    }
+
+    /// Toggle the OSD immediately (used for touch taps; works while paused too).
+    pub fn toggle_osd(&self, controller: PlayerController) {
+        let status = controller.status.try_get_untracked();
+        if self.chrome_visible_untracked(controller)
+            && matches!(
+                status,
+                Some(PlayerStatus::Playing | PlayerStatus::Buffering | PlayerStatus::Paused)
+            )
+            && !self.has_modal_overlay_untracked()
+        {
+            self.hide_osd(controller);
         } else {
             self.bump_osd(controller);
         }
     }
 
-    /// Toggle an anchored menu popover, preserving the invoking trigger id for focus return.
-    pub fn toggle_menu(&self, menu: PlayerMenu, trigger_id: &str, controller: PlayerController) {
-        let same = matches!(
-            (self.active_menu.get_untracked(), menu),
-            (Some(PlayerMenu::Subtitles), PlayerMenu::Subtitles)
-                | (Some(PlayerMenu::Audio), PlayerMenu::Audio)
-                | (Some(PlayerMenu::Settings(_)), PlayerMenu::Settings(_))
-        );
+    /// Parent root menu when a nested submenu is open, or `None` at a root menu.
+    pub fn menu_parent(&self) -> Option<PlayerMenu> {
+        match self.active_menu.try_get_untracked().flatten()? {
+            PlayerMenu::Subtitles(v) if v != SubtitlesView::Root => {
+                Some(PlayerMenu::Subtitles(SubtitlesView::Root))
+            }
+            PlayerMenu::Settings(v) if v != SettingsView::Root => {
+                Some(PlayerMenu::Settings(SettingsView::Root))
+            }
+            _ => None,
+        }
+    }
+
+    /// Step back one submenu level if nested; returns `true` if handled.
+    pub fn menu_step_back(&self) -> bool {
+        if let Some(parent) = self.menu_parent() {
+            let _ = self.active_menu.try_set(Some(parent));
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Toggle an anchored menu popover, preserving the invoking trigger id for keyboard focus return.
+    pub fn toggle_menu(
+        &self,
+        menu: PlayerMenu,
+        trigger_id: &str,
+        from_keyboard: bool,
+        controller: PlayerController,
+    ) {
+        let cur = self.active_menu.try_get_untracked().flatten();
+        let same = match (cur, menu) {
+            (Some(a), b) if a == b => true,
+            (Some(PlayerMenu::Subtitles(_)), PlayerMenu::Subtitles(SubtitlesView::Root)) => true,
+            (Some(PlayerMenu::Settings(_)), PlayerMenu::Settings(SettingsView::Root)) => true,
+            _ => false,
+        };
         if same {
-            self.close_overlays();
+            self.close_menu_for(from_keyboard, Some(controller));
         } else {
-            self.last_trigger_id.set_value(Some(trigger_id.to_string()));
-            self.active_panel.set(None);
-            self.shortcuts_open.set(false);
-            self.active_menu.set(Some(menu));
+            self.menu_trigger_id.set_value(Some(trigger_id.to_string()));
+            // On compact viewports, menus and sheets share screen space so close any open panel.
+            if self.compact_viewport.try_get_untracked().unwrap_or(false) {
+                let _ = self.active_panel.try_set(None);
+                self.panel_trigger_id.set_value(None);
+            }
+            let _ = self.shortcuts_open.try_set(false);
+            let _ = self.active_menu.try_set(Some(menu));
             self.bump_osd(controller);
         }
     }
 
-    /// Toggle a side/bottom panel sheet, preserving the invoking trigger id for focus return.
-    pub fn toggle_panel(&self, panel: PlayerPanel, trigger_id: &str, controller: PlayerController) {
-        if self.active_panel.get_untracked() == Some(panel) {
-            self.close_overlays();
+    /// Toggle a side/bottom panel sheet, preserving the invoking trigger id for keyboard focus return.
+    pub fn toggle_panel(
+        &self,
+        panel: PlayerPanel,
+        trigger_id: &str,
+        from_keyboard: bool,
+        controller: PlayerController,
+    ) {
+        if self.active_panel.try_get_untracked().flatten() == Some(panel) {
+            self.close_panel_for(from_keyboard, Some(controller));
         } else {
-            self.last_trigger_id.set_value(Some(trigger_id.to_string()));
-            self.active_menu.set(None);
-            self.shortcuts_open.set(false);
-            self.active_panel.set(Some(panel));
+            self.panel_trigger_id
+                .set_value(Some(trigger_id.to_string()));
+            let _ = self.active_menu.try_set(None);
+            let _ = self.shortcuts_open.try_set(false);
+            let _ = self.active_panel.try_set(Some(panel));
             self.bump_osd(controller);
         }
     }
 
-    /// Open the keyboard shortcuts dialog (saving trigger focus if not already captured).
+    /// Open the keyboard shortcuts dialog (saving trigger focus if provided).
     pub fn open_shortcuts(&self, trigger_id: Option<&str>, controller: PlayerController) {
         if let Some(id) = trigger_id {
-            self.last_trigger_id.set_value(Some(id.to_string()));
+            self.shortcuts_trigger_id.set_value(Some(id.to_string()));
+        } else {
+            self.shortcuts_trigger_id.set_value(None);
         }
-        self.active_menu.set(None);
-        self.active_panel.set(None);
-        self.shortcuts_open.set(true);
+        let _ = self.active_menu.try_set(None);
+        let _ = self.shortcuts_open.try_set(true);
         self.bump_osd(controller);
     }
 
-    /// Close the active menu, panel, or shortcuts modal and return focus to its trigger button.
-    pub fn close_overlays(&self) {
-        let had_overlay = self.active_menu.get_untracked().is_some()
-            || self.active_panel.get_untracked().is_some()
-            || self.shortcuts_open.get_untracked();
-        self.active_menu.set(None);
-        self.active_panel.set(None);
-        self.shortcuts_open.set(false);
-        if had_overlay {
-            let trigger = self
-                .last_trigger_id
-                .try_update_value(|slot| slot.take())
-                .flatten();
+    fn finish_close(
+        &self,
+        trigger_slot: StoredValue<Option<String>>,
+        from_keyboard: bool,
+        controller: Option<PlayerController>,
+    ) {
+        let trigger = trigger_slot.try_update_value(|slot| slot.take()).flatten();
+        if from_keyboard {
             if let Some(id) = trigger {
-                Timeout::new(0, move || crate::api::focus_by_id(&id)).forget();
+                let timer = Timeout::new(0, move || crate::api::focus_by_id(&id));
+                let _ = self.focus_timer.try_set_value(Some(timer));
+            }
+        } else {
+            let _ = self.focus_timer.try_update_value(|slot| slot.take());
+            let _ = self.focus_in_osd.try_set(false);
+            self.focus_stage();
+            if let Some(ctrl) = controller {
+                self.bump_osd(ctrl);
             }
         }
     }
 
-    /// Dismiss open overlays without pulling focus back onto a control bar button (used on bare stage taps).
+    /// Close the active menu without disturbing a wide docked panel.
+    pub fn close_menu_for(&self, from_keyboard: bool, controller: Option<PlayerController>) {
+        if self.active_menu.try_get_untracked().flatten().is_none() {
+            return;
+        }
+        let _ = self.active_menu.try_set(None);
+        self.finish_close(self.menu_trigger_id, from_keyboard, controller);
+    }
+
+    /// Close the active side/bottom panel.
+    pub fn close_panel_for(&self, from_keyboard: bool, controller: Option<PlayerController>) {
+        if self.active_panel.try_get_untracked().flatten().is_none() {
+            return;
+        }
+        let _ = self.active_panel.try_set(None);
+        self.finish_close(self.panel_trigger_id, from_keyboard, controller);
+    }
+
+    /// Close the keyboard shortcuts modal.
+    pub fn close_shortcuts_for(&self, from_keyboard: bool, controller: Option<PlayerController>) {
+        if !self.shortcuts_open.try_get_untracked().unwrap_or(false) {
+            return;
+        }
+        let _ = self.shortcuts_open.try_set(false);
+        self.finish_close(self.shortcuts_trigger_id, from_keyboard, controller);
+    }
+
+    /// Dismiss open modal overlays without pulling focus onto a control bar button.
+    /// Keeps docked non-modal panels (such as Chat on wide/landscape) open.
+    pub fn dismiss_modal_overlays_quietly(&self) {
+        let _ = self.active_menu.try_set(None);
+        let _ = self.shortcuts_open.try_set(false);
+        self.menu_trigger_id.set_value(None);
+        self.shortcuts_trigger_id.set_value(None);
+        if self.is_active_panel_modal_untracked() {
+            let _ = self.active_panel.try_set(None);
+            self.panel_trigger_id.set_value(None);
+        }
+    }
+
+    /// Dismiss every overlay (menus, panels, shortcuts) on full-stage takeover states.
     pub fn dismiss_overlays_quietly(&self) {
-        self.active_menu.set(None);
-        self.active_panel.set(None);
-        self.shortcuts_open.set(false);
-        self.last_trigger_id.set_value(None);
+        let _ = self.active_menu.try_set(None);
+        let _ = self.active_panel.try_set(None);
+        let _ = self.shortcuts_open.try_set(false);
+        self.menu_trigger_id.set_value(None);
+        self.panel_trigger_id.set_value(None);
+        self.shortcuts_trigger_id.set_value(None);
+    }
+
+    /// Show the seek-bar trickplay/chapter tooltip briefly after a keyboard seek.
+    pub fn show_seek_preview(&self, secs: f64) {
+        if !secs.is_finite() {
+            return;
+        }
+        let seq = self
+            .kbd_preview_seq
+            .try_get_untracked()
+            .unwrap_or(0)
+            .wrapping_add(1);
+        let _ = self.kbd_preview_seq.try_set(seq);
+        let _ = self.kbd_seek_preview.try_set(Some(secs.max(0.0)));
+        let ui = *self;
+        let timer = Timeout::new(KBD_PREVIEW_CLEAR_DELAY_MS, move || {
+            if ui.kbd_preview_seq.try_get_untracked() == Some(seq) {
+                let _ = ui.kbd_seek_preview.try_set(None);
+            }
+        });
+        let _ = self.kbd_preview_timer.try_set_value(Some(timer));
+    }
+
+    /// Clear any active keyboard seek preview tooltip.
+    pub fn clear_seek_preview(&self) {
+        let _ = self.kbd_preview_seq.try_update(|s| *s = s.wrapping_add(1));
+        let _ = self.kbd_preview_timer.try_update_value(|slot| slot.take());
+        let _ = self.kbd_seek_preview.try_set(None);
     }
 
     /// Show a brief status chip (or touch ripple zone) that fades after a short timeout.
@@ -278,12 +550,12 @@ impl UiState {
             delta_secs,
         }));
         let ui = *self;
-        Timeout::new(FEEDBACK_CLEAR_DELAY_MS, move || {
+        let timer = Timeout::new(FEEDBACK_CLEAR_DELAY_MS, move || {
             if ui.feedback_seq.try_get_untracked() == Some(seq) {
                 let _ = ui.seek_feedback.try_set(None);
             }
-        })
-        .forget();
+        });
+        let _ = self.feedback_timer.try_set_value(Some(timer));
     }
 
     /// Push a polite screen-reader announcement, alternating nodes so repeated strings re-announce.
@@ -301,26 +573,73 @@ impl UiState {
     }
 
     pub fn focus_stage(&self) {
-        if let Some(root) = self.root_ref.get_untracked() {
+        if let Some(root) = self.root_ref.try_get_untracked().flatten() {
             let _ = root.focus();
         }
     }
 }
 
-/// Exit `/watch`, leaving fullscreen via the controller first when active.
-pub fn exit_watch(controller: PlayerController) {
-    if controller.fullscreen.get_untracked() {
+/// Exit fullscreen and Picture-in-Picture if either is active before leaving `/watch`.
+pub(crate) fn leave_media_modes(controller: PlayerController) {
+    if controller.fullscreen.try_get_untracked().unwrap_or(false) {
         controller.toggle_fullscreen();
     }
+    if controller.pip.try_get_untracked().unwrap_or(false) {
+        controller.toggle_pip();
+    }
+}
+
+/// Exit `/watch`, leaving fullscreen and PiP via the controller first when active.
+pub fn exit_watch(controller: PlayerController) {
+    leave_media_modes(controller);
     crate::shell::navigate_back_from_watch(crate::app());
 }
 
-/// Whether the current viewport uses the compact bottom-sheet mobile breakpoint.
+/// Whether the current viewport is in the Compact layout class (`< 960px` wide OR `<= 520px` tall).
+/// Matches CSS `@media (max-width: 959px), (max-height: 520px)` exactly.
 pub fn is_compact_viewport() -> bool {
     web_sys::window()
-        .and_then(|w| w.inner_width().ok())
-        .and_then(|v| v.as_f64())
-        .is_some_and(|w| w < 768.0)
+        .and_then(|w| {
+            w.match_media("(max-width: 959px), (max-height: 520px)")
+                .ok()
+                .flatten()
+        })
+        .is_some_and(|mql| mql.matches())
+}
+
+/// Whether the primary input is a hover-capable fine pointer (desktop mouse/trackpad).
+pub fn is_desktop_pointer() -> bool {
+    web_sys::window()
+        .and_then(|w| {
+            w.match_media("(hover: hover) and (pointer: fine)")
+                .ok()
+                .flatten()
+        })
+        .is_some_and(|mql| mql.matches())
+}
+
+/// Whether sheets currently present as portrait bottom sheets (vertical swipe-to-dismiss enabled).
+pub fn is_portrait_bottom_sheet() -> bool {
+    web_sys::window()
+        .and_then(|w| {
+            w.match_media("(max-width: 959px) and (orientation: portrait)")
+                .ok()
+                .flatten()
+        })
+        .is_some_and(|mql| mql.matches())
+}
+
+/// True when `el` matches `:focus-visible` (keyboard focus rather than mouse/touch click).
+pub fn element_is_focus_visible(el: &Element) -> bool {
+    el.matches(":focus-visible").unwrap_or(false)
+}
+
+/// True when the currently focused DOM element matches `:focus-visible`.
+pub fn active_element_is_focus_visible() -> bool {
+    web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.active_element())
+        .is_some_and(|el| element_is_focus_visible(&el))
 }
 
 /// True when focus or the event target resides inside an editable text field.
@@ -400,7 +719,7 @@ pub fn trap_tab_focus(container: &Element, ev: &KeyboardEvent) {
     let _ = items[next_idx].focus();
 }
 
-/// Support WAI-ARIA vertical arrow / Home / End focus movement inside a `role="menu"` popover.
+/// Support WAI-ARIA vertical arrow / Home / End focus movement inside menu lists.
 pub fn handle_menu_arrow_keys(container: &Element, ev: &KeyboardEvent) {
     let key = ev.key();
     if !matches!(key.as_str(), "ArrowDown" | "ArrowUp" | "Home" | "End") {
@@ -430,6 +749,47 @@ pub fn handle_menu_arrow_keys(container: &Element, ev: &KeyboardEvent) {
     };
     ev.prevent_default();
     let _ = items[target].focus();
+}
+
+/// Handle horizontal `ArrowLeft`/`ArrowRight` navigation inside a `role="radiogroup"`.
+/// Returns `true` when focus sits inside a radiogroup and the event was consumed (so callers
+/// will not leave the submenu on `ArrowLeft`).
+pub fn handle_radiogroup_arrow_keys(ev: &KeyboardEvent) -> bool {
+    let key = ev.key();
+    if !matches!(key.as_str(), "ArrowLeft" | "ArrowRight") {
+        return false;
+    }
+    let Some(target) = ev.target().and_then(|t| t.dyn_into::<Element>().ok()) else {
+        return false;
+    };
+    let Ok(Some(group)) = target.closest("[role='radiogroup']") else {
+        return false;
+    };
+    let radios = collect_visible(&group, "[role='radio']:not([disabled])");
+    if radios.is_empty() {
+        return true;
+    }
+    let active = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.active_element());
+    let cur = active
+        .as_ref()
+        .and_then(|act| radios.iter().position(|el| el.as_ref() as &Element == act));
+    let next_idx = if key == "ArrowRight" {
+        cur.map_or(0, |i| (i + 1) % radios.len())
+    } else {
+        cur.map_or(radios.len() - 1, |i| {
+            if i == 0 {
+                radios.len() - 1
+            } else {
+                i - 1
+            }
+        })
+    };
+    ev.prevent_default();
+    let _ = radios[next_idx].focus();
+    radios[next_idx].click();
+    true
 }
 
 /// Move focus to the preferred element inside a freshly mounted menu or dialog container.

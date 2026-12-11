@@ -21,10 +21,11 @@ use leptos::prelude::*;
 use mchub_models::{
     AdminReportsResponse, Announcement, AnnouncementsResponse, ChannelsResponse, ConnectedDevice,
     DeviceFormFactor, IssueListResponse, MediaItem, MediaKind, MediaRef, NotificationItem,
-    NotificationPrefs, NotificationsResponse, PublicConfig, SessionResponse, SyncSnapshotResponse,
-    SyncedDraft, UpdateWorkspaceStateRequest, UpsertDraftRequest, UserSummary, UserWorkspaceState,
-    WsClientEvent, WsServerEvent,
+    NotificationPrefs, NotificationsResponse, Platform, PublicConfig, SessionResponse,
+    SyncSnapshotResponse, SyncedDraft, UpdateWorkspaceStateRequest, UpsertDraftRequest,
+    UserSummary, UserWorkspaceState, WsClientEvent, WsServerEvent,
 };
+use wasm_bindgen::JsValue;
 use wasm_bindgen_futures::spawn_local;
 
 const THEME_STORAGE_KEY: &str = "mchub_theme";
@@ -124,6 +125,57 @@ pub struct PendingIssueDraft {
     pub media_item_id: Option<String>,
     pub media_title: String,
     pub media_detail: Option<String>,
+    /// Preselected device platform when handed off from the native player.
+    pub platform: Option<Platform>,
+    /// True when opened from `/watch/{id}` so the form auto-applies device & playback context.
+    pub from_native_player: bool,
+    /// Optional client-side player diagnostics (play method, codecs, bitrate, errors).
+    pub diagnostics: Option<String>,
+}
+
+/// Pure history eligibility rule for the player's Back button:
+/// `history.back()` is safe only when the current `/watch` history entry was pushed directly
+/// from an in-app non-immersive, non-login route (or preserved via `replace_path` across
+/// in-player episode/channel switches). Forward navigation away from a directly-opened `/watch`
+/// (e.g. to `/issues?new=1`) followed by browser Back must NEVER make player Back leave the app.
+pub(crate) fn compute_watch_back_eligible(
+    prev_route: Route,
+    next_route: Route,
+    prev_eligible: bool,
+    is_replace: bool,
+) -> bool {
+    if !next_route.is_immersive() {
+        return false;
+    }
+    if is_replace {
+        prev_route.is_immersive() && prev_eligible
+    } else {
+        !prev_route.is_immersive() && prev_route != Route::Login
+    }
+}
+
+fn push_url_with_watch_back(path: &str, eligible: bool) {
+    if let Some(window) = web_sys::window() {
+        if let Ok(history) = window.history() {
+            let _ = history.push_state_with_url(&JsValue::from_bool(eligible), "", Some(path));
+        }
+    }
+}
+
+fn replace_url_with_watch_back(path: &str, eligible: bool) {
+    if let Some(window) = web_sys::window() {
+        if let Ok(history) = window.history() {
+            let _ = history.replace_state_with_url(&JsValue::from_bool(eligible), "", Some(path));
+        }
+    }
+}
+
+fn read_watch_back_from_history() -> bool {
+    web_sys::window()
+        .and_then(|w| w.history().ok())
+        .and_then(|h| h.state().ok())
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
 }
 
 #[derive(Clone)]
@@ -525,6 +577,9 @@ pub struct AppContext {
     /// True when the latest navigation was applied from another device's synced route
     /// (`follow_live_devices`), not from a gesture in this tab. The player must not autoplay then.
     pub nav_is_remote: RwSignal<bool>,
+    /// True when the active `/watch` history entry was reached from an in-app non-watch,
+    /// non-login route so the player's Back button can safely call `history.back()`.
+    pub can_history_back_from_watch: RwSignal<bool>,
     suppress_route_sync: RwSignal<bool>,
     toast_seq: RwSignal<u64>,
     ws_out_seq: RwSignal<u64>,
@@ -535,8 +590,11 @@ pub struct AppContext {
 impl AppContext {
     pub fn navigate(&self, path: &str) {
         let normalized = if path.is_empty() { "/" } else { path };
+        let prev_route = self.route.get_untracked();
         let next_route = Route::from_path(normalized);
-        api::push_url(normalized);
+        let watch_back = compute_watch_back_eligible(prev_route, next_route, false, false);
+        push_url_with_watch_back(normalized, watch_back);
+        self.can_history_back_from_watch.set(watch_back);
         self.nav_is_remote
             .set(self.suppress_route_sync.get_untracked());
         self.path.set(normalized.to_string());
@@ -564,11 +622,15 @@ impl AppContext {
     /// the player uses this for in-place episode, version, and channel changes.
     pub fn replace_path(&self, path: &str) {
         let normalized = if path.is_empty() { "/" } else { path };
+        let prev_route = self.route.get_untracked();
         let next_route = Route::from_path(normalized);
-        api::replace_url(normalized);
+        let prev_eligible = self.can_history_back_from_watch.get_untracked();
+        let watch_back = compute_watch_back_eligible(prev_route, next_route, prev_eligible, true);
+        replace_url_with_watch_back(normalized, watch_back);
+        self.can_history_back_from_watch.set(watch_back);
         self.nav_is_remote.set(false);
         self.path.set(normalized.to_string());
-        if self.route.get_untracked() != next_route {
+        if prev_route != next_route {
             self.route.set(next_route);
         }
 
@@ -1114,6 +1176,9 @@ impl AppContext {
             media_item_id: Some(item.id.clone()),
             media_title: item.title.clone(),
             media_detail,
+            platform: None,
+            from_native_player: false,
+            diagnostics: None,
         }));
         self.navigate("/issues?new=1");
     }
@@ -1296,6 +1361,7 @@ pub fn App() -> impl IntoView {
 
     let initial_path = format!("{}{}", api::current_pathname(), api::current_search());
     let initial_route = Route::from_path(&initial_path);
+    let initial_watch_back = initial_route.is_immersive() && read_watch_back_from_history();
 
     let ctx = AppContext {
         route: RwSignal::new(initial_route),
@@ -1335,6 +1401,7 @@ pub fn App() -> impl IntoView {
         last_remote_sync_label: RwSignal::new(None),
         continuity_resume: RwSignal::new(None),
         nav_is_remote: RwSignal::new(false),
+        can_history_back_from_watch: RwSignal::new(initial_watch_back),
         suppress_route_sync: RwSignal::new(false),
         toast_seq: RwSignal::new(0),
         ws_out_seq: RwSignal::new(0),
@@ -1359,9 +1426,12 @@ pub fn App() -> impl IntoView {
     if let Some(window) = web_sys::window() {
         let listener = EventListener::new(&window, "popstate", move |_| {
             let next_path = format!("{}{}", api::current_pathname(), api::current_search());
+            let next_route = Route::from_path(&next_path);
+            ctx.can_history_back_from_watch
+                .set(next_route.is_immersive() && read_watch_back_from_history());
             ctx.nav_is_remote.set(false);
             ctx.path.set(next_path.clone());
-            ctx.route.set(Route::from_path(&next_path));
+            ctx.route.set(next_route);
         });
         popstate_listener.set_value(Some(listener));
         on_cleanup(move || popstate_listener.set_value(None));
@@ -1521,5 +1591,44 @@ mod tests {
         q.ack_draft_synced(&local_map["chat:tv"], "dev-1");
         q.ack_draft_cleared("chat:movies", "dev-1", "dev-1");
         assert!(q.events_to_replay().is_empty());
+    }
+
+    #[test]
+    fn watch_back_eligibility_never_leaves_app_after_forward_navigation() {
+        // Navigating from Home to /watch marks the history entry as eligible for history.back().
+        assert!(compute_watch_back_eligible(
+            Route::Home,
+            Route::Watch,
+            false,
+            false
+        ));
+        // Replacing in place across episodes preserves eligibility.
+        assert!(compute_watch_back_eligible(
+            Route::Watch,
+            Route::Watch,
+            true,
+            true
+        ));
+        // Replacing in place when opened directly stays ineligible.
+        assert!(!compute_watch_back_eligible(
+            Route::Watch,
+            Route::Watch,
+            false,
+            true
+        ));
+        // Forward navigation from directly-opened /watch to /issues is not eligible.
+        assert!(!compute_watch_back_eligible(
+            Route::Watch,
+            Route::Issues,
+            false,
+            false
+        ));
+        // Navigating from Login to /watch never goes back to /login.
+        assert!(!compute_watch_back_eligible(
+            Route::Login,
+            Route::Watch,
+            false,
+            false
+        ));
     }
 }

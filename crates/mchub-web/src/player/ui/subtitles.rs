@@ -1,10 +1,11 @@
 //! Text-subtitle overlay rendered strictly as text nodes with user appearance preferences.
 
 use leptos::prelude::*;
+use mchub_models::MediaSegmentKind;
 
 use crate::player::{
-    PlayerController, PlayerStatus, SubtitleBackground, SubtitleColor, SubtitleEdge, SubtitleFont,
-    SubtitlePosition, SubtitleSize,
+    PlayerController, PlayerStatus, SubtitleAppearance, SubtitleBackground, SubtitleColor,
+    SubtitleEdge, SubtitleFont, SubtitlePosition, SubtitleSize, UpNextReason,
 };
 
 use super::state::UiState;
@@ -32,6 +33,15 @@ pub fn bg_attr(bg: SubtitleBackground) -> &'static str {
         SubtitleBackground::None => "none",
         SubtitleBackground::Translucent => "translucent",
         SubtitleBackground::Opaque => "opaque",
+    }
+}
+
+/// With `Background::None`, outline is always enforced so text stays legible on bright frames.
+pub fn effective_edge(app: SubtitleAppearance) -> SubtitleEdge {
+    if app.background == SubtitleBackground::None {
+        SubtitleEdge::Outline
+    } else {
+        app.edge
     }
 }
 
@@ -72,6 +82,32 @@ pub fn SubtitleOverlay(controller: PlayerController, ui: UiState) -> impl IntoVi
             || controller.secondary_cues.with(|c| !c.is_empty())
     });
 
+    let upnext_visible = Memo::new(move |_| {
+        !ui.repeat_one.get()
+            && ui.active_menu.get().is_none()
+            && controller.status.get() != PlayerStatus::Ended
+            && controller.up_next.with(|u| {
+                u.as_ref()
+                    .is_some_and(|st| st.reason != UpNextReason::Ended)
+            })
+    });
+
+    let skip_visible = Memo::new(move |_| {
+        if ui.active_menu.get().is_some()
+            || !matches!(
+                controller.status.get(),
+                PlayerStatus::Playing | PlayerStatus::Paused | PlayerStatus::Buffering
+            )
+        {
+            return false;
+        }
+        let has_upnext = upnext_visible.get();
+        controller.active_segment.with(|seg| {
+            seg.as_ref()
+                .is_some_and(|s| !(s.kind == MediaSegmentKind::Outro && has_upnext))
+        })
+    });
+
     view! {
         <Show when=move || has_cues.get()>
             <div
@@ -80,6 +116,8 @@ pub fn SubtitleOverlay(controller: PlayerController, ui: UiState) -> impl IntoVi
                 data-pos=move || position_attr(controller.prefs.get().subtitle_appearance.position)
                 data-osd-visible=move || ui.chrome_visible(controller).to_string()
                 data-has-panel=move || ui.active_panel.get().is_some().to_string()
+                data-has-upnext=move || upnext_visible.get().to_string()
+                data-has-skip=move || skip_visible.get().to_string()
             >
                 <div class="mh-player-cues-stack mh-player-cues-stack--secondary">
                     <For
@@ -92,7 +130,7 @@ pub fn SubtitleOverlay(controller: PlayerController, ui: UiState) -> impl IntoVi
                             data-size=move || size_attr(controller.prefs.get().subtitle_appearance.size)
                             data-color=move || color_attr(controller.prefs.get().subtitle_appearance.color)
                             data-bg=move || bg_attr(controller.prefs.get().subtitle_appearance.background)
-                            data-edge=move || edge_attr(controller.prefs.get().subtitle_appearance.edge)
+                            data-edge=move || edge_attr(effective_edge(controller.prefs.get().subtitle_appearance))
                             data-font=move || font_attr(controller.prefs.get().subtitle_appearance.font)
                         >
                             {cue.text}
@@ -110,7 +148,7 @@ pub fn SubtitleOverlay(controller: PlayerController, ui: UiState) -> impl IntoVi
                             data-size=move || size_attr(controller.prefs.get().subtitle_appearance.size)
                             data-color=move || color_attr(controller.prefs.get().subtitle_appearance.color)
                             data-bg=move || bg_attr(controller.prefs.get().subtitle_appearance.background)
-                            data-edge=move || edge_attr(controller.prefs.get().subtitle_appearance.edge)
+                            data-edge=move || edge_attr(effective_edge(controller.prefs.get().subtitle_appearance))
                             data-font=move || font_attr(controller.prefs.get().subtitle_appearance.font)
                         >
                             {cue.text}

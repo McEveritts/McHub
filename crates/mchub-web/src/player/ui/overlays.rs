@@ -1,25 +1,37 @@
 //! Full-stage and floating overlays: resume prompt, skip segment, Up Next, end card,
-//! error recovery, playback stats, and keyboard shortcuts reference.
+//! error recovery (with offline detection & auto-retry), playback stats, and keyboard shortcuts.
 
 use gloo_timers::callback::Timeout;
 use leptos::prelude::*;
-use mchub_models::{ticks_to_secs, PlayerQueueEntry};
-use web_sys::KeyboardEvent;
+use mchub_models::{ticks_to_secs, MediaSegmentKind, PlayerQueueEntry};
+use web_sys::{FocusEvent, KeyboardEvent, MouseEvent, PointerEvent};
 
 use crate::icons::{Icon, IconName};
 use crate::player::integrations::report_problem;
 use crate::player::{PlayerController, PlayerStatus, StartAt, UpNextReason};
 
+use super::controls::{on_osd_focusin, on_osd_focusout};
 use super::format::{
     episode_code, episode_short_badge, format_bitrate, format_bitrate_f64, format_duration_short,
     format_remaining, format_time, progress_ratio, segment_kind_label, segment_skip_label,
 };
 use super::state::{exit_watch, focus_initial_in, trap_tab_focus, FeedbackSide, UiState};
 
+fn is_navigator_offline() -> bool {
+    web_sys::window()
+        .map(|w| !w.navigator().on_line())
+        .unwrap_or(false)
+}
+
 #[component]
 pub fn ResumeOverlay(controller: PlayerController) -> impl IntoView {
     let primary_btn = NodeRef::<leptos::html::Button>::new();
     let backdrop_failed = RwSignal::new(false);
+    let focus_timer = StoredValue::new_local(Option::<Timeout>::None);
+
+    on_cleanup(move || {
+        let _ = focus_timer.try_update_value(|slot| slot.take());
+    });
 
     Effect::new(move |_| {
         let _ = controller
@@ -30,12 +42,14 @@ pub fn ResumeOverlay(controller: PlayerController) -> impl IntoView {
 
     Effect::new(move |_| {
         if controller.status.get() == PlayerStatus::AwaitingStart {
-            Timeout::new(0, move || {
-                if let Some(btn) = primary_btn.get_untracked() {
+            let timer = Timeout::new(0, move || {
+                if let Some(btn) = primary_btn.try_get_untracked().flatten() {
                     let _ = btn.focus();
                 }
-            })
-            .forget();
+            });
+            let _ = focus_timer.try_set_value(Some(timer));
+        } else {
+            let _ = focus_timer.try_update_value(|slot| slot.take());
         }
     });
 
@@ -47,7 +61,7 @@ pub fn ResumeOverlay(controller: PlayerController) -> impl IntoView {
             let item = controller.item.get()?.item;
             let resume_secs = ticks_to_secs(item.resume_position_ticks);
             // When the browser blocked autoplay the media is already attached at its start
-            // position, so offer a single Play button instead of the resume choice.
+            // position, so offer a single Play card instead of the resume choice.
             let has_resume = !controller.autoplay_blocked.get()
                 && item.resume_position_ticks > 0
                 && resume_secs >= 1.0;
@@ -55,7 +69,10 @@ pub fn ResumeOverlay(controller: PlayerController) -> impl IntoView {
             let progress_pct = runtime_secs
                 .and_then(|dur| progress_ratio(0.0, dur, resume_secs))
                 .map(|r| (r * 100.0).clamp(0.0, 100.0));
-            let runtime_short = item.runtime_ticks.map(format_duration_short).filter(|s| !s.is_empty());
+            let runtime_short = item
+                .runtime_ticks
+                .map(format_duration_short)
+                .filter(|s| !s.is_empty());
             let backdrop = item.backdrop_url.clone().or_else(|| item.image_url.clone());
             let title = item.title.clone();
             let play_aria = format!("Play {title}");
@@ -88,81 +105,92 @@ pub fn ResumeOverlay(controller: PlayerController) -> impl IntoView {
                         </button>
                     </div>
 
-                    {if has_resume {
-                        view! {
-                            <div class="mh-player-card mh-player-card--resume">
-                                <div class="mh-player-card-meta">
-                                    {item.subtitle.map(|sub| view! { <span>{sub}</span> })}
-                                    {item.official_rating.map(|r| view! { <span class="mh-player-card-badge">{r}</span> })}
-                                    {runtime_short.map(|rt| view! { <span class="mh-player-card-badge">{rt}</span> })}
-                                </div>
-                                <h1 class="mh-player-card-title">{title}</h1>
-                                {item.overview.map(|ov| view! { <p class="mh-player-card-detail">{ov}</p> })}
+                    <div class="mh-player-stage-scroll af-v2-scroll">
+                        {if has_resume {
+                            view! {
+                                <div class="mh-player-card mh-player-card--resume">
+                                    <div class="mh-player-card-meta">
+                                        {item.subtitle.map(|sub| view! { <span>{sub}</span> })}
+                                        {item.official_rating.map(|r| view! { <span class="mh-player-card-badge">{r}</span> })}
+                                        {runtime_short.map(|rt| view! { <span class="mh-player-card-badge">{rt}</span> })}
+                                    </div>
+                                    <h1 class="mh-player-card-title">{title}</h1>
+                                    {item.overview.map(|ov| view! { <p class="mh-player-card-detail">{ov}</p> })}
 
-                                {progress_pct.map(|pct| {
-                                    let left_label = runtime_secs.map(|dur| {
-                                        format!("{} left", format_remaining(resume_secs, dur).trim_start_matches('\u{2212}'))
-                                    });
-                                    view! {
-                                        <div class="mh-player-resume-progress">
-                                            <div class="mh-player-resume-track" aria-hidden="true">
-                                                <span
-                                                    class="mh-player-resume-fill"
-                                                    style:width=format!("{pct:.1}%")
-                                                ></span>
+                                    {progress_pct.map(|pct| {
+                                        let left_label = runtime_secs.map(|dur| {
+                                            format!("{} left", format_remaining(resume_secs, dur).trim_start_matches('\u{2212}'))
+                                        });
+                                        view! {
+                                            <div class="mh-player-resume-progress">
+                                                <div class="mh-player-resume-track" aria-hidden="true">
+                                                    <span
+                                                        class="mh-player-resume-fill"
+                                                        style:width=format!("{pct:.1}%")
+                                                    ></span>
+                                                </div>
+                                                <div class="mh-player-resume-times">
+                                                    <span>{format!("{} watched", format_time(resume_secs))}</span>
+                                                    {left_label.map(|l| view! { <span>{l}</span> })}
+                                                </div>
                                             </div>
-                                            <div class="mh-player-resume-times">
-                                                <span>{format!("{} watched", format_time(resume_secs))}</span>
-                                                {left_label.map(|l| view! { <span>{l}</span> })}
-                                            </div>
-                                        </div>
-                                    }
-                                })}
+                                        }
+                                    })}
 
-                                <div class="mh-player-card-actions">
-                                    <button
-                                        id="mhp-btn-resume"
-                                        node_ref=primary_btn
-                                        type="button"
-                                        class="mh-player-cta-primary"
-                                        on:click=move |_| controller.start(StartAt::Resume)
-                                    >
-                                        <Icon name=IconName::Play />
-                                        <span>{format!("Resume from {}", format_time(resume_secs))}</span>
-                                    </button>
-                                    <button
-                                        id="mhp-btn-start-over"
-                                        type="button"
-                                        class="mh-player-cta-secondary"
-                                        on:click=move |_| controller.start(StartAt::Beginning)
-                                    >
-                                        <Icon name=IconName::RotateCcw />
-                                        <span>"Start over"</span>
-                                    </button>
+                                    <div class="mh-player-card-actions">
+                                        <button
+                                            id="mhp-btn-resume"
+                                            node_ref=primary_btn
+                                            type="button"
+                                            class="mh-player-cta-primary"
+                                            on:click=move |_| controller.start(StartAt::Resume)
+                                        >
+                                            <Icon name=IconName::Play />
+                                            <span>{format!("Resume from {}", format_time(resume_secs))}</span>
+                                        </button>
+                                        <button
+                                            id="mhp-btn-start-over"
+                                            type="button"
+                                            class="mh-player-cta-secondary"
+                                            on:click=move |_| controller.start(StartAt::Beginning)
+                                        >
+                                            <Icon name=IconName::RotateCcw />
+                                            <span>"Start over"</span>
+                                        </button>
+                                    </div>
                                 </div>
-                            </div>
-                        }
-                        .into_any()
-                    } else {
-                        view! {
-                            <div class="mh-player-autoplay-prompt">
-                                {item.subtitle.map(|sub| view! { <p class="mh-player-autoplay-sub">{sub}</p> })}
-                                <h1 class="mh-player-autoplay-title">{title}</h1>
-                                <button
-                                    id="mhp-btn-autoplay-play"
-                                    node_ref=primary_btn
-                                    type="button"
-                                    class="mh-player-autoplay-btn"
-                                    aria-label=play_aria
-                                    on:click=move |_| controller.play()
-                                >
-                                    <Icon name=IconName::Play class="mh-player-center-icon mh-player-center-icon--play" />
-                                </button>
-                                <p class="mh-player-autoplay-hint">"Press Play to start watching"</p>
-                            </div>
-                        }
-                        .into_any()
-                    }}
+                            }
+                            .into_any()
+                        } else {
+                            view! {
+                                <div class="mh-player-card mh-player-card--autoplay">
+                                    <div class="mh-player-card-meta">
+                                        {item.subtitle.map(|sub| view! { <span>{sub}</span> })}
+                                        {item.official_rating.map(|r| view! { <span class="mh-player-card-badge">{r}</span> })}
+                                        {runtime_short.map(|rt| view! { <span class="mh-player-card-badge">{rt}</span> })}
+                                    </div>
+                                    <h1 class="mh-player-card-title">{title}</h1>
+                                    <p class="mh-player-card-detail">
+                                        "Your browser paused automatic playback. Select Play to start watching."
+                                    </p>
+                                    <div class="mh-player-card-actions">
+                                        <button
+                                            id="mhp-btn-autoplay-play"
+                                            node_ref=primary_btn
+                                            type="button"
+                                            class="mh-player-cta-primary"
+                                            aria-label=play_aria
+                                            on:click=move |_| controller.play()
+                                        >
+                                            <Icon name=IconName::Play />
+                                            <span>"Play"</span>
+                                        </button>
+                                    </div>
+                                </div>
+                            }
+                            .into_any()
+                        }}
+                    </div>
                 </section>
             })
         }}
@@ -231,12 +259,27 @@ pub fn CornerActionStack(
         }
     });
 
+    let up_next_showing = Memo::new(move |_| {
+        !ui.repeat_one.get()
+            && controller.status.get() != PlayerStatus::Ended
+            && controller.up_next.with(|u| {
+                u.as_ref()
+                    .is_some_and(|st| st.reason != UpNextReason::Ended)
+            })
+    });
+
     view! {
         <div
             class="mh-player-corner-stack"
             data-osd-visible=move || osd_visible.get().to_string()
             data-has-panel=move || ui.active_panel.get().is_some().to_string()
             data-menu-open=move || ui.active_menu.get().is_some().to_string()
+            on:pointerdown=move |_ev: PointerEvent| {
+                ui.pointer_down_in_chrome.set(true);
+                ui.bump_osd(controller);
+            }
+            on:focusin=move |ev: FocusEvent| on_osd_focusin(&ev, ui, controller)
+            on:focusout=move |ev: FocusEvent| on_osd_focusout(&ev, ui, controller)
         >
             {move || {
                 let status = controller.status.get();
@@ -244,6 +287,10 @@ pub fn CornerActionStack(
                     return None;
                 }
                 let seg = controller.active_segment.get()?;
+                // When the Up Next card is showing, "Play now" supersedes "Skip credits".
+                if seg.kind == MediaSegmentKind::Outro && up_next_showing.get() {
+                    return None;
+                }
                 let label = segment_skip_label(seg.kind);
                 let kind_name = segment_kind_label(seg.kind);
                 Some(view! {
@@ -252,10 +299,14 @@ pub fn CornerActionStack(
                         type="button"
                         class="mh-player-skip-btn"
                         aria-label=label
-                        on:click=move |_| {
+                        on:click=move |ev: MouseEvent| {
                             controller.skip_segment();
                             ui.show_feedback(FeedbackSide::Right, format!("Skipped {kind_name}"), false);
                             ui.announce(format!("Skipped {kind_name}"));
+                            if ev.detail() > 0 {
+                                ui.focus_in_osd.set(false);
+                                ui.focus_stage();
+                            }
                             ui.bump_osd(controller);
                         }
                     >
@@ -267,6 +318,9 @@ pub fn CornerActionStack(
             }}
 
             {move || {
+                if ui.repeat_one.get() {
+                    return None;
+                }
                 let up = controller.up_next.get()?;
                 if up.reason == UpNextReason::Ended
                     || controller.status.get() == PlayerStatus::Ended
@@ -324,7 +378,13 @@ pub fn CornerActionStack(
                                 id="mhp-btn-upnext-cancel"
                                 type="button"
                                 class="mh-player-cta-secondary mh-player-cta-secondary--sm"
-                                on:click=move |_| controller.cancel_up_next()
+                                on:click=move |ev: MouseEvent| {
+                                    controller.cancel_up_next();
+                                    if ev.detail() > 0 {
+                                        ui.focus_in_osd.set(false);
+                                        ui.focus_stage();
+                                    }
+                                }
                             >
                                 "Cancel"
                             </button>
@@ -339,15 +399,25 @@ pub fn CornerActionStack(
 #[component]
 pub fn EndCardOverlay(controller: PlayerController) -> impl IntoView {
     let primary_btn = NodeRef::<leptos::html::Button>::new();
+    let focus_timer = StoredValue::new_local(Option::<Timeout>::None);
 
+    on_cleanup(move || {
+        let _ = focus_timer.try_update_value(|slot| slot.take());
+    });
+
+    // Move focus to primary CTA on entering Ended and also when cancelling Up Next swaps the card.
     Effect::new(move |_| {
-        if controller.status.get() == PlayerStatus::Ended {
-            Timeout::new(0, move || {
-                if let Some(btn) = primary_btn.get_untracked() {
+        let ended = controller.status.get() == PlayerStatus::Ended;
+        let _has_up_next = controller.up_next.with(Option::is_some);
+        if ended {
+            let timer = Timeout::new(0, move || {
+                if let Some(btn) = primary_btn.try_get_untracked().flatten() {
                     let _ = btn.focus();
                 }
-            })
-            .forget();
+            });
+            let _ = focus_timer.try_set_value(Some(timer));
+        } else {
+            let _ = focus_timer.try_update_value(|slot| slot.take());
         }
     });
 
@@ -359,105 +429,118 @@ pub fn EndCardOverlay(controller: PlayerController) -> impl IntoView {
             let up = controller.up_next.get();
             let current = controller.item.get().map(|i| i.item);
             let title = current.as_ref().map(|i| i.title.clone()).unwrap_or_default();
-            let subtitle = current.and_then(|i| i.subtitle);
+            let subtitle = current
+                .and_then(|i| i.subtitle)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let show_top_back = up.is_some();
 
             Some(view! {
                 <section class="mh-player-stage-overlay" aria-label="Playback ended">
                     <div class="mh-player-backdrop-scrim" aria-hidden="true"></div>
-                    <div class="mh-player-overlay-top">
-                        <button
-                            type="button"
-                            class="mh-player-bar-btn"
-                            aria-label="Back"
-                            on:click=move |_| exit_watch(controller)
-                        >
-                            <Icon name=IconName::ArrowLeft />
-                            <span>"Back"</span>
-                        </button>
-                    </div>
+                    {show_top_back.then(|| view! {
+                        <div class="mh-player-overlay-top">
+                            <button
+                                type="button"
+                                class="mh-player-bar-btn"
+                                aria-label="Back"
+                                on:click=move |_| exit_watch(controller)
+                            >
+                                <Icon name=IconName::ArrowLeft />
+                                <span>"Back"</span>
+                            </button>
+                        </div>
+                    })}
 
-                    {match up {
-                        Some(next_state) => {
-                            let eyebrow = up_next_eyebrow(&next_state.entry);
-                            let next_title = next_state.entry.title.clone();
-                            let runtime = next_state
-                                .entry
-                                .runtime_ticks
-                                .map(format_duration_short)
-                                .filter(|s| !s.is_empty());
-                            view! {
-                                <div class="mh-player-card">
-                                    <div class="mh-player-card-meta">
-                                        <span>{eyebrow}</span>
-                                        {runtime.map(|rt| view! { <span class="mh-player-card-badge">{rt}</span> })}
+                    <div class="mh-player-stage-scroll af-v2-scroll">
+                        {match up {
+                            Some(next_state) => {
+                                let eyebrow = up_next_eyebrow(&next_state.entry);
+                                let next_title = next_state.entry.title.clone();
+                                let runtime = next_state
+                                    .entry
+                                    .runtime_ticks
+                                    .map(format_duration_short)
+                                    .filter(|s| !s.is_empty());
+                                view! {
+                                    <div class="mh-player-card">
+                                        <div class="mh-player-card-meta">
+                                            <span>{eyebrow}</span>
+                                            {runtime.map(|rt| view! { <span class="mh-player-card-badge">{rt}</span> })}
+                                        </div>
+                                        <h1 class="mh-player-card-title">{next_title}</h1>
+                                        <p class="mh-player-card-detail">
+                                            {format!("Finished {title}.")}
+                                        </p>
+                                        <div class="mh-player-card-actions">
+                                            <button
+                                                id="mhp-btn-end-next"
+                                                node_ref=primary_btn
+                                                type="button"
+                                                class="mh-player-cta-primary"
+                                                on:click=move |_| controller.play_next()
+                                            >
+                                                <Icon name=IconName::Play />
+                                                <span>"Play now"</span>
+                                            </button>
+                                            <button
+                                                type="button"
+                                                class="mh-player-cta-secondary"
+                                                on:click=move |_| controller.start(StartAt::Beginning)
+                                            >
+                                                <Icon name=IconName::RotateCcw />
+                                                <span>"Watch again"</span>
+                                            </button>
+                                            <button
+                                                type="button"
+                                                class="mh-player-cta-ghost"
+                                                on:click=move |_| controller.cancel_up_next()
+                                            >
+                                                "Cancel"
+                                            </button>
+                                        </div>
                                     </div>
-                                    <h1 class="mh-player-card-title">{next_title}</h1>
-                                    <p class="mh-player-card-detail">
-                                        {format!("Finished {title}.")}
-                                    </p>
-                                    <div class="mh-player-card-actions">
-                                        <button
-                                            id="mhp-btn-end-next"
-                                            node_ref=primary_btn
-                                            type="button"
-                                            class="mh-player-cta-primary"
-                                            on:click=move |_| controller.play_next()
-                                        >
-                                            <Icon name=IconName::Play />
-                                            <span>"Play now"</span>
-                                        </button>
-                                        <button
-                                            type="button"
-                                            class="mh-player-cta-secondary"
-                                            on:click=move |_| controller.start(StartAt::Beginning)
-                                        >
-                                            <Icon name=IconName::RotateCcw />
-                                            <span>"Watch again"</span>
-                                        </button>
-                                        <button
-                                            type="button"
-                                            class="mh-player-cta-ghost"
-                                            on:click=move |_| controller.cancel_up_next()
-                                        >
-                                            "Cancel"
-                                        </button>
-                                    </div>
-                                </div>
+                                }
+                                .into_any()
                             }
-                            .into_any()
-                        }
-                        None => view! {
-                            <div class="mh-player-card mh-player-card--end">
-                                <div class="mh-player-card-meta">
-                                    <span>"Finished watching"</span>
-                                    {subtitle.map(|s| view! { <span>{format!(" · {s}")}</span> })}
-                                </div>
-                                <h1 class="mh-player-card-title">{title}</h1>
-                                <div class="mh-player-card-actions">
-                                    <button
-                                        id="mhp-btn-watch-again"
-                                        node_ref=primary_btn
-                                        type="button"
-                                        class="mh-player-cta-primary"
-                                        on:click=move |_| controller.start(StartAt::Beginning)
-                                    >
-                                        <Icon name=IconName::RotateCcw />
-                                        <span>"Watch again"</span>
-                                    </button>
-                                    <button
-                                        id="mhp-btn-end-back"
-                                        type="button"
-                                        class="mh-player-cta-secondary"
-                                        on:click=move |_| exit_watch(controller)
-                                    >
-                                        <Icon name=IconName::ArrowLeft />
-                                        <span>"Back"</span>
-                                    </button>
-                                </div>
-                            </div>
-                        }
-                        .into_any(),
-                    }}
+                            None => {
+                                let meta_line = match subtitle {
+                                    Some(s) => format!("Finished watching · {s}"),
+                                    None => "Finished watching".to_string(),
+                                };
+                                view! {
+                                    <div class="mh-player-card mh-player-card--end">
+                                        <div class="mh-player-card-meta">
+                                            <span>{meta_line}</span>
+                                        </div>
+                                        <h1 class="mh-player-card-title">{title}</h1>
+                                        <div class="mh-player-card-actions">
+                                            <button
+                                                id="mhp-btn-watch-again"
+                                                node_ref=primary_btn
+                                                type="button"
+                                                class="mh-player-cta-primary"
+                                                on:click=move |_| controller.start(StartAt::Beginning)
+                                            >
+                                                <Icon name=IconName::RotateCcw />
+                                                <span>"Watch again"</span>
+                                            </button>
+                                            <button
+                                                id="mhp-btn-end-back"
+                                                type="button"
+                                                class="mh-player-cta-secondary"
+                                                on:click=move |_| exit_watch(controller)
+                                            >
+                                                <Icon name=IconName::ArrowLeft />
+                                                <span>"Back"</span>
+                                            </button>
+                                        </div>
+                                    </div>
+                                }
+                                .into_any()
+                            }
+                        }}
+                    </div>
                 </section>
             })
         }}
@@ -465,17 +548,49 @@ pub fn EndCardOverlay(controller: PlayerController) -> impl IntoView {
 }
 
 #[component]
-pub fn ErrorOverlay(controller: PlayerController) -> impl IntoView {
+pub fn ErrorOverlay(controller: PlayerController, ui: UiState) -> impl IntoView {
     let primary_btn = NodeRef::<leptos::html::Button>::new();
+    let fallback_back_btn = NodeRef::<leptos::html::Button>::new();
+    let focus_timer = StoredValue::new_local(Option::<Timeout>::None);
+    let is_offline = RwSignal::new(is_navigator_offline());
+
+    let offline_handle = window_event_listener(leptos::ev::offline, move |_| {
+        let _ = is_offline.try_set(true);
+    });
+    let online_handle = window_event_listener(leptos::ev::online, move |_| {
+        let _ = is_offline.try_set(false);
+        if controller.status.try_get_untracked() == Some(PlayerStatus::Error) {
+            ui.announce("Back online, retrying playback");
+            controller.retry();
+        }
+    });
+    on_cleanup(move || {
+        offline_handle.remove();
+        online_handle.remove();
+        let _ = focus_timer.try_update_value(|slot| slot.take());
+    });
 
     Effect::new(move |_| {
-        if controller.status.get() == PlayerStatus::Error {
-            Timeout::new(0, move || {
-                if let Some(btn) = primary_btn.get_untracked() {
+        let is_err = controller.status.get() == PlayerStatus::Error;
+        let _err = controller.error.get();
+        let _off = is_offline.get();
+        if is_err {
+            let now_offline = is_navigator_offline();
+            if is_offline.get_untracked() != now_offline {
+                is_offline.set(now_offline);
+            }
+            let timer = Timeout::new(0, move || {
+                if let Some(btn) = primary_btn
+                    .try_get_untracked()
+                    .flatten()
+                    .or_else(|| fallback_back_btn.try_get_untracked().flatten())
+                {
                     let _ = btn.focus();
                 }
-            })
-            .forget();
+            });
+            let _ = focus_timer.try_set_value(Some(timer));
+        } else {
+            let _ = focus_timer.try_update_value(|slot| slot.take());
         }
     });
 
@@ -484,13 +599,20 @@ pub fn ErrorOverlay(controller: PlayerController) -> impl IntoView {
             if controller.status.get() != PlayerStatus::Error {
                 return None;
             }
+            let offline = is_offline.get() || is_navigator_offline();
             let err = controller.error.get().unwrap_or_default();
-            let title = if err.title.trim().is_empty() {
+            let recoverable = offline || err.recoverable;
+            let title = if offline {
+                "You're offline".to_string()
+            } else if err.title.trim().is_empty() {
                 "Playback ran into a problem".to_string()
             } else {
                 err.title
             };
-            let detail = if err.detail.trim().is_empty() {
+            let detail = if offline {
+                "Check your internet connection. Playback will retry automatically once you're back online."
+                    .to_string()
+            } else if err.detail.trim().is_empty() {
                 "Try loading the video again, or report the problem so an admin can inspect it."
                     .to_string()
             } else {
@@ -500,43 +622,52 @@ pub fn ErrorOverlay(controller: PlayerController) -> impl IntoView {
             Some(view! {
                 <section class="mh-player-stage-overlay" role="alert" aria-label="Playback error">
                     <div class="mh-player-backdrop-scrim" aria-hidden="true"></div>
-                    <div class="mh-player-card mh-player-card--error">
-                        <span class="mh-player-error-icon" aria-hidden="true">
-                            <Icon name=IconName::CircleAlert class="af-icon--lg" />
-                        </span>
-                        <h1 class="mh-player-card-title">{title}</h1>
-                        <p class="mh-player-card-detail">{detail}</p>
-                        <div class="mh-player-card-actions">
-                            {err.recoverable.then(|| view! {
+                    <div class="mh-player-stage-scroll af-v2-scroll">
+                        <div class="mh-player-card mh-player-card--error">
+                            <span class="mh-player-error-icon" aria-hidden="true">
+                                <Icon name=IconName::CircleAlert class="af-icon--lg" />
+                            </span>
+                            <h1 class="mh-player-card-title">{title}</h1>
+                            <p class="mh-player-card-detail">{detail}</p>
+                            <div class="mh-player-card-actions">
+                                {recoverable.then(|| view! {
+                                    <button
+                                        id="mhp-btn-retry"
+                                        node_ref=primary_btn
+                                        type="button"
+                                        class="mh-player-cta-primary"
+                                        on:click=move |_| controller.retry()
+                                    >
+                                        <Icon name=IconName::RefreshCw />
+                                        <span>"Try again"</span>
+                                    </button>
+                                })}
+                                {(!offline).then(|| view! {
+                                    <button
+                                        id="mhp-btn-error-report"
+                                        type="button"
+                                        class="mh-player-cta-secondary"
+                                        on:click=move |_| report_problem(controller)
+                                    >
+                                        <Icon name=IconName::Flag />
+                                        <span>"Report a problem"</span>
+                                    </button>
+                                })}
                                 <button
-                                    id="mhp-btn-retry"
-                                    node_ref=primary_btn
+                                    id="mhp-btn-error-back"
+                                    node_ref=fallback_back_btn
                                     type="button"
-                                    class="mh-player-cta-primary"
-                                    on:click=move |_| controller.retry()
+                                    class=if recoverable {
+                                        "mh-player-cta-ghost"
+                                    } else {
+                                        "mh-player-cta-primary"
+                                    }
+                                    on:click=move |_| exit_watch(controller)
                                 >
-                                    <Icon name=IconName::RefreshCw />
-                                    <span>"Try again"</span>
+                                    <Icon name=IconName::ArrowLeft />
+                                    <span>"Back"</span>
                                 </button>
-                            })}
-                            <button
-                                id="mhp-btn-error-report"
-                                type="button"
-                                class="mh-player-cta-secondary"
-                                on:click=move |_| report_problem(controller)
-                            >
-                                <Icon name=IconName::Flag />
-                                <span>"Report a problem"</span>
-                            </button>
-                            <button
-                                id="mhp-btn-error-back"
-                                type="button"
-                                class="mh-player-cta-ghost"
-                                on:click=move |_| exit_watch(controller)
-                            >
-                                <Icon name=IconName::ArrowLeft />
-                                <span>"Back"</span>
-                            </button>
+                            </div>
                         </div>
                     </div>
                 </section>
@@ -732,6 +863,12 @@ pub fn StatsPanel(
                     role="region"
                     aria-label="Playback info"
                     data-osd-visible=move || osd_visible.get().to_string()
+                    on:pointerdown=move |_ev: PointerEvent| {
+                        ui.pointer_down_in_chrome.set(true);
+                        ui.bump_osd(controller);
+                    }
+                    on:focusin=move |ev: FocusEvent| on_osd_focusin(&ev, ui, controller)
+                    on:focusout=move |ev: FocusEvent| on_osd_focusout(&ev, ui, controller)
                 >
                     <div class="mh-player-stats-head">
                         <h2 class="mh-player-stats-title">"Playback info"</h2>
@@ -739,12 +876,18 @@ pub fn StatsPanel(
                             type="button"
                             class="mh-player-stats-close"
                             aria-label="Close playback info"
-                            on:click=move |_| ui.stats_open.set(false)
+                            on:click=move |ev: MouseEvent| {
+                                ui.stats_open.set(false);
+                                if ev.detail() > 0 {
+                                    ui.focus_in_osd.set(false);
+                                    ui.focus_stage();
+                                }
+                            }
                         >
                             <Icon name=IconName::X class="af-icon--sm" />
                         </button>
                     </div>
-                    <dl class="mh-player-stats-grid">
+                    <dl class="mh-player-stats-grid af-v2-scroll">
                         <dt>"Playback"</dt><dd>{playback_val}</dd>
                         <dt>"Container"</dt><dd>{container_val}</dd>
                         <dt>"Video"</dt><dd>{video_val}</dd>
@@ -777,19 +920,29 @@ pub fn StatsPanel(
 #[component]
 pub fn ShortcutsModal(controller: PlayerController, ui: UiState) -> impl IntoView {
     let dialog_ref = NodeRef::<leptos::html::Div>::new();
+    let focus_timer = StoredValue::new_local(Option::<Timeout>::None);
+
+    on_cleanup(move || {
+        let _ = focus_timer.try_update_value(|slot| slot.take());
+    });
 
     Effect::new(move |_| {
         if ui.shortcuts_open.get() {
-            Timeout::new(0, move || {
-                if let Some(el) = dialog_ref.get_untracked() {
+            let timer = Timeout::new(0, move || {
+                if let Some(el) = dialog_ref.try_get_untracked().flatten() {
                     focus_initial_in(el.as_ref(), Some("button"));
                 }
-            })
-            .forget();
+            });
+            let _ = focus_timer.try_set_value(Some(timer));
+        } else {
+            let _ = focus_timer.try_update_value(|slot| slot.take());
         }
     });
 
     let on_key_down = move |ev: KeyboardEvent| {
+        if ev.is_composing() {
+            return;
+        }
         if let Some(el) = dialog_ref.get_untracked() {
             trap_tab_focus(el.as_ref(), &ev);
         }
@@ -801,8 +954,10 @@ pub fn ShortcutsModal(controller: PlayerController, ui: UiState) -> impl IntoVie
                 return None;
             }
             let prefs = controller.prefs.get();
-            let back_desc = format!("Back {} s", prefs.skip_back_secs);
-            let fwd_desc = format!("Forward {} s", prefs.skip_forward_secs);
+            let skip_jl_desc = format!(
+                "Back {} s / forward {} s",
+                prefs.skip_back_secs, prefs.skip_forward_secs
+            );
 
             let row = |keys: &'static [&'static str], desc: String| {
                 view! {
@@ -829,7 +984,7 @@ pub fn ShortcutsModal(controller: PlayerController, ui: UiState) -> impl IntoVie
                     <div
                         class="mh-player-scrim"
                         aria-hidden="true"
-                        on:click=move |_| ui.close_overlays()
+                        on:click=move |_| ui.close_shortcuts_for(false, Some(controller))
                     ></div>
                     <div
                         id="mhp-shortcuts-dialog"
@@ -848,7 +1003,9 @@ pub fn ShortcutsModal(controller: PlayerController, ui: UiState) -> impl IntoVie
                                 type="button"
                                 class="mh-player-menu-close"
                                 aria-label="Close keyboard shortcuts"
-                                on:click=move |_| ui.close_overlays()
+                                on:click=move |ev: MouseEvent| {
+                                    ui.close_shortcuts_for(ev.detail() == 0, Some(controller));
+                                }
                             >
                                 <Icon name=IconName::X />
                             </button>
@@ -858,8 +1015,9 @@ pub fn ShortcutsModal(controller: PlayerController, ui: UiState) -> impl IntoVie
                             <div class="mh-player-shortcut-col">
                                 <h3 class="mh-player-shortcut-group">"Playback"</h3>
                                 {row(&["Space", "K"], "Play or pause".into())}
-                                {row(&["J", "←"], back_desc)}
-                                {row(&["L", "→"], fwd_desc)}
+                                {row(&["←", "→"], "Seek 10 s (Shift: 30 s)".into())}
+                                {row(&["J", "L"], skip_jl_desc)}
+                                {row(&["PgDn", "PgUp"], "Previous / next chapter (slider: ±60 s)".into())}
                                 {row(&[",", "."], "Step frame while paused".into())}
                                 {row(&["<", ">"], "Slower or faster".into())}
                                 {row(&["0–9"], "Jump to 0–90%".into())}

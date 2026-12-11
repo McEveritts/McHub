@@ -3,20 +3,51 @@
 use gloo_timers::callback::Interval;
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
-use web_sys::{FocusEvent, HtmlInputElement, PointerEvent};
+use web_sys::{FocusEvent, HtmlInputElement, MouseEvent, PointerEvent};
 
 use crate::icons::{Icon, IconName};
-use crate::player::{PlayerController, PlayerStatus, QualityPreference};
+use crate::player::{AspectMode, PlayerController, PlayerStatus, QualityPreference};
 
-use super::format::{format_rate_chip, format_remaining, format_time, progress_ratio};
+use super::format::{
+    format_ends_at, format_rate_chip, format_remaining, format_time, progress_ratio,
+};
 use super::seek_bar::SeekBar;
-use super::state::{exit_watch, FeedbackSide, PlayerMenu, PlayerPanel, SettingsView, UiState};
+use super::state::{
+    element_is_focus_visible, exit_watch, FeedbackSide, PlayerMenu, PlayerPanel, SettingsView,
+    SubtitlesView, TimeDisplayMode, UiState,
+};
 
-fn focus_stays_in_chrome(ev: &FocusEvent) -> bool {
-    ev.related_target()
+const OSD_CHROME_SELECTOR: &str =
+    ".mh-player-chrome, .mh-player-center-row, .mh-player-stats, .mh-player-corner-stack";
+
+pub(super) fn on_osd_focusin(ev: &FocusEvent, ui: UiState, controller: PlayerController) {
+    let kb_focus = ev
+        .target()
         .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
-        .and_then(|el| el.closest(".mh-player-chrome").ok().flatten())
-        .is_some()
+        .is_some_and(|el| element_is_focus_visible(&el));
+    ui.focus_in_osd.set(kb_focus);
+    ui.bump_osd(controller);
+}
+
+pub(super) fn on_osd_focusout(ev: &FocusEvent, ui: UiState, controller: PlayerController) {
+    let stays_kb_focus = ev
+        .related_target()
+        .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+        .is_some_and(|el| {
+            el.closest(OSD_CHROME_SELECTOR).ok().flatten().is_some()
+                && element_is_focus_visible(&el)
+        });
+    if !stays_kb_focus {
+        ui.focus_in_osd.set(false);
+        ui.bump_osd(controller);
+    }
+}
+
+fn after_pointer_action(ev: &MouseEvent, ui: UiState) {
+    if ev.detail() > 0 {
+        ui.focus_in_osd.set(false);
+        ui.focus_stage();
+    }
 }
 
 #[component]
@@ -65,27 +96,12 @@ pub fn TopBar(controller: PlayerController, ui: UiState, visible: Signal<bool>) 
                 }
             }
             aria-label="Playback header"
-            on:pointerenter=move |ev: PointerEvent| {
-                if ev.pointer_type() == "mouse" {
-                    ui.pointer_in_chrome.set(true);
-                }
-            }
-            on:pointerleave=move |ev: PointerEvent| {
-                if ev.pointer_type() == "mouse" {
-                    ui.pointer_in_chrome.set(false);
-                    ui.bump_osd(controller);
-                }
-            }
-            on:focusin=move |_| {
-                ui.focus_in_osd.set(true);
+            on:pointerdown=move |_ev: PointerEvent| {
+                ui.pointer_down_in_chrome.set(true);
                 ui.bump_osd(controller);
             }
-            on:focusout=move |ev: FocusEvent| {
-                if !focus_stays_in_chrome(&ev) {
-                    ui.focus_in_osd.set(false);
-                    ui.bump_osd(controller);
-                }
-            }
+            on:focusin=move |ev: FocusEvent| on_osd_focusin(&ev, ui, controller)
+            on:focusout=move |ev: FocusEvent| on_osd_focusout(&ev, ui, controller)
         >
             <div class="mh-player-top-left">
                 <button
@@ -99,9 +115,12 @@ pub fn TopBar(controller: PlayerController, ui: UiState, visible: Signal<bool>) 
                     <Icon name=IconName::ArrowLeft class="af-icon--lg" />
                 </button>
                 <div class="mh-player-heading">
-                    <h1 class="mh-player-title">{title}</h1>
+                    <h1 class="mh-player-title" title=title>{title}</h1>
                     {move || {
-                        subtitle().map(|sub| view! { <p class="mh-player-subtitle">{sub}</p> })
+                        subtitle().map(|sub| {
+                            let sub_attr = sub.clone();
+                            view! { <p class="mh-player-subtitle" title=sub_attr>{sub}</p> }
+                        })
                     }}
                 </div>
             </div>
@@ -119,9 +138,11 @@ pub fn TopBar(controller: PlayerController, ui: UiState, visible: Signal<bool>) 
                     }
                     aria-label="Chat"
                     aria-expanded=move || chat_open().to_string()
-                    aria-controls="mhp-side-panel"
+                    aria-controls=move || chat_open().then_some("mhp-side-panel")
                     title="Chat"
-                    on:click=move |_| ui.toggle_panel(PlayerPanel::Chat, "mhp-btn-chat", controller)
+                    on:click=move |ev: MouseEvent| {
+                        ui.toggle_panel(PlayerPanel::Chat, "mhp-btn-chat", ev.detail() == 0, controller);
+                    }
                 >
                     <Icon name=IconName::MessageSquare />
                     <span class="mh-player-btn-text">"Chat"</span>
@@ -260,6 +281,12 @@ pub fn CenterStageHud(
                         "mh-player-center-row mh-player-center-row--hidden"
                     }
                 }
+                on:pointerdown=move |_ev: PointerEvent| {
+                    ui.pointer_down_in_chrome.set(true);
+                    ui.bump_osd(controller);
+                }
+                on:focusin=move |ev: FocusEvent| on_osd_focusin(&ev, ui, controller)
+                on:focusout=move |ev: FocusEvent| on_osd_focusout(&ev, ui, controller)
             >
                 <Show when=has_queue_nav>
                     <button
@@ -273,8 +300,9 @@ pub fn CenterStageHud(
                                 "Previous episode"
                             }
                         }
-                        on:click=move |_| {
+                        on:click=move |ev: MouseEvent| {
                             controller.play_previous();
+                            after_pointer_action(&ev, ui);
                             ui.bump_osd(controller);
                         }
                     >
@@ -287,10 +315,11 @@ pub fn CenterStageHud(
                         type="button"
                         class="mh-player-center-sub mh-player-center-skip mh-player-mobile-ctrl"
                         aria-label=move || format!("Back {} seconds", skip_back_secs())
-                        on:click=move |_| {
+                        on:click=move |ev: MouseEvent| {
                             let s = i64::from(skip_back_secs());
                             controller.seek_by(-(s as f64));
                             ui.show_seek_delta(-s, false);
+                            after_pointer_action(&ev, ui);
                             ui.bump_osd(controller);
                         }
                     >
@@ -303,9 +332,11 @@ pub fn CenterStageHud(
                     id="mhp-btn-center-play"
                     type="button"
                     class="mh-player-center-play"
+                    data-playing=move || is_playing().to_string()
                     aria-label=move || if is_playing() { "Pause" } else { "Play" }
-                    on:click=move |_| {
+                    on:click=move |ev: MouseEvent| {
                         controller.toggle_play();
+                        after_pointer_action(&ev, ui);
                         ui.bump_osd(controller);
                     }
                 >
@@ -323,10 +354,11 @@ pub fn CenterStageHud(
                         type="button"
                         class="mh-player-center-sub mh-player-center-skip mh-player-mobile-ctrl"
                         aria-label=move || format!("Forward {} seconds", skip_forward_secs())
-                        on:click=move |_| {
+                        on:click=move |ev: MouseEvent| {
                             let s = i64::from(skip_forward_secs());
                             controller.seek_by(s as f64);
                             ui.show_seek_delta(s, false);
+                            after_pointer_action(&ev, ui);
                             ui.bump_osd(controller);
                         }
                     >
@@ -347,8 +379,9 @@ pub fn CenterStageHud(
                                 "Next episode"
                             }
                         }
-                        on:click=move |_| {
+                        on:click=move |ev: MouseEvent| {
                             controller.play_next();
+                            after_pointer_action(&ev, ui);
                             ui.bump_osd(controller);
                         }
                     >
@@ -438,6 +471,14 @@ pub fn BottomBar(
     ui: UiState,
     visible: Signal<bool>,
 ) -> impl IntoView {
+    let clock_ms = RwSignal::new(js_sys::Date::now());
+    let clock_ticker = StoredValue::new_local(Some(Interval::new(15_000, move || {
+        let _ = clock_ms.try_set(js_sys::Date::now());
+    })));
+    on_cleanup(move || {
+        let _ = clock_ticker.try_update_value(|slot| slot.take());
+    });
+
     let is_live = move || controller.is_live.get();
     let is_playing = move || {
         matches!(
@@ -456,11 +497,21 @@ pub fn BottomBar(
     let elapsed_text = move || format_time(display_pos());
     let secondary_time_text = move || {
         let dur = controller.duration_secs.get().unwrap_or(0.0);
-        if ui.show_remaining.get() {
-            format_remaining(display_pos(), dur)
-        } else {
-            format_time(dur)
+        match ui.time_mode.get() {
+            TimeDisplayMode::Total => format_time(dur),
+            TimeDisplayMode::Remaining => format_remaining(display_pos(), dur),
+            TimeDisplayMode::EndsAt => format_ends_at(
+                display_pos(),
+                dur,
+                controller.playback_rate.get(),
+                clock_ms.get(),
+            ),
         }
+    };
+    let next_time_mode_hint = move || match ui.time_mode.get() {
+        TimeDisplayMode::Total => "switch to remaining time",
+        TimeDisplayMode::Remaining => "switch to ends-at time",
+        TimeDisplayMode::EndsAt => "switch to total duration",
     };
 
     let effective_volume_pct = move || {
@@ -508,12 +559,20 @@ pub fn BottomBar(
     let has_queue_arrows = move || prev_info().is_some() || next_info().is_some();
 
     let show_rate_pill = move || !is_live() && (controller.playback_rate.get() - 1.0).abs() >= 0.01;
+    let cc_indicated = move || {
+        controller.selected_subtitle.get().is_some()
+            || controller.secondary_subtitle.get().is_some()
+            || controller.subtitle_offset_secs.get().abs() >= 0.05
+    };
     let settings_modified = move || {
         controller.quality.get() != QualityPreference::Auto
             || (controller.playback_rate.get() - 1.0).abs() >= 0.01
+            || controller.aspect.get() != AspectMode::Auto
+            || ui.repeat_one.get()
+            || controller.subtitle_offset_secs.get().abs() >= 0.05
     };
 
-    let cc_open = move || matches!(ui.active_menu.get(), Some(PlayerMenu::Subtitles));
+    let cc_open = move || matches!(ui.active_menu.get(), Some(PlayerMenu::Subtitles(_)));
     let audio_open = move || matches!(ui.active_menu.get(), Some(PlayerMenu::Audio));
     let settings_open = move || matches!(ui.active_menu.get(), Some(PlayerMenu::Settings(_)));
     let episodes_open = move || {
@@ -535,27 +594,12 @@ pub fn BottomBar(
             }
             role="group"
             aria-label="Playback controls"
-            on:pointerenter=move |ev: PointerEvent| {
-                if ev.pointer_type() == "mouse" {
-                    ui.pointer_in_chrome.set(true);
-                }
-            }
-            on:pointerleave=move |ev: PointerEvent| {
-                if ev.pointer_type() == "mouse" {
-                    ui.pointer_in_chrome.set(false);
-                    ui.bump_osd(controller);
-                }
-            }
-            on:focusin=move |_| {
-                ui.focus_in_osd.set(true);
+            on:pointerdown=move |_ev: PointerEvent| {
+                ui.pointer_down_in_chrome.set(true);
                 ui.bump_osd(controller);
             }
-            on:focusout=move |ev: FocusEvent| {
-                if !focus_stays_in_chrome(&ev) {
-                    ui.focus_in_osd.set(false);
-                    ui.bump_osd(controller);
-                }
-            }
+            on:focusin=move |ev: FocusEvent| on_osd_focusin(&ev, ui, controller)
+            on:focusout=move |ev: FocusEvent| on_osd_focusout(&ev, ui, controller)
         >
             {move || {
                 if is_live() {
@@ -570,13 +614,14 @@ pub fn BottomBar(
                                     type="button"
                                     class="mh-player-time-toggle-sm"
                                     aria-label=move || {
-                                        if ui.show_remaining.get() {
-                                            "Show total duration"
-                                        } else {
-                                            "Show time remaining"
-                                        }
+                                        format!("{}, {}", secondary_time_text(), next_time_mode_hint())
                                     }
-                                    on:click=move |_| ui.show_remaining.update(|v| *v = !*v)
+                                    on:click=move |ev: MouseEvent| {
+                                        ui.time_mode.update(|m| *m = m.next());
+                                        clock_ms.set(js_sys::Date::now());
+                                        after_pointer_action(&ev, ui);
+                                        ui.bump_osd(controller);
+                                    }
                                 >
                                     {secondary_time_text}
                                 </button>
@@ -598,11 +643,12 @@ pub fn BottomBar(
                     <button
                         id="mhp-btn-play"
                         type="button"
-                        class="mh-player-icon-btn mh-player-desktop-ctrl"
+                        class="mh-player-icon-btn mh-player-desktop-ctrl mh-player-play-btn"
                         aria-label=move || if is_playing() { "Pause" } else { "Play" }
                         title=move || if is_playing() { "Pause (Space)" } else { "Play (Space)" }
-                        on:click=move |_| {
+                        on:click=move |ev: MouseEvent| {
                             controller.toggle_play();
+                            after_pointer_action(&ev, ui);
                             ui.bump_osd(controller);
                         }
                     >
@@ -622,10 +668,11 @@ pub fn BottomBar(
                             class="mh-player-icon-btn mh-player-skip-ctrl mh-player-desktop-ctrl"
                             aria-label=move || format!("Back {} seconds", skip_back_secs())
                             title=move || format!("Back {} s (J)", skip_back_secs())
-                            on:click=move |_| {
+                            on:click=move |ev: MouseEvent| {
                                 let s = i64::from(skip_back_secs());
                                 controller.seek_by(-(s as f64));
                                 ui.show_seek_delta(-s, false);
+                                after_pointer_action(&ev, ui);
                                 ui.bump_osd(controller);
                             }
                         >
@@ -639,10 +686,11 @@ pub fn BottomBar(
                             class="mh-player-icon-btn mh-player-skip-ctrl mh-player-desktop-ctrl"
                             aria-label=move || format!("Forward {} seconds", skip_forward_secs())
                             title=move || format!("Forward {} s (L)", skip_forward_secs())
-                            on:click=move |_| {
+                            on:click=move |ev: MouseEvent| {
                                 let s = i64::from(skip_forward_secs());
                                 controller.seek_by(s as f64);
                                 ui.show_seek_delta(s, false);
+                                after_pointer_action(&ev, ui);
                                 ui.bump_osd(controller);
                             }
                         >
@@ -676,8 +724,9 @@ pub fn BottomBar(
                                     )
                                 }
                             }
-                            on:click=move |_| {
+                            on:click=move |ev: MouseEvent| {
                                 controller.play_previous();
+                                after_pointer_action(&ev, ui);
                                 ui.bump_osd(controller);
                             }
                         >
@@ -707,8 +756,9 @@ pub fn BottomBar(
                                     |t| format!("Next: {t} (N)"),
                                 )
                             }
-                            on:click=move |_| {
+                            on:click=move |ev: MouseEvent| {
                                 controller.play_next();
+                                after_pointer_action(&ev, ui);
                                 ui.bump_osd(controller);
                             }
                         >
@@ -735,10 +785,11 @@ pub fn BottomBar(
                                     "Mute (M)"
                                 }
                             }
-                            on:click=move |_| {
+                            on:click=move |ev: MouseEvent| {
                                 controller.toggle_mute();
                                 let muted = controller.muted.get_untracked();
                                 ui.announce(if muted { "Muted" } else { "Unmuted" });
+                                after_pointer_action(&ev, ui);
                                 ui.bump_osd(controller);
                             }
                         >
@@ -807,14 +858,20 @@ pub fn BottomBar(
                                     type="button"
                                     class="mh-player-time-btn mh-player-desktop-ctrl"
                                     aria-label=move || {
-                                        if ui.show_remaining.get() {
-                                            "Showing remaining time. Click to show total duration."
-                                        } else {
-                                            "Showing total duration. Click to show remaining time."
-                                        }
+                                        format!(
+                                            "{} / {}, {}",
+                                            elapsed_text(),
+                                            secondary_time_text(),
+                                            next_time_mode_hint()
+                                        )
                                     }
-                                    title="Switch between total and remaining time"
-                                    on:click=move |_| ui.show_remaining.update(|v| *v = !*v)
+                                    title="Cycle between total duration, remaining time, and ends-at time"
+                                    on:click=move |ev: MouseEvent| {
+                                        ui.time_mode.update(|m| *m = m.next());
+                                        clock_ms.set(js_sys::Date::now());
+                                        after_pointer_action(&ev, ui);
+                                        ui.bump_osd(controller);
+                                    }
                                 >
                                     <span>{elapsed_text}</span>
                                     <span class="mh-player-time-sep" aria-hidden="true">"/"</span>
@@ -831,13 +888,15 @@ pub fn BottomBar(
                         <button
                             type="button"
                             class="mh-player-rate-pill mh-player-desktop-ctrl"
+                            aria-haspopup="dialog"
                             aria-label=move || {
                                 format!("Playback speed {}", format_rate_chip(controller.playback_rate.get()))
                             }
-                            on:click=move |_| {
+                            on:click=move |ev: MouseEvent| {
                                 ui.toggle_menu(
                                     PlayerMenu::Settings(SettingsView::Speed),
                                     "mhp-btn-settings",
+                                    ev.detail() == 0,
                                     controller,
                                 );
                             }
@@ -855,17 +914,23 @@ pub fn BottomBar(
                                 if cc_open() {
                                     c.push_str(" mh-player-icon-btn--open");
                                 }
-                                if controller.selected_subtitle.get().is_some() {
+                                if cc_indicated() {
                                     c.push_str(" mh-player-icon-btn--indicated");
                                 }
                                 c
                             }
                             aria-label="Subtitles"
-                            aria-haspopup="menu"
+                            aria-haspopup="dialog"
                             aria-expanded=move || cc_open().to_string()
+                            aria-controls=move || cc_open().then_some("mhp-active-menu")
                             title="Subtitles (C)"
-                            on:click=move |_| {
-                                ui.toggle_menu(PlayerMenu::Subtitles, "mhp-btn-cc", controller);
+                            on:click=move |ev: MouseEvent| {
+                                ui.toggle_menu(
+                                    PlayerMenu::Subtitles(SubtitlesView::Root),
+                                    "mhp-btn-cc",
+                                    ev.detail() == 0,
+                                    controller,
+                                );
                             }
                         >
                             <Icon name=IconName::Captions />
@@ -884,11 +949,17 @@ pub fn BottomBar(
                                 }
                             }
                             aria-label="Audio track"
-                            aria-haspopup="menu"
+                            aria-haspopup="dialog"
                             aria-expanded=move || audio_open().to_string()
+                            aria-controls=move || audio_open().then_some("mhp-active-menu")
                             title="Audio track (A)"
-                            on:click=move |_| {
-                                ui.toggle_menu(PlayerMenu::Audio, "mhp-btn-audio", controller);
+                            on:click=move |ev: MouseEvent| {
+                                ui.toggle_menu(
+                                    PlayerMenu::Audio,
+                                    "mhp-btn-audio",
+                                    ev.detail() == 0,
+                                    controller,
+                                );
                             }
                         >
                             <Icon name=IconName::AudioLines />
@@ -908,15 +979,15 @@ pub fn BottomBar(
                             }
                             aria-label=move || if is_live() { "Channels" } else { "Episodes" }
                             aria-expanded=move || episodes_open().to_string()
-                            aria-controls="mhp-side-panel"
+                            aria-controls=move || episodes_open().then_some("mhp-side-panel")
                             title=move || if is_live() { "Channel guide" } else { "Episodes" }
-                            on:click=move |_| {
+                            on:click=move |ev: MouseEvent| {
                                 let panel = if is_live() {
                                     PlayerPanel::Channels
                                 } else {
                                     PlayerPanel::Episodes
                                 };
-                                ui.toggle_panel(panel, "mhp-btn-episodes", controller);
+                                ui.toggle_panel(panel, "mhp-btn-episodes", ev.detail() == 0, controller);
                             }
                         >
                             <Icon name=IconName::ListVideo />
@@ -936,13 +1007,18 @@ pub fn BottomBar(
                             }
                             aria-label="Chapters"
                             aria-expanded=move || chapters_open().to_string()
-                            aria-controls="mhp-side-panel"
+                            aria-controls=move || chapters_open().then_some("mhp-side-panel")
                             title="Chapters"
-                            on:click=move |_| {
-                                ui.toggle_panel(PlayerPanel::Chapters, "mhp-btn-chapters", controller);
+                            on:click=move |ev: MouseEvent| {
+                                ui.toggle_panel(
+                                    PlayerPanel::Chapters,
+                                    "mhp-btn-chapters",
+                                    ev.detail() == 0,
+                                    controller,
+                                );
                             }
                         >
-                            <Icon name=IconName::Bookmark />
+                            <Icon name=IconName::ListOrdered />
                         </button>
                     </Show>
 
@@ -960,13 +1036,15 @@ pub fn BottomBar(
                             c
                         }
                         aria-label="Settings"
-                        aria-haspopup="menu"
+                        aria-haspopup="dialog"
                         aria-expanded=move || settings_open().to_string()
+                        aria-controls=move || settings_open().then_some("mhp-active-menu")
                         title="Settings"
-                        on:click=move |_| {
+                        on:click=move |ev: MouseEvent| {
                             ui.toggle_menu(
                                 PlayerMenu::Settings(SettingsView::Root),
                                 "mhp-btn-settings",
+                                ev.detail() == 0,
                                 controller,
                             );
                         }
@@ -994,8 +1072,9 @@ pub fn BottomBar(
                             }
                             aria-pressed=move || controller.pip.get().to_string()
                             title="Picture in Picture (P)"
-                            on:click=move |_| {
+                            on:click=move |ev: MouseEvent| {
                                 controller.toggle_pip();
+                                after_pointer_action(&ev, ui);
                                 ui.bump_osd(controller);
                             }
                         >
@@ -1010,8 +1089,9 @@ pub fn BottomBar(
                             class="mh-player-icon-btn"
                             aria-label="AirPlay"
                             title="AirPlay"
-                            on:click=move |_| {
+                            on:click=move |ev: MouseEvent| {
                                 controller.show_airplay_picker();
+                                after_pointer_action(&ev, ui);
                                 ui.bump_osd(controller);
                             }
                         >
@@ -1037,8 +1117,9 @@ pub fn BottomBar(
                                 "Fullscreen (F)"
                             }
                         }
-                        on:click=move |_| {
+                        on:click=move |ev: MouseEvent| {
                             controller.toggle_fullscreen();
+                            after_pointer_action(&ev, ui);
                             ui.bump_osd(controller);
                         }
                     >

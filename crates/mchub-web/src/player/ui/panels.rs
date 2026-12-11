@@ -1,9 +1,13 @@
-//! Side-sheet (desktop) / bottom-sheet (mobile) panels for episodes, chapters, channels, and chat.
+//! Docked side panels (wide/landscape) and modal bottom/right sheets (compact) for episodes,
+//! chapters, channels, and watch-party chat.
+
+use std::cell::Cell;
 
 use gloo_timers::callback::Timeout;
 use leptos::prelude::*;
 use mchub_models::{ticks_to_secs, PlayerQueueEntry};
-use web_sys::KeyboardEvent;
+use wasm_bindgen::JsCast;
+use web_sys::{Element, KeyboardEvent, MouseEvent, PointerEvent};
 
 use crate::icons::{Icon, IconName};
 use crate::player::integrations::WatchPartyPanel;
@@ -13,7 +17,12 @@ use super::format::{
     episode_code, episode_short_badge, format_duration_short, format_time,
     group_episodes_by_season, season_heading, split_channel_title,
 };
-use super::state::{focus_initial_in, is_compact_viewport, trap_tab_focus, PlayerPanel, UiState};
+use super::state::{
+    focus_initial_in, is_desktop_pointer, is_portrait_bottom_sheet, trap_tab_focus, PlayerPanel,
+    UiState,
+};
+
+const SHEET_DISMISS_DRAG_PX: f64 = 64.0;
 
 #[component]
 fn SheetThumb(
@@ -94,18 +103,22 @@ fn EpisodesBody(controller: PlayerController, ui: UiState) -> impl IntoView {
                     }
                     .into_any();
                 }
-                let show_headers = grouped.len() > 1 || grouped[0].0.is_some();
+                let multi_season = grouped.len() > 1;
+                let show_headers = multi_season || grouped[0].0.is_some();
                 grouped
                     .into_iter()
                     .map(|(season, entries)| {
                         let heading = season_heading(season);
+                        let entry_count = entries.len();
                         view! {
                             <section class="mh-player-season-group" aria-label=heading.clone()>
                                 {show_headers.then(|| {
                                     view! {
                                         <h3 class="mh-player-season-heading">
                                             <span>{heading.clone()}</span>
-                                            <span class="mh-player-season-count">{entries.len()}</span>
+                                            {multi_season.then(|| view! {
+                                                <span class="mh-player-season-count">{entry_count}</span>
+                                            })}
                                         </h3>
                                     }
                                 })}
@@ -173,11 +186,11 @@ fn render_episode_row(
                 }
             }
             aria-current=move || (current_id() == id_aria).then_some("true")
-            on:click=move |_| {
+            on:click=move |ev: MouseEvent| {
                 controller.play_item(&id, None);
                 ui.announce(format!("Playing {announce_title}"));
-                if is_compact_viewport() {
-                    ui.close_overlays();
+                if ui.compact_viewport.get_untracked() {
+                    ui.close_panel_for(ev.detail() == 0, Some(controller));
                 }
             }
         >
@@ -194,7 +207,7 @@ fn render_episode_row(
                     {(!runtime.is_empty()).then(|| view! { <span>{format!(" · {runtime}")}</span> })}
                     {move || {
                         if current_id() == id_badge {
-                            view! { <span class="mh-player-tag" data-tone="accent">"Playing"</span> }.into_any()
+                            view! { <span class="mh-player-tag" data-tone="accent">"Watching"</span> }.into_any()
                         } else if played {
                             view! { <span class="mh-player-tag" data-tone="ok">"Watched"</span> }.into_any()
                         } else {
@@ -257,11 +270,11 @@ fn ChaptersBody(controller: PlayerController, ui: UiState) -> impl IntoView {
                                             }
                                         }
                                         aria-current=move || is_active().then_some("true")
-                                        on:click=move |_| {
+                                        on:click=move |ev: MouseEvent| {
                                             controller.seek_to(start);
                                             ui.announce(format!("Jumped to {announce_name}"));
-                                            if is_compact_viewport() {
-                                                ui.close_overlays();
+                                            if ui.compact_viewport.get_untracked() {
+                                                ui.close_panel_for(ev.detail() == 0, Some(controller));
                                             }
                                         }
                                     >
@@ -352,11 +365,11 @@ fn ChannelsBody(controller: PlayerController, ui: UiState) -> impl IntoView {
                                             }
                                         }
                                         aria-current=move || is_current.get().then_some("true")
-                                        on:click=move |_| {
+                                        on:click=move |ev: MouseEvent| {
                                             controller.play_item(&id, None);
                                             ui.announce(format!("Tuned to {announce_name}"));
-                                            if is_compact_viewport() {
-                                                ui.close_overlays();
+                                            if ui.compact_viewport.get_untracked() {
+                                                ui.close_panel_for(ev.detail() == 0, Some(controller));
                                             }
                                         }
                                     >
@@ -370,7 +383,7 @@ fn ChannelsBody(controller: PlayerController, ui: UiState) -> impl IntoView {
                                             })}
                                         </span>
                                         <Show when=move || is_current.get()>
-                                            <span class="mh-player-tag" data-tone="bad">"Live"</span>
+                                            <span class="mh-player-tag" data-tone="accent">"Watching"</span>
                                         </Show>
                                     </button>
                                 }
@@ -386,29 +399,107 @@ fn ChannelsBody(controller: PlayerController, ui: UiState) -> impl IntoView {
 
 #[component]
 pub fn PlayerPanelHost(controller: PlayerController, ui: UiState) -> impl IntoView {
+    let ctx = crate::app();
     let sheet_ref = NodeRef::<leptos::html::Aside>::new();
+    let focus_timer = StoredValue::new_local(Option::<Timeout>::None);
+    let chat_subtitle = RwSignal::new(Option::<String>::None);
+    let drag_state = StoredValue::new_local(Cell::new(Option::<(i32, f64)>::None));
+    let drag_offset_y = RwSignal::new(0.0_f64);
 
+    on_cleanup(move || {
+        let _ = focus_timer.try_update_value(|slot| slot.take());
+    });
+
+    // Single focus owner for all side/bottom sheets:
+    // - Chat on desktop/fine-pointer focuses the composer textarea;
+    // - Chat on touch focuses the close button (no virtual keyboard pop);
+    // - Episodes/Chapters/Channels focus the active row or first body button.
     Effect::new(move |_| {
+        drag_state.with_value(|c| c.set(None));
+        drag_offset_y.set(0.0);
         let Some(panel) = ui.active_panel.get() else {
+            let _ = focus_timer.try_update_value(|slot| slot.take());
             return;
         };
         let prefer = match panel {
             PlayerPanel::Episodes | PlayerPanel::Chapters | PlayerPanel::Channels => {
                 Some("[aria-current='true'], .mh-player-sheet-body button")
             }
-            PlayerPanel::Chat => Some("textarea, input, button"),
+            PlayerPanel::Chat => {
+                if is_desktop_pointer() {
+                    Some(".mh-wp-input:not(:disabled)")
+                } else {
+                    Some(".mh-player-menu-close")
+                }
+            }
         };
-        Timeout::new(0, move || {
-            if let Some(el) = sheet_ref.get_untracked() {
+        let timer = Timeout::new(0, move || {
+            if let Some(el) = sheet_ref.try_get_untracked().flatten() {
                 focus_initial_in(el.as_ref(), prefer);
             }
-        })
-        .forget();
+        });
+        let _ = focus_timer.try_set_value(Some(timer));
     });
 
     let on_key_down = move |ev: KeyboardEvent| {
-        if let Some(el) = sheet_ref.get_untracked() {
-            trap_tab_focus(el.as_ref(), &ev);
+        if ev.is_composing() {
+            return;
+        }
+        if ui.is_active_panel_modal_untracked() {
+            if let Some(el) = sheet_ref.get_untracked() {
+                trap_tab_focus(el.as_ref(), &ev);
+            }
+        }
+    };
+
+    let on_drag_pointer_down = move |ev: PointerEvent| {
+        if !is_portrait_bottom_sheet() {
+            return;
+        }
+        if ev.button() != 0 && ev.pointer_type() == "mouse" {
+            return;
+        }
+        let Some(target) = ev.target().and_then(|t| t.dyn_into::<Element>().ok()) else {
+            return;
+        };
+        let in_drag_zone = target
+            .closest(".mh-player-sheet-grip, .mh-player-sheet-head")
+            .ok()
+            .flatten()
+            .is_some();
+        let on_button = target.closest("button").ok().flatten().is_some();
+        if !in_drag_zone || on_button {
+            return;
+        }
+        if let Some(aside_el) = sheet_ref.get_untracked() {
+            let _ = aside_el.set_pointer_capture(ev.pointer_id());
+        }
+        drag_state.with_value(|c| c.set(Some((ev.pointer_id(), f64::from(ev.client_y())))));
+        drag_offset_y.set(0.0);
+    };
+
+    let on_drag_pointer_move = move |ev: PointerEvent| {
+        if let Some((pid, start_y)) = drag_state.with_value(Cell::get) {
+            if pid == ev.pointer_id() {
+                let dy = (f64::from(ev.client_y()) - start_y).max(0.0);
+                drag_offset_y.set(dy);
+            }
+        }
+    };
+
+    let finish_drag = move |ev: PointerEvent, allow_dismiss: bool| {
+        if let Some((pid, start_y)) = drag_state.with_value(Cell::get) {
+            if pid == ev.pointer_id() {
+                drag_state.with_value(|c| c.set(None));
+                if let Some(aside_el) = sheet_ref.get_untracked() {
+                    let _ = aside_el.release_pointer_capture(pid);
+                }
+                let dy = (f64::from(ev.client_y()) - start_y).max(0.0);
+                drag_offset_y.set(0.0);
+                if allow_dismiss && dy >= SHEET_DISMISS_DRAG_PX {
+                    ui.close_panel_for(false, Some(controller));
+                }
+            }
         }
     };
 
@@ -430,15 +521,18 @@ pub fn PlayerPanelHost(controller: PlayerController, ui: UiState) -> impl IntoVi
                 ),
                 PlayerPanel::Chat => ("Chat", None),
             };
-            let close_cb = Callback::new(move |()| ui.close_overlays());
+            let is_modal = move || ui.is_panel_modal(panel);
+            let close_cb = Callback::new(move |()| ui.close_panel_for(true, Some(controller)));
 
             Some(view! {
                 <div class="mh-player-sheet-layer">
-                    <div
-                        class="mh-player-scrim mh-player-scrim--mobile"
-                        aria-hidden="true"
-                        on:click=move |_| ui.close_overlays()
-                    ></div>
+                    <Show when=is_modal>
+                        <div
+                            class="mh-player-scrim mh-player-scrim--mobile"
+                            aria-hidden="true"
+                            on:click=move |_| ui.close_panel_for(false, Some(controller))
+                        ></div>
+                    </Show>
                     <aside
                         id="mhp-side-panel"
                         node_ref=sheet_ref
@@ -447,24 +541,58 @@ pub fn PlayerPanelHost(controller: PlayerController, ui: UiState) -> impl IntoVi
                         } else {
                             "mh-player-sheet"
                         }
-                        role="dialog"
-                        aria-modal="true"
+                        role=move || if is_modal() { "dialog" } else { "complementary" }
+                        aria-modal=move || is_modal().then_some("true")
                         aria-label=title
+                        tabindex="-1"
+                        style:transform=move || {
+                            let dy = drag_offset_y.get();
+                            if dy > 0.5 {
+                                format!("translateY({dy:.0}px)")
+                            } else {
+                                String::new()
+                            }
+                        }
                         on:keydown=on_key_down
+                        on:pointerdown=on_drag_pointer_down
+                        on:pointermove=on_drag_pointer_move
+                        on:pointerup=move |ev: PointerEvent| finish_drag(ev, true)
+                        on:pointercancel=move |ev: PointerEvent| finish_drag(ev, false)
                     >
                         <span class="mh-player-sheet-grip" aria-hidden="true"></span>
                         <div class="mh-player-sheet-head">
                             <div class="mh-player-sheet-heading">
-                                <h2 class="mh-player-sheet-title">{title}</h2>
-                                {count.filter(|c| *c > 0).map(|c| {
-                                    view! { <span class="mh-player-sheet-count">{c}</span> }
+                                <div class="mh-player-sheet-title-row">
+                                    <h2 class="mh-player-sheet-title">{title}</h2>
+                                    {count.filter(|c| *c > 0).map(|c| {
+                                        view! { <span class="mh-player-sheet-count">{c}</span> }
+                                    })}
+                                    {(panel == PlayerPanel::Chat).then(|| {
+                                        view! {
+                                            {move || (!ctx.ws_connected.get()).then(|| view! {
+                                                <span class="mh-wp-status-tag" role="status">"Reconnecting"</span>
+                                            })}
+                                        }
+                                    })}
+                                </div>
+                                {(panel == PlayerPanel::Chat).then(|| {
+                                    view! {
+                                        {move || chat_subtitle.get().map(|sub| {
+                                            let sub_attr = sub.clone();
+                                            view! {
+                                                <p class="mh-player-sheet-subtitle" title=sub_attr>{sub}</p>
+                                            }
+                                        })}
+                                    }
                                 })}
                             </div>
                             <button
                                 type="button"
                                 class="mh-player-menu-close"
                                 aria-label=format!("Close {title}")
-                                on:click=move |_| ui.close_overlays()
+                                on:click=move |ev: MouseEvent| {
+                                    ui.close_panel_for(ev.detail() == 0, Some(controller));
+                                }
                             >
                                 <Icon name=IconName::X />
                             </button>
@@ -476,7 +604,12 @@ pub fn PlayerPanelHost(controller: PlayerController, ui: UiState) -> impl IntoVi
                             PlayerPanel::Channels => view! { <ChannelsBody controller=controller ui=ui /> }.into_any(),
                             PlayerPanel::Chat => view! {
                                 <div class="mh-player-sheet-chat-slot">
-                                    <WatchPartyPanel controller=controller on_close=close_cb />
+                                    <WatchPartyPanel
+                                        controller=controller
+                                        on_close=close_cb
+                                        embedded=true
+                                        channel_subtitle=chat_subtitle
+                                    />
                                 </div>
                             }
                             .into_any(),

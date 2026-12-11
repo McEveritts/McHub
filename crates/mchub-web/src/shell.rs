@@ -754,12 +754,13 @@ fn ToastHost() -> impl IntoView {
 #[derive(Clone, Copy)]
 pub struct LastNonWatchPath(pub RwSignal<Option<String>>);
 
-/// Return from `/watch` to the previous McHub page when one exists in this session's
-/// navigation history, or navigate straight to `/` for direct deep links.
+/// Return from `/watch` to the previous McHub page when the current history entry came from
+/// an in-app non-watch, non-login page, or navigate straight to `/` otherwise.
 pub fn navigate_back_from_watch(ctx: AppContext) {
-    let has_in_app_previous = use_context::<LastNonWatchPath>()
-        .and_then(|slot| slot.0.try_get_untracked().flatten())
-        .is_some();
+    let has_in_app_previous = ctx
+        .can_history_back_from_watch
+        .try_get_untracked()
+        .unwrap_or(false);
     if has_in_app_previous {
         if let Some(history) = web_sys::window().and_then(|w| w.history().ok()) {
             if history.length().unwrap_or(0) > 1 && history.back().is_ok() {
@@ -817,6 +818,9 @@ fn AuthenticatedShell() -> impl IntoView {
             account_open.set(false);
             signout_confirm.set(false);
             ctx.notif_popover_open.set(false);
+            if !ctx.can_history_back_from_watch.get_untracked() {
+                last_non_watch.set(None);
+            }
         } else if route != Route::Login {
             last_non_watch.set(Some(current));
         }
@@ -879,7 +883,13 @@ fn AuthenticatedShell() -> impl IntoView {
             return;
         }
 
-        if (ev.meta_key() || ev.ctrl_key()) && !ev.alt_key() && key.eq_ignore_ascii_case("k") {
+        if (ev.meta_key() || ev.ctrl_key())
+            && !ev.alt_key()
+            && !ev.is_composing()
+            && key.eq_ignore_ascii_case("k")
+            && !ctx.route.get_untracked().is_immersive()
+            && !is_text_input_focused()
+        {
             ev.prevent_default();
             devices_open.set(false);
             account_open.set(false);
@@ -1079,8 +1089,8 @@ fn AuthenticatedShell() -> impl IntoView {
             }
             data-ui="v2"
         >
-            <a class="af-skip-link" href="#main-content">"Skip to content"</a>
             <Show when=move || !is_immersive.get()>
+            <a class="af-skip-link" href="#main-content">"Skip to content"</a>
             <aside
                 class=move || {
                     if ctx.sidebar_expanded.get() {

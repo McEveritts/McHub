@@ -19,6 +19,7 @@ use std::cell::Cell;
 
 use gloo_timers::callback::Timeout;
 use leptos::prelude::*;
+use mchub_models::MediaKind;
 use web_sys::PointerEvent;
 
 use crate::api::event_within;
@@ -32,12 +33,17 @@ use self::overlays::{
     CornerActionStack, EndCardOverlay, ErrorOverlay, ResumeOverlay, ShortcutsModal, StatsPanel,
 };
 use self::panels::PlayerPanelHost;
-use self::state::UiState;
+use self::state::{
+    active_element_is_focus_visible, is_compact_viewport, FeedbackSide, PlayerPanel, UiState,
+};
 use self::subtitles::SubtitleOverlay;
+
+pub(crate) use self::state::leave_media_modes;
 
 const MOUSE_CLICK_DELAY_MS: u32 = 190;
 const TOUCH_DOUBLE_TAP_MS: f64 = 290.0;
 const TOUCH_SINGLE_TAP_DELAY_MS: u32 = 260;
+const RECENT_TOUCH_GUARD_MS: f64 = 700.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StageThird {
@@ -56,10 +62,82 @@ pub fn PlayerSurface(controller: PlayerController) -> impl IntoView {
 
     let ui = UiState::new(root_ref);
 
+    // Keep `document.title` reflecting the current item while on `/watch` and restore on leave.
+    let initial_doc_title = web_sys::window()
+        .and_then(|w| w.document())
+        .map(|d| d.title())
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or_else(|| "McHub".to_string());
+    Effect::new(move |_| {
+        let next_title = controller.item.with(|opt| match opt.as_ref() {
+            Some(resp) => {
+                let title = resp.item.title.trim();
+                let series = resp
+                    .item
+                    .series_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != title);
+                match (title.is_empty(), series) {
+                    (false, Some(s)) => format!("{title} · {s} — McHub"),
+                    (false, None) => format!("{title} — McHub"),
+                    (true, _) => "McHub".to_string(),
+                }
+            }
+            None => "McHub".to_string(),
+        });
+        if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+            doc.set_title(&next_title);
+        }
+    });
+    on_cleanup(move || {
+        if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+            doc.set_title(&initial_doc_title);
+        }
+    });
+
+    // Keep `ui.compact_viewport` synced with CSS viewport classes.
+    let resize_handle = window_event_listener(leptos::ev::resize, move |_| {
+        let compact = is_compact_viewport();
+        if ui.compact_viewport.try_get_untracked() != Some(compact) {
+            let _ = ui.compact_viewport.try_set(compact);
+        }
+    });
+    on_cleanup(move || resize_handle.remove());
+
     // The engine polls server stats (§4.4) only while the Playback info panel is visible.
     Effect::new(move |_| {
         let open = ui.stats_open.get();
         controller.set_stats_open(open);
+    });
+
+    // Announce fullscreen and PiP transitions from the authoritative controller signals.
+    Effect::new(move |prev: Option<bool>| {
+        let fs = controller.fullscreen.get();
+        if let Some(was) = prev {
+            if was != fs {
+                ui.announce(if fs {
+                    "Entered fullscreen"
+                } else {
+                    "Exited fullscreen"
+                });
+            }
+        }
+        fs
+    });
+
+    Effect::new(move |prev: Option<bool>| {
+        let pip = controller.pip.get();
+        if let Some(was) = prev {
+            if was != pip {
+                ui.announce(if pip {
+                    "Entered Picture in Picture"
+                } else {
+                    "Exited Picture in Picture"
+                });
+            }
+        }
+        pip
     });
 
     // Hand the four persistent media nodes to the controller exactly once after mount.
@@ -87,52 +165,132 @@ pub fn PlayerSurface(controller: PlayerController) -> impl IntoView {
     });
 
     // Keep the OSD responsive to playback lifecycle transitions.
-    Effect::new(move |_| match controller.status.get() {
-        PlayerStatus::Playing => ui.bump_osd(controller),
-        PlayerStatus::Paused
-        | PlayerStatus::Buffering
-        | PlayerStatus::Loading
-        | PlayerStatus::Negotiating
-        | PlayerStatus::LoadingItem => {
-            ui.osd_visible.set(true);
+    // Buffering behaves like Playing (spinner only; OSD is not forced on stalls).
+    Effect::new(move |prev_status: Option<PlayerStatus>| {
+        let status = controller.status.get();
+        match status {
+            PlayerStatus::Playing => {
+                if prev_status != Some(PlayerStatus::Buffering) {
+                    ui.bump_osd(controller);
+                }
+            }
+            PlayerStatus::Buffering => {}
+            PlayerStatus::Paused
+            | PlayerStatus::Loading
+            | PlayerStatus::Negotiating
+            | PlayerStatus::LoadingItem => {
+                ui.cancel_osd_timer();
+                ui.osd_visible.set(true);
+            }
+            PlayerStatus::AwaitingStart | PlayerStatus::Ended | PlayerStatus::Error => {
+                ui.cancel_osd_timer();
+                ui.dismiss_overlays_quietly();
+                ui.seek_feedback.set(None);
+                ui.clear_seek_preview();
+                ui.osd_visible.set(true);
+            }
+            PlayerStatus::Idle => {}
         }
-        PlayerStatus::AwaitingStart | PlayerStatus::Ended | PlayerStatus::Error => {
-            ui.dismiss_overlays_quietly();
-            ui.seek_feedback.set(None);
-            ui.osd_visible.set(true);
-        }
-        PlayerStatus::Idle => {}
+        status
     });
 
-    // Clear anchored menus when switching to another episode or channel.
+    // Clear ephemeral interaction state and incompatible panels when switching items.
     Effect::new(move |prev_id: Option<Option<String>>| {
         let next_id = controller.requested_item_id.get();
         if prev_id.is_some_and(|p| p != next_id) {
             ui.active_menu.set(None);
+            ui.scrubbing.set(false);
+            ui.scrub_secs.set(None);
+            ui.seek_feedback.set(None);
+            ui.clear_seek_preview();
+            if ui.active_panel.get_untracked() == Some(PlayerPanel::Chapters) {
+                ui.active_panel.set(None);
+            }
         }
         next_id
     });
 
+    // Close Episodes/Channels/Chapters when the newly loaded item no longer supports them.
+    // Keep Chat open across item switches.
+    Effect::new(move |_| {
+        controller.item.with(|opt| {
+            let Some(resp) = opt.as_ref() else {
+                return;
+            };
+            let is_live = resp.live.is_some() || resp.item.kind == MediaKind::LiveTv;
+            let has_queue = !resp.episodes.is_empty();
+            let incompatible = match ui.active_panel.get_untracked() {
+                Some(PlayerPanel::Chapters) => resp.chapters.is_empty(),
+                Some(PlayerPanel::Episodes) => is_live || !has_queue,
+                Some(PlayerPanel::Channels) => !is_live || !has_queue,
+                Some(PlayerPanel::Chat) | None => false,
+            };
+            if incompatible {
+                ui.active_panel.set(None);
+            }
+        });
+    });
+
     install_keyboard_shortcuts(controller, ui);
 
-    // Dismiss floating menus or compact sheets when clicking outside their containers.
+    // Dismiss floating menus when clicking outside their containers.
     let outside_handle = window_event_listener(leptos::ev::pointerdown, move |ev: PointerEvent| {
-        if ui.active_menu.get_untracked().is_some()
+        if ui.active_menu.try_get_untracked().flatten().is_some()
             && !event_within(&ev, ".mh-player-menu")
             && !event_within(&ev, "#mhp-btn-cc")
             && !event_within(&ev, "#mhp-btn-audio")
             && !event_within(&ev, "#mhp-btn-settings")
             && !event_within(&ev, ".mh-player-rate-pill")
         {
-            ui.dismiss_overlays_quietly();
+            ui.close_menu_for(false, Some(controller));
         }
     });
     on_cleanup(move || outside_handle.remove());
 
+    // Release pointer-down chrome pin whenever the pointer goes up anywhere.
+    let pointer_up_handle = window_event_listener(leptos::ev::pointerup, move |_| {
+        if ui
+            .pointer_down_in_chrome
+            .try_get_untracked()
+            .unwrap_or(false)
+        {
+            let _ = ui.pointer_down_in_chrome.try_set(false);
+            ui.bump_osd(controller);
+        }
+    });
+    let pointer_cancel_handle = window_event_listener(leptos::ev::pointercancel, move |_| {
+        if ui
+            .pointer_down_in_chrome
+            .try_get_untracked()
+            .unwrap_or(false)
+        {
+            let _ = ui.pointer_down_in_chrome.try_set(false);
+            ui.bump_osd(controller);
+        }
+    });
+    on_cleanup(move || {
+        pointer_up_handle.remove();
+        pointer_cancel_handle.remove();
+    });
+
     let last_pointer_xy = StoredValue::new_local(Cell::new((i32::MIN, i32::MIN)));
     let mouse_click_seq = RwSignal::new(0u64);
+    let mouse_click_timer = StoredValue::new_local(Option::<Timeout>::None);
     let touch_tap_seq = RwSignal::new(0u64);
+    let touch_tap_timer = StoredValue::new_local(Option::<Timeout>::None);
     let last_touch_tap = StoredValue::new_local(Cell::new(Option::<(f64, StageThird)>::None));
+    let last_touch_ms = StoredValue::new_local(Cell::new(0.0_f64));
+
+    on_cleanup(move || {
+        let _ = mouse_click_timer.try_update_value(|slot| slot.take());
+        let _ = touch_tap_timer.try_update_value(|slot| slot.take());
+        ui.clear_timers();
+    });
+
+    let is_recent_touch = move || {
+        let ms = last_touch_ms.with_value(Cell::get);
+        ms > 0.0 && js_sys::Date::now() - ms < RECENT_TOUCH_GUARD_MS
+    };
 
     let on_root_pointer_move = move |ev: PointerEvent| {
         if ev.pointer_type() == "touch" {
@@ -148,16 +306,21 @@ pub fn PlayerSurface(controller: PlayerController) -> impl IntoView {
             }
         });
         if moved {
+            if !active_element_is_focus_visible() {
+                ui.focus_in_osd.set(false);
+            }
             ui.bump_osd(controller);
         }
     };
 
     let on_root_pointer_leave = move |ev: PointerEvent| {
-        if ev.pointer_type() == "mouse" {
-            ui.pointer_in_chrome.set(false);
-            if controller.status.get_untracked() == PlayerStatus::Playing {
-                ui.bump_osd(controller);
-            }
+        if ev.pointer_type() == "mouse"
+            && matches!(
+                controller.status.get_untracked(),
+                PlayerStatus::Playing | PlayerStatus::Buffering
+            )
+        {
+            ui.bump_osd(controller);
         }
     };
 
@@ -183,76 +346,94 @@ pub fn PlayerSurface(controller: PlayerController) -> impl IntoView {
         if ev.pointer_type() != "touch" {
             return;
         }
-        if ui.active_menu.get_untracked().is_some()
-            || ui.active_panel.get_untracked().is_some()
-            || ui.shortcuts_open.get_untracked()
-        {
-            ui.dismiss_overlays_quietly();
+        let now = js_sys::Date::now();
+        last_touch_ms.with_value(|c| c.set(now));
+
+        if ui.has_modal_overlay_untracked() {
+            ui.dismiss_modal_overlays_quietly();
             last_touch_tap.with_value(|c| c.set(None));
+            let _ = touch_tap_timer.try_update_value(|slot| slot.take());
             return;
         }
-        let now = js_sys::Date::now();
+
         let third = stage_third(ev.client_x());
         let prev = last_touch_tap.with_value(Cell::get);
-        let can_seek = !controller.is_live.get_untracked()
+        let is_live = controller.is_live.get_untracked();
+        let can_seek = !is_live
             && controller
                 .session
                 .with_untracked(|s| s.as_ref().is_some_and(|x| x.can_seek));
 
+        // Double-tap on left/right third seeks (or explains Live TV can't seek).
         if let Some((prev_ms, prev_third)) = prev {
             if now - prev_ms <= TOUCH_DOUBLE_TAP_MS
                 && prev_third == third
                 && third != StageThird::Center
-                && can_seek
             {
-                touch_tap_seq.update(|s| *s = s.wrapping_add(1));
+                let _ = touch_tap_seq.try_update(|s| *s = s.wrapping_add(1));
+                let _ = touch_tap_timer.try_update_value(|slot| slot.take());
                 last_touch_tap.with_value(|c| c.set(Some((now, third))));
-                let prefs = controller.prefs.get_untracked();
-                let delta = if third == StageThird::Left {
-                    -i64::from(prefs.skip_back_secs)
-                } else {
-                    i64::from(prefs.skip_forward_secs)
-                };
-                controller.seek_by(delta as f64);
-                ui.show_seek_delta(delta, true);
-                ui.announce(if delta < 0 {
-                    format!("Back {} seconds", delta.unsigned_abs())
-                } else {
-                    format!("Forward {delta} seconds")
-                });
+                if can_seek {
+                    let prefs = controller.prefs.get_untracked();
+                    let delta = if third == StageThird::Left {
+                        -i64::from(prefs.skip_back_secs)
+                    } else {
+                        i64::from(prefs.skip_forward_secs)
+                    };
+                    controller.seek_by(delta as f64);
+                    ui.show_seek_delta(delta, true);
+                    ui.announce(if delta < 0 {
+                        format!("Back {} seconds", delta.unsigned_abs())
+                    } else {
+                        format!("Forward {delta} seconds")
+                    });
+                } else if is_live {
+                    ui.show_feedback(FeedbackSide::Center, "Live TV can't seek", false);
+                    ui.announce("Live TV can't seek");
+                }
                 return;
             }
         }
 
+        // Centre third (and non-seekable streams): zero-latency immediate OSD toggle.
+        if third == StageThird::Center || !can_seek {
+            let _ = touch_tap_seq.try_update(|s| *s = s.wrapping_add(1));
+            let _ = touch_tap_timer.try_update_value(|slot| slot.take());
+            last_touch_tap.with_value(|c| {
+                c.set((third != StageThird::Center && is_live).then_some((now, third)));
+            });
+            ui.toggle_osd(controller);
+            return;
+        }
+
+        // Side thirds on seekable media: reveal immediately, defer only the hide so double-tap
+        // seek doesn't flash the OSD off and back on.
         last_touch_tap.with_value(|c| c.set(Some((now, third))));
+        if !ui.chrome_visible_untracked(controller) {
+            let _ = touch_tap_seq.try_update(|s| *s = s.wrapping_add(1));
+            let _ = touch_tap_timer.try_update_value(|slot| slot.take());
+            ui.bump_osd(controller);
+            return;
+        }
+
         let seq = touch_tap_seq.get_untracked().wrapping_add(1);
         touch_tap_seq.set(seq);
-        Timeout::new(TOUCH_SINGLE_TAP_DELAY_MS, move || {
+        let timer = Timeout::new(TOUCH_SINGLE_TAP_DELAY_MS, move || {
             if touch_tap_seq.try_get_untracked() == Some(seq) {
-                last_touch_tap.try_with_value(|c| c.set(None));
-                ui.toggle_osd(controller);
+                let _ = last_touch_tap.try_with_value(|c| c.set(None));
+                ui.hide_osd(controller);
             }
-        })
-        .forget();
+        });
+        let _ = touch_tap_timer.try_set_value(Some(timer));
     };
 
     let on_stage_click = move |ev: web_sys::MouseEvent| {
-        if ev.button() != 0 {
+        if ev.button() != 0 || is_recent_touch() {
             return;
         }
-        // Ignore synthetic mouse clicks that immediately follow a touch interaction.
-        let recent_touch = last_touch_tap.with_value(|c| {
-            c.get()
-                .is_some_and(|(ms, _)| js_sys::Date::now() - ms < 600.0)
-        });
-        if recent_touch {
-            return;
-        }
-        if ui.active_menu.get_untracked().is_some()
-            || ui.active_panel.get_untracked().is_some()
-            || ui.shortcuts_open.get_untracked()
-        {
-            ui.dismiss_overlays_quietly();
+        if ui.has_modal_overlay_untracked() {
+            ui.dismiss_modal_overlays_quietly();
+            ui.focus_in_osd.set(false);
             ui.focus_stage();
             return;
         }
@@ -262,17 +443,21 @@ pub fn PlayerSurface(controller: PlayerController) -> impl IntoView {
 
         let seq = mouse_click_seq.get_untracked().wrapping_add(1);
         mouse_click_seq.set(seq);
-        Timeout::new(MOUSE_CLICK_DELAY_MS, move || {
+        let timer = Timeout::new(MOUSE_CLICK_DELAY_MS, move || {
             if mouse_click_seq.try_get_untracked() == Some(seq) {
                 controller.toggle_play();
                 ui.bump_osd(controller);
             }
-        })
-        .forget();
+        });
+        let _ = mouse_click_timer.try_set_value(Some(timer));
     };
 
     let on_stage_dblclick = move |_| {
-        mouse_click_seq.update(|s| *s = s.wrapping_add(1));
+        if is_recent_touch() {
+            return;
+        }
+        let _ = mouse_click_seq.try_update(|s| *s = s.wrapping_add(1));
+        let _ = mouse_click_timer.try_update_value(|slot| slot.take());
         controller.toggle_fullscreen();
         ui.bump_osd(controller);
     };
@@ -296,7 +481,10 @@ pub fn PlayerSurface(controller: PlayerController) -> impl IntoView {
     });
     let idle_cursor = Memo::new(move |_| {
         !stage_takes_over.get()
-            && controller.status.get() == PlayerStatus::Playing
+            && matches!(
+                controller.status.get(),
+                PlayerStatus::Playing | PlayerStatus::Buffering
+            )
             && !ui.chrome_visible(controller)
     });
 
@@ -312,6 +500,8 @@ pub fn PlayerSurface(controller: PlayerController) -> impl IntoView {
             node_ref=root_ref
             tabindex="-1"
             data-panel-open=move || ui.active_panel.get().is_some().to_string()
+            data-panel=move || ui.active_panel.get().map(PlayerPanel::attr)
+            data-menu-open=move || ui.active_menu.get().is_some().to_string()
             data-fullscreen=move || controller.fullscreen.get().to_string()
             on:pointermove=on_root_pointer_move
             on:pointerleave=on_root_pointer_leave
@@ -320,6 +510,7 @@ pub fn PlayerSurface(controller: PlayerController) -> impl IntoView {
                 class="mh-player-video"
                 node_ref=video_ref
                 playsinline=true
+                prop:loop=move || ui.repeat_one.get() && !controller.is_live.get()
                 data-aspect=move || aspect_attr(controller.aspect.get())
             ></video>
             <canvas class="mh-player-ass" node_ref=ass_ref aria-hidden="true"></canvas>
@@ -335,15 +526,15 @@ pub fn PlayerSurface(controller: PlayerController) -> impl IntoView {
             ></div>
 
             <SubtitleOverlay controller=controller ui=ui />
-            <CenterStageHud controller=controller ui=ui visible=top_visible />
             <TopBar controller=controller ui=ui visible=top_visible />
             <StatsPanel controller=controller ui=ui osd_visible=top_visible />
+            <CenterStageHud controller=controller ui=ui visible=top_visible />
             <CornerActionStack controller=controller ui=ui osd_visible=bottom_visible />
             <BottomBar controller=controller ui=ui visible=bottom_visible />
 
             <ResumeOverlay controller=controller />
             <EndCardOverlay controller=controller />
-            <ErrorOverlay controller=controller />
+            <ErrorOverlay controller=controller ui=ui />
 
             <PlayerMenuHost controller=controller ui=ui />
             <PlayerPanelHost controller=controller ui=ui />

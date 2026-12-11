@@ -1,8 +1,8 @@
-//! Pure formatting, timeline calculation, and grouping helpers for the native player UI.
+//! Pure formatting, timeline calculation, quality filtering, and grouping helpers for the player UI.
 
 use mchub_models::{
     ticks_to_secs, MediaSegmentKind, PlayerChapter, PlayerQueueEntry, SubtitleRenderer,
-    TrickplayManifest,
+    TrickplayManifest, PLAYER_QUALITY_PRESETS,
 };
 
 use crate::player::{AspectMode, QualityPreference, SegmentAction};
@@ -35,6 +35,76 @@ pub fn format_remaining(position_secs: f64, duration_secs: f64) -> String {
         0.0
     };
     format!("{MINUS}{}", format_time(rem))
+}
+
+/// Compute the wall-clock epoch milliseconds when playback will finish, accounting for rate.
+pub fn compute_end_epoch_ms(
+    position_secs: f64,
+    duration_secs: f64,
+    playback_rate: f64,
+    now_ms: f64,
+) -> Option<f64> {
+    if !now_ms.is_finite() || !duration_secs.is_finite() || duration_secs <= 0.0 {
+        return None;
+    }
+    let pos = if position_secs.is_finite() {
+        position_secs.clamp(0.0, duration_secs)
+    } else {
+        0.0
+    };
+    let rem_secs = (duration_secs - pos).max(0.0);
+    let rate = if playback_rate.is_finite() && playback_rate >= 0.05 {
+        playback_rate
+    } else {
+        1.0
+    };
+    let end_ms = now_ms + (rem_secs / rate) * 1000.0;
+    end_ms.is_finite().then_some(end_ms)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn format_locale_clock(epoch_ms: f64) -> String {
+    use wasm_bindgen::{JsCast, JsValue};
+
+    let date = js_sys::Date::new(&JsValue::from_f64(epoch_ms));
+    let opts = js_sys::Object::new();
+    let _ = js_sys::Reflect::set(&opts, &"hour".into(), &"numeric".into());
+    let _ = js_sys::Reflect::set(&opts, &"minute".into(), &"2-digit".into());
+    if let Ok(fn_val) = js_sys::Reflect::get(&date, &"toLocaleTimeString".into()) {
+        if let Ok(func) = fn_val.dyn_into::<js_sys::Function>() {
+            let args = js_sys::Array::of2(&JsValue::UNDEFINED, &opts.into());
+            if let Ok(res) = func.apply(&date, &args) {
+                if let Some(text) = res.as_string() {
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        return trimmed.to_string();
+                    }
+                }
+            }
+        }
+    }
+    format!("{:02}:{:02}", date.get_hours(), date.get_minutes())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn format_locale_clock(epoch_ms: f64) -> String {
+    let total_mins = ((epoch_ms / 60_000.0).floor() as i64).rem_euclid(24 * 60);
+    let hours = total_mins / 60;
+    let mins = total_mins % 60;
+    format!("{hours:02}:{mins:02}")
+}
+
+/// Format the local wall-clock completion time (`"Ends at 9:45 PM"` / `"Ends at 21:45"`).
+pub fn format_ends_at(
+    position_secs: f64,
+    duration_secs: f64,
+    playback_rate: f64,
+    now_ms: f64,
+) -> String {
+    match compute_end_epoch_ms(position_secs, duration_secs, playback_rate, now_ms) {
+        Some(end_ms) => format!("Ends at {}", format_locale_clock(end_ms)),
+        None => "Ends at —".to_string(),
+    }
 }
 
 /// Human-spoken duration for screen-reader `aria-valuetext`.
@@ -111,7 +181,7 @@ pub fn format_bitrate_f64(bps: f64) -> String {
 
 /// Label for a playback speed inside the speed picker menu.
 pub fn format_rate_label(rate: f64) -> String {
-    if (rate - 1.0).abs() < 0.005 {
+    if !rate.is_finite() || rate <= 0.0 || (rate - 1.0).abs() < 0.005 {
         "Normal".to_string()
     } else {
         format_rate_chip(rate)
@@ -120,6 +190,9 @@ pub fn format_rate_label(rate: f64) -> String {
 
 /// Compact multiplier label for chips and summaries (`1×`, `1.25×`, `1.5×`).
 pub fn format_rate_chip(rate: f64) -> String {
+    if !rate.is_finite() || rate <= 0.0 {
+        return "1×".to_string();
+    }
     let rounded = (rate * 100.0).round() / 100.0;
     if (rounded - rounded.round()).abs() < 0.005 {
         format!("{}×", rounded.round() as i64)
@@ -218,14 +291,131 @@ pub fn aspect_attr(aspect: AspectMode) -> &'static str {
     }
 }
 
+/// Convert `"20 Mbps · 1080p"` from `PLAYER_QUALITY_PRESETS` into resolution-first `"1080p · 20 Mbps"`.
+pub fn flip_quality_preset_label(raw: &str) -> String {
+    if let Some((rate, res)) = raw.split_once(" · ") {
+        format!("{} · {}", res.trim(), rate.trim())
+    } else {
+        raw.to_string()
+    }
+}
+
+/// Nominal vertical resolution of a `PLAYER_QUALITY_PRESETS` label.
+pub fn preset_tier_height(raw: &str) -> u32 {
+    if raw.contains("4K") {
+        2160
+    } else if raw.contains("1080p") {
+        1080
+    } else if raw.contains("720p") {
+        720
+    } else if raw.contains("480p") {
+        480
+    } else if raw.contains("360p") {
+        360
+    } else {
+        0
+    }
+}
+
+/// Infer standard tier height from source dimensions (handles cropped cinema aspect ratios like 1920×800).
+pub fn inferred_source_tier_height(width: Option<u32>, height: Option<u32>) -> Option<u32> {
+    let from_w = width.filter(|w| *w > 0).map(|w| (w * 9).div_ceil(16));
+    let from_h = height.filter(|h| *h > 0);
+    let eff = match (from_w, from_h) {
+        (Some(a), Some(b)) => a.max(b),
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => return None,
+    };
+    Some(if eff >= 1800 {
+        2160
+    } else if eff >= 900 {
+        1080
+    } else if eff >= 600 {
+        720
+    } else if eff >= 420 {
+        480
+    } else {
+        360
+    })
+}
+
+/// One filtered, resolution-first entry for the Quality submenu.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QualityOption {
+    pub bps: u64,
+    pub label: String,
+    pub is_original: bool,
+}
+
+/// Filter `PLAYER_QUALITY_PRESETS` against source resolution, format resolution-first labels,
+/// and flag the source's own tier as `Original`.
+pub fn quality_options(
+    source_dims: Option<(u32, u32)>,
+    source_bitrate: Option<u64>,
+    current: QualityPreference,
+) -> Vec<QualityOption> {
+    let source_tier = source_dims.and_then(|(w, h)| inferred_source_tier_height(Some(w), Some(h)));
+    let current_bps = match current {
+        QualityPreference::Auto => None,
+        QualityPreference::MaxBitrate(bps) => Some(bps),
+    };
+
+    let filtered: Vec<(u64, u32, String)> = PLAYER_QUALITY_PRESETS
+        .into_iter()
+        .filter_map(|(bps, raw)| {
+            let h = preset_tier_height(raw);
+            if let Some(max_h) = source_tier {
+                if h > max_h && current_bps != Some(bps) {
+                    return None;
+                }
+            }
+            Some((bps, h, flip_quality_preset_label(raw)))
+        })
+        .collect();
+
+    // Pick the source's own tier to mark "Original":
+    // Prefer the lowest preset >= source_bitrate within the source's resolution tier
+    // (falling back to the highest preset in that tier if source bitrate exceeds all presets).
+    let original_bps: Option<u64> = source_tier.and_then(|tier_h| {
+        let in_tier: Vec<u64> = filtered
+            .iter()
+            .filter(|(_, h, _)| *h == tier_h)
+            .map(|(bps, _, _)| *bps)
+            .collect();
+        if in_tier.is_empty() {
+            return None;
+        }
+        if let Some(src_bps) = source_bitrate.filter(|b| *b > 0) {
+            in_tier
+                .iter()
+                .rev()
+                .copied()
+                .find(|bps| *bps >= src_bps)
+                .or_else(|| in_tier.first().copied())
+        } else {
+            in_tier.first().copied()
+        }
+    });
+
+    filtered
+        .into_iter()
+        .map(|(bps, _, label)| QualityOption {
+            bps,
+            label,
+            is_original: original_bps == Some(bps),
+        })
+        .collect()
+}
+
 /// Short summary label for the active quality setting.
 pub fn quality_summary(quality: QualityPreference) -> String {
     match quality {
         QualityPreference::Auto => "Auto".to_string(),
-        QualityPreference::MaxBitrate(bps) => mchub_models::PLAYER_QUALITY_PRESETS
+        QualityPreference::MaxBitrate(bps) => PLAYER_QUALITY_PRESETS
             .iter()
             .find(|(preset, _)| *preset == bps)
-            .map(|(_, label)| (*label).to_string())
+            .map(|(_, label)| flip_quality_preset_label(label))
             .unwrap_or_else(|| format_bitrate(bps)),
     }
 }
@@ -239,6 +429,66 @@ pub fn subtitle_renderer_badge(renderer: SubtitleRenderer) -> Option<&'static st
         SubtitleRenderer::BurnIn => Some("Burn-in"),
         SubtitleRenderer::Unsupported => Some("Unsupported"),
     }
+}
+
+fn strip_suffix_ascii_ci<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+    if s.len() <= suffix.len() {
+        return None;
+    }
+    let idx = s.len() - suffix.len();
+    if s.is_char_boundary(idx) && s[idx..].eq_ignore_ascii_case(suffix) {
+        Some(&s[..idx])
+    } else {
+        None
+    }
+}
+
+/// Drop redundant trailing codec/burn-in tokens from a subtitle track label when a badge
+/// already displays the same renderer (e.g. `"Japanese · Signs & Songs · ASS"` + `ASS` badge).
+pub fn clean_subtitle_label(display_title: &str, badge: Option<&str>) -> String {
+    let trimmed = display_title.trim();
+    let Some(badge_text) = badge else {
+        return trimmed.to_string();
+    };
+    let lower_badge = badge_text.to_ascii_lowercase();
+    let aliases: &[&str] = match lower_badge.as_str() {
+        "ass" => &["ass", "ssa"],
+        "burn-in" => &["burn-in", "burn in"],
+        "bitmap" => &["bitmap"],
+        "unsupported" => &["unsupported"],
+        _ => &[],
+    };
+
+    let mut cur = trimmed;
+    loop {
+        let mut stripped = None;
+        for alias in aliases {
+            let paren = format!("({alias})");
+            if let Some(rest) = strip_suffix_ascii_ci(cur, &paren).map(str::trim_end) {
+                if !rest.is_empty() {
+                    stripped = Some(rest);
+                    break;
+                }
+            }
+            for sep in [" · ", " - ", " / "] {
+                let suffix = format!("{sep}{alias}");
+                if let Some(rest) = strip_suffix_ascii_ci(cur, &suffix).map(str::trim_end) {
+                    if !rest.is_empty() {
+                        stripped = Some(rest);
+                        break;
+                    }
+                }
+            }
+            if stripped.is_some() {
+                break;
+            }
+        }
+        match stripped {
+            Some(next) => cur = next,
+            None => break,
+        }
+    }
+    cur.to_string()
 }
 
 /// Find the chapter containing `secs` (or `None` when the list is empty).
@@ -349,15 +599,17 @@ pub fn trickplay_tile(
         0.0
     };
     let raw_index = ((clamped_secs * 1000.0) / f64::from(manifest.interval_ms)).floor() as u64;
-    let index = raw_index.min(u64::from(manifest.thumbnail_count - 1)) as u32;
-    let per_sheet = manifest.tile_width.saturating_mul(manifest.tile_height);
+    let index = raw_index.min(u64::from(manifest.thumbnail_count - 1));
+    let tile_w = u64::from(manifest.tile_width);
+    let tile_h = u64::from(manifest.tile_height);
+    let per_sheet = tile_w.checked_mul(tile_h)?;
     if per_sheet == 0 {
         return None;
     }
     let sheet_index = index / per_sheet;
     let within_sheet = index % per_sheet;
-    let col = within_sheet % manifest.tile_width;
-    let row = within_sheet / manifest.tile_width;
+    let col = within_sheet % tile_w;
+    let row = within_sheet / tile_w;
 
     let display_w = manifest.width.min(max_display_width.max(1));
     let scale = f64::from(display_w) / f64::from(manifest.width);
@@ -369,10 +621,10 @@ pub fn trickplay_tile(
             .replace("{index}", &sheet_index.to_string()),
         display_w,
         display_h,
-        bg_w: f64::from(manifest.width * manifest.tile_width) * scale,
-        bg_h: f64::from(manifest.height * manifest.tile_height) * scale,
-        bg_x: f64::from(col * manifest.width) * scale,
-        bg_y: f64::from(row * manifest.height) * scale,
+        bg_w: f64::from(manifest.width) * f64::from(manifest.tile_width) * scale,
+        bg_h: f64::from(manifest.height) * f64::from(manifest.tile_height) * scale,
+        bg_x: (col as f64) * f64::from(manifest.width) * scale,
+        bg_y: (row as f64) * f64::from(manifest.height) * scale,
     })
 }
 
@@ -414,14 +666,55 @@ mod tests {
     #[test]
     fn formats_rates_bitrates_and_offsets() {
         assert_eq!(format_rate_label(1.0), "Normal");
+        assert_eq!(format_rate_label(f64::NAN), "Normal");
         assert_eq!(format_rate_label(1.25), "1.25×");
         assert_eq!(format_rate_chip(2.0), "2×");
+        assert_eq!(format_rate_chip(f64::NAN), "1×");
+        assert_eq!(format_rate_chip(f64::INFINITY), "1×");
+        assert_eq!(format_rate_chip(-1.0), "1×");
         assert_eq!(format_bitrate(8_400_000), "8.4 Mbps");
         assert_eq!(format_bitrate(42_000_000), "42 Mbps");
         assert_eq!(format_bitrate(640_000), "640 kbps");
         assert_eq!(format_offset(0.0), "0.0 s");
         assert_eq!(format_offset(0.3), "+0.3 s");
         assert_eq!(format_offset(-1.2), "\u{2212}1.2 s");
+    }
+
+    #[test]
+    fn computes_ends_at_accounting_for_rate() {
+        // 3600s remaining at 2.0x = 1800s wall time (30 min)
+        let now = 10.0 * 3600.0 * 1000.0; // 10:00 UTC
+        let end = compute_end_epoch_ms(0.0, 3600.0, 2.0, now).unwrap();
+        assert_eq!(end, now + 1800.0 * 1000.0);
+        assert_eq!(format_ends_at(0.0, 3600.0, 2.0, now), "Ends at 10:30");
+    }
+
+    #[test]
+    fn filters_quality_presets_and_marks_original() {
+        let opts = quality_options(Some((1920, 1080)), Some(8_400_000), QualityPreference::Auto);
+        assert!(!opts.iter().any(|o| o.label.starts_with("4K")));
+        assert_eq!(opts[0].label, "1080p · 40 Mbps");
+        let orig: Vec<_> = opts.iter().filter(|o| o.is_original).collect();
+        assert_eq!(orig.len(), 1);
+        assert_eq!(orig[0].label, "1080p · 10 Mbps");
+        assert_eq!(
+            quality_summary(QualityPreference::MaxBitrate(20_000_000)),
+            "1080p · 20 Mbps"
+        );
+    }
+
+    #[test]
+    fn cleans_redundant_subtitle_codec_suffixes() {
+        assert_eq!(clean_subtitle_label("English · SRT", None), "English · SRT");
+        assert_eq!(
+            clean_subtitle_label("Japanese · Signs & Songs · ASS", Some("ASS")),
+            "Japanese · Signs & Songs"
+        );
+        assert_eq!(
+            clean_subtitle_label("Korean · DVD (burn-in)", Some("Burn-in")),
+            "Korean · DVD"
+        );
+        assert_eq!(clean_subtitle_label("ASS", Some("ASS")), "ASS");
     }
 
     #[test]
@@ -452,6 +745,19 @@ mod tests {
         // Past the end clamps to thumbnail_count - 1 = 29 (sheet 1, row 0, col 4).
         let clamped = trickplay_tile(&manifest, 9999.0, 320).unwrap();
         assert_eq!(clamped.bg_x, 4.0 * 320.0);
+
+        // Large values must widen before multiplying instead of overflowing u32.
+        let huge = TrickplayManifest {
+            width: 100_000,
+            height: 100_000,
+            tile_width: 100_000,
+            tile_height: 2,
+            thumbnail_count: 10,
+            interval_ms: 1_000,
+            sheet_url_template: "/t/{index}.jpg".into(),
+        };
+        let tile = trickplay_tile(&huge, 2.0, 220).unwrap();
+        assert!(tile.bg_w.is_finite() && tile.bg_w > 0.0);
     }
 
     #[test]
@@ -483,7 +789,7 @@ mod tests {
         assert_eq!(split_channel_title("News"), (None, "News"));
         assert_eq!(clamp_tooltip_px(0.0, 1000.0, 80.0), 80.0);
         assert_eq!(clamp_tooltip_px(1.0, 1000.0, 80.0), 920.0);
-        assert_eq!(clamp_tooltip_px(0.5, 100.0, 80.0), 50.0);
+        assert_eq!(clamp_tooltip_px(0.5, 1000.0, 80.0), 500.0);
     }
 
     #[test]

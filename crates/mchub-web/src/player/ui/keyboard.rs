@@ -1,7 +1,7 @@
 //! Window-scoped keyboard shortcut handler implementing `docs/NATIVE_PLAYER.md` §8.
 
 use leptos::prelude::*;
-use mchub_models::{SubtitleRenderer, PLAYER_PLAYBACK_RATES};
+use mchub_models::{ticks_to_secs, PlayerChapter, SubtitleRenderer, PLAYER_PLAYBACK_RATES};
 use wasm_bindgen::JsCast;
 use web_sys::{Element, KeyboardEvent};
 
@@ -122,6 +122,80 @@ fn step_playback_rate(controller: PlayerController, ui: UiState, faster: bool) {
     }
 }
 
+/// Find the target timestamp and label for previous/next chapter navigation.
+pub(crate) fn find_chapter_jump(
+    chapters: &[PlayerChapter],
+    pos_secs: f64,
+    next: bool,
+) -> Option<(f64, String)> {
+    if chapters.is_empty() {
+        return None;
+    }
+    let pos = if pos_secs.is_finite() && pos_secs > 0.0 {
+        pos_secs
+    } else {
+        0.0
+    };
+    let mut current_idx: Option<usize> = None;
+    for (idx, ch) in chapters.iter().enumerate() {
+        if ticks_to_secs(ch.start_ticks) <= pos + 0.25 {
+            current_idx = Some(idx);
+        } else {
+            break;
+        }
+    }
+    let target_idx = if next {
+        match current_idx {
+            Some(i) if i + 1 < chapters.len() => i + 1,
+            None => 0,
+            _ => return None,
+        }
+    } else {
+        match current_idx {
+            Some(i) => {
+                let start = ticks_to_secs(chapters[i].start_ticks);
+                if pos - start > 3.0 || i == 0 {
+                    i
+                } else {
+                    i - 1
+                }
+            }
+            None => 0,
+        }
+    };
+    let ch = &chapters[target_idx];
+    let start = ticks_to_secs(ch.start_ticks).max(0.0);
+    let label = if ch.name.trim().is_empty() {
+        format!("Chapter {}", target_idx + 1)
+    } else {
+        ch.name.trim().to_string()
+    };
+    Some((start, label))
+}
+
+fn clamped_seek_target(controller: PlayerController, delta_secs: f64) -> f64 {
+    let pos = controller.position_secs.try_get_untracked().unwrap_or(0.0);
+    let raw = (pos + delta_secs).max(0.0);
+    match controller
+        .duration_secs
+        .try_get_untracked()
+        .flatten()
+        .filter(|d| d.is_finite() && *d > 0.0)
+    {
+        Some(dur) => raw.min(dur),
+        None => raw,
+    }
+}
+
+fn live_seek_denied(controller: PlayerController, ui: UiState, ev: &KeyboardEvent) {
+    if controller.is_live.get_untracked() {
+        ev.prevent_default();
+        ui.show_feedback(FeedbackSide::Center, "Live TV can't seek", false);
+        ui.announce("Live TV can't seek");
+        ui.bump_osd(controller);
+    }
+}
+
 /// Attach the player's global keyboard shortcuts and remove them automatically on cleanup.
 pub fn install_keyboard_shortcuts(controller: PlayerController, ui: UiState) {
     let owner = Owner::current();
@@ -138,26 +212,45 @@ pub fn install_keyboard_shortcuts(controller: PlayerController, ui: UiState) {
 }
 
 fn handle_keydown(controller: PlayerController, ui: UiState, ev: &KeyboardEvent) {
+    if ev.is_composing() {
+        return;
+    }
+
+    let key = ev.key();
+
+    // Reveal a hidden OSD immediately on Tab before any early returns so keyboard focus
+    // lands directly on the controls.
+    if key == "Tab" {
+        ui.bump_osd(controller);
+    }
+
     if ev.ctrl_key() || ev.meta_key() || ev.alt_key() {
         return;
     }
-    let key = ev.key();
 
     if is_editable_target(ev) {
         if key == "Escape" && ui.active_panel.get_untracked().is_some() {
             ev.prevent_default();
-            ui.close_overlays();
+            ui.close_panel_for(true, Some(controller));
         }
         return;
     }
 
+    // Esc cascade (docs §8): shortcuts -> submenu step-back -> root menu -> panel -> stats -> fullscreen.
     if key == "Escape" {
-        if ui.shortcuts_open.get_untracked()
-            || ui.active_menu.get_untracked().is_some()
-            || ui.active_panel.get_untracked().is_some()
-        {
+        if ui.shortcuts_open.get_untracked() {
             ev.prevent_default();
-            ui.close_overlays();
+            ui.close_shortcuts_for(true, Some(controller));
+            ui.bump_osd(controller);
+        } else if ui.active_menu.get_untracked().is_some() {
+            ev.prevent_default();
+            if !ui.menu_step_back() {
+                ui.close_menu_for(true, Some(controller));
+            }
+            ui.bump_osd(controller);
+        } else if ui.active_panel.get_untracked().is_some() {
+            ev.prevent_default();
+            ui.close_panel_for(true, Some(controller));
             ui.bump_osd(controller);
         } else if ui.stats_open.get_untracked() {
             ev.prevent_default();
@@ -166,7 +259,6 @@ fn handle_keydown(controller: PlayerController, ui: UiState, ev: &KeyboardEvent)
         } else if controller.fullscreen.get_untracked() {
             ev.prevent_default();
             controller.toggle_fullscreen();
-            ui.announce("Exited fullscreen");
         }
         return;
     }
@@ -174,18 +266,16 @@ fn handle_keydown(controller: PlayerController, ui: UiState, ev: &KeyboardEvent)
     if key == "?" {
         ev.prevent_default();
         if ui.shortcuts_open.get_untracked() {
-            ui.close_overlays();
+            ui.close_shortcuts_for(true, Some(controller));
         } else {
             ui.open_shortcuts(None, controller);
         }
         return;
     }
 
-    // Leave all other keys to focused menus, sheets, and dialogs so keyboard traversal works.
-    if ui.shortcuts_open.get_untracked()
-        || ui.active_menu.get_untracked().is_some()
-        || ui.active_panel.get_untracked().is_some()
-    {
+    // Leave keys to modal dialogs, anchored menus, and compact modal sheets.
+    // Docked non-modal panels (wide panels and Chat) keep player shortcuts active.
+    if ui.has_modal_overlay_untracked() {
         return;
     }
 
@@ -230,36 +320,88 @@ fn handle_keydown(controller: PlayerController, ui: UiState, ev: &KeyboardEvent)
             if can_seek {
                 ev.prevent_default();
                 let secs = i64::from(controller.prefs.get_untracked().skip_back_secs);
-                controller.seek_by(-(secs as f64));
+                let target = clamped_seek_target(controller, -(secs as f64));
+                controller.seek_to(target);
                 ui.show_seek_delta(-secs, false);
+                ui.show_seek_preview(target);
                 ui.bump_osd(controller);
+            } else {
+                live_seek_denied(controller, ui, ev);
             }
         }
         "ArrowLeft" if !on_slider => {
             if can_seek {
                 ev.prevent_default();
-                let secs = i64::from(controller.prefs.get_untracked().skip_back_secs);
-                controller.seek_by(-(secs as f64));
+                let secs: i64 = if ev.shift_key() { 30 } else { 10 };
+                let target = clamped_seek_target(controller, -(secs as f64));
+                controller.seek_to(target);
                 ui.show_seek_delta(-secs, false);
+                ui.show_seek_preview(target);
                 ui.bump_osd(controller);
+            } else {
+                live_seek_denied(controller, ui, ev);
             }
         }
         "l" | "L" => {
             if can_seek {
                 ev.prevent_default();
                 let secs = i64::from(controller.prefs.get_untracked().skip_forward_secs);
-                controller.seek_by(secs as f64);
+                let target = clamped_seek_target(controller, secs as f64);
+                controller.seek_to(target);
                 ui.show_seek_delta(secs, false);
+                ui.show_seek_preview(target);
                 ui.bump_osd(controller);
+            } else {
+                live_seek_denied(controller, ui, ev);
             }
         }
         "ArrowRight" if !on_slider => {
             if can_seek {
                 ev.prevent_default();
-                let secs = i64::from(controller.prefs.get_untracked().skip_forward_secs);
-                controller.seek_by(secs as f64);
+                let secs: i64 = if ev.shift_key() { 30 } else { 10 };
+                let target = clamped_seek_target(controller, secs as f64);
+                controller.seek_to(target);
                 ui.show_seek_delta(secs, false);
+                ui.show_seek_preview(target);
                 ui.bump_osd(controller);
+            } else {
+                live_seek_denied(controller, ui, ev);
+            }
+        }
+        "PageDown" if !on_slider => {
+            if can_seek {
+                let jump = controller.item.with_untracked(|item| {
+                    let chapters = &item.as_ref()?.chapters;
+                    find_chapter_jump(chapters, controller.position_secs.get_untracked(), false)
+                });
+                if let Some((target, label)) = jump {
+                    ev.prevent_default();
+                    controller.seek_to(target);
+                    ui.show_feedback(FeedbackSide::Left, label.clone(), false);
+                    ui.show_seek_preview(target);
+                    ui.announce(format!("Chapter: {label}"));
+                    ui.bump_osd(controller);
+                }
+            } else {
+                live_seek_denied(controller, ui, ev);
+            }
+        }
+        "PageUp" if !on_slider => {
+            if can_seek {
+                let jump = controller.item.with_untracked(|item| {
+                    let chapters = &item.as_ref()?.chapters;
+                    find_chapter_jump(chapters, controller.position_secs.get_untracked(), true)
+                });
+                if let Some((target, label)) = jump {
+                    ev.prevent_default();
+                    controller.seek_to(target);
+                    ui.show_feedback(FeedbackSide::Right, label.clone(), false);
+                    ui.show_seek_preview(target);
+                    ui.announce(format!("Chapter: {label}"));
+                    ui.bump_osd(controller);
+                }
+            } else {
+                live_seek_denied(controller, ui, ev);
             }
         }
         "ArrowUp" if !on_slider => {
@@ -299,12 +441,6 @@ fn handle_keydown(controller: PlayerController, ui: UiState, ev: &KeyboardEvent)
         "f" | "F" => {
             ev.prevent_default();
             controller.toggle_fullscreen();
-            let fs = controller.fullscreen.get_untracked();
-            ui.announce(if fs {
-                "Entered fullscreen"
-            } else {
-                "Exited fullscreen"
-            });
             ui.bump_osd(controller);
         }
         "c" | "C" => {
@@ -321,12 +457,6 @@ fn handle_keydown(controller: PlayerController, ui: UiState, ev: &KeyboardEvent)
             if controller.pip_supported.get_untracked() {
                 ev.prevent_default();
                 controller.toggle_pip();
-                let active = controller.pip.get_untracked();
-                ui.announce(if active {
-                    "Entered Picture in Picture"
-                } else {
-                    "Exited Picture in Picture"
-                });
                 ui.bump_osd(controller);
             }
         }
@@ -360,7 +490,10 @@ fn handle_keydown(controller: PlayerController, ui: UiState, ev: &KeyboardEvent)
                 ev.prevent_default();
                 controller.seek_to(0.0);
                 ui.show_feedback(FeedbackSide::Left, "0:00", false);
+                ui.show_seek_preview(0.0);
                 ui.bump_osd(controller);
+            } else {
+                live_seek_denied(controller, ui, ev);
             }
         }
         "End" if !on_slider => {
@@ -369,8 +502,11 @@ fn handle_keydown(controller: PlayerController, ui: UiState, ev: &KeyboardEvent)
                     ev.prevent_default();
                     controller.seek_to(dur);
                     ui.show_feedback(FeedbackSide::Right, format_time(dur), false);
+                    ui.show_seek_preview(dur);
                     ui.bump_osd(controller);
                 }
+            } else {
+                live_seek_denied(controller, ui, ev);
             }
         }
         "," if !ev.shift_key() => {
@@ -379,6 +515,8 @@ fn handle_keydown(controller: PlayerController, ui: UiState, ev: &KeyboardEvent)
                 controller.frame_step(false);
                 ui.show_feedback(FeedbackSide::Left, "−1 frame", false);
                 ui.bump_osd(controller);
+            } else if !can_seek {
+                live_seek_denied(controller, ui, ev);
             }
         }
         "." if !ev.shift_key() => {
@@ -387,6 +525,8 @@ fn handle_keydown(controller: PlayerController, ui: UiState, ev: &KeyboardEvent)
                 controller.frame_step(true);
                 ui.show_feedback(FeedbackSide::Right, "+1 frame", false);
                 ui.bump_osd(controller);
+            } else if !can_seek {
+                live_seek_denied(controller, ui, ev);
             }
         }
         "<" => {
@@ -421,11 +561,60 @@ fn handle_keydown(controller: PlayerController, ui: UiState, ev: &KeyboardEvent)
                         let target = dur * (f64::from(d) * 0.1);
                         controller.seek_to(target);
                         ui.show_feedback(FeedbackSide::Center, format_time(target), false);
+                        ui.show_seek_preview(target);
                         ui.bump_osd(controller);
                     }
+                } else {
+                    live_seek_denied(controller, ui, ev);
                 }
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mchub_models::secs_to_ticks;
+
+    #[test]
+    fn jumps_to_previous_and_next_chapters() {
+        let chapters = vec![
+            PlayerChapter {
+                name: "Cold Open".into(),
+                start_ticks: secs_to_ticks(0.0),
+                image_url: None,
+            },
+            PlayerChapter {
+                name: "Act One".into(),
+                start_ticks: secs_to_ticks(120.0),
+                image_url: None,
+            },
+            PlayerChapter {
+                name: "Finale".into(),
+                start_ticks: secs_to_ticks(600.0),
+                image_url: None,
+            },
+        ];
+
+        // Next chapter from Act One -> Finale
+        assert_eq!(
+            find_chapter_jump(&chapters, 150.0, true),
+            Some((600.0, "Finale".into()))
+        );
+        // Next chapter from Finale -> None
+        assert_eq!(find_chapter_jump(&chapters, 650.0, true), None);
+
+        // Previous chapter > 3s into Act One -> start of Act One
+        assert_eq!(
+            find_chapter_jump(&chapters, 130.0, false),
+            Some((120.0, "Act One".into()))
+        );
+        // Previous chapter <= 3s into Act One -> Cold Open
+        assert_eq!(
+            find_chapter_jump(&chapters, 121.5, false),
+            Some((0.0, "Cold Open".into()))
+        );
     }
 }

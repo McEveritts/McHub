@@ -103,11 +103,13 @@ pub enum IconName {
     Layers,
     Gauge,
     Maximize,
+    ListOrdered,
+    Repeat,
 }
 
 impl IconName {
     /// Complete list of icons for design-system contract checks.
-    pub const ALL: [IconName; 95] = [
+    pub const ALL: [IconName; 97] = [
         IconName::Home,
         IconName::Compass,
         IconName::MessageSquare,
@@ -203,6 +205,8 @@ impl IconName {
         IconName::Layers,
         IconName::Gauge,
         IconName::Maximize,
+        IconName::ListOrdered,
+        IconName::Repeat,
     ];
 
     /// SVG path geometry on a 24×24 viewBox.
@@ -615,6 +619,20 @@ impl IconName {
                 "M21 8V5a2 2 0 0 0-2-2h-3",
                 "M3 16v3a2 2 0 0 0 2 2h3",
                 "M16 21h3a2 2 0 0 0 2-2v-3",
+            ],
+            IconName::ListOrdered => &[
+                "M10 6h11",
+                "M10 12h11",
+                "M10 18h11",
+                "M4 6h1v4",
+                "M4 10h2",
+                "M6 18H4c0-1 2-2 2-3s-1-1.5-2-1",
+            ],
+            IconName::Repeat => &[
+                "m17 2 4 4-4 4",
+                "M3 11v-1a4 4 0 0 1 4-4h14",
+                "m7 22-4-4 4-4",
+                "M21 13v1a4 4 0 0 1-4 4H3",
             ],
         }
     }
