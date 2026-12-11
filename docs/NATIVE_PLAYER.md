@@ -396,7 +396,7 @@ deserialization so omitted `position_ticks` or `is_paused` keep the handle's sto
 | `start` | `POST /Sessions/Playing` `PlaybackStartInfo` |
 | `progress`, `pause`, `unpause`, `seek`, `volume_change`, `audio_track_change`, `subtitle_track_change`, `rate_change` | `POST /Sessions/Playing/Progress` `PlaybackProgressInfo` |
 | `ping` | `POST /Sessions/Playing/Ping?playSessionId=` (query only; a body returns 400) |
-| `stop` | `POST /Sessions/Playing/Stopped` `PlaybackStopInfo { Failed }` (which releases one shared live-stream consumer reference and kills the transcode in 12.4), calling `POST /LiveStreams/Close?liveStreamId=` **only** as a fallback if `Stopped` fails (transport error or non-2xx); cancels and drops the handle. |
+| `stop` | `POST /Sessions/Playing/Stopped` `PlaybackStopInfo { Failed }` (which releases one shared live-stream consumer reference and kills the transcode in 12.4), calling `POST /LiveStreams/Close?liveStreamId=` **only** as a fallback if `Stopped` fails (transport error or non-2xx); cancels and drops the handle. A 500/502/503 answer is retried once after 250 ms (see §5); a timeout or transport error is not, because the upstream outcome is unknown. The report runs on a detached task that the handler awaits, so a client disconnecting mid-request can't cancel it after the handle has left the registry. |
 
 - **`PlaybackStartInfo`/`PlaybackProgressInfo` fields:**
   - `ItemId`, `MediaSourceId`, `PlaySessionId`, `LiveStreamId`
@@ -573,6 +573,10 @@ them into the repo **only** after redacting tokens.
   - `/Sessions/Playing`, `/Progress`, and `/Stopped` return 204.
   - `Ping` needs the `playSessionId` query parameter; a body returns 400.
   - `Stopped` kills the transcode. `DELETE /Videos/ActiveEncodings` is idempotent (204).
+  - `Stopped` can fail with 500 ("Broken pipe") when it writes `q` to an ffmpeg process that
+    is exiting on its own, for example a remux that finishes as the stop arrives. The transcoding
+    job is already detached by then, but the session update is skipped, so Now Playing stays set
+    until Jellyfin's idle check. A second `Stopped` finds no job and completes normally.
 - **Resume points:** default `MinResumeDurationSeconds=300`, `MinResumePct=5`,
   `MaxResumePct=90`. Items under 5 minutes are marked played instead of getting a resume point.
 - **Media segments:** `/MediaSegments/{id}` exists but returns 0 items without plugins, hence

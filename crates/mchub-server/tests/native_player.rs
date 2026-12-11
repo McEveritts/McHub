@@ -89,6 +89,7 @@ struct MockRecorder {
     live_consumers: HashMap<String, i64>,
     teardown_order: Vec<&'static str>,
     fail_stopped_with: Option<StatusCode>,
+    fail_stopped_once_with: Option<StatusCode>,
     stopped_delay_ms: u64,
     last_playback_info_dto: Option<serde_json::Value>,
     playback_info_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
@@ -895,8 +896,9 @@ async fn spawn_mock_jellyfin() -> (String, Arc<Mutex<MockRecorder>>) {
                  Json(body): Json<serde_json::Value>| async move {
                     check_upstream_auth(&r, &h, &u);
                     let (delay_ms, fail_status) = {
-                        let guard = r.lock().unwrap();
-                        (guard.stopped_delay_ms, guard.fail_stopped_with)
+                        let mut guard = r.lock().unwrap();
+                        let once = guard.fail_stopped_once_with.take();
+                        (guard.stopped_delay_ms, once.or(guard.fail_stopped_with))
                     };
                     if delay_ms > 0 {
                         tokio::time::sleep(Duration::from_millis(delay_ms)).await;
@@ -2280,6 +2282,46 @@ async fn live_stream_reference_accounting_and_burn_in_flag() {
         assert_eq!(guard.live_consumers.get(MOCK_LIVE_ID).copied(), Some(0));
     }
     rec.lock().unwrap().fail_stopped_with = None;
+
+    // A one-off 500 from Stopped (Jellyfin 12.4 failing its ffmpeg teardown) is retried once. The
+    // retry releases the live reference itself, so no /LiveStreams/Close fallback is sent.
+    let s3: PlaybackSession = client
+        .post(hub.url(&player_paths::playback_start(ID_LIVE101)))
+        .header(header::ORIGIN, &hub.origin)
+        .header(header::COOKIE, &sess2_cookie)
+        .json(&chrome_start_req())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let (stopped_before_retry, closes_before_retry) = {
+        let mut guard = rec.lock().unwrap();
+        assert_eq!(guard.live_consumers.get(MOCK_LIVE_ID).copied(), Some(1));
+        guard.fail_stopped_once_with = Some(StatusCode::INTERNAL_SERVER_ERROR);
+        (guard.stopped_bodies.len(), guard.live_stream_closes.len())
+    };
+    let stop_resp = client
+        .post(hub.url(&player_paths::playback_events(ID_LIVE101, &s3.handle)))
+        .header(header::ORIGIN, &hub.origin)
+        .header(header::COOKIE, &sess2_cookie)
+        .json(&serde_json::json!({ "kind": "stop" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stop_resp.status(), StatusCode::OK);
+    {
+        let guard = rec.lock().unwrap();
+        assert_eq!(guard.stopped_bodies.len(), stopped_before_retry + 2);
+        assert_eq!(
+            guard.stopped_bodies[stopped_before_retry]["PlaySessionId"],
+            guard.stopped_bodies[stopped_before_retry + 1]["PlaySessionId"]
+        );
+        assert_eq!(guard.live_stream_closes.len(), closes_before_retry);
+        assert_eq!(guard.live_consumers.get(MOCK_LIVE_ID).copied(), Some(0));
+        assert!(guard.fail_stopped_once_with.is_none());
+    }
 
     // Failed live starts after HTTP 200 release their LiveStreamId.
     let unsup = client

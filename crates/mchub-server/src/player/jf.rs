@@ -53,6 +53,8 @@ const MAX_LIVE_CHANNELS_SCAN: usize = 5000;
 /// Per-request upper bound for best-effort upstream teardown calls (`Stopped`,
 /// `/LiveStreams/Close`, `DELETE /Videos/ActiveEncodings`, `/Sessions/Logout`).
 pub const TEARDOWN_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// Pause before the single retry of a `Stopped` report that Jellyfin answered with a 5xx.
+const STOPPED_RETRY_DELAY: Duration = Duration::from_millis(250);
 /// Maximum concurrent best-effort teardown requests per batch.
 pub const TEARDOWN_CONCURRENCY: usize = 8;
 
@@ -2152,7 +2154,7 @@ pub async fn handle_event(
             position_ticks,
         );
         if let Some(handle) = removed {
-            report_stopped_and_close(state, &handle, req.failed).await;
+            report_stopped_and_close_detached(state, handle, req.failed).await;
         }
         return Ok(PlaybackEventResponse {
             ok: true,
@@ -2473,6 +2475,12 @@ async fn close_live_streams_batch(
 /// successful `Stopped` already releases one shared live-stream consumer reference, so
 /// `POST /LiveStreams/Close` is called only as a fallback when `Stopped` fails (transport error
 /// or non-2xx).
+///
+/// A `Stopped` answered with 500/502/503 is retried once. Jellyfin 12.4 can fail the request
+/// with an internal "Broken pipe" when it writes `q` to an ffmpeg process that is exiting on its
+/// own (the stop races the end of a remux). It detaches the transcoding job before that write and
+/// skips its session update when the write throws, so the retry finds no job and clears Now
+/// Playing (releasing the live stream, which the failed attempt never reached).
 pub async fn report_stopped_and_close_ctx(ctx: &TeardownCtx, handle: &StreamHandle, failed: bool) {
     if handle.is_demo {
         return;
@@ -2499,29 +2507,44 @@ pub async fn report_stopped_and_close_ctx(ctx: &TeardownCtx, handle: &StreamHand
         serde_json::json!(handle.position_ticks.max(0)),
     );
     body.insert("Failed".into(), serde_json::json!(failed));
+    let body = serde_json::Value::Object(body);
 
-    let stopped_ok = match ctx
-        .http
-        .post(format!("{base}/Sessions/Playing/Stopped"))
-        .timeout(TEARDOWN_REQUEST_TIMEOUT)
-        .header("Authorization", &auth_header)
-        .json(&serde_json::Value::Object(body))
-        .send()
-        .await
-    {
-        Ok(resp) if resp.status().is_success() => true,
-        Ok(resp) => {
-            tracing::debug!(
-                status = resp.status().as_u16(),
-                "Best-effort POST /Sessions/Playing/Stopped returned non-success"
-            );
-            false
+    let mut stopped_ok = false;
+    for attempt in 0..2 {
+        match ctx
+            .http
+            .post(format!("{base}/Sessions/Playing/Stopped"))
+            .timeout(TEARDOWN_REQUEST_TIMEOUT)
+            .header("Authorization", &auth_header)
+            .json(&body)
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                stopped_ok = true;
+                break;
+            }
+            Ok(resp) => {
+                let status = resp.status();
+                tracing::debug!(
+                    status = status.as_u16(),
+                    attempt,
+                    "Best-effort POST /Sessions/Playing/Stopped returned non-success"
+                );
+                if attempt == 0 && stopped_status_is_retryable(status) {
+                    tokio::time::sleep(STOPPED_RETRY_DELAY).await;
+                    continue;
+                }
+                break;
+            }
+            Err(err) => {
+                // A transport error or timeout leaves the upstream outcome unknown; retrying could
+                // release a shared live stream twice, so fall through to the fallback instead.
+                tracing::debug!(error = %err.without_url(), "Best-effort POST /Sessions/Playing/Stopped failed");
+                break;
+            }
         }
-        Err(err) => {
-            tracing::debug!(error = %err.without_url(), "Best-effort POST /Sessions/Playing/Stopped failed");
-            false
-        }
-    };
+    }
 
     if !stopped_ok {
         if let Some(ref lsid) = handle.live_stream_id {
@@ -2530,11 +2553,33 @@ pub async fn report_stopped_and_close_ctx(ctx: &TeardownCtx, handle: &StreamHand
     }
 }
 
-/// Reports `/Sessions/Playing/Stopped` (falling back to `/LiveStreams/Close` only if `Stopped`
-/// fails) using `AppState`'s HTTP client and configured Jellyfin URL.
-pub async fn report_stopped_and_close(state: &AppState, handle: &StreamHandle, failed: bool) {
+/// Whether a non-2xx `Stopped` answer means Jellyfin (or a proxy in front of it) failed before
+/// recording the stop, so one retry is safe. 504 is excluded: the upstream may have finished.
+fn stopped_status_is_retryable(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::INTERNAL_SERVER_ERROR
+            | StatusCode::BAD_GATEWAY
+            | StatusCode::SERVICE_UNAVAILABLE
+    )
+}
+
+/// Runs [`report_stopped_and_close_ctx`] with `AppState`'s HTTP client and Jellyfin URL on a
+/// detached task and waits for it. The caller still sees the stop complete before it responds,
+/// yet a client that disconnects mid-request (an unloading page, a service worker being shut
+/// down) cannot cancel the report after the handle has already left the registry.
+pub async fn report_stopped_and_close_detached(
+    state: &AppState,
+    handle: StreamHandle,
+    failed: bool,
+) {
     let ctx = TeardownCtx::from_state(state);
-    report_stopped_and_close_ctx(&ctx, handle, failed).await;
+    let task = tokio::spawn(async move {
+        report_stopped_and_close_ctx(&ctx, &handle, failed).await;
+    });
+    if let Err(err) = task.await {
+        tracing::debug!(error = %err, "Detached Stopped report task failed");
+    }
 }
 
 /// Runs [`report_stopped_and_close_ctx`] across a batch of drained handles with bounded
