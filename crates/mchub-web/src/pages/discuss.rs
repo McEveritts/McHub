@@ -16,13 +16,14 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::api::{
-    api_delete, api_get, api_patch, api_post, copy_to_clipboard, encode_uri_component,
-    event_within, fmt_date_time, fmt_day_separator, fmt_relative_time, fmt_short_time, focus_by_id,
-    iso_to_ms, local_day_key, query_param,
+    api_delete, api_get, api_patch, api_post, copy_to_clipboard, current_search,
+    encode_uri_component, event_within, fmt_date_time, fmt_day_separator, fmt_relative_time,
+    fmt_short_time, focus_by_id, iso_to_ms, local_day_key, query_param, replace_url,
 };
 use crate::components::{Avatar, Callout, Chip, Dot, EmptyState, MediaTagChip};
 use crate::icons::{Icon, IconName};
 use crate::report_modal::{ReportMessageModal, ReportMessageTarget};
+use crate::Route;
 
 /// Consecutive messages from one author within this window collapse into a
 /// compact group (no repeated avatar / header).
@@ -52,6 +53,96 @@ enum ThreadFetchMode {
     Initial,
     LoadEarlier,
     Resync,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ThreadOpenSource {
+    User,
+    DeepLink,
+    WorkspaceSync,
+}
+
+pub(crate) fn should_clear_stale_thread(status: u16, still_open: bool) -> bool {
+    status == 404 && still_open
+}
+
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+                continue;
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn extract_discuss_thread_id(path_and_query: &str) -> Option<String> {
+    let without_hash = path_and_query
+        .split_once('#')
+        .map_or(path_and_query, |(b, _)| b);
+    let (base, query) = without_hash.split_once('?')?;
+    if base.trim_end_matches('/') != "/discuss" {
+        return None;
+    }
+    for part in query.split('&') {
+        if part.is_empty() {
+            continue;
+        }
+        let (raw_key, raw_val) = part.split_once('=').unwrap_or((part, ""));
+        if percent_decode(raw_key) == "thread" {
+            let decoded = percent_decode(raw_val);
+            if !decoded.trim().is_empty() {
+                return Some(decoded);
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn strip_thread_query(path_and_query: &str) -> String {
+    let (without_hash, hash) = match path_and_query.split_once('#') {
+        Some((before, frag)) => (before, Some(frag)),
+        None => (path_and_query, None),
+    };
+    let (base, query) = match without_hash.split_once('?') {
+        Some((b, q)) => (b, q),
+        None => return path_and_query.to_string(),
+    };
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|part| {
+            if part.is_empty() {
+                return false;
+            }
+            let key = part.split_once('=').map_or(*part, |(k, _)| k);
+            percent_decode(key) != "thread"
+        })
+        .collect();
+    let mut out = if kept.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base}?{}", kept.join("&"))
+    };
+    if let Some(frag) = hash {
+        out.push('#');
+        out.push_str(frag);
+    }
+    out
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -468,18 +559,21 @@ pub fn DiscussPage() -> impl IntoView {
         })
         .unwrap_or_else(|| "tv".to_string());
 
-    let initial_thread = url_thread.or_else(|| {
-        if url_channel.is_none()
-            || url_channel.as_deref() == Some(initial_ws.discuss_channel.as_str())
-        {
-            initial_ws
-                .discuss_thread_id
-                .clone()
-                .filter(|s| !s.trim().is_empty())
-        } else {
-            None
-        }
-    });
+    let initial_thread: Option<(String, ThreadOpenSource)> = url_thread
+        .map(|tid| (tid, ThreadOpenSource::DeepLink))
+        .or_else(|| {
+            if url_channel.is_none()
+                || url_channel.as_deref() == Some(initial_ws.discuss_channel.as_str())
+            {
+                initial_ws
+                    .discuss_thread_id
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|tid| (tid, ThreadOpenSource::WorkspaceSync))
+            } else {
+                None
+            }
+        });
 
     let channels = RwSignal::new(default_channel_list());
     let loaded_channel = RwSignal::new(None::<ChannelSummary>);
@@ -488,6 +582,7 @@ pub fn DiscussPage() -> impl IntoView {
     let preserved_draft_once = RwSignal::new(None::<ChatComposerDraft>);
     let unread_divider = RwSignal::new(None::<(Option<String>, Option<String>)>);
     let pending_thread_open = RwSignal::new(initial_thread);
+    let suppress_deep_link_path = RwSignal::new(None::<String>);
     let revealed_spoilers = RwSignal::new(HashSet::<String>::new());
     let reaction_picker_id = RwSignal::new(None::<String>);
     let reaction_picker_up = RwSignal::new(false);
@@ -917,14 +1012,24 @@ pub fn DiscussPage() -> impl IntoView {
             .flatten()
             .unwrap_or_else(|| channel_label(&slug, ""));
         let path = match thread_id.as_deref() {
-            Some(tid) => format!("/discuss?channel={slug}&thread={tid}"),
+            Some(tid) => format!(
+                "/discuss?channel={slug}&thread={}",
+                encode_uri_component(tid)
+            ),
             None => format!("/discuss?channel={slug}"),
         };
+        let summary = format!("Chat · {label}");
+        let _ = ctx.workspace_state.try_update(|ws| {
+            ws.discuss_channel = slug.clone();
+            ws.discuss_thread_id = thread_id.clone();
+            ws.last_path = path.clone();
+            ws.last_activity_summary = summary.clone();
+        });
         let mut patch = ctx.new_workspace_patch();
         patch.discuss_channel = Some(slug);
         patch.discuss_thread_id = Some(thread_id);
         patch.last_path = Some(path);
-        patch.last_activity_summary = Some(format!("Chat · {label}"));
+        patch.last_activity_summary = Some(summary);
         ctx.push_workspace_patch(patch);
     };
 
@@ -1057,6 +1162,19 @@ pub fn DiscussPage() -> impl IntoView {
         });
     };
 
+    let clear_thread_url_param = move || {
+        if ctx.route.try_get_untracked() != Some(Route::Discuss) {
+            return;
+        }
+        if query_param("thread").is_some() {
+            let current = format!("/discuss{}", current_search());
+            let cleaned = strip_thread_query(&current);
+            let _ = suppress_deep_link_path.try_set(Some(cleaned.clone()));
+            replace_url(&cleaned);
+            let _ = ctx.path.try_set(cleaned);
+        }
+    };
+
     let close_thread_inner = move |sync_ws: bool| {
         if active_thread_id.try_get_untracked().flatten().is_none() {
             return;
@@ -1068,6 +1186,7 @@ pub fn DiscussPage() -> impl IntoView {
         thread_loading.set(false);
         thread_loading_more.set(false);
         reply_draft_notice.set(None);
+        clear_thread_url_param();
         if sync_ws {
             sync_discuss_workspace(active_channel.get_untracked(), None);
         }
@@ -1075,7 +1194,10 @@ pub fn DiscussPage() -> impl IntoView {
 
     let close_thread = move || close_thread_inner(true);
 
-    let fetch_thread = move |message_id: String, limit: usize, mode: ThreadFetchMode| {
+    let fetch_thread = move |message_id: String,
+                             limit: usize,
+                             mode: ThreadFetchMode,
+                             source: ThreadOpenSource| {
         let Some(prev_seq) = thread_seq.try_get_untracked() else {
             return;
         };
@@ -1095,7 +1217,10 @@ pub fn DiscussPage() -> impl IntoView {
         let was_near_bottom = mode == ThreadFetchMode::Resync && thread_near_bottom();
 
         spawn_local(async move {
-            let url = format!("/api/hub/chat/messages/{message_id}/thread?limit={eff_limit}");
+            let url = format!(
+                "/api/hub/chat/messages/{}/thread?limit={eff_limit}",
+                encode_uri_component(&message_id)
+            );
             let res = api_get::<ThreadResponse>(&url).await;
             if thread_seq.try_get_untracked() != Some(seq)
                 || active_thread_id.try_get_untracked().flatten().as_deref()
@@ -1145,20 +1270,34 @@ pub fn DiscussPage() -> impl IntoView {
                 Err(err) => {
                     let _ = thread_loading.try_set(false);
                     let _ = thread_loading_more.try_set(false);
-                    if mode != ThreadFetchMode::Resync {
-                        ctx.show_toast("bad", err.message);
-                    } else if err.status == 404 {
+                    if should_clear_stale_thread(err.status, true) {
                         let _ = active_thread_id.try_set(None);
                         let _ = thread_root.try_set(None);
                         let _ = thread_replies.try_set(Vec::new());
                         let _ = thread_has_more.try_set(false);
+                        let _ = thread_limit.try_set(INITIAL_THREAD_REPLY_LIMIT);
+                        let _ = reply_draft_notice.try_set(None);
+                        clear_thread_url_param();
+                        if let Some(slug) = active_channel.try_get_untracked() {
+                            sync_discuss_workspace(slug, None);
+                        }
+                        if mode != ThreadFetchMode::Resync
+                            && source != ThreadOpenSource::WorkspaceSync
+                        {
+                            ctx.show_toast(
+                                "warn",
+                                "That thread was deleted or is no longer available.",
+                            );
+                        }
+                    } else if mode != ThreadFetchMode::Resync {
+                        ctx.show_toast("bad", err.message);
                     }
                 }
             }
         });
     };
 
-    let open_thread_inner = move |message_id: String, sync_ws: bool| {
+    let open_thread_inner = move |message_id: String, sync_ws: bool, source: ThreadOpenSource| {
         rail_open.set(false);
         menu_open_id.set(None);
         active_thread_id.set(Some(message_id.clone()));
@@ -1185,10 +1324,12 @@ pub fn DiscussPage() -> impl IntoView {
             message_id,
             INITIAL_THREAD_REPLY_LIMIT,
             ThreadFetchMode::Initial,
+            source,
         );
     };
 
-    let open_thread = move |message_id: String| open_thread_inner(message_id, true);
+    let open_thread =
+        move |message_id: String| open_thread_inner(message_id, true, ThreadOpenSource::User);
 
     let load_earlier_thread_replies = move |_| {
         if thread_loading_more.get_untracked() || thread_loading.get_untracked() {
@@ -1202,7 +1343,12 @@ pub fn DiscussPage() -> impl IntoView {
             return;
         }
         let next_limit = next_thread_limit(current);
-        fetch_thread(tid, next_limit, ThreadFetchMode::LoadEarlier);
+        fetch_thread(
+            tid,
+            next_limit,
+            ThreadFetchMode::LoadEarlier,
+            ThreadOpenSource::User,
+        );
     };
 
     fetch_channels();
@@ -1210,7 +1356,16 @@ pub fn DiscussPage() -> impl IntoView {
 
     // Open thread from `?channel=...&thread=...` deep links reactively (including from Notifications)
     Effect::new(move |_| {
-        let _ = ctx.path.get();
+        if ctx.route.get() != Route::Discuss {
+            return;
+        }
+        let path = ctx.path.get();
+        if let Some(ignored) = suppress_deep_link_path.try_get_untracked().flatten() {
+            let _ = suppress_deep_link_path.try_set(None);
+            if ignored == path {
+                return;
+            }
+        }
         if let Some(ch) = query_param("channel").filter(|s| is_valid_channel_slug(s)) {
             opened_via_url_channel.set(true);
             if active_channel.get_untracked() != ch {
@@ -1220,10 +1375,10 @@ pub fn DiscussPage() -> impl IntoView {
         if let Some(tid) = query_param("thread").filter(|s| !s.trim().is_empty()) {
             if active_thread_id.get_untracked().as_deref() != Some(tid.as_str()) {
                 if loading_messages.get_untracked() {
-                    pending_thread_open.set(Some(tid));
+                    pending_thread_open.set(Some((tid, ThreadOpenSource::DeepLink)));
                 } else {
                     pending_thread_open.set(None);
-                    open_thread(tid);
+                    open_thread_inner(tid, true, ThreadOpenSource::DeepLink);
                 }
             }
         }
@@ -1232,9 +1387,9 @@ pub fn DiscussPage() -> impl IntoView {
     // Finish pending deep-linked or workspace-synced thread open once the channel finishes loading
     Effect::new(move |_| {
         if !loading_messages.get() {
-            if let Some(tid) = pending_thread_open.get_untracked() {
+            if let Some((tid, source)) = pending_thread_open.get_untracked() {
                 pending_thread_open.set(None);
-                open_thread_inner(tid, false);
+                open_thread_inner(tid, false, source);
             }
         }
     });
@@ -1332,7 +1487,12 @@ pub fn DiscussPage() -> impl IntoView {
         fetch_messages(slug, q, follow);
         if let Some(tid) = active_thread_id.get_untracked() {
             let limit = thread_limit.get_untracked();
-            fetch_thread(tid, limit, ThreadFetchMode::Resync);
+            fetch_thread(
+                tid,
+                limit,
+                ThreadFetchMode::Resync,
+                ThreadOpenSource::WorkspaceSync,
+            );
         }
     });
 
@@ -1669,10 +1829,25 @@ pub fn DiscussPage() -> impl IntoView {
                 }
 
                 if active_thread_id.get_untracked().as_deref() == Some(id.as_str()) {
+                    let _ = thread_seq.try_update(|s| *s = s.wrapping_add(1));
                     active_thread_id.set(None);
                     thread_root.set(None);
                     thread_replies.set(Vec::new());
+                    thread_has_more.set(false);
+                    thread_limit.set(INITIAL_THREAD_REPLY_LIMIT);
+                    thread_loading.set(false);
+                    thread_loading_more.set(false);
+                    reply_draft_notice.set(None);
+                    clear_thread_url_param();
                 }
+                let _ = ctx.workspace_state.try_update(|ws| {
+                    if ws.discuss_thread_id.as_deref() == Some(id.as_str()) {
+                        ws.discuss_thread_id = None;
+                    }
+                    if extract_discuss_thread_id(&ws.last_path).as_deref() == Some(id.as_str()) {
+                        ws.last_path = strip_thread_query(&ws.last_path);
+                    }
+                });
             }
             WsServerEvent::MessagesPurged {
                 messages: purged, ..
@@ -1741,10 +1916,32 @@ pub fn DiscussPage() -> impl IntoView {
                     .as_deref()
                     .is_some_and(|tid| purged_ids.contains(tid))
                 {
+                    let _ = thread_seq.try_update(|s| *s = s.wrapping_add(1));
                     active_thread_id.set(None);
                     thread_root.set(None);
                     thread_replies.set(Vec::new());
+                    thread_has_more.set(false);
+                    thread_limit.set(INITIAL_THREAD_REPLY_LIMIT);
+                    thread_loading.set(false);
+                    thread_loading_more.set(false);
+                    reply_draft_notice.set(None);
+                    clear_thread_url_param();
                 }
+                let _ = ctx.workspace_state.try_update(|ws| {
+                    if ws
+                        .discuss_thread_id
+                        .as_deref()
+                        .is_some_and(|tid| purged_ids.contains(tid))
+                    {
+                        ws.discuss_thread_id = None;
+                    }
+                    if extract_discuss_thread_id(&ws.last_path)
+                        .as_deref()
+                        .is_some_and(|tid| purged_ids.contains(tid))
+                    {
+                        ws.last_path = strip_thread_query(&ws.last_path);
+                    }
+                });
             }
             WsServerEvent::UserContentAnonymized {
                 user_id,
@@ -1813,14 +2010,16 @@ pub fn DiscussPage() -> impl IntoView {
             } if origin_device_id != ctx.local_device_id()
                 && ctx.follow_live_devices.get_untracked() =>
             {
+                let synced_thread = state.discuss_thread_id.filter(|s| !s.trim().is_empty());
                 let cur_ch = active_channel.get_untracked();
                 if is_valid_channel_slug(&state.discuss_channel) && state.discuss_channel != cur_ch
                 {
-                    pending_thread_open.set(state.discuss_thread_id.clone());
+                    pending_thread_open
+                        .set(synced_thread.map(|tid| (tid, ThreadOpenSource::WorkspaceSync)));
                     active_channel.set(state.discuss_channel);
-                } else if state.discuss_thread_id != active_thread_id.get_untracked() {
-                    match state.discuss_thread_id {
-                        Some(tid) => open_thread_inner(tid, false),
+                } else if synced_thread != active_thread_id.get_untracked() {
+                    match synced_thread {
+                        Some(tid) => open_thread_inner(tid, false, ThreadOpenSource::WorkspaceSync),
                         None => close_thread_inner(false),
                     }
                 }
@@ -2272,8 +2471,14 @@ pub fn DiscussPage() -> impl IntoView {
                         let _ = thread_root.try_set(None);
                         let _ = thread_replies.try_set(Vec::new());
                         let _ = thread_has_more.try_set(false);
+                        let _ = thread_limit.try_set(INITIAL_THREAD_REPLY_LIMIT);
                         let _ = thread_loading.try_set(false);
                         let _ = thread_loading_more.try_set(false);
+                        let _ = reply_draft_notice.try_set(None);
+                        clear_thread_url_param();
+                        if let Some(slug) = active_channel.try_get_untracked() {
+                            sync_discuss_workspace(slug, None);
+                        }
                     }
                     ctx.show_toast("ok", "Message deleted.");
                 }
@@ -4662,7 +4867,10 @@ pub fn DiscussPage() -> impl IntoView {
 
 #[cfg(test)]
 mod tests {
-    use super::{next_thread_limit, INITIAL_THREAD_REPLY_LIMIT, MAX_THREAD_REPLY_LIMIT};
+    use super::{
+        extract_discuss_thread_id, next_thread_limit, should_clear_stale_thread,
+        strip_thread_query, INITIAL_THREAD_REPLY_LIMIT, MAX_THREAD_REPLY_LIMIT,
+    };
 
     #[test]
     fn thread_limit_steps_up_to_server_cap() {
@@ -4671,5 +4879,59 @@ mod tests {
         assert_eq!(next_thread_limit(100), 200);
         assert_eq!(next_thread_limit(200), MAX_THREAD_REPLY_LIMIT);
         assert_eq!(next_thread_limit(250), MAX_THREAD_REPLY_LIMIT);
+    }
+
+    #[test]
+    fn should_clear_stale_thread_only_for_active_404() {
+        assert!(should_clear_stale_thread(404, true));
+        assert!(!should_clear_stale_thread(404, false));
+        assert!(!should_clear_stale_thread(500, true));
+        assert!(!should_clear_stale_thread(401, true));
+        assert!(!should_clear_stale_thread(403, true));
+        assert!(!should_clear_stale_thread(0, true));
+    }
+
+    #[test]
+    fn strip_thread_query_removes_only_thread_param() {
+        assert_eq!(
+            strip_thread_query("/discuss?channel=tv&thread=m1"),
+            "/discuss?channel=tv"
+        );
+        assert_eq!(
+            strip_thread_query("/discuss?thread=m1&channel=movies"),
+            "/discuss?channel=movies"
+        );
+        assert_eq!(strip_thread_query("/discuss?thread=m1"), "/discuss");
+        assert_eq!(
+            strip_thread_query("/discuss?channel=tv&%74hread=m1"),
+            "/discuss?channel=tv"
+        );
+        assert_eq!(
+            strip_thread_query("/discuss?channel=tv"),
+            "/discuss?channel=tv"
+        );
+        assert_eq!(strip_thread_query("/discuss"), "/discuss");
+        assert_eq!(
+            strip_thread_query("/discuss?channel=tv&thread=m1&foo=bar"),
+            "/discuss?channel=tv&foo=bar"
+        );
+    }
+
+    #[test]
+    fn extract_discuss_thread_id_decodes_and_filters_routes() {
+        assert_eq!(
+            extract_discuss_thread_id("/discuss?channel=tv&thread=m1").as_deref(),
+            Some("m1")
+        );
+        assert_eq!(
+            extract_discuss_thread_id("/discuss?channel=tv&thread=m%2F1").as_deref(),
+            Some("m/1")
+        );
+        assert_eq!(
+            extract_discuss_thread_id("/discuss/?%74hread=m1#top").as_deref(),
+            Some("m1")
+        );
+        assert_eq!(extract_discuss_thread_id("/discuss?channel=tv"), None);
+        assert_eq!(extract_discuss_thread_id("/issues?thread=m1"), None);
     }
 }

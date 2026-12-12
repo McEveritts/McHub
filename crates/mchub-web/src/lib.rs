@@ -310,15 +310,18 @@ fn workspace_state_matches_patch(
     state: &UserWorkspaceState,
     patch: &UpdateWorkspaceStateRequest,
 ) -> bool {
-    patch
-        .last_path
-        .as_deref()
-        .is_none_or(|v| state.last_path == v)
-        && patch
-            .last_activity_summary
-            .as_deref()
-            .is_none_or(|v| state.last_activity_summary == v)
-        && patch.theme.as_deref().is_none_or(|v| state.theme == v)
+    patch.last_path.as_deref().is_none_or(|v| {
+        state.last_path == v
+            || ((v.starts_with("/issues?") || v.starts_with("/issues/?"))
+                && pages::issues::strip_issue_detail_query(v) == state.last_path)
+            || ((v.starts_with("/discuss?") || v.starts_with("/discuss/?"))
+                && pages::discuss::strip_thread_query(v) == state.last_path)
+    }) && patch.last_activity_summary.as_deref().is_none_or(|v| {
+        state.last_activity_summary == v
+            || (v == "Help & Fixes · Viewing report"
+                && state.last_activity_summary == "Help & Fixes"
+                && state.issues_detail_id.is_none())
+    }) && patch.theme.as_deref().is_none_or(|v| state.theme == v)
         && patch
             .text_size
             .as_deref()
@@ -335,10 +338,9 @@ fn workspace_state_matches_patch(
             .discuss_channel
             .as_deref()
             .is_none_or(|v| state.discuss_channel == v)
-        && patch
-            .discuss_thread_id
-            .as_ref()
-            .is_none_or(|v| &state.discuss_thread_id == v)
+        && patch.discuss_thread_id.as_ref().is_none_or(|v| {
+            &state.discuss_thread_id == v || (v.is_some() && state.discuss_thread_id.is_none())
+        })
         && patch
             .issues_status_filter
             .as_deref()
@@ -362,10 +364,9 @@ fn workspace_state_matches_patch(
             .issues_search_query
             .as_deref()
             .is_none_or(|v| state.issues_search_query == v)
-        && patch
-            .issues_detail_id
-            .as_ref()
-            .is_none_or(|v| &state.issues_detail_id == v)
+        && patch.issues_detail_id.as_ref().is_none_or(|v| {
+            &state.issues_detail_id == v || (v.is_some() && state.issues_detail_id.is_none())
+        })
         && patch
             .follow_live_devices
             .is_none_or(|v| state.follow_live_devices == v)
@@ -2083,5 +2084,168 @@ mod tests {
             "TV & App Setup — McHub"
         );
         assert_eq!(page_title_for_route(Some(true), "/unknown"), "Home — McHub");
+    }
+
+    #[test]
+    fn merge_workspace_patch_handles_double_option_clears_and_preservation() {
+        let mut base = UpdateWorkspaceStateRequest {
+            device_id: "dev-1".to_string(),
+            device_label: "Laptop".to_string(),
+            form_factor: DeviceFormFactor::Desktop,
+            issues_detail_id: Some(Some("issue-42".to_string())),
+            discuss_thread_id: Some(Some("thread-99".to_string())),
+            ..Default::default()
+        };
+
+        // `None` (absent in patch) preserves earlier `Some(Some(id))` values.
+        let preserve_patch = UpdateWorkspaceStateRequest {
+            device_id: "dev-1".to_string(),
+            device_label: "Laptop".to_string(),
+            form_factor: DeviceFormFactor::Desktop,
+            theme: Some("light".to_string()),
+            ..Default::default()
+        };
+        merge_workspace_patch(&mut base, preserve_patch);
+        assert_eq!(base.issues_detail_id, Some(Some("issue-42".to_string())));
+        assert_eq!(base.discuss_thread_id, Some(Some("thread-99".to_string())));
+        assert_eq!(base.theme.as_deref(), Some("light"));
+
+        // `Some(None)` explicitly clears an earlier queued `Some(Some(id))`.
+        let clear_patch = UpdateWorkspaceStateRequest {
+            device_id: "dev-1".to_string(),
+            device_label: "Laptop".to_string(),
+            form_factor: DeviceFormFactor::Desktop,
+            issues_detail_id: Some(None),
+            discuss_thread_id: Some(None),
+            ..Default::default()
+        };
+        merge_workspace_patch(&mut base, clear_patch);
+        assert_eq!(base.issues_detail_id, Some(None));
+        assert_eq!(base.discuss_thread_id, Some(None));
+
+        // Subsequent `None` preserves the queued explicit `Some(None)` clear.
+        let follow_up = UpdateWorkspaceStateRequest {
+            device_id: "dev-1".to_string(),
+            device_label: "Laptop".to_string(),
+            form_factor: DeviceFormFactor::Desktop,
+            text_size: Some("large".to_string()),
+            ..Default::default()
+        };
+        merge_workspace_patch(&mut base, follow_up);
+        assert_eq!(base.issues_detail_id, Some(None));
+        assert_eq!(base.discuss_thread_id, Some(None));
+        assert_eq!(base.text_size.as_deref(), Some("large"));
+    }
+
+    #[test]
+    fn pending_sync_queue_acks_server_healed_issue_and_thread_patches_without_dropping_explicit_clears(
+    ) {
+        // 1. Deleted issue healed by server clears pending patch via WS ack.
+        let mut q = PendingSyncQueue::default();
+        let issue_patch = UpdateWorkspaceStateRequest {
+            device_id: "dev-1".to_string(),
+            device_label: "Laptop".to_string(),
+            form_factor: DeviceFormFactor::Desktop,
+            issues_detail_id: Some(Some("deleted-issue".to_string())),
+            last_path: Some("/issues?id=deleted-issue".to_string()),
+            last_activity_summary: Some("Help & Fixes · Viewing report".to_string()),
+            ..Default::default()
+        };
+        q.record_workspace_patch(issue_patch);
+
+        // Must NOT ack if summary changed while issue ID is still present (non-healed mismatch).
+        let unhealed = UserWorkspaceState {
+            issues_detail_id: Some("deleted-issue".to_string()),
+            last_path: "/issues?id=deleted-issue".to_string(),
+            last_activity_summary: "Help & Fixes".to_string(),
+            ..Default::default()
+        };
+        q.ack_workspace_synced(&unhealed, "dev-1", "dev-1");
+        assert_eq!(q.events_to_replay().len(), 1);
+
+        // Server-healed echo clears the pending patch.
+        let healed_issue = UserWorkspaceState {
+            issues_detail_id: None,
+            last_path: "/issues".to_string(),
+            last_activity_summary: "Help & Fixes".to_string(),
+            ..Default::default()
+        };
+        q.ack_workspace_synced(&healed_issue, "dev-1", "dev-1");
+        assert!(q.events_to_replay().is_empty());
+
+        // 2. Deleted chat thread healed by server clears pending patch via HTTP ack.
+        let thread_patch = UpdateWorkspaceStateRequest {
+            device_id: "dev-1".to_string(),
+            device_label: "Laptop".to_string(),
+            form_factor: DeviceFormFactor::Desktop,
+            discuss_channel: Some("tv".to_string()),
+            discuss_thread_id: Some(Some("deleted-thread".to_string())),
+            last_path: Some("/discuss?channel=tv&thread=deleted-thread".to_string()),
+            ..Default::default()
+        };
+        q.record_workspace_patch(thread_patch);
+
+        let healed_thread = UserWorkspaceState {
+            discuss_channel: "tv".to_string(),
+            discuss_thread_id: None,
+            last_path: "/discuss?channel=tv".to_string(),
+            ..Default::default()
+        };
+        q.ack_workspace_http(&healed_thread);
+        assert!(q.events_to_replay().is_empty());
+
+        // 3. Explicit `Some(None)` clears must NOT be acked while server still reports `Some(id)`.
+        let clear_issue_patch = UpdateWorkspaceStateRequest {
+            device_id: "dev-1".to_string(),
+            device_label: "Laptop".to_string(),
+            form_factor: DeviceFormFactor::Desktop,
+            issues_detail_id: Some(None),
+            last_path: Some("/issues".to_string()),
+            ..Default::default()
+        };
+        q.record_workspace_patch(clear_issue_patch);
+
+        let still_open_issue = UserWorkspaceState {
+            issues_detail_id: Some("live-issue".to_string()),
+            last_path: "/issues".to_string(),
+            ..Default::default()
+        };
+        q.ack_workspace_synced(&still_open_issue, "dev-1", "dev-1");
+        q.ack_workspace_http(&still_open_issue);
+        assert_eq!(q.events_to_replay().len(), 1);
+
+        let cleared_issue = UserWorkspaceState {
+            issues_detail_id: None,
+            last_path: "/issues".to_string(),
+            ..Default::default()
+        };
+        q.ack_workspace_synced(&cleared_issue, "dev-1", "dev-1");
+        assert!(q.events_to_replay().is_empty());
+
+        let clear_thread_patch = UpdateWorkspaceStateRequest {
+            device_id: "dev-1".to_string(),
+            device_label: "Laptop".to_string(),
+            form_factor: DeviceFormFactor::Desktop,
+            discuss_thread_id: Some(None),
+            last_path: Some("/discuss?channel=tv".to_string()),
+            ..Default::default()
+        };
+        q.record_workspace_patch(clear_thread_patch);
+
+        let still_open_thread = UserWorkspaceState {
+            discuss_thread_id: Some("live-thread".to_string()),
+            last_path: "/discuss?channel=tv".to_string(),
+            ..Default::default()
+        };
+        q.ack_workspace_http(&still_open_thread);
+        assert_eq!(q.events_to_replay().len(), 1);
+
+        let cleared_thread = UserWorkspaceState {
+            discuss_thread_id: None,
+            last_path: "/discuss?channel=tv".to_string(),
+            ..Default::default()
+        };
+        q.ack_workspace_http(&cleared_thread);
+        assert!(q.events_to_replay().is_empty());
     }
 }

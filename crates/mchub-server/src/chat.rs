@@ -314,6 +314,7 @@ impl ChatHub {
             .map(|d| (d.device_id.clone(), d))
             .collect();
 
+        let mut unpersisted_live: Vec<ConnectedDevice> = Vec::new();
         {
             let guard = self.devices.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(live_map) = guard.get(user_id) {
@@ -328,8 +329,6 @@ impl ChatHub {
                                 if live.form_factor != DeviceFormFactor::Unknown {
                                     existing.form_factor = live.form_factor;
                                 }
-                                existing.active_path = live.active_path.clone();
-                                existing.active_summary = live.active_summary.clone();
                                 if live.last_seen_at > existing.last_seen_at {
                                     existing.last_seen_at = live.last_seen_at.clone();
                                 }
@@ -338,9 +337,24 @@ impl ChatHub {
                         None => {
                             let mut cloned = live.clone();
                             cloned.online = true;
-                            by_id.insert(cloned.device_id.clone(), cloned);
+                            unpersisted_live.push(cloned);
                         }
                     }
+                }
+            }
+        }
+
+        // Heal any live-only devices (e.g., >20-device overflow) outside the mutex lock.
+        for mut cloned in unpersisted_live {
+            db.heal_device_path_and_summary(&mut cloned.active_path, &mut cloned.active_summary)?;
+            match by_id.get_mut(&cloned.device_id) {
+                Some(existing) => {
+                    if cloned.last_seen_at >= existing.last_seen_at {
+                        *existing = cloned;
+                    }
+                }
+                None => {
+                    by_id.insert(cloned.device_id.clone(), cloned);
                 }
             }
         }
@@ -692,7 +706,12 @@ fn sanitize_ws_label(raw: &str) -> String {
 
 fn sanitize_ws_path(raw: &str) -> String {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || !trimmed.starts_with('/') {
+    if trimmed.is_empty()
+        || !trimmed.starts_with('/')
+        || trimmed.starts_with("//")
+        || trimmed.starts_with("/\\")
+        || trimmed.chars().any(char::is_control)
+    {
         "/".to_string()
     } else {
         trimmed.chars().take(MAX_SYNC_PATH_CHARS).collect()

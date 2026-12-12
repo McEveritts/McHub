@@ -15,12 +15,13 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::api::{
-    api_delete, api_get, api_patch, api_post, api_post_binary, api_post_empty,
+    api_delete, api_get, api_patch, api_post, api_post_binary, api_post_empty, current_search,
     encode_uri_component, event_within, fmt_date_time, fmt_relative_time, focus_by_id,
-    humanize_transcode_reason, query_param,
+    humanize_transcode_reason, query_param, replace_url,
 };
 use crate::components::{Avatar, Callout, Chip, EmptyState, KpiTile};
 use crate::icons::{Icon, IconName};
+use crate::Route;
 
 const ACTIVE_TYPING_GUARD_MS: f64 = 2_500.0;
 const NEW_ISSUE_DRAFT_SCOPE: &str = "issue:new";
@@ -88,6 +89,95 @@ const COMMENT_SUBMIT_ID: &str = "issue-comment-submit";
 const TRIAGE_BOX_ID: &str = "issue-triage-box";
 const TRIAGE_SAVE_ID: &str = "issue-triage-save";
 const QUICK_TRIAGE_SAVE_ID: &str = "issue-quick-triage-save";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DetailOpenSource {
+    User,
+    DeepLink,
+    WorkspaceSync,
+}
+
+pub(crate) fn should_clear_stale_detail(status: u16, still_open: bool) -> bool {
+    status == 404 && still_open
+}
+
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+                continue;
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+pub(crate) fn path_matches_issue_detail(path_and_query: &str, target_id: &str) -> bool {
+    let target = target_id.trim();
+    if target.is_empty() {
+        return false;
+    }
+    let before_hash = path_and_query
+        .split_once('#')
+        .map_or(path_and_query, |(b, _)| b);
+    let Some((path, query)) = before_hash.split_once('?') else {
+        return false;
+    };
+    if path.trim_end_matches('/') != "/issues" {
+        return false;
+    }
+    query.split('&').any(|pair| {
+        let Some((k, v)) = pair.split_once('=') else {
+            return false;
+        };
+        let key = percent_decode(k);
+        (key == "id" || key == "issue") && percent_decode(v).trim() == target
+    })
+}
+
+pub(crate) fn strip_issue_detail_query(path_and_query: &str) -> String {
+    let (before_hash, hash) = match path_and_query.split_once('#') {
+        Some((b, h)) => (b, Some(h)),
+        None => (path_and_query, None),
+    };
+    let Some((path, query)) = before_hash.split_once('?') else {
+        return path_and_query.to_string();
+    };
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|pair| {
+            if pair.is_empty() {
+                return false;
+            }
+            let key = percent_decode(pair.split_once('=').map_or(*pair, |(k, _)| k));
+            key != "id" && key != "issue"
+        })
+        .collect();
+    let mut out = if kept.is_empty() {
+        path.to_string()
+    } else {
+        format!("{path}?{}", kept.join("&"))
+    };
+    if let Some(h) = hash {
+        out.push('#');
+        out.push_str(h);
+    }
+    out
+}
 
 /// What the issue list panel shows. Memoised so vote / comment updates keep the
 /// keyed `<For>` alive instead of rebuilding every row.
@@ -500,7 +590,66 @@ pub fn IssuesPage() -> impl IntoView {
         }
     };
 
-    let load_detail = move |id: String| {
+    let clear_detail_url_param = move || {
+        if ctx.route.try_get_untracked() != Some(Route::Issues) {
+            return;
+        }
+        if query_param("id").is_some() || query_param("issue").is_some() {
+            let cur = format!("/issues{}", current_search());
+            let cleaned = strip_issue_detail_query(&cur);
+            replace_url(&cleaned);
+            if ctx.path.try_get_untracked().as_deref() != Some(cleaned.as_str()) {
+                let _ = ctx.path.try_set(cleaned);
+            }
+        }
+    };
+
+    let push_issues_workspace_sync = move || {
+        let Some(cur_detail) = detail_id.try_get_untracked() else {
+            return;
+        };
+        let status = filter_status.try_get_untracked().unwrap_or_default();
+        let media = filter_media_kind.try_get_untracked().unwrap_or_default();
+        let platform = filter_platform.try_get_untracked().unwrap_or_default();
+        let sort = filter_sort.try_get_untracked().unwrap_or_default();
+        let mine = filter_mine.try_get_untracked().unwrap_or(false);
+        let search = filter_q_input.try_get_untracked().unwrap_or_default();
+        let last_path = match cur_detail.as_deref() {
+            Some(id) => format!("/issues?id={}", encode_uri_component(id)),
+            None => "/issues".to_string(),
+        };
+        let last_activity_summary = if cur_detail.is_some() {
+            "Help & Fixes · Viewing report".to_string()
+        } else {
+            "Help & Fixes".to_string()
+        };
+
+        ctx.workspace_state.try_update(|ws| {
+            ws.issues_status_filter = status.clone();
+            ws.issues_media_filter = media.clone();
+            ws.issues_platform_filter = platform.clone();
+            ws.issues_sort = sort.clone();
+            ws.issues_mine_only = mine;
+            ws.issues_search_query = search.clone();
+            ws.issues_detail_id = cur_detail.clone();
+            ws.last_path = last_path.clone();
+            ws.last_activity_summary = last_activity_summary.clone();
+        });
+
+        let mut patch = ctx.new_workspace_patch();
+        patch.issues_status_filter = Some(status);
+        patch.issues_media_filter = Some(media);
+        patch.issues_platform_filter = Some(platform);
+        patch.issues_sort = Some(sort);
+        patch.issues_mine_only = Some(mine);
+        patch.issues_search_query = Some(search);
+        patch.issues_detail_id = Some(cur_detail);
+        patch.last_path = Some(last_path);
+        patch.last_activity_summary = Some(last_activity_summary);
+        ctx.push_workspace_patch(patch);
+    };
+
+    let load_detail = move |id: String, source: DetailOpenSource| {
         let Some(prev_seq) = detail_seq.try_get_untracked() else {
             return;
         };
@@ -509,7 +658,8 @@ pub fn IssuesPage() -> impl IntoView {
         detail_loading.set(true);
         detail_error.set(None);
         spawn_local(async move {
-            let res = api_get::<IssueDetailResponse>(&format!("/api/hub/issues/{id}")).await;
+            let url = format!("/api/hub/issues/{}", encode_uri_component(&id));
+            let res = api_get::<IssueDetailResponse>(&url).await;
             if detail_seq.try_get_untracked() != Some(seq)
                 || detail_id.try_get_untracked().flatten().as_deref() != Some(id.as_str())
             {
@@ -531,40 +681,36 @@ pub fn IssuesPage() -> impl IntoView {
                     }
                 }
                 Err(err) => {
-                    let has_same = detail_data
-                        .try_with_untracked(|d| d.as_ref().is_some_and(|d| d.issue.id == id))
-                        .unwrap_or(false);
-                    if has_same {
-                        ctx.show_toast("bad", err.message);
+                    if should_clear_stale_detail(err.status, true) {
+                        confirm_delete.try_set(false);
+                        confirm_remove_screenshot.try_set(false);
+                        comment_draft_notice.try_set(None);
+                        detail_error.try_set(None);
+                        detail_id.try_set(None);
+                        detail_data.try_set(None);
+                        clear_detail_url_param();
+                        push_issues_workspace_sync();
+                        restore_focus();
+                        if source != DetailOpenSource::WorkspaceSync {
+                            ctx.show_toast(
+                                "warn",
+                                "That report was deleted or is no longer available.",
+                            );
+                        }
                     } else {
-                        detail_error.try_set(Some(err.message));
+                        let has_same = detail_data
+                            .try_with_untracked(|d| d.as_ref().is_some_and(|d| d.issue.id == id))
+                            .unwrap_or(false);
+                        if has_same {
+                            ctx.show_toast("bad", err.message);
+                        } else {
+                            detail_error.try_set(Some(err.message));
+                        }
                     }
                 }
             }
             detail_loading.try_set(false);
         });
-    };
-
-    let push_issues_workspace_sync = move || {
-        let cur_detail = detail_id.get_untracked();
-        let mut patch = ctx.new_workspace_patch();
-        patch.issues_status_filter = Some(filter_status.get_untracked());
-        patch.issues_media_filter = Some(filter_media_kind.get_untracked());
-        patch.issues_platform_filter = Some(filter_platform.get_untracked());
-        patch.issues_sort = Some(filter_sort.get_untracked());
-        patch.issues_mine_only = Some(filter_mine.get_untracked());
-        patch.issues_search_query = Some(filter_q_input.get_untracked());
-        patch.issues_detail_id = Some(cur_detail.clone());
-        patch.last_path = Some(match cur_detail.as_deref() {
-            Some(id) => format!("/issues?id={id}"),
-            None => "/issues".to_string(),
-        });
-        patch.last_activity_summary = Some(if cur_detail.is_some() {
-            "Help & Fixes · Viewing report".to_string()
-        } else {
-            "Help & Fixes".to_string()
-        });
-        ctx.push_workspace_patch(patch);
     };
 
     let apply_wizard_draft = move |draft: &IssueWizardDraft| {
@@ -685,7 +831,7 @@ pub fn IssuesPage() -> impl IntoView {
         });
     };
 
-    let open_detail_inner = move |id: String, sync_ws: bool| {
+    let open_detail_inner = move |id: String, sync_ws: bool, source: DetailOpenSource| {
         capture_trigger();
         let same_issue =
             detail_data.with_untracked(|d| d.as_ref().is_some_and(|d| d.issue.id == id));
@@ -703,10 +849,10 @@ pub fn IssuesPage() -> impl IntoView {
         if sync_ws {
             push_issues_workspace_sync();
         }
-        load_detail(id);
+        load_detail(id, source);
     };
 
-    let open_detail = move |id: String| open_detail_inner(id, true);
+    let open_detail = move |id: String| open_detail_inner(id, true, DetailOpenSource::User);
 
     let detail_busy = move || {
         triage_saving.get_untracked()
@@ -723,7 +869,9 @@ pub fn IssuesPage() -> impl IntoView {
         confirm_delete.set(false);
         confirm_remove_screenshot.set(false);
         comment_draft_notice.set(None);
+        detail_error.set(None);
         detail_id.set(None);
+        clear_detail_url_param();
         if sync_ws {
             push_issues_workspace_sync();
         }
@@ -778,7 +926,9 @@ pub fn IssuesPage() -> impl IntoView {
     let open_report_drawer = move || {
         capture_trigger();
         if detail_id.get_untracked().is_some() {
+            detail_error.set(None);
             detail_id.set(None);
+            clear_detail_url_param();
             push_issues_workspace_sync();
         }
         form_error.set(None);
@@ -862,7 +1012,7 @@ pub fn IssuesPage() -> impl IntoView {
             .clone()
             .filter(|s| !s.trim().is_empty())
         {
-            open_detail_inner(ws_detail_id, false);
+            open_detail_inner(ws_detail_id, false, DetailOpenSource::WorkspaceSync);
         }
     }
 
@@ -928,12 +1078,20 @@ pub fn IssuesPage() -> impl IntoView {
     };
 
     // Deep-link support (`/issues?id=<issue_id>` & `/issues?platform=<slug>`).
-    Effect::new(move |_| {
-        let _ = ctx.path.get();
-        if let Some(pf) = query_param("platform").and_then(|p| Platform::parse(&p)) {
-            let slug = pf.as_str().to_string();
-            if filter_platform.get_untracked() != slug {
-                filter_platform.set(slug);
+    Effect::new(move |prev_path: Option<String>| {
+        let cur_path = ctx.path.get();
+        if ctx.route.get() != Route::Issues {
+            return cur_path;
+        }
+        let stripped_detail_only = prev_path
+            .as_deref()
+            .is_some_and(|prev| prev != cur_path && strip_issue_detail_query(prev) == cur_path);
+        if !stripped_detail_only {
+            if let Some(pf) = query_param("platform").and_then(|p| Platform::parse(&p)) {
+                let slug = pf.as_str().to_string();
+                if filter_platform.get_untracked() != slug {
+                    filter_platform.set(slug);
+                }
             }
         }
         if let Some(id) = query_param("id")
@@ -942,9 +1100,10 @@ pub fn IssuesPage() -> impl IntoView {
             .filter(|s| !s.is_empty())
         {
             if detail_id.get_untracked().as_deref() != Some(id.as_str()) {
-                open_detail_inner(id, false);
+                open_detail_inner(id, false, DetailOpenSource::DeepLink);
             }
         }
+        cur_path
     });
 
     // Near-instant WebSocket updates for issues, votes, comments, merges, filters, and drafts.
@@ -1126,12 +1285,32 @@ pub fn IssuesPage() -> impl IntoView {
                     .try_set((next_counts.open + next_counts.investigating).max(0));
                 counts.try_set(next_counts);
                 issues.try_update(|list| list.retain(|i| i.id != id));
+                ctx.workspace_state.try_update(|ws| {
+                    if ws.issues_detail_id.as_deref() == Some(id.as_str()) {
+                        ws.issues_detail_id = None;
+                    }
+                    if path_matches_issue_detail(&ws.last_path, &id) {
+                        ws.last_path = strip_issue_detail_query(&ws.last_path);
+                        if ws.last_activity_summary == "Help & Fixes · Viewing report" {
+                            ws.last_activity_summary = "Help & Fixes".to_string();
+                        }
+                    }
+                });
                 if detail_id.get_untracked().as_deref() == Some(id.as_str()) {
                     confirm_delete.try_set(false);
                     confirm_remove_screenshot.try_set(false);
                     comment_draft_notice.try_set(None);
+                    detail_error.try_set(None);
                     detail_id.try_set(None);
                     detail_data.try_set(None);
+                    clear_detail_url_param();
+                    restore_focus();
+                } else {
+                    detail_data.try_update(|opt| {
+                        if opt.as_ref().is_some_and(|d| d.issue.id == id) {
+                            *opt = None;
+                        }
+                    });
                 }
             }
             WsServerEvent::IssueVoted {
@@ -1332,9 +1511,10 @@ pub fn IssuesPage() -> impl IntoView {
                     filter_q_input.set(state.issues_search_query.clone());
                     filter_q_debounced.set(state.issues_search_query);
                 }
-                if detail_id.get_untracked() != state.issues_detail_id {
-                    match state.issues_detail_id {
-                        Some(id) => open_detail_inner(id, false),
+                let next_detail_id = state.issues_detail_id.filter(|s| !s.trim().is_empty());
+                if detail_id.get_untracked() != next_detail_id {
+                    match next_detail_id {
+                        Some(id) => open_detail_inner(id, false, DetailOpenSource::WorkspaceSync),
                         None => close_detail_inner(false),
                     }
                 }
@@ -1464,7 +1644,7 @@ pub fn IssuesPage() -> impl IntoView {
         last_resync_epoch.set(epoch);
         fetch_issues(false);
         if let Some(id) = detail_id.get_untracked() {
-            load_detail(id);
+            load_detail(id, DetailOpenSource::User);
         }
     });
 
@@ -1879,7 +2059,7 @@ pub fn IssuesPage() -> impl IntoView {
                     pending_detail_focus.try_set(Some(focus_target));
                     fetch_issues(false);
                     // Refresh in place: keeps any unsent comment draft.
-                    load_detail(issue_id);
+                    load_detail(issue_id, DetailOpenSource::User);
                     ctx.show_toast("ok", "Issue updated.");
                 }
                 Err(err) => {
@@ -1919,7 +2099,7 @@ pub fn IssuesPage() -> impl IntoView {
                 Ok(_) => {
                     confirm_remove_screenshot.try_set(false);
                     fetch_issues(false);
-                    load_detail(issue_id);
+                    load_detail(issue_id, DetailOpenSource::User);
                     ctx.show_toast("ok", "Photo removed.");
                 }
                 Err(err) => ctx.show_toast("bad", err.message),
@@ -2009,7 +2189,7 @@ pub fn IssuesPage() -> impl IntoView {
             match res {
                 Ok(_) => {
                     fetch_issues(false);
-                    load_detail(issue_id);
+                    load_detail(issue_id, DetailOpenSource::User);
                     ctx.show_toast("ok", "Marked issue as resolved.");
                 }
                 Err(err) => ctx.show_toast("bad", err.message),
@@ -2032,8 +2212,13 @@ pub fn IssuesPage() -> impl IntoView {
                 Ok(_) => {
                     if detail_id.get_untracked().as_deref() == Some(issue_id.as_str()) {
                         confirm_delete.set(false);
+                        confirm_remove_screenshot.set(false);
+                        comment_draft_notice.set(None);
+                        detail_error.set(None);
                         detail_id.set(None);
                         detail_data.set(None);
+                        clear_detail_url_param();
+                        push_issues_workspace_sync();
                         restore_focus();
                     }
                     fetch_issues(false);
@@ -2059,7 +2244,10 @@ pub fn IssuesPage() -> impl IntoView {
         comment_submitting.set(true);
         let req = CreateIssueCommentRequest { body };
         spawn_local(async move {
-            let url = format!("/api/hub/issues/{issue_id}/comments");
+            let url = format!(
+                "/api/hub/issues/{}/comments",
+                encode_uri_component(&issue_id)
+            );
             let res = api_post::<CreateIssueCommentRequest, IssueComment>(&url, &req).await;
             if comment_submitting.try_set(false).is_some() {
                 return;
@@ -4390,5 +4578,81 @@ pub fn IssuesPage() -> impl IntoView {
                 }}
             </Show>
         </section>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{path_matches_issue_detail, should_clear_stale_detail, strip_issue_detail_query};
+
+    #[test]
+    fn should_clear_stale_detail_only_on_404_when_open() {
+        assert!(should_clear_stale_detail(404, true));
+        assert!(!should_clear_stale_detail(404, false));
+
+        for status in [0, 200, 400, 401, 403, 500, 502, 503] {
+            assert!(
+                !should_clear_stale_detail(status, true),
+                "status {status} must not clear detail drawer"
+            );
+        }
+    }
+
+    #[test]
+    fn path_matches_issue_detail_checks_issues_route_and_id_or_issue_param() {
+        assert!(path_matches_issue_detail("/issues?id=abc", "abc"));
+        assert!(path_matches_issue_detail("/issues/?issue=abc", "abc"));
+        assert!(path_matches_issue_detail(
+            "/issues?platform=apple_tv&id=abc#top",
+            "abc"
+        ));
+        assert!(path_matches_issue_detail("/issues?id=a%2Fb", "a/b"));
+        assert!(path_matches_issue_detail("/issues?id=a%2fb", "a/b"));
+        assert!(path_matches_issue_detail("/issues?%69d=iss%2d1", "iss-1"));
+        assert!(path_matches_issue_detail(
+            "/issues?platform=roku&%69ssue=iss%2D1",
+            "iss-1"
+        ));
+        assert!(!path_matches_issue_detail("/issues?id=other", "abc"));
+        assert!(!path_matches_issue_detail("/issues?platform=web", "abc"));
+        assert!(!path_matches_issue_detail("/discuss?id=abc", "abc"));
+        assert!(!path_matches_issue_detail("/issues", "abc"));
+    }
+
+    #[test]
+    fn strip_issue_detail_query_removes_id_and_issue_params_and_preserves_others() {
+        assert_eq!(strip_issue_detail_query("/issues?id=abc"), "/issues");
+        assert_eq!(strip_issue_detail_query("/issues?issue=abc"), "/issues");
+        assert_eq!(
+            strip_issue_detail_query("/issues?platform=apple_tv&id=abc"),
+            "/issues?platform=apple_tv"
+        );
+        assert_eq!(
+            strip_issue_detail_query("/issues?id=abc&platform=roku"),
+            "/issues?platform=roku"
+        );
+        assert_eq!(
+            strip_issue_detail_query("/issues?platform=web"),
+            "/issues?platform=web"
+        );
+        assert_eq!(strip_issue_detail_query("/issues"), "/issues");
+        assert_eq!(
+            strip_issue_detail_query("/issues?id=abc&issue=def"),
+            "/issues"
+        );
+        assert_eq!(
+            strip_issue_detail_query("/issues?platform=apple_tv&id=abc&sort=votes"),
+            "/issues?platform=apple_tv&sort=votes"
+        );
+        assert_eq!(
+            strip_issue_detail_query("/issues?issue=abc&platform=ios&new=1"),
+            "/issues?platform=ios&new=1"
+        );
+        assert_eq!(strip_issue_detail_query("/issues?"), "/issues");
+        assert_eq!(strip_issue_detail_query("/issues?%69d=abc"), "/issues");
+        assert_eq!(
+            strip_issue_detail_query("/issues?platform=roku&%69ssue=abc"),
+            "/issues?platform=roku"
+        );
     }
 }
