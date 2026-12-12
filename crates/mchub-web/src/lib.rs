@@ -604,8 +604,8 @@ pub struct AppContext {
     /// True when the active `/watch` history entry was reached from an in-app non-watch,
     /// non-login route so the player's Back button can safely call `history.back()`.
     pub can_history_back_from_watch: RwSignal<bool>,
-    /// Where the player starts when "Back to watching" returns to its own history entry, whose
-    /// URL doesn't carry the position: the item id and whole seconds (`None` resumes).
+    /// Set while "Back to watching" steps back to the player's own history entry, whose URL
+    /// doesn't carry the position: the item id and whole seconds (`None` resumes).
     watch_return_start: StoredValue<Option<(String, Option<u64>)>>,
     suppress_route_sync: RwSignal<bool>,
     toast_seq: RwSignal<u64>,
@@ -701,7 +701,11 @@ impl AppContext {
         let from_player =
             current_history_state_string().is_some_and(|s| s == report_from_watch_state(item_id));
         if from_player {
-            if let Some(history) = web_sys::window().and_then(|w| w.history().ok()) {
+            // A tab restored with only this entry has no player entry behind it.
+            if let Some(history) = web_sys::window()
+                .and_then(|w| w.history().ok())
+                .filter(|h| h.length().is_ok_and(|len| len > 1))
+            {
                 self.watch_return_start
                     .set_value(Some((item_id.to_string(), position_secs)));
                 if history.back().is_ok() {
@@ -713,38 +717,26 @@ impl AppContext {
         self.replace_path(&watch_return_path(item_id, position_secs));
     }
 
-    /// The path a Back / Forward traversal shows. A pending "Back to watching" start settles
-    /// here: the player takes it when the entry it landed on is the reported item's player. If
-    /// that entry now shows another item (the player switched items in place while the report
-    /// was ahead in history), the reported item opens there instead, at its position. Any other
-    /// landing drops it.
+    /// The path a Back / Forward traversal shows. A pending "Back to watching" settles here: when
+    /// it lands on a player entry, that entry is rewritten to open the reported item at its
+    /// position (it still carries how it was first opened, say `?t=30` from a chat timestamp, or
+    /// shows another item the player switched to in place while the report was ahead). The
+    /// player, a reload, and the synced route then all see that one path. Any other landing
+    /// drops it.
     fn resolve_watch_return(&self, landed_path: String) -> String {
-        let Some((item_id, position_secs)) = self.watch_return_start.get_value() else {
-            return landed_path;
-        };
-        match crate::pages::watch::watch_item_id(&landed_path) {
-            Some(landed) if landed == item_id => landed_path,
-            Some(_) => {
-                self.watch_return_start.set_value(None);
-                let path = watch_return_path(&item_id, position_secs);
-                replace_url_with_watch_back(&path, read_watch_back_from_history());
-                path
-            }
-            None => {
-                self.watch_return_start.set_value(None);
-                landed_path
-            }
-        }
-    }
-
-    /// The start "Back to watching" left for the player opening `item_id`: `Some(secs)` when it
-    /// returned to the player's own entry for this item. Clears it either way.
-    pub fn take_watch_return_start(&self, item_id: &str) -> Option<Option<u64>> {
-        let (id, position_secs) = self
+        let Some((item_id, position_secs)) = self
             .watch_return_start
             .try_update_value(|slot| slot.take())
-            .flatten()?;
-        (id == item_id).then_some(position_secs)
+            .flatten()
+        else {
+            return landed_path;
+        };
+        if crate::pages::watch::watch_item_id(&landed_path).is_none() {
+            return landed_path;
+        }
+        let path = watch_return_path(&item_id, position_secs);
+        replace_url_with_watch_back(&path, read_watch_back_from_history());
+        path
     }
 
     pub(crate) fn navigate_without_sync(&self, path: &str) {

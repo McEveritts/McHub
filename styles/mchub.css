@@ -10074,6 +10074,12 @@ html[data-theme="light"] .mh-player {
   box-shadow: var(--af-v2-shadow-popover);
 }
 
+/* While its seek tooltip is up the dock comes forward, so the tooltip paints over the subtitles,
+   Playback info, and corner stack it can reach into. */
+.mh-player-bottom:has(.mh-player-seek-tip) {
+  z-index: 24;
+}
+
 .mh-player-timeline {
   display: flex;
   flex-direction: column;
@@ -12429,10 +12435,6 @@ html[data-theme="light"] .mh-player {
     z-index: 21;
   }
 
-  .mh-player[data-panel="chat"] .mh-player-bottom:has(.mh-player-seek-tip) {
-    z-index: 22;
-  }
-
   .mh-player[data-panel="chat"] .mh-player-corner-stack[data-osd-visible="true"] {
     bottom: calc(100dvh - 64px - env(safe-area-inset-top, 0px) - var(--mhp-portrait-video-h) + 104px);
   }
@@ -12539,10 +12541,6 @@ html[data-theme="light"] .mh-player {
     margin-inline: auto;
     border-left: 1px solid var(--af-v2-border-default);
     border-right: 1px solid var(--af-v2-border-default);
-  }
-
-  .mh-player[data-panel="chat"] .mh-player-bottom .mh-player-time-btn {
-    display: inline-flex;
   }
 }
 
@@ -12832,8 +12830,9 @@ html[data-theme="light"] .mh-player {
   }
 }
 
-/* Chat on a phone (portrait or short landscape) leaves no room for the dock's time button, so
-   the elapsed time and the chosen readout flank the seek bar in its own row, adding no height. */
+/* With Chat open in portrait (phone or tablet) or on a short landscape, the elapsed time and the
+   chosen readout flank the seek bar in its own row instead of the dock's time button, adding no
+   height to the dock beside the video. */
 @media (max-width: 959px) and (orientation: portrait), (max-height: 520px) {
   .mh-player[data-panel="chat"] .mh-player-timeline {
     flex-direction: row;

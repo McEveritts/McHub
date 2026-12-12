@@ -1174,9 +1174,9 @@ Files: `crates/mchub-web/src/player/ui/{mod.rs, controls.rs, seek_bar.rs, menus.
     when Chat is open beside the video, lower-priority dock controls hide so every `>= 44 px`
     target fits. In portrait Chat, the centre transport row
     likewise hides and play/pause moves into the two-row dock so the 16:9 video stays unobstructed.
-    With Chat open on a phone (portrait or short landscape), the elapsed time and the chosen
-    readout (total, remaining, or "Ends at"; tap to cycle) sit either side of the seek bar in its
-    own row, and the speed shows in Settings.
+    With Chat open in portrait (phone or tablet) or on a short landscape, the elapsed time and the
+    chosen readout (total, remaining, or "Ends at"; tap to cycle) sit either side of the seek bar
+    in its own row, and the speed shows in Settings.
   - Home poster play badges are always visible on touch devices.
 - **Mouse:** clicking the empty stage toggles play/pause after 190 ms, so a double click toggles
   fullscreen instead. Hover styles apply only on hover-capable devices.
@@ -1189,7 +1189,9 @@ Files: `crates/mchub-web/src/player/ui/{mod.rs, controls.rs, seek_bar.rs, menus.
   - An `aria-live="polite"` region announces track, speed, quality, fullscreen, and PiP changes.
   - Focus is trapped in menus and modal sheets, but not in docked panels. Closing with the
     keyboard returns focus to the trigger; closing with the pointer focuses the stage. Cards
-    focus their primary action.
+    focus their primary action. When a focused control goes away (its card closes, Playback info
+    closes, or loading or buffering hides the centre transport), focus moves to the player so the
+    keyboard shortcuts keep working and the OSD can auto-hide again.
   - Touch targets are at least 44 px under `(pointer: coarse)`.
   - `prefers-reduced-motion` turns off transitions.
 - **AetherFlow contract** (`crates/mchub-web/tests/design_contract.rs`):
@@ -1292,7 +1294,7 @@ The server-side snapshot work is in `crates/mchub-server/src/issues.rs` and
      - offers a "Back to watching" link (and a toast action after submitting) that returns to
        the item at the reported position (resuming when the position isn't known). The player
        tags the report's history entry, so from that entry the link goes back to the player's
-       own entry and starts there, then rewrites that entry to `/watch/{id}?t=<position>` so a
+       own entry, rewrites it to `/watch/{id}?t=<position>` as it lands, and starts there, so a
        reload (and the synced workspace route, which Back/Forward now update like any
        navigation) lands there too. The history gains no duplicate player entry, and the
        player's Back still leads where it did before the report. If the player had switched to

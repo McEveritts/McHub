@@ -121,7 +121,7 @@ pub fn PlayerSurface(controller: PlayerController) -> impl IntoView {
     Effect::new(move |prev: Option<bool>| {
         let open = ui.stats_open.get();
         if prev == Some(true) && !open {
-            ui.rescue_focus_soon();
+            ui.rescue_focus_soon(controller);
         }
         open
     });
@@ -189,9 +189,14 @@ pub fn PlayerSurface(controller: PlayerController) -> impl IntoView {
                 PlayerStatus::AwaitingStart | PlayerStatus::Ended | PlayerStatus::Error
             )
         };
-        // Resume, Watch again, and Try again remove their own focused button with the card.
-        if prev_status.is_some_and(is_card) && !is_card(status) {
-            ui.rescue_focus_soon();
+        let has_transport =
+            |s: PlayerStatus| matches!(s, PlayerStatus::Playing | PlayerStatus::Paused);
+        // Resume, Watch again, and Try again remove their own focused button with the card, and
+        // loading or buffering hides the centre transport (which may hold keyboard focus).
+        if (prev_status.is_some_and(is_card) && !is_card(status))
+            || (prev_status.is_some_and(has_transport) && !has_transport(status))
+        {
+            ui.rescue_focus_soon(controller);
         }
         match status {
             PlayerStatus::Playing => {

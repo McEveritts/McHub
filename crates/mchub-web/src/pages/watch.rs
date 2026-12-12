@@ -62,27 +62,14 @@ pub fn WatchPage() -> impl IntoView {
         if controller.requested_item_id.get_untracked().as_deref() == Some(id.as_str()) {
             return;
         }
-        // "Back to watching" from a report returns to this entry with the position kept aside.
-        let returned = ctx.take_watch_return_start(&id);
-        let start = match returned {
-            Some(Some(secs)) if secs >= 1 => Some(StartAt::Seconds(secs as f64)),
-            Some(_) => Some(StartAt::Resume),
-            None => ctx.path.with_untracked(|path| watch_start_at(path)),
-        };
         controller.open(
             &id,
             OpenOptions {
-                start,
+                start: ctx.path.with_untracked(|path| watch_start_at(path)),
                 user_initiated: !ctx.nav_is_remote.get_untracked(),
                 ..OpenOptions::default()
             },
         );
-        // The entry still carries how it was first opened (say `?t=30` from a chat timestamp).
-        // Point it, and the synced workspace route, at the reported position so a reload or a
-        // following device lands there too. The item id is unchanged, so the player stays open.
-        if let Some(position_secs) = returned {
-            ctx.replace_path(&crate::watch_return_path(&id, position_secs));
-        }
     });
 
     on_cleanup(move || controller.close());

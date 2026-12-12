@@ -138,6 +138,10 @@ pub struct UiState {
     osd_timer: StoredValue<Option<Timeout>, LocalStorage>,
     feedback_timer: StoredValue<Option<Timeout>, LocalStorage>,
     focus_timer: StoredValue<Option<Timeout>, LocalStorage>,
+    /// Kept apart from `focus_timer` so a rescue never cancels a keyboard close's focus return.
+    rescue_timer: StoredValue<Option<Timeout>, LocalStorage>,
+    /// True from a keyboard close until focus lands on its trigger or falls back.
+    focus_return_pending: StoredValue<bool>,
     kbd_preview_timer: StoredValue<Option<Timeout>, LocalStorage>,
     menu_trigger_id: StoredValue<Option<String>>,
     panel_trigger_id: StoredValue<Option<String>>,
@@ -173,6 +177,8 @@ impl UiState {
             osd_timer: StoredValue::new_local(None),
             feedback_timer: StoredValue::new_local(None),
             focus_timer: StoredValue::new_local(None),
+            rescue_timer: StoredValue::new_local(None),
+            focus_return_pending: StoredValue::new(false),
             kbd_preview_timer: StoredValue::new_local(None),
             menu_trigger_id: StoredValue::new(None),
             panel_trigger_id: StoredValue::new(None),
@@ -187,6 +193,8 @@ impl UiState {
         let _ = self.osd_timer.try_update_value(|slot| slot.take());
         let _ = self.feedback_timer.try_update_value(|slot| slot.take());
         let _ = self.focus_timer.try_update_value(|slot| slot.take());
+        let _ = self.rescue_timer.try_update_value(|slot| slot.take());
+        let _ = self.focus_return_pending.try_set_value(false);
         let _ = self.kbd_preview_timer.try_update_value(|slot| slot.take());
     }
 
@@ -497,12 +505,14 @@ impl UiState {
     ) {
         let trigger = trigger_slot.try_update_value(|slot| slot.take()).flatten();
         if from_keyboard {
+            let _ = self.focus_return_pending.try_set_value(true);
             let ui = *self;
             let timer = Timeout::new(0, move || {
                 if let Some(id) = trigger {
                     ui.return_focus_to_trigger(id, TRIGGER_FOCUS_RETRIES);
                     return;
                 }
+                let _ = ui.focus_return_pending.try_set_value(false);
                 if let Some(el) = return_el.filter(|el| el.is_connected()) {
                     let _ = el.focus();
                 }
@@ -514,6 +524,7 @@ impl UiState {
             let _ = self.focus_timer.try_set_value(Some(timer));
         } else {
             let _ = self.focus_timer.try_update_value(|slot| slot.take());
+            let _ = self.focus_return_pending.try_set_value(false);
             let _ = self.focus_in_osd.try_set(false);
             self.focus_stage();
         }
@@ -531,6 +542,7 @@ impl UiState {
     fn return_focus_to_trigger(self, id: String, attempts_left: u8) {
         crate::api::focus_by_id(&id);
         if !focus_is_lost() {
+            let _ = self.focus_return_pending.try_set_value(false);
             return;
         }
         let trigger_exists = web_sys::window()
@@ -538,13 +550,16 @@ impl UiState {
             .and_then(|d| d.get_element_by_id(&id))
             .is_some();
         if attempts_left == 0 || !trigger_exists || self.card_is_up() {
+            let _ = self.focus_return_pending.try_set_value(false);
             self.focus_card_or_stage();
             return;
         }
         let timer = Timeout::new(TRIGGER_FOCUS_RETRY_MS, move || {
-            // A Tab or click moved focus meanwhile: leave it there.
             if focus_is_lost() {
                 self.return_focus_to_trigger(id, attempts_left - 1);
+            } else {
+                // A Tab or click moved focus meanwhile: leave it there.
+                let _ = self.focus_return_pending.try_set_value(false);
             }
         });
         let _ = self.focus_timer.try_set_value(Some(timer));
@@ -717,24 +732,33 @@ impl UiState {
         }
     }
 
-    /// Once the DOM has settled, move focus off `<body>` if it was stranded there (for example
-    /// when a card's focused button went away with the card).
-    pub fn rescue_focus_soon(&self) {
+    /// Once the DOM has settled, move focus off `<body>` or a hidden button if it was stranded
+    /// there (a card's focused button went away with the card, or a focused control hid), and
+    /// re-arm the OSD auto-hide that focus in the chrome was pinning. A keyboard close that is
+    /// still returning focus to its trigger is left to finish (it falls back on its own).
+    pub fn rescue_focus_soon(&self, controller: PlayerController) {
         let ui = *self;
         let timer = Timeout::new(0, move || {
-            if focus_is_lost() {
+            if ui.focus_return_pending.try_get_value().unwrap_or(false) {
+                return;
+            }
+            if focus_is_stranded() {
                 ui.focus_card_or_stage();
+                ui.bump_osd(controller);
             }
         });
-        let _ = self.focus_timer.try_set_value(Some(timer));
+        let _ = self.rescue_timer.try_set_value(Some(timer));
     }
 
     /// Focus the primary action of the resume, autoplay, end, or error card if one is up,
-    /// otherwise the player root (so Space and the arrow keys keep working).
+    /// otherwise the player root (so Space and the arrow keys keep working). Focus leaves the
+    /// chrome either way, so it no longer pins the OSD (a removed or hidden button sends no
+    /// focusout to clear that).
     pub fn focus_card_or_stage(&self) {
         let Some(root) = self.root_ref.try_get_untracked().flatten() else {
             return;
         };
+        let _ = self.focus_in_osd.try_set(false);
         let primary = root
             .query_selector(CARD_PRIMARY_SELECTOR)
             .ok()
@@ -767,6 +791,30 @@ fn element_is_within(id: &str, container: &str) -> bool {
         .and_then(|d| d.get_element_by_id(id))
         .and_then(|el| el.closest(container).ok().flatten())
         .is_some()
+}
+
+/// Whether keyboard focus has fallen back to `<body>`, or sits on an element that is now hidden
+/// (`display: none` or `visibility: hidden`) before the browser has moved it off.
+fn focus_is_stranded() -> bool {
+    if focus_is_lost() {
+        return true;
+    }
+    let Some(window) = web_sys::window() else {
+        return false;
+    };
+    let Some(active) = window.document().and_then(|d| d.active_element()) else {
+        return false;
+    };
+    let rect = active.get_bounding_client_rect();
+    if rect.width() == 0.0 && rect.height() == 0.0 {
+        return true;
+    }
+    window
+        .get_computed_style(&active)
+        .ok()
+        .flatten()
+        .and_then(|style| style.get_property_value("visibility").ok())
+        .is_some_and(|visibility| visibility == "hidden")
 }
 
 /// Whether keyboard focus has fallen back to `<body>` because its element was removed or hidden.
