@@ -544,16 +544,21 @@ impl UiState {
     /// Once the trigger is gone, a card is up, or time's up, leave focus where it is if that's
     /// visible, else move it to a card's primary action or the stage.
     fn return_focus_to_trigger(self, id: String, attempts_left: u8, from: Option<Element>) {
-        crate::api::focus_by_id(&id);
-        if active_element().is_some_and(|el| el.id() == id && is_rendered(&el)) {
-            let _ = self.focus_return_pending.try_set_value(false);
-            return;
-        }
-        let trigger_exists = web_sys::window()
+        let trigger = web_sys::window()
             .and_then(|w| w.document())
-            .and_then(|d| d.get_element_by_id(&id))
-            .is_some();
-        if attempts_left == 0 || !trigger_exists || self.card_is_up() {
+            .and_then(|d| d.get_element_by_id(&id));
+        // Only focus the trigger once it shows: focusing it inside a dock that is fading out
+        // would flash a focus ring and announce a control that is going away.
+        if let Some(el) = trigger.as_ref().filter(|el| is_rendered(el)) {
+            if let Some(button) = el.dyn_ref::<HtmlElement>() {
+                let _ = button.focus();
+            }
+            if active_element().is_some_and(|active| active.is_same_node(Some(el))) {
+                let _ = self.focus_return_pending.try_set_value(false);
+                return;
+            }
+        }
+        if attempts_left == 0 || trigger.is_none() || self.card_is_up() {
             let _ = self.focus_return_pending.try_set_value(false);
             if focus_is_stranded() {
                 self.focus_card_or_stage();

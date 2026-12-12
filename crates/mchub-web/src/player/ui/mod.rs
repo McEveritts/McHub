@@ -215,10 +215,13 @@ pub fn PlayerSurface(controller: PlayerController) -> impl IntoView {
         };
         let has_transport =
             |s: PlayerStatus| matches!(s, PlayerStatus::Playing | PlayerStatus::Paused);
-        // Resume, Watch again, and Try again remove their own focused button with the card, and
-        // loading or buffering hides the centre transport (which may hold keyboard focus).
+        let has_dock = |s: PlayerStatus| has_transport(s) || s == PlayerStatus::Buffering;
+        // Resume, Watch again, and Try again remove their own focused button with the card.
+        // Loading or buffering hides the centre transport, and loading hides the dock; either may
+        // hold keyboard focus.
         if (prev_status.is_some_and(is_card) && !is_card(status))
             || (prev_status.is_some_and(has_transport) && !has_transport(status))
+            || (prev_status.is_some_and(has_dock) && !has_dock(status))
         {
             ui.rescue_focus_soon(controller);
         }
@@ -322,6 +325,11 @@ pub fn PlayerSurface(controller: PlayerController) -> impl IntoView {
     let outside_handle = window_event_listener(leptos::ev::pointerdown, move |ev: PointerEvent| {
         if ev.pointer_type() == "touch" {
             last_touch_ms.with_value(|c| c.set(js_sys::Date::now()));
+        }
+        // A press anywhere else starts a new click sequence, so a double click on a button that
+        // goes away under the pointer (Skip, say) can't pair with an earlier stage click.
+        if !event_within(&ev, ".mh-player-stage-hit") {
+            let _ = last_stage_click_ms.try_set_value(f64::NEG_INFINITY);
         }
         if ui.active_menu.try_get_untracked().flatten().is_some()
             && !event_within(&ev, ".mh-player-menu")
@@ -575,6 +583,8 @@ pub fn PlayerSurface(controller: PlayerController) -> impl IntoView {
         }
         let _ = mouse_click_seq.try_update(|s| *s = s.wrapping_add(1));
         let _ = mouse_click_timer.try_update_value(|slot| slot.take());
+        // Further clicks in this sequence (a triple click) don't toggle anything.
+        last_stage_click_ms.set_value(f64::NEG_INFINITY);
         controller.toggle_fullscreen();
         ui.bump_osd(controller);
     };
