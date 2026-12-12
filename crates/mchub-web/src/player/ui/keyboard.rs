@@ -665,9 +665,9 @@ fn handle_keydown(controller: PlayerController, ui: UiState, ev: &KeyboardEvent)
             let next = !ui.stats_open.get_untracked();
             ui.stats_open.set(next);
             ui.announce(if next {
-                "Playback info shown"
+                "Playback info opened"
             } else {
-                "Playback info hidden"
+                "Playback info closed"
             });
         }
         digit if digit.len() == 1 && !ev.shift_key() => {

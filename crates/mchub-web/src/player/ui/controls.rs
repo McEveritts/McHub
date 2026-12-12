@@ -44,8 +44,14 @@ pub(super) fn on_osd_focusout(ev: &FocusEvent, ui: UiState, controller: PlayerCo
                 && element_is_focus_visible(&el)
         });
     if !stays_kb_focus {
+        let was_pinned = ui.focus_in_osd.try_get_untracked().unwrap_or(false);
         ui.focus_in_osd.set(false);
-        ui.bump_osd(controller);
+        // Re-arm the auto-hide that keyboard focus was holding off, or keep showing controls up a
+        // little longer. Don't raise hidden ones: a tap on Skip or Up Next focuses the button, then
+        // hands focus to the stage while the controls are still hidden (they follow on their own).
+        if was_pinned || ui.chrome_visible_untracked(controller) {
+            ui.bump_osd(controller);
+        }
     }
 }
 

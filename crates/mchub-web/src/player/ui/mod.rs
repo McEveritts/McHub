@@ -51,6 +51,18 @@ enum StageThird {
     Right,
 }
 
+/// Where the mouse click sequence under way (the clicks a double click is made of) began.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClickRun {
+    /// Elsewhere: on the link that opened the player, or on Skip as it went away. Its later
+    /// clicks on the stage are ignored.
+    Elsewhere,
+    /// On the stage, closing a menu or sheet: later clicks act one by one, without fullscreen.
+    ClosedOverlay,
+    /// On the empty stage: a double click toggles fullscreen.
+    Stage,
+}
+
 #[component]
 pub fn PlayerSurface(controller: PlayerController) -> impl IntoView {
     let root_ref = NodeRef::<leptos::html::Div>::new();
@@ -302,9 +314,9 @@ pub fn PlayerSurface(controller: PlayerController) -> impl IntoView {
     let last_pointer_xy = StoredValue::new_local(Cell::new((i32::MIN, i32::MIN)));
     let mouse_click_seq = RwSignal::new(0u64);
     let mouse_click_timer = StoredValue::new_local(Option::<Timeout>::None);
-    // Whether the click sequence under way began on the stage, so the rest of a double click that
-    // began elsewhere (on the link that opened the player, or on Skip as it went away) is ignored.
-    let clicks_began_on_stage = StoredValue::new(false);
+    let click_run = StoredValue::new(ClickRun::Elsewhere);
+    // Whether the first click of the sequence under way already toggled play/pause.
+    let click_toggled_play = StoredValue::new(false);
     let touch_tap_seq = RwSignal::new(0u64);
     let touch_tap_timer = StoredValue::new_local(Option::<Timeout>::None);
     let last_touch_tap = StoredValue::new_local(Cell::new(Option::<(f64, StageThird)>::None));
@@ -322,7 +334,7 @@ pub fn PlayerSurface(controller: PlayerController) -> impl IntoView {
         // A press anywhere else starts a new click sequence, so a double click on a button that
         // goes away under the pointer (Skip, say) can't pair with an earlier stage click.
         if !event_within(&ev, ".mh-player-stage-hit") {
-            let _ = clicks_began_on_stage.try_set_value(false);
+            let _ = click_run.try_set_value(ClickRun::Elsewhere);
         }
         if ui.active_menu.try_get_untracked().flatten().is_some()
             && !event_within(&ev, ".mh-player-menu")
@@ -446,6 +458,12 @@ pub fn PlayerSurface(controller: PlayerController) -> impl IntoView {
             return;
         }
 
+        // The second tap of a double tap on Skip or Up Next, through controls that just appeared.
+        if ui.tap_guard.try_get_untracked().unwrap_or(false) {
+            last_touch_tap.with_value(|c| c.set(None));
+            return;
+        }
+
         let third = stage_third(ev.client_x());
         let prev = last_touch_tap.with_value(Cell::get);
         let is_live = controller.is_live.get_untracked();
@@ -526,21 +544,30 @@ pub fn PlayerSurface(controller: PlayerController) -> impl IntoView {
         if ev.button() != 0 || is_recent_touch() {
             return;
         }
-        if ev.detail() <= 1 {
-            clicks_began_on_stage.set_value(true);
-        } else if !clicks_began_on_stage.get_value() {
+        let first = ev.detail() <= 1;
+        if !first && click_run.get_value() == ClickRun::Elsewhere {
             return;
         }
         if overlay_dismissed_down.with_value(|c| c.replace(false)) {
+            if first {
+                click_run.set_value(ClickRun::ClosedOverlay);
+            }
             ui.focus_in_osd.set(false);
             ui.focus_stage();
             return;
         }
         if ui.has_modal_overlay_untracked() {
+            if first {
+                click_run.set_value(ClickRun::ClosedOverlay);
+            }
             ui.dismiss_modal_overlays_quietly();
             ui.focus_in_osd.set(false);
             ui.focus_stage();
             return;
+        }
+        if first {
+            click_run.set_value(ClickRun::Stage);
+            click_toggled_play.set_value(false);
         }
         // Moving focus onto the stage lets the OSD auto-hide cleanly once playback resumes.
         ui.focus_in_osd.set(false);
@@ -564,6 +591,7 @@ pub fn PlayerSurface(controller: PlayerController) -> impl IntoView {
             );
             if !card_owns_stage {
                 controller.toggle_play();
+                let _ = click_toggled_play.try_set_value(true);
                 ui.bump_osd(controller);
             }
         });
@@ -571,13 +599,18 @@ pub fn PlayerSurface(controller: PlayerController) -> impl IntoView {
     };
 
     let on_stage_dblclick = move |_| {
-        if is_recent_touch() || !clicks_began_on_stage.get_value() {
+        if is_recent_touch() || click_run.get_value() != ClickRun::Stage {
             return;
         }
         let _ = mouse_click_seq.try_update(|s| *s = s.wrapping_add(1));
         let _ = mouse_click_timer.try_update_value(|slot| slot.take());
+        // A slow double click lets the first click's play/pause through before it ends; undo that.
+        if click_toggled_play.get_value() {
+            click_toggled_play.set_value(false);
+            controller.toggle_play();
+        }
         // Further clicks in this sequence (a triple click) don't toggle anything.
-        clicks_began_on_stage.set_value(false);
+        click_run.set_value(ClickRun::Elsewhere);
         controller.toggle_fullscreen();
         ui.bump_osd(controller);
     };
@@ -624,6 +657,7 @@ pub fn PlayerSurface(controller: PlayerController) -> impl IntoView {
             data-menu-open=move || ui.active_menu.get().is_some().to_string()
             data-stats-open=move || (ui.stats_open.get() && !stage_takes_over.get()).to_string()
             data-card-open=move || stage_takes_over.get().to_string()
+            data-tap-guard=move || ui.tap_guard.get().to_string()
             data-fullscreen=move || controller.fullscreen.get().to_string()
             on:pointermove=on_root_pointer_move
             on:pointerleave=on_root_pointer_leave

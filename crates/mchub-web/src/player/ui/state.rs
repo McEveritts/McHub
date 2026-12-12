@@ -118,6 +118,9 @@ pub struct UiState {
     pub osd_visible: RwSignal<bool>,
     pub focus_in_osd: RwSignal<bool>,
     pub pointer_down_in_chrome: RwSignal<bool>,
+    /// True for a moment after a press on Skip or Up Next acted while the controls were hidden:
+    /// the controls that appear, and the stage, ignore taps meanwhile (see `guard_taps_briefly`).
+    pub tap_guard: RwSignal<bool>,
     pub active_menu: RwSignal<Option<PlayerMenu>>,
     pub active_panel: RwSignal<Option<PlayerPanel>>,
     pub stats_open: RwSignal<bool>,
@@ -140,6 +143,7 @@ pub struct UiState {
     focus_timer: StoredValue<Option<Timeout>, LocalStorage>,
     /// Kept apart from `focus_timer` so a rescue never cancels a keyboard close's focus return.
     rescue_timer: StoredValue<Option<Timeout>, LocalStorage>,
+    tap_guard_timer: StoredValue<Option<Timeout>, LocalStorage>,
     /// True from a keyboard close until focus lands on its trigger or falls back.
     focus_return_pending: StoredValue<bool>,
     kbd_preview_timer: StoredValue<Option<Timeout>, LocalStorage>,
@@ -157,6 +161,7 @@ impl UiState {
             osd_visible: RwSignal::new(true),
             focus_in_osd: RwSignal::new(false),
             pointer_down_in_chrome: RwSignal::new(false),
+            tap_guard: RwSignal::new(false),
             active_menu: RwSignal::new(None),
             active_panel: RwSignal::new(None),
             stats_open: RwSignal::new(false),
@@ -178,6 +183,7 @@ impl UiState {
             feedback_timer: StoredValue::new_local(None),
             focus_timer: StoredValue::new_local(None),
             rescue_timer: StoredValue::new_local(None),
+            tap_guard_timer: StoredValue::new_local(None),
             focus_return_pending: StoredValue::new(false),
             kbd_preview_timer: StoredValue::new_local(None),
             menu_trigger_id: StoredValue::new(None),
@@ -194,8 +200,21 @@ impl UiState {
         let _ = self.feedback_timer.try_update_value(|slot| slot.take());
         let _ = self.focus_timer.try_update_value(|slot| slot.take());
         let _ = self.rescue_timer.try_update_value(|slot| slot.take());
+        let _ = self.tap_guard_timer.try_update_value(|slot| slot.take());
         let _ = self.focus_return_pending.try_set_value(false);
         let _ = self.kbd_preview_timer.try_update_value(|slot| slot.take());
+    }
+
+    /// After a press on Skip or Up Next acted while the controls were hidden, the controls that
+    /// appear (at once, if it seeks) would sit under the finger. For a moment they and the stage
+    /// ignore taps, so the second tap of a double tap doesn't land on one of them.
+    pub fn guard_taps_briefly(&self) {
+        let ui = *self;
+        let _ = self.tap_guard.try_set(true);
+        let timer = Timeout::new(TAP_GUARD_MS, move || {
+            let _ = ui.tap_guard.try_set(false);
+        });
+        let _ = self.tap_guard_timer.try_set_value(Some(timer));
     }
 
     /// Cancel any pending OSD auto-hide timer without changing visibility.
@@ -790,6 +809,10 @@ impl UiState {
         }
     }
 }
+
+/// How long the controls and the stage ignore taps after `guard_taps_briefly`: longer than a
+/// double tap (290 ms).
+const TAP_GUARD_MS: u32 = 400;
 
 /// Retries (every `TRIGGER_FOCUS_RETRY_MS`) while a closed panel's trigger waits for the dock's
 /// 180 ms width transition to show it again.

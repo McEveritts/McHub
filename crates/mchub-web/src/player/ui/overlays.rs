@@ -232,6 +232,10 @@ fn up_next_eyebrow(entry: &PlayerQueueEntry) -> String {
     }
 }
 
+/// Cancelling Up Next puts Skip credits where Cancel was. Ignore presses on it this long, so the
+/// rest of a double tap or click on Cancel doesn't skip the credits.
+const SKIP_AFTER_CANCEL_GUARD_MS: f64 = 500.0;
+
 #[component]
 pub fn CornerActionStack(
     controller: PlayerController,
@@ -239,6 +243,18 @@ pub fn CornerActionStack(
     osd_visible: Signal<bool>,
 ) -> impl IntoView {
     let countdown_peak = RwSignal::new(Option::<(String, u32)>::None);
+    // Whether the latest press on the stack began while the controls were hidden.
+    let pressed_while_hidden = StoredValue::new(false);
+    let skip_ignored_until = StoredValue::new(f64::NEG_INFINITY);
+    // Reveal the controls after an action on the stack. If the press began with them hidden,
+    // they appear under the finger, so they ignore taps for a moment.
+    let reveal_after = move |ev: &MouseEvent| {
+        if ev.detail() > 0 && pressed_while_hidden.get_value() {
+            pressed_while_hidden.set_value(false);
+            ui.guard_taps_briefly();
+        }
+        ui.bump_osd(controller);
+    };
 
     Effect::new(move |_| {
         let up = controller.up_next.get();
@@ -277,18 +293,21 @@ pub fn CornerActionStack(
             on:pointerdown=move |_ev: PointerEvent| {
                 // Revealing the controls raises this stack above the dock and brings the dock
                 // over the spot being pressed, so a tap on Skip or Up Next while they're hidden
-                // would land on a dock button. Leave them hidden; the buttons reveal them as they act.
-                if !osd_visible.get_untracked() {
+                // would land on a dock button. Leave them hidden until the press has acted
+                // (see `reveal_after`).
+                let hidden = !osd_visible.get_untracked();
+                pressed_while_hidden.set_value(hidden);
+                if hidden {
                     return;
                 }
                 ui.pointer_down_in_chrome.set(true);
                 ui.bump_osd(controller);
             }
-            on:click=move |_ev: MouseEvent| {
-                // Once a tap on the card has finished, reveal the hidden controls as a tap on the
-                // stage would.
-                if !osd_visible.get_untracked() {
-                    ui.bump_osd(controller);
+            on:click=move |ev: MouseEvent| {
+                // A tap on the card outside its buttons reveals hidden controls, as a tap on the
+                // stage would. The buttons reveal them from their own handlers.
+                if !osd_visible.get_untracked() && !crate::api::event_within(&ev, "button") {
+                    reveal_after(&ev);
                 }
             }
             on:focusin=move |ev: FocusEvent| on_osd_focusin(&ev, ui, controller)
@@ -312,7 +331,10 @@ pub fn CornerActionStack(
                         type="button"
                         class="mh-player-skip-btn"
                         aria-label=label
-                        on:click=move |_: MouseEvent| {
+                        on:click=move |ev: MouseEvent| {
+                            if ev.detail() > 0 && js_sys::Date::now() < skip_ignored_until.get_value() {
+                                return;
+                            }
                             controller.skip_segment();
                             ui.show_feedback(FeedbackSide::Right, format!("Skipped {kind_name}"), false);
                             ui.announce(format!("Skipped {kind_name}"));
@@ -320,7 +342,7 @@ pub fn CornerActionStack(
                             // for keyboard and pointer alike (as Esc does).
                             ui.focus_in_osd.set(false);
                             ui.focus_stage();
-                            ui.bump_osd(controller);
+                            reveal_after(&ev);
                         }
                     >
                         <span>{label}</span>
@@ -396,12 +418,14 @@ pub fn CornerActionStack(
                                 id="mhp-btn-upnext-cancel"
                                 type="button"
                                 class="mh-player-cta-secondary mh-player-cta-secondary--sm"
-                                on:click=move |_| {
+                                on:click=move |ev: MouseEvent| {
                                     controller.cancel_up_next();
+                                    skip_ignored_until
+                                        .set_value(js_sys::Date::now() + SKIP_AFTER_CANCEL_GUARD_MS);
                                     // The card goes away, so focus moves to the stage.
                                     ui.focus_in_osd.set(false);
                                     ui.focus_stage();
-                                    ui.bump_osd(controller);
+                                    reveal_after(&ev);
                                 }
                             >
                                 "Cancel"

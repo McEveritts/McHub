@@ -716,9 +716,9 @@ fn SettingsRoot(controller: PlayerController, ui: UiState) -> impl IntoView {
                     let next = !ui.stats_open.get_untracked();
                     ui.stats_open.set(next);
                     ui.announce(if next {
-                        "Playback info shown"
+                        "Playback info opened"
                     } else {
-                        "Playback info hidden"
+                        "Playback info closed"
                     });
                     ui.close_menu_for(ev.detail() == 0, Some(controller));
                 }

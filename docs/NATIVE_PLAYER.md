@@ -1166,8 +1166,12 @@ Files: `crates/mchub-web/src/player/ui/{mod.rs, controls.rs, seek_bar.rs, menus.
   - A double tap on the left or right third seeks by the skip lengths, with ripple feedback. On
     touch it never toggles fullscreen.
   - A tap that closes a menu or sheet doesn't also toggle playback.
-  - A tap on Skip or Up Next while the controls are hidden acts on it at once; the controls
-    appear afterwards, so the card doesn't slide away from under the finger.
+  - A tap on Skip or Up Next while the controls are hidden acts on it at once, and the controls
+    appear only after it, so the card doesn't slide away under the finger. For 400 ms the
+    controls that appear and the video ignore taps, so a quick second tap doesn't hit a control
+    that just appeared.
+  - Cancelling Up Next puts Skip credits in its place. Skip credits ignores taps and clicks for
+    half a second, so a double tap or click on Cancel doesn't skip the credits.
   - In the compact layout, the top and bottom bars show icons only (`>= 44 px` tap targets),
     Picture-in-picture moves into Settings, and the volume slider and keycap hints are hidden. In
     compact portrait (without Chat), skip back/forward and previous/next flank the centred
@@ -1182,9 +1186,13 @@ Files: `crates/mchub-web/src/player/ui/{mod.rs, controls.rs, seek_bar.rs, menus.
     chosen readout (total, remaining, or "Ends at"; tap to cycle) sit either side of the seek bar
     in its own row, and the speed shows in Settings.
   - Home poster play badges are always visible on touch devices.
-- **Mouse:** clicking the empty stage toggles play/pause after 190 ms, so a double click toggles
-  fullscreen instead (only when both clicks land on the stage, so double-clicking a link that
-  opens the player doesn't). Hover styles apply only on hover-capable devices.
+- **Mouse:**
+  - Clicking the empty stage toggles play/pause after 190 ms, so a double click toggles fullscreen
+    instead.
+  - It counts only when the first click also lands on the empty stage. Fullscreen doesn't toggle
+    when the first click opened the player, hit a button that went away, or closed a menu.
+  - A slower double click lets the first click's play/pause through, then undoes it.
+  - Hover styles apply only on hover-capable devices.
 - **Accessibility:**
   - Every control has an accessible name. Each menu is a `role="dialog"` holding `role="menu"`
     lists with `menuitemradio` and `aria-checked`, and its trigger has `aria-haspopup="dialog"`.

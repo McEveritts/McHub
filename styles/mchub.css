@@ -9601,6 +9601,16 @@ html[data-theme="light"] .mh-player {
   visibility: hidden;
 }
 
+/* Just after a tap on Skip or Up Next acted with the controls hidden, the controls that appear
+   (a skip's seek shows them at once) sit under the finger: they ignore the second tap of a
+   double tap. */
+.mh-player[data-tap-guard="true"] .mh-player-bottom,
+.mh-player[data-tap-guard="true"] .mh-player-center-row,
+.mh-player[data-tap-guard="true"] .mh-player-center-play,
+.mh-player[data-tap-guard="true"] .mh-player-center-sub {
+  pointer-events: none;
+}
+
 .mh-player-top {
   position: absolute;
   top: calc(var(--mhp-inset) + env(safe-area-inset-top, 0px));
