@@ -4,6 +4,10 @@ All notable changes to **McHub** are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.8-nightly.20261212] - 2026-12-12
+
+Nightly pre-release of 0.1.8 for trying the native player. The marketplace listing and the `latest` container image stay on 0.1.7. The SQLite schema stays v9, so you can go back to 0.1.7.
+
 ### Added
 - **Native player (`/watch/{id}`)**: Movies, episodes and Live TV now play in McHub's own Leptos player instead of the embedded Jellyfin web client. The player is built on `<video>` with vendored, lazily loaded [hls.js](https://github.com/video-dev/hls.js) 1.7.5, [jassub](https://github.com/ThaUnknown/jassub) 2.5.38 (ASS/SSA) and [libbitsub](https://github.com/altqx/libbitsub) 1.13.3 (PGS/VobSub). All of them are served from `/player/vendor/` under the existing strict CSP, and `scripts/vendor_player_libs.sh` rebuilds them reproducibly.
 - **Playback API**:
