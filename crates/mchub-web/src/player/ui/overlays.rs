@@ -299,14 +299,14 @@ pub fn CornerActionStack(
                         type="button"
                         class="mh-player-skip-btn"
                         aria-label=label
-                        on:click=move |ev: MouseEvent| {
+                        on:click=move |_: MouseEvent| {
                             controller.skip_segment();
                             ui.show_feedback(FeedbackSide::Right, format!("Skipped {kind_name}"), false);
                             ui.announce(format!("Skipped {kind_name}"));
-                            if ev.detail() > 0 {
-                                ui.focus_in_osd.set(false);
-                                ui.focus_stage();
-                            }
+                            // The button goes away with the segment, so focus moves to the stage
+                            // for keyboard and pointer alike (as Esc does).
+                            ui.focus_in_osd.set(false);
+                            ui.focus_stage();
                             ui.bump_osd(controller);
                         }
                     >
@@ -383,12 +383,11 @@ pub fn CornerActionStack(
                                 id="mhp-btn-upnext-cancel"
                                 type="button"
                                 class="mh-player-cta-secondary mh-player-cta-secondary--sm"
-                                on:click=move |ev: MouseEvent| {
+                                on:click=move |_| {
                                     controller.cancel_up_next();
-                                    if ev.detail() > 0 {
-                                        ui.focus_in_osd.set(false);
-                                        ui.focus_stage();
-                                    }
+                                    // The card goes away, so focus moves to the stage.
+                                    ui.focus_in_osd.set(false);
+                                    ui.focus_stage();
                                 }
                             >
                                 "Cancel"
@@ -939,12 +938,11 @@ pub fn StatsPanel(
                             type="button"
                             class="mh-player-stats-close"
                             aria-label="Close playback info"
-                            on:click=move |ev: MouseEvent| {
+                            on:click=move |_| {
                                 ui.stats_open.set(false);
-                                if ev.detail() > 0 {
-                                    ui.focus_in_osd.set(false);
-                                    ui.focus_stage();
-                                }
+                                // The panel goes away, so focus moves to the stage.
+                                ui.focus_in_osd.set(false);
+                                ui.focus_stage();
                             }
                         >
                             <Icon name=IconName::X class="af-icon--sm" />

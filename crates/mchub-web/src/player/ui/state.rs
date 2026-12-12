@@ -390,7 +390,7 @@ impl UiState {
                 let _ = self.active_panel.try_set(None);
                 self.panel_trigger_id.set_value(None);
             }
-            let _ = self.shortcuts_open.try_set(false);
+            self.drop_shortcuts_quietly();
             let _ = self.active_menu.try_set(Some(menu));
             self.bump_osd(controller);
         }
@@ -410,10 +410,17 @@ impl UiState {
             self.panel_trigger_id
                 .set_value(Some(trigger_id.to_string()));
             let _ = self.active_menu.try_set(None);
-            let _ = self.shortcuts_open.try_set(false);
+            self.drop_shortcuts_quietly();
             let _ = self.active_panel.try_set(Some(panel));
             self.bump_osd(controller);
         }
+    }
+
+    /// Close the shortcuts dialog without returning focus, dropping its saved return target.
+    fn drop_shortcuts_quietly(&self) {
+        let _ = self.shortcuts_open.try_set(false);
+        self.shortcuts_trigger_id.set_value(None);
+        self.shortcuts_return_el.set_value(None);
     }
 
     /// Open the keyboard shortcuts dialog from the keyboard. Closing it with the keyboard returns
@@ -435,8 +442,12 @@ impl UiState {
             .map(|el| el.id())
             .filter(|id| !id.is_empty());
         self.open_shortcuts(id.as_deref(), controller);
-        let without_id = active.filter(|el| el.id().is_empty());
-        self.shortcuts_return_el.set_value(without_id);
+        // Keep the element only when nothing with an id takes focus back: a menu or sheet that
+        // just closed hands it to its own button, not to a row that no longer exists.
+        if self.shortcuts_trigger_id.with_value(Option::is_none) {
+            let without_id = active.filter(|el| el.id().is_empty());
+            self.shortcuts_return_el.set_value(without_id);
+        }
     }
 
     /// Open the keyboard shortcuts dialog (saving trigger focus if provided).
@@ -488,12 +499,14 @@ impl UiState {
         if from_keyboard {
             let ui = *self;
             let timer = Timeout::new(0, move || {
-                if let Some(id) = trigger.as_deref() {
-                    crate::api::focus_by_id(id);
-                } else if let Some(el) = return_el.filter(|el| el.is_connected()) {
+                if let Some(id) = trigger {
+                    ui.return_focus_to_trigger(id, TRIGGER_FOCUS_RETRIES);
+                    return;
+                }
+                if let Some(el) = return_el.filter(|el| el.is_connected()) {
                     let _ = el.focus();
                 }
-                // No trigger, or it's gone or hidden (behind a card): don't strand focus on <body>.
+                // Nothing to return to, or it's gone: don't strand focus on <body>.
                 if focus_is_lost() {
                     ui.focus_card_or_stage();
                 }
@@ -509,6 +522,41 @@ impl UiState {
         if let Some(ctrl) = controller {
             self.bump_osd(ctrl);
         }
+    }
+
+    /// Return keyboard focus to the trigger `id`. A docked panel that closes widens the dock over
+    /// its 180 ms transition, and a narrow dock hides some buttons (Chapters) until it has, so
+    /// while the trigger is in the DOM but can't take focus yet, try again for a few frames. Fall
+    /// back to a card's primary action or the stage once it's gone, a card is up, or time's up.
+    fn return_focus_to_trigger(self, id: String, attempts_left: u8) {
+        crate::api::focus_by_id(&id);
+        if !focus_is_lost() {
+            return;
+        }
+        let trigger_exists = web_sys::window()
+            .and_then(|w| w.document())
+            .and_then(|d| d.get_element_by_id(&id))
+            .is_some();
+        if attempts_left == 0 || !trigger_exists || self.card_is_up() {
+            self.focus_card_or_stage();
+            return;
+        }
+        let timer = Timeout::new(TRIGGER_FOCUS_RETRY_MS, move || {
+            // A Tab or click moved focus meanwhile: leave it there.
+            if focus_is_lost() {
+                self.return_focus_to_trigger(id, attempts_left - 1);
+            }
+        });
+        let _ = self.focus_timer.try_set_value(Some(timer));
+    }
+
+    /// Whether the resume, autoplay, end, or error card is showing.
+    fn card_is_up(&self) -> bool {
+        self.root_ref
+            .try_get_untracked()
+            .flatten()
+            .and_then(|root| root.query_selector(CARD_PRIMARY_SELECTOR).ok().flatten())
+            .is_some()
     }
 
     /// Close the active menu without disturbing a wide docked panel.
@@ -702,6 +750,11 @@ impl UiState {
         }
     }
 }
+
+/// Retries (every `TRIGGER_FOCUS_RETRY_MS`) while a closed panel's trigger waits for the dock's
+/// 180 ms width transition to show it again.
+const TRIGGER_FOCUS_RETRIES: u8 = 8;
+const TRIGGER_FOCUS_RETRY_MS: u32 = 40;
 
 /// Each card's primary action, in the order the cards can appear.
 const CARD_PRIMARY_SELECTOR: &str = "#mhp-btn-resume, #mhp-btn-autoplay-play, #mhp-btn-end-next, \

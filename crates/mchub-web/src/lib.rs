@@ -628,19 +628,30 @@ impl AppContext {
         self.path.set(normalized.to_string());
         self.route.set(next_route);
 
+        self.clear_continuity_resume_for(normalized);
+        self.sync_route(normalized, next_route);
+    }
+
+    /// Drop the "continue where you left off" offer once this tab is on that path.
+    fn clear_continuity_resume_for(&self, path: &str) {
         if let Some((resume_path, _, _)) = self.continuity_resume.get_untracked() {
-            if resume_path == normalized {
+            if resume_path == path {
                 self.continuity_resume.set(None);
             }
         }
+    }
 
+    /// Record the route this tab moved to in the synced workspace state, so following devices
+    /// and the continuity offer see where it is. Skipped for moves applied from another device
+    /// (`navigate_without_sync`) and for the login page.
+    fn sync_route(&self, path: &str, route: Route) {
         if self.session.get_untracked().is_some()
             && !self.suppress_route_sync.get_untracked()
-            && next_route != Route::Login
+            && route != Route::Login
         {
             let mut patch = self.new_workspace_patch();
-            patch.last_path = Some(normalized.to_string());
-            patch.last_activity_summary = Some(next_route.title().to_string());
+            patch.last_path = Some(path.to_string());
+            patch.last_activity_summary = Some(route.title().to_string());
             self.push_workspace_patch(patch);
         }
     }
@@ -661,16 +672,7 @@ impl AppContext {
         if prev_route != next_route {
             self.route.set(next_route);
         }
-
-        if self.session.get_untracked().is_some()
-            && !self.suppress_route_sync.get_untracked()
-            && next_route != Route::Login
-        {
-            let mut patch = self.new_workspace_patch();
-            patch.last_path = Some(normalized.to_string());
-            patch.last_activity_summary = Some(next_route.title().to_string());
-            self.push_workspace_patch(patch);
-        }
+        self.sync_route(normalized, next_route);
     }
 
     /// Open the report page from the player for `item_id`, tagging the new history entry so
@@ -691,6 +693,11 @@ impl AppContext {
     /// player's own entry: the history gains no duplicate player entry and the player's Back
     /// keeps its destination. Otherwise replace this entry with the player.
     pub fn return_to_watch(&self, item_id: &str, position_secs: Option<u64>) {
+        // A second activation before the first traversal lands (a double click, or the toast
+        // and the page link) would step back past the player.
+        if self.watch_return_start.with_value(Option::is_some) {
+            return;
+        }
         let from_player =
             current_history_state_string().is_some_and(|s| s == report_from_watch_state(item_id));
         if from_player {
@@ -704,6 +711,30 @@ impl AppContext {
             }
         }
         self.replace_path(&watch_return_path(item_id, position_secs));
+    }
+
+    /// The path a Back / Forward traversal shows. A pending "Back to watching" start settles
+    /// here: the player takes it when the entry it landed on is the reported item's player. If
+    /// that entry now shows another item (the player switched items in place while the report
+    /// was ahead in history), the reported item opens there instead, at its position. Any other
+    /// landing drops it.
+    fn resolve_watch_return(&self, landed_path: String) -> String {
+        let Some((item_id, position_secs)) = self.watch_return_start.get_value() else {
+            return landed_path;
+        };
+        match crate::pages::watch::watch_item_id(&landed_path) {
+            Some(landed) if landed == item_id => landed_path,
+            Some(_) => {
+                self.watch_return_start.set_value(None);
+                let path = watch_return_path(&item_id, position_secs);
+                replace_url_with_watch_back(&path, read_watch_back_from_history());
+                path
+            }
+            None => {
+                self.watch_return_start.set_value(None);
+                landed_path
+            }
+        }
     }
 
     /// The start "Back to watching" left for the player opening `item_id`: `Some(secs)` when it
@@ -733,6 +764,9 @@ impl AppContext {
     }
 
     pub fn clear_session_state(&self) {
+        let _ = self
+            .watch_return_start
+            .try_update_value(|slot| *slot = None);
         let _ = self.session.try_set(None);
         let _ = self.auth_loading.try_set(false);
         let _ = self.ws_connected.try_set(false);
@@ -1498,13 +1532,16 @@ pub fn App() -> impl IntoView {
     let popstate_listener = StoredValue::new_local(None::<EventListener>);
     if let Some(window) = web_sys::window() {
         let listener = EventListener::new(&window, "popstate", move |_| {
-            let next_path = format!("{}{}", api::current_pathname(), api::current_search());
+            let landed = format!("{}{}", api::current_pathname(), api::current_search());
+            let next_path = ctx.resolve_watch_return(landed);
             let next_route = Route::from_path(&next_path);
             ctx.can_history_back_from_watch
                 .set(next_route.is_immersive() && read_watch_back_from_history());
             ctx.nav_is_remote.set(false);
             ctx.path.set(next_path.clone());
             ctx.route.set(next_route);
+            ctx.clear_continuity_resume_for(&next_path);
+            ctx.sync_route(&next_path, next_route);
         });
         popstate_listener.set_value(Some(listener));
         on_cleanup(move || popstate_listener.set_value(None));

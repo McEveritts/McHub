@@ -2503,7 +2503,9 @@ async fn close_live_streams_batch(
 /// retried too, live handles included: the request most likely never reached Jellyfin, and the
 /// only alternative, the `/LiveStreams/Close` fallback, releases the same consumer reference
 /// without clearing Now Playing or stopping the encode. If a proxy error ever hides a `Stopped`
-/// that did land, either path releases twice.
+/// that did land, the stream is released more than once (each landed `Stopped`, then the
+/// fallback), which can end a tuner stream another viewer shares. That takes a proxy failing
+/// after forwarding the request, a pathological case the old fallback-only path shared.
 pub async fn report_stopped_and_close_ctx(ctx: &TeardownCtx, handle: &StreamHandle, failed: bool) {
     if handle.is_demo {
         return;
@@ -2567,8 +2569,9 @@ pub async fn report_stopped_and_close_ctx(ctx: &TeardownCtx, handle: &StreamHand
                 break;
             }
             Err(err) => {
-                // A transport error or timeout leaves the upstream outcome unknown; retrying could
-                // release a shared live stream twice, so fall through to the fallback instead.
+                // A transport error or timeout leaves the upstream outcome unknown, and a second
+                // attempt could stall teardown for another request timeout (past the report
+                // ordering bound), so fall through to the fallback instead.
                 tracing::debug!(error = %err.without_url(), "Best-effort POST /Sessions/Playing/Stopped failed");
                 break;
             }

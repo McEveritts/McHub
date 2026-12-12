@@ -116,6 +116,16 @@ pub fn PlayerSurface(controller: PlayerController) -> impl IntoView {
         controller.set_stats_open(open);
     });
 
+    // Closing Playback info removes its focused close button, and on compact landscape the dock
+    // Play button that only shows beside it; don't leave keyboard focus on <body>.
+    Effect::new(move |prev: Option<bool>| {
+        let open = ui.stats_open.get();
+        if prev == Some(true) && !open {
+            ui.rescue_focus_soon();
+        }
+        open
+    });
+
     // Announce fullscreen and PiP transitions from the authoritative controller signals.
     Effect::new(move |prev: Option<bool>| {
         let fs = controller.fullscreen.get();

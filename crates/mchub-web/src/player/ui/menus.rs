@@ -677,7 +677,7 @@ fn SettingsRoot(controller: PlayerController, ui: UiState) -> impl IntoView {
             <Show when=move || controller.airplay_available.get()>
                 <button
                     type="button"
-                    class="mh-player-menu-row mh-player-menu-row--nav mh-player-menu-narrow-only"
+                    class="mh-player-menu-row mh-player-menu-row--nav"
                     role="menuitem"
                     on:click=move |ev: MouseEvent| {
                         controller.show_airplay_picker();

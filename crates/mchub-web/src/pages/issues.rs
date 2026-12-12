@@ -1884,7 +1884,10 @@ pub fn IssuesPage() -> impl IntoView {
                             "ok",
                             "Reported. We'll update it here and notify you.",
                             "Back to watching",
-                            Callback::new(move |()| ctx.return_to_watch(&wid, pos)),
+                            Callback::new(move |()| {
+                                ctx.toast.set(None);
+                                ctx.return_to_watch(&wid, pos);
+                            }),
                             8_000,
                         );
                     } else {

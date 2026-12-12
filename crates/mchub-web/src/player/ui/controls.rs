@@ -272,12 +272,13 @@ pub fn CenterStageHud(
         _ => None,
     };
 
-    let show_transport = move || {
-        visible.get()
-            && matches!(
-                controller.status.get(),
-                PlayerStatus::Playing | PlayerStatus::Paused
-            )
+    // While loading or buffering there is no transport at all, so the row is taken out of the
+    // Tab order; when the OSD merely auto-hides it stays reachable, and focusing it reveals the OSD.
+    let has_transport = move || {
+        matches!(
+            controller.status.get(),
+            PlayerStatus::Playing | PlayerStatus::Paused
+        )
     };
 
     let is_playing = move || controller.status.get() == PlayerStatus::Playing;
@@ -407,11 +408,11 @@ pub fn CenterStageHud(
             }}
 
             <div
-                class=move || {
-                    if show_transport() {
-                        "mh-player-center-row"
-                    } else {
-                        "mh-player-center-row mh-player-center-row--hidden"
+                class=move || match (has_transport(), visible.get()) {
+                    (true, true) => "mh-player-center-row",
+                    (true, false) => "mh-player-center-row mh-player-center-row--hidden",
+                    (false, _) => {
+                        "mh-player-center-row mh-player-center-row--hidden mh-player-center-row--inactive"
                     }
                 }
                 on:pointerdown=move |_ev: PointerEvent| {
@@ -670,10 +671,11 @@ pub fn BottomBar(
             .session
             .with(|s| s.as_ref().is_some_and(|x| !x.subtitle_tracks.is_empty()))
     };
+    // The Audio menu only switches tracks, so a single track gets no button (as in jellyfin-web).
     let has_audio = move || {
         controller
             .session
-            .with(|s| s.as_ref().is_some_and(|x| !x.audio_tracks.is_empty()))
+            .with(|s| s.as_ref().is_some_and(|x| x.audio_tracks.len() > 1))
     };
     let prev_info = move || {
         controller.item.with(|item| {

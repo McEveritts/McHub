@@ -9448,12 +9448,22 @@ html[data-theme="light"] .mh-player {
   bottom: auto;
 }
 
+/* Subtitles stay readable over Playback info, which scrolls; cues never take pointer events. */
+.mh-player[data-stats-open="true"] .mh-player-cues {
+  z-index: 23;
+}
+
 .mh-player-cues-stack {
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 4px;
   max-width: min(820px, 92%);
+}
+
+/* An empty stack (no secondary track, or between cues) mustn't add the 8px gap above the other. */
+.mh-player-cues-stack:not(:has(.mh-player-cue-line)) {
+  display: none;
 }
 
 .mh-player-cue-line {
@@ -9810,7 +9820,9 @@ html[data-theme="light"] .mh-player {
   border-top-color: var(--mhp-accent);
 }
 
+/* Out of flow so the (hidden) centre row beside it can't push it off centre. */
 .mh-player-loader {
+  position: absolute;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -9847,6 +9859,11 @@ html[data-theme="light"] .mh-player {
 .mh-player-center-row--hidden {
   opacity: 0;
   pointer-events: none;
+}
+
+/* Loading or buffering: no transport to reveal, so keep it out of the Tab order. */
+.mh-player-center-row--inactive {
+  visibility: hidden;
 }
 
 .mh-player-center-row--hidden .mh-player-center-play,
@@ -10334,6 +10351,39 @@ html[data-theme="light"] .mh-player {
   min-width: 0;
 }
 
+/* In every layout, lower-priority dock controls step aside as the dock narrows (see the
+   `mhp-dock` container rules per layout). As a last resort the time readout truncates, so the
+   button groups never overlap or run out of the dock. */
+.mh-player-controls-right {
+  flex-shrink: 0;
+}
+
+.mh-player-controls-row .mh-player-time-btn {
+  min-width: 0;
+  overflow: hidden;
+}
+
+.mh-player-controls-row .mh-player-time-total {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* AirPlay is always offered in Settings too, so its dock button is the first to step aside. */
+@container mhp-dock (max-width: 759px) {
+  .mh-player-controls-right .mh-player-airplay-btn {
+    display: none;
+  }
+}
+
+/* A live channel with captions and several audio tracks in a phone-width dock: mute steps aside
+   (M and the hardware keys still work) so the live badge and every 44px control fit. */
+@container mhp-dock (max-width: 399px) {
+  .mh-player-controls-row--live:has(#mhp-btn-cc):has(#mhp-btn-audio) .mh-player-volume {
+    display: none;
+  }
+}
+
 /* Volume slider (flat, gradient-free) */
 .mh-player-volume {
   display: inline-flex;
@@ -10483,6 +10533,8 @@ html[data-theme="light"] .mh-player {
 }
 
 .mh-player-rate-pill {
+  align-items: center;
+  justify-content: center;
   min-height: 30px;
   padding: 0 8px;
   margin-right: 4px;
@@ -10501,12 +10553,13 @@ html[data-theme="light"] .mh-player {
   }
 }
 
-/* Corner action stack (Skip segment button + Up Next card) */
+/* Corner action stack (Skip segment button + Up Next card). It sits under the bars (20) so the
+   seek bar's trickplay tooltip, which rises out of the dock, paints over Skip and Up Next. */
 .mh-player-corner-stack {
   position: absolute;
   right: calc(var(--mhp-inset) + env(safe-area-inset-right, 0px));
   bottom: calc(24px + env(safe-area-inset-bottom, 0px));
-  z-index: 21;
+  z-index: 18;
   display: flex;
   flex-direction: column;
   align-items: flex-end;
@@ -11293,8 +11346,7 @@ html[data-theme="light"] .mh-player {
   padding: 4px 10px 8px;
 }
 
-.mh-player-menu-mobile-only,
-.mh-player-menu-narrow-only {
+.mh-player-menu-mobile-only {
   display: none;
 }
 
@@ -11965,28 +12017,16 @@ html[data-theme="light"] .mh-player {
     font-size: var(--af-ts-sm);
   }
 
-  /* A docked panel narrows the dock (to about 520px at 960px wide), and a long time readout
-     ("1:06:42 / Ends at 12:09 PM") or the speed pill widens the row. Lower-priority controls step
-     aside as the dock shrinks (the speed pill first: Settings shows the speed and lights its
-     dot), each still reachable from the keyboard, the Episodes/Channels panel, the seek bar, or
-     Settings. As a last resort the time readout truncates instead of letting the groups overlap. */
-  .mh-player-controls-right {
-    flex-shrink: 0;
-  }
-
-  .mh-player-controls-row .mh-player-time-btn {
-    min-width: 0;
-    overflow: hidden;
-  }
-
-  .mh-player-controls-row .mh-player-time-total {
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  @container mhp-dock (max-width: 999px) {
-    .mh-player-controls-row .mh-player-rate-pill {
+  /* The dock narrows with the window (it is about 58px narrower than the viewport) and with a
+     docked panel (to about 520px at 960px wide), while a long time readout ("1:06:42 / Ends at
+     12:09 PM"), the speed pill, or AirPlay widen the row. The thresholds hold the worst case, so
+     lower-priority controls step aside as the dock shrinks: AirPlay first, with the speed pill
+     beside an "Ends at" readout (Settings shows the speed, lights its dot, and offers AirPlay),
+     each control still reachable from the keyboard, the Episodes/Channels panel, the seek bar,
+     or Settings. */
+  @container mhp-dock (max-width: 1039px) {
+    .mh-player-controls-row:has(.mh-player-time-btn[data-mode="ends-at"]) .mh-player-rate-pill,
+    .mh-player-controls-right .mh-player-airplay-btn {
       display: none;
     }
   }
@@ -12004,8 +12044,11 @@ html[data-theme="light"] .mh-player {
     }
   }
 
+  /* A docked Chapters panel keeps its own toggle (and focus returns to it on close), so Picture
+     in Picture steps aside in its place while the panel is open. */
   @container mhp-dock (max-width: 734px) {
-    .mh-player-controls-row #mhp-btn-chapters {
+    .mh-player:not([data-panel="chapters"]) .mh-player-controls-row #mhp-btn-chapters,
+    .mh-player[data-panel="chapters"] .mh-player-controls-row #mhp-btn-pip {
       display: none;
     }
   }
@@ -12017,6 +12060,7 @@ html[data-theme="light"] .mh-player {
   }
 
   @container mhp-dock (max-width: 569px) {
+    .mh-player-controls-row .mh-player-rate-pill,
     .mh-player-time-btn[data-mode="ends-at"] .mh-player-time-cur,
     .mh-player-time-btn[data-mode="ends-at"] .mh-player-time-sep {
       display: none;
@@ -12199,17 +12243,6 @@ html[data-theme="light"] .mh-player {
   }
 }
 
-/* Below 400px wide: move AirPlay into Settings so an 8th dock icon cannot overflow */
-@media (max-width: 399px) {
-  .mh-player-airplay-btn {
-    display: none;
-  }
-
-  .mh-player-menu-narrow-only {
-    display: flex;
-  }
-}
-
 /* Compact desktop (hover-capable fine pointer, e.g. 900x700): keep Play/Pause in dock */
 @media (max-width: 959px) and (hover: hover) and (pointer: fine) {
   .mh-player-play-btn {
@@ -12319,10 +12352,6 @@ html[data-theme="light"] .mh-player {
     bottom: calc(100dvh - 64px - env(safe-area-inset-top, 0px) - var(--mhp-portrait-video-h));
   }
 
-  .mh-player[data-panel="chat"] .mh-player-time-mobile {
-    display: none;
-  }
-
   .mh-player[data-panel="chat"] .mh-player-play-btn {
     display: inline-flex;
   }
@@ -12391,10 +12420,17 @@ html[data-theme="light"] .mh-player {
     top: calc(70px + env(safe-area-inset-top, 0px));
   }
 
+  /* In the short video band the Up Next bar can reach the top bar, so it stacks above the bars to
+     keep its buttons tappable; the dock still comes forward while its seek tooltip is up. */
   .mh-player[data-panel="chat"] .mh-player-corner-stack {
     left: calc(var(--mhp-inset) + env(safe-area-inset-left, 0px));
     right: calc(var(--mhp-inset) + env(safe-area-inset-right, 0px));
     bottom: calc(100dvh - 64px - env(safe-area-inset-top, 0px) - var(--mhp-portrait-video-h) + 8px);
+    z-index: 21;
+  }
+
+  .mh-player[data-panel="chat"] .mh-player-bottom:has(.mh-player-seek-tip) {
+    z-index: 22;
   }
 
   .mh-player[data-panel="chat"] .mh-player-corner-stack[data-osd-visible="true"] {
@@ -12619,6 +12655,22 @@ html[data-theme="light"] .mh-player {
     width: auto;
   }
 
+  /* The dock row now carries the whole transport, so on the narrowest phones (667px) the speed
+     pill steps aside (Settings shows the speed and lights its dot), then the elapsed half of an
+     "Ends at" readout (the seek bar still shows progress). */
+  @container mhp-dock (max-width: 719px) {
+    .mh-player-controls-right .mh-player-rate-pill {
+      display: none;
+    }
+  }
+
+  @container mhp-dock (max-width: 659px) {
+    .mh-player-time-btn[data-mode="ends-at"] .mh-player-time-cur,
+    .mh-player-time-btn[data-mode="ends-at"] .mh-player-time-sep {
+      display: none;
+    }
+  }
+
   /* Narrowed stage beside Chat: drop lower-priority dock controls so every >= 44px button fits */
   .mh-player[data-panel="chat"] .mh-player-bottom {
     padding: 4px 4px;
@@ -12777,6 +12829,38 @@ html[data-theme="light"] .mh-player {
   .mh-player[data-panel="chat"] .mh-player-cues:not([data-pos="top"])[data-has-upnext="true"][data-osd-visible="true"] .mh-player-cue-line {
     line-height: 1.25;
     padding: 2px 8px;
+  }
+}
+
+/* Chat on a phone (portrait or short landscape) leaves no room for the dock's time button, so
+   the elapsed time and the chosen readout flank the seek bar in its own row, adding no height. */
+@media (max-width: 959px) and (orientation: portrait), (max-height: 520px) {
+  .mh-player[data-panel="chat"] .mh-player-timeline {
+    flex-direction: row;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .mh-player[data-panel="chat"] .mh-player-time-mobile {
+    display: contents;
+  }
+
+  .mh-player[data-panel="chat"] .mh-player-time-val {
+    order: -1;
+    flex-shrink: 0;
+  }
+
+  .mh-player[data-panel="chat"] .mh-player-timeline .mh-player-seek {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  .mh-player[data-panel="chat"] .mh-player-time-toggle-sm {
+    flex-shrink: 0;
+  }
+
+  .mh-player[data-panel="chat"] .mh-player-rate-pill--mobile {
+    display: none;
   }
 }
 

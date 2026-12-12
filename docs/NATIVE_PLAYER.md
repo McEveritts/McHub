@@ -396,7 +396,7 @@ deserialization so omitted `position_ticks` or `is_paused` keep the handle's sto
 | `start` | `POST /Sessions/Playing` `PlaybackStartInfo` |
 | `progress`, `pause`, `unpause`, `seek`, `volume_change`, `audio_track_change`, `subtitle_track_change`, `rate_change` | `POST /Sessions/Playing/Progress` `PlaybackProgressInfo` |
 | `ping` | `POST /Sessions/Playing/Ping?playSessionId=` (query only; a body returns 400) |
-| `stop` | `POST /Sessions/Playing/Stopped` `PlaybackStopInfo { Failed }` (which releases one shared live-stream consumer reference and kills the transcode in 12.4), calling `POST /LiveStreams/Close?liveStreamId=` **only** as a fallback if `Stopped` fails (transport error or non-2xx); cancels and drops the handle. A 500 answer is retried once after 250 ms (see §5), and so is a proxy's 502/503; a timeout or transport error is not, because the upstream outcome is unknown. Live handles retry a 502/503 too: the request most likely never reached Jellyfin, and the `Close` fallback would release the same consumer reference without clearing Now Playing or stopping the encode (if a proxy error ever hides a `Stopped` that did land, either path releases twice). The report runs on a detached task that the handler awaits, so a client disconnecting mid-request can't cancel it after the handle has left the registry. |
+| `stop` | `POST /Sessions/Playing/Stopped` `PlaybackStopInfo { Failed }` (which releases one shared live-stream consumer reference and kills the transcode in 12.4), calling `POST /LiveStreams/Close?liveStreamId=` **only** as a fallback if `Stopped` fails (transport error or non-2xx); cancels and drops the handle. A 500 answer is retried once after 250 ms (see §5), and so is a proxy's 502/503; a timeout or transport error is not, because the upstream outcome is unknown. Live handles retry a 502/503 too: the request most likely never reached Jellyfin, and the `Close` fallback would release the same consumer reference without clearing Now Playing or stopping the encode (if a proxy error ever hides a `Stopped` that did land, the stream is released more than once, which can end a tuner stream another viewer shares; that takes a proxy failing after forwarding the request). The report runs on a detached task that the handler awaits, so a client disconnecting mid-request can't cancel it after the handle has left the registry. |
 
 - **Report ordering per device:** all of a login's handles share one Jellyfin device id, so one
   Jellyfin session, and `Stopped` clears that session's Now Playing whatever item it names. The
@@ -989,19 +989,22 @@ Files: `crates/mchub-web/src/player/ui/{mod.rs, controls.rs, seek_bar.rs, menus.
     to the remaining width instead of being covered. Shortcuts keep working and the OSD isn't
     pinned. Menus are popovers; CC and Audio anchor above their buttons, clamped to the stage
     and clear of a docked panel.
-  - The dock is an inline-size container (`mhp-dock`). As a docked panel or a long time readout
-    crowds it, controls step aside in this order:
-    1. the speed pill;
+  - The dock is an inline-size container (`mhp-dock`), about 58 px narrower than the window and
+    380 px narrower again beside a docked panel. Its thresholds hold the worst case (a long
+    "Ends at" readout, the speed pill, AirPlay, coarse-pointer targets), so as it narrows,
+    controls step aside in this order:
+    1. AirPlay, and the speed pill beside an "Ends at" readout;
     2. the volume slider;
     3. previous/next (VOD);
-    4. Chapters;
+    4. Chapters (while the Chapters panel is docked, its toggle stays and Picture in Picture
+       steps aside instead, so focus returns to the toggle when the panel closes);
     5. skip back/forward;
-    6. the elapsed part of an "Ends at" readout;
+    6. the speed pill (with any readout) and the elapsed part of an "Ends at" readout;
     7. previous/next channel (Live TV).
 
     Each stays reachable from the keyboard, the Episodes/Channels panel, the seek bar, or
-    Settings. As a last resort the time readout truncates, so the two button groups never
-    overlap or leave the dock.
+    Settings. In every layout the right-hand buttons keep their size and, as a last resort, the
+    time readout truncates, so the two button groups never overlap or leave the dock.
   - **Compact:** Chat keeps the video visible. In portrait a 16:9 video sits above the chat; in
     landscape the chat docks beside the video (`min(380px, 44vw)`). Episodes, Chapters, Channels,
     and menus are modal sheets: bottom sheets with a drag-down grip in portrait (capped at 560 px
@@ -1050,11 +1053,14 @@ Files: `crates/mchub-web/src/player/ui/{mod.rs, controls.rs, seek_bar.rs, menus.
     previous/next, and volume (button plus slider; the slider is hidden on touch). Live TV shows
     the LIVE badge and programme progress instead. While `behind_live`, the badge becomes a
     "Go live" button (`aria-label="Jump to live"`).
-  - Right side: subtitles (CC), audio, episodes (channels on Live TV, with a TV icon),
-    chapters, settings, PiP, AirPlay (only when available, and in Settings below 400 px), and
-    fullscreen. CC looks "indicated" while a subtitle or an offset is active, and Settings while
-    one of its own options (quality, speed, aspect, repeat, skip segments, skip lengths) isn't
-    at its default.
+  - Right side: subtitles (CC), audio (with two or more tracks), episodes (channels on Live TV,
+    with a TV icon), chapters, settings, PiP, AirPlay (only when available; it steps aside first
+    when the dock is narrower than 760 px, or 1040 px in the wide layout), and fullscreen. CC
+    looks "indicated" while a subtitle or an offset is active, and Settings while one of its own
+    options (quality, speed, aspect, repeat, skip segments, skip lengths) isn't at its default.
+    In a phone-width dock (under 400 px), a live channel with captions and several audio tracks
+    drops the mute button (`M` and the device's volume keys still work) so the badge and every
+    `>= 44 px` control fit.
 - **Subtitles (CC) menu:** Off and each track. Tags show Forced, SDH, and the renderer only when the
   title doesn't already say so; burned-in tracks get an amber Burn-in tag. Below the list:
   - **Style** (subtitle appearance): size, color, background, outline (forced on when there's no
@@ -1075,7 +1081,7 @@ Files: `crates/mchub-web/src/player/ui/{mod.rs, controls.rs, seek_bar.rs, menus.
     skip buttons, arrow keys, seek slider, double-tap seek, and shortcuts dialog follow them.
   - Autoplay next (episodes with a next item only).
   - Repeat this video (session only, not on live; it suppresses Up Next).
-  - Picture-in-picture (mobile) and AirPlay (below 400 px).
+  - Picture-in-picture (mobile) and AirPlay (whenever it's available).
   - Playback info (stats panel).
   - Keyboard shortcuts (hidden on touch-only devices).
 - **Overlays:**
@@ -1098,7 +1104,8 @@ Files: `crates/mchub-web/src/player/ui/{mod.rs, controls.rs, seek_bar.rs, menus.
   - **Stats panel** (top-left, monospace values, scrollable). It is hidden behind the resume,
     end, and error cards, and polls the server only while visible. On compact layouts it stays
     clear of transport controls (hiding the centre row in compact landscape so the dock's play
-    button takes over, and capping its height above the centre row in portrait). It shows:
+    button takes over, and capping its height above the centre row in portrait). Subtitles
+    paint above it, so a cue stays readable over the panel. It shows:
     - engine and play method;
     - container and video/audio codecs;
     - resolution and decoded size;
@@ -1162,9 +1169,14 @@ Files: `crates/mchub-web/src/player/ui/{mod.rs, controls.rs, seek_bar.rs, menus.
     compact portrait (without Chat), skip back/forward and previous/next flank the centred
     play/pause button. In short landscape (`<= 520 px` tall), the centre transport row hides and
     play/pause, skip back/forward, and the time readout move into a compact two-row dock (leaving
-    previous/next to the Episodes/Channels sheet; when Chat is open beside the video, lower-priority
-    dock controls hide so every `>= 44 px` target fits). In portrait Chat, the centre transport row
+    previous/next to the Episodes/Channels sheet). On the narrowest phones (dock under 720 px)
+    the speed pill steps aside, then (under 660 px) the elapsed half of an "Ends at" readout;
+    when Chat is open beside the video, lower-priority dock controls hide so every `>= 44 px`
+    target fits. In portrait Chat, the centre transport row
     likewise hides and play/pause moves into the two-row dock so the 16:9 video stays unobstructed.
+    With Chat open on a phone (portrait or short landscape), the elapsed time and the chosen
+    readout (total, remaining, or "Ends at"; tap to cycle) sit either side of the seek bar in its
+    own row, and the speed shows in Settings.
   - Home poster play badges are always visible on touch devices.
 - **Mouse:** clicking the empty stage toggles play/pause after 190 ms, so a double click toggles
   fullscreen instead. Hover styles apply only on hover-capable devices.
@@ -1280,8 +1292,12 @@ The server-side snapshot work is in `crates/mchub-server/src/issues.rs` and
      - offers a "Back to watching" link (and a toast action after submitting) that returns to
        the item at the reported position (resuming when the position isn't known). The player
        tags the report's history entry, so from that entry the link goes back to the player's
-       own entry and starts there; the history gains no duplicate player entry, and the
-       player's Back still leads where it did before the report. Anywhere else it replaces the
+       own entry and starts there, then rewrites that entry to `/watch/{id}?t=<position>` so a
+       reload (and the synced workspace route, which Back/Forward now update like any
+       navigation) lands there too. The history gains no duplicate player entry, and the
+       player's Back still leads where it did before the report. If the player had switched to
+       another item in place since, the reported item opens there instead, and a second click
+       before the first lands is ignored. Anywhere else it replaces the
        report's entry with `/watch/{id}?t=<position>` (or `?start=resume`), which is also the
        link's address for opening in a new tab. Either way the player's Back never reopens the
        report.
