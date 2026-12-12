@@ -1,0 +1,11 @@
+{
+  "name": "mchub-player-vendor",
+  "private": true,
+  "description": "Offline build-only bundling manifest for McHub vendored player libraries. Node is never required to build or run McHub.",
+  "license": "MIT",
+  "dependencies": {
+    "abslink": "1.3.1",
+    "esbuild": "0.25.2",
+    "throughput": "1.0.2"
+  }
+}

@@ -1,0 +1,58 @@
+{
+  "TrackEvents": [
+    {
+      "Id": "1",
+      "Text": "Welcome to the McHub native video player demo.",
+      "StartPositionTicks": 10000000,
+      "EndPositionTicks": 30000000
+    },
+    {
+      "Id": "2",
+      "Text": "Intro sequence \u2014 try clicking Skip Intro.",
+      "StartPositionTicks": 35000000,
+      "EndPositionTicks": 75000000
+    },
+    {
+      "Id": "3",
+      "Text": "All video, audio, and thumbnails are 100% synthetic.",
+      "StartPositionTicks": 80000000,
+      "EndPositionTicks": 118000000
+    },
+    {
+      "Id": "4",
+      "Text": "Encoded as H.264 640x360 at 24 fps with 2-second keyframes.",
+      "StartPositionTicks": 130000000,
+      "EndPositionTicks": 175000000
+    },
+    {
+      "Id": "5",
+      "Text": "Scrub the timeline to preview the 320px trickplay sheet.",
+      "StartPositionTicks": 185000000,
+      "EndPositionTicks": 230000000
+    },
+    {
+      "Id": "6",
+      "Text": "Switch between plain WebVTT, TrackEvents JSON, and styled ASS.",
+      "StartPositionTicks": 240000000,
+      "EndPositionTicks": 285000000
+    },
+    {
+      "Id": "7",
+      "Text": "Chapters mark the cold open, intro, preview, and outro.",
+      "StartPositionTicks": 295000000,
+      "EndPositionTicks": 340000000
+    },
+    {
+      "Id": "8",
+      "Text": "Audio plays a calm harmonic stereo chord at 96 kb/s AAC.",
+      "StartPositionTicks": 345000000,
+      "EndPositionTicks": 378000000
+    },
+    {
+      "Id": "9",
+      "Text": "Outro sequence \u2014 ready for next-episode navigation.",
+      "StartPositionTicks": 385000000,
+      "EndPositionTicks": 442000000
+    }
+  ]
+}

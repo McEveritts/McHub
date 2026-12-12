@@ -28,6 +28,8 @@ struct SearchParams {
 struct ImageParams {
     #[serde(default)]
     max_width: Option<u32>,
+    #[serde(default)]
+    kind: Option<String>,
 }
 
 pub fn router() -> Router<Arc<AppState>> {
@@ -43,6 +45,7 @@ pub fn router() -> Router<Arc<AppState>> {
             "/jellyfin/quick-connect/authorize",
             post(qc_authorize_handler),
         )
+        .merge(crate::player::router())
 }
 
 async fn home_handler(
@@ -95,7 +98,14 @@ async fn item_image_handler(
     Path(item_id): Path<String>,
     Query(params): Query<ImageParams>,
 ) -> ApiResult<Response> {
-    jellyfin::proxy_item_image(&state, &auth, &item_id, params.max_width).await
+    jellyfin::proxy_item_image(
+        &state,
+        &auth,
+        &item_id,
+        params.max_width,
+        params.kind.as_deref(),
+    )
+    .await
 }
 
 async fn user_avatar_handler(

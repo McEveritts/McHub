@@ -4,6 +4,56 @@ All notable changes to **McHub** are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Internal Stable/Nightly updater & nightly release pipeline**: Self-updating `mchub-server` with Stable/Nightly channels, signed `POST /api/hub/webhooks/github-release` refresh webhook, opt-in UTC auto-update maintenance windows, rollback support, `build-info` / `release` CLI subcommands, and atomic GitHub pre-release + multi-arch GHCR `:nightly` publishing.
+- **FTS5 search, observability, Web Push & S3 backups (#11)**: Additive SQLite schema v10–v12 (`app_settings`, `chat_messages_fts` / `issues_fts`, `web_push_subscriptions`), `GET /api/hub/chat/search`, opt-in Prometheus `GET /metrics`, native `mchub-server healthcheck`, RFC 8291/8292 Web Push notifications, zero-dependency AWS SigV4 S3 backup uploads, precompressed `.br`/`.gz` static asset serving, and static musl `Dockerfile.distroless`.
+
+### Fixed
+- **Stale issue & chat thread self-healing (#13)**: Atomically clears matching `user_workspace_state` and `user_devices` references when issues or chat thread roots are deleted/purged, self-heals stale IDs on read/write and HTTP `404`, and hardens deep-link URL parameter decoding/stripping.
+- **Release binary glibc compatibility**: Builds Linux release tarballs (`x86_64` and `aarch64`) inside pinned `rust:1.100.1-bookworm` so linked binaries stay within `debian:bookworm-slim`'s `GLIBC_2.36` ABI envelope.
+- **Security & reliability hardening**: Peer-aware CSRF middleware, admin revalidation & updater step-up auth, Argon2id passphrase KDF with SQLite salt recovery, `spawn_blocking` SQLite offload, and WebSocket liveness checks.
+
+## [0.1.8-nightly.20261212] - 2026-12-12
+
+Nightly pre-release of 0.1.8 for trying the native player. The marketplace listing and the `latest` container image stay on 0.1.7. The SQLite schema stays v9, so you can go back to 0.1.7.
+
+### Added
+- **Native player (`/watch/{id}`)**: Movies, episodes and Live TV now play in McHub's own Leptos player instead of the embedded Jellyfin web client. The player is built on `<video>` with vendored, lazily loaded [hls.js](https://github.com/video-dev/hls.js) 1.7.5, [jassub](https://github.com/ThaUnknown/jassub) 2.5.38 (ASS/SSA) and [libbitsub](https://github.com/altqx/libbitsub) 1.13.3 (PGS/VobSub). All of them are served from `/player/vendor/` under the existing strict CSP, and `scripts/vendor_player_libs.sh` rebuilds them reproducibly.
+- **Playback API**:
+  - New `/api/hub/media/{item_id}/player`, `…/playback` and `…/playback/{handle}/…` endpoints wrap Jellyfin `PlaybackInfo`. The `DeviceProfile` is built on the server from a probe of the browser's codec support.
+  - Playback runs behind opaque 128-bit handles bound to the session, user and item.
+  - Direct streams (Range-aware) and HLS go through token-free proxies. Playlists are allowlisted and rewritten.
+  - Subtitles, font attachments, trickplay and chapter images are proxied too.
+  - Playback is reported to Jellyfin's `/Sessions/Playing` as start, progress, ping and stopped. The stop is also reported on `pagehide`, and idle handles are reaped after 5 minutes with their Live TV streams released.
+  - The Jellyfin token never reaches the browser.
+- **Player features**:
+  - resume prompt, or a direct resume from Continue Watching (`?start=resume`)
+  - audio tracks
+  - text, ASS (with attached fonts) and bitmap subtitles, plus a secondary subtitle with appearance and offset settings
+  - quality and bitrate cap
+  - media versions
+  - playback speed and aspect ratio
+  - chapters with trickplay thumbnails
+  - media segments with skip intro/credits, falling back to chapter names
+  - configurable skip lengths, an "Ends at" clock and repeat
+  - Up Next with autoplay
+  - episode, chapter and channel panels, with Live TV channel zapping and a "Go live" button after pausing
+  - picture-in-picture, fullscreen and AirPlay
+  - Media Session controls
+  - playback info
+  - full keyboard shortcuts (`?`) and touch double-tap seek
+  - an immersive, always-dark watch layout: on wide screens, panels dock beside the video; on phones and tablets, they become sheets
+- **Player integrations**:
+  - Home **Watch** buttons open the native player, with **Open in Jellyfin** kept as a secondary action.
+  - The player has a watch-party chat panel with `[m:ss]` seek chips.
+  - **Report a problem** pauses playback and pre-fills an issue with the playback context, Web browser and the player's diagnostics, with a "Back to watching" link that returns to the same position.
+- **Demo mode playback**: Demo items play an embedded sample clip, and `preview-*` ids drive every player state without a Jellyfin server.
+- **Docs**: [`docs/NATIVE_PLAYER.md`](docs/NATIVE_PLAYER.md) covers the architecture, security model, API, Jellyfin 12.4 behaviour, UI, integrations, licensing and the parity matrix.
+
+### Changed
+- **Session teardown stops playback**: Logout, session revocation (single and "sign out other sessions"), suspensions and McHub data deletion now stop the affected native-player sessions in Jellyfin (reporting `Stopped` and releasing Live TV streams) before the Jellyfin logout.
+- **Service worker**: `sw.js` routes same-origin `/api/*` traffic straight to the network with the Service Worker Static Routing API (Chromium 123+). It also relays the player's unload-time stop report, so closing a tab no longer leaves the Jellyfin session "playing".
+
 ## [0.1.7] - 2026-12-11
 
 ### Changed

@@ -2200,19 +2200,27 @@ async fn handle_ws(state: Arc<AppState>, mut auth: AuthUser, mut socket: WebSock
                     send_ws_close(&mut socket, WS_CLOSE_RESYNC_CODE, "keepalive_timeout").await;
                     break;
                 }
+                enum KeepaliveStatus {
+                    Valid { is_admin: bool },
+                    SessionMissing,
+                    Banned,
+                    Error,
+                }
                 let db = state.db.clone();
                 let token_hash = auth.session.token_hash.clone();
                 let uid_check = uid.clone();
-                let session_is_admin =
-                    match tokio::task::spawn_blocking(move || -> ApiResult<Option<bool>> {
+                let status =
+                    match tokio::task::spawn_blocking(move || -> ApiResult<KeepaliveStatus> {
                         let Some(session) = db.get_session(&token_hash)? else {
-                            return Ok(None);
+                            return Ok(KeepaliveStatus::SessionMissing);
                         };
                         if db.get_active_ban(&uid_check)?.is_some() {
                             let _ = db.delete_session(&token_hash);
-                            return Ok(None);
+                            return Ok(KeepaliveStatus::Banned);
                         }
-                        Ok(Some(session.user.is_admin))
+                        Ok(KeepaliveStatus::Valid {
+                            is_admin: session.user.is_admin,
+                        })
                     })
                     .await
                     {
@@ -2223,7 +2231,7 @@ async fn handle_ws(state: Arc<AppState>, mut auth: AuthUser, mut socket: WebSock
                                 user_id = %uid,
                                 "Failed checking WebSocket session during keepalive"
                             );
-                            None
+                            KeepaliveStatus::Error
                         }
                         Err(err) => {
                             warn!(
@@ -2231,22 +2239,47 @@ async fn handle_ws(state: Arc<AppState>, mut auth: AuthUser, mut socket: WebSock
                                 user_id = %uid,
                                 "Blocking task failed checking WebSocket session during keepalive"
                             );
-                            None
+                            KeepaliveStatus::Error
                         }
                     };
-                let Some(is_admin) = session_is_admin else {
-                    send_ws_close(&mut socket, WS_CLOSE_SESSION_REVOKED_CODE, "session_revoked").await;
-                    break;
-                };
-                if is_admin != auth.session.user.is_admin {
-                    auth.session.user.is_admin = is_admin;
-                    state.chat.sync_user_admin_flag(&uid, is_admin);
-                }
-                if let Err(ApiError::Unauthorized(_) | ApiError::Forbidden(_)) =
-                    crate::jellyfin::revalidate_session(&state, &mut auth, false).await
-                {
-                    send_ws_close(&mut socket, WS_CLOSE_SESSION_REVOKED_CODE, "session_revoked").await;
-                    break;
+                match status {
+                    KeepaliveStatus::Valid { is_admin } => {
+                        if is_admin != auth.session.user.is_admin {
+                            auth.session.user.is_admin = is_admin;
+                            state.chat.sync_user_admin_flag(&uid, is_admin);
+                        }
+                        if let Err(ApiError::Unauthorized(_) | ApiError::Forbidden(_)) =
+                            crate::jellyfin::revalidate_session(&state, &mut auth, false).await
+                        {
+                            let drained = state.player.drain_session(&auth.session.token_hash);
+                            crate::player::spawn_teardown(&state, drained);
+                            send_ws_close(&mut socket, WS_CLOSE_SESSION_REVOKED_CODE, "session_revoked").await;
+                            break;
+                        }
+                    }
+                    KeepaliveStatus::Banned => {
+                        state
+                            .session_validation_cache
+                            .invalidate(&auth.session.token_hash);
+                        state
+                            .session_last_seen_throttle
+                            .invalidate(&auth.session.token_hash);
+                        let mut drained = state.player.drain_user(&uid);
+                        drained.extend(state.player.drain_session(&auth.session.token_hash));
+                        crate::player::spawn_teardown(&state, drained);
+                        send_ws_close(&mut socket, WS_CLOSE_SESSION_REVOKED_CODE, "session_revoked").await;
+                        break;
+                    }
+                    KeepaliveStatus::SessionMissing => {
+                        let drained = state.player.drain_session(&auth.session.token_hash);
+                        crate::player::spawn_teardown(&state, drained);
+                        send_ws_close(&mut socket, WS_CLOSE_SESSION_REVOKED_CODE, "session_revoked").await;
+                        break;
+                    }
+                    KeepaliveStatus::Error => {
+                        send_ws_close(&mut socket, WS_CLOSE_SESSION_REVOKED_CODE, "session_revoked").await;
+                        break;
+                    }
                 }
                 if send_ws_message(&mut socket, Message::Ping(Bytes::new()), WS_SEND_TIMEOUT)
                     .await
