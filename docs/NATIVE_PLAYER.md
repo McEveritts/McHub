@@ -989,6 +989,19 @@ Files: `crates/mchub-web/src/player/ui/{mod.rs, controls.rs, seek_bar.rs, menus.
     to the remaining width instead of being covered. Shortcuts keep working and the OSD isn't
     pinned. Menus are popovers; CC and Audio anchor above their buttons, clamped to the stage
     and clear of a docked panel.
+  - The dock is an inline-size container (`mhp-dock`). As a docked panel or a long time readout
+    crowds it, controls step aside in this order:
+    1. the speed pill;
+    2. the volume slider;
+    3. previous/next (VOD);
+    4. Chapters;
+    5. skip back/forward;
+    6. the elapsed part of an "Ends at" readout;
+    7. previous/next channel (Live TV).
+
+    Each stays reachable from the keyboard, the Episodes/Channels panel, the seek bar, or
+    Settings. As a last resort the time readout truncates, so the two button groups never
+    overlap or leave the dock.
   - **Compact:** Chat keeps the video visible. In portrait a 16:9 video sits above the chat; in
     landscape the chat docks beside the video (`min(380px, 44vw)`). Episodes, Chapters, Channels,
     and menus are modal sheets: bottom sheets with a drag-down grip in portrait (capped at 560 px

@@ -1055,6 +1055,7 @@ pub fn BottomBar(
                                     id="mhp-btn-time"
                                     type="button"
                                     class="mh-player-time-btn mh-player-desktop-ctrl"
+                                    data-mode=move || ui.time_mode.get().attr()
                                     aria-label=move || {
                                         format!(
                                             "{} / {}, {}",
@@ -1071,7 +1072,7 @@ pub fn BottomBar(
                                         ui.bump_osd(controller);
                                     }
                                 >
-                                    <span>{elapsed_text}</span>
+                                    <span class="mh-player-time-cur">{elapsed_text}</span>
                                     <span class="mh-player-time-sep" aria-hidden="true">"/"</span>
                                     <span class="mh-player-time-total">{secondary_time_text}</span>
                                 </button>

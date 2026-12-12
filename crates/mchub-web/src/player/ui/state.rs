@@ -84,6 +84,15 @@ impl TimeDisplayMode {
             Self::EndsAt => Self::Total,
         }
     }
+
+    /// `data-mode` value on the time button, for layout rules.
+    pub fn attr(self) -> &'static str {
+        match self {
+            Self::Total => "total",
+            Self::Remaining => "remaining",
+            Self::EndsAt => "ends-at",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

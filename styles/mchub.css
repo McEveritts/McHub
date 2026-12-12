@@ -10038,8 +10038,10 @@ html[data-theme="light"] .mh-player {
   font-variant-numeric: tabular-nums;
 }
 
-/* Bottom control dock */
+/* Bottom control dock. Always as wide as its insets allow, so it can be an inline-size container
+   that the wide layout's controls row queries (see the docked-panel rules below). */
 .mh-player-bottom {
+  container: mhp-dock / inline-size;
   position: absolute;
   left: calc(var(--mhp-inset) + env(safe-area-inset-left, 0px));
   right: calc(var(--mhp-inset) + env(safe-area-inset-right, 0px));
@@ -11961,6 +11963,71 @@ html[data-theme="light"] .mh-player {
 
   .mh-player-time-btn {
     font-size: var(--af-ts-sm);
+  }
+
+  /* A docked panel narrows the dock (to about 520px at 960px wide), and a long time readout
+     ("1:06:42 / Ends at 12:09 PM") or the speed pill widens the row. Lower-priority controls step
+     aside as the dock shrinks (the speed pill first: Settings shows the speed and lights its
+     dot), each still reachable from the keyboard, the Episodes/Channels panel, the seek bar, or
+     Settings. As a last resort the time readout truncates instead of letting the groups overlap. */
+  .mh-player-controls-right {
+    flex-shrink: 0;
+  }
+
+  .mh-player-controls-row .mh-player-time-btn {
+    min-width: 0;
+    overflow: hidden;
+  }
+
+  .mh-player-controls-row .mh-player-time-total {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  @container mhp-dock (max-width: 999px) {
+    .mh-player-controls-row .mh-player-rate-pill {
+      display: none;
+    }
+  }
+
+  @container mhp-dock (max-width: 919px) {
+    .mh-player-controls-row .mh-player-vol-wrap {
+      display: none;
+    }
+  }
+
+  @container mhp-dock (max-width: 829px) {
+    .mh-player-controls-row:not(.mh-player-controls-row--live) #mhp-btn-prev,
+    .mh-player-controls-row:not(.mh-player-controls-row--live) #mhp-btn-next {
+      display: none;
+    }
+  }
+
+  @container mhp-dock (max-width: 734px) {
+    .mh-player-controls-row #mhp-btn-chapters {
+      display: none;
+    }
+  }
+
+  @container mhp-dock (max-width: 689px) {
+    .mh-player-controls-row .mh-player-skip-ctrl {
+      display: none;
+    }
+  }
+
+  @container mhp-dock (max-width: 569px) {
+    .mh-player-time-btn[data-mode="ends-at"] .mh-player-time-cur,
+    .mh-player-time-btn[data-mode="ends-at"] .mh-player-time-sep {
+      display: none;
+    }
+  }
+
+  @container mhp-dock (max-width: 559px) {
+    .mh-player-controls-row #mhp-btn-prev,
+    .mh-player-controls-row #mhp-btn-next {
+      display: none;
+    }
   }
 }
 
