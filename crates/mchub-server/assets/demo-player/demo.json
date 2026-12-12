@@ -1,0 +1,128 @@
+{
+  "title": "McHub Demo",
+  "license": "MIT (100% synthetic generated assets)",
+  "durationSeconds": 45.0,
+  "durationTicks": 450000000,
+  "keyframeIntervalSeconds": 2,
+  "chapters": [
+    {
+      "Name": "Cold Open",
+      "StartSeconds": 0.0,
+      "EndSeconds": 3.0,
+      "StartPositionTicks": 0,
+      "EndPositionTicks": 30000000
+    },
+    {
+      "Name": "Intro",
+      "StartSeconds": 3.0,
+      "EndSeconds": 12.0,
+      "StartPositionTicks": 30000000,
+      "EndPositionTicks": 120000000
+    },
+    {
+      "Name": "Feature Preview",
+      "StartSeconds": 12.0,
+      "EndSeconds": 38.0,
+      "StartPositionTicks": 120000000,
+      "EndPositionTicks": 380000000
+    },
+    {
+      "Name": "Outro",
+      "StartSeconds": 38.0,
+      "EndSeconds": 45.0,
+      "StartPositionTicks": 380000000,
+      "EndPositionTicks": 450000000
+    }
+  ],
+  "suggestedMediaSegments": [
+    {
+      "Type": "Intro",
+      "StartSeconds": 3.0,
+      "EndSeconds": 12.0,
+      "StartTicks": 30000000,
+      "EndTicks": 120000000
+    },
+    {
+      "Type": "Outro",
+      "StartSeconds": 38.0,
+      "EndSeconds": 45.0,
+      "StartTicks": 380000000,
+      "EndTicks": 450000000
+    }
+  ],
+  "trickplay": {
+    "file": "demo-trickplay-320.jpg",
+    "intervalSeconds": 2,
+    "intervalMs": 2000,
+    "thumbnailWidth": 320,
+    "thumbnailHeight": 180,
+    "tileColumns": 5,
+    "tileRows": 5,
+    "sheetWidth": 1600,
+    "sheetHeight": 900,
+    "thumbnailCount": 23,
+    "timestampsSeconds": [
+      0,
+      2,
+      4,
+      6,
+      8,
+      10,
+      12,
+      14,
+      16,
+      18,
+      20,
+      22,
+      24,
+      26,
+      28,
+      30,
+      32,
+      34,
+      36,
+      38,
+      40,
+      42,
+      44
+    ]
+  },
+  "subtitles": [
+    {
+      "language": "eng",
+      "format": "vtt",
+      "file": "demo.en.vtt",
+      "cueCount": 9
+    },
+    {
+      "language": "eng",
+      "format": "ass",
+      "file": "demo.styled.ass",
+      "styles": [
+        "Default",
+        "Banner"
+      ],
+      "fonts": [
+        "DejaVu Sans"
+      ]
+    },
+    {
+      "language": "eng",
+      "format": "jellyfin-track-events-json",
+      "file": "demo.en.tracks.json",
+      "cueCount": 9
+    }
+  ],
+  "fileSizesBytes": {
+    "demo.mp4": 1037525,
+    "demo.en.vtt": 795,
+    "demo.styled.ass": 2219,
+    "demo.en.tracks.json": 1616,
+    "demo-trickplay-320.jpg": 100130,
+    "demo.json": 4966
+  },
+  "ffmpegCommands": {
+    "demo.mp4": "ffmpeg -hide_banner -loglevel error -y -f lavfi -i color=c=0x1b2a4a:s=160x90:r=24:d=45 -f lavfi -i 'aevalsrc=0.055*sin(2*PI*261.63*t)+0.04*sin(2*PI*329.63*t)*(0.75+0.25*sin(2*PI*0.11*t))+0.03*sin(2*PI*392.00*t)+0.02*sin(2*PI*493.88*t)|0.055*sin(2*PI*261.63*t)+0.04*sin(2*PI*329.63*t)*(0.75+0.25*cos(2*PI*0.11*t))+0.03*sin(2*PI*392.50*t)+0.02*sin(2*PI*493.88*t):s=48000:d=45' -i _chapters.ffmeta -map 0:v:0 -map 1:a:0 -map_metadata 2 -map_chapters 2 -vf 'geq=r='\"'\"'36+28*sin(2*PI*(X/W*0.7+T/15))+14*cos(2*PI*(Y/H*0.5-T/22))'\"'\"':g='\"'\"'58+34*sin(2*PI*(X/W*0.5+Y/H*0.6+T/18+0.25))'\"'\"':b='\"'\"'102+48*cos(2*PI*(Y/H*0.7-X/W*0.4+T/20))'\"'\"',scale=640:360:flags=bicubic,format=yuv420p,drawbox=x=0:y=0:w=iw:h=ih:color=0x14304d@0.35:t=fill:enable='\"'\"'between(t,3,12)'\"'\"',drawbox=x=0:y=0:w=iw:h=ih:color=0x2d1b46@0.38:t=fill:enable='\"'\"'between(t,38,45)'\"'\"',drawbox=x=110:y=84:w=420:h=168:color=black@0.38:t=fill,drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf:text='\"'\"'McHub Demo'\"'\"':x=(w-text_w)/2:y=108:fontsize=40:fontcolor=white,drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf:text='\"'\"'%{pts\\:hms}'\"'\"':x=(w-text_w)/2:y=172:fontsize=34:fontcolor=0x80e5ff,drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf:text='\"'\"'INTRO'\"'\"':x=24:y=20:fontsize=18:fontcolor=0xffe082:box=1:boxcolor=black@0.45:boxborderw=6:enable='\"'\"'between(t,3,12)'\"'\"',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf:text='\"'\"'OUTRO'\"'\"':x=24:y=20:fontsize=18:fontcolor=0xd4a5ff:box=1:boxcolor=black@0.45:boxborderw=6:enable='\"'\"'between(t,38,45)'\"'\"'' -af afade=t=in:st=0:d=1.5,afade=t=out:st=43:d=2 -c:v libx264 -preset medium -profile:v high -level:v 3.1 -pix_fmt yuv420p -b:v 80k -maxrate 110k -bufsize 220k -g 48 -keyint_min 48 -sc_threshold 0 -c:a aac -profile:a aac_low -ac 2 -ar 48000 -b:a 96k -metadata:s:a:0 language=eng -metadata:s:a:0 title=Stereo -movflags +faststart demo.mp4",
+    "demo-trickplay-320.jpg": "ffmpeg -hide_banner -loglevel error -y -i demo.mp4 -vf 'select='\"'\"'isnan(prev_selected_t)+gte(t-prev_selected_t,2-0.001)'\"'\"',scale=320:180,tile=5x5' -fps_mode vfr -frames:v 1 -q:v 6 demo-trickplay-320.jpg"
+  }
+}

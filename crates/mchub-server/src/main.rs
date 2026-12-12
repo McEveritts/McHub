@@ -37,6 +37,8 @@ async fn main() -> anyhow::Result<()> {
         prune_interval.tick().await;
         let mut alert_retry_interval = tokio::time::interval(Duration::from_secs(30));
         alert_retry_interval.tick().await;
+        let mut player_reaper_interval = tokio::time::interval(Duration::from_secs(30));
+        player_reaper_interval.tick().await;
         let mut retention_interval = tokio::time::interval_at(
             tokio::time::Instant::now() + Duration::from_secs(60),
             Duration::from_secs(24 * 60 * 60),
@@ -112,6 +114,12 @@ async fn main() -> anyhow::Result<()> {
                             failed = report.failed,
                             "Processed alert outbox tick"
                         );
+                    }
+                }
+                _ = player_reaper_interval.tick() => {
+                    let reaped = mchub_server::player::spawn_reap_idle_handles(&pruner_state);
+                    if reaped > 0 {
+                        tracing::debug!(reaped, "Reaped idle native-player stream handles");
                     }
                 }
                 _ = pruner_shutdown.changed() => {

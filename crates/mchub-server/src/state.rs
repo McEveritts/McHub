@@ -519,7 +519,15 @@ pub struct AppState {
     pub crypto: Crypto,
     pub http: reqwest::Client,
     pub proxy_http: reqwest::Client,
+    pub media_http: reqwest::Client,
     pub chat: ChatHub,
+    pub player: Arc<crate::player::PlayerRegistry>,
+    pub media_concurrency: crate::player::MediaConcurrencyGuard,
+    pub player_item_limiter: LoginRateLimiter,
+    pub player_playback_limiter: LoginRateLimiter,
+    pub player_events_limiter: LoginRateLimiter,
+    pub player_stats_limiter: LoginRateLimiter,
+    pub player_bitrate_limiter: LoginRateLimiter,
     pub login_limiter: AuthRateLimiter,
     pub seerr_connect_limiter: AuthRateLimiter,
     pub quick_connect_limiter: AuthRateLimiter,
@@ -574,6 +582,17 @@ impl AppState {
             .build()
             .context("Failed to build proxy HTTP client")?;
 
+        let media_http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(120))
+            .redirect(reqwest::redirect::Policy::none())
+            .no_gzip()
+            .no_brotli()
+            .no_deflate()
+            .user_agent(concat!("McHub/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .context("Failed to build media streaming HTTP client")?;
+
         let chat_limiter = LoginRateLimiter::new(
             config.chat_rate_limit_max,
             std::time::Duration::from_secs(config.chat_rate_limit_window_secs),
@@ -592,7 +611,15 @@ impl AppState {
             crypto,
             http,
             proxy_http,
+            media_http,
             chat: ChatHub::new(),
+            player: Arc::new(crate::player::PlayerRegistry::new()),
+            media_concurrency: crate::player::MediaConcurrencyGuard::default(),
+            player_item_limiter: LoginRateLimiter::new(60, Duration::from_secs(60)),
+            player_playback_limiter: LoginRateLimiter::new(30, Duration::from_secs(60)),
+            player_events_limiter: LoginRateLimiter::new(240, Duration::from_secs(60)),
+            player_stats_limiter: LoginRateLimiter::new(30, Duration::from_secs(60)),
+            player_bitrate_limiter: LoginRateLimiter::new(6, Duration::from_secs(60)),
             login_limiter: AuthRateLimiter::new(
                 20,
                 Duration::from_secs(60),

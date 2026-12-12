@@ -7,6 +7,7 @@ pub mod components;
 pub mod icons;
 pub mod modals;
 pub mod pages;
+pub mod player;
 pub mod report_modal;
 pub mod sessions;
 pub mod shell;
@@ -20,10 +21,11 @@ use leptos::prelude::*;
 use mchub_models::{
     AdminReportsResponse, Announcement, AnnouncementsResponse, ChannelsResponse, ConnectedDevice,
     DeviceFormFactor, IssueListResponse, MediaItem, MediaKind, MediaRef, NotificationItem,
-    NotificationPrefs, NotificationsResponse, PublicConfig, SessionResponse, SyncSnapshotResponse,
-    SyncedDraft, UpdateWorkspaceStateRequest, UpsertDraftRequest, UserSummary, UserWorkspaceState,
-    WsClientEvent, WsServerEvent,
+    NotificationPrefs, NotificationsResponse, Platform, PublicConfig, SessionResponse,
+    SyncSnapshotResponse, SyncedDraft, UpdateWorkspaceStateRequest, UpsertDraftRequest,
+    UserSummary, UserWorkspaceState, WsClientEvent, WsServerEvent,
 };
+use wasm_bindgen::JsValue;
 use wasm_bindgen_futures::spawn_local;
 
 const THEME_STORAGE_KEY: &str = "mchub_theme";
@@ -40,6 +42,8 @@ pub enum Route {
     Issues,
     Guide,
     Login,
+    /// Native player at `/watch/{item_id}` (item id is read from `AppContext::path`).
+    Watch,
 }
 
 impl Route {
@@ -52,11 +56,13 @@ impl Route {
             "/issues" => Route::Issues,
             "/guide" => Route::Guide,
             "/login" => Route::Login,
+            "/watch" => Route::Watch,
             p if p.starts_with("/seerr/") => Route::Seerr,
             p if p.starts_with("/discuss/") => Route::Discuss,
             p if p.starts_with("/issues/") => Route::Issues,
             p if p.starts_with("/guide/") => Route::Guide,
             p if p.starts_with("/login/") => Route::Login,
+            p if p.starts_with("/watch/") => Route::Watch,
             _ => Route::Home,
         }
     }
@@ -69,6 +75,7 @@ impl Route {
             Route::Issues => "Help & Fixes",
             Route::Guide => "TV & App Setup",
             Route::Login => "Sign in",
+            Route::Watch => "Watching",
         }
     }
 
@@ -80,6 +87,7 @@ impl Route {
             Route::Issues => "Help",
             Route::Guide => "TV Setup",
             Route::Login => "Sign in",
+            Route::Watch => "Watch",
         }
     }
 
@@ -91,11 +99,17 @@ impl Route {
             Route::Issues => "Report playback problems and track fixes",
             Route::Guide => "Connect your TV, phone, or computer",
             Route::Login => "Sign in with your media account",
+            Route::Watch => "Play movies, shows, and live TV in McHub",
         }
     }
 
     pub fn is_full_bleed(self) -> bool {
-        matches!(self, Route::Seerr | Route::Discuss)
+        matches!(self, Route::Seerr | Route::Discuss | Route::Watch)
+    }
+
+    /// Routes that cover the whole viewport (no sidebar, header, or mobile nav).
+    pub fn is_immersive(self) -> bool {
+        matches!(self, Route::Watch)
     }
 }
 
@@ -111,6 +125,86 @@ pub struct PendingIssueDraft {
     pub media_item_id: Option<String>,
     pub media_title: String,
     pub media_detail: Option<String>,
+    /// Preselected device platform when handed off from the native player.
+    pub platform: Option<Platform>,
+    /// True when opened from `/watch/{id}` so the form auto-applies device & playback context.
+    pub from_native_player: bool,
+    /// Optional client-side player diagnostics (play method, codecs, bitrate, errors).
+    pub diagnostics: Option<String>,
+    /// Where "Back to watching" resumes, in whole seconds; `None` for live TV or an unknown
+    /// position.
+    pub return_position_secs: Option<u64>,
+}
+
+/// The `/watch` path "Back to watching" returns to: the reported position when it's known,
+/// otherwise the saved resume point. Live TV ignores both and joins live.
+pub fn watch_return_path(item_id: &str, position_secs: Option<u64>) -> String {
+    match position_secs.filter(|p| *p >= 1) {
+        Some(pos) => format!("/watch/{item_id}?t={pos}"),
+        None => format!("/watch/{item_id}?start=resume"),
+    }
+}
+
+/// Pure history eligibility rule for the player's Back button:
+/// `history.back()` is safe only when the current `/watch` history entry was pushed directly
+/// from an in-app non-immersive, non-login route (or preserved via `replace_path` across
+/// in-player episode/channel switches). Forward navigation away from a directly-opened `/watch`
+/// (e.g. to `/issues?new=1`) followed by browser Back must NEVER make player Back leave the app.
+pub(crate) fn compute_watch_back_eligible(
+    prev_route: Route,
+    next_route: Route,
+    prev_eligible: bool,
+    is_replace: bool,
+) -> bool {
+    if !next_route.is_immersive() {
+        return false;
+    }
+    if is_replace {
+        prev_route.is_immersive() && prev_eligible
+    } else {
+        !prev_route.is_immersive() && prev_route != Route::Login
+    }
+}
+
+fn push_url_with_watch_back(path: &str, eligible: bool) {
+    if let Some(window) = web_sys::window() {
+        if let Ok(history) = window.history() {
+            let _ = history.push_state_with_url(&JsValue::from_bool(eligible), "", Some(path));
+        }
+    }
+}
+
+fn replace_url_with_watch_back(path: &str, eligible: bool) {
+    if let Some(window) = web_sys::window() {
+        if let Ok(history) = window.history() {
+            let _ = history.replace_state_with_url(&JsValue::from_bool(eligible), "", Some(path));
+        }
+    }
+}
+
+fn read_watch_back_from_history() -> bool {
+    web_sys::window()
+        .and_then(|w| w.history().ok())
+        .and_then(|h| h.state().ok())
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+/// History state of a report entry that the player's "Report a problem" pushed, followed by the
+/// reported item id and this page load's start time. The entry right behind it is that item's
+/// player, and stepping back to it stays in this document only while the page hasn't reloaded,
+/// so a reloaded report page no longer matches and replaces its entry instead.
+const REPORT_FROM_WATCH_STATE: &str = "mchub:report-from-watch:";
+
+fn report_from_watch_state(item_id: &str) -> String {
+    let page_load = web_sys::window()
+        .and_then(|w| w.performance())
+        .map_or(0.0, |p| p.time_origin());
+    format!("{REPORT_FROM_WATCH_STATE}{item_id}@{page_load:.3}")
+}
+
+fn current_history_state_string() -> Option<String> {
+    web_sys::window()?.history().ok()?.state().ok()?.as_string()
 }
 
 #[derive(Clone)]
@@ -509,6 +603,15 @@ pub struct AppContext {
     pub follow_live_devices: RwSignal<bool>,
     pub last_remote_sync_label: RwSignal<Option<String>>,
     pub continuity_resume: RwSignal<Option<(String, String, String)>>,
+    /// True when the latest navigation was applied from another device's synced route
+    /// (`follow_live_devices`), not from a gesture in this tab. The player must not autoplay then.
+    pub nav_is_remote: RwSignal<bool>,
+    /// True when the active `/watch` history entry was reached from an in-app non-watch,
+    /// non-login route so the player's Back button can safely call `history.back()`.
+    pub can_history_back_from_watch: RwSignal<bool>,
+    /// Set while "Back to watching" steps back to the player's own history entry, whose URL
+    /// doesn't carry the position: the item id and whole seconds (`None` resumes).
+    watch_return_start: StoredValue<Option<(String, Option<u64>)>>,
     suppress_route_sync: RwSignal<bool>,
     toast_seq: RwSignal<u64>,
     ws_out_seq: RwSignal<u64>,
@@ -519,26 +622,126 @@ pub struct AppContext {
 impl AppContext {
     pub fn navigate(&self, path: &str) {
         let normalized = if path.is_empty() { "/" } else { path };
+        let prev_route = self.route.get_untracked();
         let next_route = Route::from_path(normalized);
-        api::push_url(normalized);
+        let watch_back = compute_watch_back_eligible(prev_route, next_route, false, false);
+        push_url_with_watch_back(normalized, watch_back);
+        self.can_history_back_from_watch.set(watch_back);
+        self.watch_return_start.set_value(None);
+        self.nav_is_remote
+            .set(self.suppress_route_sync.get_untracked());
         self.path.set(normalized.to_string());
         self.route.set(next_route);
 
+        self.clear_continuity_resume_for(normalized);
+        self.sync_route(normalized, next_route);
+    }
+
+    /// Drop the "continue where you left off" offer once this tab is on that path.
+    fn clear_continuity_resume_for(&self, path: &str) {
         if let Some((resume_path, _, _)) = self.continuity_resume.get_untracked() {
-            if resume_path == normalized {
+            if resume_path == path {
                 self.continuity_resume.set(None);
             }
         }
+    }
 
+    /// Record the route this tab moved to in the synced workspace state, so following devices
+    /// and the continuity offer see where it is. Skipped for moves applied from another device
+    /// (`navigate_without_sync`) and for the login page.
+    fn sync_route(&self, path: &str, route: Route) {
         if self.session.get_untracked().is_some()
             && !self.suppress_route_sync.get_untracked()
-            && next_route != Route::Login
+            && route != Route::Login
         {
             let mut patch = self.new_workspace_patch();
-            patch.last_path = Some(normalized.to_string());
-            patch.last_activity_summary = Some(next_route.title().to_string());
+            patch.last_path = Some(path.to_string());
+            patch.last_activity_summary = Some(route.title().to_string());
             self.push_workspace_patch(patch);
         }
+    }
+
+    /// Replace the current history entry instead of pushing a new one (no extra Back step).
+    /// The route signal is only written when it changes, so the mounted page stays mounted;
+    /// the player uses this for in-place episode, version, and channel changes.
+    pub fn replace_path(&self, path: &str) {
+        let normalized = if path.is_empty() { "/" } else { path };
+        let prev_route = self.route.get_untracked();
+        let next_route = Route::from_path(normalized);
+        let prev_eligible = self.can_history_back_from_watch.get_untracked();
+        let watch_back = compute_watch_back_eligible(prev_route, next_route, prev_eligible, true);
+        replace_url_with_watch_back(normalized, watch_back);
+        self.can_history_back_from_watch.set(watch_back);
+        self.nav_is_remote.set(false);
+        self.path.set(normalized.to_string());
+        if prev_route != next_route {
+            self.route.set(next_route);
+        }
+        self.sync_route(normalized, next_route);
+    }
+
+    /// Open the report page from the player for `item_id`, tagging the new history entry so
+    /// "Back to watching" can return to the player's entry instead of adding another one.
+    pub fn navigate_to_report_from_watch(&self, path: &str, item_id: Option<&str>) {
+        self.navigate(path);
+        let Some(item_id) = item_id else {
+            return;
+        };
+        if let Some(history) = web_sys::window().and_then(|w| w.history().ok()) {
+            let state = JsValue::from_str(&report_from_watch_state(item_id));
+            let _ = history.replace_state(&state, "");
+        }
+    }
+
+    /// Leave the report page for the player of `item_id` at `position_secs` (whole seconds;
+    /// `None` resumes). If this entry came from that player's "Report a problem", go back to the
+    /// player's own entry: the history gains no duplicate player entry and the player's Back
+    /// keeps its destination. Otherwise replace this entry with the player.
+    pub fn return_to_watch(&self, item_id: &str, position_secs: Option<u64>) {
+        // A second activation before the first traversal lands (a double click, or the toast
+        // and the page link) would step back past the player.
+        if self.watch_return_start.with_value(Option::is_some) {
+            return;
+        }
+        let from_player =
+            current_history_state_string().is_some_and(|s| s == report_from_watch_state(item_id));
+        if from_player {
+            // A tab restored with only this entry has no player entry behind it.
+            if let Some(history) = web_sys::window()
+                .and_then(|w| w.history().ok())
+                .filter(|h| h.length().is_ok_and(|len| len > 1))
+            {
+                self.watch_return_start
+                    .set_value(Some((item_id.to_string(), position_secs)));
+                if history.back().is_ok() {
+                    return;
+                }
+                self.watch_return_start.set_value(None);
+            }
+        }
+        self.replace_path(&watch_return_path(item_id, position_secs));
+    }
+
+    /// The path a Back / Forward traversal shows. A pending "Back to watching" settles here: when
+    /// it lands on a player entry, that entry is rewritten to open the reported item at its
+    /// position (it still carries how it was first opened, say `?t=30` from a chat timestamp, or
+    /// shows another item the player switched to in place while the report was ahead). The
+    /// player, a reload, and the synced route then all see that one path. Any other landing
+    /// drops it.
+    fn resolve_watch_return(&self, landed_path: String) -> String {
+        let Some((item_id, position_secs)) = self
+            .watch_return_start
+            .try_update_value(|slot| slot.take())
+            .flatten()
+        else {
+            return landed_path;
+        };
+        if crate::pages::watch::watch_item_id(&landed_path).is_none() {
+            return landed_path;
+        }
+        let path = watch_return_path(&item_id, position_secs);
+        replace_url_with_watch_back(&path, read_watch_back_from_history());
+        path
     }
 
     pub(crate) fn navigate_without_sync(&self, path: &str) {
@@ -558,6 +761,9 @@ impl AppContext {
     }
 
     pub fn clear_session_state(&self) {
+        let _ = self
+            .watch_return_start
+            .try_update_value(|slot| *slot = None);
         let _ = self.session.try_set(None);
         let _ = self.auth_loading.try_set(false);
         let _ = self.ws_connected.try_set(false);
@@ -1031,6 +1237,12 @@ impl AppContext {
         self.ws_out_seq.set(seq);
     }
 
+    pub fn open_watch(&self, item_id: &str) {
+        if mchub_models::is_safe_media_id(item_id) {
+            self.navigate(&format!("/watch/{item_id}"));
+        }
+    }
+
     pub fn open_discuss_with_media(&self, item: &MediaItem) {
         let channel = item.kind.default_channel().to_string();
         let subtitle = item
@@ -1066,6 +1278,10 @@ impl AppContext {
             media_item_id: Some(item.id.clone()),
             media_title: item.title.clone(),
             media_detail,
+            platform: None,
+            from_native_player: false,
+            diagnostics: None,
+            return_position_secs: None,
         }));
         self.navigate("/issues?new=1");
     }
@@ -1248,6 +1464,7 @@ pub fn App() -> impl IntoView {
 
     let initial_path = format!("{}{}", api::current_pathname(), api::current_search());
     let initial_route = Route::from_path(&initial_path);
+    let initial_watch_back = initial_route.is_immersive() && read_watch_back_from_history();
 
     let ctx = AppContext {
         route: RwSignal::new(initial_route),
@@ -1286,6 +1503,9 @@ pub fn App() -> impl IntoView {
         follow_live_devices: RwSignal::new(false),
         last_remote_sync_label: RwSignal::new(None),
         continuity_resume: RwSignal::new(None),
+        nav_is_remote: RwSignal::new(false),
+        can_history_back_from_watch: RwSignal::new(initial_watch_back),
+        watch_return_start: StoredValue::new(None),
         suppress_route_sync: RwSignal::new(false),
         toast_seq: RwSignal::new(0),
         ws_out_seq: RwSignal::new(0),
@@ -1309,9 +1529,16 @@ pub fn App() -> impl IntoView {
     let popstate_listener = StoredValue::new_local(None::<EventListener>);
     if let Some(window) = web_sys::window() {
         let listener = EventListener::new(&window, "popstate", move |_| {
-            let next_path = format!("{}{}", api::current_pathname(), api::current_search());
+            let landed = format!("{}{}", api::current_pathname(), api::current_search());
+            let next_path = ctx.resolve_watch_return(landed);
+            let next_route = Route::from_path(&next_path);
+            ctx.can_history_back_from_watch
+                .set(next_route.is_immersive() && read_watch_back_from_history());
+            ctx.nav_is_remote.set(false);
             ctx.path.set(next_path.clone());
-            ctx.route.set(Route::from_path(&next_path));
+            ctx.route.set(next_route);
+            ctx.clear_continuity_resume_for(&next_path);
+            ctx.sync_route(&next_path, next_route);
         });
         popstate_listener.set_value(Some(listener));
         on_cleanup(move || popstate_listener.set_value(None));
@@ -1354,6 +1581,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn watch_return_path_prefers_the_reported_position() {
+        assert_eq!(watch_return_path("abc", Some(754)), "/watch/abc?t=754");
+        assert_eq!(watch_return_path("abc", Some(0)), "/watch/abc?start=resume");
+        assert_eq!(watch_return_path("abc", None), "/watch/abc?start=resume");
+    }
+
+    #[test]
     fn pending_sync_queue_merges_workspace_patches_and_acks_on_match() {
         let mut q = PendingSyncQueue::default();
 
@@ -1386,9 +1620,11 @@ mod tests {
         }
 
         // Partial echo (older state) must NOT clear the queue.
-        let mut stale = UserWorkspaceState::default();
-        stale.theme = "light".to_string();
-        stale.last_path = "/".to_string();
+        let stale = UserWorkspaceState {
+            theme: "light".to_string(),
+            last_path: "/".to_string(),
+            ..UserWorkspaceState::default()
+        };
         q.ack_workspace_synced(&stale, "dev-1", "dev-1");
         assert_eq!(q.events_to_replay().len(), 1);
 
@@ -1469,5 +1705,44 @@ mod tests {
         q.ack_draft_synced(&local_map["chat:tv"], "dev-1");
         q.ack_draft_cleared("chat:movies", "dev-1", "dev-1");
         assert!(q.events_to_replay().is_empty());
+    }
+
+    #[test]
+    fn watch_back_eligibility_never_leaves_app_after_forward_navigation() {
+        // Navigating from Home to /watch marks the history entry as eligible for history.back().
+        assert!(compute_watch_back_eligible(
+            Route::Home,
+            Route::Watch,
+            false,
+            false
+        ));
+        // Replacing in place across episodes preserves eligibility.
+        assert!(compute_watch_back_eligible(
+            Route::Watch,
+            Route::Watch,
+            true,
+            true
+        ));
+        // Replacing in place when opened directly stays ineligible.
+        assert!(!compute_watch_back_eligible(
+            Route::Watch,
+            Route::Watch,
+            false,
+            true
+        ));
+        // Forward navigation from directly-opened /watch to /issues is not eligible.
+        assert!(!compute_watch_back_eligible(
+            Route::Watch,
+            Route::Issues,
+            false,
+            false
+        ));
+        // Navigating from Login to /watch never goes back to /login.
+        assert!(!compute_watch_back_eligible(
+            Route::Login,
+            Route::Watch,
+            false,
+            false
+        ));
     }
 }

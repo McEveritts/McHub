@@ -285,8 +285,12 @@ async fn playback_context(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
 ) -> ApiResult<Json<PlaybackContextResponse>> {
-    let Some(snap) = jellyfin::fetch_user_playback_snapshot(&state, &auth).await else {
-        return Ok(Json(PlaybackContextResponse { suggestion: None }));
+    let snap = match state.player.latest_snapshot_for_user(&auth.session.user.id) {
+        Some(native_snap) => native_snap,
+        None => match jellyfin::fetch_user_playback_snapshot(&state, &auth).await {
+            Some(jf_snap) => jf_snap,
+            None => return Ok(Json(PlaybackContextResponse { suggestion: None })),
+        },
     };
 
     let device_parts: Vec<&str> = [snap.client_name.as_deref(), snap.device_name.as_deref()]

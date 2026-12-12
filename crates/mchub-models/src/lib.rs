@@ -3,6 +3,9 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod player;
+pub use player::*;
+
 pub const MAX_CHAT_BODY_CHARS: usize = 4_000;
 pub const MAX_THREAD_TITLE_CHARS: usize = 120;
 pub const MAX_MEDIA_TITLE_CHARS: usize = 180;

@@ -1,0 +1,37 @@
+WEBVTT
+
+1
+00:00:01.000 --> 00:00:03.000
+Welcome to the McHub native video player demo.
+
+2
+00:00:03.500 --> 00:00:07.500
+Intro sequence — try clicking Skip Intro.
+
+3
+00:00:08.000 --> 00:00:11.800
+All video, audio, and thumbnails are 100% synthetic.
+
+4
+00:00:13.000 --> 00:00:17.500
+Encoded as H.264 640x360 at 24 fps with 2-second keyframes.
+
+5
+00:00:18.500 --> 00:00:23.000
+Scrub the timeline to preview the 320px trickplay sheet.
+
+6
+00:00:24.000 --> 00:00:28.500
+Switch between plain WebVTT, TrackEvents JSON, and styled ASS.
+
+7
+00:00:29.500 --> 00:00:34.000
+Chapters mark the cold open, intro, preview, and outro.
+
+8
+00:00:34.500 --> 00:00:37.800
+Audio plays a calm harmonic stereo chord at 96 kb/s AAC.
+
+9
+00:00:38.500 --> 00:00:44.200
+Outro sequence — ready for next-episode navigation.

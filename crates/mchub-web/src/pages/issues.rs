@@ -76,6 +76,7 @@ const REPORT_DISCARD_KEEP_ID: &str = "issue-report-discard-keep";
 const REPORT_DISCARD_CONFIRM_ID: &str = "issue-report-discard-confirm";
 const PLATFORM_FIRST_ID: &str = "issue-platform-first";
 const MEDIA_TITLE_ID: &str = "issue-media-title";
+const SYMPTOM_FIRST_ID: &str = "issue-symptom-first";
 const DESCRIPTION_ID: &str = "issue-description";
 const SUGGEST_LIST_ID: &str = "issue-suggest-list";
 const DUP_CARD_ID: &str = "issue-dup-card";
@@ -342,6 +343,10 @@ pub fn IssuesPage() -> impl IntoView {
     let playback_suggestion = RwSignal::new(None::<PlaybackSuggestion>);
     let playback_dismissed = RwSignal::new(false);
     let form_snapshot_token = RwSignal::new(None::<String>);
+    let from_player_handoff = RwSignal::new(false);
+    let return_watch_item_id = RwSignal::new(None::<String>);
+    let return_watch_pos = RwSignal::new(None::<u64>);
+    let player_diagnostics = RwSignal::new(None::<String>);
     let playback_seq = RwSignal::new(0u64);
     let duplicate_matches = RwSignal::new(Vec::<IssueSummary>::new());
     let duplicate_seq = RwSignal::new(0u64);
@@ -783,6 +788,8 @@ pub fn IssuesPage() -> impl IntoView {
         playback_suggestion.set(None);
         playback_dismissed.set(false);
         form_snapshot_token.set(None);
+        from_player_handoff.set(false);
+        player_diagnostics.set(None);
         duplicate_seq.update(|s| *s = s.wrapping_add(1));
         duplicate_matches.set(Vec::new());
         form_screenshot_file.set_value(None);
@@ -808,6 +815,8 @@ pub fn IssuesPage() -> impl IntoView {
             && form_media_title.get_untracked().trim().is_empty()
             && form_description.get_untracked().trim().is_empty();
         if form_is_empty {
+            return_watch_item_id.set(None);
+            return_watch_pos.set(None);
             hydrate_wizard_draft();
         }
         report_open.set(true);
@@ -871,9 +880,11 @@ pub fn IssuesPage() -> impl IntoView {
         push_issues_workspace_sync();
     };
 
-    // Hydrate synced detail or wizard draft on mount when no URL query overrides.
+    // Hydrate synced detail or wizard draft on mount when no URL query or incoming handoff overrides.
     if url_new {
-        hydrate_wizard_draft();
+        if ctx.issue_draft.with_untracked(Option::is_none) {
+            hydrate_wizard_draft();
+        }
     } else if url_detail_id.is_none() {
         if let Some(ws_detail_id) = initial_ws
             .issues_detail_id
@@ -884,32 +895,46 @@ pub fn IssuesPage() -> impl IntoView {
         }
     }
 
-    // Watch ctx.issue_draft from HomePage "Problem" buttons
-    Effect::new(move |_| {
-        if let Some(draft) = ctx.issue_draft.get() {
-            reset_report_form();
-            form_media_kind.set(draft.media_kind);
-            form_media_item_id.set(draft.media_item_id);
-            form_media_title.set(draft.media_title);
-            form_media_detail.set(draft.media_detail.unwrap_or_default());
-            open_report_drawer();
-            schedule_wizard_draft_push();
-            ctx.issue_draft.set(None);
-        }
-    });
+    let report_open_effect_ran = StoredValue::new(false);
 
     let load_playback_context = move || {
         let seq = playback_seq.get_untracked().wrapping_add(1);
         playback_seq.set(seq);
+        let auto_apply = from_player_handoff.get_untracked();
         playback_suggestion.set(None);
-        playback_dismissed.set(false);
+        playback_dismissed.set(auto_apply);
         spawn_local(async move {
             let res = api_get::<PlaybackContextResponse>("/api/hub/issues/playback-context").await;
             if playback_seq.try_get_untracked() != Some(seq) {
                 return;
             }
             if let Ok(resp) = res {
-                playback_suggestion.try_set(resp.suggestion);
+                if auto_apply {
+                    if let Some(ref sug) = resp.suggestion {
+                        // Only the session for the item being reported: the latest session can
+                        // be an older one, or another item played since.
+                        let same_item = form_media_item_id
+                            .try_with_untracked(|id| {
+                                id.as_deref()
+                                    .is_some_and(|id| sug.media_item_id.as_deref() == Some(id))
+                            })
+                            .unwrap_or(false);
+                        if sug.platform == Platform::Web && same_item {
+                            if form_snapshot_token.try_with_untracked(Option::is_none) == Some(true)
+                            {
+                                let _ =
+                                    form_snapshot_token.try_set(Some(sug.snapshot_token.clone()));
+                            }
+                            if form_platform_details.try_with_untracked(|s| s.trim().is_empty())
+                                == Some(true)
+                            {
+                                let _ = form_platform_details.try_set(sug.device_label.clone());
+                            }
+                        }
+                    }
+                    let _ = playback_dismissed.try_set(true);
+                }
+                let _ = playback_suggestion.try_set(resp.suggestion);
             }
         });
     };
@@ -944,6 +969,47 @@ pub fn IssuesPage() -> impl IntoView {
             }
         });
     };
+
+    // Consume ctx.issue_draft from HomePage "Help" actions and the native player's
+    // "Report a problem" flow while preserving the server playback-context fetch.
+    Effect::new(move |_| {
+        if let Some(draft) = ctx.issue_draft.get() {
+            let was_open = report_open.get_untracked();
+            let dup_item_id = draft.media_item_id.clone();
+            let dup_title = draft.media_title.clone();
+            let dup_kind = draft.media_kind;
+            reset_report_form();
+            form_media_kind.set(draft.media_kind);
+            form_media_item_id.set(draft.media_item_id.clone());
+            form_media_title.set(draft.media_title);
+            form_media_detail.set(draft.media_detail.unwrap_or_default());
+            if draft.from_native_player {
+                from_player_handoff.set(true);
+                form_platform.set(draft.platform.or(Some(Platform::Web)));
+                playback_dismissed.set(true);
+                player_diagnostics.set(draft.diagnostics);
+                return_watch_item_id.set(
+                    draft
+                        .media_item_id
+                        .filter(|id| mchub_models::is_safe_media_id(id)),
+                );
+                return_watch_pos.set(draft.return_position_secs);
+            } else {
+                if let Some(pf) = draft.platform {
+                    form_platform.set(Some(pf));
+                }
+                return_watch_item_id.set(None);
+                return_watch_pos.set(None);
+            }
+            open_report_drawer();
+            if was_open && report_open_effect_ran.get_value() {
+                load_playback_context();
+            }
+            trigger_duplicate_check(dup_item_id, dup_title, dup_kind);
+            schedule_wizard_draft_push();
+            ctx.issue_draft.set(None);
+        }
+    });
 
     // Deep-link support (`/issues?id=<issue_id>` & `/issues?platform=<slug>`).
     Effect::new(move |_| {
@@ -1403,13 +1469,25 @@ pub fn IssuesPage() -> impl IntoView {
 
     // Move focus & query playback context when Report drawer opens.
     Effect::new(move |prev: Option<bool>| {
+        report_open_effect_ran.set_value(true);
         let open = report_open.get();
         if open && prev != Some(true) {
             load_playback_context();
             spawn_local(async move {
                 TimeoutFuture::new(0).await;
                 if report_open.try_get_untracked().unwrap_or(false) {
-                    focus_by_id(PLATFORM_FIRST_ID);
+                    if from_player_handoff.try_get_untracked().unwrap_or(false) {
+                        let has_title = form_media_title
+                            .try_with_untracked(|t| !t.trim().is_empty())
+                            .unwrap_or(false);
+                        focus_by_id(if has_title {
+                            SYMPTOM_FIRST_ID
+                        } else {
+                            MEDIA_TITLE_ID
+                        });
+                    } else {
+                        focus_by_id(PLATFORM_FIRST_ID);
+                    }
                 }
             });
         }
@@ -1704,6 +1782,28 @@ pub fn IssuesPage() -> impl IntoView {
             (!t.is_empty()).then_some(t)
         };
 
+        let final_description = match player_diagnostics
+            .get_untracked()
+            .filter(|d| !d.trim().is_empty())
+        {
+            Some(diag) => {
+                let combined = if desc.is_empty() {
+                    format!("Player diagnostics:\n{diag}")
+                } else {
+                    format!("{desc}\n\nPlayer diagnostics:\n{diag}")
+                };
+                if combined.chars().count() > MAX_ISSUE_DESCRIPTION_CHARS {
+                    combined.chars().take(MAX_ISSUE_DESCRIPTION_CHARS).collect()
+                } else {
+                    combined
+                }
+            }
+            None => desc,
+        };
+        let watch_return = return_watch_item_id
+            .get_untracked()
+            .map(|wid| (wid, return_watch_pos.get_untracked()));
+
         let req = CreateIssueRequest {
             platform,
             platform_details: clean_opt(form_platform_details.get_untracked()),
@@ -1713,7 +1813,7 @@ pub fn IssuesPage() -> impl IntoView {
             media_detail: clean_opt(form_media_detail.get_untracked()),
             symptom: form_symptom.get_untracked(),
             summary: clean_opt(form_summary.get_untracked()),
-            description: desc,
+            description: final_description,
             severity: form_severity.get_untracked(),
             snapshot_token: form_snapshot_token.get_untracked(),
         };
@@ -1779,6 +1879,17 @@ pub fn IssuesPage() -> impl IntoView {
                     fetch_issues(false);
                     if let Some(msg) = upload_warn {
                         ctx.show_toast("warn", format!("Reported, but photo upload failed: {msg}"));
+                    } else if let Some((wid, pos)) = watch_return {
+                        ctx.show_toast_with_action(
+                            "ok",
+                            "Reported. We'll update it here and notify you.",
+                            "Back to watching",
+                            Callback::new(move |()| {
+                                ctx.toast.set(None);
+                                ctx.return_to_watch(&wid, pos);
+                            }),
+                            8_000,
+                        );
                     } else {
                         ctx.show_toast("ok", "Reported. We'll update it here and notify you.");
                     }
@@ -2693,6 +2804,36 @@ pub fn IssuesPage() -> impl IntoView {
                                         <p id="report-issue-sub" class="mh-dialog-sub">
                                             "Three quick steps so we know what device and title to check."
                                         </p>
+                                        {move || {
+                                            return_watch_item_id.get().map(|wid| {
+                                                // Go back to the player's own entry (or replace
+                                                // this one) so player Back doesn't reopen the
+                                                // report; the href serves new-tab opens.
+                                                let pos = return_watch_pos.get();
+                                                let href = crate::watch_return_path(&wid, pos);
+                                                view! {
+                                                    <a
+                                                        href=href
+                                                        class="af-v2-btn af-v2-btn--xs mh-report-back-watch"
+                                                        data-variant="ghost"
+                                                        on:click=move |ev: web_sys::MouseEvent| {
+                                                            if ev.button() == 0
+                                                                && !ev.ctrl_key()
+                                                                && !ev.meta_key()
+                                                                && !ev.shift_key()
+                                                                && !ev.alt_key()
+                                                            {
+                                                                ev.prevent_default();
+                                                                ctx.return_to_watch(&wid, pos);
+                                                            }
+                                                        }
+                                                    >
+                                                        <Icon name=IconName::ArrowLeft class="af-icon--sm" />
+                                                        <span>"Back to watching"</span>
+                                                    </a>
+                                                }
+                                            })
+                                        }}
                                     </div>
                                     <button
                                         id=REPORT_CLOSE_ID
@@ -2787,8 +2928,10 @@ pub fn IssuesPage() -> impl IntoView {
                                                                         form_media_kind.set(sug_apply.media_kind);
                                                                         form_media_item_id.set(sug_apply.media_item_id.clone());
                                                                         form_media_title.set(sug_apply.media_title.clone());
-                                                                        if let Some(ref d) = sug_apply.media_detail {
-                                                                            form_media_detail.set(d.clone());
+                                                                        if form_media_detail.get_untracked().trim().is_empty() {
+                                                                            if let Some(ref d) = sug_apply.media_detail {
+                                                                                form_media_detail.set(d.clone());
+                                                                            }
                                                                         }
                                                                         form_snapshot_token.set(Some(sug_apply.snapshot_token.clone()));
                                                                         playback_dismissed.set(true);
@@ -2895,13 +3038,23 @@ pub fn IssuesPage() -> impl IntoView {
                                                             <button
                                                                 type="button"
                                                                 class=move || {
-                                                                    if form_media_kind.get() == kind {
+                                                                    let selected = form_media_kind.get();
+                                                                    let active = selected == kind
+                                                                        || (kind == MediaKind::Series
+                                                                            && selected == MediaKind::Episode);
+                                                                    if active {
                                                                         "af-v2-seg-btn af-v2-seg-btn--active"
                                                                     } else {
                                                                         "af-v2-seg-btn"
                                                                     }
                                                                 }
-                                                                aria-pressed=move || (form_media_kind.get() == kind).to_string()
+                                                                aria-pressed=move || {
+                                                                    let selected = form_media_kind.get();
+                                                                    (selected == kind
+                                                                        || (kind == MediaKind::Series
+                                                                            && selected == MediaKind::Episode))
+                                                                        .to_string()
+                                                                }
                                                                 on:click=move |_| {
                                                                     form_media_kind.set(kind);
                                                                     form_media_item_id.set(None);
@@ -3132,9 +3285,11 @@ pub fn IssuesPage() -> impl IntoView {
                                             <div class="mh-symptom-grid" role="group" aria-labelledby="issue-step-3">
                                                 {SYMPTOM_PRESETS
                                                     .into_iter()
-                                                    .map(|sym| {
+                                                    .enumerate()
+                                                    .map(|(idx, sym)| {
                                                         view! {
                                                             <button
+                                                                id=(idx == 0).then_some(SYMPTOM_FIRST_ID)
                                                                 type="button"
                                                                 class="mh-symptom-chip"
                                                                 aria-pressed=move || {
@@ -3231,6 +3386,19 @@ pub fn IssuesPage() -> impl IntoView {
                                                     <p id="issue-step3-error" class="af-v2-hint mh-field-error" role="alert">{msg}</p>
                                                 })}
                                             </div>
+
+                                            {move || {
+                                                player_diagnostics.get().filter(|d| !d.trim().is_empty()).map(|diag| {
+                                                    view! {
+                                                        <div class="mh-player-diag-card" role="region" aria-label="Player diagnostics">
+                                                            <span class="mh-player-diag-label">
+                                                                "Playback diagnostics attached from player"
+                                                            </span>
+                                                            <pre class="mh-player-diag-pre">{diag}</pre>
+                                                        </div>
+                                                    }
+                                                })
+                                            }}
 
                                             <div class="mh-headline">
                                                 <button

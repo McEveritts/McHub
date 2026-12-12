@@ -287,7 +287,24 @@ pub async fn authenticate(
 }
 
 pub async fn notify_logout(state: &AppState, token: &str, device_id: &str) {
-    let Some(base) = state.config.jellyfin_url.as_deref() else {
+    notify_logout_with_timeout(
+        &state.http,
+        state.config.jellyfin_url.as_deref(),
+        token,
+        device_id,
+        crate::player::jf::TEARDOWN_REQUEST_TIMEOUT,
+    )
+    .await;
+}
+
+pub async fn notify_logout_with_timeout(
+    http: &reqwest::Client,
+    base: Option<&str>,
+    token: &str,
+    device_id: &str,
+    timeout: std::time::Duration,
+) {
+    let Some(base) = base.map(|s| s.trim_end_matches('/')) else {
         return;
     };
     if token.is_empty() || token.starts_with("demo-token-") {
@@ -296,9 +313,9 @@ pub async fn notify_logout(state: &AppState, token: &str, device_id: &str) {
 
     let auth_header = build_auth_header(device_id, Some(token));
     let url = format!("{base}/Sessions/Logout");
-    let res = state
-        .http
+    let res = http
         .post(&url)
+        .timeout(timeout)
         .header("X-Emby-Authorization", &auth_header)
         .header("Authorization", &auth_header)
         .send()
@@ -375,6 +392,8 @@ pub async fn revalidate_session(
         state
             .chat
             .disconnect_session(&auth.session.user.id, &auth.session.token_hash);
+        let drained = state.player.drain_session(&auth.session.token_hash);
+        crate::player::spawn_teardown(state, drained);
         return Err(ApiError::Unauthorized(
             "Session expired or revoked in Jellyfin".into(),
         ));
@@ -426,6 +445,8 @@ pub async fn revalidate_session(
         state
             .chat
             .disconnect_session(&auth.session.user.id, &auth.session.token_hash);
+        let drained = state.player.drain_session(&auth.session.token_hash);
+        crate::player::spawn_teardown(state, drained);
         return Err(ApiError::Unauthorized(
             "Jellyfin account is disabled".into(),
         ));
@@ -1073,21 +1094,36 @@ pub async fn proxy_item_image(
     auth: &AuthUser,
     item_id: &str,
     max_width: Option<u32>,
+    kind: Option<&str>,
 ) -> ApiResult<Response> {
     if !is_safe_media_id(item_id) {
         return Err(ApiError::BadRequest("Invalid media item ID".into()));
     }
+    let normalized_kind = match kind.map(str::trim).filter(|s| !s.is_empty()) {
+        None => "primary",
+        Some(k) if k.eq_ignore_ascii_case("primary") => "primary",
+        Some(k) if k.eq_ignore_ascii_case("backdrop") => "backdrop",
+        Some(k) if k.eq_ignore_ascii_case("thumb") => "thumb",
+        Some(k) if k.eq_ignore_ascii_case("logo") => "logo",
+        Some(_) => {
+            return Err(ApiError::BadRequest(
+                "Invalid image kind; expected primary, backdrop, thumb, or logo".into(),
+            ))
+        }
+    };
 
     if state.config.demo_mode && state.config.jellyfin_url.is_none() {
         let catalog = demo_catalog(state.config.effective_jellyfin_public_url());
         let item = catalog
             .find(item_id)
+            .or_else(|| crate::player::demo::find_demo_episode_media_item(item_id))
             .ok_or_else(|| ApiError::NotFound("Demo media artwork not found".into()))?;
         let svg = render_demo_poster_svg(&item);
         return Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "image/svg+xml; charset=utf-8")
             .header(header::CACHE_CONTROL, "private, max-age=300")
+            .header("cross-origin-resource-policy", "same-origin")
             .body(Body::from(svg))
             .map_err(|e| ApiError::Internal(format!("Failed to build SVG response: {e}")));
     }
@@ -1098,9 +1134,16 @@ pub async fn proxy_item_image(
     let width = max_width.unwrap_or(480).clamp(64, 1920);
     let auth_header = build_auth_header(&auth.session.jf_device_id, Some(&auth.jf_access_token));
 
-    let primary_url = format!("{base}/Items/{item_id}/Images/Primary?maxWidth={width}&quality=88");
-    let resp = fetch_upstream_image(state, &primary_url, &auth_header).await?;
-    if resp.status() == StatusCode::NOT_FOUND {
+    let url = match normalized_kind {
+        "backdrop" => {
+            format!("{base}/Items/{item_id}/Images/Backdrop/0?maxWidth={width}&quality=88")
+        }
+        "thumb" => format!("{base}/Items/{item_id}/Images/Thumb?maxWidth={width}&quality=88"),
+        "logo" => format!("{base}/Items/{item_id}/Images/Logo?maxWidth={width}&quality=88"),
+        _ => format!("{base}/Items/{item_id}/Images/Primary?maxWidth={width}&quality=88"),
+    };
+    let resp = fetch_upstream_image(state, &url, &auth_header).await?;
+    if normalized_kind == "primary" && resp.status() == StatusCode::NOT_FOUND {
         let backdrop_url =
             format!("{base}/Items/{item_id}/Images/Backdrop/0?maxWidth={width}&quality=88");
         let fallback = fetch_upstream_image(state, &backdrop_url, &auth_header).await?;
@@ -1252,6 +1295,10 @@ async fn build_image_proxy_response(resp: reqwest::Response) -> ApiResult<Respon
         .header(
             header::CACHE_CONTROL,
             HeaderValue::from_static("private, max-age=300"),
+        )
+        .header(
+            "cross-origin-resource-policy",
+            HeaderValue::from_static("same-origin"),
         );
     if let Some(len) = content_length {
         builder = builder.header(header::CONTENT_LENGTH, len);
@@ -1363,15 +1410,15 @@ fn compute_program_progress(start_iso: Option<&str>, end_iso: Option<&str>) -> O
     Some((pct as f32).clamp(0.0, 100.0))
 }
 
-struct DemoCatalog {
-    continue_watching: Vec<MediaItem>,
-    recent_movies: Vec<MediaItem>,
-    recent_shows: Vec<MediaItem>,
-    live_channels: Vec<MediaItem>,
+pub(crate) struct DemoCatalog {
+    pub(crate) continue_watching: Vec<MediaItem>,
+    pub(crate) recent_movies: Vec<MediaItem>,
+    pub(crate) recent_shows: Vec<MediaItem>,
+    pub(crate) live_channels: Vec<MediaItem>,
 }
 
 impl DemoCatalog {
-    fn find(&self, item_id: &str) -> Option<MediaItem> {
+    pub(crate) fn find(&self, item_id: &str) -> Option<MediaItem> {
         self.continue_watching
             .iter()
             .chain(self.recent_movies.iter())
@@ -1382,7 +1429,7 @@ impl DemoCatalog {
     }
 }
 
-fn demo_catalog(public_jf: Option<&str>) -> DemoCatalog {
+pub(crate) fn demo_catalog(public_jf: Option<&str>) -> DemoCatalog {
     let jf_link =
         |id: &str| public_jf.map(|base| format!("{base}/web/index.html#!/details?id={id}"));
 

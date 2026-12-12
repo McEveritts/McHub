@@ -1,0 +1,27 @@
+[Script Info]
+Title: McHub Demo Styled Subtitles
+ScriptType: v4.00+
+PlayResX: 640
+PlayResY: 360
+ScaledBorderAndShadow: yes
+WrapStyle: 0
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,DejaVu Sans,22,&H00FFFFFF,&H0000FFFF,&H00181C24,&H96000000,0,0,0,0,100,100,0,0,1,1.8,1,2,24,24,20,1
+Style: Banner,DejaVu Sans,18,&H00FFE082,&H00FFFFFF,&H0026180A,&HB4101622,-1,0,0,0,103,100,1,0,3,4,0,8,20,20,14,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 1,0:00:00.80,0:00:03.00,Banner,Tag,0,0,0,,{\an8\fad(250,250)}MCHUB DEMO — STYLED ASS
+Dialogue: 0,0:00:01.00,0:00:03.00,Default,Narrator,0,0,0,,{\fad(200,200)}Welcome to the {\c&H0080E5FF&}McHub{\c} native video player demo.
+Dialogue: 1,0:00:03.20,0:00:11.80,Banner,Tag,0,0,0,,{\pos(320,38)\c&H0066F0FF&\3c&H00142436&\fad(300,300)}CHAPTER: INTRO (00:03 – 00:12)
+Dialogue: 0,0:00:03.50,0:00:07.50,Default,Narrator,0,0,0,,Intro sequence — try clicking {\b1\c&H007CFFB2&}Skip Intro{\b0\c}.
+Dialogue: 0,0:00:08.00,0:00:11.80,Default,Narrator,0,0,0,,All video, audio, and thumbnails are 100% synthetic.
+Dialogue: 0,0:00:13.00,0:00:17.50,Default,Narrator,0,0,0,,Encoded as H.264 640x360 at 24 fps with {\c&H00FFCC80&}2-second keyframes{\c}.
+Dialogue: 0,0:00:18.50,0:00:23.00,Default,Narrator,0,0,0,,{\pos(320,318)\fad(250,250)}Scrub the timeline to preview the 320px trickplay sheet.
+Dialogue: 0,0:00:24.00,0:00:28.50,Default,Narrator,0,0,0,,Switch between plain {\c&H00E0E0E0&}WebVTT{\c}, JSON, and {\c&H00FF9CE3&}styled ASS{\c}.
+Dialogue: 0,0:00:29.50,0:00:34.00,Default,Narrator,0,0,0,,Chapters mark the cold open, intro, preview, and outro.
+Dialogue: 0,0:00:34.50,0:00:37.80,Default,Narrator,0,0,0,,Audio plays a calm harmonic stereo chord at 96 kb/s AAC.
+Dialogue: 1,0:00:38.00,0:00:44.50,Banner,Tag,0,0,0,,{\an8\c&H00D4A5FF&\fad(300,400)}CHAPTER: OUTRO (00:38 – 00:45)
+Dialogue: 0,0:00:38.50,0:00:44.20,Default,Narrator,0,0,0,,{\fad(250,450)}Outro sequence — ready for next-episode navigation.

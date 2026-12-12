@@ -52,7 +52,17 @@ const OFFLINE_HTML = `<!doctype html>
 </html>`;
 
 self.addEventListener("install", (event) => {
-  event.waitUntil(self.skipWaiting());
+  // Send same-origin API traffic straight to the network (Service Worker Static Routing API,
+  // Chromium 123+). Besides skipping worker start-up for every API call, this stops keepalive
+  // requests sent while a document unloads (the native player's `pagehide` stop beacon) from being
+  // dropped in the fetch-event network fallback.
+  const routes =
+    typeof event.addRoutes === "function"
+      ? Promise.resolve()
+          .then(() => event.addRoutes([{ condition: { urlPattern: "/api/*" }, source: "network" }]))
+          .catch(() => {})
+      : Promise.resolve();
+  event.waitUntil(routes.then(() => self.skipWaiting()));
 });
 
 self.addEventListener("activate", (event) => {
@@ -111,4 +121,68 @@ self.addEventListener("fetch", (event) => {
       ),
     );
   }
+});
+
+// Relay for the native player's unload-time stop report. Browsers without static routing can
+// drop keepalive requests that a controlled page sends while unloading, so the page also posts
+// the payload here and the worker sends it under `waitUntil`. Only same-origin player event
+// endpoints are relayed; duplicates are harmless because the server treats a stop for an
+// already-retired handle as a no-op.
+self.addEventListener("message", (event) => {
+  const data = event.data;
+  if (!data || data.type !== "mchub-player-stop") {
+    return;
+  }
+  const source = event.source;
+  if (!source || source.type !== "window" || typeof source.url !== "string") {
+    return;
+  }
+  let sourceUrl;
+  try {
+    sourceUrl = new URL(source.url);
+  } catch (_) {
+    return;
+  }
+  if (
+    sourceUrl.origin !== self.location.origin ||
+    !sourceUrl.pathname.startsWith("/watch/")
+  ) {
+    return;
+  }
+  if (typeof data.url !== "string" || typeof data.body !== "string" || data.body.length > 4096) {
+    return;
+  }
+  if (typeof TextEncoder !== "undefined" && new TextEncoder().encode(data.body).byteLength > 4096) {
+    return;
+  }
+  let url;
+  try {
+    url = new URL(data.url, self.location.origin);
+  } catch (_) {
+    return;
+  }
+  if (
+    url.origin !== self.location.origin ||
+    url.search !== "" ||
+    !/^\/api\/hub\/media\/[A-Za-z0-9_-]{1,64}\/playback\/[0-9a-f]{32}\/events$/.test(url.pathname)
+  ) {
+    return;
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(data.body);
+  } catch (_) {
+    return;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || parsed.kind !== "stop") {
+    return;
+  }
+  event.waitUntil(
+    fetch(url.origin + url.pathname, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: data.body,
+    }).catch(() => {}),
+  );
 });
