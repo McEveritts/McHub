@@ -45,6 +45,10 @@ impl TestServer {
     fn url(&self, path: &str) -> String {
         format!("{}{path}", self.origin)
     }
+
+    fn db_path(&self) -> std::path::PathBuf {
+        self._temp.path().join("data").join("mchub.sqlite")
+    }
 }
 
 async fn spawn_mchub_with_config(
@@ -3411,4 +3415,494 @@ async fn multi_device_realtime_sync_continuity_and_issue_ws_broadcasts() {
         |e| matches!(e, WsServerEvent::SeerrStatusUpdated { seerr } if !seerr.connected),
     )
     .await;
+}
+
+#[tokio::test]
+async fn deleting_issue_clears_workspace_and_device_refs_for_all_users() {
+    let srv = spawn_mchub(true, None, None).await;
+    let client = test_http_client();
+    let (alex_cookie, _) = login_user(&client, &srv, "alex", "demo").await;
+    let (sam_cookie, _) = login_user(&client, &srv, "sam", "demo").await;
+
+    let created_issue: IssueSummary = client
+        .post(srv.url("/api/hub/issues"))
+        .header(header::COOKIE, &alex_cookie)
+        .header(header::ORIGIN, &srv.origin)
+        .json(&CreateIssueRequest {
+            platform: Platform::AppleTv,
+            platform_details: Some("Apple TV 4K".to_string()),
+            media_kind: MediaKind::Movie,
+            media_item_id: Some("demo-movie-dune".to_string()),
+            media_title: "Dune".to_string(),
+            media_detail: Some("2021 · 2h 35m".to_string()),
+            symptom: Some("Audio out of sync".to_string()),
+            summary: None,
+            description: "Audio drifts after 10 minutes.".to_string(),
+            severity: IssueSeverity::Normal,
+            snapshot_token: None,
+        })
+        .send()
+        .await
+        .expect("create issue")
+        .json()
+        .await
+        .expect("parse created issue");
+
+    let alex_path = format!("/issues?platform=apple_tv&id={}", created_issue.id);
+    let sam_path = format!("/issues?id={}", created_issue.id);
+
+    let alex_saved: UserWorkspaceState = client
+        .put(srv.url("/api/hub/sync/state"))
+        .header(header::COOKIE, &alex_cookie)
+        .header(header::ORIGIN, &srv.origin)
+        .json(&UpdateWorkspaceStateRequest {
+            device_id: "alex-tv".to_string(),
+            device_label: "Living Room TV".to_string(),
+            form_factor: DeviceFormFactor::Tv,
+            last_path: Some(alex_path.clone()),
+            last_activity_summary: Some("Help & Fixes · Viewing report".to_string()),
+            issues_detail_id: Some(Some(created_issue.id.clone())),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .expect("PUT alex sync state")
+        .json()
+        .await
+        .expect("parse alex saved state");
+    assert_eq!(
+        alex_saved.issues_detail_id.as_deref(),
+        Some(created_issue.id.as_str())
+    );
+    assert_eq!(alex_saved.last_path, alex_path);
+
+    let sam_saved: UserWorkspaceState = client
+        .put(srv.url("/api/hub/sync/state"))
+        .header(header::COOKIE, &sam_cookie)
+        .header(header::ORIGIN, &srv.origin)
+        .json(&UpdateWorkspaceStateRequest {
+            device_id: "sam-phone".to_string(),
+            device_label: "Sam Phone".to_string(),
+            form_factor: DeviceFormFactor::Phone,
+            last_path: Some(sam_path.clone()),
+            last_activity_summary: Some("Help & Fixes · Viewing report".to_string()),
+            issues_detail_id: Some(Some(created_issue.id.clone())),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .expect("PUT sam sync state")
+        .json()
+        .await
+        .expect("parse sam saved state");
+    assert_eq!(
+        sam_saved.issues_detail_id.as_deref(),
+        Some(created_issue.id.as_str())
+    );
+    assert_eq!(sam_saved.last_path, sam_path);
+
+    let del_resp = client
+        .delete(srv.url(&format!("/api/hub/issues/{}", created_issue.id)))
+        .header(header::COOKIE, &alex_cookie)
+        .header(header::ORIGIN, &srv.origin)
+        .send()
+        .await
+        .expect("DELETE issue");
+    assert_eq!(del_resp.status(), StatusCode::OK);
+
+    let alex_snap: SyncSnapshotResponse = client
+        .get(srv.url("/api/hub/sync"))
+        .header(header::COOKIE, &alex_cookie)
+        .send()
+        .await
+        .expect("GET alex sync")
+        .json()
+        .await
+        .expect("parse alex sync");
+    assert_eq!(alex_snap.state.issues_detail_id, None);
+    assert_eq!(alex_snap.state.last_path, "/issues?platform=apple_tv");
+    assert_eq!(alex_snap.state.last_activity_summary, "Help & Fixes");
+    assert!(alex_snap.state.revision > alex_saved.revision);
+    let alex_dev = alex_snap
+        .devices
+        .iter()
+        .find(|d| d.device_id == "alex-tv")
+        .expect("alex-tv device");
+    assert_eq!(alex_dev.active_path, "/issues?platform=apple_tv");
+    assert_eq!(alex_dev.active_summary, "Help & Fixes");
+
+    let sam_snap: SyncSnapshotResponse = client
+        .get(srv.url("/api/hub/sync"))
+        .header(header::COOKIE, &sam_cookie)
+        .send()
+        .await
+        .expect("GET sam sync")
+        .json()
+        .await
+        .expect("parse sam sync");
+    assert_eq!(sam_snap.state.issues_detail_id, None);
+    assert_eq!(sam_snap.state.last_path, "/issues");
+    assert_eq!(sam_snap.state.last_activity_summary, "Help & Fixes");
+    assert!(sam_snap.state.revision > sam_saved.revision);
+    let sam_dev = sam_snap
+        .devices
+        .iter()
+        .find(|d| d.device_id == "sam-phone")
+        .expect("sam-phone device");
+    assert_eq!(sam_dev.active_path, "/issues");
+    assert_eq!(sam_dev.active_summary, "Help & Fixes");
+
+    // A stale client trying to re-write the deleted issue ID cannot resurrect it.
+    let stale_write: UserWorkspaceState = client
+        .put(srv.url("/api/hub/sync/state"))
+        .header(header::COOKIE, &sam_cookie)
+        .header(header::ORIGIN, &srv.origin)
+        .json(&UpdateWorkspaceStateRequest {
+            device_id: "sam-phone".to_string(),
+            device_label: "Sam Phone".to_string(),
+            form_factor: DeviceFormFactor::Phone,
+            last_path: Some(sam_path),
+            last_activity_summary: Some("Help & Fixes · Viewing report".to_string()),
+            issues_detail_id: Some(Some(created_issue.id)),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .expect("PUT stale issue id")
+        .json()
+        .await
+        .expect("parse stale write");
+    assert_eq!(stale_write.issues_detail_id, None);
+    assert_eq!(stale_write.last_path, "/issues");
+    assert_eq!(stale_write.last_activity_summary, "Help & Fixes");
+}
+
+#[tokio::test]
+async fn sync_state_put_explicit_null_clears_issues_detail_id() {
+    let srv = spawn_mchub(true, None, None).await;
+    let client = test_http_client();
+    let (alex_cookie, _) = login_user(&client, &srv, "alex", "demo").await;
+
+    let created_issue: IssueSummary = client
+        .post(srv.url("/api/hub/issues"))
+        .header(header::COOKIE, &alex_cookie)
+        .header(header::ORIGIN, &srv.origin)
+        .json(&CreateIssueRequest {
+            platform: Platform::Web,
+            platform_details: None,
+            media_kind: MediaKind::General,
+            media_item_id: None,
+            media_title: "Web player".to_string(),
+            media_detail: None,
+            symptom: Some("Won't play".to_string()),
+            summary: None,
+            description: "Fails to start playback.".to_string(),
+            severity: IssueSeverity::Normal,
+            snapshot_token: None,
+        })
+        .send()
+        .await
+        .expect("create issue")
+        .json()
+        .await
+        .expect("parse created issue");
+
+    let set_resp: UserWorkspaceState = client
+        .put(srv.url("/api/hub/sync/state"))
+        .header(header::COOKIE, &alex_cookie)
+        .header(header::ORIGIN, &srv.origin)
+        .json(&serde_json::json!({
+            "device_id": "alex-web",
+            "device_label": "Chrome",
+            "form_factor": "desktop",
+            "last_path": format!("/issues?id={}", created_issue.id),
+            "last_activity_summary": "Help & Fixes · Viewing report",
+            "issues_detail_id": created_issue.id,
+        }))
+        .send()
+        .await
+        .expect("PUT set issues_detail_id")
+        .json()
+        .await
+        .expect("parse set state");
+    assert_eq!(
+        set_resp.issues_detail_id.as_deref(),
+        Some(created_issue.id.as_str())
+    );
+
+    let clear_resp = client
+        .put(srv.url("/api/hub/sync/state"))
+        .header(header::COOKIE, &alex_cookie)
+        .header(header::ORIGIN, &srv.origin)
+        .json(&serde_json::json!({
+            "device_id": "alex-web",
+            "device_label": "Chrome",
+            "form_factor": "desktop",
+            "last_path": "/issues",
+            "last_activity_summary": "Help & Fixes",
+            "issues_detail_id": null,
+        }))
+        .send()
+        .await
+        .expect("PUT clear issues_detail_id");
+    assert_eq!(clear_resp.status(), StatusCode::OK);
+    let cleared: UserWorkspaceState = clear_resp.json().await.expect("parse cleared state");
+    assert_eq!(cleared.issues_detail_id, None);
+    assert_eq!(cleared.last_path, "/issues");
+
+    let snap: SyncSnapshotResponse = client
+        .get(srv.url("/api/hub/sync"))
+        .header(header::COOKIE, &alex_cookie)
+        .send()
+        .await
+        .expect("GET sync after clear")
+        .json()
+        .await
+        .expect("parse sync after clear");
+    assert_eq!(snap.state.issues_detail_id, None);
+    assert_eq!(snap.state.last_path, "/issues");
+}
+
+#[tokio::test]
+async fn stale_workspace_row_heals_on_read_and_missing_issue_returns_404() {
+    let srv = spawn_mchub(true, None, None).await;
+    let client = test_http_client();
+    let (alex_cookie, alex_session) = login_user(&client, &srv, "alex", "demo").await;
+
+    // Seed a pre-existing stale row directly in SQLite (simulating data from an older binary).
+    {
+        let conn = rusqlite::Connection::open(srv.db_path()).expect("open sqlite db");
+        let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+        conn.execute(
+            "INSERT INTO user_workspace_state (
+                user_id, revision, last_path, last_activity_summary, last_device_id,
+                last_device_label, issues_detail_id, updated_at
+             ) VALUES (?1, 5, '/issues?id=gone-id', 'Help & Fixes · Viewing report', 'legacy-dev', 'Legacy', 'gone-id', ?2)
+             ON CONFLICT(user_id) DO UPDATE SET
+                last_path = excluded.last_path,
+                last_activity_summary = excluded.last_activity_summary,
+                issues_detail_id = excluded.issues_detail_id,
+                updated_at = excluded.updated_at",
+            rusqlite::params![alex_session.user.id, now],
+        )
+        .expect("seed stale workspace row");
+        conn.execute(
+            "INSERT INTO user_devices (
+                user_id, device_id, device_label, form_factor, active_path, active_summary, last_seen_at
+             ) VALUES (?1, 'legacy-dev', 'Legacy', 'desktop', '/issues?id=gone-id', 'Help & Fixes · Viewing report', ?2)
+             ON CONFLICT(user_id, device_id) DO UPDATE SET
+                active_path = excluded.active_path,
+                active_summary = excluded.active_summary",
+            rusqlite::params![alex_session.user.id, now],
+        )
+        .expect("seed stale device row");
+    }
+
+    let snap: SyncSnapshotResponse = client
+        .get(srv.url("/api/hub/sync"))
+        .header(header::COOKIE, &alex_cookie)
+        .send()
+        .await
+        .expect("GET sync for stale row")
+        .json()
+        .await
+        .expect("parse healed sync snapshot");
+    assert_eq!(snap.state.issues_detail_id, None);
+    assert_eq!(snap.state.last_path, "/issues");
+    assert_eq!(snap.state.last_activity_summary, "Help & Fixes");
+    let legacy_dev = snap
+        .devices
+        .iter()
+        .find(|d| d.device_id == "legacy-dev")
+        .expect("legacy-dev present");
+    assert_eq!(legacy_dev.active_path, "/issues");
+    assert_eq!(legacy_dev.active_summary, "Help & Fixes");
+
+    let missing_resp = client
+        .get(srv.url("/api/hub/issues/does-not-exist"))
+        .header(header::COOKIE, &alex_cookie)
+        .send()
+        .await
+        .expect("GET missing issue");
+    assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+    let body = missing_resp.text().await.expect("read 404 body");
+    assert!(
+        body.contains("Issue not found."),
+        "expected 404 body to contain 'Issue not found.', got: {body}"
+    );
+}
+
+#[tokio::test]
+async fn deleting_chat_root_message_clears_discuss_thread_workspace_refs() {
+    let srv = spawn_mchub(true, None, None).await;
+    let client = test_http_client();
+    let (alex_cookie, _) = login_user(&client, &srv, "alex", "demo").await;
+    let (sam_cookie, _) = login_user(&client, &srv, "sam", "demo").await;
+
+    let root_msg: ChatMessage = client
+        .post(srv.url("/api/hub/chat/channels/tv/messages"))
+        .header(header::COOKIE, &alex_cookie)
+        .header(header::ORIGIN, &srv.origin)
+        .json(&SendMessageRequest {
+            body: "Thread about episode 1".to_string(),
+            parent_id: None,
+            thread_title: Some("Ep 1".to_string()),
+            media_ref: None,
+        })
+        .send()
+        .await
+        .expect("create root chat message")
+        .json()
+        .await
+        .expect("parse root chat message");
+
+    let thread_path = format!("/discuss?channel=tv&thread={}", root_msg.id);
+
+    for (cookie, dev_id, label) in [
+        (&alex_cookie, "alex-desk", "Alex Desktop"),
+        (&sam_cookie, "sam-desk", "Sam Desktop"),
+    ] {
+        let saved: UserWorkspaceState = client
+            .put(srv.url("/api/hub/sync/state"))
+            .header(header::COOKIE, cookie)
+            .header(header::ORIGIN, &srv.origin)
+            .json(&UpdateWorkspaceStateRequest {
+                device_id: dev_id.to_string(),
+                device_label: label.to_string(),
+                form_factor: DeviceFormFactor::Desktop,
+                last_path: Some(thread_path.clone()),
+                last_activity_summary: Some("Chat · TV".to_string()),
+                discuss_channel: Some("tv".to_string()),
+                discuss_thread_id: Some(Some(root_msg.id.clone())),
+                ..Default::default()
+            })
+            .send()
+            .await
+            .expect("PUT discuss thread state")
+            .json()
+            .await
+            .expect("parse discuss thread state");
+        assert_eq!(
+            saved.discuss_thread_id.as_deref(),
+            Some(root_msg.id.as_str())
+        );
+        assert_eq!(saved.last_path, thread_path);
+    }
+
+    let del_resp = client
+        .delete(srv.url(&format!("/api/hub/chat/messages/{}", root_msg.id)))
+        .header(header::COOKIE, &alex_cookie)
+        .header(header::ORIGIN, &srv.origin)
+        .send()
+        .await
+        .expect("DELETE root chat message");
+    assert_eq!(del_resp.status(), StatusCode::OK);
+
+    for (cookie, dev_id) in [(&alex_cookie, "alex-desk"), (&sam_cookie, "sam-desk")] {
+        let snap: SyncSnapshotResponse = client
+            .get(srv.url("/api/hub/sync"))
+            .header(header::COOKIE, cookie)
+            .send()
+            .await
+            .expect("GET sync after message delete")
+            .json()
+            .await
+            .expect("parse sync after message delete");
+        assert_eq!(snap.state.discuss_thread_id, None);
+        assert_eq!(snap.state.last_path, "/discuss?channel=tv");
+        let dev = snap
+            .devices
+            .iter()
+            .find(|d| d.device_id == dev_id)
+            .expect("device present");
+        assert_eq!(dev.active_path, "/discuss?channel=tv");
+    }
+}
+
+#[tokio::test]
+async fn deleting_issue_heals_online_ws_device_active_path_in_sync_snapshot() {
+    let srv = spawn_mchub(true, None, None).await;
+    let client = test_http_client();
+    let (alex_cookie, _) = login_user(&client, &srv, "alex", "demo").await;
+
+    let created_issue: IssueSummary = client
+        .post(srv.url("/api/hub/issues"))
+        .header(header::COOKIE, &alex_cookie)
+        .header(header::ORIGIN, &srv.origin)
+        .json(&CreateIssueRequest {
+            platform: Platform::AppleTv,
+            platform_details: Some("Apple TV 4K".to_string()),
+            media_kind: MediaKind::Movie,
+            media_item_id: Some("demo-movie-dune".to_string()),
+            media_title: "Dune".to_string(),
+            media_detail: Some("2021 · 2h 35m".to_string()),
+            symptom: Some("Buffering".to_string()),
+            summary: None,
+            description: "Stalls at 5 minutes.".to_string(),
+            severity: IssueSeverity::Normal,
+            snapshot_token: None,
+        })
+        .send()
+        .await
+        .expect("create issue")
+        .json()
+        .await
+        .expect("parse created issue");
+
+    let issue_path = format!("/issues?id={}", created_issue.id);
+    let mut ws = connect_ws(&srv, &alex_cookie).await;
+
+    let hello = serde_json::to_string(&WsClientEvent::DeviceHello {
+        device_id: "alex-ws-live".to_string(),
+        device_label: "Live Browser".to_string(),
+        form_factor: DeviceFormFactor::Desktop,
+        active_path: issue_path.clone(),
+        active_summary: "Help & Fixes · Viewing report".to_string(),
+    })
+    .expect("serialize DeviceHello");
+    ws.send(WsMsg::Text(hello.into()))
+        .await
+        .expect("send DeviceHello");
+
+    wait_for_ws_event(&mut ws, |e| {
+        matches!(
+            e,
+            WsServerEvent::SyncSnapshot { snapshot }
+                if snapshot.devices.iter().any(|d| d.device_id == "alex-ws-live"
+                    && d.online
+                    && d.active_path == issue_path)
+        )
+    })
+    .await;
+
+    let del_resp = client
+        .delete(srv.url(&format!("/api/hub/issues/{}", created_issue.id)))
+        .header(header::COOKIE, &alex_cookie)
+        .header(header::ORIGIN, &srv.origin)
+        .send()
+        .await
+        .expect("DELETE issue");
+    assert_eq!(del_resp.status(), StatusCode::OK);
+
+    // Even while the WebSocket device stays online without re-sending DeviceHello,
+    // GET /api/hub/sync must return the healed DB active_path/active_summary.
+    let snap: SyncSnapshotResponse = client
+        .get(srv.url("/api/hub/sync"))
+        .header(header::COOKIE, &alex_cookie)
+        .send()
+        .await
+        .expect("GET sync while WS online")
+        .json()
+        .await
+        .expect("parse sync snapshot");
+    let dev = snap
+        .devices
+        .iter()
+        .find(|d| d.device_id == "alex-ws-live")
+        .expect("online ws device present");
+    assert!(dev.online);
+    assert_eq!(dev.active_path, "/issues");
+    assert_eq!(dev.active_summary, "Help & Fixes");
+
+    let _ = ws.close(None).await;
 }

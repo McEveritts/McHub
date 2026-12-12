@@ -22,7 +22,7 @@ use r2d2::{CustomizeConnection, Pool, PooledConnection};
 use r2d2_sqlite::SqliteConnectionManager;
 use rusqlite::types::Value;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 #[derive(Debug)]
@@ -2640,8 +2640,14 @@ impl Db {
     }
 
     pub fn delete_message(&self, id: &str) -> ApiResult<bool> {
-        let conn = self.conn()?;
-        let changed = conn.execute("DELETE FROM chat_messages WHERE id = ?1", params![id])?;
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let changed = tx.execute("DELETE FROM chat_messages WHERE id = ?1", params![id])?;
+        if changed > 0 {
+            let now = now_iso();
+            cleanup_deleted_chat_thread_refs_tx(&tx, &[id], &now)?;
+        }
+        tx.commit()?;
         Ok(changed > 0)
     }
 
@@ -4005,6 +4011,7 @@ impl Db {
         // Explicitly remove watchers/votes before deleting the issue row.
         tx.execute("DELETE FROM issue_votes WHERE issue_id = ?1", params![id])?;
         tx.execute("DELETE FROM issues WHERE id = ?1", params![id])?;
+        cleanup_deleted_issue_refs_tx(&tx, id, &now)?;
 
         if actor.is_some_and(|u| u.is_admin) {
             let summary = if reopened_source_ids.is_empty() {
@@ -5600,6 +5607,7 @@ impl Db {
                     if tx.execute("DELETE FROM chat_messages WHERE id = ?1", params![msg.0])?
                         > 0 =>
                 {
+                    cleanup_deleted_chat_thread_refs_tx(&tx, &[msg.0.as_str()], &now)?;
                     Some(msg)
                 }
                 _ => None,
@@ -5704,6 +5712,10 @@ impl Db {
 
         let deleted_count = messages.len();
         let now = now_iso();
+        if !messages.is_empty() {
+            let deleted_ids: Vec<&str> = messages.iter().map(|m| m.id.as_str()).collect();
+            cleanup_deleted_chat_thread_refs_tx(&tx, &deleted_ids, &now)?;
+        }
         let summary =
             format!("Purged {deleted_count} chat message(s) by {display_name} (@{username})");
         let metadata = serde_json::json!({ "deleted_count": deleted_count });
@@ -6198,6 +6210,9 @@ impl Db {
             state.follow_live_devices = follow;
         }
 
+        // Prevent stale or deleted issue/thread IDs from being stored or resurrected.
+        heal_workspace_state_conn(&tx, &mut state)?;
+
         let now = now_iso();
         state.revision += 1;
         state.last_device_id = device_id.to_string();
@@ -6290,12 +6305,13 @@ impl Db {
             return Err(ApiError::BadRequest("Invalid device_id.".to_string()));
         }
         let label = sanitize_device_label(device_label);
-        let path = sanitize_sync_path(active_path);
-        let summary = sanitize_activity_summary(active_summary);
+        let mut path = sanitize_sync_path(active_path);
+        let mut summary = sanitize_activity_summary(active_summary);
         let now = now_iso();
 
         let mut conn = self.conn()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        heal_path_and_summary_conn(&tx, &mut path, &mut summary)?;
         upsert_device_presence_conn(
             &tx,
             user_id,
@@ -6310,17 +6326,26 @@ impl Db {
         Ok(())
     }
 
+    pub fn heal_device_path_and_summary(
+        &self,
+        path: &mut String,
+        summary: &mut String,
+    ) -> ApiResult<()> {
+        let conn = self.conn()?;
+        heal_path_and_summary_conn(&conn, path, summary)
+    }
+
     pub fn list_user_devices(&self, user_id: &str) -> ApiResult<Vec<ConnectedDevice>> {
         let conn = self.conn()?;
-        let mut stmt = conn.prepare(
-            "SELECT device_id, device_label, form_factor, active_path, active_summary, last_seen_at
-             FROM user_devices
-             WHERE user_id = ?1
-             ORDER BY last_seen_at DESC, device_id ASC
-             LIMIT 20",
-        )?;
-        let rows = stmt
-            .query_map(params![user_id], |row| {
+        let mut rows = {
+            let mut stmt = conn.prepare(
+                "SELECT device_id, device_label, form_factor, active_path, active_summary, last_seen_at
+                 FROM user_devices
+                 WHERE user_id = ?1
+                 ORDER BY last_seen_at DESC, device_id ASC
+                 LIMIT 20",
+            )?;
+            let mapped = stmt.query_map(params![user_id], |row| {
                 let form_raw: String = row.get(2)?;
                 Ok(ConnectedDevice {
                     device_id: row.get(0)?,
@@ -6331,8 +6356,56 @@ impl Db {
                     online: false,
                     last_seen_at: row.get(5)?,
                 })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
+            })?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        };
+
+        let mut issue_candidates = HashSet::new();
+        let mut thread_candidates = HashSet::new();
+        for dev in &rows {
+            for iid in extract_all_query_params(&dev.active_path, "/issues", &["id", "issue"]) {
+                issue_candidates.insert(iid);
+            }
+            for tid in extract_all_query_params(&dev.active_path, "/discuss", &["thread"]) {
+                thread_candidates.insert(tid);
+            }
+        }
+
+        let existing_issues = existing_issue_ids_conn(&conn, &issue_candidates)?;
+        let existing_threads = existing_chat_thread_root_ids_conn(&conn, &thread_candidates)?;
+
+        for dev in &mut rows {
+            for path_iid in extract_all_query_params(&dev.active_path, "/issues", &["id", "issue"])
+            {
+                if !existing_issues.contains(&path_iid) {
+                    if let Some(cleaned) = strip_query_param_if_matches(
+                        &dev.active_path,
+                        "/issues",
+                        &["id", "issue"],
+                        &path_iid,
+                    ) {
+                        dev.active_path = cleaned;
+                        if extract_query_param(&dev.active_path, "/issues", &["id", "issue"])
+                            .is_none()
+                        {
+                            reset_issue_detail_summary(&mut dev.active_summary);
+                        }
+                    }
+                }
+            }
+            for path_tid in extract_all_query_params(&dev.active_path, "/discuss", &["thread"]) {
+                if !existing_threads.contains(&path_tid) {
+                    if let Some(cleaned) = strip_query_param_if_matches(
+                        &dev.active_path,
+                        "/discuss",
+                        &["thread"],
+                        &path_tid,
+                    ) {
+                        dev.active_path = cleaned;
+                    }
+                }
+            }
+        }
         Ok(rows)
     }
 
@@ -6458,7 +6531,12 @@ fn sanitize_device_label(raw: &str) -> String {
 
 fn sanitize_sync_path(raw: &str) -> String {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || !trimmed.starts_with('/') {
+    if trimmed.is_empty()
+        || !trimmed.starts_with('/')
+        || trimmed.starts_with("//")
+        || trimmed.starts_with("/\\")
+        || trimmed.chars().any(char::is_control)
+    {
         "/".to_string()
     } else {
         clamp_chars(trimmed, MAX_SYNC_PATH_CHARS)
@@ -6482,6 +6560,442 @@ fn normalize_home_search_kind(raw: &str) -> String {
     } else {
         clamp_chars(raw.trim(), 32)
     }
+}
+
+const ISSUE_DETAIL_ACTIVITY_SUMMARY: &str = "Help & Fixes · Viewing report";
+const ISSUES_ACTIVITY_SUMMARY: &str = "Help & Fixes";
+
+fn path_matches_base(base: &str, expected_base: &str) -> bool {
+    base == expected_base || base.strip_suffix('/') == Some(expected_base)
+}
+
+fn extract_query_param(path: &str, expected_base: &str, param_names: &[&str]) -> Option<String> {
+    let without_frag = path.split_once('#').map_or(path, |(before, _)| before);
+    let (base, query) = without_frag.split_once('?')?;
+    if !path_matches_base(base, expected_base) {
+        return None;
+    }
+    for (key, val) in url::form_urlencoded::parse(query.as_bytes()) {
+        if param_names.contains(&key.as_ref()) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn extract_all_query_params(path: &str, expected_base: &str, param_names: &[&str]) -> Vec<String> {
+    let without_frag = path.split_once('#').map_or(path, |(before, _)| before);
+    let Some((base, query)) = without_frag.split_once('?') else {
+        return Vec::new();
+    };
+    if !path_matches_base(base, expected_base) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (key, val) in url::form_urlencoded::parse(query.as_bytes()) {
+        if param_names.contains(&key.as_ref()) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn strip_query_param_if_matches(
+    path: &str,
+    expected_base: &str,
+    param_names: &[&str],
+    target_value: &str,
+) -> Option<String> {
+    let target = target_value.trim();
+    if target.is_empty() {
+        return None;
+    }
+    let (without_frag, frag) = match path.split_once('#') {
+        Some((before, f)) => (before, Some(f)),
+        None => (path, None),
+    };
+    let (base, query) = without_frag.split_once('?')?;
+    if !path_matches_base(base, expected_base) {
+        return None;
+    }
+
+    let mut matched = false;
+    let mut kept = Vec::new();
+    for part in query.split('&') {
+        if part.is_empty() {
+            continue;
+        }
+        if let Some((key, val)) = url::form_urlencoded::parse(part.as_bytes()).next() {
+            if param_names.contains(&key.as_ref()) && val.trim() == target {
+                matched = true;
+                continue;
+            }
+        }
+        kept.push(part);
+    }
+
+    if !matched {
+        return None;
+    }
+
+    let mut out = String::with_capacity(path.len());
+    out.push_str(base);
+    if !kept.is_empty() {
+        out.push('?');
+        out.push_str(&kept.join("&"));
+    }
+    if let Some(f) = frag {
+        out.push('#');
+        out.push_str(f);
+    }
+    Some(out)
+}
+
+fn reset_issue_detail_summary(summary: &mut String) {
+    if summary == ISSUE_DETAIL_ACTIVITY_SUMMARY {
+        *summary = ISSUES_ACTIVITY_SUMMARY.to_string();
+    }
+}
+
+fn issue_exists_conn(conn: &Connection, issue_id: &str) -> ApiResult<bool> {
+    Ok(conn
+        .query_row(
+            "SELECT 1 FROM issues WHERE id = ?1",
+            params![issue_id],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false))
+}
+
+fn chat_thread_root_exists_conn(conn: &Connection, message_id: &str) -> ApiResult<bool> {
+    Ok(conn
+        .query_row(
+            "SELECT 1 FROM chat_messages WHERE id = ?1 AND parent_id IS NULL",
+            params![message_id],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false))
+}
+
+fn existing_issue_ids_conn(
+    conn: &Connection,
+    candidate_ids: &HashSet<String>,
+) -> ApiResult<HashSet<String>> {
+    let mut existing = HashSet::new();
+    if candidate_ids.is_empty() {
+        return Ok(existing);
+    }
+    let all_ids: Vec<&str> = candidate_ids.iter().map(String::as_str).collect();
+    for chunk in all_ids.chunks(500) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let sql = format!("SELECT id FROM issues WHERE id IN ({placeholders})");
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(chunk.iter().copied()), |r| {
+            r.get::<_, String>(0)
+        })?;
+        for row in rows {
+            existing.insert(row?);
+        }
+    }
+    Ok(existing)
+}
+
+fn existing_chat_thread_root_ids_conn(
+    conn: &Connection,
+    candidate_ids: &HashSet<String>,
+) -> ApiResult<HashSet<String>> {
+    let mut existing = HashSet::new();
+    if candidate_ids.is_empty() {
+        return Ok(existing);
+    }
+    let all_ids: Vec<&str> = candidate_ids.iter().map(String::as_str).collect();
+    for chunk in all_ids.chunks(500) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let sql = format!(
+            "SELECT id FROM chat_messages WHERE parent_id IS NULL AND id IN ({placeholders})"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(chunk.iter().copied()), |r| {
+            r.get::<_, String>(0)
+        })?;
+        for row in rows {
+            existing.insert(row?);
+        }
+    }
+    Ok(existing)
+}
+
+fn heal_path_and_summary_conn(
+    conn: &Connection,
+    path: &mut String,
+    summary: &mut String,
+) -> ApiResult<()> {
+    for path_iid in extract_all_query_params(path, "/issues", &["id", "issue"]) {
+        if !issue_exists_conn(conn, &path_iid)? {
+            if let Some(cleaned) =
+                strip_query_param_if_matches(path, "/issues", &["id", "issue"], &path_iid)
+            {
+                *path = cleaned;
+                if extract_query_param(path, "/issues", &["id", "issue"]).is_none() {
+                    reset_issue_detail_summary(summary);
+                }
+            }
+        }
+    }
+
+    for path_tid in extract_all_query_params(path, "/discuss", &["thread"]) {
+        if !chat_thread_root_exists_conn(conn, &path_tid)? {
+            if let Some(cleaned) =
+                strip_query_param_if_matches(path, "/discuss", &["thread"], &path_tid)
+            {
+                *path = cleaned;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn heal_workspace_state_conn(conn: &Connection, state: &mut UserWorkspaceState) -> ApiResult<()> {
+    if let Some(iid) = state.issues_detail_id.clone() {
+        if !issue_exists_conn(conn, &iid)? {
+            state.issues_detail_id = None;
+            if let Some(cleaned) =
+                strip_query_param_if_matches(&state.last_path, "/issues", &["id", "issue"], &iid)
+            {
+                state.last_path = cleaned;
+                reset_issue_detail_summary(&mut state.last_activity_summary);
+            } else if extract_query_param(&state.last_path, "/issues", &["id", "issue"]).is_none() {
+                reset_issue_detail_summary(&mut state.last_activity_summary);
+            }
+        }
+    }
+
+    if let Some(tid) = state.discuss_thread_id.clone() {
+        if !chat_thread_root_exists_conn(conn, &tid)? {
+            state.discuss_thread_id = None;
+            if let Some(cleaned) =
+                strip_query_param_if_matches(&state.last_path, "/discuss", &["thread"], &tid)
+            {
+                state.last_path = cleaned;
+            }
+        }
+    }
+
+    heal_path_and_summary_conn(conn, &mut state.last_path, &mut state.last_activity_summary)?;
+    Ok(())
+}
+
+fn cleanup_deleted_issue_refs_tx(
+    tx: &rusqlite::Transaction<'_>,
+    issue_id: &str,
+    now: &str,
+) -> ApiResult<()> {
+    let workspace_rows: Vec<(String, Option<String>, String, String)> = {
+        let mut stmt = tx.prepare_cached(
+            "SELECT user_id, issues_detail_id, last_path, last_activity_summary
+             FROM user_workspace_state
+             WHERE issues_detail_id = ?1
+                OR (
+                    (last_path LIKE '/issues?%' OR last_path LIKE '/issues/?%')
+                    AND (instr(last_path, ?1) > 0 OR instr(last_path, '%') > 0)
+                )",
+        )?;
+        let rows = stmt.query_map(params![issue_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+
+    if !workspace_rows.is_empty() {
+        let mut update_ws = tx.prepare_cached(
+            "UPDATE user_workspace_state
+             SET issues_detail_id = ?1,
+                 last_path = ?2,
+                 last_activity_summary = ?3,
+                 revision = revision + 1,
+                 updated_at = ?4
+             WHERE user_id = ?5",
+        )?;
+        for (user_id, detail_id, last_path, mut summary) in workspace_rows {
+            let detail_matched = detail_id.as_deref() == Some(issue_id);
+            let cleaned_path =
+                strip_query_param_if_matches(&last_path, "/issues", &["id", "issue"], issue_id);
+            if !detail_matched && cleaned_path.is_none() {
+                continue;
+            }
+            let path_was_cleaned = cleaned_path.is_some();
+            let new_detail_id = if detail_matched { None } else { detail_id };
+            let new_last_path = cleaned_path.unwrap_or(last_path);
+            if path_was_cleaned
+                || extract_query_param(&new_last_path, "/issues", &["id", "issue"]).is_none()
+            {
+                reset_issue_detail_summary(&mut summary);
+            }
+            update_ws.execute(params![new_detail_id, new_last_path, summary, now, user_id])?;
+        }
+    }
+
+    let device_rows: Vec<(String, String, String, String)> = {
+        let mut stmt = tx.prepare_cached(
+            "SELECT user_id, device_id, active_path, active_summary
+             FROM user_devices
+             WHERE (active_path LIKE '/issues?%' OR active_path LIKE '/issues/?%')
+               AND (instr(active_path, ?1) > 0 OR instr(active_path, '%') > 0)",
+        )?;
+        let rows = stmt.query_map(params![issue_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+
+    if !device_rows.is_empty() {
+        let mut update_dev = tx.prepare_cached(
+            "UPDATE user_devices
+             SET active_path = ?1,
+                 active_summary = ?2
+             WHERE user_id = ?3 AND device_id = ?4",
+        )?;
+        for (user_id, device_id, active_path, mut active_summary) in device_rows {
+            let Some(cleaned_path) =
+                strip_query_param_if_matches(&active_path, "/issues", &["id", "issue"], issue_id)
+            else {
+                continue;
+            };
+            if extract_query_param(&cleaned_path, "/issues", &["id", "issue"]).is_none() {
+                reset_issue_detail_summary(&mut active_summary);
+            }
+            update_dev.execute(params![cleaned_path, active_summary, user_id, device_id])?;
+        }
+    }
+
+    Ok(())
+}
+
+fn cleanup_deleted_chat_thread_refs_tx(
+    tx: &rusqlite::Transaction<'_>,
+    deleted_ids: &[&str],
+    now: &str,
+) -> ApiResult<()> {
+    if deleted_ids.is_empty() {
+        return Ok(());
+    }
+    let deleted_set: HashSet<&str> = deleted_ids.iter().copied().collect();
+
+    let workspace_rows: Vec<(String, Option<String>, String)> = if deleted_ids.len() == 1 {
+        let target = deleted_ids[0];
+        let mut stmt = tx.prepare_cached(
+            "SELECT user_id, discuss_thread_id, last_path
+             FROM user_workspace_state
+             WHERE discuss_thread_id = ?1
+                OR (
+                    (last_path LIKE '/discuss?%' OR last_path LIKE '/discuss/?%')
+                    AND (instr(last_path, ?1) > 0 OR instr(last_path, '%') > 0)
+                )",
+        )?;
+        let rows = stmt.query_map(params![target], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    } else {
+        let mut stmt = tx.prepare_cached(
+            "SELECT user_id, discuss_thread_id, last_path
+             FROM user_workspace_state
+             WHERE discuss_thread_id IS NOT NULL
+                OR (
+                    (last_path LIKE '/discuss?%' OR last_path LIKE '/discuss/?%')
+                    AND (instr(last_path, 'thread=') > 0 OR instr(last_path, '%') > 0)
+                )",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+
+    if !workspace_rows.is_empty() {
+        let mut update_ws = tx.prepare_cached(
+            "UPDATE user_workspace_state
+             SET discuss_thread_id = ?1,
+                 last_path = ?2,
+                 revision = revision + 1,
+                 updated_at = ?3
+             WHERE user_id = ?4",
+        )?;
+        for (user_id, thread_id, mut last_path) in workspace_rows {
+            let thread_matched = thread_id
+                .as_deref()
+                .is_some_and(|tid| deleted_set.contains(tid));
+            let mut path_changed = false;
+            for tid in extract_all_query_params(&last_path, "/discuss", &["thread"]) {
+                if deleted_set.contains(tid.as_str()) {
+                    if let Some(cleaned) =
+                        strip_query_param_if_matches(&last_path, "/discuss", &["thread"], &tid)
+                    {
+                        last_path = cleaned;
+                        path_changed = true;
+                    }
+                }
+            }
+            if !thread_matched && !path_changed {
+                continue;
+            }
+            let new_thread_id = if thread_matched { None } else { thread_id };
+            update_ws.execute(params![new_thread_id, last_path, now, user_id])?;
+        }
+    }
+
+    let device_rows: Vec<(String, String, String)> = if deleted_ids.len() == 1 {
+        let target = deleted_ids[0];
+        let mut stmt = tx.prepare_cached(
+            "SELECT user_id, device_id, active_path
+             FROM user_devices
+             WHERE (active_path LIKE '/discuss?%' OR active_path LIKE '/discuss/?%')
+               AND (instr(active_path, ?1) > 0 OR instr(active_path, '%') > 0)",
+        )?;
+        let rows = stmt.query_map(params![target], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    } else {
+        let mut stmt = tx.prepare_cached(
+            "SELECT user_id, device_id, active_path
+             FROM user_devices
+             WHERE (active_path LIKE '/discuss?%' OR active_path LIKE '/discuss/?%')
+               AND (instr(active_path, 'thread=') > 0 OR instr(active_path, '%') > 0)",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+
+    if !device_rows.is_empty() {
+        let mut update_dev = tx.prepare_cached(
+            "UPDATE user_devices
+             SET active_path = ?1
+             WHERE user_id = ?2 AND device_id = ?3",
+        )?;
+        for (user_id, device_id, mut active_path) in device_rows {
+            let mut path_changed = false;
+            for tid in extract_all_query_params(&active_path, "/discuss", &["thread"]) {
+                if deleted_set.contains(tid.as_str()) {
+                    if let Some(cleaned) =
+                        strip_query_param_if_matches(&active_path, "/discuss", &["thread"], &tid)
+                    {
+                        active_path = cleaned;
+                        path_changed = true;
+                    }
+                }
+            }
+            if !path_changed {
+                continue;
+            }
+            update_dev.execute(params![active_path, user_id, device_id])?;
+        }
+    }
+
+    Ok(())
 }
 
 fn load_workspace_state_conn(conn: &Connection, user_id: &str) -> ApiResult<UserWorkspaceState> {
@@ -6522,7 +7036,13 @@ fn load_workspace_state_conn(conn: &Connection, user_id: &str) -> ApiResult<User
             },
         )
         .optional()?;
-    Ok(row.unwrap_or_default())
+    match row {
+        Some(mut state) => {
+            heal_workspace_state_conn(conn, &mut state)?;
+            Ok(state)
+        }
+        None => Ok(UserWorkspaceState::default()),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8071,5 +8591,441 @@ mod tests {
             )
             .expect("count remaining");
         assert_eq!(remaining, 0);
+    }
+
+    #[test]
+    fn extract_and_strip_query_param_helpers_handle_paths_params_and_fragments() {
+        assert_eq!(
+            extract_query_param("/issues?id=iss-1", "/issues", &["id", "issue"]),
+            Some("iss-1".to_string())
+        );
+        assert_eq!(
+            extract_query_param(
+                "/issues/?platform=apple_tv&issue=iss-2#top",
+                "/issues",
+                &["id", "issue"]
+            ),
+            Some("iss-2".to_string())
+        );
+        assert_eq!(
+            extract_query_param("/issues?id=  ", "/issues", &["id", "issue"]),
+            None
+        );
+        assert_eq!(
+            extract_query_param("/issues/other?id=iss-1", "/issues", &["id", "issue"]),
+            None
+        );
+        assert_eq!(
+            extract_query_param("/discuss?channel=tv&thread=m-1", "/discuss", &["thread"]),
+            Some("m-1".to_string())
+        );
+
+        assert_eq!(
+            strip_query_param_if_matches("/issues?id=iss-1", "/issues", &["id", "issue"], "iss-1"),
+            Some("/issues".to_string())
+        );
+        assert_eq!(
+            strip_query_param_if_matches(
+                "/issues?platform=apple_tv&id=iss-1",
+                "/issues",
+                &["id", "issue"],
+                "iss-1"
+            ),
+            Some("/issues?platform=apple_tv".to_string())
+        );
+        assert_eq!(
+            strip_query_param_if_matches(
+                "/issues?id=iss-1&platform=apple_tv#details",
+                "/issues",
+                &["id", "issue"],
+                "iss-1"
+            ),
+            Some("/issues?platform=apple_tv#details".to_string())
+        );
+        assert_eq!(
+            strip_query_param_if_matches(
+                "/issues/?issue=iss-1#details",
+                "/issues",
+                &["id", "issue"],
+                "iss-1"
+            ),
+            Some("/issues/#details".to_string())
+        );
+        assert_eq!(
+            strip_query_param_if_matches(
+                "/discuss?channel=tv&thread=m-1",
+                "/discuss",
+                &["thread"],
+                "m-1"
+            ),
+            Some("/discuss?channel=tv".to_string())
+        );
+        assert_eq!(
+            strip_query_param_if_matches("/discuss?thread=m-1", "/discuss", &["thread"], "m-1"),
+            Some("/discuss".to_string())
+        );
+        assert_eq!(
+            strip_query_param_if_matches("/issues?id=iss-2", "/issues", &["id", "issue"], "iss-1"),
+            None
+        );
+        assert_eq!(
+            strip_query_param_if_matches(
+                "/issues/sub?id=iss-1",
+                "/issues",
+                &["id", "issue"],
+                "iss-1"
+            ),
+            None
+        );
+        assert_eq!(
+            strip_query_param_if_matches("/issues?id=iss-1", "/issues", &["id", "issue"], " "),
+            None
+        );
+    }
+
+    #[test]
+    fn purge_user_messages_clears_discuss_thread_workspace_and_device_refs() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let db = Db::open(&temp.path().join("mchub.db")).expect("open db");
+        let actor = db
+            .upsert_user("u-admin", "admin", "Admin", true, None)
+            .expect("insert admin");
+        db.upsert_user("u-author", "author", "Author", false, None)
+            .expect("insert author");
+        db.upsert_user("u-viewer", "viewer", "Viewer", false, None)
+            .expect("insert viewer");
+
+        let msg = db
+            .insert_message(
+                "tv",
+                None,
+                Some("Finale thread"),
+                "u-author",
+                "Spoiler discussion",
+                None,
+            )
+            .expect("insert message");
+
+        let patch = UpdateWorkspaceStateRequest {
+            device_id: "dev-viewer".to_string(),
+            device_label: "Viewer Laptop".to_string(),
+            form_factor: DeviceFormFactor::Desktop,
+            last_path: Some(format!("/discuss?channel=tv&thread={}", msg.id)),
+            last_activity_summary: Some("Chat · TV".to_string()),
+            discuss_channel: Some("tv".to_string()),
+            discuss_thread_id: Some(Some(msg.id.clone())),
+            ..Default::default()
+        };
+        let saved = db
+            .update_workspace_state("u-viewer", &patch)
+            .expect("save viewer workspace");
+        assert_eq!(saved.discuss_thread_id.as_deref(), Some(msg.id.as_str()));
+        assert_eq!(
+            saved.last_path,
+            format!("/discuss?channel=tv&thread={}", msg.id)
+        );
+
+        let outcome = db
+            .purge_user_messages_atomic("u-author", &actor)
+            .expect("purge user messages");
+        assert_eq!(outcome.messages.len(), 1);
+
+        let after = db
+            .get_workspace_state("u-viewer")
+            .expect("load viewer workspace");
+        assert_eq!(after.discuss_thread_id, None);
+        assert_eq!(after.last_path, "/discuss?channel=tv");
+        assert!(after.revision > saved.revision);
+
+        let devices = db.list_user_devices("u-viewer").expect("list devices");
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].active_path, "/discuss?channel=tv");
+    }
+
+    #[test]
+    fn sanitize_sync_path_rejects_protocol_relative_backslash_and_control_chars() {
+        assert_eq!(sanitize_sync_path("/issues?id=123"), "/issues?id=123");
+        assert_eq!(
+            sanitize_sync_path("  /discuss?channel=tv "),
+            "/discuss?channel=tv"
+        );
+        assert_eq!(sanitize_sync_path("//evil.com/phish"), "/");
+        assert_eq!(sanitize_sync_path("/\\evil.com/phish"), "/");
+        assert_eq!(sanitize_sync_path("/issues\r\nSet-Cookie: a=b"), "/");
+        assert_eq!(sanitize_sync_path("/issues\x00?id=1"), "/");
+        assert_eq!(sanitize_sync_path("https://evil.com"), "/");
+        assert_eq!(sanitize_sync_path("   "), "/");
+    }
+
+    #[test]
+    fn percent_encoded_query_params_extract_strip_heal_and_cleanup() {
+        assert_eq!(
+            extract_query_param("/issues?%69d=iss%2D1", "/issues", &["id", "issue"]),
+            Some("iss-1".to_string())
+        );
+        assert_eq!(
+            extract_query_param(
+                "/discuss?channel=tv&%74hread=m%2D42",
+                "/discuss",
+                &["thread"]
+            ),
+            Some("m-42".to_string())
+        );
+        assert_eq!(
+            strip_query_param_if_matches(
+                "/issues?platform=apple_tv&%69d=iss%2D1#top",
+                "/issues",
+                &["id", "issue"],
+                "iss-1"
+            ),
+            Some("/issues?platform=apple_tv#top".to_string())
+        );
+        assert_eq!(
+            strip_query_param_if_matches(
+                "/discuss?channel=tv&%74hread=m%2D42",
+                "/discuss",
+                &["thread"],
+                "m-42"
+            ),
+            Some("/discuss?channel=tv".to_string())
+        );
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let db = Db::open(&temp.path().join("mchub.db")).expect("open db");
+        let user = db
+            .upsert_user("u-enc", "enc", "Enc User", false, None)
+            .expect("insert user");
+        let issue = db
+            .create_issue_with_snapshot(
+                &user.id,
+                &CreateIssueRequest {
+                    platform: Platform::Web,
+                    platform_details: None,
+                    media_kind: MediaKind::General,
+                    media_item_id: None,
+                    media_title: "Player".to_string(),
+                    media_detail: None,
+                    symptom: None,
+                    summary: Some("Encoded test".to_string()),
+                    description: "Desc".to_string(),
+                    severity: IssueSeverity::Normal,
+                    snapshot_token: None,
+                },
+                "Encoded test",
+                None,
+            )
+            .expect("create issue");
+
+        let encoded_path = format!("/issues?platform=web&%69d={}", issue.id);
+        let saved = db
+            .update_workspace_state(
+                &user.id,
+                &UpdateWorkspaceStateRequest {
+                    device_id: "dev-enc".to_string(),
+                    device_label: "Browser".to_string(),
+                    form_factor: DeviceFormFactor::Desktop,
+                    last_path: Some(encoded_path.clone()),
+                    last_activity_summary: Some("Help & Fixes · Viewing report".to_string()),
+                    issues_detail_id: Some(Some(issue.id.clone())),
+                    ..Default::default()
+                },
+            )
+            .expect("save encoded workspace");
+        assert_eq!(saved.last_path, encoded_path);
+
+        db.delete_issue_with_cleanup(&issue.id, Some(&user))
+            .expect("delete issue");
+
+        let healed = db.get_workspace_state(&user.id).expect("read workspace");
+        assert_eq!(healed.issues_detail_id, None);
+        assert_eq!(healed.last_path, "/issues?platform=web");
+        assert_eq!(healed.last_activity_summary, "Help & Fixes");
+
+        let devices = db.list_user_devices(&user.id).expect("list devices");
+        assert_eq!(devices[0].active_path, "/issues?platform=web");
+        assert_eq!(devices[0].active_summary, "Help & Fixes");
+
+        // Also verify percent-encoded non-existent thread ID heals on write/read.
+        let thread_saved = db
+            .update_workspace_state(
+                &user.id,
+                &UpdateWorkspaceStateRequest {
+                    device_id: "dev-enc".to_string(),
+                    device_label: "Browser".to_string(),
+                    form_factor: DeviceFormFactor::Desktop,
+                    last_path: Some("/discuss?channel=tv&%74hread=missing%2D1".to_string()),
+                    last_activity_summary: Some("Chat · TV".to_string()),
+                    discuss_channel: Some("tv".to_string()),
+                    discuss_thread_id: Some(Some("missing-1".to_string())),
+                    ..Default::default()
+                },
+            )
+            .expect("save stale encoded thread");
+        assert_eq!(thread_saved.discuss_thread_id, None);
+        assert_eq!(thread_saved.last_path, "/discuss?channel=tv");
+    }
+
+    #[test]
+    fn resolve_report_delete_message_clears_discuss_thread_refs() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let db = Db::open(&temp.path().join("mchub.db")).expect("open db");
+        let admin = db
+            .upsert_user("u-admin", "admin", "Admin", true, None)
+            .expect("insert admin");
+        let author = db
+            .upsert_user("u-author", "author", "Author", false, None)
+            .expect("insert author");
+        let viewer = db
+            .upsert_user("u-viewer", "viewer", "Viewer", false, None)
+            .expect("insert viewer");
+
+        let root = db
+            .insert_message(
+                "tv",
+                None,
+                Some("Bad thread"),
+                &author.id,
+                "Spam body",
+                None,
+            )
+            .expect("insert root");
+        let report = db
+            .create_message_report(
+                &root.id,
+                "tv",
+                &author.id,
+                "Spam body",
+                &viewer.id,
+                ReportReason::Spam,
+                Some("Spam"),
+            )
+            .expect("create report");
+
+        let saved = db
+            .update_workspace_state(
+                &viewer.id,
+                &UpdateWorkspaceStateRequest {
+                    device_id: "dev-viewer".to_string(),
+                    device_label: "Desktop".to_string(),
+                    form_factor: DeviceFormFactor::Desktop,
+                    last_path: Some(format!("/discuss?channel=tv&thread={}", root.id)),
+                    last_activity_summary: Some("Chat · TV".to_string()),
+                    discuss_channel: Some("tv".to_string()),
+                    discuss_thread_id: Some(Some(root.id.clone())),
+                    ..Default::default()
+                },
+            )
+            .expect("save viewer state");
+        assert_eq!(saved.discuss_thread_id.as_deref(), Some(root.id.as_str()));
+
+        let outcome = db
+            .resolve_report_atomic(&report.id, ReportResolveAction::DeleteMessage, None, &admin)
+            .expect("resolve report by deleting message");
+        assert!(outcome.deleted_msg.is_some());
+
+        let after = db.get_workspace_state(&viewer.id).expect("load state");
+        assert_eq!(after.discuss_thread_id, None);
+        assert_eq!(after.last_path, "/discuss?channel=tv");
+        assert!(after.revision > saved.revision);
+
+        let devices = db.list_user_devices(&viewer.id).expect("list devices");
+        assert_eq!(devices[0].active_path, "/discuss?channel=tv");
+    }
+
+    #[test]
+    fn reply_message_id_heals_as_non_thread_root_and_issue_cleanup_preserves_other_live_summary() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let db = Db::open(&temp.path().join("mchub.db")).expect("open db");
+        let user = db
+            .upsert_user("u-1", "alice", "Alice", false, None)
+            .expect("insert user");
+
+        let root = db
+            .insert_message("tv", None, Some("Root"), &user.id, "Root msg", None)
+            .expect("insert root");
+        let reply = db
+            .insert_message("tv", Some(&root.id), None, &user.id, "Reply msg", None)
+            .expect("insert reply");
+
+        // Writing a reply ID as discuss_thread_id / ?thread= must heal to None because replies are not thread roots.
+        let reply_state = db
+            .update_workspace_state(
+                &user.id,
+                &UpdateWorkspaceStateRequest {
+                    device_id: "dev-1".to_string(),
+                    device_label: "Laptop".to_string(),
+                    form_factor: DeviceFormFactor::Desktop,
+                    last_path: Some(format!("/discuss?channel=tv&thread={}", reply.id)),
+                    last_activity_summary: Some("Chat · TV".to_string()),
+                    discuss_channel: Some("tv".to_string()),
+                    discuss_thread_id: Some(Some(reply.id.clone())),
+                    ..Default::default()
+                },
+            )
+            .expect("update state with reply id");
+        assert_eq!(reply_state.discuss_thread_id, None);
+        assert_eq!(reply_state.last_path, "/discuss?channel=tv");
+
+        // Directly seeded legacy device row pointing to a reply ID must also heal in list_user_devices.
+        db.conn()
+            .expect("conn")
+            .execute(
+                "UPDATE user_devices SET active_path = ?1 WHERE user_id = ?2 AND device_id = 'dev-1'",
+                params![format!("/discuss?channel=tv&thread={}", reply.id), user.id],
+            )
+            .expect("seed reply active_path");
+        let devices = db.list_user_devices(&user.id).expect("list devices");
+        assert_eq!(devices[0].active_path, "/discuss?channel=tv");
+
+        // L-11: Deleting issue A while last_path points to live issue B must preserve "Help & Fixes · Viewing report".
+        let make_issue = |title: &str| {
+            db.create_issue_with_snapshot(
+                &user.id,
+                &CreateIssueRequest {
+                    platform: Platform::Web,
+                    platform_details: None,
+                    media_kind: MediaKind::General,
+                    media_item_id: None,
+                    media_title: title.to_string(),
+                    media_detail: None,
+                    symptom: None,
+                    summary: Some(title.to_string()),
+                    description: "Desc".to_string(),
+                    severity: IssueSeverity::Normal,
+                    snapshot_token: None,
+                },
+                title,
+                None,
+            )
+            .expect("create issue")
+        };
+        let issue_a = make_issue("Issue A");
+        let issue_b = make_issue("Issue B");
+        let live_b_path = format!("/issues?id={}", issue_b.id);
+
+        db.update_workspace_state(
+            &user.id,
+            &UpdateWorkspaceStateRequest {
+                device_id: "dev-1".to_string(),
+                device_label: "Laptop".to_string(),
+                form_factor: DeviceFormFactor::Desktop,
+                last_path: Some(live_b_path.clone()),
+                last_activity_summary: Some("Help & Fixes · Viewing report".to_string()),
+                issues_detail_id: Some(Some(issue_a.id.clone())),
+                ..Default::default()
+            },
+        )
+        .expect("seed mixed workspace state");
+
+        db.delete_issue_with_cleanup(&issue_a.id, Some(&user))
+            .expect("delete issue A");
+
+        let after_del = db.get_workspace_state(&user.id).expect("load state");
+        assert_eq!(after_del.issues_detail_id, None);
+        assert_eq!(after_del.last_path, live_b_path);
+        assert_eq!(
+            after_del.last_activity_summary,
+            "Help & Fixes · Viewing report"
+        );
     }
 }
