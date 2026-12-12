@@ -826,8 +826,16 @@ pub struct AppState {
     pub http: reqwest::Client,
     pub proxy_http: reqwest::Client,
     pub s3_http: reqwest::Client,
+    pub media_http: reqwest::Client,
     pub web_push: Option<Arc<crate::webpush::WebPushService>>,
     pub chat: ChatHub,
+    pub player: Arc<crate::player::PlayerRegistry>,
+    pub media_concurrency: crate::player::MediaConcurrencyGuard,
+    pub player_item_limiter: LoginRateLimiter,
+    pub player_playback_limiter: LoginRateLimiter,
+    pub player_events_limiter: LoginRateLimiter,
+    pub player_stats_limiter: LoginRateLimiter,
+    pub player_bitrate_limiter: LoginRateLimiter,
     pub login_limiter: AuthRateLimiter,
     pub seerr_connect_limiter: AuthRateLimiter,
     pub quick_connect_limiter: AuthRateLimiter,
@@ -953,6 +961,17 @@ impl AppState {
             .build()
             .context("Failed to build S3 backup HTTP client")?;
 
+        let media_http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(120))
+            .redirect(reqwest::redirect::Policy::none())
+            .no_gzip()
+            .no_brotli()
+            .no_deflate()
+            .user_agent(concat!("McHub/", env!("MCHUB_EFFECTIVE_VERSION")))
+            .build()
+            .context("Failed to build media streaming HTTP client")?;
+
         let web_push = crate::webpush::WebPushService::from_config(&config)?;
 
         let updater = crate::updater::UpdaterService::new(&config)?;
@@ -979,8 +998,16 @@ impl AppState {
             http,
             proxy_http,
             s3_http,
+            media_http,
             web_push,
             chat: ChatHub::new(),
+            player: Arc::new(crate::player::PlayerRegistry::new()),
+            media_concurrency: crate::player::MediaConcurrencyGuard::default(),
+            player_item_limiter: LoginRateLimiter::new(60, Duration::from_secs(60)),
+            player_playback_limiter: LoginRateLimiter::new(30, Duration::from_secs(60)),
+            player_events_limiter: LoginRateLimiter::new(240, Duration::from_secs(60)),
+            player_stats_limiter: LoginRateLimiter::new(30, Duration::from_secs(60)),
+            player_bitrate_limiter: LoginRateLimiter::new(6, Duration::from_secs(60)),
             login_limiter: AuthRateLimiter::new(
                 20,
                 Duration::from_secs(60),

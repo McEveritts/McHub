@@ -346,6 +346,12 @@ jobs:
     name: Build Linux (${{ matrix.arch }})
     needs: [resolve, frontend]
     runs-on: ubuntu-latest
+    # Build inside Debian Bookworm (glibc 2.36) so linked binaries stay ABI-compatible
+    # with Dockerfile.release (`debian:bookworm-slim`) even when ubuntu-latest runs a newer
+    # glibc (e.g. Ubuntu 26.04 glibc 2.41 emits GLIBC_2.39 VERNEED entries for Rust std's
+    # weak pidfd_spawnp/pidfd_getpid references).
+    container:
+      image: rust:1.100.1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85
     strategy:
       fail-fast: false
       matrix:
@@ -362,21 +368,27 @@ jobs:
         with:
           ref: ${{ needs.resolve.outputs.git_sha }}
 
-      - name: Install Rust stable for ${{ matrix.target }}
-        uses: dtolnay/rust-toolchain@be52e43a62bf64eb2a436df752ae83cd2f34e88b # 1.100.1
-        with:
-          targets: ${{ matrix.target }}
+      - name: Ensure Rust target (${{ matrix.target }})
+        run: |
+          rustc --version
+          rustup target add "${{ matrix.target }}"
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: release-${{ matrix.target }}
+          key: release-bookworm-${{ matrix.target }}
 
-      - name: Install aarch64 cross-compilation toolchain
-        if: matrix.cross
+      - name: Install build tools (jq / aarch64 cross-compilation toolchain)
+        shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+          set -euo pipefail
+          apt-get update
+          if [[ "${{ matrix.cross }}" == "true" ]]; then
+            apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+          else
+            apt-get install -y --no-install-recommends jq
+          fi
+          rm -rf /var/lib/apt/lists/*
 
       - name: Download WASM dist bundle
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8

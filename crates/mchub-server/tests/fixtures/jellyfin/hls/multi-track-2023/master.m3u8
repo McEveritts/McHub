@@ -1,0 +1,4 @@
+#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=1330168,AVERAGE-BANDWIDTH=1330168,VIDEO-RANGE=SDR,CODECS="avc1.640028,mp4a.40.2",RESOLUTION=1280x720,FRAME-RATE=24
+main.m3u8?DeviceId=fixture-device&MediaSourceId=6e4539940daa81ec54abaabedf1762e3&VideoCodec=h264&AudioCodec=aac&AudioStreamIndex=2&VideoBitrate=139616000&AudioBitrate=384000&MaxFramerate=24&SegmentContainer=mp4&MinSegments=1&PlaySessionId=88b8baa9df764da489b42fbb3a283f99&TranscodingMaxAudioChannels=2&RequireAvc=false&EnableAudioVbrEncoding=true&Tag=067ac58b31f9fd34bdc077ee12b28b1c&h264-level=40&h264-videobitdepth=8&h264-profile=high&TranscodeReasons=ContainerNotSupported%2CAudioCodecNotSupported
+#EXT-X-IMAGE-STREAM-INF:BANDWIDTH=1028,RESOLUTION=320x180,CODECS="jpeg",URI="Trickplay/320/tiles.m3u8?MediaSourceId=6e4539940daa81ec54abaabedf1762e3&ApiKey=REDACTED"

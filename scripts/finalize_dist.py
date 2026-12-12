@@ -25,7 +25,7 @@ INLINE_MODULE_RE = re.compile(
 )
 
 COMPRESSIBLE_SUFFIXES = frozenset(
-    {".js", ".wasm", ".css", ".svg", ".html", ".json", ".webmanifest"}
+    {".js", ".mjs", ".wasm", ".css", ".svg", ".html", ".json", ".webmanifest"}
 )
 MIN_COMPRESS_BYTES = 256
 
