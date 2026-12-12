@@ -1194,9 +1194,13 @@ Files: `crates/mchub-web/src/player/ui/{mod.rs, controls.rs, seek_bar.rs, menus.
   - An `aria-live="polite"` region announces track, speed, quality, fullscreen, and PiP changes.
   - Focus is trapped in menus and modal sheets, but not in docked panels. Closing with the
     keyboard returns focus to the trigger; closing with the pointer focuses the stage. Cards
-    focus their primary action. When a focused control goes away (its card closes, Playback info
-    closes, or loading or buffering hides the centre transport), focus moves to the player so the
-    keyboard shortcuts keep working and the OSD can auto-hide again.
+    focus their primary action. While an item loads, the faded dock and centre row leave the Tab
+    order. When a focused control goes away, focus moves to the player so the keyboard shortcuts
+    keep working and the OSD can auto-hide again. That happens when:
+    - its card closes;
+    - Playback info opens or closes;
+    - Skip, Up Next or Go live leaves;
+    - loading or buffering hides the centre transport or the dock.
   - Touch targets are at least 44 px under `(pointer: coarse)`.
   - `prefers-reduced-motion` turns off transitions.
 - **AetherFlow contract** (`crates/mchub-web/tests/design_contract.rs`):

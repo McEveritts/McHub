@@ -754,8 +754,13 @@ impl UiState {
                 return;
             }
             if focus_is_stranded() {
+                // Re-arm the auto-hide only if focus in the controls was holding them up. Focus
+                // that was never in the player (still on <body> since it opened) doesn't raise them.
+                let was_pinned = ui.focus_in_osd.try_get_untracked().unwrap_or(false);
                 ui.focus_card_or_stage();
-                ui.bump_osd(controller);
+                if was_pinned {
+                    ui.bump_osd(controller);
+                }
             }
         });
         let _ = self.rescue_timer.try_set_value(Some(timer));

@@ -284,6 +284,13 @@ pub fn CornerActionStack(
                 ui.pointer_down_in_chrome.set(true);
                 ui.bump_osd(controller);
             }
+            on:click=move |_ev: MouseEvent| {
+                // Once a tap on the card has finished, reveal the hidden controls as a tap on the
+                // stage would.
+                if !osd_visible.get_untracked() {
+                    ui.bump_osd(controller);
+                }
+            }
             on:focusin=move |ev: FocusEvent| on_osd_focusin(&ev, ui, controller)
             on:focusout=move |ev: FocusEvent| on_osd_focusout(&ev, ui, controller)
         >
@@ -394,6 +401,7 @@ pub fn CornerActionStack(
                                     // The card goes away, so focus moves to the stage.
                                     ui.focus_in_osd.set(false);
                                     ui.focus_stage();
+                                    ui.bump_osd(controller);
                                 }
                             >
                                 "Cancel"

@@ -40,17 +40,9 @@ pub(super) use self::state::is_compact_viewport;
 pub(crate) use self::state::leave_media_modes;
 
 const MOUSE_CLICK_DELAY_MS: u32 = 190;
-/// How far back the first click of a double click may be, well past the usual platform
-/// double-click settings (around 400–500 ms by default).
-const DOUBLE_CLICK_WINDOW_MS: f64 = 1_000.0;
 const TOUCH_DOUBLE_TAP_MS: f64 = 290.0;
 const TOUCH_SINGLE_TAP_DELAY_MS: u32 = 260;
 const RECENT_TOUCH_GUARD_MS: f64 = 700.0;
-
-/// Whether the first click of the double click now finishing also landed on the stage.
-fn first_click_was_on_stage(last_stage_click_ms: StoredValue<f64>) -> bool {
-    js_sys::Date::now() - last_stage_click_ms.get_value() <= DOUBLE_CLICK_WINDOW_MS
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StageThird {
@@ -125,10 +117,11 @@ pub fn PlayerSurface(controller: PlayerController) -> impl IntoView {
     });
 
     // Closing Playback info removes its focused close button, and on compact landscape the dock
-    // Play button that only shows beside it; don't leave keyboard focus on <body>.
+    // Play button that only shows beside it; opening it there hides the centre row instead.
+    // Either way, don't leave keyboard focus on <body> or a hidden button.
     Effect::new(move |prev: Option<bool>| {
         let open = ui.stats_open.get();
-        if prev == Some(true) && !open {
+        if prev.is_some_and(|was| was != open) {
             ui.rescue_focus_soon(controller);
         }
         open
@@ -309,9 +302,9 @@ pub fn PlayerSurface(controller: PlayerController) -> impl IntoView {
     let last_pointer_xy = StoredValue::new_local(Cell::new((i32::MIN, i32::MIN)));
     let mouse_click_seq = RwSignal::new(0u64);
     let mouse_click_timer = StoredValue::new_local(Option::<Timeout>::None);
-    // When the last single click landed on the stage (ms since the epoch), so the second half of
-    // a double click that began elsewhere (say on the link that opened the player) is ignored.
-    let last_stage_click_ms = StoredValue::new(f64::NEG_INFINITY);
+    // Whether the click sequence under way began on the stage, so the rest of a double click that
+    // began elsewhere (on the link that opened the player, or on Skip as it went away) is ignored.
+    let clicks_began_on_stage = StoredValue::new(false);
     let touch_tap_seq = RwSignal::new(0u64);
     let touch_tap_timer = StoredValue::new_local(Option::<Timeout>::None);
     let last_touch_tap = StoredValue::new_local(Cell::new(Option::<(f64, StageThird)>::None));
@@ -329,7 +322,7 @@ pub fn PlayerSurface(controller: PlayerController) -> impl IntoView {
         // A press anywhere else starts a new click sequence, so a double click on a button that
         // goes away under the pointer (Skip, say) can't pair with an earlier stage click.
         if !event_within(&ev, ".mh-player-stage-hit") {
-            let _ = last_stage_click_ms.try_set_value(f64::NEG_INFINITY);
+            let _ = clicks_began_on_stage.try_set_value(false);
         }
         if ui.active_menu.try_get_untracked().flatten().is_some()
             && !event_within(&ev, ".mh-player-menu")
@@ -534,8 +527,8 @@ pub fn PlayerSurface(controller: PlayerController) -> impl IntoView {
             return;
         }
         if ev.detail() <= 1 {
-            last_stage_click_ms.set_value(js_sys::Date::now());
-        } else if !first_click_was_on_stage(last_stage_click_ms) {
+            clicks_began_on_stage.set_value(true);
+        } else if !clicks_began_on_stage.get_value() {
             return;
         }
         if overlay_dismissed_down.with_value(|c| c.replace(false)) {
@@ -578,13 +571,13 @@ pub fn PlayerSurface(controller: PlayerController) -> impl IntoView {
     };
 
     let on_stage_dblclick = move |_| {
-        if is_recent_touch() || !first_click_was_on_stage(last_stage_click_ms) {
+        if is_recent_touch() || !clicks_began_on_stage.get_value() {
             return;
         }
         let _ = mouse_click_seq.try_update(|s| *s = s.wrapping_add(1));
         let _ = mouse_click_timer.try_update_value(|slot| slot.take());
         // Further clicks in this sequence (a triple click) don't toggle anything.
-        last_stage_click_ms.set_value(f64::NEG_INFINITY);
+        clicks_began_on_stage.set_value(false);
         controller.toggle_fullscreen();
         ui.bump_osd(controller);
     };
