@@ -4,18 +4,9 @@ All notable changes to **McHub** are documented in this file.
 
 ## [Unreleased]
 
-### Added
-- **Internal Stable/Nightly updater & nightly release pipeline**: Self-updating `mchub-server` with Stable/Nightly channels, signed `POST /api/hub/webhooks/github-release` refresh webhook, opt-in UTC auto-update maintenance windows, rollback support, `build-info` / `release` CLI subcommands, and atomic GitHub pre-release + multi-arch GHCR `:nightly` publishing.
-- **FTS5 search, observability, Web Push & S3 backups (#11)**: Additive SQLite schema v10–v12 (`app_settings`, `chat_messages_fts` / `issues_fts`, `web_push_subscriptions`), `GET /api/hub/chat/search`, opt-in Prometheus `GET /metrics`, native `mchub-server healthcheck`, RFC 8291/8292 Web Push notifications, zero-dependency AWS SigV4 S3 backup uploads, precompressed `.br`/`.gz` static asset serving, and static musl `Dockerfile.distroless`.
+## [0.1.8] - 2026-12-12
 
-### Fixed
-- **Stale issue & chat thread self-healing (#13)**: Atomically clears matching `user_workspace_state` and `user_devices` references when issues or chat thread roots are deleted/purged, self-heals stale IDs on read/write and HTTP `404`, and hardens deep-link URL parameter decoding/stripping.
-- **Release binary glibc compatibility**: Builds Linux release tarballs (`x86_64` and `aarch64`) inside pinned `rust:1.100.1-bookworm` so linked binaries stay within `debian:bookworm-slim`'s `GLIBC_2.36` ABI envelope.
-- **Security & reliability hardening**: Peer-aware CSRF middleware, admin revalidation & updater step-up auth, Argon2id passphrase KDF with SQLite salt recovery, `spawn_blocking` SQLite offload, and WebSocket liveness checks.
-
-## [0.1.8-nightly.20261212] - 2026-12-12
-
-Nightly pre-release of 0.1.8 for trying the native player. The marketplace listing and the `latest` container image stay on 0.1.7. The SQLite schema stays v9, so you can go back to 0.1.7.
+Release `0.1.8` brings the native HTML5/HLS player (first previewed in `0.1.8-nightly.20261212`), the internal Stable/Nightly updater, FTS5 search, observability, Web Push, S3 backups, and reliability/security hardening. SQLite upgrades automatically from schema v9 (`0.1.7`) to v12 (migrations v10–v12, `MIN_READER_SCHEMA_VERSION = 10`) after writing a `pre-migration-v9-to-v12-*` backup.
 
 ### Added
 - **Native player (`/watch/{id}`)**: Movies, episodes and Live TV now play in McHub's own Leptos player instead of the embedded Jellyfin web client. The player is built on `<video>` with vendored, lazily loaded [hls.js](https://github.com/video-dev/hls.js) 1.7.5, [jassub](https://github.com/ThaUnknown/jassub) 2.5.38 (ASS/SSA) and [libbitsub](https://github.com/altqx/libbitsub) 1.13.3 (PGS/VobSub). All of them are served from `/player/vendor/` under the existing strict CSP, and `scripts/vendor_player_libs.sh` rebuilds them reproducibly.
@@ -49,10 +40,18 @@ Nightly pre-release of 0.1.8 for trying the native player. The marketplace listi
   - **Report a problem** pauses playback and pre-fills an issue with the playback context, Web browser and the player's diagnostics, with a "Back to watching" link that returns to the same position.
 - **Demo mode playback**: Demo items play an embedded sample clip, and `preview-*` ids drive every player state without a Jellyfin server.
 - **Docs**: [`docs/NATIVE_PLAYER.md`](docs/NATIVE_PLAYER.md) covers the architecture, security model, API, Jellyfin 12.4 behaviour, UI, integrations, licensing and the parity matrix.
+- **Internal Stable/Nightly updater & nightly release pipeline**: Self-updating `mchub-server` with Stable/Nightly channels, signed `POST /api/hub/webhooks/github-release` refresh webhook, opt-in UTC auto-update maintenance windows, rollback support, `build-info` / `release` CLI subcommands, and atomic GitHub pre-release + multi-arch GHCR `:nightly` publishing.
+- **FTS5 search, observability, Web Push & S3 backups (#11)**: Additive SQLite schema v10–v12 (`app_settings`, `chat_messages_fts` / `issues_fts`, `web_push_subscriptions`), `GET /api/hub/chat/search`, opt-in Prometheus `GET /metrics`, native `mchub-server healthcheck`, RFC 8291/8292 Web Push notifications, zero-dependency AWS SigV4 S3 backup uploads, precompressed `.br`/`.gz` static asset serving, and static musl `Dockerfile.distroless`.
 
 ### Changed
 - **Session teardown stops playback**: Logout, session revocation (single and "sign out other sessions"), suspensions and McHub data deletion now stop the affected native-player sessions in Jellyfin (reporting `Stopped` and releasing Live TV streams) before the Jellyfin logout.
 - **Service worker**: `sw.js` routes same-origin `/api/*` traffic straight to the network with the Service Worker Static Routing API (Chromium 123+). It also relays the player's unload-time stop report, so closing a tab no longer leaves the Jellyfin session "playing".
+- **SQLite schema v10–v12**: Additive migrations adding `app_settings` and `schema_meta` (v10), external-content FTS5 tables `chat_messages_fts` / `issues_fts` and sync triggers (v11), and encrypted `web_push_subscriptions` (v12), upgrading cleanly from `0.1.7` (v9) after an automatic `pre-migration-v9-to-v12-*` backup.
+
+### Fixed
+- **Stale issue & chat thread self-healing (#13)**: Atomically clears matching `user_workspace_state` and `user_devices` references when issues or chat thread roots are deleted/purged, self-heals stale IDs on read/write and HTTP `404`, and hardens deep-link URL parameter decoding/stripping.
+- **Release binary glibc compatibility**: Builds Linux release tarballs (`x86_64` and `aarch64`) inside pinned `rust:1.100.1-bookworm` so linked binaries stay within `debian:bookworm-slim`'s `GLIBC_2.36` ABI envelope.
+- **Security & reliability hardening**: Peer-aware CSRF middleware, admin revalidation & updater step-up auth, Argon2id passphrase KDF with SQLite salt recovery, `spawn_blocking` SQLite offload, and WebSocket liveness checks.
 
 ## [0.1.7] - 2026-12-11
 
