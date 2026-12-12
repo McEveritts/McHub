@@ -184,6 +184,9 @@ jobs:
         with:
           tag_name: ${{ env.RELEASE_TAG }}
           generate_release_notes: true
+          # A tag with a pre-release suffix (v0.1.8-nightly.20261212, v0.2.0-rc.1) publishes as a
+          # pre-release, which never becomes the repository's latest release.
+          prerelease: ${{ contains(env.RELEASE_TAG, '-') }}
           files: |
             release-assets/*.tar.gz
             release-assets/sha256sums.txt
@@ -332,6 +335,8 @@ jobs:
         uses: docker/metadata-action@v6
         with:
           images: ghcr.io/${{ github.repository }}
+          # A pre-release tag gets only its own version tag: latest and {{major}}.{{minor}} stay
+          # on the last stable release.
           flavor: |
             latest=auto
           tags: |
