@@ -28,7 +28,11 @@ pub(super) fn on_osd_focusin(ev: &FocusEvent, ui: UiState, controller: PlayerCon
         .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
         .is_some_and(|el| element_is_focus_visible(&el));
     ui.focus_in_osd.set(kb_focus);
-    ui.bump_osd(controller);
+    // Keyboard focus reveals the controls. A press reveals them from its own handler where that
+    // is safe; a tap that focuses Skip or Up Next while they're hidden must not move them away.
+    if kb_focus {
+        ui.bump_osd(controller);
+    }
 }
 
 pub(super) fn on_osd_focusout(ev: &FocusEvent, ui: UiState, controller: PlayerController) {

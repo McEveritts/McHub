@@ -1105,8 +1105,9 @@ Files: `crates/mchub-web/src/player/ui/{mod.rs, controls.rs, seek_bar.rs, menus.
   - **Stats panel** (top-left, monospace values, scrollable). It is hidden behind the resume,
     end, and error cards, and polls the server only while visible. On compact layouts it stays
     clear of transport controls (hiding the centre row in compact landscape so the dock's play
-    button takes over, and capping its height above the centre row in portrait). Subtitles
-    paint above it, so a cue stays readable over the panel. It shows:
+    button takes over, and capping its height above the centre row in portrait). Subtitles,
+    Skip and Up Next paint above it, so a cue stays readable and the countdown buttons stay
+    usable over the panel. It shows:
     - engine and play method;
     - container and video/audio codecs;
     - resolution and decoded size;
@@ -1165,6 +1166,8 @@ Files: `crates/mchub-web/src/player/ui/{mod.rs, controls.rs, seek_bar.rs, menus.
   - A double tap on the left or right third seeks by the skip lengths, with ripple feedback. On
     touch it never toggles fullscreen.
   - A tap that closes a menu or sheet doesn't also toggle playback.
+  - A tap on Skip or Up Next while the controls are hidden acts on it at once; the controls
+    appear afterwards, so the card doesn't slide away from under the finger.
   - In the compact layout, the top and bottom bars show icons only (`>= 44 px` tap targets),
     Picture-in-picture moves into Settings, and the volume slider and keycap hints are hidden. In
     compact portrait (without Chat), skip back/forward and previous/next flank the centred
@@ -1180,7 +1183,8 @@ Files: `crates/mchub-web/src/player/ui/{mod.rs, controls.rs, seek_bar.rs, menus.
     in its own row, and the speed shows in Settings.
   - Home poster play badges are always visible on touch devices.
 - **Mouse:** clicking the empty stage toggles play/pause after 190 ms, so a double click toggles
-  fullscreen instead. Hover styles apply only on hover-capable devices.
+  fullscreen instead (only when both clicks land on the stage, so double-clicking a link that
+  opens the player doesn't). Hover styles apply only on hover-capable devices.
 - **Accessibility:**
   - Every control has an accessible name. Each menu is a `role="dialog"` holding `role="menu"`
     lists with `menuitemradio` and `aria-checked`, and its trigger has `aria-haspopup="dialog"`.

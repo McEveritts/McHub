@@ -275,6 +275,12 @@ pub fn CornerActionStack(
             data-has-panel=move || ui.active_panel.get().is_some().to_string()
             data-menu-open=move || ui.active_menu.get().is_some().to_string()
             on:pointerdown=move |_ev: PointerEvent| {
+                // Revealing the controls raises this stack above the dock and brings the dock
+                // over the spot being pressed, so a tap on Skip or Up Next while they're hidden
+                // would land on a dock button. Leave them hidden; the buttons reveal them as they act.
+                if !osd_visible.get_untracked() {
+                    return;
+                }
                 ui.pointer_down_in_chrome.set(true);
                 ui.bump_osd(controller);
             }

@@ -12837,6 +12837,12 @@ html[data-theme="light"] .mh-player {
   }
 }
 
+/* Skip and Up Next run on a countdown, so like subtitles they paint above Playback info wherever
+   the two meet (short wide screens with a docked panel, phones with Chat). */
+.mh-player[data-stats-open="true"] .mh-player-corner-stack {
+  z-index: 23;
+}
+
 /* With Chat open in portrait (phone or tablet) or on a short landscape, the elapsed time and the
    chosen readout flank the seek bar in its own row instead of the dock's time button, adding no
    height to the dock beside the video. */

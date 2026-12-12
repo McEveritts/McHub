@@ -40,9 +40,17 @@ pub(super) use self::state::is_compact_viewport;
 pub(crate) use self::state::leave_media_modes;
 
 const MOUSE_CLICK_DELAY_MS: u32 = 190;
+/// How far back the first click of a double click may be, well past the usual platform
+/// double-click settings (around 400–500 ms by default).
+const DOUBLE_CLICK_WINDOW_MS: f64 = 1_000.0;
 const TOUCH_DOUBLE_TAP_MS: f64 = 290.0;
 const TOUCH_SINGLE_TAP_DELAY_MS: u32 = 260;
 const RECENT_TOUCH_GUARD_MS: f64 = 700.0;
+
+/// Whether the first click of the double click now finishing also landed on the stage.
+fn first_click_was_on_stage(last_stage_click_ms: StoredValue<f64>) -> bool {
+    js_sys::Date::now() - last_stage_click_ms.get_value() <= DOUBLE_CLICK_WINDOW_MS
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StageThird {
@@ -298,6 +306,9 @@ pub fn PlayerSurface(controller: PlayerController) -> impl IntoView {
     let last_pointer_xy = StoredValue::new_local(Cell::new((i32::MIN, i32::MIN)));
     let mouse_click_seq = RwSignal::new(0u64);
     let mouse_click_timer = StoredValue::new_local(Option::<Timeout>::None);
+    // When the last single click landed on the stage (ms since the epoch), so the second half of
+    // a double click that began elsewhere (say on the link that opened the player) is ignored.
+    let last_stage_click_ms = StoredValue::new(f64::NEG_INFINITY);
     let touch_tap_seq = RwSignal::new(0u64);
     let touch_tap_timer = StoredValue::new_local(Option::<Timeout>::None);
     let last_touch_tap = StoredValue::new_local(Cell::new(Option::<(f64, StageThird)>::None));
@@ -514,6 +525,11 @@ pub fn PlayerSurface(controller: PlayerController) -> impl IntoView {
         if ev.button() != 0 || is_recent_touch() {
             return;
         }
+        if ev.detail() <= 1 {
+            last_stage_click_ms.set_value(js_sys::Date::now());
+        } else if !first_click_was_on_stage(last_stage_click_ms) {
+            return;
+        }
         if overlay_dismissed_down.with_value(|c| c.replace(false)) {
             ui.focus_in_osd.set(false);
             ui.focus_stage();
@@ -554,7 +570,7 @@ pub fn PlayerSurface(controller: PlayerController) -> impl IntoView {
     };
 
     let on_stage_dblclick = move |_| {
-        if is_recent_touch() {
+        if is_recent_touch() || !first_click_was_on_stage(last_stage_click_ms) {
             return;
         }
         let _ = mouse_click_seq.try_update(|s| *s = s.wrapping_add(1));
