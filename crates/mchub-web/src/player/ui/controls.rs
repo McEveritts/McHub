@@ -15,12 +15,14 @@ use super::format::{
 };
 use super::seek_bar::SeekBar;
 use super::state::{
-    element_is_focus_visible, exit_watch, FeedbackSide, PlayerMenu, PlayerPanel, SettingsView,
-    SubtitlesView, TimeDisplayMode, UiState,
+    active_element, element_is_focus_visible, exit_watch, focus_is_lost, is_rendered, FeedbackSide,
+    PlayerMenu, PlayerPanel, SettingsView, SubtitlesView, TimeDisplayMode, UiState,
 };
 
 const OSD_CHROME_SELECTOR: &str =
     ".mh-player-chrome, .mh-player-center-row, .mh-player-stats, .mh-player-corner-stack";
+
+const CENTER_PLAY_ID: &str = "mhp-btn-center-play";
 
 pub(super) fn on_osd_focusin(ev: &FocusEvent, ui: UiState, controller: PlayerController) {
     let kb_focus = ev
@@ -70,7 +72,7 @@ fn focus_play_button(ui: UiState) {
         .and_then(|d| d.get_element_by_id("mhp-btn-play"))
         .and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok())
     {
-        Some(btn) if btn.offset_parent().is_some() => {
+        Some(btn) if is_rendered(&btn) => {
             let _ = btn.focus();
         }
         _ => ui.focus_stage(),
@@ -213,6 +215,7 @@ pub fn CenterStageHud(
     let net_banner = RwSignal::new(Option::<NetBannerState>::None);
     let net_seq = RwSignal::new(0u64);
     let net_timer = StoredValue::new_local(Option::<Timeout>::None);
+    let play_focus_timer = StoredValue::new_local(Option::<Timeout>::None);
 
     let offline_handle = window_event_listener(leptos::ev::offline, move |_| {
         let _ = browser_online.try_set(false);
@@ -224,6 +227,7 @@ pub fn CenterStageHud(
         offline_handle.remove();
         online_handle.remove();
         let _ = net_timer.try_update_value(|slot| slot.take());
+        let _ = play_focus_timer.try_update_value(|slot| slot.take());
     });
 
     // Debounced non-blocking network status pill while playback continues from buffer.
@@ -294,6 +298,30 @@ pub fn CenterStageHud(
 
     let is_playing = move || controller.status.get() == PlayerStatus::Playing;
     let is_live = move || controller.is_live.get();
+
+    // On mouse devices the centre Play hides while playing, so starting playback while it has
+    // keyboard focus (Enter, Space, `k`, `n` or a media key) would drop focus to <body>. Once the
+    // DOM has settled, hand focus to the dock's Play/Pause, as Go live does. Where the centre Play
+    // stays shown (touch layouts), focus stays on it.
+    Effect::new(move |was_playing: Option<bool>| {
+        let playing = is_playing();
+        let on_center_play = |el: &web_sys::Element| el.id() == CENTER_PLAY_ID;
+        if was_playing == Some(false)
+            && playing
+            && active_element().is_some_and(|el| on_center_play(&el))
+        {
+            let timer = Timeout::new(0, move || {
+                let stranded = focus_is_lost()
+                    || active_element().is_some_and(|el| on_center_play(&el) && !is_rendered(&el));
+                if stranded {
+                    focus_play_button(ui);
+                }
+            });
+            let _ = play_focus_timer.try_set_value(Some(timer));
+        }
+        playing
+    });
+
     let has_prev = move || {
         controller.item.with(|item| {
             item.as_ref().is_some_and(|i| {
@@ -474,7 +502,7 @@ pub fn CenterStageHud(
                 </Show>
 
                 <button
-                    id="mhp-btn-center-play"
+                    id=CENTER_PLAY_ID
                     type="button"
                     class="mh-player-center-play"
                     data-playing=move || is_playing().to_string()

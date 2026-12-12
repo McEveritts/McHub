@@ -1209,6 +1209,8 @@ Files: `crates/mchub-web/src/player/ui/{mod.rs, controls.rs, seek_bar.rs, menus.
     - Playback info opens or closes;
     - Skip, Up Next or Go live leaves;
     - loading or buffering hides the centre transport or the dock.
+  - Activating Go live from the keyboard, or starting playback while the centre Play has focus on
+    a mouse device (where it hides while playing), moves focus to the dock's Play/Pause.
   - Touch targets are at least 44 px under `(pointer: coarse)`.
   - `prefers-reduced-motion` turns off transitions.
 - **AetherFlow contract** (`crates/mchub-web/tests/design_contract.rs`):

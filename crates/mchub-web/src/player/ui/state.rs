@@ -832,14 +832,14 @@ fn element_is_within(id: &str, container: &str) -> bool {
         .is_some()
 }
 
-fn active_element() -> Option<Element> {
+pub(super) fn active_element() -> Option<Element> {
     web_sys::window()?.document()?.active_element()
 }
 
 /// Whether `el` is rendered and visible. Reading its box flushes layout, so a button that CSS just
 /// hid (`display: none`, `visibility: hidden`, or a hidden dock or centre row) reads as hidden
 /// even though the browser hasn't moved focus off it yet.
-fn is_rendered(el: &Element) -> bool {
+pub(super) fn is_rendered(el: &Element) -> bool {
     if el
         .closest(".mh-player-chrome--inactive, .mh-player-center-row--inactive")
         .ok()
