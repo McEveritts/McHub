@@ -79,6 +79,22 @@ fn selected_subtitle_is_burn_in_only(controller: PlayerController) -> bool {
     })
 }
 
+/// A reset button disables itself once it has done its job, which would drop keyboard focus out
+/// of the open menu; hand it to the submenu's back button first.
+fn focus_submenu_back() {
+    if let Some(back) = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| {
+            d.query_selector("#mhp-active-menu .mh-player-menu-back")
+                .ok()
+                .flatten()
+        })
+        .and_then(|el| el.dyn_into::<HtmlElement>().ok())
+    {
+        let _ = back.focus();
+    }
+}
+
 #[component]
 fn SubmenuHeader(
     title: &'static str,
@@ -1166,6 +1182,7 @@ fn SubtitleStyleSubmenu(
                 on:click=move |_| {
                     controller.update_prefs(|p| p.subtitle_appearance = SubtitleAppearance::default());
                     ui.announce("Subtitle appearance reset to defaults");
+                    focus_submenu_back();
                 }
             >
                 "Reset to defaults"
@@ -1304,6 +1321,7 @@ fn SubtitleOffsetSubmenu(
                     }
                     controller.set_subtitle_offset(0.0);
                     ui.announce("Subtitle offset reset to 0 seconds");
+                    focus_submenu_back();
                 }
             >
                 "Reset offset"
@@ -1536,6 +1554,7 @@ fn SkipLengthsSubmenu(
                         p.skip_forward_secs = 30;
                     });
                     ui.announce("Skip lengths reset to defaults");
+                    focus_submenu_back();
                 }
             >
                 "Reset to defaults"

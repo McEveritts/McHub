@@ -393,8 +393,9 @@ impl UiState {
             self.close_menu_for(from_keyboard, Some(controller));
         } else {
             self.menu_trigger_id.set_value(Some(trigger_id.to_string()));
-            // On compact viewports, menus and sheets share screen space so close any open panel.
-            if self.compact_viewport.try_get_untracked().unwrap_or(false) {
+            // On compact viewports a menu and a modal sheet share screen space, so close the sheet.
+            // Docked Chat stays open under the menu, keeping any unsent message.
+            if self.is_active_panel_modal_untracked() {
                 let _ = self.active_panel.try_set(None);
                 self.panel_trigger_id.set_value(None);
             }
@@ -509,15 +510,16 @@ impl UiState {
             let ui = *self;
             let timer = Timeout::new(0, move || {
                 if let Some(id) = trigger {
-                    ui.return_focus_to_trigger(id, TRIGGER_FOCUS_RETRIES);
+                    let from = active_element();
+                    ui.return_focus_to_trigger(id, TRIGGER_FOCUS_RETRIES, from);
                     return;
                 }
                 let _ = ui.focus_return_pending.try_set_value(false);
                 if let Some(el) = return_el.filter(|el| el.is_connected()) {
                     let _ = el.focus();
                 }
-                // Nothing to return to, or it's gone: don't strand focus on <body>.
-                if focus_is_lost() {
+                // Nothing to return to, or it's gone or hidden: don't strand focus on <body>.
+                if focus_is_stranded() {
                     ui.focus_card_or_stage();
                 }
             });
@@ -537,11 +539,13 @@ impl UiState {
 
     /// Return keyboard focus to the trigger `id`. A docked panel that closes widens the dock over
     /// its 180 ms transition, and a narrow dock hides some buttons (Chapters) until it has, so
-    /// while the trigger is in the DOM but can't take focus yet, try again for a few frames. Fall
-    /// back to a card's primary action or the stage once it's gone, a card is up, or time's up.
-    fn return_focus_to_trigger(self, id: String, attempts_left: u8) {
+    /// while the trigger is in the DOM but hidden, try again for a few frames, unless a Tab or
+    /// click has moved focus away from `from` (where it was when the return began) meanwhile.
+    /// Once the trigger is gone, a card is up, or time's up, leave focus where it is if that's
+    /// visible, else move it to a card's primary action or the stage.
+    fn return_focus_to_trigger(self, id: String, attempts_left: u8, from: Option<Element>) {
         crate::api::focus_by_id(&id);
-        if !focus_is_lost() {
+        if active_element().is_some_and(|el| el.id() == id && is_rendered(&el)) {
             let _ = self.focus_return_pending.try_set_value(false);
             return;
         }
@@ -551,15 +555,17 @@ impl UiState {
             .is_some();
         if attempts_left == 0 || !trigger_exists || self.card_is_up() {
             let _ = self.focus_return_pending.try_set_value(false);
-            self.focus_card_or_stage();
+            if focus_is_stranded() {
+                self.focus_card_or_stage();
+            }
             return;
         }
         let timer = Timeout::new(TRIGGER_FOCUS_RETRY_MS, move || {
-            if focus_is_lost() {
-                self.return_focus_to_trigger(id, attempts_left - 1);
-            } else {
+            if focus_moved_from(from.as_ref()) {
                 // A Tab or click moved focus meanwhile: leave it there.
                 let _ = self.focus_return_pending.try_set_value(false);
+            } else {
+                self.return_focus_to_trigger(id, attempts_left - 1, from);
             }
         });
         let _ = self.focus_timer.try_set_value(Some(timer));
@@ -793,28 +799,49 @@ fn element_is_within(id: &str, container: &str) -> bool {
         .is_some()
 }
 
+fn active_element() -> Option<Element> {
+    web_sys::window()?.document()?.active_element()
+}
+
+/// Whether `el` is rendered and visible. Reading its box flushes layout, so a button that CSS just
+/// hid (`display: none`, `visibility: hidden`, or a hidden dock or centre row) reads as hidden
+/// even though the browser hasn't moved focus off it yet.
+fn is_rendered(el: &Element) -> bool {
+    if el
+        .closest(".mh-player-chrome--inactive, .mh-player-center-row--inactive")
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        return false;
+    }
+    let rect = el.get_bounding_client_rect();
+    if rect.width() == 0.0 && rect.height() == 0.0 {
+        return false;
+    }
+    web_sys::window()
+        .and_then(|w| w.get_computed_style(el).ok().flatten())
+        .and_then(|style| style.get_property_value("visibility").ok())
+        .is_none_or(|visibility| visibility != "hidden")
+}
+
 /// Whether keyboard focus has fallen back to `<body>`, or sits on an element that is now hidden
-/// (`display: none` or `visibility: hidden`) before the browser has moved it off.
+/// before the browser has moved it off.
 fn focus_is_stranded() -> bool {
     if focus_is_lost() {
         return true;
     }
-    let Some(window) = web_sys::window() else {
+    active_element().is_some_and(|el| !is_rendered(&el))
+}
+
+/// Whether focus now sits on a visible element other than `from`: a Tab or click moved it.
+fn focus_moved_from(from: Option<&Element>) -> bool {
+    if focus_is_lost() {
         return false;
-    };
-    let Some(active) = window.document().and_then(|d| d.active_element()) else {
-        return false;
-    };
-    let rect = active.get_bounding_client_rect();
-    if rect.width() == 0.0 && rect.height() == 0.0 {
-        return true;
     }
-    window
-        .get_computed_style(&active)
-        .ok()
-        .flatten()
-        .and_then(|style| style.get_property_value("visibility").ok())
-        .is_some_and(|visibility| visibility == "hidden")
+    active_element().is_some_and(|el| {
+        !from.is_some_and(|f| f.is_same_node(Some(el.as_ref()))) && is_rendered(&el)
+    })
 }
 
 /// Whether keyboard focus has fallen back to `<body>` because its element was removed or hidden.

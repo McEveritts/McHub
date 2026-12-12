@@ -997,7 +997,8 @@ Files: `crates/mchub-web/src/player/ui/{mod.rs, controls.rs, seek_bar.rs, menus.
     2. the volume slider;
     3. previous/next (VOD);
     4. Chapters (while the Chapters panel is docked, its toggle stays and Picture in Picture
-       steps aside instead, so focus returns to the toggle when the panel closes);
+       steps aside instead, so the toggle can close the panel; keyboard focus then waits for the
+       widening dock to show the toggle again);
     5. skip back/forward;
     6. the speed pill (with any readout) and the elapsed part of an "Ends at" readout;
     7. previous/next channel (Live TV).
@@ -1294,7 +1295,8 @@ The server-side snapshot work is in `crates/mchub-server/src/issues.rs` and
      - offers a "Back to watching" link (and a toast action after submitting) that returns to
        the item at the reported position (resuming when the position isn't known). The player
        tags the report's history entry, so from that entry the link goes back to the player's
-       own entry, rewrites it to `/watch/{id}?t=<position>` as it lands, and starts there, so a
+       own entry, rewrites it to `/watch/{id}?t=<position>` (`?start=resume` when the position
+       isn't known) as it lands, and starts there, so a
        reload (and the synced workspace route, which Back/Forward now update like any
        navigation) lands there too. The history gains no duplicate player entry, and the
        player's Back still leads where it did before the report. If the player had switched to

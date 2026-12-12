@@ -940,6 +940,7 @@ pub fn StatsPanel(
                             aria-label="Close playback info"
                             on:click=move |_| {
                                 ui.stats_open.set(false);
+                                ui.announce("Playback info closed");
                                 // The panel goes away, so focus moves to the stage.
                                 ui.focus_in_osd.set(false);
                                 ui.focus_stage();

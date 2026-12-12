@@ -9866,6 +9866,12 @@ html[data-theme="light"] .mh-player {
   visibility: hidden;
 }
 
+/* Loading: the faded-out dock has no transport yet, so it leaves the Tab order once faded. */
+.mh-player-chrome--inactive {
+  visibility: hidden;
+  transition: opacity 160ms ease, right 180ms ease, visibility 0s linear 160ms;
+}
+
 .mh-player-center-row--hidden .mh-player-center-play,
 .mh-player-center-row--hidden .mh-player-center-sub {
   pointer-events: none;
@@ -12050,8 +12056,9 @@ html[data-theme="light"] .mh-player {
     }
   }
 
-  /* A docked Chapters panel keeps its own toggle (and focus returns to it on close), so Picture
-     in Picture steps aside in its place while the panel is open. */
+  /* A docked Chapters panel keeps its own toggle, so Picture in Picture steps aside in its place
+     while the panel is open. Closing it widens the dock again, and keyboard focus waits for the
+     toggle to come back. */
   @container mhp-dock (max-width: 734px) {
     .mh-player:not([data-panel="chapters"]) .mh-player-controls-row #mhp-btn-chapters,
     .mh-player[data-panel="chapters"] .mh-player-controls-row #mhp-btn-pip {

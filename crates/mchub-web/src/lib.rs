@@ -191,11 +191,16 @@ fn read_watch_back_from_history() -> bool {
 }
 
 /// History state of a report entry that the player's "Report a problem" pushed, followed by the
-/// reported item id. The entry right behind it is that item's player.
+/// reported item id and this page load's start time. The entry right behind it is that item's
+/// player, and stepping back to it stays in this document only while the page hasn't reloaded,
+/// so a reloaded report page no longer matches and replaces its entry instead.
 const REPORT_FROM_WATCH_STATE: &str = "mchub:report-from-watch:";
 
 fn report_from_watch_state(item_id: &str) -> String {
-    format!("{REPORT_FROM_WATCH_STATE}{item_id}")
+    let page_load = web_sys::window()
+        .and_then(|w| w.performance())
+        .map_or(0.0, |p| p.time_origin());
+    format!("{REPORT_FROM_WATCH_STATE}{item_id}@{page_load:.3}")
 }
 
 fn current_history_state_string() -> Option<String> {

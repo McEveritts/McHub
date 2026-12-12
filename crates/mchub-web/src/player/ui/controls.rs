@@ -272,8 +272,9 @@ pub fn CenterStageHud(
         _ => None,
     };
 
-    // While loading or buffering there is no transport at all, so the row is taken out of the
-    // Tab order; when the OSD merely auto-hides it stays reachable, and focusing it reveals the OSD.
+    // While loading or buffering the spinner takes the centre, so the row is taken out of the Tab
+    // order (the keyboard shortcuts still work, and focus on it moves to the player); when the OSD
+    // merely auto-hides it stays reachable, and focusing it reveals the OSD.
     let has_transport = move || {
         matches!(
             controller.status.get(),
@@ -730,13 +731,22 @@ pub fn BottomBar(
     };
     let chapters_open = move || ui.active_panel.get() == Some(PlayerPanel::Chapters);
 
+    // While a video loads (or a card owns the stage) the dock has no transport to reveal, so its
+    // faded-out controls also leave the Tab order.
+    let has_transport = move || {
+        matches!(
+            controller.status.get(),
+            PlayerStatus::Playing | PlayerStatus::Paused | PlayerStatus::Buffering
+        )
+    };
+
     view! {
         <div
-            class=move || {
-                if visible.get() {
-                    "mh-player-bottom mh-player-chrome"
-                } else {
-                    "mh-player-bottom mh-player-chrome mh-player-chrome--hidden"
+            class=move || match (visible.get(), has_transport()) {
+                (true, _) => "mh-player-bottom mh-player-chrome",
+                (false, true) => "mh-player-bottom mh-player-chrome mh-player-chrome--hidden",
+                (false, false) => {
+                    "mh-player-bottom mh-player-chrome mh-player-chrome--hidden mh-player-chrome--inactive"
                 }
             }
             role="group"

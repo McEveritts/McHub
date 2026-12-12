@@ -126,6 +126,22 @@ pub fn PlayerSurface(controller: PlayerController) -> impl IntoView {
         open
     });
 
+    // Skip, Up Next, and Go live also leave on their own (the S or End shortcut, the segment or
+    // countdown ending, catching up to live), taking a focused button with them.
+    Effect::new(move |prev: Option<(bool, bool, bool)>| {
+        let shown = (
+            controller.active_segment.with(Option::is_some),
+            controller.up_next.with(Option::is_some),
+            controller.behind_live.get(),
+        );
+        if let Some(was) = prev {
+            if (was.0 && !shown.0) || (was.1 && !shown.1) || (was.2 && !shown.2) {
+                ui.rescue_focus_soon(controller);
+            }
+        }
+        shown
+    });
+
     // Announce fullscreen and PiP transitions from the authoritative controller signals.
     Effect::new(move |prev: Option<bool>| {
         let fs = controller.fullscreen.get();
