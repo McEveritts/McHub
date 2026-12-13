@@ -8,7 +8,7 @@ use axum::{
     Json, Router,
 };
 use chrono::Utc;
-use mchub_models::{DeleteAccountDataRequest, DeleteAccountDataResponse};
+use mchub_models::{AccountExportEnvelope, DeleteAccountDataRequest, DeleteAccountDataResponse};
 
 use crate::{
     auth::{self, AuthUser, SESSION_COOKIE_NAME},
@@ -63,7 +63,18 @@ async fn export_account_data(
     let db = state.db.clone();
     let user_id = auth.session.user.id.clone();
     let current_hash = auth.session.token_hash.clone();
-    let export = tokio::task::spawn_blocking(move || db.export_user_data(&user_id, &current_hash))
+    let export =
+        tokio::task::spawn_blocking(move || -> ApiResult<Option<AccountExportEnvelope>> {
+            let Some(base) = db.export_user_data(&user_id, &current_hash)? else {
+                return Ok(None);
+            };
+            let push_subs = db.list_web_push_subscriptions(&user_id)?;
+            let web_push_devices = crate::push_devices::summaries_from_stored(&push_subs);
+            Ok(Some(AccountExportEnvelope {
+                base,
+                web_push_devices,
+            }))
+        })
         .await
         .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??
         .ok_or_else(|| ApiError::NotFound("Account not found.".into()))?;
@@ -203,6 +214,7 @@ async fn delete_account_data(
         });
     }
     state.chat.disconnect_user_sessions(&user_id);
+    state.syncplay.disconnect_user(&user_id);
     state.media_home_cache.invalidate_user(&user_id);
 
     if deleted.anonymized_chat_count

@@ -269,6 +269,7 @@ pub fn TopBar(controller: PlayerController, ui: UiState, visible: Signal<bool>) 
                     />
                 </Show>
 
+                <crate::player::syncplay::SyncPlayTopButton />
                 <button
                     id="mhp-btn-chat"
                     type="button"

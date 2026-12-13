@@ -736,6 +736,7 @@ pub fn PlayerSurface(controller: PlayerController) -> impl IntoView {
 
             <PlayerMenuHost controller=controller ui=ui />
             <PlayerPanelHost controller=controller ui=ui />
+            <crate::player::syncplay::SyncPlayBar controller=controller />
             <ShortcutsModal controller=controller ui=ui />
 
             <div class="af-sr-only" aria-live="polite" aria-atomic="true">

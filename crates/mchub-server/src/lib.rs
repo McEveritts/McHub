@@ -8,6 +8,7 @@ pub mod chat;
 pub mod config;
 pub mod crypto;
 pub mod db;
+pub mod epg;
 pub mod error;
 pub mod ingest;
 pub mod issues;
@@ -18,10 +19,13 @@ pub mod metrics;
 pub mod moderation;
 pub mod notifications;
 pub mod player;
+pub mod push_devices;
 pub mod requests;
+pub mod s3_ops;
 pub mod seerr;
 pub mod state;
 pub mod sync;
+pub mod syncplay;
 pub mod upcoming;
 pub mod updater;
 pub mod webhooks;
@@ -86,6 +90,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .nest("/notifications", notifications::api_router())
         .nest("/account", account::api_router())
         .nest("/admin", admin::api_router())
+        .nest("/push-devices", push_devices::router())
+        .nest("/epg", epg::router())
+        .nest("/syncplay", syncplay::router())
         .route(
             "/webhooks/seerr",
             post(notifications::seerr_webhook_handler),

@@ -643,6 +643,9 @@ fn ShelfHead(
     #[prop(optional)] link_href: Option<&'static str>,
     #[prop(optional)] link_icon: Option<IconName>,
     #[prop(optional)] on_link: Option<Callback<()>>,
+    #[prop(optional, into)] secondary_link_label: String,
+    #[prop(optional)] secondary_link_icon: Option<IconName>,
+    #[prop(optional)] on_secondary_link: Option<Callback<()>>,
 ) -> impl IntoView {
     let ctx = crate::app();
     let title_for_prev = title.clone();
@@ -680,6 +683,19 @@ fn ShelfHead(
                                 <Icon name=IconName::ChevronRight class="af-icon--sm" />
                             </button>
                         </div>
+                    }
+                })}
+                {on_secondary_link.map(|cb| {
+                    view! {
+                        <button
+                            type="button"
+                            class="af-v2-section-link"
+                            on:click=move |_| cb.run(())
+                        >
+                            {secondary_link_icon.map(|i| view! { <Icon name=i class="af-icon--sm" /> })}
+                            <span>{secondary_link_label.clone()}</span>
+                            <Icon name=IconName::ChevronRight class="af-icon--sm" />
+                        </button>
                     }
                 })}
                 {if let Some(href) = link_href {
@@ -1137,6 +1153,7 @@ pub fn HomePage() -> impl IntoView {
     let go_discuss = Callback::new(move |_| ctx.navigate("/discuss"));
     let go_issues = Callback::new(move |_| ctx.navigate("/issues"));
     let go_live = Callback::new(move |_| ctx.navigate("/discuss?channel=live-tv"));
+    let go_epg = Callback::new(move |_| ctx.navigate("/epg"));
 
     let clear_search = move || {
         let kind = search_kind.get_untracked();
@@ -1883,6 +1900,9 @@ pub fn HomePage() -> impl IntoView {
                                             title="Live TV"
                                             count=live_count
                                             rail_id="shelf-rail-live"
+                                            secondary_link_label="Full TV Guide"
+                                            secondary_link_icon=IconName::Calendar
+                                            on_secondary_link=go_epg
                                             link_label="Live TV chat"
                                             link_icon=IconName::MessageSquare
                                             on_link=go_live

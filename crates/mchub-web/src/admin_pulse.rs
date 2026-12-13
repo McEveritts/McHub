@@ -3385,9 +3385,18 @@ pub fn AdminOpsDrawer(
                                         }}
                                     </section>
 
+                                    {move || {
+                                        // The S3 panel below owns configuration, listing, probing and pruning; this card
+                                        // only reports the scheduler's last upload, so it is hidden while S3 is disabled.
+                                        let s3_enabled = backups_data
+                                            .get()
+                                            .map(|b| b.s3.enabled)
+                                            .or_else(|| ops_status.get().map(|o| o.backup_s3.enabled))
+                                            .unwrap_or(false);
+                                        s3_enabled.then(|| view! {
                                     <section class="mh-ops-card" aria-labelledby="ops-s3-backups-title">
                                         <div class="mh-ops-bar">
-                                            <h3 id="ops-s3-backups-title" class="mh-ops-card-title">"Off-site S3 backups"</h3>
+                                            <h3 id="ops-s3-backups-title" class="mh-ops-card-title">"Last off-site upload"</h3>
                                             {move || {
                                                 let s3_opt = backups_data
                                                     .get()
@@ -3481,6 +3490,10 @@ pub fn AdminOpsDrawer(
                                             .into_any()
                                         }}
                                     </section>
+                                        })
+                                    }}
+
+                                    <crate::admin_s3_backups::AdminS3BackupsPanel />
                                 </div>
                             }.into_any(),
 

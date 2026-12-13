@@ -468,6 +468,9 @@ pub async fn revalidate_session(
         state
             .chat
             .disconnect_session(&auth.session.user.id, &auth.session.token_hash);
+        state
+            .syncplay
+            .disconnect_session(&auth.session.user.id, &auth.session.token_hash);
         let drained = state.player.drain_session(&auth.session.token_hash);
         crate::player::spawn_teardown(state, drained);
         return Err(ApiError::Unauthorized(
@@ -565,6 +568,7 @@ pub async fn revalidate_session(
             .await;
         }
         state.chat.disconnect_user_sessions(&auth.session.user.id);
+        state.syncplay.disconnect_user(&auth.session.user.id);
         let mut drained = state.player.drain_user(&auth.session.user.id);
         for row in &removed_sessions {
             drained.extend(state.player.drain_session(&row.token_hash));

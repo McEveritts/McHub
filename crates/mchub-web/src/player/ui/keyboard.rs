@@ -285,6 +285,12 @@ fn handle_keydown(controller: PlayerController, ui: UiState, ev: &KeyboardEvent)
         return;
     }
 
+    if use_context::<crate::player::syncplay::SyncPlayUiHandle>()
+        .is_some_and(|h| h.panel_open.try_get_untracked().unwrap_or(false))
+    {
+        return;
+    }
+
     let key = ev.key();
 
     // Reveal a hidden OSD immediately on Tab before any early returns so keyboard focus

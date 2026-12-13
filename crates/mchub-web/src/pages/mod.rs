@@ -1,4 +1,5 @@
 pub mod discuss;
+pub mod epg;
 pub mod guide;
 pub mod home;
 pub mod issues;

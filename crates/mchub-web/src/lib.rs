@@ -2,14 +2,17 @@
 
 pub mod account;
 pub mod admin_pulse;
+pub mod admin_s3_backups;
 pub mod admin_updates;
 pub mod api;
+pub mod command_palette;
 pub mod components;
 pub mod dialog;
 pub mod icons;
 pub mod modals;
 pub mod pages;
 pub mod player;
+pub mod push_devices;
 pub mod remote;
 pub mod report_modal;
 pub mod sessions;
@@ -51,6 +54,7 @@ pub enum Route {
     Requests,
     /// Native library browse & title detail (`/library` and `/library/*`).
     Library,
+    Epg,
     Discuss,
     Issues,
     Guide,
@@ -66,6 +70,7 @@ impl Route {
         match trimmed {
             "/requests" | "/seerr" => Route::Requests,
             "/library" => Route::Library,
+            "/epg" => Route::Epg,
             "/discuss" => Route::Discuss,
             "/issues" => Route::Issues,
             "/guide" => Route::Guide,
@@ -73,6 +78,7 @@ impl Route {
             "/watch" => Route::Watch,
             p if p.starts_with("/requests/") || p.starts_with("/seerr/") => Route::Requests,
             p if p.starts_with("/library/") => Route::Library,
+            p if p.starts_with("/epg/") => Route::Epg,
             p if p.starts_with("/discuss/") => Route::Discuss,
             p if p.starts_with("/issues/") => Route::Issues,
             p if p.starts_with("/guide/") => Route::Guide,
@@ -87,6 +93,7 @@ impl Route {
             Route::Home => "Home",
             Route::Requests => "Requests",
             Route::Library => "Library",
+            Route::Epg => "TV Guide",
             Route::Discuss => "Chat",
             Route::Issues => "Help & Fixes",
             Route::Guide => "TV & App Setup",
@@ -100,6 +107,7 @@ impl Route {
             Route::Home => "Home",
             Route::Requests => "Requests",
             Route::Library => "Library",
+            Route::Epg => "Guide",
             Route::Discuss => "Chat",
             Route::Issues => "Help",
             Route::Guide => "TV Setup",
@@ -113,6 +121,7 @@ impl Route {
             Route::Home => "Continue watching, library search, and live TV",
             Route::Requests => "Ask for movies and TV shows",
             Route::Library => "Browse movies, shows, collections, and favorites",
+            Route::Epg => "Live TV timetable and upcoming broadcasts",
             Route::Discuss => "Show talk and community channels",
             Route::Issues => "Report playback problems and track fixes",
             Route::Guide => "Connect your TV, phone, or computer",
@@ -145,6 +154,7 @@ pub(crate) fn page_title_for_route_kind(
         Route::Home => "Home — McHub",
         Route::Requests => "Requests — McHub",
         Route::Library => "Library — McHub",
+        Route::Epg => "TV Guide — McHub",
         Route::Discuss => "Chat — McHub",
         Route::Issues => "Help & Fixes — McHub",
         Route::Guide => "TV & App Setup — McHub",

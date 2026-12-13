@@ -211,6 +211,7 @@ pub struct Config {
     pub backup_enabled: bool,
     pub backup_interval_hours: u64,
     pub backup_retain_count: usize,
+    pub backup_s3_retain_count: usize,
     pub retention_notif_read_days: i64,
     pub retention_notif_unread_days: i64,
     pub retention_audit_days: i64,
@@ -322,6 +323,7 @@ impl fmt::Debug for Config {
             .field("backup_enabled", &self.backup_enabled)
             .field("backup_interval_hours", &self.backup_interval_hours)
             .field("backup_retain_count", &self.backup_retain_count)
+            .field("backup_s3_retain_count", &self.backup_s3_retain_count)
             .field("retention_notif_read_days", &self.retention_notif_read_days)
             .field(
                 "retention_notif_unread_days",
@@ -457,6 +459,7 @@ impl Config {
             backup_enabled: false,
             backup_interval_hours: 6,
             backup_retain_count: 14,
+            backup_s3_retain_count: 14,
             retention_notif_read_days: 90,
             retention_notif_unread_days: 180,
             retention_audit_days: 365,
@@ -665,6 +668,8 @@ impl Config {
         let backup_enabled = parse_bool_env("MCHUB_BACKUP_ENABLED", true);
         let backup_interval_hours = parse_u64_env("MCHUB_BACKUP_INTERVAL_HOURS", 6).clamp(1, 168);
         let backup_retain_count = parse_usize_env("MCHUB_BACKUP_RETAIN_COUNT", 14).clamp(1, 365);
+        let backup_s3_retain_count =
+            parse_usize_env("MCHUB_BACKUP_S3_RETAIN_COUNT", backup_retain_count).clamp(1, 365);
         let retention_notif_read_days =
             parse_i64_env("MCHUB_RETENTION_NOTIF_READ_DAYS", 90).clamp(1, 3650);
         let retention_notif_unread_days =
@@ -881,6 +886,7 @@ impl Config {
             backup_enabled,
             backup_interval_hours,
             backup_retain_count,
+            backup_s3_retain_count,
             retention_notif_read_days,
             retention_notif_unread_days,
             retention_audit_days,
