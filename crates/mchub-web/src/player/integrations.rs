@@ -705,6 +705,37 @@ fn render_rich_segments(
         .into_any()
 }
 
+/// How a message's `media_ref` is rendered inside [`WatchPartyPanel`].
+///
+/// Per `docs/NATIVE_PLAYER.md` §9, media tags inside the in-player watch party
+/// panel must never navigate away from `/watch/{id}` or interrupt active playback:
+/// - Exact matches omit the redundant tag because the row already carries a match badge.
+/// - Series-level and unrelated tags render as static, non-navigating `<span>` chips
+///   even when their `item_id` is a safe playable identifier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WatchPartyMediaTagMode {
+    Hidden,
+    StaticNonNavigating,
+}
+
+fn watch_party_media_tag_mode(
+    title_match: TitleMatch,
+    media_ref: Option<&MediaRef>,
+) -> WatchPartyMediaTagMode {
+    match (title_match, media_ref) {
+        (TitleMatch::Exact, _) | (_, None) => WatchPartyMediaTagMode::Hidden,
+        (TitleMatch::Series | TitleMatch::None, Some(_)) => {
+            WatchPartyMediaTagMode::StaticNonNavigating
+        }
+    }
+}
+
+fn watch_party_leading_timestamp(title_match: TitleMatch, body: &str) -> Option<(&str, f64, &str)> {
+    (title_match == TitleMatch::Exact)
+        .then(|| parse_leading_timestamp(body))
+        .flatten()
+}
+
 /// Compact non-navigating media reference tag so tapping an unrelated title inside the player
 /// never leaves `/watch/{id}` and interrupts playback.
 fn render_static_media_tag(media: &MediaRef) -> impl IntoView {
@@ -1520,12 +1551,11 @@ pub fn WatchPartyPanel(
                                         let edited = msg.edited_at.is_some();
                                         let viewer_user = viewer_username_untracked();
 
-                                        let leading_ts = (title_match == TitleMatch::Exact)
-                                            .then(|| parse_leading_timestamp(&msg.body))
-                                            .flatten()
-                                            .map(|(lbl, secs, rest)| {
-                                                (lbl.to_string(), secs, rest.to_string())
-                                            });
+                                        let leading_ts =
+                                            watch_party_leading_timestamp(title_match, &msg.body)
+                                                .map(|(lbl, secs, rest)| {
+                                                    (lbl.to_string(), secs, rest.to_string())
+                                                });
                                         let body_view = match leading_ts {
                                             Some((label, secs, rest)) => {
                                                 let static_label = label.clone();
@@ -1604,9 +1634,14 @@ pub fn WatchPartyPanel(
                                             }
                                         };
 
-                                        let show_media_tag = match title_match {
-                                            TitleMatch::Exact => None,
-                                            TitleMatch::Series | TitleMatch::None => msg.media_ref,
+                                        let show_media_tag = match watch_party_media_tag_mode(
+                                            title_match,
+                                            msg.media_ref.as_ref(),
+                                        ) {
+                                            WatchPartyMediaTagMode::Hidden => None,
+                                            WatchPartyMediaTagMode::StaticNonNavigating => {
+                                                msg.media_ref
+                                            }
                                         };
                                         let reply_label = (msg.reply_count > 0).then(|| {
                                             if msg.reply_count == 1 {
@@ -2131,5 +2166,140 @@ mod tests {
         apply_reaction_update(&mut list, "thumbs_up", 0, "me", "me", false);
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].reaction, "fire");
+    }
+
+    #[test]
+    fn watch_party_keeps_non_matching_and_series_media_chips_non_interrupting() {
+        let mk_ref = |kind: MediaKind, id: &str, title: &str| MediaRef {
+            item_id: Some(id.to_string()),
+            title: title.to_string(),
+            kind,
+            subtitle: Some("S01E01".to_string()),
+            year: Some(2024),
+        };
+
+        // Exact match hides the redundant tag (row already has the match badge).
+        let exact_ref = mk_ref(MediaKind::Episode, "ep-2", "Fog Signals");
+        let exact_match =
+            match_message_title(Some(&exact_ref), "ep-2", Some("series-1"), Some("season-1"));
+        assert_eq!(exact_match, TitleMatch::Exact);
+        assert_eq!(
+            watch_party_media_tag_mode(exact_match, Some(&exact_ref)),
+            WatchPartyMediaTagMode::Hidden
+        );
+
+        // Series/season match stays static & non-navigating even though series-1 is playable.
+        let series_ref = mk_ref(MediaKind::Series, "series-1", "Harbor Lights");
+        assert!(
+            crate::components::playable_watch_path(series_ref.item_id.as_deref(), series_ref.kind)
+                .is_some(),
+            "outside the player, this series tag opens /watch"
+        );
+        let series_match = match_message_title(
+            Some(&series_ref),
+            "ep-2",
+            Some("series-1"),
+            Some("season-1"),
+        );
+        assert_eq!(series_match, TitleMatch::Series);
+        assert_eq!(
+            watch_party_media_tag_mode(series_match, Some(&series_ref)),
+            WatchPartyMediaTagMode::StaticNonNavigating
+        );
+
+        // Different playable items of every playable kind MUST render statically inside
+        // WatchPartyPanel so tapping them cannot navigate away or interrupt active playback.
+        for (kind, other_id, title) in [
+            (
+                MediaKind::Movie,
+                "b778646b861175bb94a71cdc9bb5561f",
+                "Other Movie",
+            ),
+            (MediaKind::Series, "series-99", "Other Show"),
+            (MediaKind::Episode, "ep-1", "Previous Episode"),
+            (MediaKind::LiveTv, "ch-102", "Sports HD"),
+        ] {
+            let other_ref = mk_ref(kind, other_id, title);
+            assert!(
+                crate::components::playable_watch_path(
+                    other_ref.item_id.as_deref(),
+                    other_ref.kind
+                )
+                .is_some(),
+                "outside the player, {kind:?} ({other_id}) is directly playable"
+            );
+            assert!(
+                matches!(
+                    crate::components::resolve_media_tag_action(&other_ref, false, false),
+                    crate::components::MediaTagAction::Watch { .. }
+                ),
+                "in Chat outside the player, {kind:?} ({other_id}) resolves to direct Watch"
+            );
+            let m =
+                match_message_title(Some(&other_ref), "ep-2", Some("series-1"), Some("season-1"));
+            assert_eq!(m, TitleMatch::None);
+            assert_eq!(
+                watch_party_media_tag_mode(m, Some(&other_ref)),
+                WatchPartyMediaTagMode::StaticNonNavigating
+            );
+            assert_eq!(
+                format_media_tag_text(&other_ref),
+                format!("{title} (2024) · S01E01")
+            );
+            // Non-matching messages also never turn leading timestamps into seek buttons.
+            assert_eq!(watch_party_leading_timestamp(m, "[12:34] jump there"), None);
+        }
+
+        // Exact matches do expose leading timestamp seek targets; series-only matches do not.
+        assert_eq!(
+            watch_party_leading_timestamp(TitleMatch::Exact, "[12:34] great scene"),
+            Some(("12:34", 754.0, " great scene"))
+        );
+        assert_eq!(
+            watch_party_leading_timestamp(TitleMatch::Series, "[12:34] another ep"),
+            None
+        );
+
+        // Messages without a media_ref hide the tag slot.
+        assert_eq!(
+            watch_party_media_tag_mode(TitleMatch::None, None),
+            WatchPartyMediaTagMode::Hidden
+        );
+    }
+
+    #[test]
+    fn watch_party_panel_never_mounts_navigating_media_chips_or_links() {
+        let src = include_str!("integrations.rs");
+        let prod_src = src
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production source precedes #[cfg(test)]");
+
+        assert!(
+            !prod_src.contains("MediaTagChip"),
+            "WatchPartyPanel must never mount navigating MediaTagChip inside active playback"
+        );
+        assert!(
+            !prod_src.contains("open_watch("),
+            "player integrations must never navigate directly via open_watch inside active playback"
+        );
+        assert!(
+            !prod_src.contains("<a "),
+            "WatchPartyPanel must not render anchor links that could navigate away from /watch"
+        );
+
+        let tag_fn_start = prod_src
+            .find("fn render_static_media_tag(")
+            .expect("render_static_media_tag must exist");
+        let tag_fn_body = &prod_src[tag_fn_start..];
+        let tag_fn_end = tag_fn_body
+            .find("\n#[component]")
+            .expect("component follows render_static_media_tag");
+        let tag_fn = &tag_fn_body[..tag_fn_end];
+        assert!(tag_fn.contains("<span class=\"mh-media-tag mh-wp-media-tag\">"));
+        assert!(!tag_fn.contains("<button"));
+        assert!(!tag_fn.contains("href="));
+        assert!(!tag_fn.contains("on:click="));
+        assert!(!tag_fn.contains("inner_html"));
     }
 }
