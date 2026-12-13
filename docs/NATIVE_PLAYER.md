@@ -590,6 +590,10 @@ them into the repo **only** after redacting tokens.
   `MaxResumePct=90`. Items under 5 minutes are marked played instead of getting a resume point.
 - **Media segments:** `/MediaSegments/{id}` exists but returns 0 items without plugins, hence
   the chapter-name fallback.
+- **Library, Remote Control & Remote Subtitles:** verified Jellyfin 12.4 endpoints for `/UserViews`,
+  `/Items`, `/Genres`, `/Shows/{id}/{Seasons,Episodes}`, `/User{Favorite,Played}Items/{id}`,
+  `/Sessions?controllableByUserId=`, `/Sessions/{sid}/Playing*`, and
+  `/Items/{id}/RemoteSearch/Subtitles/*` are documented in `docs/LIBRARY.md`.
 - **Chrome for Testing 159** decodes:
   - H.264 (including High 10), AV1, VP8/VP9, AAC/HE-AAC, Opus, FLAC-in-MP4, and MP3.
   - Not HEVC, AC-3/E-AC-3, DTS, or ALAC.

@@ -470,12 +470,66 @@ pub fn EndCardOverlay(controller: PlayerController) -> impl IntoView {
             }
             let up = controller.up_next.get();
             let current = controller.item.get().map(|i| i.item);
+            let has_current = current.is_some();
             let title = current.as_ref().map(|i| i.title.clone()).unwrap_or_default();
             let subtitle = current
                 .and_then(|i| i.subtitle)
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
             let show_top_back = up.is_some();
+            let can_toggle_userdata = !controller.is_live.get() && has_current;
+            let render_userdata_toggles = move || {
+                can_toggle_userdata.then(|| {
+                    view! {
+                        <div class="mh-player-end-userdata">
+                            <button
+                                type="button"
+                                class=move || {
+                                    if controller.is_favorite.get() {
+                                        "mh-player-cta-ghost mh-player-end-toggle mh-player-end-toggle--fav"
+                                    } else {
+                                        "mh-player-cta-ghost mh-player-end-toggle"
+                                    }
+                                }
+                                aria-pressed=move || controller.is_favorite.get().to_string()
+                                aria-disabled=move || controller.favorite_busy.get().to_string()
+                                on:click=move |_| controller.toggle_favorite()
+                            >
+                                {move || {
+                                    if controller.is_favorite.get() {
+                                        view! { <Icon name=IconName::Heart class="af-icon--sm af-icon--filled" /> }.into_any()
+                                    } else {
+                                        view! { <Icon name=IconName::Heart class="af-icon--sm" /> }.into_any()
+                                    }
+                                }}
+                                <span>"Favorite"</span>
+                            </button>
+                            <button
+                                type="button"
+                                class=move || {
+                                    if controller.is_played.get() {
+                                        "mh-player-cta-ghost mh-player-end-toggle mh-player-end-toggle--played"
+                                    } else {
+                                        "mh-player-cta-ghost mh-player-end-toggle"
+                                    }
+                                }
+                                aria-pressed=move || controller.is_played.get().to_string()
+                                aria-disabled=move || controller.played_busy.get().to_string()
+                                on:click=move |_| controller.toggle_played()
+                            >
+                                {move || {
+                                    if controller.is_played.get() {
+                                        view! { <Icon name=IconName::CheckCircle class="af-icon--sm" /> }.into_any()
+                                    } else {
+                                        view! { <Icon name=IconName::Check class="af-icon--sm" /> }.into_any()
+                                    }
+                                }}
+                                <span>"Watched"</span>
+                            </button>
+                        </div>
+                    }
+                })
+            };
 
             Some(view! {
                 <section class="mh-player-stage-overlay" aria-label="Playback ended">
@@ -541,6 +595,7 @@ pub fn EndCardOverlay(controller: PlayerController) -> impl IntoView {
                                                 "Cancel"
                                             </button>
                                         </div>
+                                        {render_userdata_toggles()}
                                     </div>
                                 }
                                 .into_any()
@@ -577,6 +632,7 @@ pub fn EndCardOverlay(controller: PlayerController) -> impl IntoView {
                                                 <span>"Back"</span>
                                             </button>
                                         </div>
+                                        {render_userdata_toggles()}
                                     </div>
                                 }
                                 .into_any()

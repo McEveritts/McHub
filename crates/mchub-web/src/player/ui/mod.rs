@@ -23,7 +23,7 @@ use mchub_models::MediaKind;
 use web_sys::PointerEvent;
 
 use crate::api::event_within;
-use crate::player::{PlayerController, PlayerDom, PlayerStatus};
+use crate::player::{PlayerController, PlayerDom, PlayerStatus, SleepTimerMode};
 
 use self::controls::{BottomBar, CenterStageHud, TopBar};
 use self::format::aspect_attr;
@@ -153,6 +153,43 @@ pub fn PlayerSurface(controller: PlayerController) -> impl IntoView {
             }
         }
         shown
+    });
+
+    // Surface async controller notices (favorite/played updates, sleep timer expiry,
+    // subtitle refresh) in both the polite screen-reader live region and OSD feedback chip.
+    Effect::new(move |prev_seq: Option<u64>| {
+        let current = controller.notice.get();
+        let Some((seq, msg, is_error)) = current else {
+            return prev_seq.unwrap_or(0);
+        };
+        if prev_seq == Some(seq) {
+            return seq;
+        }
+        ui.announce(msg.clone());
+        ui.show_feedback(FeedbackSide::Center, msg.clone(), false);
+        if is_error {
+            if let Some(ctx) = use_context::<crate::AppContext>() {
+                ctx.show_toast("bad", msg);
+            }
+        }
+        seq
+    });
+
+    // Hydrate favorite/watched signals when a new item loads (covers demo preview items too).
+    Effect::new(move |prev_id: Option<String>| {
+        let next = controller.item.with(|opt| {
+            opt.as_ref()
+                .map(|r| (r.item.id.clone(), r.item.is_favorite, r.item.played))
+        });
+        match next {
+            Some((id, fav, played)) if prev_id.as_deref() != Some(id.as_str()) => {
+                let _ = controller.is_favorite.try_set(fav);
+                let _ = controller.is_played.try_set(played);
+                id
+            }
+            Some((id, _, _)) => id,
+            None => String::new(),
+        }
     });
 
     // Announce fullscreen and PiP transitions from the authoritative controller signals.
@@ -342,6 +379,7 @@ pub fn PlayerSurface(controller: PlayerController) -> impl IntoView {
             && !event_within(&ev, "#mhp-btn-audio")
             && !event_within(&ev, "#mhp-btn-settings")
             && !event_within(&ev, ".mh-player-rate-pill")
+            && !event_within(&ev, ".mh-player-sleep-pill")
         {
             overlay_dismissed_down.with_value(|c| c.set(true));
             ui.close_menu_for(false, Some(controller));
@@ -666,7 +704,11 @@ pub fn PlayerSurface(controller: PlayerController) -> impl IntoView {
                 class="mh-player-video"
                 node_ref=video_ref
                 playsinline=true
-                prop:loop=move || ui.repeat_one.get() && !controller.is_live.get()
+                prop:loop=move || {
+                    ui.repeat_one.get()
+                        && !controller.is_live.get()
+                        && controller.sleep_timer_mode.get() != SleepTimerMode::EndOfEpisode
+                }
                 data-aspect=move || aspect_attr(controller.aspect.get())
             ></video>
             <canvas class="mh-player-ass" node_ref=ass_ref aria-hidden="true"></canvas>

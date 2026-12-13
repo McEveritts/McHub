@@ -296,6 +296,17 @@ fn MediaCard(
     } else {
         format!("/watch/{watch_id}")
     };
+    let opens_detail = playable && !wide && item.kind != MediaKind::LiveTv;
+    let launch_href = if opens_detail {
+        crate::pages::library::title_href(&watch_id)
+    } else {
+        watch_href
+    };
+    let launch_aria = if opens_detail {
+        format!("View details for {title}")
+    } else {
+        watch_aria.clone()
+    };
     let jf_url = item.jellyfin_url.clone();
 
     let play_cls = if wide {
@@ -306,9 +317,11 @@ fn MediaCard(
 
     let overlay = view! {
         <>
-            <span class=play_cls aria-hidden="true">
-                <Icon name=IconName::Play class="af-icon--sm" />
-            </span>
+            {(!opens_detail).then(|| view! {
+                <span class=play_cls aria-hidden="true">
+                    <Icon name=IconName::Play class="af-icon--sm" />
+                </span>
+            })}
             {match (wide, pct, rating) {
                 (true, Some(p), _) => view! {
                     <>
@@ -355,16 +368,21 @@ fn MediaCard(
     view! {
         <article class=card_cls>
             {if playable {
-                let nav_target = watch_href.clone();
+                let nav_target = launch_href.clone();
                 view! {
                     <a
                         class="mh-media-launch"
-                        href=watch_href
-                        aria-label=watch_aria
+                        href=launch_href
+                        aria-label=launch_aria
                         on:click=move |ev| {
                             if is_plain_primary_click(&ev) {
                                 ev.prevent_default();
                                 if mchub_models::is_safe_media_id(&watch_id) {
+                                    if opens_detail {
+                                        crate::pages::library::remember_title_origin(
+                                            &ctx.path.get_untracked(),
+                                        );
+                                    }
                                     ctx.navigate(&nav_target);
                                 }
                             }
@@ -621,11 +639,15 @@ fn ShelfHead(
     #[prop(optional, into)] meta: String,
     #[prop(optional)] rail_id: Option<&'static str>,
     #[prop(optional, into)] link_label: String,
+    #[prop(optional, into)] link_aria: String,
+    #[prop(optional)] link_href: Option<&'static str>,
     #[prop(optional)] link_icon: Option<IconName>,
     #[prop(optional)] on_link: Option<Callback<()>>,
 ) -> impl IntoView {
+    let ctx = crate::app();
     let title_for_prev = title.clone();
     let title_for_next = title.clone();
+    let link_aria_opt = (!link_aria.is_empty()).then_some(link_aria);
     view! {
         <div class="af-v2-section-head">
             <h2 class="af-v2-section-title">
@@ -660,11 +682,31 @@ fn ShelfHead(
                         </div>
                     }
                 })}
-                {on_link.map(|cb| {
+                {if let Some(href) = link_href {
+                    view! {
+                        <a
+                            class="af-v2-section-link"
+                            href=href
+                            aria-label=link_aria_opt.clone()
+                            on:click=move |ev| {
+                                if is_plain_primary_click(&ev) {
+                                    ev.prevent_default();
+                                    ctx.navigate(href);
+                                }
+                            }
+                        >
+                            {link_icon.map(|i| view! { <Icon name=i class="af-icon--sm" /> })}
+                            <span>{link_label.clone()}</span>
+                            <Icon name=IconName::ChevronRight class="af-icon--sm" />
+                        </a>
+                    }
+                    .into_any()
+                } else if let Some(cb) = on_link {
                     view! {
                         <button
                             type="button"
                             class="af-v2-section-link"
+                            aria-label=link_aria_opt.clone()
                             on:click=move |_| cb.run(())
                         >
                             {link_icon.map(|i| view! { <Icon name=i class="af-icon--sm" /> })}
@@ -672,7 +714,10 @@ fn ShelfHead(
                             <Icon name=IconName::ChevronRight class="af-icon--sm" />
                         </button>
                     }
-                })}
+                    .into_any()
+                } else {
+                    ().into_any()
+                }}
             </div>
         </div>
     }
@@ -1233,6 +1278,37 @@ pub fn HomePage() -> impl IntoView {
                 })
             }}
 
+            <nav class="mh-home-library-bar" aria-label="Browse library">
+                <span class="mh-home-library-label">"Browse"</span>
+                {[
+                    (mchub_models::LibraryKind::Movies, IconName::Film),
+                    (mchub_models::LibraryKind::Shows, IconName::Tv),
+                    (mchub_models::LibraryKind::Collections, IconName::LayoutGrid),
+                    (mchub_models::LibraryKind::Favorites, IconName::Heart),
+                ]
+                .into_iter()
+                .map(|(lib_kind, icon)| {
+                    let href = lib_kind.path();
+                    let label = lib_kind.label();
+                    view! {
+                        <a
+                            class="mh-home-lib-chip"
+                            href=href
+                            on:click=move |ev| {
+                                if is_plain_primary_click(&ev) {
+                                    ev.prevent_default();
+                                    ctx.navigate(href);
+                                }
+                            }
+                        >
+                            <Icon name=icon class="af-icon--sm" />
+                            <span>{label}</span>
+                        </a>
+                    }
+                })
+                .collect_view()}
+            </nav>
+
             {move || {
                 if onboarding_dismissed.get() {
                     return None;
@@ -1735,9 +1811,9 @@ pub fn HomePage() -> impl IntoView {
                                             title="Recently added movies"
                                             count=movies_count
                                             rail_id="shelf-rail-movies"
-                                            link_label="Request a title"
-                                            link_icon=IconName::Compass
-                                            on_link=go_seerr
+                                            link_label="See all"
+                                            link_aria="See all recently added movies"
+                                            link_href="/library/movies?sort=added"
                                         />
                                         {if data.recent_movies.is_empty() {
                                             view! {
@@ -1771,6 +1847,9 @@ pub fn HomePage() -> impl IntoView {
                                             title="Recently added TV shows"
                                             count=shows_count
                                             rail_id="shelf-rail-shows"
+                                            link_label="See all"
+                                            link_aria="See all recently added TV shows"
+                                            link_href="/library/shows?sort=added"
                                         />
                                         {if data.recent_shows.is_empty() {
                                             view! {

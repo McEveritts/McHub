@@ -2,16 +2,20 @@
 
 use gloo_timers::callback::{Interval, Timeout};
 use leptos::prelude::*;
+use mchub_models::secs_to_ticks;
 use wasm_bindgen::JsCast;
 use web_sys::{FocusEvent, HtmlInputElement, MouseEvent, PointerEvent};
 
 use crate::icons::{Icon, IconName};
 use crate::player::{
-    AspectMode, PlayerController, PlayerLocalPrefs, PlayerStatus, QualityPreference, UpNextReason,
+    AspectMode, PlayerController, PlayerLocalPrefs, PlayerStatus, QualityPreference,
+    SleepTimerMode, UpNextReason,
 };
+use crate::remote::PlayOnTvButton;
 
 use super::format::{
     format_ends_at, format_rate_chip, format_remaining, format_time, progress_ratio,
+    sleep_timer_chip_label,
 };
 use super::seek_bar::SeekBar;
 use super::state::{
@@ -114,6 +118,33 @@ pub fn TopBar(controller: PlayerController, ui: UiState, visible: Signal<bool>) 
     };
 
     let chat_open = move || ui.active_panel.get() == Some(PlayerPanel::Chat);
+    let is_live = move || controller.is_live.get();
+    let has_non_live_item = move || !is_live() && controller.item.with(Option::is_some);
+    let remote_item_id = Signal::derive(move || {
+        controller
+            .item
+            .with(|opt| opt.as_ref().map(|i| i.item.id.clone()))
+            .or_else(|| controller.requested_item_id.get())
+            .unwrap_or_default()
+    });
+    let remote_start_ticks = Signal::derive(move || {
+        (!controller.is_live.get())
+            .then(|| secs_to_ticks(controller.position_secs.get()))
+            .filter(|t| *t > 0)
+    });
+    let remote_item_title = Signal::derive(move || {
+        controller
+            .item
+            .with(|opt| opt.as_ref().map(|i| i.item.title.clone()))
+    });
+    let on_before_handoff = Callback::new(move |()| {
+        controller.pause();
+    });
+    let on_after_handoff = Callback::new(move |()| {
+        ui.dismiss_modal_overlays_quietly();
+        controller.stop_local_for_remote();
+        ui.announce("Playing on TV");
+    });
 
     view! {
         <header
@@ -155,6 +186,89 @@ pub fn TopBar(controller: PlayerController, ui: UiState, visible: Signal<bool>) 
             </div>
 
             <div class="mh-player-top-actions">
+                <Show when=has_non_live_item>
+                    <button
+                        id="mhp-btn-favorite"
+                        type="button"
+                        class=move || {
+                            if controller.is_favorite.get() {
+                                "mh-player-icon-btn mh-player-top-wide-only mh-player-fav-btn mh-player-fav-btn--active"
+                            } else {
+                                "mh-player-icon-btn mh-player-top-wide-only mh-player-fav-btn"
+                            }
+                        }
+                        aria-label="Favorite"
+                        aria-pressed=move || controller.is_favorite.get().to_string()
+                        title=move || {
+                            if controller.is_favorite.get() {
+                                "Remove from favorites"
+                            } else {
+                                "Add to favorites"
+                            }
+                        }
+                        aria-disabled=move || controller.favorite_busy.get().to_string()
+                        on:click=move |ev: MouseEvent| {
+                            controller.toggle_favorite();
+                            after_pointer_action(&ev, ui);
+                            ui.bump_osd(controller);
+                        }
+                    >
+                        {move || {
+                            if controller.is_favorite.get() {
+                                view! { <Icon name=IconName::Heart class="af-icon--filled" /> }.into_any()
+                            } else {
+                                view! { <Icon name=IconName::Heart /> }.into_any()
+                            }
+                        }}
+                    </button>
+
+                    <button
+                        id="mhp-btn-played"
+                        type="button"
+                        class=move || {
+                            if controller.is_played.get() {
+                                "mh-player-icon-btn mh-player-top-wide-only mh-player-played-btn mh-player-played-btn--active"
+                            } else {
+                                "mh-player-icon-btn mh-player-top-wide-only mh-player-played-btn"
+                            }
+                        }
+                        aria-label="Watched"
+                        aria-pressed=move || controller.is_played.get().to_string()
+                        title=move || {
+                            if controller.is_played.get() {
+                                "Watched — click to mark unwatched"
+                            } else {
+                                "Mark as watched"
+                            }
+                        }
+                        aria-disabled=move || controller.played_busy.get().to_string()
+                        on:click=move |ev: MouseEvent| {
+                            controller.toggle_played();
+                            after_pointer_action(&ev, ui);
+                            ui.bump_osd(controller);
+                        }
+                    >
+                        {move || {
+                            if controller.is_played.get() {
+                                view! { <Icon name=IconName::CheckCircle /> }.into_any()
+                            } else {
+                                view! { <Icon name=IconName::Check /> }.into_any()
+                            }
+                        }}
+                    </button>
+                </Show>
+
+                <Show when=move || !remote_item_id.get().is_empty()>
+                    <PlayOnTvButton
+                        item_id=remote_item_id
+                        start_ticks=remote_start_ticks
+                        item_title=remote_item_title
+                        class="mh-player-bar-btn mh-remote-trigger"
+                        on_before_handoff=on_before_handoff
+                        on_after_handoff=on_after_handoff
+                    />
+                </Show>
+
                 <button
                     id="mhp-btn-chat"
                     type="button"
@@ -705,10 +819,17 @@ pub fn BottomBar(
             .item
             .with(|item| item.as_ref().is_some_and(|i| !i.chapters.is_empty()))
     };
+    let can_manage_subtitles = move || {
+        !is_live()
+            && controller
+                .item
+                .with(|item| item.as_ref().is_some_and(|i| i.prefs.can_manage_subtitles))
+    };
     let has_subtitles = move || {
-        controller
-            .session
-            .with(|s| s.as_ref().is_some_and(|x| !x.subtitle_tracks.is_empty()))
+        can_manage_subtitles()
+            || controller
+                .session
+                .with(|s| s.as_ref().is_some_and(|x| !x.subtitle_tracks.is_empty()))
     };
     // The Audio menu only switches tracks, so a single track gets no button (as in jellyfin-web).
     let has_audio = move || {
@@ -733,6 +854,12 @@ pub fn BottomBar(
     let has_queue_arrows = move || prev_info().is_some() || next_info().is_some();
 
     let show_rate_pill = move || !is_live() && (controller.playback_rate.get() - 1.0).abs() >= 0.01;
+    let sleep_chip_label = move || {
+        sleep_timer_chip_label(
+            controller.sleep_timer_mode.get(),
+            controller.sleep_timer_remaining_secs.get(),
+        )
+    };
     let cc_indicated = move || {
         controller.selected_subtitle.get().is_some()
             || controller.secondary_subtitle.get().is_some()
@@ -743,7 +870,8 @@ pub fn BottomBar(
     // menu has no speed, repeat, skip-length, or segment rows, so those don't count there.
     let settings_modified = move || {
         let always_shown = controller.quality.get() != QualityPreference::Auto
-            || controller.aspect.get() != AspectMode::Auto;
+            || controller.aspect.get() != AspectMode::Auto
+            || controller.sleep_timer_mode.get() != SleepTimerMode::Off;
         if always_shown || is_live() {
             return always_shown;
         }
@@ -829,6 +957,45 @@ pub fn BottomBar(
                                         {move || format_rate_chip(controller.playback_rate.get())}
                                     </button>
                                 </Show>
+                                {move || {
+                                    sleep_chip_label().map(|label| {
+                                        let aria = format!("Sleep timer active: {label}");
+                                        view! {
+                                            <button
+                                                type="button"
+                                                class="mh-player-sleep-pill mh-player-sleep-pill--mobile"
+                                                aria-haspopup="dialog"
+                                                aria-expanded=move || {
+                                                    matches!(
+                                                        ui.active_menu.get(),
+                                                        Some(PlayerMenu::Settings(SettingsView::SleepTimer))
+                                                    )
+                                                    .to_string()
+                                                }
+                                                aria-controls=move || {
+                                                    matches!(
+                                                        ui.active_menu.get(),
+                                                        Some(PlayerMenu::Settings(SettingsView::SleepTimer))
+                                                    )
+                                                    .then_some("mhp-active-menu")
+                                                }
+                                                aria-label=aria
+                                                title="Sleep timer"
+                                                on:click=move |ev: MouseEvent| {
+                                                    ui.toggle_menu(
+                                                        PlayerMenu::Settings(SettingsView::SleepTimer),
+                                                        "mhp-btn-settings",
+                                                        ev.detail() == 0,
+                                                        controller,
+                                                    );
+                                                }
+                                            >
+                                                <Icon name=IconName::Timer class="af-icon--sm" />
+                                                <span>{label}</span>
+                                            </button>
+                                        }
+                                    })
+                                }}
                                 <button
                                     type="button"
                                     class="mh-player-time-toggle-sm"
@@ -1133,6 +1300,51 @@ pub fn BottomBar(
                 </div>
 
                 <div class="mh-player-controls-right">
+                    {move || {
+                        sleep_chip_label().map(|label| {
+                            let aria = format!("Sleep timer active: {label}");
+                            let cls = if is_live() {
+                                "mh-player-sleep-pill"
+                            } else {
+                                "mh-player-sleep-pill mh-player-desktop-ctrl"
+                            };
+                            view! {
+                                <button
+                                    type="button"
+                                    class=cls
+                                    aria-haspopup="dialog"
+                                    aria-expanded=move || {
+                                        matches!(
+                                            ui.active_menu.get(),
+                                            Some(PlayerMenu::Settings(SettingsView::SleepTimer))
+                                        )
+                                        .to_string()
+                                    }
+                                    aria-controls=move || {
+                                        matches!(
+                                            ui.active_menu.get(),
+                                            Some(PlayerMenu::Settings(SettingsView::SleepTimer))
+                                        )
+                                        .then_some("mhp-active-menu")
+                                    }
+                                    aria-label=aria
+                                    title="Sleep timer"
+                                    on:click=move |ev: MouseEvent| {
+                                        ui.toggle_menu(
+                                            PlayerMenu::Settings(SettingsView::SleepTimer),
+                                            "mhp-btn-settings",
+                                            ev.detail() == 0,
+                                            controller,
+                                        );
+                                    }
+                                >
+                                    <Icon name=IconName::Timer class="af-icon--sm" />
+                                    <span>{label}</span>
+                                </button>
+                            }
+                        })
+                    }}
+
                     <Show when=show_rate_pill>
                         <button
                             type="button"

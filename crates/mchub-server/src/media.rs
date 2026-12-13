@@ -45,6 +45,7 @@ pub fn router() -> Router<Arc<AppState>> {
             "/jellyfin/quick-connect/authorize",
             post(qc_authorize_handler),
         )
+        .merge(crate::library::router())
         .merge(crate::player::router())
 }
 

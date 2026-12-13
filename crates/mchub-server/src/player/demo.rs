@@ -322,6 +322,7 @@ fn demo_prefs() -> PlayerServerPrefs {
         remember_audio_selections: true,
         remember_subtitle_selections: true,
         enable_next_episode_auto_play: true,
+        can_manage_subtitles: true,
     }
 }
 

@@ -10,6 +10,7 @@ pub mod icons;
 pub mod modals;
 pub mod pages;
 pub mod player;
+pub mod remote;
 pub mod report_modal;
 pub mod sessions;
 pub mod shell;
@@ -48,6 +49,8 @@ const MAX_QUEUED_TOASTS: usize = 5;
 pub enum Route {
     Home,
     Requests,
+    /// Native library browse & title detail (`/library` and `/library/*`).
+    Library,
     Discuss,
     Issues,
     Guide,
@@ -62,12 +65,14 @@ impl Route {
         let trimmed = pathname.trim_end_matches('/');
         match trimmed {
             "/requests" | "/seerr" => Route::Requests,
+            "/library" => Route::Library,
             "/discuss" => Route::Discuss,
             "/issues" => Route::Issues,
             "/guide" => Route::Guide,
             "/login" => Route::Login,
             "/watch" => Route::Watch,
             p if p.starts_with("/requests/") || p.starts_with("/seerr/") => Route::Requests,
+            p if p.starts_with("/library/") => Route::Library,
             p if p.starts_with("/discuss/") => Route::Discuss,
             p if p.starts_with("/issues/") => Route::Issues,
             p if p.starts_with("/guide/") => Route::Guide,
@@ -81,6 +86,7 @@ impl Route {
         match self {
             Route::Home => "Home",
             Route::Requests => "Requests",
+            Route::Library => "Library",
             Route::Discuss => "Chat",
             Route::Issues => "Help & Fixes",
             Route::Guide => "TV & App Setup",
@@ -93,6 +99,7 @@ impl Route {
         match self {
             Route::Home => "Home",
             Route::Requests => "Requests",
+            Route::Library => "Library",
             Route::Discuss => "Chat",
             Route::Issues => "Help",
             Route::Guide => "TV Setup",
@@ -105,6 +112,7 @@ impl Route {
         match self {
             Route::Home => "Continue watching, library search, and live TV",
             Route::Requests => "Ask for movies and TV shows",
+            Route::Library => "Browse movies, shows, collections, and favorites",
             Route::Discuss => "Show talk and community channels",
             Route::Issues => "Report playback problems and track fixes",
             Route::Guide => "Connect your TV, phone, or computer",
@@ -136,6 +144,7 @@ pub(crate) fn page_title_for_route_kind(
     match route {
         Route::Home => "Home — McHub",
         Route::Requests => "Requests — McHub",
+        Route::Library => "Library — McHub",
         Route::Discuss => "Chat — McHub",
         Route::Issues => "Help & Fixes — McHub",
         Route::Guide => "TV & App Setup — McHub",

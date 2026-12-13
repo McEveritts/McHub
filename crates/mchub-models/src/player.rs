@@ -121,6 +121,26 @@ pub mod player_paths {
     pub fn bitrate_test(size_bytes: u64) -> String {
         format!("/api/hub/media/bitrate-test?size={size_bytes}")
     }
+    /// `GET` -> [`super::RemoteSessionsResponse`]
+    pub fn remote_sessions() -> &'static str {
+        "/api/hub/media/remote/sessions"
+    }
+    /// `POST` [`super::RemotePlayRequest`] -> [`super::RemoteActionResponse`]
+    pub fn remote_play(session_id: &str) -> String {
+        format!("/api/hub/media/remote/sessions/{session_id}/play")
+    }
+    /// `POST` [`super::RemoteCommandRequest`] -> [`super::RemoteActionResponse`]
+    pub fn remote_command(session_id: &str) -> String {
+        format!("/api/hub/media/remote/sessions/{session_id}/command")
+    }
+    /// `GET` -> [`super::RemoteSubtitleSearchResponse`]
+    pub fn subtitle_search(item_id: &str, language: &str) -> String {
+        format!("/api/hub/media/{item_id}/subtitles/search?language={language}")
+    }
+    /// `POST` [`super::RemoteSubtitleDownloadRequest`] -> [`super::RemoteSubtitleDownloadResponse`]
+    pub fn subtitle_download(item_id: &str) -> String {
+        format!("/api/hub/media/{item_id}/subtitles/download")
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -345,6 +365,9 @@ pub struct PlayerServerPrefs {
     pub remember_audio_selections: bool,
     pub remember_subtitle_selections: bool,
     pub enable_next_episode_auto_play: bool,
+    /// True when Jellyfin `Policy.EnableSubtitleManagement || Policy.IsAdministrator`.
+    #[serde(default)]
+    pub can_manage_subtitles: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -923,6 +946,103 @@ impl SyncedPlayerPrefs {
         };
         self
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Play on TV (server-proxied Jellyfin session remote control)
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct RemoteNowPlaying {
+    pub item_id: Option<String>,
+    pub title: String,
+    pub subtitle: Option<String>,
+    pub runtime_ticks: Option<i64>,
+    pub position_ticks: i64,
+    pub is_paused: bool,
+    pub can_seek: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct RemoteSessionTarget {
+    pub session_id: String,
+    pub device_name: String,
+    pub client_name: String,
+    pub device_id: Option<String>,
+    pub playable_media_types: Vec<String>,
+    pub now_playing: Option<RemoteNowPlaying>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct RemoteSessionsResponse {
+    pub sessions: Vec<RemoteSessionTarget>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct RemotePlayRequest {
+    pub item_id: String,
+    pub start_position_ticks: Option<i64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "command", rename_all = "snake_case")]
+pub enum RemoteCommandRequest {
+    Pause,
+    Unpause,
+    Stop,
+    Seek { position_ticks: i64 },
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct RemoteActionResponse {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<RemoteSessionTarget>,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Remote subtitle search & download
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct RemoteSubtitleCandidate {
+    pub id: String,
+    pub name: String,
+    pub language: Option<String>,
+    pub format: Option<String>,
+    pub provider: Option<String>,
+    pub community_rating: Option<f32>,
+    pub download_count: Option<u64>,
+    pub is_hash_match: bool,
+    pub is_forced: bool,
+    pub is_hearing_impaired: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct RemoteSubtitleSearchResponse {
+    pub item_id: String,
+    pub language: String,
+    pub results: Vec<RemoteSubtitleCandidate>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct RemoteSubtitleDownloadRequest {
+    pub subtitle_id: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct RemoteSubtitleDownloadResponse {
+    pub ok: bool,
+    pub accepted: bool,
 }
 
 #[cfg(test)]

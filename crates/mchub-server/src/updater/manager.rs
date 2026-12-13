@@ -13,7 +13,8 @@ use anyhow::{bail, Context, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
 use mchub_models::{
     UpdateBuildInfo, UpdateChannel, UpdateOperationAction, UpdateOperationState,
-    UpdateOperationSummary, UpdateSchemaChange, UpdateSlotInfo,
+    UpdateOperationSummary, UpdateSchemaChange, UpdateSignaturePolicy, UpdateSignatureStatus,
+    UpdateSlotInfo,
 };
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -25,7 +26,11 @@ use crate::updater::archive::{
     ensure_no_symlink_ancestors, extract_release_tarball, open_nofollow_flag, verify_elf_arch,
 };
 use crate::updater::github::{
-    validate_github_base_url, FetchReleasesResult, GitHubClient, GitHubClientConfig,
+    validate_github_base_url, FetchReleasesResult, GitHubClient, GitHubClientConfig, GitHubError,
+};
+use crate::updater::signing::{
+    parse_trusted_keys_env, resolve_trusted_keys, verify_sha256sums_signature, MAX_MINISIG_BYTES,
+    MINISIG_ASSET,
 };
 use crate::updater::version::{
     asset_name_for, classify_schema_change, current_build_info, find_release_by_tag,
@@ -182,6 +187,8 @@ struct ManagerConfig {
     bind_addr: SocketAddr,
     allow_ui_downgrade: bool,
     require_provenance: bool,
+    signature_policy: UpdateSignaturePolicy,
+    trusted_keys: Vec<String>,
     default_channel: UpdateChannel,
 }
 
@@ -302,6 +309,8 @@ impl OperationTracker {
             snapshot_path: None,
             snapshot_schema_version: None,
             has_log: false,
+            signature_status: None,
+            signature_key_id: None,
         };
         let journal = RecoveryJournal {
             operation_id,
@@ -359,6 +368,11 @@ impl OperationTracker {
         if !self.preserve_recovery_journal {
             self.journal.candidate_slot = Some(tag.to_string());
         }
+    }
+
+    fn set_signature(&mut self, status: UpdateSignatureStatus, key_id: Option<String>) {
+        self.summary.signature_status = Some(status);
+        self.summary.signature_key_id = key_id;
     }
 
     fn set_snapshot(&mut self, path: PathBuf, schema_version: i64, sha256: String) {
@@ -709,6 +723,8 @@ pub fn read_pending_request_as_operation(data_dir: &Path) -> Option<UpdateOperat
         snapshot_path: None,
         snapshot_schema_version: None,
         has_log: false,
+        signature_status: None,
+        signature_key_id: None,
     })
 }
 
@@ -1603,6 +1619,45 @@ fn cmd_doctor(args: &[String]) -> i32 {
             .map(|p| format!("Found at {}", p.display()))
             .unwrap_or_else(|| "gzip binary not found in system PATH".to_string()),
     });
+
+    let signing_check = match resolve_trusted_keys(&cfg.repo, &cfg.trusted_keys) {
+        Ok(keys) => {
+            let key_ids: Vec<&str> = keys.iter().map(|k| k.key_id.as_str()).collect();
+            let ok = cfg.signature_policy != UpdateSignaturePolicy::Required || !keys.is_empty();
+            let detail = match cfg.signature_policy {
+                UpdateSignaturePolicy::Off => {
+                    "Signature verification disabled (MCHUB_UPDATE_SIGNATURE=off)".to_string()
+                }
+                policy => {
+                    if key_ids.is_empty() {
+                        format!(
+                            "Policy={} with no trusted Minisign keys configured for '{}'",
+                            policy.as_str(),
+                            cfg.repo
+                        )
+                    } else {
+                        format!(
+                            "Policy={} with {} trusted Minisign key(s): {}",
+                            policy.as_str(),
+                            key_ids.len(),
+                            key_ids.join(", ")
+                        )
+                    }
+                }
+            };
+            DoctorCheck {
+                name: "minisign_signing",
+                ok,
+                detail,
+            }
+        }
+        Err(err) => DoctorCheck {
+            name: "minisign_signing",
+            ok: false,
+            detail: err,
+        },
+    };
+    checks.push(signing_check);
 
     if cfg.require_provenance {
         let gh_path = find_executable_in_safe_path("gh");
@@ -2702,9 +2757,13 @@ fn execute_apply(
         &format!("downloading checksums and {expected_asset} for {tag}"),
     );
 
-    let sums_text = match rt.block_on(gh_client.fetch_text_asset(&tag, "sha256sums.txt")) {
-        Ok(text) if text.len() <= MAX_SHA256SUMS_BYTES => text,
-        Ok(_) => {
+    let sums_bytes = match rt.block_on(gh_client.fetch_bytes_asset_bounded(
+        &tag,
+        "sha256sums.txt",
+        MAX_SHA256SUMS_BYTES,
+    )) {
+        Ok(bytes) => bytes,
+        Err(GitHubError::TooLarge { .. }) => {
             tracker.finish(
                 UpdateOperationState::FailedPreflight,
                 EXIT_PRE_SWAP_FAILED,
@@ -2720,6 +2779,92 @@ fn execute_apply(
                 EXIT_PRE_SWAP_FAILED,
                 Some(&format!("Failed to download sha256sums.txt: {err}")),
                 "checksum fetch failed",
+                true,
+            );
+            return EXIT_PRE_SWAP_FAILED;
+        }
+    };
+
+    let minisig_bytes: Option<Vec<u8>> =
+        if cfg.signature_policy != UpdateSignaturePolicy::Off && selected.has_minisig {
+            match rt.block_on(gh_client.fetch_bytes_asset_bounded(
+                &tag,
+                MINISIG_ASSET,
+                MAX_MINISIG_BYTES,
+            )) {
+                Ok(bytes) => Some(bytes),
+                Err(GitHubError::HttpStatus { status: 404, .. }) => None,
+                Err(GitHubError::TooLarge { .. }) => {
+                    tracker.set_signature(UpdateSignatureStatus::Invalid, None);
+                    tracker.finish(
+                        UpdateOperationState::FailedPreflight,
+                        EXIT_PRE_SWAP_FAILED,
+                        Some("sha256sums.txt.minisig exceeds 4 KiB maximum size"),
+                        "minisign signature oversized",
+                        true,
+                    );
+                    return EXIT_PRE_SWAP_FAILED;
+                }
+                Err(err) => {
+                    tracker.set_signature(UpdateSignatureStatus::Invalid, None);
+                    tracker.finish(
+                        UpdateOperationState::FailedPreflight,
+                        EXIT_PRE_SWAP_FAILED,
+                        Some(&format!("Failed to download {MINISIG_ASSET}: {err}")),
+                        "minisign signature fetch failed",
+                        true,
+                    );
+                    return EXIT_PRE_SWAP_FAILED;
+                }
+            }
+        } else {
+            None
+        };
+
+    // Authoritative cryptographic verification over raw sha256sums.txt bytes BEFORE parsing.
+    let sig_outcome = verify_sha256sums_signature(
+        cfg.signature_policy,
+        &cfg.repo,
+        &cfg.trusted_keys,
+        &selected.version,
+        &tag,
+        selected.channel,
+        &sums_bytes,
+        minisig_bytes.as_deref(),
+    );
+    tracker.set_signature(sig_outcome.status, sig_outcome.key_id.clone());
+    tracker.log(&format!(
+        "signature_status={}{}",
+        sig_outcome.status.as_str(),
+        sig_outcome
+            .detail
+            .as_deref()
+            .map(|d| format!(" ({d})"))
+            .unwrap_or_default()
+    ));
+    if !sig_outcome.is_allowed() {
+        let msg = sig_outcome
+            .detail
+            .as_deref()
+            .unwrap_or("Release Minisign signature verification failed");
+        tracker.finish(
+            UpdateOperationState::FailedPreflight,
+            EXIT_PRE_SWAP_FAILED,
+            Some(msg),
+            "signature verification failed",
+            true,
+        );
+        return EXIT_PRE_SWAP_FAILED;
+    }
+
+    let sums_text = match String::from_utf8(sums_bytes) {
+        Ok(text) => text,
+        Err(err) => {
+            tracker.finish(
+                UpdateOperationState::FailedPreflight,
+                EXIT_PRE_SWAP_FAILED,
+                Some(&format!("sha256sums.txt is not valid UTF-8: {err}")),
+                "checksum manifest invalid utf8",
                 true,
             );
             return EXIT_PRE_SWAP_FAILED;
@@ -4812,7 +4957,7 @@ fn verify_gh_provenance(
     Ok(())
 }
 
-fn available_bytes_df(dir: &Path) -> Result<u64> {
+pub(crate) fn available_bytes_df(dir: &Path) -> Result<u64> {
     let mut cmd = Command::new("df");
     cmd.arg("-Pk")
         .arg(dir)
@@ -5447,6 +5592,18 @@ impl ManagerConfig {
             parse_bool_opt(get_policy("MCHUB_UPDATE_ALLOW_UI_DOWNGRADE"), false);
         let require_provenance =
             parse_bool_opt(get_policy("MCHUB_UPDATE_REQUIRE_PROVENANCE"), false);
+        let signature_policy = match get_policy("MCHUB_UPDATE_SIGNATURE") {
+            Some(raw) => UpdateSignaturePolicy::parse(&raw).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "MCHUB_UPDATE_SIGNATURE must be one of: auto, required, off (got '{raw}')"
+                )
+            })?,
+            None => UpdateSignaturePolicy::Auto,
+        };
+        let trusted_keys = match get_policy("MCHUB_UPDATE_TRUSTED_KEYS") {
+            Some(raw) => parse_trusted_keys_env(&raw).map_err(anyhow::Error::msg)?,
+            None => Vec::new(),
+        };
         let default_channel = get_policy("MCHUB_UPDATE_CHANNEL")
             .and_then(|s| UpdateChannel::parse(&s))
             .unwrap_or(UpdateChannel::Stable);
@@ -5466,6 +5623,8 @@ impl ManagerConfig {
             bind_addr,
             allow_ui_downgrade,
             require_provenance,
+            signature_policy,
+            trusted_keys,
             default_channel,
         })
     }
@@ -5479,6 +5638,14 @@ impl ManagerConfig {
         }
         if self.allowed_authors.is_empty() {
             bail!("MCHUB_UPDATE_ALLOWED_AUTHORS must contain at least one author");
+        }
+        let resolved_keys =
+            resolve_trusted_keys(&self.repo, &self.trusted_keys).map_err(anyhow::Error::msg)?;
+        if self.signature_policy == UpdateSignaturePolicy::Required && resolved_keys.is_empty() {
+            bail!(
+                "MCHUB_UPDATE_SIGNATURE=required requires trusted Minisign keys for repository '{}'",
+                self.repo
+            );
         }
         let is_root = current_effective_ugid().is_ok_and(|(uid, _)| uid == 0);
         let allow_loopback = if is_root {
@@ -6450,6 +6617,8 @@ mod tests {
                 snapshot_path: None,
                 snapshot_schema_version: None,
                 has_log: true,
+                signature_status: None,
+                signature_key_id: None,
             };
             fs::write(
                 receipts_dir.join(format!("{id}.json")),
@@ -6480,6 +6649,8 @@ mod tests {
             snapshot_path: None,
             snapshot_schema_version: None,
             has_log: false,
+            signature_status: None,
+            signature_key_id: None,
         };
         fs::write(
             receipts_dir.join("00000000-0000-4000-8000-000000000088.json"),

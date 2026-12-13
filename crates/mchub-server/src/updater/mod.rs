@@ -1,6 +1,8 @@
 pub mod archive;
+pub mod container_hook;
 pub mod github;
 pub mod manager;
+pub mod signing;
 pub mod version;
 
 use std::cmp::Ordering;
@@ -21,12 +23,14 @@ use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use chrono::{DateTime, SecondsFormat, Timelike, Utc};
 use mchub_models::{
-    ApplyUpdateRequest, RollbackUpdateRequest, SetUpdateChannelRequest, UpdateCapabilities,
-    UpdateChannel, UpdateCheckSummary, UpdateDisabledReason, UpdateMode, UpdateOperationAccepted,
-    UpdateOperationAction, UpdateOperationState, UpdateOperationSummary, UpdateReleaseInfo,
-    UpdateSchemaChange, UpdateSkippedRelease, UpdateStatusResponse,
+    ApplyUpdateRequest, RollbackUpdateRequest, SetUpdateChannelRequest, UpdateAutoWindowSummary,
+    UpdateCapabilities, UpdateChannel, UpdateCheckSummary, UpdateContainerHookKind,
+    UpdateDisabledReason, UpdateMode, UpdateOperationAccepted, UpdateOperationAction,
+    UpdateOperationState, UpdateOperationSummary, UpdateReadinessCheck, UpdateReadinessResponse,
+    UpdateReadinessStatus, UpdateReleaseInfo, UpdateSchemaChange, UpdateSignaturePolicy,
+    UpdateSignatureStatus, UpdateSkippedRelease, UpdateStatusResponse,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use tokio::sync::{watch, Mutex, RwLock};
 use tracing::{debug, info, warn};
@@ -37,21 +41,36 @@ use crate::error::{ApiError, ApiResult};
 use crate::jellyfin;
 use crate::state::AppState;
 
-use self::github::{FetchReleasesResult, GitHubClient, GitHubClientConfig, GitHubError};
+use self::container_hook::{
+    dispatch_container_hook, ContainerHookDispatchRequest, ContainerHookError,
+};
+use self::github::{
+    FetchReleasesResult, GitHubClient, GitHubClientConfig, GitHubError, MAX_TEXT_ASSET_BYTES,
+};
 use self::manager::{
-    check_layout_ok, detect_current_slot, is_manager_lock_held, is_recovery_required,
-    is_valid_operation_id, read_operation_log_tail, read_pending_request_as_operation,
-    read_previous_slot_info, read_receipt, read_recent_receipts, read_recovery_journal,
-    UpdateRequestFile, MAX_LOG_TAIL_BYTES,
+    available_bytes_df, check_layout_ok, detect_current_slot, is_manager_lock_held,
+    is_recovery_required, is_valid_operation_id, read_operation_log_tail,
+    read_pending_request_as_operation, read_previous_slot_info, read_receipt, read_recent_receipts,
+    read_recovery_journal, UpdateRequestFile, MAX_LOG_TAIL_BYTES,
+};
+use self::signing::{
+    resolve_trusted_keys, verify_sha256sums_signature, SignatureVerificationOutcome,
+    MAX_MINISIG_BYTES, MINISIG_ASSET,
 };
 use self::version::{
     build_download_url, classify_schema_change, current_build_info, docker_pull_command,
     parse_release_tag, parse_sha256sums, parse_version_lenient, sanitize_github_html_url,
     sanitize_release_notes, select_release_for_channel, GitHubRelease, ReleaseManifest,
-    UPDATER_PROTOCOL_VERSION,
+    SelectedRelease, UPDATER_PROTOCOL_VERSION,
 };
 
 const UPDATE_CHANNEL_SETTING_KEY: &str = "update_channel";
+const CONTAINER_HOOK_PENDING_KEY: &str = "update_container_hook_pending";
+const CONTAINER_HOOK_RECEIPTS_KEY: &str = "update_container_hook_receipts";
+const CONTAINER_PREVIOUS_TAG_KEY: &str = "update_container_previous_tag";
+pub const CONTAINER_HOOK_TIMEOUT_SECS: i64 = 15 * 60;
+const READINESS_DISK_PASS_BYTES: u64 = 512 * 1024 * 1024;
+const READINESS_DISK_WARN_BYTES: u64 = 128 * 1024 * 1024;
 const SUCCESS_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 const ERROR_CACHE_TTL: Duration = Duration::from_secs(60);
 const MANUAL_CHECK_MIN_INTERVAL: Duration = Duration::from_secs(60);
@@ -85,6 +104,32 @@ impl UtcMaintenanceWindow {
             now >= self.start_minute || now < self.end_minute
         } else {
             false
+        }
+    }
+
+    /// Computes the next UTC start timestamp for this daily maintenance window strictly after `now`.
+    pub fn next_window_start_utc(&self, now: DateTime<Utc>) -> DateTime<Utc> {
+        let hour = u32::from(self.start_minute / 60);
+        let minute = u32::from(self.start_minute % 60);
+        let today = now
+            .date_naive()
+            .and_hms_opt(hour, minute, 0)
+            .expect("validated UTC HH:MM")
+            .and_utc();
+        if today > now {
+            today
+        } else {
+            today + chrono::Duration::days(1)
+        }
+    }
+
+    pub fn to_summary(&self, now: DateTime<Utc>) -> UpdateAutoWindowSummary {
+        let active_now = self.contains_utc_time(now.hour(), now.minute());
+        let next_start = self.next_window_start_utc(now);
+        UpdateAutoWindowSummary {
+            window: self.to_string(),
+            next_start_at: next_start.to_rfc3339_opts(SecondsFormat::Secs, true),
+            active_now,
         }
     }
 }
@@ -181,7 +226,270 @@ pub fn duration_until_window_wake(
 struct CachedManifest {
     manifest: Option<ReleaseManifest>,
     asset_sha256: Option<String>,
+    signature_status: UpdateSignatureStatus,
+    signature_key_id: Option<String>,
+    signature_detail: Option<String>,
     fetched_at: Instant,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PendingContainerHookOp {
+    pub id: String,
+    pub channel: UpdateChannel,
+    pub from_version: String,
+    pub target_tag: String,
+    pub target_version: String,
+    pub target_host: String,
+    pub kind: UpdateContainerHookKind,
+    #[serde(default)]
+    pub signature_status: UpdateSignatureStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_key_id: Option<String>,
+    pub started_at: String,
+    pub updated_at: String,
+}
+
+impl PendingContainerHookOp {
+    pub fn to_operation_summary(&self) -> UpdateOperationSummary {
+        UpdateOperationSummary {
+            id: self.id.clone(),
+            action: UpdateOperationAction::Apply,
+            state: UpdateOperationState::Starting,
+            channel: Some(self.channel),
+            from_version: self.from_version.clone(),
+            to_version: Some(self.target_version.clone()),
+            started_at: self.started_at.clone(),
+            updated_at: self.updated_at.clone(),
+            completed_at: None,
+            exit_code: None,
+            error: None,
+            snapshot_path: None,
+            snapshot_schema_version: None,
+            has_log: false,
+            signature_status: Some(self.signature_status),
+            signature_key_id: self.signature_key_id.clone(),
+        }
+    }
+}
+
+fn strip_leading_v(raw: &str) -> &str {
+    raw.trim().strip_prefix('v').unwrap_or(raw.trim())
+}
+
+pub fn read_pending_container_hook_op(db: &crate::db::Db) -> Option<PendingContainerHookOp> {
+    let raw = db
+        .get_app_setting(CONTAINER_HOOK_PENDING_KEY)
+        .ok()
+        .flatten()
+        .filter(|s| !s.trim().is_empty())?;
+    serde_json::from_str::<PendingContainerHookOp>(&raw).ok()
+}
+
+pub fn write_pending_container_hook_op(
+    db: &crate::db::Db,
+    op: Option<&PendingContainerHookOp>,
+    actor_id: Option<&str>,
+) -> ApiResult<()> {
+    match op {
+        Some(pending) => {
+            let raw = serde_json::to_string(pending).map_err(|e| {
+                ApiError::Internal(format!(
+                    "Failed to serialize pending container hook op: {e}"
+                ))
+            })?;
+            db.set_app_setting(CONTAINER_HOOK_PENDING_KEY, &raw, actor_id)
+        }
+        None => db.set_app_setting(CONTAINER_HOOK_PENDING_KEY, "", actor_id),
+    }
+}
+
+pub fn read_container_hook_receipts(db: &crate::db::Db) -> Vec<UpdateOperationSummary> {
+    let Some(raw) = db
+        .get_app_setting(CONTAINER_HOOK_RECEIPTS_KEY)
+        .ok()
+        .flatten()
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<UpdateOperationSummary>>(&raw).unwrap_or_default()
+}
+
+pub fn upsert_container_hook_receipt(
+    db: &crate::db::Db,
+    receipt: UpdateOperationSummary,
+    actor_id: Option<&str>,
+) -> ApiResult<()> {
+    let mut list = read_container_hook_receipts(db);
+    list.retain(|existing| existing.id != receipt.id);
+    list.push(receipt);
+    list.sort_by(|a, b| {
+        b.started_at
+            .cmp(&a.started_at)
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    list.truncate(RECENT_RECEIPTS_LIMIT);
+    let raw = serde_json::to_string(&list).map_err(|e| {
+        ApiError::Internal(format!("Failed to serialize container hook receipts: {e}"))
+    })?;
+    db.set_app_setting(CONTAINER_HOOK_RECEIPTS_KEY, &raw, actor_id)
+}
+
+pub fn read_container_previous_tag(db: &crate::db::Db) -> Option<String> {
+    db.get_app_setting(CONTAINER_PREVIOUS_TAG_KEY)
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && parse_release_tag(s).is_some())
+}
+
+/// Reconciles any pending container-hook update operation persisted in `app_settings`:
+/// - Marks `Succeeded` when `running_version` matches `pending.target_version`.
+/// - Marks `Failed` when older than 15 minutes (`CONTAINER_HOOK_TIMEOUT_SECS`) without a version change.
+/// - Leaves pending untouched otherwise.
+pub fn reconcile_container_hook_with_version(
+    db: &crate::db::Db,
+    running_version: &str,
+    now: DateTime<Utc>,
+) -> Option<UpdateOperationSummary> {
+    let pending = read_pending_container_hook_op(db)?;
+    let now_iso = now.to_rfc3339_opts(SecondsFormat::Millis, true);
+    let running_clean = strip_leading_v(running_version);
+    let target_clean = strip_leading_v(&pending.target_version);
+    let from_clean = strip_leading_v(&pending.from_version);
+
+    let upgraded_to_or_past_target = running_clean == target_clean
+        || match (
+            parse_version_lenient(from_clean),
+            parse_version_lenient(target_clean),
+            parse_version_lenient(running_clean),
+        ) {
+            (Some(from_v), Some(target_v), Some(running_v)) => {
+                target_v > from_v && running_v >= target_v
+            }
+            _ => false,
+        };
+
+    if upgraded_to_or_past_target {
+        let landed_version = running_clean.to_string();
+        let landed_tag = format!("v{landed_version}");
+        let receipt = UpdateOperationSummary {
+            id: pending.id.clone(),
+            action: UpdateOperationAction::Apply,
+            state: UpdateOperationState::Succeeded,
+            channel: Some(pending.channel),
+            from_version: pending.from_version.clone(),
+            to_version: Some(landed_version.clone()),
+            started_at: pending.started_at.clone(),
+            updated_at: now_iso.clone(),
+            completed_at: Some(now_iso),
+            exit_code: Some(0),
+            error: None,
+            snapshot_path: None,
+            snapshot_schema_version: None,
+            has_log: false,
+            signature_status: Some(pending.signature_status),
+            signature_key_id: pending.signature_key_id.clone(),
+        };
+        let prev_tag = format!("v{from_clean}");
+        if parse_release_tag(&prev_tag).is_some() {
+            let _ = db.set_app_setting(CONTAINER_PREVIOUS_TAG_KEY, &prev_tag, None);
+        }
+        let _ = write_pending_container_hook_op(db, None, None);
+        let _ = upsert_container_hook_receipt(db, receipt.clone(), None);
+        if !db
+            .audit_exists("update_succeeded", "update", &receipt.id)
+            .unwrap_or(true)
+        {
+            let summary = format!(
+                "Container update ({} -> {} via {}): Completed",
+                pending.from_version, landed_tag, pending.target_host
+            );
+            let meta = serde_json::json!({
+                "operation_id": receipt.id,
+                "action": "apply",
+                "state": "succeeded",
+                "from_version": pending.from_version,
+                "to_version": landed_version,
+                "requested_target_version": pending.target_version,
+                "kind": pending.kind.as_str(),
+                "target_host": pending.target_host,
+                "image_digest_verified": false,
+            });
+            let _ = db.record_audit(
+                None,
+                "update_succeeded",
+                "update",
+                &receipt.id,
+                &summary,
+                Some(&meta),
+            );
+        }
+        return Some(receipt);
+    }
+
+    let timed_out = DateTime::parse_from_rfc3339(&pending.started_at)
+        .map(|dt| {
+            now.signed_duration_since(dt.with_timezone(&Utc))
+                .num_seconds()
+                >= CONTAINER_HOOK_TIMEOUT_SECS
+        })
+        .unwrap_or(true);
+    if !timed_out {
+        return None;
+    }
+
+    let err_msg = format!(
+        "Container update to {} via {} did not complete within 15 minutes (still running v{}).",
+        pending.target_tag, pending.target_host, running_clean
+    );
+    let receipt = UpdateOperationSummary {
+        id: pending.id.clone(),
+        action: UpdateOperationAction::Apply,
+        state: UpdateOperationState::Failed,
+        channel: Some(pending.channel),
+        from_version: pending.from_version.clone(),
+        to_version: Some(pending.target_version.clone()),
+        started_at: pending.started_at.clone(),
+        updated_at: now_iso.clone(),
+        completed_at: Some(now_iso),
+        exit_code: Some(1),
+        error: Some(err_msg.clone()),
+        snapshot_path: None,
+        snapshot_schema_version: None,
+        has_log: false,
+        signature_status: Some(pending.signature_status),
+        signature_key_id: pending.signature_key_id.clone(),
+    };
+    let _ = write_pending_container_hook_op(db, None, None);
+    let _ = upsert_container_hook_receipt(db, receipt.clone(), None);
+    if !db
+        .audit_exists("update_failed", "update", &receipt.id)
+        .unwrap_or(true)
+    {
+        let summary = format!(
+            "Container update ({} -> {} via {}): Failed — {}",
+            pending.from_version, pending.target_tag, pending.target_host, err_msg
+        );
+        let meta = serde_json::json!({
+            "operation_id": receipt.id,
+            "action": "apply",
+            "state": "failed",
+            "from_version": pending.from_version,
+            "to_version": pending.target_version,
+            "kind": pending.kind.as_str(),
+            "target_host": pending.target_host,
+        });
+        let _ = db.record_audit(
+            None,
+            "update_failed",
+            "update",
+            &receipt.id,
+            &summary,
+            Some(&meta),
+        );
+    }
+    Some(receipt)
 }
 
 #[derive(Clone, Debug)]
@@ -352,7 +660,7 @@ impl UpdaterService {
             }
         };
 
-        // Best-effort metadata hydration (`sha256sums.txt` + `release-manifest.json`) for the top candidate.
+        // Best-effort metadata & signature hydration (`sha256sums.txt` + `.minisig` + `release-manifest.json`) for the top candidate.
         let arch = env!("MCHUB_EFFECTIVE_TARGET_ARCH");
         if new_entry.ok {
             let selection = select_release_for_channel(
@@ -363,24 +671,21 @@ impl UpdaterService {
             );
             if let Some(selected) = selection.candidate {
                 let tag = selected.release.tag_name.clone();
-                let already_cached =
-                    self.cache
+                let already_cached = !force_bypass_ttl
+                    && self
+                        .cache
                         .read()
                         .await
                         .manifests
                         .get(&tag)
                         .is_some_and(|entry| {
-                            (entry.manifest.is_some() && entry.asset_sha256.is_some())
+                            ((entry.manifest.is_some() && entry.asset_sha256.is_some())
+                                && !entry.signature_status.blocks_apply()
+                                && entry.signature_status != UpdateSignatureStatus::Unknown)
                                 || Instant::now().duration_since(entry.fetched_at) < ERROR_CACHE_TTL
                         });
                 if !already_cached {
-                    let meta = hydrate_candidate_metadata(
-                        client,
-                        &tag,
-                        &selected.asset_name,
-                        selected.has_manifest,
-                    )
-                    .await;
+                    let meta = hydrate_candidate_metadata(client, config, &selected).await;
                     let mut cache = self.cache.write().await;
                     if cache.manifests.len() >= 16 {
                         cache.manifests.clear();
@@ -413,6 +718,9 @@ impl UpdaterService {
             previous,
             pending_req,
             mut recent_operations,
+            pending_container_op,
+            container_receipts,
+            container_prev_tag,
         ) = tokio::task::spawn_blocking(move || {
             let channel = read_saved_channel(&db, &cfg);
             let live_schema = db
@@ -426,6 +734,9 @@ impl UpdaterService {
             let previous = read_previous_slot_info(&root_dir, &state_dir);
             let pending_req = read_pending_request_as_operation(&data_dir);
             let recent_operations = read_recent_receipts(&state_dir, RECENT_RECEIPTS_LIMIT);
+            let pending_container_op = read_pending_container_hook_op(&db);
+            let container_receipts = read_container_hook_receipts(&db);
+            let container_prev_tag = read_container_previous_tag(&db);
             if !lock_held
                 && (journal.as_ref().is_some_and(|j| j.state.is_active())
                     || recent_operations.iter().any(|op| op.state.is_active()))
@@ -443,6 +754,9 @@ impl UpdaterService {
                 previous,
                 pending_req,
                 recent_operations,
+                pending_container_op,
+                container_receipts,
+                container_prev_tag,
             )
         })
         .await
@@ -455,38 +769,48 @@ impl UpdaterService {
         let layout_ok = mode == UpdateMode::Systemd && layout_check.is_ok();
         let mut recovery_required = is_recovery_required(journal.as_ref());
 
-        let (mut active_operation, from_pending) = match pending_req {
-            Some(req) => (Some(req), true),
-            None => {
-                let op = recent_operations
-                    .iter()
-                    .find(|op| op.state.is_active())
-                    .cloned()
-                    .or_else(|| {
-                        journal
-                            .as_ref()
-                            .filter(|j| j.state.is_active() || recovery_required)
-                            .map(|j| UpdateOperationSummary {
-                                id: j.operation_id.clone(),
-                                action: j.action,
-                                state: j.state,
-                                channel: None,
-                                from_version: j.from_version.clone(),
-                                to_version: j.to_version.clone(),
-                                started_at: j.started_at.clone(),
-                                updated_at: j.updated_at.clone(),
-                                completed_at: None,
-                                exit_code: None,
-                                error: j.error.clone(),
-                                snapshot_path: j
-                                    .snapshot_path
-                                    .as_ref()
-                                    .map(|p| p.display().to_string()),
-                                snapshot_schema_version: j.snapshot_schema_version,
-                                has_log: false,
-                            })
-                    });
-                (op, false)
+        let (mut active_operation, from_pending) = if mode == UpdateMode::Container {
+            if let Some(ref pending) = pending_container_op {
+                (Some(pending.to_operation_summary()), true)
+            } else {
+                (None, false)
+            }
+        } else {
+            match pending_req {
+                Some(req) => (Some(req), true),
+                None => {
+                    let op = recent_operations
+                        .iter()
+                        .find(|op| op.state.is_active())
+                        .cloned()
+                        .or_else(|| {
+                            journal
+                                .as_ref()
+                                .filter(|j| j.state.is_active() || recovery_required)
+                                .map(|j| UpdateOperationSummary {
+                                    id: j.operation_id.clone(),
+                                    action: j.action,
+                                    state: j.state,
+                                    channel: None,
+                                    from_version: j.from_version.clone(),
+                                    to_version: j.to_version.clone(),
+                                    started_at: j.started_at.clone(),
+                                    updated_at: j.updated_at.clone(),
+                                    completed_at: None,
+                                    exit_code: None,
+                                    error: j.error.clone(),
+                                    snapshot_path: j
+                                        .snapshot_path
+                                        .as_ref()
+                                        .map(|p| p.display().to_string()),
+                                    snapshot_schema_version: j.snapshot_schema_version,
+                                    has_log: false,
+                                    signature_status: None,
+                                    signature_key_id: None,
+                                })
+                        });
+                    (op, false)
+                }
             }
         };
         if !from_pending {
@@ -499,6 +823,22 @@ impl UpdaterService {
         for op in &mut recent_operations {
             reconcile_orphaned_operation(op, lock_held);
         }
+        if mode == UpdateMode::Container {
+            for op in container_receipts {
+                if !recent_operations
+                    .iter()
+                    .any(|existing| existing.id == op.id)
+                {
+                    recent_operations.push(op);
+                }
+            }
+            recent_operations.sort_by(|a, b| {
+                b.started_at
+                    .cmp(&a.started_at)
+                    .then_with(|| b.id.cmp(&a.id))
+            });
+            recent_operations.truncate(RECENT_RECEIPTS_LIMIT);
+        }
 
         let has_previous = previous.is_some()
             || journal
@@ -506,11 +846,22 @@ impl UpdaterService {
                 .and_then(|j| j.previous_slot.as_deref())
                 .is_some();
 
+        let container_hook_summary = (mode == UpdateMode::Container)
+            .then(|| {
+                state
+                    .config
+                    .update_container_hook
+                    .as_ref()
+                    .map(|h| h.summary())
+            })
+            .flatten();
+
         let (capabilities, disabled_reason) = compute_capabilities(
             mode,
             &layout_check,
             has_previous,
             recovery_required,
+            container_hook_summary.is_some(),
             &state.config.update_repo,
             saved_channel,
         );
@@ -522,6 +873,18 @@ impl UpdaterService {
             };
             docker_pull_command(&state.config.update_repo, tag_hint)
         });
+        let rollback_pull_command = (mode == UpdateMode::Container).then(|| {
+            let rb_tag = container_prev_tag
+                .as_deref()
+                .filter(|tag| *tag != current.tag.as_str())
+                .unwrap_or(current.tag.as_str());
+            docker_pull_command(&state.config.update_repo, rb_tag)
+        });
+        let auto_window = state
+            .config
+            .update_auto_window
+            .map(|w| w.to_summary(Utc::now()));
+        let signature_policy = state.config.update_signature_policy;
 
         if matches!(mode, UpdateMode::Demo | UpdateMode::Off) {
             return Ok(UpdateStatusResponse {
@@ -530,10 +893,14 @@ impl UpdaterService {
                 capabilities,
                 disabled_reason,
                 pull_command: None,
+                rollback_pull_command: None,
                 layout_ok: false,
                 recovery_required: false,
                 allow_ui_downgrade: false,
                 require_password: false,
+                signature_policy,
+                container_hook: None,
+                auto_window,
                 current,
                 previous: None,
                 channel: saved_channel,
@@ -562,10 +929,14 @@ impl UpdaterService {
                 capabilities,
                 disabled_reason,
                 pull_command: default_pull,
+                rollback_pull_command,
                 layout_ok,
                 recovery_required,
                 allow_ui_downgrade: state.config.update_allow_ui_downgrade,
                 require_password: state.config.update_require_password,
+                signature_policy,
+                container_hook: container_hook_summary,
+                auto_window,
                 current,
                 previous,
                 channel: saved_channel,
@@ -671,6 +1042,36 @@ impl UpdaterService {
                 }
             }
 
+            let (signature_status, signature_key_id, signature_detail) = match hydrated {
+                Some(h) => (
+                    h.signature_status,
+                    h.signature_key_id.clone(),
+                    h.signature_detail.clone(),
+                ),
+                None if signature_policy == UpdateSignaturePolicy::Off => (
+                    UpdateSignatureStatus::Disabled,
+                    None,
+                    Some(
+                        "Signature verification is turned off (MCHUB_UPDATE_SIGNATURE=off)."
+                            .to_string(),
+                    ),
+                ),
+                None if !selected.has_minisig => {
+                    let outcome = verify_sha256sums_signature(
+                        signature_policy,
+                        &state.config.update_repo,
+                        &state.config.update_trusted_keys,
+                        &selected.version,
+                        &tag,
+                        selected.channel,
+                        &[],
+                        None,
+                    );
+                    (outcome.status, outcome.key_id, outcome.detail)
+                }
+                None => (UpdateSignatureStatus::Unknown, None, None),
+            };
+
             Some(UpdateReleaseInfo {
                 html_url: sanitize_github_html_url(
                     &state.config.update_download_base,
@@ -703,6 +1104,9 @@ impl UpdaterService {
                 recommended_snapshot: recommended.as_ref().map(|b| b.filename.clone()),
                 recommended_snapshot_at: recommended.map(|b| b.created_at),
                 pull_command: rel_pull,
+                signature_status,
+                signature_key_id,
+                signature_detail,
             })
         } else {
             None
@@ -714,10 +1118,14 @@ impl UpdaterService {
             capabilities,
             disabled_reason,
             pull_command,
+            rollback_pull_command,
             layout_ok,
             recovery_required,
             allow_ui_downgrade: state.config.update_allow_ui_downgrade,
             require_password: state.config.update_require_password,
+            signature_policy,
+            container_hook: container_hook_summary,
+            auto_window,
             current,
             previous,
             channel: saved_channel,
@@ -734,16 +1142,110 @@ impl UpdaterService {
 
 async fn hydrate_candidate_metadata(
     client: &GitHubClient,
-    tag: &str,
-    asset_name: &str,
-    has_manifest: bool,
+    config: &Config,
+    selected: &SelectedRelease,
 ) -> CachedManifest {
-    let sums_text = client.fetch_text_asset(tag, "sha256sums.txt").await.ok();
+    let tag = &selected.release.tag_name;
+    let asset_name = &selected.asset_name;
+    let sums_bytes = client
+        .fetch_bytes_asset_bounded(tag, "sha256sums.txt", MAX_TEXT_ASSET_BYTES)
+        .await
+        .ok();
+
+    let sig_outcome = match sums_bytes.as_deref() {
+        Some(raw_sums) => {
+            if config.update_signature_policy == UpdateSignaturePolicy::Off {
+                verify_sha256sums_signature(
+                    config.update_signature_policy,
+                    &config.update_repo,
+                    &config.update_trusted_keys,
+                    &selected.version,
+                    tag,
+                    selected.channel,
+                    raw_sums,
+                    None,
+                )
+            } else if selected.has_minisig {
+                match client
+                    .fetch_bytes_asset_bounded(tag, MINISIG_ASSET, MAX_MINISIG_BYTES)
+                    .await
+                {
+                    Ok(sig_bytes) => verify_sha256sums_signature(
+                        config.update_signature_policy,
+                        &config.update_repo,
+                        &config.update_trusted_keys,
+                        &selected.version,
+                        tag,
+                        selected.channel,
+                        raw_sums,
+                        Some(&sig_bytes),
+                    ),
+                    Err(GitHubError::HttpStatus { status: 404, .. }) => {
+                        verify_sha256sums_signature(
+                            config.update_signature_policy,
+                            &config.update_repo,
+                            &config.update_trusted_keys,
+                            &selected.version,
+                            tag,
+                            selected.channel,
+                            raw_sums,
+                            None,
+                        )
+                    }
+                    Err(GitHubError::TooLarge { .. }) => SignatureVerificationOutcome {
+                        status: UpdateSignatureStatus::Invalid,
+                        key_id: None,
+                        detail: Some(format!(
+                            "{MINISIG_ASSET} exceeds maximum size of {MAX_MINISIG_BYTES} bytes"
+                        )),
+                    },
+                    Err(err) => SignatureVerificationOutcome {
+                        status: UpdateSignatureStatus::Unknown,
+                        key_id: None,
+                        detail: Some(format!(
+                            "Transient error downloading {MINISIG_ASSET}: {err}"
+                        )),
+                    },
+                }
+            } else {
+                verify_sha256sums_signature(
+                    config.update_signature_policy,
+                    &config.update_repo,
+                    &config.update_trusted_keys,
+                    &selected.version,
+                    tag,
+                    selected.channel,
+                    raw_sums,
+                    None,
+                )
+            }
+        }
+        None => {
+            if config.update_signature_policy == UpdateSignaturePolicy::Off {
+                SignatureVerificationOutcome {
+                    status: UpdateSignatureStatus::Disabled,
+                    key_id: None,
+                    detail: Some(
+                        "Signature verification is turned off (MCHUB_UPDATE_SIGNATURE=off)."
+                            .to_string(),
+                    ),
+                }
+            } else {
+                SignatureVerificationOutcome {
+                    status: UpdateSignatureStatus::Unknown,
+                    key_id: None,
+                    detail: Some("Could not fetch sha256sums.txt for verification.".to_string()),
+                }
+            }
+        }
+    };
+
+    let sums_text = sums_bytes.and_then(|b| String::from_utf8(b).ok());
     let asset_sha256 = sums_text
         .as_deref()
         .and_then(|txt| parse_sha256sums(txt, asset_name).ok());
 
-    let manifest = if has_manifest {
+    let manifest = if selected.has_manifest {
         if let Ok(raw_manifest) = client.fetch_text_asset(tag, "release-manifest.json").await {
             let digest_ok = match sums_text
                 .as_deref()
@@ -784,6 +1286,9 @@ async fn hydrate_candidate_metadata(
     CachedManifest {
         manifest,
         asset_sha256,
+        signature_status: sig_outcome.status,
+        signature_key_id: sig_outcome.key_id,
+        signature_detail: sig_outcome.detail,
         fetched_at: Instant::now(),
     }
 }
@@ -845,6 +1350,7 @@ fn compute_capabilities(
     layout_check: &Result<(), (String, String)>,
     has_previous: bool,
     recovery_required: bool,
+    container_hook_configured: bool,
     repo: &str,
     channel: UpdateChannel,
 ) -> (UpdateCapabilities, Option<UpdateDisabledReason>) {
@@ -879,25 +1385,37 @@ fn compute_capabilities(
             }),
         ),
         UpdateMode::Container => {
-            let tag_hint = match channel {
-                UpdateChannel::Stable => "latest",
-                UpdateChannel::Nightly => "nightly",
-            };
-            (
-                UpdateCapabilities {
-                    can_check: true,
-                    can_change_channel: true,
-                    can_apply: false,
-                    can_rollback: false,
-                },
-                Some(UpdateDisabledReason {
-                    code: "immutable_container".to_string(),
-                    message: format!(
-                        "Container deployments update by pulling {} and recreating the container.",
-                        docker_pull_command(repo, tag_hint)
-                    ),
-                }),
-            )
+            if container_hook_configured {
+                (
+                    UpdateCapabilities {
+                        can_check: true,
+                        can_change_channel: true,
+                        can_apply: true,
+                        can_rollback: false,
+                    },
+                    None,
+                )
+            } else {
+                let tag_hint = match channel {
+                    UpdateChannel::Stable => "latest",
+                    UpdateChannel::Nightly => "nightly",
+                };
+                (
+                    UpdateCapabilities {
+                        can_check: true,
+                        can_change_channel: true,
+                        can_apply: false,
+                        can_rollback: false,
+                    },
+                    Some(UpdateDisabledReason {
+                        code: "immutable_container".to_string(),
+                        message: format!(
+                            "Container deployments update by pulling {} and recreating the container.",
+                            docker_pull_command(repo, tag_hint)
+                        ),
+                    }),
+                )
+            }
         }
         UpdateMode::Notify => {
             let msg = if cfg!(debug_assertions) {
@@ -980,9 +1498,29 @@ pub async fn reconcile_receipts_on_startup(state: Arc<AppState>) {
     }
     let state_dir = state.config.update_state_dir.clone();
     let db = state.db.clone();
+    let running_version = current_build_info(None).version;
     let alerts_to_send = tokio::task::spawn_blocking(move || {
-        let receipts = read_recent_receipts(&state_dir, 5);
         let mut alerts = Vec::new();
+        if let Some(op) = reconcile_container_hook_with_version(&db, &running_version, Utc::now()) {
+            if matches!(
+                op.state,
+                UpdateOperationState::Failed | UpdateOperationState::RecoveryRequired
+            ) {
+                let target = op.to_version.as_deref().unwrap_or("target");
+                let mut summary = format!(
+                    "Container update ({} -> {}): {}",
+                    op.from_version,
+                    target,
+                    op.state.label()
+                );
+                if let Some(ref err) = op.error {
+                    summary.push_str(" — ");
+                    summary.push_str(err);
+                }
+                alerts.push((op.id, op.state.label().to_string(), summary));
+            }
+        }
+        let receipts = read_recent_receipts(&state_dir, 5);
         for op in receipts {
             if !op.state.is_terminal() {
                 continue;
@@ -1147,7 +1685,7 @@ async fn maybe_queue_scheduled_upgrade(state: &AppState, channel: UpdateChannel)
         return;
     };
 
-    let (selected, manifest) = {
+    let (selected, manifest, signature_status) = {
         let cache = state.updater.cache.read().await;
         let Some(entry) = cache.channels.get(&channel).filter(|e| e.ok) else {
             return;
@@ -1161,12 +1699,26 @@ async fn maybe_queue_scheduled_upgrade(state: &AppState, channel: UpdateChannel)
         let Some(selected) = selection.candidate else {
             return;
         };
-        let manifest = cache
-            .manifests
-            .get(&selected.release.tag_name)
-            .and_then(|cached| cached.manifest.clone());
-        (selected, manifest)
+        let cached = cache.manifests.get(&selected.release.tag_name);
+        let manifest = cached.and_then(|c| c.manifest.clone());
+        let sig_status = cached
+            .map(|c| c.signature_status)
+            .unwrap_or(UpdateSignatureStatus::Unknown);
+        (selected, manifest, sig_status)
     };
+
+    if signature_status.blocks_apply()
+        || (state.config.update_signature_policy != UpdateSignaturePolicy::Off
+            && signature_status == UpdateSignatureStatus::Unknown)
+    {
+        info!(
+            channel = channel.as_str(),
+            tag = %selected.release.tag_name,
+            signature_status = signature_status.as_str(),
+            "Skipping scheduled auto-apply because release signature check did not pass"
+        );
+        return;
+    }
 
     if channel == UpdateChannel::Stable && selected.channel != UpdateChannel::Stable {
         debug!(
@@ -1428,6 +1980,7 @@ async fn maybe_queue_scheduled_upgrade(state: &AppState, channel: UpdateChannel)
 pub fn api_router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/", get(get_update_status))
+        .route("/readiness", get(get_update_readiness))
         .route("/check", post(trigger_update_check))
         .route("/channel", put(set_update_channel))
         .route("/apply", post(apply_update))
@@ -1517,11 +2070,361 @@ async fn get_update_status(
     mut auth: AuthUser,
 ) -> ApiResult<Response> {
     crate::admin::require_admin_revalidated(&state, &mut auth).await?;
-    if detect_update_mode(&state.config) == UpdateMode::Systemd {
+    if matches!(
+        detect_update_mode(&state.config),
+        UpdateMode::Systemd | UpdateMode::Container
+    ) {
         reconcile_receipts_on_startup(Arc::clone(&state)).await;
     }
     let status = state.updater.build_status(&state).await?;
     Ok(no_store_json(StatusCode::OK, status))
+}
+
+fn format_free_space(bytes: u64) -> String {
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    if bytes as f64 >= GIB {
+        format!("{:.1} GB", bytes as f64 / GIB)
+    } else {
+        format!("{} MB", (bytes as f64 / MIB).round() as u64)
+    }
+}
+
+async fn get_update_readiness(
+    State(state): State<Arc<AppState>>,
+    mut auth: AuthUser,
+) -> ApiResult<Response> {
+    crate::admin::require_admin_revalidated(&state, &mut auth).await?;
+    let mode = detect_update_mode(&state.config);
+    let cfg = state.config.clone();
+    let db = state.db.clone();
+
+    let (saved_channel, disk_check, deploy_check) = tokio::task::spawn_blocking(move || {
+        let saved_channel = read_saved_channel(&db, &cfg);
+
+        // 1. Disk space check on data dir and (in systemd mode) releases dir.
+        let disk_target = if mode == UpdateMode::Systemd {
+            let releases_dir = cfg.update_root_dir.join("releases");
+            if releases_dir.is_dir() {
+                releases_dir
+            } else if cfg.update_root_dir.is_dir() {
+                cfg.update_root_dir.clone()
+            } else {
+                cfg.data_dir.clone()
+            }
+        } else {
+            cfg.data_dir.clone()
+        };
+        let disk_check = match available_bytes_df(&disk_target) {
+            Ok(avail) if avail >= READINESS_DISK_PASS_BYTES => UpdateReadinessCheck {
+                id: "disk_space".to_string(),
+                title: "Storage space".to_string(),
+                status: UpdateReadinessStatus::Pass,
+                summary: format!(
+                    "Plenty of free space available ({} free) for update staging and database backups.",
+                    format_free_space(avail)
+                ),
+                detail: Some(disk_target.display().to_string()),
+            },
+            Ok(avail) if avail >= READINESS_DISK_WARN_BYTES => UpdateReadinessCheck {
+                id: "disk_space".to_string(),
+                title: "Storage space".to_string(),
+                status: UpdateReadinessStatus::Warn,
+                summary: format!(
+                    "Disk space is getting low ({} free). Free up storage before applying an update.",
+                    format_free_space(avail)
+                ),
+                detail: Some(disk_target.display().to_string()),
+            },
+            Ok(avail) => UpdateReadinessCheck {
+                id: "disk_space".to_string(),
+                title: "Storage space".to_string(),
+                status: UpdateReadinessStatus::Fail,
+                summary: format!(
+                    "Not enough free space ({} free; at least 128 MB is recommended for safe updates and backups).",
+                    format_free_space(avail)
+                ),
+                detail: Some(disk_target.display().to_string()),
+            },
+            Err(err) => UpdateReadinessCheck {
+                id: "disk_space".to_string(),
+                title: "Storage space".to_string(),
+                status: UpdateReadinessStatus::Warn,
+                summary: "Could not measure free disk space on the host storage volume.".to_string(),
+                detail: Some(format!("{}: {err}", disk_target.display())),
+            },
+        };
+
+        // 2. Release layout / container hook readiness check.
+        let deploy_check = match mode {
+            UpdateMode::Systemd => {
+                let journal = read_recovery_journal(&cfg.update_state_dir);
+                let recovery = is_recovery_required(journal.as_ref());
+                if recovery {
+                    UpdateReadinessCheck {
+                        id: "deployment".to_string(),
+                        title: "Release layout & service".to_string(),
+                        status: UpdateReadinessStatus::Fail,
+                        summary: "A previous update interrupted during cutover. Run Rollback before starting another update.".to_string(),
+                        detail: journal.map(|j| format!("Interrupted operation {}", j.operation_id)),
+                    }
+                } else {
+                    match check_layout_ok(
+                        &cfg.update_root_dir,
+                        &cfg.data_dir,
+                        &cfg.update_state_dir,
+                        &cfg.update_service_name,
+                    ) {
+                        Ok(()) => UpdateReadinessCheck {
+                            id: "deployment".to_string(),
+                            title: "Release layout & service".to_string(),
+                            status: UpdateReadinessStatus::Pass,
+                            summary: "Systemd release slots and privileged updater agent are ready for one-click updates and rollbacks.".to_string(),
+                            detail: Some(format!("Service: {}", cfg.update_service_name)),
+                        },
+                        Err((code, msg)) => UpdateReadinessCheck {
+                            id: "deployment".to_string(),
+                            title: "Release layout & service".to_string(),
+                            status: UpdateReadinessStatus::Fail,
+                            summary: msg,
+                            detail: Some(format!("Code: {code}")),
+                        },
+                    }
+                }
+            }
+            UpdateMode::Container => match &cfg.update_container_hook {
+                Some(hook) => UpdateReadinessCheck {
+                    id: "deployment".to_string(),
+                    title: "Container update hook".to_string(),
+                    status: UpdateReadinessStatus::Pass,
+                    summary: format!(
+                        "One-click container updates are connected via {} ({}).",
+                        hook.kind().label(),
+                        hook.target_host()
+                    ),
+                    detail: Some(if hook.token_configured() {
+                        format!("Target {} · Auth token configured", hook.target_host())
+                    } else {
+                        format!("Target {} · No auth token configured", hook.target_host())
+                    }),
+                },
+                None => UpdateReadinessCheck {
+                    id: "deployment".to_string(),
+                    title: "Container update hook".to_string(),
+                    status: UpdateReadinessStatus::Warn,
+                    summary: "Running in a container without an update hook. Pull new Docker images manually or configure MCHUB_UPDATE_CONTAINER_HOOK_URL.".to_string(),
+                    detail: None,
+                },
+            },
+            UpdateMode::Managed => UpdateReadinessCheck {
+                id: "deployment".to_string(),
+                title: "Managed deployment".to_string(),
+                status: UpdateReadinessStatus::Pass,
+                summary: "Updates for this installation are handled automatically by AetherFlow Marketplace.".to_string(),
+                detail: None,
+            },
+            UpdateMode::Notify => UpdateReadinessCheck {
+                id: "deployment".to_string(),
+                title: "Update mode".to_string(),
+                status: UpdateReadinessStatus::Warn,
+                summary: "Notify-only mode checks for new releases, but updates must be installed manually on this host.".to_string(),
+                detail: None,
+            },
+            UpdateMode::Off => UpdateReadinessCheck {
+                id: "deployment".to_string(),
+                title: "Update mode".to_string(),
+                status: UpdateReadinessStatus::Warn,
+                summary: "The internal updater is turned off (MCHUB_UPDATE_MODE=off).".to_string(),
+                detail: None,
+            },
+            UpdateMode::Demo => UpdateReadinessCheck {
+                id: "deployment".to_string(),
+                title: "Update mode".to_string(),
+                status: UpdateReadinessStatus::Warn,
+                summary: "Update checks and upgrades are disabled in demo mode.".to_string(),
+                detail: None,
+            },
+        };
+
+        (saved_channel, disk_check, deploy_check)
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("Readiness check task failed: {e}")))?;
+
+    // 3. Signing key & policy check.
+    let signing_check = match state.config.update_signature_policy {
+        UpdateSignaturePolicy::Off => UpdateReadinessCheck {
+            id: "signing".to_string(),
+            title: "Release signature verification".to_string(),
+            status: UpdateReadinessStatus::Warn,
+            summary: "Minisign signature checks are turned off (MCHUB_UPDATE_SIGNATURE=off). Downloads will only check SHA-256 hashes.".to_string(),
+            detail: Some("Policy: off".to_string()),
+        },
+        policy => match resolve_trusted_keys(
+            &state.config.update_repo,
+            &state.config.update_trusted_keys,
+        ) {
+            Ok(keys) if !keys.is_empty() => {
+                let ids: Vec<&str> = keys.iter().map(|k| k.key_id.as_str()).collect();
+                let mut summary = match policy {
+                    UpdateSignaturePolicy::Required => format!(
+                        "Every update must pass cryptographic Minisign verification against {} trusted key(s).",
+                        keys.len()
+                    ),
+                    UpdateSignaturePolicy::Auto => format!(
+                        "Releases from v0.1.9 onward are verified with Minisign ({} trusted key(s)); legacy v0.1.8 releases remain checksum-verified.",
+                        keys.len()
+                    ),
+                    UpdateSignaturePolicy::Off => unreachable!(),
+                };
+                if mode == UpdateMode::Container {
+                    summary.push_str(
+                        " In container mode this verifies GitHub release checksum metadata; your container orchestrator pulls the image tag directly.",
+                    );
+                }
+                UpdateReadinessCheck {
+                    id: "signing".to_string(),
+                    title: "Release signature verification".to_string(),
+                    status: UpdateReadinessStatus::Pass,
+                    summary,
+                    detail: Some(format!("Policy: {} · Key ID(s): {}", policy.as_str(), ids.join(", "))),
+                }
+            }
+            Ok(_) => {
+                let (status, summary) = if policy == UpdateSignaturePolicy::Required {
+                    (
+                        UpdateReadinessStatus::Fail,
+                        format!(
+                            "Signatures are required, but no trusted Minisign keys are configured for custom repository '{}'.",
+                            state.config.update_repo
+                        ),
+                    )
+                } else {
+                    (
+                        UpdateReadinessStatus::Warn,
+                        format!(
+                            "Custom repository '{}' has no MCHUB_UPDATE_TRUSTED_KEYS configured. Releases will only be checked with SHA-256 hashes.",
+                            state.config.update_repo
+                        ),
+                    )
+                };
+                UpdateReadinessCheck {
+                    id: "signing".to_string(),
+                    title: "Release signature verification".to_string(),
+                    status,
+                    summary,
+                    detail: Some(format!("Policy: {} · Repo: {}", policy.as_str(), state.config.update_repo)),
+                }
+            }
+            Err(err) => UpdateReadinessCheck {
+                id: "signing".to_string(),
+                title: "Release signature verification".to_string(),
+                status: UpdateReadinessStatus::Fail,
+                summary: "Configured Minisign public keys could not be parsed.".to_string(),
+                detail: Some(err),
+            },
+        },
+    };
+
+    // 4. GitHub API reachability check (reuses fresh TTL cache, or performs one bounded check if uncached).
+    let github_check = if matches!(mode, UpdateMode::Demo | UpdateMode::Off) {
+        UpdateReadinessCheck {
+            id: "github_api".to_string(),
+            title: "GitHub release server".to_string(),
+            status: UpdateReadinessStatus::Warn,
+            summary: "Outbound GitHub release checks are disabled in the current mode.".to_string(),
+            detail: Some(format!("Repository: {}", state.config.update_repo)),
+        }
+    } else {
+        let timed_out = tokio::time::timeout(
+            Duration::from_secs(8),
+            state
+                .updater
+                .refresh_channel_cache(&state.config, saved_channel, false, false),
+        )
+        .await
+        .is_err();
+        if timed_out {
+            UpdateReadinessCheck {
+                id: "github_api".to_string(),
+                title: "GitHub release server".to_string(),
+                status: UpdateReadinessStatus::Warn,
+                summary: "GitHub reachability check timed out after 8 seconds.".to_string(),
+                detail: Some(format!("Repository: {}", state.config.update_repo)),
+            }
+        } else {
+            let cached = state
+                .updater
+                .cache
+                .read()
+                .await
+                .channels
+                .get(&saved_channel)
+                .cloned();
+            match cached {
+                Some(entry) if entry.ok => UpdateReadinessCheck {
+                    id: "github_api".to_string(),
+                    title: "GitHub release server".to_string(),
+                    status: UpdateReadinessStatus::Pass,
+                    summary: format!(
+                        "Connected to {} ({} channel) and retrieved release metadata.",
+                        state.config.update_repo,
+                        saved_channel.label()
+                    ),
+                    detail: Some(format!(
+                        "Last checked {}",
+                        entry.checked_at.to_rfc3339_opts(SecondsFormat::Secs, true)
+                    )),
+                },
+                Some(entry) if entry.rate_limited_until.is_some() => UpdateReadinessCheck {
+                    id: "github_api".to_string(),
+                    title: "GitHub release server".to_string(),
+                    status: UpdateReadinessStatus::Warn,
+                    summary: "GitHub API rate limit reached. Add MCHUB_UPDATE_GITHUB_TOKEN or wait for the rate limit window to reset.".to_string(),
+                    detail: entry.error,
+                },
+                Some(entry) => UpdateReadinessCheck {
+                    id: "github_api".to_string(),
+                    title: "GitHub release server".to_string(),
+                    status: UpdateReadinessStatus::Fail,
+                    summary: "Could not reach the GitHub release server to check for updates.".to_string(),
+                    detail: entry.error,
+                },
+                None => UpdateReadinessCheck {
+                    id: "github_api".to_string(),
+                    title: "GitHub release server".to_string(),
+                    status: UpdateReadinessStatus::Warn,
+                    summary: "Release server reachability has not been verified yet.".to_string(),
+                    detail: Some(format!("Repository: {}", state.config.update_repo)),
+                },
+            }
+        }
+    };
+
+    let checks = vec![disk_check, deploy_check, signing_check, github_check];
+    let overall = if checks
+        .iter()
+        .any(|c| c.status == UpdateReadinessStatus::Fail)
+    {
+        UpdateReadinessStatus::Fail
+    } else if checks
+        .iter()
+        .any(|c| c.status == UpdateReadinessStatus::Warn)
+    {
+        UpdateReadinessStatus::Warn
+    } else {
+        UpdateReadinessStatus::Pass
+    };
+
+    Ok(no_store_json(
+        StatusCode::OK,
+        UpdateReadinessResponse {
+            mode,
+            overall,
+            checked_at: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+            checks,
+        },
+    ))
 }
 
 async fn trigger_update_check(
@@ -1559,6 +2462,10 @@ async fn trigger_update_check(
     let channel = tokio::task::spawn_blocking(move || read_saved_channel(&db, &cfg))
         .await
         .map_err(|e| ApiError::Internal(format!("Channel read task failed: {e}")))?;
+
+    if detect_update_mode(&state.config) == UpdateMode::Container {
+        reconcile_receipts_on_startup(Arc::clone(&state)).await;
+    }
 
     state
         .updater
@@ -1651,6 +2558,9 @@ async fn apply_update(
     }
 
     let _action_guard = state.updater.action_lock.lock().await;
+    if detect_update_mode(&state.config) == UpdateMode::Container {
+        reconcile_receipts_on_startup(Arc::clone(&state)).await;
+    }
     let status = state.updater.build_status(&state).await?;
     if !status.capabilities.can_apply {
         let reason = status
@@ -1712,6 +2622,184 @@ async fn apply_update(
                 .into(),
         ));
     }
+    if offered.signature_status.blocks_apply() {
+        let msg = offered.signature_detail.clone().unwrap_or_else(|| {
+            format!(
+                "Release {target_tag} failed Minisign signature verification ({}).",
+                offered.signature_status.label()
+            )
+        });
+        return Err(ApiError::UnprocessableEntity(msg));
+    }
+    if state.config.update_signature_policy != UpdateSignaturePolicy::Off
+        && offered.signature_status == UpdateSignatureStatus::Unknown
+    {
+        return Err(ApiError::UnprocessableEntity(format!(
+            "Release {target_tag} signature status could not be verified. Run Check now and try again."
+        )));
+    }
+
+    if status.mode == UpdateMode::Container {
+        let Some(hook_cfg) = state.config.update_container_hook.clone() else {
+            return Err(ApiError::Forbidden(
+                "Container update hook is not configured.".into(),
+            ));
+        };
+        if offered.schema_change == UpdateSchemaChange::IncompatibleDowngrade {
+            return Err(ApiError::UnprocessableEntity(
+                "Target release is incompatible with the live database schema.".into(),
+            ));
+        }
+
+        let operation_id = uuid::Uuid::new_v4().to_string();
+        let now_iso = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+        let pending = PendingContainerHookOp {
+            id: operation_id.clone(),
+            channel: status.channel,
+            from_version: status.current.version.clone(),
+            target_tag: target_tag.clone(),
+            target_version: offered.version.clone(),
+            target_host: hook_cfg.target_host().to_string(),
+            kind: hook_cfg.kind(),
+            signature_status: offered.signature_status,
+            signature_key_id: offered.signature_key_id.clone(),
+            started_at: now_iso.clone(),
+            updated_at: now_iso,
+        };
+
+        let db = state.db.clone();
+        let actor = auth.session.user.clone();
+        let pending_for_db = pending.clone();
+        tokio::task::spawn_blocking(move || -> ApiResult<()> {
+            write_pending_container_hook_op(&db, Some(&pending_for_db), Some(&actor.id))?;
+            upsert_container_hook_receipt(
+                &db,
+                pending_for_db.to_operation_summary(),
+                Some(&actor.id),
+            )?;
+            let summary = format!(
+                "Requested container update from v{} to {} via {} ({})",
+                pending_for_db.from_version,
+                pending_for_db.target_tag,
+                pending_for_db.kind.label(),
+                pending_for_db.target_host
+            );
+            let meta = serde_json::json!({
+                "operation_id": pending_for_db.id,
+                "from_version": pending_for_db.from_version,
+                "target_tag": pending_for_db.target_tag,
+                "kind": pending_for_db.kind.as_str(),
+                "target_host": pending_for_db.target_host,
+                "signature_status": pending_for_db.signature_status.as_str(),
+                "signature_key_id": pending_for_db.signature_key_id,
+                "image_digest_verified": false,
+            });
+            let _ = db.record_audit(
+                Some(&actor),
+                "update_container_hook_requested",
+                "update",
+                &pending_for_db.id,
+                &summary,
+                Some(&meta),
+            );
+            Ok(())
+        })
+        .await
+        .map_err(|e| ApiError::Internal(format!("Container hook state task failed: {e}")))??;
+
+        let dispatch_req = ContainerHookDispatchRequest {
+            target_tag: target_tag.clone(),
+            target_version: offered.version.clone(),
+            current_version: status.current.version.clone(),
+            channel: status.channel,
+        };
+        match dispatch_container_hook(&hook_cfg, &dispatch_req).await {
+            Ok(outcome) => {
+                info!(
+                    operation_id = %operation_id,
+                    target = %target_tag,
+                    kind = hook_cfg.kind().as_str(),
+                    target_host = %hook_cfg.target_host(),
+                    http_status = outcome.status_code,
+                    "Dispatched container update hook"
+                );
+                return Ok(no_store_json(
+                    StatusCode::ACCEPTED,
+                    UpdateOperationAccepted {
+                        operation_id,
+                        action: UpdateOperationAction::Apply,
+                        state: UpdateOperationState::Starting,
+                    },
+                ));
+            }
+            Err(err) => {
+                let err_msg = err.to_string();
+                let fail_now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+                let failed_receipt = UpdateOperationSummary {
+                    id: pending.id.clone(),
+                    action: UpdateOperationAction::Apply,
+                    state: UpdateOperationState::Failed,
+                    channel: Some(pending.channel),
+                    from_version: pending.from_version.clone(),
+                    to_version: Some(pending.target_version.clone()),
+                    started_at: pending.started_at.clone(),
+                    updated_at: fail_now.clone(),
+                    completed_at: Some(fail_now),
+                    exit_code: Some(1),
+                    error: Some(err_msg.clone()),
+                    snapshot_path: None,
+                    snapshot_schema_version: None,
+                    has_log: false,
+                    signature_status: Some(pending.signature_status),
+                    signature_key_id: pending.signature_key_id.clone(),
+                };
+                let db = state.db.clone();
+                let actor = auth.session.user.clone();
+                let err_for_audit = err_msg.clone();
+                let target_host = hook_cfg.target_host().to_string();
+                let kind_str = hook_cfg.kind().as_str();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = write_pending_container_hook_op(&db, None, Some(&actor.id));
+                    let _ =
+                        upsert_container_hook_receipt(&db, failed_receipt.clone(), Some(&actor.id));
+                    let summary = format!(
+                        "Container update hook to {} via {} failed: {}",
+                        pending.target_tag, target_host, err_for_audit
+                    );
+                    let meta = serde_json::json!({
+                        "operation_id": pending.id,
+                        "from_version": pending.from_version,
+                        "target_tag": pending.target_tag,
+                        "kind": kind_str,
+                        "target_host": target_host,
+                    });
+                    let _ = db.record_audit(
+                        Some(&actor),
+                        "update_failed",
+                        "update",
+                        &pending.id,
+                        &summary,
+                        Some(&meta),
+                    );
+                })
+                .await;
+
+                return Err(match err {
+                    ContainerHookError::BlockedAddress(_) => ApiError::Forbidden(err_msg),
+                    ContainerHookError::InvalidConfig(_) => ApiError::UnprocessableEntity(err_msg),
+                    ContainerHookError::UpstreamRejected { .. }
+                    | ContainerHookError::Transport(_) => ApiError::BadGateway(err_msg),
+                });
+            }
+        }
+    }
+
+    if status.mode != UpdateMode::Systemd {
+        return Err(ApiError::Forbidden(
+            "Applying updates is not supported in this deployment mode.".into(),
+        ));
+    }
+
     if offered.updater_protocol.unwrap_or(0) < UPDATER_PROTOCOL_VERSION {
         return Err(ApiError::UnprocessableEntity(format!(
             "Release {target_tag} does not declare updater_protocol >= {UPDATER_PROTOCOL_VERSION} and cannot be applied from the UI."
@@ -1816,6 +2904,9 @@ async fn rollback_update(
     }
 
     let _action_guard = state.updater.action_lock.lock().await;
+    if detect_update_mode(&state.config) == UpdateMode::Container {
+        reconcile_receipts_on_startup(Arc::clone(&state)).await;
+    }
     let status = state.updater.build_status(&state).await?;
     if !status.capabilities.can_rollback {
         let reason = status
@@ -1936,7 +3027,12 @@ async fn get_operation_receipt(
         return Err(ApiError::BadRequest("Invalid operation ID".into()));
     }
     let state_dir = state.config.update_state_dir.clone();
+    if detect_update_mode(&state.config) == UpdateMode::Container {
+        reconcile_receipts_on_startup(Arc::clone(&state)).await;
+    }
+
     let data_dir = state.config.data_dir.clone();
+    let db = state.db.clone();
     let op_id = id.clone();
     let found = tokio::task::spawn_blocking(move || {
         let mut lock_held = is_manager_lock_held(&state_dir);
@@ -1946,8 +3042,18 @@ async fn get_operation_receipt(
             }
             reconcile_orphaned_operation(&mut receipt, lock_held);
             Some(receipt)
-        } else {
+        } else if let Some(pending) =
             read_pending_request_as_operation(&data_dir).filter(|pending| pending.id == op_id)
+        {
+            Some(pending)
+        } else if let Some(pending_hook) =
+            read_pending_container_hook_op(&db).filter(|p| p.id == op_id)
+        {
+            Some(pending_hook.to_operation_summary())
+        } else {
+            read_container_hook_receipts(&db)
+                .into_iter()
+                .find(|r| r.id == op_id)
         }
     })
     .await
@@ -2357,6 +3463,26 @@ mod tests {
         assert!(!boundary.contains_utc_time(23, 59));
         assert!(!boundary.contains_utc_time(24, 0));
         assert!(!boundary.contains_utc_time(0, 60));
+    }
+
+    #[test]
+    fn utc_maintenance_window_computes_next_start_utc() {
+        let win = parse_utc_maintenance_window("03:00-05:00").expect("win");
+        let before = DateTime::parse_from_rfc3339("2026-12-13T01:30:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(
+            win.next_window_start_utc(before)
+                .to_rfc3339_opts(SecondsFormat::Secs, true),
+            "2026-12-13T03:00:00Z"
+        );
+        let at_start = DateTime::parse_from_rfc3339("2026-12-13T03:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let summary = win.to_summary(at_start);
+        assert!(summary.active_now);
+        assert_eq!(summary.window, "03:00-05:00");
+        assert_eq!(summary.next_start_at, "2026-12-14T03:00:00Z");
     }
 
     #[test]

@@ -86,7 +86,7 @@ impl TeardownCtx {
     }
 }
 
-fn jellyfin_base(state: &AppState) -> ApiResult<&str> {
+pub(crate) fn jellyfin_base(state: &AppState) -> ApiResult<&str> {
     state
         .config
         .jellyfin_url
@@ -95,7 +95,7 @@ fn jellyfin_base(state: &AppState) -> ApiResult<&str> {
         .ok_or_else(|| service_unavailable("Jellyfin server URL is not configured"))
 }
 
-async fn jf_get_required<T: serde::de::DeserializeOwned>(
+pub(crate) async fn jf_get_required<T: serde::de::DeserializeOwned>(
     state: &AppState,
     url: &str,
     auth_header: &str,
@@ -136,7 +136,7 @@ async fn jf_get_required<T: serde::de::DeserializeOwned>(
     }
 }
 
-async fn jf_get_optional<T: serde::de::DeserializeOwned>(
+pub(crate) async fn jf_get_optional<T: serde::de::DeserializeOwned>(
     state: &AppState,
     url: &str,
     auth_header: &str,
@@ -162,6 +162,14 @@ async fn jf_get_optional<T: serde::de::DeserializeOwned>(
 #[serde(rename_all = "PascalCase", default)]
 struct JfUserMe {
     configuration: Option<JfUserConfiguration>,
+    policy: Option<JfUserPolicy>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+struct JfUserPolicy {
+    is_administrator: bool,
+    enable_subtitle_management: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -467,9 +475,14 @@ fn summarize_item_meta(item: &JfItemDto) -> ItemSummaryMeta {
 }
 
 fn map_user_prefs(me: Option<JfUserMe>) -> PlayerServerPrefs {
+    let can_manage_subtitles = me
+        .as_ref()
+        .and_then(|u| u.policy.as_ref())
+        .is_some_and(|p| p.enable_subtitle_management || p.is_administrator);
     let Some(cfg) = me.and_then(|u| u.configuration) else {
         return PlayerServerPrefs {
             play_default_audio_track: true,
+            can_manage_subtitles,
             ..Default::default()
         };
     };
@@ -488,7 +501,29 @@ fn map_user_prefs(me: Option<JfUserMe>) -> PlayerServerPrefs {
         remember_audio_selections: cfg.remember_audio_selections,
         remember_subtitle_selections: cfg.remember_subtitle_selections,
         enable_next_episode_auto_play: cfg.enable_next_episode_auto_play,
+        can_manage_subtitles,
     }
+}
+
+/// Checks Jellyfin `GET /Users/Me` with the caller's own token to determine whether this user is
+/// allowed to search/download remote subtitles (`EnableSubtitleManagement || IsAdministrator`).
+/// Returns `true` in Demo Mode.
+pub(crate) async fn user_can_manage_subtitles(
+    state: &AppState,
+    auth: &AuthUser,
+) -> ApiResult<bool> {
+    if crate::player::is_demo_mode(state) {
+        return Ok(true);
+    }
+    let base = jellyfin_base(state)?;
+    let auth_header = build_auth_header(&auth.session.jf_device_id, Some(&auth.jf_access_token));
+    let url = format!("{base}/Users/Me");
+    let me: JfUserMe =
+        jf_get_required(state, &url, &auth_header, "Jellyfin user profile not found").await?;
+    Ok(me
+        .policy
+        .as_ref()
+        .is_some_and(|p| p.enable_subtitle_management || p.is_administrator))
 }
 
 fn format_episode_subtitle(
@@ -2795,5 +2830,39 @@ mod tests {
         assert_eq!(win.first().unwrap(), "ep-100");
         assert_eq!(win.last().unwrap(), "ep-299");
         assert!(win.iter().any(|id| id == "ep-250"));
+    }
+
+    #[test]
+    fn map_user_prefs_maps_subtitle_management_policy() {
+        let regular = map_user_prefs(Some(JfUserMe {
+            configuration: Some(JfUserConfiguration::default()),
+            policy: Some(JfUserPolicy {
+                is_administrator: false,
+                enable_subtitle_management: false,
+            }),
+        }));
+        assert!(!regular.can_manage_subtitles);
+
+        let delegated = map_user_prefs(Some(JfUserMe {
+            configuration: Some(JfUserConfiguration::default()),
+            policy: Some(JfUserPolicy {
+                is_administrator: false,
+                enable_subtitle_management: true,
+            }),
+        }));
+        assert!(delegated.can_manage_subtitles);
+
+        // Admin without Configuration still gets can_manage_subtitles = true.
+        let admin_no_cfg = map_user_prefs(Some(JfUserMe {
+            configuration: None,
+            policy: Some(JfUserPolicy {
+                is_administrator: true,
+                enable_subtitle_management: false,
+            }),
+        }));
+        assert!(admin_no_cfg.can_manage_subtitles);
+        assert!(admin_no_cfg.play_default_audio_track);
+
+        assert!(!map_user_prefs(None).can_manage_subtitles);
     }
 }
