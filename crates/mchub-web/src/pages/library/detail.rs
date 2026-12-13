@@ -192,14 +192,7 @@ fn CastCard(person: PersonCredit) -> impl IntoView {
         .as_deref()
         .map(str::trim)
         .filter(|u| !u.is_empty())
-        .map(str::to_string)
-        .or_else(|| {
-            person
-                .id
-                .as_deref()
-                .filter(|id| is_safe_media_id(id))
-                .map(library_paths::person_image)
-        });
+        .map(str::to_string);
 
     view! {
         <article class="mh-cast-card">

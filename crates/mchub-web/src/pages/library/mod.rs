@@ -577,16 +577,30 @@ pub fn LibraryPage() -> impl IntoView {
 
     // Redirect `/library` -> last-used tab in localStorage (default `/library/movies`),
     // and remember active browse tab whenever browsing.
-    Effect::new(move |_| match sub_route.get() {
-        LibrarySubRoute::Index => {
-            let saved = load_saved_library_kind();
-            ctx.replace_path(saved.path());
+    // Guard on `Route::Library` and a `/library` path prefix so navigating AWAY from Library
+    // (e.g., Play -> `/watch/{id}` or sidebar -> `/`) never gets hijacked before unmount.
+    Effect::new(move |_| {
+        if ctx.route.get() != crate::Route::Library {
+            return;
         }
-        LibrarySubRoute::Browse { kind, .. } => {
-            save_library_kind(kind);
-            clear_title_origins();
+        let is_library_path = ctx.path.with_untracked(|p| {
+            let pathname = p.split(['?', '#']).next().unwrap_or(p);
+            pathname == "/library" || pathname.starts_with("/library/")
+        });
+        if !is_library_path {
+            return;
         }
-        LibrarySubRoute::Title { .. } | LibrarySubRoute::InvalidTitle => {}
+        match sub_route.get() {
+            LibrarySubRoute::Index => {
+                let saved = load_saved_library_kind();
+                ctx.replace_path(saved.path());
+            }
+            LibrarySubRoute::Browse { kind, .. } => {
+                save_library_kind(kind);
+                clear_title_origins();
+            }
+            LibrarySubRoute::Title { .. } | LibrarySubRoute::InvalidTitle => {}
+        }
     });
 
     let browse_kind = Signal::derive(move || match sub_route.get() {
