@@ -11,6 +11,8 @@ where
     Deserialize::deserialize(deserializer).map(Some)
 }
 
+pub mod library;
+pub use library::*;
 pub mod player;
 pub use player::*;
 

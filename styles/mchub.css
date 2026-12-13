@@ -101,6 +101,7 @@
   --af-v2-shadow-popover: 0 24px 60px -20px rgba(0, 0, 0, 0.9);
 
   --af-nav-home-fg: #818cf8;
+  --af-nav-library-fg: #2dd4bf;
   --af-nav-seerr-fg: #38bdf8;
   --af-nav-discuss-fg: #34d399;
   --af-nav-issues-fg: #fbbf24;
@@ -210,6 +211,7 @@ html[data-theme="light"] {
   --af-v2-shadow-popover: 0 16px 40px -20px rgba(15, 23, 42, 0.18);
 
   --af-nav-home-fg: #4f46e5;
+  --af-nav-library-fg: #0d9488;
   --af-nav-seerr-fg: #0284c7;
   --af-nav-discuss-fg: #059669;
   --af-nav-issues-fg: #b45309;
@@ -305,6 +307,7 @@ html[data-theme="light"] {
     --af-v2-shadow-popover: 0 16px 40px -20px rgba(15, 23, 42, 0.18);
 
     --af-nav-home-fg: #4f46e5;
+    --af-nav-library-fg: #0d9488;
     --af-nav-seerr-fg: #0284c7;
     --af-nav-discuss-fg: #059669;
     --af-nav-issues-fg: #b45309;
@@ -712,6 +715,11 @@ b {
 .af-nav-home.af-nav-active .af-nav-icon,
 .af-nav-home:hover .af-nav-icon {
   color: var(--af-nav-home-fg);
+}
+
+.af-nav-library.af-nav-active .af-nav-icon,
+.af-nav-library:hover .af-nav-icon {
+  color: var(--af-nav-library-fg);
 }
 
 .af-nav-seerr.af-nav-active .af-nav-icon,
@@ -14683,3 +14691,43 @@ html[data-theme="light"] .mh-player {
 }
 
 /* ==== /Player integrations ==== */
+
+.af-icon--filled {
+  fill: currentColor;
+}
+
+/* ============================================================================
+   v0.1.9 Feature Sections — Disjoint Worker Ownership Markers
+   ============================================================================ */
+
+/* === BEGIN: Library browse === */
+/* === END: Library browse === */
+
+
+/* ---------------------------------------------------------------------------- */
+
+
+/* === BEGIN: Title detail === */
+/* === END: Title detail === */
+
+
+/* ---------------------------------------------------------------------------- */
+
+
+/* === BEGIN: Player additions === */
+/* === END: Player additions === */
+
+
+/* ---------------------------------------------------------------------------- */
+
+
+/* === BEGIN: Remote control === */
+/* === END: Remote control === */
+
+
+/* ---------------------------------------------------------------------------- */
+
+
+/* === BEGIN: Updater additions === */
+/* === END: Updater additions === */
+

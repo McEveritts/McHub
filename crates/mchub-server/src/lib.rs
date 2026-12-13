@@ -12,6 +12,7 @@ pub mod error;
 pub mod ingest;
 pub mod issues;
 pub mod jellyfin;
+pub mod library;
 pub mod media;
 pub mod metrics;
 pub mod moderation;

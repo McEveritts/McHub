@@ -8,6 +8,8 @@ pub mod jf;
 pub mod profile;
 pub mod proxy;
 pub mod registry;
+pub mod remote;
+pub mod subtitle_search;
 
 use crate::auth::{self, AuthUser, OptionalConnectInfo};
 use crate::error::{ApiError, ApiResult};
@@ -141,6 +143,8 @@ pub fn router() -> Router<Arc<AppState>> {
         )
         .merge(playback_start_route)
         .merge(events_route)
+        .merge(remote::router())
+        .merge(subtitle_search::router())
 }
 
 /// Synchronously drains (and cancels) handles idle longer than [`DEFAULT_HANDLE_IDLE_TIMEOUT`],

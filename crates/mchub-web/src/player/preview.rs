@@ -821,6 +821,7 @@ fn episode_fixture(item_id: &str) -> PlayerItemResponse {
             remember_audio_selections: true,
             remember_subtitle_selections: true,
             enable_next_episode_auto_play: true,
+            can_manage_subtitles: true,
         },
         chapters: [
             (0.0, "Cold open"),

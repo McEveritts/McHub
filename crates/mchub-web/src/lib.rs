@@ -10,6 +10,7 @@ pub mod icons;
 pub mod modals;
 pub mod pages;
 pub mod player;
+pub mod remote;
 pub mod report_modal;
 pub mod sessions;
 pub mod shell;
@@ -47,6 +48,8 @@ const MAX_QUEUED_TOASTS: usize = 5;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Route {
     Home,
+    /// Native library browse & title detail (`/library` and `/library/*`).
+    Library,
     Seerr,
     Discuss,
     Issues,
@@ -61,12 +64,14 @@ impl Route {
         let pathname = raw.split('?').next().unwrap_or("/");
         let trimmed = pathname.trim_end_matches('/');
         match trimmed {
+            "/library" => Route::Library,
             "/seerr" => Route::Seerr,
             "/discuss" => Route::Discuss,
             "/issues" => Route::Issues,
             "/guide" => Route::Guide,
             "/login" => Route::Login,
             "/watch" => Route::Watch,
+            p if p.starts_with("/library/") => Route::Library,
             p if p.starts_with("/seerr/") => Route::Seerr,
             p if p.starts_with("/discuss/") => Route::Discuss,
             p if p.starts_with("/issues/") => Route::Issues,
@@ -80,6 +85,7 @@ impl Route {
     pub fn title(self) -> &'static str {
         match self {
             Route::Home => "Home",
+            Route::Library => "Library",
             Route::Seerr => "Requests",
             Route::Discuss => "Chat",
             Route::Issues => "Help & Fixes",
@@ -92,6 +98,7 @@ impl Route {
     pub fn short_title(self) -> &'static str {
         match self {
             Route::Home => "Home",
+            Route::Library => "Library",
             Route::Seerr => "Requests",
             Route::Discuss => "Chat",
             Route::Issues => "Help",
@@ -104,6 +111,7 @@ impl Route {
     pub fn subtitle(self) -> &'static str {
         match self {
             Route::Home => "Continue watching, library search, and live TV",
+            Route::Library => "Browse movies, shows, collections, and favorites",
             Route::Seerr => "Ask for movies and TV shows",
             Route::Discuss => "Show talk and community channels",
             Route::Issues => "Report playback problems and track fixes",
@@ -135,6 +143,7 @@ pub(crate) fn page_title_for_route_kind(
     }
     match route {
         Route::Home => "Home — McHub",
+        Route::Library => "Library — McHub",
         Route::Seerr => "Requests — McHub",
         Route::Discuss => "Chat — McHub",
         Route::Issues => "Help & Fixes — McHub",

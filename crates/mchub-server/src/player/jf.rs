@@ -86,7 +86,7 @@ impl TeardownCtx {
     }
 }
 
-fn jellyfin_base(state: &AppState) -> ApiResult<&str> {
+pub(crate) fn jellyfin_base(state: &AppState) -> ApiResult<&str> {
     state
         .config
         .jellyfin_url
@@ -95,7 +95,7 @@ fn jellyfin_base(state: &AppState) -> ApiResult<&str> {
         .ok_or_else(|| service_unavailable("Jellyfin server URL is not configured"))
 }
 
-async fn jf_get_required<T: serde::de::DeserializeOwned>(
+pub(crate) async fn jf_get_required<T: serde::de::DeserializeOwned>(
     state: &AppState,
     url: &str,
     auth_header: &str,
@@ -136,7 +136,7 @@ async fn jf_get_required<T: serde::de::DeserializeOwned>(
     }
 }
 
-async fn jf_get_optional<T: serde::de::DeserializeOwned>(
+pub(crate) async fn jf_get_optional<T: serde::de::DeserializeOwned>(
     state: &AppState,
     url: &str,
     auth_header: &str,
@@ -488,6 +488,7 @@ fn map_user_prefs(me: Option<JfUserMe>) -> PlayerServerPrefs {
         remember_audio_selections: cfg.remember_audio_selections,
         remember_subtitle_selections: cfg.remember_subtitle_selections,
         enable_next_episode_auto_play: cfg.enable_next_episode_auto_play,
+        can_manage_subtitles: false,
     }
 }
 
