@@ -5,11 +5,13 @@ use mchub_models::{
     slugify_channel_name, AdminAuditEntry, AdminChannelsResponse, AdminLivePulseResponse,
     AdminMessageReport, AdminReportsResponse, AlertTestResponse, BackupFileInfo,
     BackupStatusResponse, ChannelSummary, CreateBanRequest, CreateChannelRequest,
-    CreateMuteRequest, OpsStatusResponse, PlayMethodKind, PurgeUserMessagesResponse,
-    ReorderChannelsRequest, ReportResolveAction, ReportStatus, ResolveMessageReportRequest,
-    ResolveMessageReportResponse, UpdateChannelRequest, UsageInsightsResponse, UserBan, UserMute,
-    UserSummary, WsServerEvent, CHANNEL_ICON_CHOICES, MAX_ACTIVE_CHANNELS, MAX_BAN_REASON_CHARS,
-    MAX_CHANNEL_DESC_CHARS, MAX_CHANNEL_NAME_CHARS, MAX_MUTE_REASON_CHARS,
+    CreateMuteRequest, NativePlayerPulseSummary, OpsStatusResponse, PlayMethodKind,
+    PurgeUserMessagesResponse, ReorderChannelsRequest, ReportResolveAction, ReportStatus,
+    ResolveMessageReportRequest, ResolveMessageReportResponse, S3BackupStatus,
+    S3BackupUploadOutcome, StopNativePlayerHandleResponse, UpdateChannelRequest,
+    UsageInsightsResponse, UserBan, UserMute, UserSummary, WsServerEvent, CHANNEL_ICON_CHOICES,
+    MAX_ACTIVE_CHANNELS, MAX_BAN_REASON_CHARS, MAX_CHANNEL_DESC_CHARS, MAX_CHANNEL_NAME_CHARS,
+    MAX_MUTE_REASON_CHARS,
 };
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
@@ -113,6 +115,9 @@ fn audit_action_label(slug: &str) -> String {
         "metadata_refreshed" => "Metadata refreshed".to_string(),
         "backup_created" => "Backup created".to_string(),
         "backup_downloaded" => "Backup downloaded".to_string(),
+        "backup_s3_uploaded" => "S3 backup uploaded".to_string(),
+        "backup_s3_failed" => "S3 backup failed".to_string(),
+        "player_handle_stopped" => "Native stream stopped".to_string(),
         "user_muted" => "Member timed out".to_string(),
         "user_unmuted" => "Timeout removed".to_string(),
         "user_banned" => "Account suspended".to_string(),
@@ -153,6 +158,112 @@ fn humanize_audit_summary(raw: &str) -> String {
     raw.replace("(Unwatchable)", "(Can't watch)")
         .replace(" KiB", " KB")
         .replace("in Discuss", "in Chat")
+}
+
+fn s3_status_chip(s3: &S3BackupStatus) -> (&'static str, &'static str) {
+    if !s3.enabled {
+        return ("neutral", "Not configured");
+    }
+    match s3.last_outcome {
+        Some(S3BackupUploadOutcome::Uploaded) => ("ok", "Uploaded"),
+        Some(S3BackupUploadOutcome::Failed) => ("bad", "Last upload failed"),
+        None => ("accent", "Configured"),
+    }
+}
+
+fn s3_prefix_display(prefix: Option<&str>) -> String {
+    match prefix.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => p.to_string(),
+        None => "Bucket root".to_string(),
+    }
+}
+
+fn s3_last_outcome_label(s3: &S3BackupStatus) -> &'static str {
+    match s3.last_outcome {
+        Some(S3BackupUploadOutcome::Uploaded) => "Uploaded",
+        Some(S3BackupUploadOutcome::Failed) => "Failed",
+        None => "No upload recorded yet",
+    }
+}
+
+fn format_compact_duration(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{}h {}m", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
+fn native_player_breakdown_text(summary: &NativePlayerPulseSummary) -> Option<String> {
+    if summary.active_handles == 0 {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if summary.direct_play_count > 0 {
+        parts.push(format!("{} direct play", summary.direct_play_count));
+    }
+    if summary.direct_stream_count > 0 {
+        parts.push(format!("{} direct stream", summary.direct_stream_count));
+    }
+    if summary.transcode_count > 0 {
+        parts.push(format!("{} transcode", summary.transcode_count));
+    }
+    if summary.live_count > 0 {
+        parts.push(format!("{} live", summary.live_count));
+    }
+    if summary.paused_count > 0 {
+        parts.push(format!("{} paused", summary.paused_count));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" · "))
+    }
+}
+
+fn stop_native_handle_url(handle_id: &str) -> String {
+    format!(
+        "/api/hub/admin/pulse/handles/{}/stop",
+        encode_uri_component(handle_id)
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StopConfirmEscapeAction {
+    /// No active confirmation bar for a currently mounted handle; fall through to next Escape handler.
+    FallThrough,
+    /// Active confirmation bar is open and idle; dismiss it.
+    Dismiss,
+    /// Stop request is currently in flight for an active confirmation bar; swallow Escape without dismissing.
+    WaitInFlight,
+}
+
+fn should_clear_stale_stop_confirm(
+    confirm_id: Option<&str>,
+    active_ids: &[String],
+    in_flight: bool,
+) -> bool {
+    if in_flight {
+        return false;
+    }
+    confirm_id.is_some_and(|id| !active_ids.iter().any(|cur| cur == id))
+}
+
+fn decide_stop_confirm_escape(
+    confirm_id: Option<&str>,
+    active_ids: &[String],
+    in_flight: bool,
+) -> StopConfirmEscapeAction {
+    let mounted = confirm_id.is_some_and(|id| active_ids.iter().any(|cur| cur == id));
+    if !mounted {
+        StopConfirmEscapeAction::FallThrough
+    } else if in_flight {
+        StopConfirmEscapeAction::WaitInFlight
+    } else {
+        StopConfirmEscapeAction::Dismiss
+    }
 }
 
 fn is_document_hidden() -> bool {
@@ -208,6 +319,23 @@ pub fn AdminOpsDrawer(
                 .unwrap_or_default()
         })
     });
+    let pulse_native_handle_ids = Memo::new(move |_| {
+        pulse_data.with(|p| {
+            p.as_ref()
+                .map(|d| {
+                    d.native_player
+                        .handles
+                        .iter()
+                        .map(|h| h.handle_id.clone())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        })
+    });
+    let confirm_stop_handle = RwSignal::new(None::<String>);
+    let stopping_handle_id = RwSignal::new(None::<String>);
+    let pulse_action_error = RwSignal::new(None::<String>);
+    let pulse_action_status = RwSignal::new(None::<String>);
 
     // Usage Insights state
     let insights_days = RwSignal::new(30i64);
@@ -448,6 +576,10 @@ pub fn AdminOpsDrawer(
         if tab != OpsTab::Updates {
             dismiss_subconfirm.set(None);
         }
+        if tab != OpsTab::Pulse {
+            confirm_stop_handle.set(None);
+            pulse_action_error.set(None);
+        }
         let gen = pulse_gen.get_untracked().wrapping_add(1);
         pulse_gen.set(gen);
 
@@ -569,7 +701,19 @@ pub fn AdminOpsDrawer(
         if !open.get() {
             edit_chan_slug.set(None);
             confirm_archive.set(None);
+            confirm_stop_handle.set(None);
             dismiss_subconfirm.set(None);
+        }
+    });
+
+    // Clear stale stop-handle confirmation if the target handle ends naturally during a Live Pulse refresh.
+    Effect::new(move |_| {
+        let ids = pulse_native_handle_ids.get();
+        let in_flight = stopping_handle_id.get_untracked().is_some();
+        let stale = confirm_stop_handle
+            .with_untracked(|cur| should_clear_stale_stop_confirm(cur.as_deref(), &ids, in_flight));
+        if stale {
+            confirm_stop_handle.set(None);
         }
     });
 
@@ -614,10 +758,22 @@ pub fn AdminOpsDrawer(
                 let edit_open = edit_chan_slug.try_get_untracked().flatten().is_some();
                 if ke.key() == "Escape" {
                     ke.prevent_default();
+                    let stop_escape = pulse_native_handle_ids
+                        .try_with_untracked(|ids| {
+                            let confirm_id = confirm_stop_handle.try_get_untracked().flatten();
+                            let in_flight =
+                                stopping_handle_id.try_get_untracked().flatten().is_some();
+                            decide_stop_confirm_escape(confirm_id.as_deref(), ids, in_flight)
+                        })
+                        .unwrap_or(StopConfirmEscapeAction::FallThrough);
                     if edit_open {
                         edit_chan_slug.try_set(None);
                     } else if confirm_archive.try_get_untracked().flatten().is_some() {
                         confirm_archive.try_set(None);
+                    } else if stop_escape == StopConfirmEscapeAction::Dismiss {
+                        confirm_stop_handle.try_set(None);
+                    } else if stop_escape == StopConfirmEscapeAction::WaitInFlight {
+                        // Keep busy confirmation bar mounted while stop request completes.
                     } else if let Some(cb) = dismiss_subconfirm.try_get_untracked().flatten() {
                         let _ = cb.try_run(());
                     } else {
@@ -1019,6 +1175,31 @@ pub fn AdminOpsDrawer(
         });
     };
 
+    let stop_native_handle = move |handle_id: String| {
+        if stopping_handle_id.get_untracked().is_some() {
+            return;
+        }
+        stopping_handle_id.set(Some(handle_id.clone()));
+        pulse_action_error.set(None);
+        spawn_local(async move {
+            let url = stop_native_handle_url(&handle_id);
+            let res = api_post_empty::<StopNativePlayerHandleResponse>(&url).await;
+            let _ = stopping_handle_id.try_set(None);
+            let _ = confirm_stop_handle.try_set(None);
+            match res {
+                Ok(done) => {
+                    let msg = format!("Stopped native stream for {}.", done.media_title);
+                    let _ = pulse_action_status.try_set(Some(msg.clone()));
+                    ctx.show_toast("ok", msg);
+                    load_pulse(true);
+                }
+                Err(err) => {
+                    let _ = pulse_action_error.try_set(Some(err.message));
+                }
+            }
+        });
+    };
+
     let run_backup_now = move |_| {
         if backup_running.get_untracked() {
             return;
@@ -1030,8 +1211,21 @@ pub fn AdminOpsDrawer(
             let _ = backup_running.try_set(false);
             match res {
                 Ok(info) => {
+                    let s3_enabled = backups_data
+                        .try_with_untracked(|b| b.as_ref().is_some_and(|st| st.s3.enabled))
+                        .unwrap_or(false);
                     ctx.show_toast("ok", format!("Saved {}", info.filename));
                     load_backups_and_ops();
+                    if s3_enabled {
+                        spawn_local(async move {
+                            TimeoutFuture::new(1_500).await;
+                            if open.try_get_untracked().unwrap_or(false)
+                                && active_tab.try_get_untracked() == Some(OpsTab::Backups)
+                            {
+                                load_backups_and_ops();
+                            }
+                        });
+                    }
                 }
                 Err(err) => {
                     ops_error.try_set(Some(err.message));
@@ -1302,10 +1496,23 @@ pub fn AdminOpsDrawer(
                                         });
                                         let active_meta = Signal::derive(move || {
                                             pulse_data.with(|p| match p {
-                                                Some(d) if d.paused_streams > 0 => {
-                                                    format!("{} paused", d.paused_streams)
+                                                Some(d) => {
+                                                    let mut parts = Vec::new();
+                                                    if d.paused_streams > 0 {
+                                                        parts.push(format!("{} paused", d.paused_streams));
+                                                    }
+                                                    if d.native_player.active_handles > 0 {
+                                                        parts.push(format!(
+                                                            "{} McHub web",
+                                                            d.native_player.active_handles
+                                                        ));
+                                                    }
+                                                    if parts.is_empty() {
+                                                        "Playing now".to_string()
+                                                    } else {
+                                                        parts.join(" · ")
+                                                    }
                                                 }
-                                                Some(_) => "Playing now".to_string(),
                                                 None => String::new(),
                                             })
                                         });
@@ -1491,6 +1698,275 @@ pub fn AdminOpsDrawer(
                                                 }
                                                 .into_any(),
                                             }}
+
+                                            <section class="mh-ops-card" aria-labelledby="ops-native-player-title">
+                                                <div class="af-sr-only" role="status" aria-live="polite">
+                                                    {move || pulse_action_status.get().unwrap_or_default()}
+                                                </div>
+                                                <div class="mh-ops-bar">
+                                                    <div class="mh-pulse-native-head">
+                                                        <h3 id="ops-native-player-title" class="mh-ops-card-title">
+                                                            "McHub Native Player"
+                                                        </h3>
+                                                        {move || {
+                                                            pulse_data.with(|p| {
+                                                                p.as_ref().and_then(|d| {
+                                                                    native_player_breakdown_text(&d.native_player).map(|txt| {
+                                                                        view! { <span class="mh-ops-caption">{txt}</span> }
+                                                                    })
+                                                                })
+                                                            })
+                                                        }}
+                                                    </div>
+                                                    {move || {
+                                                        let count = pulse_data.with(|p| {
+                                                            p.as_ref()
+                                                                .map(|d| d.native_player.active_handles)
+                                                                .unwrap_or(0)
+                                                        });
+                                                        let tone = if count > 0 { "accent" } else { "neutral" };
+                                                        let label = if count == 1 {
+                                                            "1 handle".to_string()
+                                                        } else {
+                                                            format!("{count} handles")
+                                                        };
+                                                        view! { <Chip tone=tone xs=true>{label}</Chip> }
+                                                    }}
+                                                </div>
+
+                                                {move || pulse_action_error.get().map(|err| view! {
+                                                    <Callout tone="bad" title="Could not stop stream" body=err />
+                                                })}
+
+                                                {move || {
+                                                    let handle_ids = pulse_native_handle_ids.get();
+                                                    if handle_ids.is_empty() {
+                                                        view! {
+                                                            <p class="af-v2-hint">
+                                                                "No active McHub web player handles. Streams played in /watch appear here with direct stop controls."
+                                                            </p>
+                                                        }
+                                                        .into_any()
+                                                    } else {
+                                                        view! {
+                                                            <div class="mh-ops-list">
+                                                                <For
+                                                                    each=move || pulse_native_handle_ids.get()
+                                                                    key=String::clone
+                                                                    children=move |hid: String| {
+                                                                        let hid_lookup = hid.clone();
+                                                                        let hid_btn = hid.clone();
+                                                                        let hid_expanded = hid.clone();
+                                                                        let hid_check = hid.clone();
+                                                                        let hid_stop = hid.clone();
+                                                                        let hid_busy = hid.clone();
+                                                                        let handle = Memo::new(move |_| {
+                                                                            pulse_data.with(|p| {
+                                                                                p.as_ref().and_then(|d| {
+                                                                                    d.native_player
+                                                                                        .handles
+                                                                                        .iter()
+                                                                                        .find(|h| h.handle_id == hid_lookup)
+                                                                                        .cloned()
+                                                                                })
+                                                                            })
+                                                                        });
+                                                                        view! {
+                                                                            <article class="mh-pulse-native-row">
+                                                                                <div class="mh-pulse-stream-top">
+                                                                                    <div class="mh-pulse-stream-title">
+                                                                                        <strong>
+                                                                                            {move || {
+                                                                                                handle.with(|opt| {
+                                                                                                    opt.as_ref()
+                                                                                                        .map(|h| h.media_title.clone())
+                                                                                                        .unwrap_or_default()
+                                                                                                })
+                                                                                            }}
+                                                                                        </strong>
+                                                                                        {move || {
+                                                                                            handle.with(|opt| {
+                                                                                                opt.as_ref().and_then(|h| {
+                                                                                                    h.media_detail.as_ref().map(|d| {
+                                                                                                        view! { <span class="mh-muted">{format!(" · {d}")}</span> }
+                                                                                                    })
+                                                                                                })
+                                                                                            })
+                                                                                        }}
+                                                                                    </div>
+                                                                                    <div class="mh-pulse-badges">
+                                                                                        {move || {
+                                                                                            handle.with(|opt| {
+                                                                                                opt.as_ref().map(|h| {
+                                                                                                    let method_tone = match h.play_method {
+                                                                                                        PlayMethodKind::DirectPlay => "ok",
+                                                                                                        PlayMethodKind::DirectStream => "accent",
+                                                                                                        PlayMethodKind::Transcode => "warn",
+                                                                                                        PlayMethodKind::Unknown => "neutral",
+                                                                                                    };
+                                                                                                    let method_label = h.play_method.label();
+                                                                                                    let is_live = h.is_live;
+                                                                                                    let is_paused = h.is_paused;
+                                                                                                    let subtitle_burn_in = h.subtitle_burn_in;
+                                                                                                    let is_demo = h.is_demo;
+                                                                                                    view! {
+                                                                                                        <>
+                                                                                                            <Chip tone=method_tone xs=true>{method_label}</Chip>
+                                                                                                            {is_live.then(|| view! { <Chip tone="accent" xs=true>"Live TV"</Chip> })}
+                                                                                                            {is_paused.then(|| view! { <Chip tone="warn" xs=true>"Paused"</Chip> })}
+                                                                                                            {subtitle_burn_in.then(|| view! { <Chip tone="bad" xs=true>"Sub burn-in"</Chip> })}
+                                                                                                            {is_demo.then(|| view! { <Chip tone="neutral" xs=true>"Demo"</Chip> })}
+                                                                                                        </>
+                                                                                                    }
+                                                                                                })
+                                                                                            })
+                                                                                        }}
+                                                                                    </div>
+                                                                                </div>
+                                                                                <div class="mh-pulse-native-foot">
+                                                                                    <div class="mh-pulse-stream-meta">
+                                                                                        <span>
+                                                                                            {move || {
+                                                                                                handle.with(|opt| {
+                                                                                                    opt.as_ref()
+                                                                                                        .map(|h| clean_display_name(&h.username))
+                                                                                                        .unwrap_or_default()
+                                                                                                })
+                                                                                            }}
+                                                                                        </span>
+                                                                                        <span>
+                                                                                            {move || {
+                                                                                                handle.with(|opt| {
+                                                                                                    opt.as_ref()
+                                                                                                        .map(|h| format!("McHub Web ({})", h.browser))
+                                                                                                        .unwrap_or_default()
+                                                                                                })
+                                                                                            }}
+                                                                                        </span>
+                                                                                        {move || {
+                                                                                            handle.with(|opt| {
+                                                                                                opt.as_ref().and_then(|h| {
+                                                                                                    match (h.video_codec.as_deref(), h.audio_codec.as_deref()) {
+                                                                                                        (Some(v), Some(a)) => Some(format!("{v} / {a}")),
+                                                                                                        (Some(v), None) => Some(v.to_string()),
+                                                                                                        (None, Some(a)) => Some(a.to_string()),
+                                                                                                        _ => None,
+                                                                                                    }
+                                                                                                    .map(|c| view! { <span>{c}</span> })
+                                                                                                })
+                                                                                            })
+                                                                                        }}
+                                                                                        {move || {
+                                                                                            handle.with(|opt| {
+                                                                                                opt.as_ref().and_then(|h| {
+                                                                                                    h.bitrate_kbps.map(|k| {
+                                                                                                        view! { <span>{format!("{:.1} Mbps", k as f64 / 1000.0)}</span> }
+                                                                                                    })
+                                                                                                })
+                                                                                            })
+                                                                                        }}
+                                                                                        {move || {
+                                                                                            handle.with(|opt| {
+                                                                                                opt.as_ref().and_then(|h| {
+                                                                                                    h.position_label
+                                                                                                        .as_ref()
+                                                                                                        .map(|pos| view! { <span>{pos.clone()}</span> })
+                                                                                                })
+                                                                                            })
+                                                                                        }}
+                                                                                        <span>
+                                                                                            {move || {
+                                                                                                handle.with(|opt| {
+                                                                                                    opt.as_ref()
+                                                                                                        .map(|h| format!(
+                                                                                                            "Active {} · idle {}",
+                                                                                                            format_compact_duration(h.age_secs),
+                                                                                                            format_compact_duration(h.idle_secs)
+                                                                                                        ))
+                                                                                                        .unwrap_or_default()
+                                                                                                })
+                                                                                            }}
+                                                                                        </span>
+                                                                                    </div>
+                                                                                    <button
+                                                                                        type="button"
+                                                                                        class="af-v2-btn af-v2-btn--sm mh-pulse-stop-btn"
+                                                                                        data-variant="ghost"
+                                                                                        data-tone="bad"
+                                                                                        aria-expanded=move || {
+                                                                                            (confirm_stop_handle.get().as_deref()
+                                                                                                == Some(hid_expanded.as_str()))
+                                                                                                .to_string()
+                                                                                        }
+                                                                                        aria-label=move || {
+                                                                                            handle.with(|opt| match opt {
+                                                                                                Some(h) => format!(
+                                                                                                    "Stop stream for {} watching {}",
+                                                                                                    clean_display_name(&h.username),
+                                                                                                    h.media_title
+                                                                                                ),
+                                                                                                None => "Stop native stream".to_string(),
+                                                                                            })
+                                                                                        }
+                                                                                        disabled=move || stopping_handle_id.get().is_some()
+                                                                                        on:click=move |_| confirm_stop_handle.set(Some(hid_btn.clone()))
+                                                                                    >
+                                                                                        <Icon name=IconName::X class="af-icon--sm" />
+                                                                                        <span>"Stop"</span>
+                                                                                    </button>
+                                                                                </div>
+                                                                                {move || {
+                                                                                    let matching = confirm_stop_handle
+                                                                                        .get()
+                                                                                        .is_some_and(|id| id == hid_check);
+                                                                                    matching.then(|| {
+                                                                                        let hid_go = hid_stop.clone();
+                                                                                        let hid_is_busy = hid_busy.clone();
+                                                                                        view! {
+                                                                                            <div class="mh-admin-chan-confirm" role="alert">
+                                                                                                <span class="mh-admin-chan-confirm-copy">
+                                                                                                    "Stop this McHub native stream handle? Active playback will end immediately and Jellyfin will be notified."
+                                                                                                </span>
+                                                                                                <div class="mh-admin-chan-confirm-btns">
+                                                                                                    <button
+                                                                                                        type="button"
+                                                                                                        class="af-v2-btn af-v2-btn--sm"
+                                                                                                        data-variant="ghost"
+                                                                                                        disabled=move || stopping_handle_id.get().is_some()
+                                                                                                        on:click=move |_| confirm_stop_handle.set(None)
+                                                                                                    >
+                                                                                                        "Cancel"
+                                                                                                    </button>
+                                                                                                    <button
+                                                                                                        type="button"
+                                                                                                        class="af-v2-btn af-v2-btn--sm"
+                                                                                                        data-tone="bad"
+                                                                                                        disabled=move || stopping_handle_id.get().is_some()
+                                                                                                        on:click=move |_| stop_native_handle(hid_go.clone())
+                                                                                                    >
+                                                                                                        {move || {
+                                                                                                            if stopping_handle_id.get().as_deref() == Some(hid_is_busy.as_str()) {
+                                                                                                                "Stopping..."
+                                                                                                            } else {
+                                                                                                                "Stop stream"
+                                                                                                            }
+                                                                                                        }}
+                                                                                                    </button>
+                                                                                                </div>
+                                                                                            </div>
+                                                                                        }
+                                                                                    })
+                                                                                }}
+                                                                            </article>
+                                                                        }
+                                                                    }
+                                                                />
+                                                            </div>
+                                                        }
+                                                        .into_any()
+                                                    }
+                                                }}
+                                            </section>
                                         }
                                         .into_any()
                                     }}
@@ -2651,6 +3127,20 @@ pub fn AdminOpsDrawer(
                                     aria-labelledby=OpsTab::Backups.tab_id()
                                     tabindex="0"
                                 >
+                                    <div class="mh-ops-bar">
+                                        <span class="mh-ops-caption">"Alerts, local SQLite snapshots & off-site S3 status"</span>
+                                        <button
+                                            type="button"
+                                            class="af-v2-btn af-v2-btn--sm"
+                                            data-variant="ghost"
+                                            disabled=move || ops_loading.get()
+                                            on:click=move |_| load_backups_and_ops()
+                                        >
+                                            <Icon name=IconName::RefreshCw class="af-icon--sm" />
+                                            <span>"Refresh"</span>
+                                        </button>
+                                    </div>
+
                                     {move || ops_error.get().map(|err| view! {
                                         <Callout tone="bad" title="Operations request failed" body=err />
                                     })}
@@ -2894,6 +3384,103 @@ pub fn AdminOpsDrawer(
                                             .into_any()
                                         }}
                                     </section>
+
+                                    <section class="mh-ops-card" aria-labelledby="ops-s3-backups-title">
+                                        <div class="mh-ops-bar">
+                                            <h3 id="ops-s3-backups-title" class="mh-ops-card-title">"Off-site S3 backups"</h3>
+                                            {move || {
+                                                let s3_opt = backups_data
+                                                    .get()
+                                                    .map(|b| b.s3)
+                                                    .or_else(|| ops_status.get().map(|o| o.backup_s3));
+                                                s3_opt.map(|s3| {
+                                                    let (tone, label) = s3_status_chip(&s3);
+                                                    view! { <Chip tone=tone xs=true>{label}</Chip> }
+                                                })
+                                            }}
+                                        </div>
+
+                                        {move || {
+                                            let s3_opt = backups_data
+                                                .get()
+                                                .map(|b| b.s3)
+                                                .or_else(|| ops_status.get().map(|o| o.backup_s3));
+                                            let Some(s3) = s3_opt else {
+                                                return ops_loading.get().then(|| view! {
+                                                    <div class="mh-ops-list" aria-busy="true" aria-label="Loading S3 backup status">
+                                                        <div class="af-v2-skeleton mh-skeleton--row" />
+                                                    </div>
+                                                }).into_any();
+                                            };
+                                            if !s3.enabled {
+                                                return view! {
+                                                    <p class="af-v2-hint">
+                                                        "Local snapshots only. Set MCHUB_BACKUP_S3_* variables in .env to mirror SQLite backups to S3-compatible storage."
+                                                    </p>
+                                                }
+                                                .into_any();
+                                            }
+                                            let bucket_text = s3
+                                                .bucket
+                                                .clone()
+                                                .unwrap_or_else(|| "Configured".to_string());
+                                            let prefix_text = s3_prefix_display(s3.prefix.as_deref());
+                                            let outcome_text = s3_last_outcome_label(&s3);
+                                            let upload_time_text = match s3.last_upload_at.as_deref() {
+                                                Some(ts) => format!("{} ({})", fmt_date_time(ts), fmt_relative_time(ts)),
+                                                None => "Not yet run".to_string(),
+                                            };
+                                            let last_filename = s3.last_filename.clone();
+                                            let last_error = s3.last_error.clone();
+                                            let failed = s3.last_outcome == Some(S3BackupUploadOutcome::Failed);
+                                            view! {
+                                                <>
+                                                    <dl class="af-v2-facts mh-ops-facts">
+                                                        <div class="af-v2-fact">
+                                                            <dt class="af-v2-fact-label">"Bucket"</dt>
+                                                            <dd class="af-v2-fact-value">
+                                                                <code class="mh-ops-filename">{bucket_text}</code>
+                                                            </dd>
+                                                        </div>
+                                                        <div class="af-v2-fact">
+                                                            <dt class="af-v2-fact-label">"Prefix"</dt>
+                                                            <dd class="af-v2-fact-value">
+                                                                <code class="mh-ops-filename">{prefix_text}</code>
+                                                            </dd>
+                                                        </div>
+                                                        <div class="af-v2-fact">
+                                                            <dt class="af-v2-fact-label">"Last outcome"</dt>
+                                                            <dd class="af-v2-fact-value">{outcome_text}</dd>
+                                                        </div>
+                                                        <div class="af-v2-fact">
+                                                            <dt class="af-v2-fact-label">"Last upload"</dt>
+                                                            <dd class="af-v2-fact-value">{upload_time_text}</dd>
+                                                        </div>
+                                                        {last_filename.map(|file| view! {
+                                                            <div class="af-v2-fact mh-ops-fact--wide">
+                                                                <dt class="af-v2-fact-label">"Last snapshot"</dt>
+                                                                <dd class="af-v2-fact-value">
+                                                                    <code class="mh-ops-filename">{file}</code>
+                                                                </dd>
+                                                            </div>
+                                                        })}
+                                                        {last_error.map(|err| view! {
+                                                            <div class="af-v2-fact mh-ops-fact--wide">
+                                                                <dt class="af-v2-fact-label">"Last S3 error"</dt>
+                                                                <dd class="af-v2-fact-value mh-ops-error-value">{err}</dd>
+                                                            </div>
+                                                        })}
+                                                    </dl>
+                                                    {failed.then(|| view! {
+                                                        <p class="af-v2-hint">
+                                                            "Local SQLite snapshots are preserved on disk even when an off-site S3 upload fails."
+                                                        </p>
+                                                    })}
+                                                </>
+                                            }
+                                            .into_any()
+                                        }}
+                                    </section>
                                 </div>
                             }.into_any(),
 
@@ -3055,5 +3642,129 @@ pub fn AdminOpsDrawer(
                 </div>
             </Show>
         </Show>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audit_action_label_formats_s3_backup_and_player_stop_events() {
+        assert_eq!(
+            audit_action_label("backup_s3_uploaded"),
+            "S3 backup uploaded"
+        );
+        assert_eq!(audit_action_label("backup_s3_failed"), "S3 backup failed");
+        assert_eq!(
+            audit_action_label("player_handle_stopped"),
+            "Native stream stopped"
+        );
+        assert_eq!(audit_action_label("backup_created"), "Backup created");
+        assert_eq!(audit_action_label("custom_new_event"), "Custom new event");
+    }
+
+    #[test]
+    fn s3_backup_display_helpers_cover_disabled_configured_uploaded_and_failed() {
+        let disabled = S3BackupStatus::default();
+        assert_eq!(s3_status_chip(&disabled), ("neutral", "Not configured"));
+        assert_eq!(s3_prefix_display(None), "Bucket root");
+        assert_eq!(s3_prefix_display(Some("  ")), "Bucket root");
+        assert_eq!(s3_prefix_display(Some("mchub-backups/")), "mchub-backups/");
+        assert_eq!(s3_last_outcome_label(&disabled), "No upload recorded yet");
+
+        let configured = S3BackupStatus {
+            enabled: true,
+            bucket: Some("homelab-backups".to_string()),
+            prefix: Some("mchub/".to_string()),
+            last_outcome: None,
+            last_upload_at: None,
+            last_filename: None,
+            last_error: None,
+        };
+        assert_eq!(s3_status_chip(&configured), ("accent", "Configured"));
+
+        let uploaded = S3BackupStatus {
+            last_outcome: Some(S3BackupUploadOutcome::Uploaded),
+            ..configured.clone()
+        };
+        assert_eq!(s3_status_chip(&uploaded), ("ok", "Uploaded"));
+        assert_eq!(s3_last_outcome_label(&uploaded), "Uploaded");
+
+        let failed = S3BackupStatus {
+            last_outcome: Some(S3BackupUploadOutcome::Failed),
+            last_error: Some("S3 backup upload returned HTTP 503".to_string()),
+            ..configured
+        };
+        assert_eq!(s3_status_chip(&failed), ("bad", "Last upload failed"));
+        assert_eq!(s3_last_outcome_label(&failed), "Failed");
+    }
+
+    #[test]
+    fn native_player_pulse_helpers_format_duration_breakdown_and_stop_url() {
+        assert_eq!(format_compact_duration(0), "0s");
+        assert_eq!(format_compact_duration(45), "45s");
+        assert_eq!(format_compact_duration(60), "1m");
+        assert_eq!(format_compact_duration(3725), "1h 2m");
+
+        let empty = NativePlayerPulseSummary::default();
+        assert_eq!(native_player_breakdown_text(&empty), None);
+
+        let populated = NativePlayerPulseSummary {
+            active_handles: 3,
+            direct_play_count: 1,
+            direct_stream_count: 1,
+            transcode_count: 1,
+            live_count: 1,
+            paused_count: 1,
+            handles: Vec::new(),
+        };
+        assert_eq!(
+            native_player_breakdown_text(&populated).as_deref(),
+            Some("1 direct play · 1 direct stream · 1 transcode · 1 live · 1 paused")
+        );
+
+        assert_eq!(
+            stop_native_handle_url("550e8400-e29b-41d4-a716-446655440000"),
+            "/api/hub/admin/pulse/handles/550e8400-e29b-41d4-a716-446655440000/stop"
+        );
+    }
+
+    #[test]
+    fn stop_confirm_guards_stale_handles_and_in_flight_escape() {
+        let active = vec!["h-1".to_string(), "h-2".to_string()];
+
+        // Active confirm bar while idle -> Escape dismisses, not stale.
+        assert!(!should_clear_stale_stop_confirm(
+            Some("h-1"),
+            &active,
+            false
+        ));
+        assert_eq!(
+            decide_stop_confirm_escape(Some("h-1"), &active, false),
+            StopConfirmEscapeAction::Dismiss
+        );
+
+        // Active confirm bar while stop request is in flight -> Escape waits, bar stays mounted.
+        assert!(!should_clear_stale_stop_confirm(Some("h-1"), &active, true));
+        assert_eq!(
+            decide_stop_confirm_escape(Some("h-1"), &active, true),
+            StopConfirmEscapeAction::WaitInFlight
+        );
+
+        // Handle ended naturally during refresh -> stale confirm clears and never swallows Escape.
+        assert!(should_clear_stale_stop_confirm(
+            Some("h-gone"),
+            &active,
+            false
+        ));
+        assert_eq!(
+            decide_stop_confirm_escape(Some("h-gone"), &active, false),
+            StopConfirmEscapeAction::FallThrough
+        );
+        assert_eq!(
+            decide_stop_confirm_escape(None, &active, false),
+            StopConfirmEscapeAction::FallThrough
+        );
     }
 }

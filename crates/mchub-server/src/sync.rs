@@ -55,7 +55,7 @@ async fn update_workspace_state(
     headers: HeaderMap,
     remote: auth::OptionalConnectInfo,
     auth: AuthUser,
-    Json(req): Json<UpdateWorkspaceStateRequest>,
+    Json(mut req): Json<UpdateWorkspaceStateRequest>,
 ) -> ApiResult<Json<UserWorkspaceState>> {
     auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
 
@@ -65,21 +65,27 @@ async fn update_workspace_state(
             "Invalid device_id in workspace state update.".to_string(),
         ));
     }
+    if let Some(prefs) = req.player_prefs {
+        req.player_prefs = Some(prefs.sanitized());
+    }
 
     let db = state.db.clone();
     let chat = state.chat.clone();
     let uid_for_db = auth.session.user.id.clone();
+    let update_live_activity = req.last_path.is_some() || req.last_activity_summary.is_some();
     let (updated, devices) = tokio::task::spawn_blocking(move || -> ApiResult<_> {
         let updated = db.update_workspace_state(&uid_for_db, &req)?;
-        chat.update_live_device_by_id(
-            &uid_for_db,
-            &updated.last_device_id,
-            &updated.last_device_label,
-            req.form_factor,
-            &updated.last_path,
-            &updated.last_activity_summary,
-            &updated.updated_at,
-        );
+        if update_live_activity {
+            chat.update_live_device_by_id(
+                &uid_for_db,
+                &updated.last_device_id,
+                &updated.last_device_label,
+                req.form_factor,
+                &updated.last_path,
+                &updated.last_activity_summary,
+                &updated.updated_at,
+            );
+        }
         let devices = chat.merged_devices(&db, &uid_for_db).ok();
         Ok((updated, devices))
     })

@@ -8,7 +8,7 @@ use mchub_models::{
 };
 use rand::rngs::SysRng;
 use rand::TryRng;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -43,6 +43,71 @@ pub struct InsertOutcome {
 pub const MAX_CONCURRENT_MEDIA_PER_USER: usize = 16;
 pub const MAX_CONCURRENT_MEDIA_GLOBAL: usize = 256;
 const MAX_CONCURRENCY_USERS: usize = 4096;
+
+/// Maps a [`PlayMethodKind`] onto a bounded low-cardinality Prometheus label.
+pub const fn play_method_metric_label(method: PlayMethodKind) -> &'static str {
+    match method {
+        PlayMethodKind::DirectPlay => "direct_play",
+        PlayMethodKind::DirectStream => "direct_stream",
+        PlayMethodKind::Transcode => "transcode",
+        PlayMethodKind::Unknown => "unknown",
+    }
+}
+
+/// Maps live vs on-demand playback onto a bounded low-cardinality Prometheus label (`live` vs `vod`).
+pub const fn media_kind_stream_label(is_live: bool) -> &'static str {
+    if is_live {
+        "live"
+    } else {
+        "vod"
+    }
+}
+
+/// Low-cardinality snapshot of active native-player stream handles for Prometheus `/metrics`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PlayerActiveMetricsSnapshot {
+    pub active_handles_total: usize,
+    pub by_method_and_kind: BTreeMap<(&'static str, &'static str), usize>,
+}
+
+/// Safe, secret-free metadata for one active native-player handle used to build Admin Live Pulse.
+/// Never carries Jellyfin tokens, session hashes, device IDs, play session IDs, upstream URLs,
+/// or raw capability handles.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdminHandleRecord {
+    pub admin_id: String,
+    pub user_id: String,
+    pub browser: ClientBrowserFamily,
+    pub media_title: String,
+    pub media_detail: Option<String>,
+    pub media_kind: MediaKind,
+    pub play_method: PlayMethodKind,
+    pub video_codec: Option<String>,
+    pub audio_codec: Option<String>,
+    pub bitrate_kbps: Option<u64>,
+    pub position_label: Option<String>,
+    pub subtitle_burn_in: bool,
+    pub is_paused: bool,
+    pub is_live: bool,
+    pub is_demo: bool,
+    pub age_secs: u64,
+    pub idle_secs: u64,
+}
+
+/// Safe metadata returned when an admin terminates a native-player handle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoppedHandleSummary {
+    pub user_id: String,
+    pub item_id: String,
+    pub media_title: String,
+    pub play_method: PlayMethodKind,
+    pub is_live: bool,
+}
+
+/// Validates an opaque admin-facing handle identifier (canonical lowercase hyphenated UUID).
+pub fn is_valid_admin_handle_id(raw: &str) -> bool {
+    raw.len() == 36 && uuid::Uuid::parse_str(raw).is_ok_and(|u| u.hyphenated().to_string() == raw)
+}
 
 /// Validates a 128-bit lowercase-hex capability handle emitted by [`generate_handle`].
 pub fn is_valid_handle(raw: &str) -> bool {
@@ -255,6 +320,8 @@ impl ItemSummaryMeta {
 #[derive(Default)]
 struct RegistryInner {
     handles: HashMap<String, StreamHandle>,
+    admin_to_handle: HashMap<String, String>,
+    handle_to_admin: HashMap<String, String>,
     recently_stopped: HashMap<String, (Instant, PlaybackSnapshot)>,
     item_meta: HashMap<(String, String), ItemSummaryMeta>,
     revocation_seq: u64,
@@ -263,6 +330,25 @@ struct RegistryInner {
 }
 
 impl RegistryInner {
+    fn insert_handle(&mut self, entry: StreamHandle) -> String {
+        let key = entry.handle.clone();
+        if let Some(old_admin) = self.handle_to_admin.remove(&key) {
+            self.admin_to_handle.remove(&old_admin);
+        }
+        let admin_id = uuid::Uuid::new_v4().to_string();
+        self.admin_to_handle.insert(admin_id.clone(), key.clone());
+        self.handle_to_admin.insert(key.clone(), admin_id.clone());
+        self.handles.insert(key, entry);
+        admin_id
+    }
+
+    fn remove_handle(&mut self, handle_key: &str) -> Option<StreamHandle> {
+        if let Some(admin_id) = self.handle_to_admin.remove(handle_key) {
+            self.admin_to_handle.remove(&admin_id);
+        }
+        self.handles.remove(handle_key)
+    }
+
     fn record_tombstone(
         map: &mut HashMap<String, (Instant, u64)>,
         key: String,
@@ -423,12 +509,12 @@ impl PlayerRegistry {
                 let matches = guard.handles.get(old_id).is_some_and(|h| {
                     h.session_token_hash == entry.session_token_hash && h.user_id == entry.user_id
                 });
-                matches.then(|| guard.handles.remove(old_id)).flatten()
+                matches.then(|| guard.remove_handle(old_id)).flatten()
             });
 
         let inserted_key = entry.handle.clone();
         let user_id = entry.user_id.clone();
-        guard.handles.insert(inserted_key.clone(), entry);
+        guard.insert_handle(entry);
 
         let mut evicted = Vec::new();
         loop {
@@ -447,7 +533,7 @@ impl PlayerRegistry {
                 .min_by_key(|h| (h.last_activity, h.created_at))
                 .map(|h| h.handle.clone());
             if let Some(oldest_key) = oldest_key {
-                if let Some(removed) = guard.handles.remove(&oldest_key) {
+                if let Some(removed) = guard.remove_handle(&oldest_key) {
                     removed.cancel();
                     guard.record_stopped(&removed, now);
                     evicted.push(removed);
@@ -503,7 +589,7 @@ impl PlayerRegistry {
             .get(handle_id)
             .is_some_and(|h| h.session_token_hash == session_token_hash && h.user_id == user_id);
         if matches {
-            guard.handles.remove(handle_id)
+            guard.remove_handle(handle_id)
         } else {
             None
         }
@@ -596,7 +682,7 @@ impl PlayerRegistry {
         if !matches {
             return None;
         }
-        let mut removed = guard.handles.remove(handle_id)?;
+        let mut removed = guard.remove_handle(handle_id)?;
         removed.cancel();
         if let Some(pos) = position_ticks {
             removed.position_ticks = pos.max(0);
@@ -619,7 +705,7 @@ impl PlayerRegistry {
             .collect();
         let mut expired = Vec::with_capacity(expired_keys.len());
         for key in expired_keys {
-            if let Some(mut handle) = guard.handles.remove(&key) {
+            if let Some(mut handle) = guard.remove_handle(&key) {
                 handle.cancel();
                 handle.is_paused = true;
                 guard.record_stopped(&handle, now);
@@ -662,7 +748,7 @@ impl PlayerRegistry {
             .collect();
         keys.into_iter()
             .filter_map(|k| {
-                let handle = guard.handles.remove(&k)?;
+                let handle = guard.remove_handle(&k)?;
                 handle.cancel();
                 Some(handle)
             })
@@ -687,7 +773,7 @@ impl PlayerRegistry {
         guard.item_meta.retain(|(uid, _), _| uid != user_id);
         keys.into_iter()
             .filter_map(|k| {
-                let handle = guard.handles.remove(&k)?;
+                let handle = guard.remove_handle(&k)?;
                 handle.cancel();
                 Some(handle)
             })
@@ -737,6 +823,98 @@ impl PlayerRegistry {
             .unwrap_or_else(|e| e.into_inner())
             .handles
             .len()
+    }
+
+    /// Returns a low-cardinality snapshot of active stream handles for Prometheus `/metrics`.
+    pub fn active_metrics_snapshot(&self) -> PlayerActiveMetricsSnapshot {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut by_method_and_kind: BTreeMap<(&'static str, &'static str), usize> = BTreeMap::new();
+        for handle in guard.handles.values() {
+            let key = (
+                play_method_metric_label(handle.play_method),
+                media_kind_stream_label(handle.is_live),
+            );
+            *by_method_and_kind.entry(key).or_insert(0) += 1;
+        }
+        PlayerActiveMetricsSnapshot {
+            active_handles_total: guard.handles.len(),
+            by_method_and_kind,
+        }
+    }
+
+    /// Lists safe, secret-free metadata for all currently active native-player handles
+    /// sorted by most recently active first.
+    pub fn list_admin_handles(&self) -> Vec<AdminHandleRecord> {
+        let now = Instant::now();
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out: Vec<AdminHandleRecord> = guard
+            .handles
+            .values()
+            .filter_map(|h| {
+                let admin_id = guard.handle_to_admin.get(&h.handle)?.clone();
+                let audio_codec = h
+                    .selected_audio_index
+                    .and_then(|idx| h.audio_track_codecs.get(&idx))
+                    .and_then(|c| c.clone())
+                    .or_else(|| h.audio_codec.clone());
+                let selected_sub = h
+                    .selected_subtitle_index
+                    .filter(|&i| i >= 0)
+                    .and_then(|idx| h.subtitles.get(&idx));
+                let subtitle_burn_in = h.burn_in_subtitles
+                    || selected_sub.is_some_and(|s| s.is_burn_in)
+                    || h.transcode_reasons
+                        .iter()
+                        .any(|r| r.to_ascii_lowercase().contains("subtitle"));
+                let position_label = if h.is_live || h.position_ticks <= 0 {
+                    None
+                } else {
+                    Some(jellyfin::format_ticks_hms(h.position_ticks))
+                };
+                Some(AdminHandleRecord {
+                    admin_id,
+                    user_id: h.user_id.clone(),
+                    browser: h.browser,
+                    media_title: h.media_title.clone(),
+                    media_detail: h.media_detail.clone(),
+                    media_kind: h.media_kind,
+                    play_method: h.play_method,
+                    video_codec: h.video_codec.clone(),
+                    audio_codec,
+                    bitrate_kbps: h.bitrate.map(|b| b / 1000),
+                    position_label,
+                    subtitle_burn_in,
+                    is_paused: h.is_paused,
+                    is_live: h.is_live,
+                    is_demo: h.is_demo,
+                    age_secs: now.duration_since(h.created_at).as_secs(),
+                    idle_secs: now.duration_since(h.last_activity).as_secs(),
+                })
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            a.idle_secs
+                .cmp(&b.idle_secs)
+                .then_with(|| a.age_secs.cmp(&b.age_secs))
+                .then_with(|| a.admin_id.cmp(&b.admin_id))
+        });
+        out
+    }
+
+    /// Removes and cancels a single handle by its opaque admin-scoped ID (`admin_id`),
+    /// recording a stopped snapshot so issue context stays consistent.
+    pub fn remove_by_admin_id(&self, admin_id: &str) -> Option<StreamHandle> {
+        if !is_valid_admin_handle_id(admin_id) {
+            return None;
+        }
+        let now = Instant::now();
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let handle_key = guard.admin_to_handle.get(admin_id)?.clone();
+        let mut removed = guard.remove_handle(&handle_key)?;
+        removed.cancel();
+        removed.is_paused = true;
+        guard.record_stopped(&removed, now);
+        Some(removed)
     }
 }
 
@@ -930,5 +1108,85 @@ mod tests {
         drop(p1);
         assert!(guard.try_acquire("u1").is_some());
         drop(p2);
+    }
+
+    #[test]
+    fn active_metrics_snapshot_and_admin_handle_lifecycle_keep_capability_handles_private() {
+        let reg = PlayerRegistry::new();
+        let stamp = reg.begin_start();
+
+        let cap_vod = "1".repeat(32);
+        let mut h_vod = sample_handle(&cap_vod, "u1", "jf-secret-token-vod");
+        h_vod.play_method = PlayMethodKind::DirectPlay;
+        h_vod.is_live = false;
+        let vod_cancel = h_vod.subscribe_cancel();
+        reg.insert_if_active(h_vod, stamp, None).unwrap();
+
+        let cap_live = "2".repeat(32);
+        let mut h_live = sample_handle(&cap_live, "u2", "jf-secret-token-live");
+        h_live.play_method = PlayMethodKind::Transcode;
+        h_live.is_live = true;
+        h_live.media_kind = MediaKind::LiveTv;
+        reg.insert_if_active(h_live, stamp, None).unwrap();
+
+        let snap = reg.active_metrics_snapshot();
+        assert_eq!(snap.active_handles_total, 2);
+        assert_eq!(
+            snap.by_method_and_kind.get(&("direct_play", "vod")),
+            Some(&1)
+        );
+        assert_eq!(
+            snap.by_method_and_kind.get(&("transcode", "live")),
+            Some(&1)
+        );
+
+        let listed = reg.list_admin_handles();
+        assert_eq!(listed.len(), 2);
+        for rec in &listed {
+            assert!(is_valid_admin_handle_id(&rec.admin_id));
+            assert_ne!(rec.admin_id, cap_vod);
+            assert_ne!(rec.admin_id, cap_live);
+            let dbg = format!("{rec:?}");
+            assert!(!dbg.contains(&cap_vod));
+            assert!(!dbg.contains(&cap_live));
+            assert!(!dbg.contains("jf-secret-token"));
+        }
+
+        // Raw capability handles and invalid IDs must NOT match remove_by_admin_id.
+        assert!(reg.remove_by_admin_id(&cap_vod).is_none());
+        assert!(reg.remove_by_admin_id("../etc/passwd").is_none());
+        assert_eq!(reg.active_count(), 2);
+
+        let vod_admin_id = listed
+            .iter()
+            .find(|r| r.user_id == "u1")
+            .expect("vod admin handle")
+            .admin_id
+            .clone();
+        let removed = reg
+            .remove_by_admin_id(&vod_admin_id)
+            .expect("admin stop removes handle");
+        assert_eq!(removed.handle, cap_vod);
+        assert!(
+            *vod_cancel.borrow(),
+            "admin stop must cancel in-flight stream"
+        );
+        assert_eq!(reg.active_count(), 1);
+        assert!(reg.remove_by_admin_id(&vod_admin_id).is_none());
+
+        let snap_after = reg.active_metrics_snapshot();
+        assert_eq!(snap_after.active_handles_total, 1);
+        assert_eq!(
+            snap_after.by_method_and_kind.get(&("direct_play", "vod")),
+            None
+        );
+        assert_eq!(
+            snap_after.by_method_and_kind.get(&("transcode", "live")),
+            Some(&1)
+        );
+
+        let guard = reg.inner.lock().unwrap();
+        assert_eq!(guard.admin_to_handle.len(), 1);
+        assert_eq!(guard.handle_to_admin.len(), 1);
     }
 }

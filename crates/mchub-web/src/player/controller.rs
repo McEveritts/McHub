@@ -13,8 +13,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use leptos::prelude::*;
 use mchub_models::{
-    MediaSegmentKind, PlaybackServerStats, PlaybackSession, PlayerItemResponse, PlayerMediaSegment,
-    PlayerQueueEntry,
+    PlaybackServerStats, PlaybackSession, PlayerItemResponse, PlayerMediaSegment, PlayerQueueEntry,
+};
+pub use mchub_models::{
+    SegmentAction, SegmentActions, SubtitleAppearance, SubtitleBackground, SubtitleColor,
+    SubtitleEdge, SubtitleFont, SubtitlePosition, SubtitleSize, SyncedPlayerPrefs,
 };
 use serde::{Deserialize, Serialize};
 use web_sys::{HtmlCanvasElement, HtmlElement, HtmlVideoElement};
@@ -167,122 +170,13 @@ pub struct PlaybackStats {
     pub server: Option<PlaybackServerStats>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SegmentAction {
-    /// Show a "Skip" button while the segment plays.
-    #[default]
-    Ask,
-    /// Seek past the segment automatically (once per segment).
-    Skip,
-    /// Do nothing.
-    Ignore,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct SegmentActions {
-    pub intro: SegmentAction,
-    pub outro: SegmentAction,
-    pub recap: SegmentAction,
-    pub preview: SegmentAction,
-    pub commercial: SegmentAction,
-}
-
-impl Default for SegmentActions {
-    fn default() -> Self {
-        Self {
-            intro: SegmentAction::Ask,
-            outro: SegmentAction::Ask,
-            recap: SegmentAction::Ask,
-            preview: SegmentAction::Ask,
-            commercial: SegmentAction::Ask,
-        }
-    }
-}
-
-impl SegmentActions {
-    pub fn for_kind(&self, kind: MediaSegmentKind) -> SegmentAction {
-        match kind {
-            MediaSegmentKind::Intro => self.intro,
-            MediaSegmentKind::Outro => self.outro,
-            MediaSegmentKind::Recap => self.recap,
-            MediaSegmentKind::Preview => self.preview,
-            MediaSegmentKind::Commercial => self.commercial,
-            MediaSegmentKind::Unknown => SegmentAction::Ignore,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SubtitleSize {
-    Small,
-    #[default]
-    Normal,
-    Large,
-    ExtraLarge,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SubtitleColor {
-    #[default]
-    White,
-    Yellow,
-    Cyan,
-    Green,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SubtitleBackground {
-    None,
-    #[default]
-    Translucent,
-    Opaque,
-}
-
-/// Text edge treatment. AetherFlow forbids `text-shadow`, so outlines use
-/// `-webkit-text-stroke` + `paint-order`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SubtitleEdge {
-    #[default]
-    None,
-    Outline,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SubtitlePosition {
-    #[default]
-    Bottom,
-    Raised,
-    Top,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SubtitleFont {
-    #[default]
-    Sans,
-    Serif,
-    Mono,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct SubtitleAppearance {
-    pub size: SubtitleSize,
-    pub color: SubtitleColor,
-    pub background: SubtitleBackground,
-    pub edge: SubtitleEdge,
-    pub position: SubtitlePosition,
-    pub font: SubtitleFont,
-}
-
-/// Device-local preferences persisted in `localStorage["mchub_player_prefs_v1"]`.
+/// Device-local + cached portable player preferences persisted in
+/// `localStorage["mchub_player_prefs_v1"]`.
+///
+/// Portable fields (`skip_back_secs`, `skip_forward_secs`, `segment_actions`,
+/// `subtitle_appearance`, `autoplay_next`) also sync across devices via
+/// `UserWorkspaceState::player_prefs`. Device-local / hardware-scoped fields
+/// (`volume`, `muted`, `quality`, `aspect`) stay strictly on this browser.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PlayerLocalPrefs {
@@ -304,8 +198,8 @@ impl Default for PlayerLocalPrefs {
         Self {
             volume: 1.0,
             muted: false,
-            skip_back_secs: 10,
-            skip_forward_secs: 30,
+            skip_back_secs: mchub_models::DEFAULT_PLAYER_SKIP_BACK_SECS,
+            skip_forward_secs: mchub_models::DEFAULT_PLAYER_SKIP_FORWARD_SECS,
             quality: QualityPreference::Auto,
             segment_actions: SegmentActions::default(),
             subtitle_appearance: SubtitleAppearance::default(),
@@ -414,9 +308,20 @@ impl Default for PlayerController {
 
 impl PlayerController {
     pub fn new() -> Self {
-        let prefs = super::prefs::load_prefs();
+        let mut prefs = super::prefs::load_prefs();
         let instance_id = NEXT_CONTROLLER_ID.fetch_add(1, Ordering::Relaxed);
         let app_ctx = use_context::<crate::AppContext>();
+        if let Some(synced) = app_ctx.and_then(|ctx| {
+            if ctx.has_pending_player_prefs() || super::prefs::has_pending_remote_sync() {
+                None
+            } else {
+                ctx.workspace_state
+                    .try_with_untracked(|ws| ws.player_prefs)
+                    .flatten()
+            }
+        }) {
+            prefs = super::prefs::merge_synced_prefs(&prefs, &synced);
+        }
         Self {
             requested_item_id: RwSignal::new(None),
             status: RwSignal::new(PlayerStatus::Idle),
@@ -489,6 +394,11 @@ impl PlayerController {
         if let Some(ctx) = self.app_ctx.or_else(use_context::<crate::AppContext>) {
             ctx.replace_path(path);
         }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn app_ctx(&self) -> Option<crate::AppContext> {
+        self.app_ctx.or_else(use_context::<crate::AppContext>)
     }
 
     /// Derived: the chapter index containing the current position.
@@ -659,11 +569,17 @@ impl PlayerController {
         super::engine::set_stats_open(*self, open);
     }
 
-    /// Persist new device-local preferences and apply them (volume, subtitle appearance, ...).
+    /// Persist new player preferences locally and sync portable fields across devices.
     pub fn update_prefs(&self, update: impl FnOnce(&mut PlayerLocalPrefs)) {
         let mut next = self.prefs.try_get_untracked().unwrap_or_default();
         update(&mut next);
         super::engine::update_prefs(*self, next);
+    }
+
+    /// Merge remotely synced portable player preferences into this active player instance
+    /// without touching device-local settings (volume, mute, quality, aspect) or echoing back.
+    pub fn apply_synced_prefs(&self, synced: SyncedPlayerPrefs) {
+        super::engine::apply_synced_prefs(*self, synced);
     }
 
     /// Retry after a recoverable error (renegotiates at the last position).
@@ -676,4 +592,20 @@ impl PlayerController {
     pub fn close(&self) {
         super::engine::close(*self);
     }
+}
+
+/// Merge synced portable player preferences into `localStorage["mchub_player_prefs_v1"]`
+/// while strictly preserving device-local hardware settings (volume, mute, quality, aspect).
+pub(crate) fn apply_synced_player_prefs_to_local_storage(synced: &SyncedPlayerPrefs) {
+    super::prefs::apply_synced_prefs_to_storage(synced);
+}
+
+/// True while a debounced local portable-prefs update has not yet been dispatched to the server.
+pub(crate) fn has_pending_player_prefs_sync() -> bool {
+    super::prefs::has_pending_remote_sync()
+}
+
+/// Drop any queued debounced portable-prefs sync (called on sign-out or account switch).
+pub(crate) fn clear_pending_player_prefs_sync() {
+    super::prefs::clear_pending_remote_sync();
 }

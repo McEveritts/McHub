@@ -102,6 +102,70 @@ pub(crate) fn should_clear_stale_detail(status: u16, still_open: bool) -> bool {
     status == 404 && still_open
 }
 
+/// Native player action rendered in the issue details panel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum IssueDetailWatchAction {
+    /// Issue is not playable or lacks a strictly validated `media_item_id`.
+    None,
+    /// Viewer arrived from `/watch/{id}` via "Report a problem" for this exact item:
+    /// preserve the existing *Back to watching* history & timestamp return flow
+    /// instead of rendering a duplicate *Watch in McHub* button.
+    BackToWatching {
+        item_id: String,
+        position_secs: Option<u64>,
+        href: String,
+    },
+    /// Standard direct launch into `/watch/{id}` inside McHub.
+    WatchInMcHub { item_id: String, href: String },
+}
+
+pub(crate) fn resolve_issue_detail_watch_action(
+    issue_media_item_id: Option<&str>,
+    issue_media_kind: MediaKind,
+    return_watch_item_id: Option<&str>,
+    return_watch_pos: Option<u64>,
+) -> IssueDetailWatchAction {
+    let Some(watch_path) =
+        crate::components::playable_watch_path(issue_media_item_id, issue_media_kind)
+    else {
+        return IssueDetailWatchAction::None;
+    };
+    let Some(item_id) = issue_media_item_id else {
+        return IssueDetailWatchAction::None;
+    };
+    if return_watch_item_id == Some(item_id) {
+        return IssueDetailWatchAction::BackToWatching {
+            item_id: item_id.to_string(),
+            position_secs: return_watch_pos,
+            href: crate::watch_return_path(item_id, return_watch_pos),
+        };
+    }
+    IssueDetailWatchAction::WatchInMcHub {
+        item_id: item_id.to_string(),
+        href: watch_path,
+    }
+}
+
+pub(crate) fn issue_detail_watch_aria_label(
+    action: &IssueDetailWatchAction,
+    media_title: &str,
+) -> Option<String> {
+    let clean = media_title.trim();
+    match action {
+        IssueDetailWatchAction::None => None,
+        IssueDetailWatchAction::WatchInMcHub { .. } => Some(if clean.is_empty() {
+            "Watch in McHub".to_string()
+        } else {
+            format!("Watch {clean} in McHub")
+        }),
+        IssueDetailWatchAction::BackToWatching { .. } => Some(if clean.is_empty() {
+            "Back to watching".to_string()
+        } else {
+            format!("Back to watching {clean}")
+        }),
+    }
+}
+
 fn percent_decode(raw: &str) -> String {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -3982,6 +4046,9 @@ pub fn IssuesPage() -> impl IntoView {
                                         let comment_count = comments.len();
 
                                         let quick_triage_issue_id = issue.id.clone();
+                                        let detail_watch_media_id = issue.media_item_id.clone();
+                                        let detail_watch_media_kind = issue.media_kind;
+                                        let detail_watch_media_title = issue.media_title.clone();
                                         let detail_vote_aria = if issue.viewer_voted {
                                             format!(
                                                 "Remove your vote, {}",
@@ -4088,6 +4155,76 @@ pub fn IssuesPage() -> impl IntoView {
                                                         <Icon name=IconName::ThumbsUp class="af-icon--sm" />
                                                         <span>{detail_vote_text}</span>
                                                     </button>
+                                                    {move || {
+                                                        let ret_id = return_watch_item_id.get();
+                                                        let ret_pos = return_watch_pos.get();
+                                                        let action = resolve_issue_detail_watch_action(
+                                                            detail_watch_media_id.as_deref(),
+                                                            detail_watch_media_kind,
+                                                            ret_id.as_deref(),
+                                                            ret_pos,
+                                                        );
+                                                        let aria = issue_detail_watch_aria_label(
+                                                            &action,
+                                                            &detail_watch_media_title,
+                                                        );
+                                                        match action {
+                                                            IssueDetailWatchAction::None => ().into_any(),
+                                                            IssueDetailWatchAction::WatchInMcHub { item_id, href } => {
+                                                                let aria = aria.unwrap_or_else(|| "Watch in McHub".to_string());
+                                                                view! {
+                                                                    <a
+                                                                        id="issue-detail-watch"
+                                                                        href=href
+                                                                        class="af-v2-btn af-v2-btn--sm"
+                                                                        data-tone="accent"
+                                                                        aria-label=aria
+                                                                        title="Watch in McHub"
+                                                                        on:click=move |ev: web_sys::MouseEvent| {
+                                                                            if crate::components::is_plain_primary_click(&ev) {
+                                                                                ev.prevent_default();
+                                                                                ctx.open_watch(&item_id);
+                                                                            }
+                                                                        }
+                                                                    >
+                                                                        <Icon name=IconName::Play class="af-icon--sm" />
+                                                                        <span>"Watch in McHub"</span>
+                                                                    </a>
+                                                                }
+                                                                .into_any()
+                                                            }
+                                                            IssueDetailWatchAction::BackToWatching {
+                                                                item_id,
+                                                                position_secs,
+                                                                href,
+                                                            } => {
+                                                                let aria = aria.unwrap_or_else(|| "Back to watching".to_string());
+                                                                view! {
+                                                                    <a
+                                                                        id="issue-detail-watch"
+                                                                        href=href
+                                                                        class="af-v2-btn af-v2-btn--sm"
+                                                                        data-tone="accent"
+                                                                        aria-label=aria
+                                                                        title="Return to the player"
+                                                                        on:click=move |ev: web_sys::MouseEvent| {
+                                                                            if crate::components::is_plain_primary_click(&ev) {
+                                                                                ev.prevent_default();
+                                                                                if mchub_models::is_safe_media_id(&item_id) {
+                                                                                    ctx.toast.set(None);
+                                                                                    ctx.return_to_watch(&item_id, position_secs);
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                    >
+                                                                        <Icon name=IconName::ArrowLeft class="af-icon--sm" />
+                                                                        <span>"Back to watching"</span>
+                                                                    </a>
+                                                                }
+                                                                .into_any()
+                                                            }
+                                                        }
+                                                    }}
                                                 </div>
 
                                                 {(is_admin && !is_merged).then(|| {
@@ -4751,7 +4888,12 @@ pub fn IssuesPage() -> impl IntoView {
 
 #[cfg(test)]
 mod tests {
-    use super::{path_matches_issue_detail, should_clear_stale_detail, strip_issue_detail_query};
+    use super::{
+        issue_detail_watch_aria_label, path_matches_issue_detail,
+        resolve_issue_detail_watch_action, should_clear_stale_detail, strip_issue_detail_query,
+        IssueDetailWatchAction,
+    };
+    use mchub_models::MediaKind;
 
     #[test]
     fn should_clear_stale_detail_only_on_404_when_open() {
@@ -4821,6 +4963,171 @@ mod tests {
         assert_eq!(
             strip_issue_detail_query("/issues?platform=roku&%69ssue=abc"),
             "/issues?platform=roku"
+        );
+    }
+
+    #[test]
+    fn issue_detail_watch_action_opens_watch_for_safe_playable_media() {
+        for (kind, id) in [
+            (MediaKind::Movie, "b778646b861175bb94a71cdc9bb5561f"),
+            (MediaKind::Series, "d30b49957ead3acd7aafb38c6764cec9"),
+            (MediaKind::Episode, "e1faba91c481fd6a58784288432eaa34"),
+            (MediaKind::LiveTv, "d0b7f598db35a8b3d3202e62d7367412"),
+        ] {
+            assert_eq!(
+                resolve_issue_detail_watch_action(Some(id), kind, None, None),
+                IssueDetailWatchAction::WatchInMcHub {
+                    item_id: id.to_string(),
+                    href: format!("/watch/{id}"),
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn issue_detail_watch_action_rejects_general_missing_and_unsafe_media_ids() {
+        // Non-playable General kind never renders Watch in McHub or Back to watching.
+        assert_eq!(
+            resolve_issue_detail_watch_action(Some("demo-movie-1"), MediaKind::General, None, None),
+            IssueDetailWatchAction::None
+        );
+        assert_eq!(
+            resolve_issue_detail_watch_action(
+                Some("demo-movie-1"),
+                MediaKind::General,
+                Some("demo-movie-1"),
+                Some(90),
+            ),
+            IssueDetailWatchAction::None
+        );
+
+        // Missing media_item_id never renders a watch link.
+        assert_eq!(
+            resolve_issue_detail_watch_action(
+                None,
+                MediaKind::Movie,
+                Some("demo-movie-1"),
+                Some(90)
+            ),
+            IssueDetailWatchAction::None
+        );
+
+        // Unsafe ids are strictly rejected even if return_watch_item_id also carried them.
+        let too_long = "x".repeat(65);
+        for bad in [
+            "",
+            " ",
+            " abc ",
+            "../etc/passwd",
+            "a/b",
+            r"a\b",
+            "id?t=10",
+            "id#frag",
+            "id%2fbad",
+            "javascript:alert(1)",
+            too_long.as_str(),
+        ] {
+            assert_eq!(
+                resolve_issue_detail_watch_action(Some(bad), MediaKind::Movie, None, None),
+                IssueDetailWatchAction::None,
+                "unsafe media_item_id `{bad}` must not produce a watch link"
+            );
+            assert_eq!(
+                resolve_issue_detail_watch_action(Some(bad), MediaKind::Movie, Some(bad), Some(42),),
+                IssueDetailWatchAction::None,
+                "unsafe media_item_id `{bad}` must not produce BackToWatching"
+            );
+        }
+    }
+
+    #[test]
+    fn issue_detail_watch_action_preserves_back_to_watching_without_duplicate_watch_button() {
+        // Matching active return_watch_item_id uses BackToWatching with exact timestamp.
+        assert_eq!(
+            resolve_issue_detail_watch_action(
+                Some("ep-2"),
+                MediaKind::Series,
+                Some("ep-2"),
+                Some(754),
+            ),
+            IssueDetailWatchAction::BackToWatching {
+                item_id: "ep-2".to_string(),
+                position_secs: Some(754),
+                href: "/watch/ep-2?t=754".to_string(),
+            }
+        );
+
+        // Matching return_watch_item_id with unknown/zero position resumes via ?start=resume.
+        assert_eq!(
+            resolve_issue_detail_watch_action(Some("ep-2"), MediaKind::Series, Some("ep-2"), None),
+            IssueDetailWatchAction::BackToWatching {
+                item_id: "ep-2".to_string(),
+                position_secs: None,
+                href: "/watch/ep-2?start=resume".to_string(),
+            }
+        );
+        assert_eq!(
+            resolve_issue_detail_watch_action(
+                Some("ep-2"),
+                MediaKind::Series,
+                Some("ep-2"),
+                Some(0),
+            ),
+            IssueDetailWatchAction::BackToWatching {
+                item_id: "ep-2".to_string(),
+                position_secs: Some(0),
+                href: "/watch/ep-2?start=resume".to_string(),
+            }
+        );
+
+        // Viewing a DIFFERENT issue's details while return_watch_item_id is set for another
+        // title renders WatchInMcHub for the viewed issue (never hijacks to the unrelated item).
+        assert_eq!(
+            resolve_issue_detail_watch_action(
+                Some("mov-99"),
+                MediaKind::Movie,
+                Some("ep-2"),
+                Some(754),
+            ),
+            IssueDetailWatchAction::WatchInMcHub {
+                item_id: "mov-99".to_string(),
+                href: "/watch/mov-99".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn issue_detail_watch_aria_labels_include_title_with_clean_fallback() {
+        let watch = IssueDetailWatchAction::WatchInMcHub {
+            item_id: "mov-1".into(),
+            href: "/watch/mov-1".into(),
+        };
+        assert_eq!(
+            issue_detail_watch_aria_label(&watch, "  Dune: Part Two  "),
+            Some("Watch Dune: Part Two in McHub".to_string())
+        );
+        assert_eq!(
+            issue_detail_watch_aria_label(&watch, "   "),
+            Some("Watch in McHub".to_string())
+        );
+
+        let back = IssueDetailWatchAction::BackToWatching {
+            item_id: "ep-2".into(),
+            position_secs: Some(30),
+            href: "/watch/ep-2?t=30".into(),
+        };
+        assert_eq!(
+            issue_detail_watch_aria_label(&back, "Harbor Lights"),
+            Some("Back to watching Harbor Lights".to_string())
+        );
+        assert_eq!(
+            issue_detail_watch_aria_label(&back, ""),
+            Some("Back to watching".to_string())
+        );
+
+        assert_eq!(
+            issue_detail_watch_aria_label(&IssueDetailWatchAction::None, "Dune"),
+            None
         );
     }
 }

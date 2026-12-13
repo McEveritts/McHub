@@ -819,6 +819,47 @@ impl KeyedAsyncLocks {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct S3BackupLastUpload {
+    pub outcome: Option<mchub_models::S3BackupUploadOutcome>,
+    pub uploaded_at: Option<String>,
+    pub filename: Option<String>,
+    pub error: Option<String>,
+}
+
+/// Thread-safe in-memory tracker for the most recent off-site S3 SQLite backup upload outcome.
+/// Holds only safe operational metadata (never credentials, keys, or signed URLs).
+#[derive(Clone, Default)]
+pub struct S3BackupStatusTracker {
+    inner: Arc<Mutex<S3BackupLastUpload>>,
+}
+
+impl S3BackupStatusTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn record_uploaded(&self, filename: String, uploaded_at: String) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.outcome = Some(mchub_models::S3BackupUploadOutcome::Uploaded);
+        guard.uploaded_at = Some(uploaded_at);
+        guard.filename = Some(filename);
+        guard.error = None;
+    }
+
+    pub fn record_failed(&self, filename: String, uploaded_at: String, error: String) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.outcome = Some(mchub_models::S3BackupUploadOutcome::Failed);
+        guard.uploaded_at = Some(uploaded_at);
+        guard.filename = Some(filename);
+        guard.error = Some(error);
+    }
+
+    pub fn snapshot(&self) -> S3BackupLastUpload {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
 pub struct AppState {
     pub config: Config,
     pub db: Db,
@@ -861,6 +902,7 @@ pub struct AppState {
     pub outbox_notify: Arc<tokio::sync::Notify>,
     pub seerr_cookie_locks: KeyedAsyncLocks,
     pub backup_lock: Arc<std::sync::Mutex<()>>,
+    pub s3_backup_status: S3BackupStatusTracker,
     pub updater: Arc<crate::updater::UpdaterService>,
     pub update_check_limiter: LoginRateLimiter,
     pub update_action_limiter: LoginRateLimiter,
@@ -1053,6 +1095,7 @@ impl AppState {
             outbox_notify: Arc::new(tokio::sync::Notify::new()),
             seerr_cookie_locks: KeyedAsyncLocks::new(),
             backup_lock: Arc::new(std::sync::Mutex::new(())),
+            s3_backup_status: S3BackupStatusTracker::new(),
             updater,
             update_check_limiter: LoginRateLimiter::new(6, Duration::from_secs(60)),
             update_action_limiter: LoginRateLimiter::new(5, Duration::from_secs(300)),

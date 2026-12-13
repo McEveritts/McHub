@@ -10,9 +10,10 @@ use axum::{
 };
 use base64::Engine as _;
 use mchub_models::{
-    NotificationKind, NotificationPrefsResponse, NotificationReadResponse, NotificationsResponse,
-    RequestMediaKind, UpdateNotificationPrefsRequest, WebPushConfigResponse, WebPushStatusResponse,
-    WebPushSubscriptionRequest, WebPushUnsubscribeRequest, WsServerEvent,
+    ApiErrorResponse, NotificationKind, NotificationPrefsResponse, NotificationReadResponse,
+    NotificationsResponse, RequestMediaKind, UpdateNotificationPrefsRequest, WebPushConfigResponse,
+    WebPushStatusResponse, WebPushSubscriptionRequest, WebPushTestResponse,
+    WebPushUnsubscribeRequest, WsServerEvent,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -197,6 +198,7 @@ pub fn api_router() -> Router<Arc<AppState>> {
         .route("/push/config", get(get_web_push_config))
         .route("/push/subscribe", post(subscribe_web_push))
         .route("/push/unsubscribe", post(unsubscribe_web_push))
+        .route("/push/test", post(test_web_push))
         .route("/read-all", post(mark_all_read))
         .route("/{id}/read", post(mark_one_read))
 }
@@ -361,6 +363,150 @@ async fn unsubscribe_web_push(
         }),
     )
         .into_response();
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(resp)
+}
+
+fn too_many_test_push_response(retry_secs: u64) -> Response {
+    let wait = retry_secs.max(1);
+    let mut resp = (
+        StatusCode::TOO_MANY_REQUESTS,
+        Json(ApiErrorResponse {
+            error: format!("Too many test notifications. Wait {wait}s and try again."),
+            code: "too_many_requests".to_string(),
+        }),
+    )
+        .into_response();
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if let Ok(val) = HeaderValue::from_str(&wait.to_string()) {
+        resp.headers_mut().insert(header::RETRY_AFTER, val);
+    }
+    resp
+}
+
+fn plural_word(count: usize, singular: &str, plural: &str) -> String {
+    if count == 1 {
+        format!("1 {singular}")
+    } else {
+        format!("{count} {plural}")
+    }
+}
+
+fn build_test_push_response(
+    summary: webpush::WebPushDeliverySummary,
+    remaining_subscriptions: usize,
+) -> WebPushTestResponse {
+    let ok = summary.sent > 0;
+    let message = if summary.attempted == 0 {
+        "No active push subscriptions found for this account. Enable browser push alerts on a device first."
+            .to_string()
+    } else if summary.sent > 0 {
+        let sent_label = plural_word(summary.sent, "device", "devices");
+        let mut notes = Vec::new();
+        if summary.gone > 0 {
+            notes.push(format!(
+                "removed {}",
+                plural_word(
+                    summary.gone,
+                    "expired subscription",
+                    "expired subscriptions"
+                )
+            ));
+        }
+        if summary.failed > 0 {
+            notes.push(format!("{} failed", summary.failed));
+        }
+        if summary.skipped > 0 {
+            notes.push(format!("{} skipped", summary.skipped));
+        }
+        if notes.is_empty() {
+            format!("Sent test notification to {sent_label}.")
+        } else {
+            format!(
+                "Sent test notification to {sent_label} ({}).",
+                notes.join(", ")
+            )
+        }
+    } else if summary.gone > 0 && summary.failed == 0 && summary.skipped == 0 {
+        format!(
+            "Removed {} expired {}. Re-enable browser push alerts on this device to receive notifications.",
+            summary.gone,
+            if summary.gone == 1 {
+                "push subscription"
+            } else {
+                "push subscriptions"
+            }
+        )
+    } else if summary.failed > 0 {
+        let failed_label = plural_word(summary.failed, "subscription", "subscriptions");
+        if summary.gone > 0 {
+            format!(
+                "Could not deliver the test notification ({failed_label} failed, removed {} expired). Try again in a moment.",
+                summary.gone
+            )
+        } else {
+            format!(
+                "Could not deliver the test notification to {failed_label}. Try again in a moment."
+            )
+        }
+    } else {
+        "Test notification could not be sent to the registered subscriptions. Re-enable browser push alerts on this device and try again."
+            .to_string()
+    };
+
+    WebPushTestResponse {
+        ok,
+        attempted: summary.attempted,
+        sent: summary.sent,
+        failed: summary.failed,
+        removed_stale: summary.gone,
+        skipped: summary.skipped,
+        remaining_subscriptions,
+        message: Some(message),
+    }
+}
+
+async fn test_web_push(
+    State(state): State<Arc<AppState>>,
+    mut auth: AuthUser,
+    headers: HeaderMap,
+    remote: auth::OptionalConnectInfo,
+) -> ApiResult<Response> {
+    auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
+    crate::jellyfin::revalidate_session(&state, &mut auth, false).await?;
+
+    let Some(service) = state.web_push.as_ref().map(Arc::clone) else {
+        if let Err(retry_secs) = state
+            .push_sub_limiter
+            .check_and_record(&auth.session.user.id)
+        {
+            return Ok(too_many_test_push_response(retry_secs));
+        }
+        let mut resp = (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ApiErrorResponse {
+                error: "Web Push notifications are not enabled.".to_string(),
+                code: "service_unavailable".to_string(),
+            }),
+        )
+            .into_response();
+        resp.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return Ok(resp);
+    };
+
+    if let Err(retry_secs) = service.check_test_push_rate_limit(&auth.session.user.id) {
+        return Ok(too_many_test_push_response(retry_secs));
+    }
+
+    let (summary, remaining_subscriptions) = service
+        .send_test_push(&state, &auth.session.user.id)
+        .await?;
+    let payload = build_test_push_response(summary, remaining_subscriptions);
+
+    let mut resp = (StatusCode::OK, Json(payload)).into_response();
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     Ok(resp)
@@ -733,4 +879,135 @@ fn truncate_str(raw: &str, max_chars: usize) -> String {
     }
     let head: String = raw.chars().take(max_chars.saturating_sub(1)).collect();
     format!("{}…", head.trim_end())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::webpush::WebPushDeliverySummary;
+
+    #[test]
+    fn build_test_push_response_covers_empty_success_partial_and_failure_states() {
+        let empty = build_test_push_response(WebPushDeliverySummary::default(), 0);
+        assert!(!empty.ok);
+        assert_eq!(empty.attempted, 0);
+        assert_eq!(empty.sent, 0);
+        assert_eq!(empty.remaining_subscriptions, 0);
+        assert!(empty
+            .message
+            .as_deref()
+            .unwrap_or("")
+            .contains("No active push subscriptions"));
+
+        let ok_one = build_test_push_response(
+            WebPushDeliverySummary {
+                attempted: 1,
+                sent: 1,
+                gone: 0,
+                failed: 0,
+                skipped: 0,
+            },
+            1,
+        );
+        assert!(ok_one.ok);
+        assert_eq!(
+            ok_one.message.as_deref(),
+            Some("Sent test notification to 1 device.")
+        );
+
+        let partial = build_test_push_response(
+            WebPushDeliverySummary {
+                attempted: 3,
+                sent: 1,
+                gone: 1,
+                failed: 1,
+                skipped: 0,
+            },
+            2,
+        );
+        assert!(partial.ok);
+        assert_eq!(partial.removed_stale, 1);
+        assert_eq!(partial.failed, 1);
+        assert_eq!(partial.remaining_subscriptions, 2);
+        let partial_msg = partial.message.as_deref().unwrap_or("");
+        assert!(partial_msg.contains("1 device"));
+        assert!(partial_msg.contains("removed 1 expired subscription"));
+        assert!(partial_msg.contains("1 failed"));
+
+        let all_gone = build_test_push_response(
+            WebPushDeliverySummary {
+                attempted: 2,
+                sent: 0,
+                gone: 2,
+                failed: 0,
+                skipped: 0,
+            },
+            0,
+        );
+        assert!(!all_gone.ok);
+        assert_eq!(all_gone.removed_stale, 2);
+        assert!(all_gone
+            .message
+            .as_deref()
+            .unwrap_or("")
+            .contains("Removed 2 expired push subscriptions"));
+
+        let all_failed = build_test_push_response(
+            WebPushDeliverySummary {
+                attempted: 1,
+                sent: 0,
+                gone: 0,
+                failed: 1,
+                skipped: 0,
+            },
+            1,
+        );
+        assert!(!all_failed.ok);
+        assert!(all_failed
+            .message
+            .as_deref()
+            .unwrap_or("")
+            .contains("Could not deliver"));
+
+        let all_skipped = build_test_push_response(
+            WebPushDeliverySummary {
+                attempted: 1,
+                sent: 0,
+                gone: 0,
+                failed: 0,
+                skipped: 1,
+            },
+            1,
+        );
+        assert!(!all_skipped.ok);
+        assert_eq!(all_skipped.skipped, 1);
+
+        // Serde backward-compatible deserialization of minimal WebPushTestResponse.
+        let minimal: WebPushTestResponse =
+            serde_json::from_str(r#"{"ok":true,"attempted":1,"sent":1,"failed":0}"#)
+                .expect("deserialize minimal response");
+        assert!(minimal.ok);
+        assert_eq!(minimal.removed_stale, 0);
+        assert_eq!(minimal.skipped, 0);
+        assert_eq!(minimal.remaining_subscriptions, 0);
+        assert_eq!(minimal.message, None);
+    }
+
+    #[test]
+    fn too_many_test_push_response_sets_429_retry_after_and_no_store() {
+        let resp = too_many_test_push_response(42);
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            resp.headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("42")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+    }
 }

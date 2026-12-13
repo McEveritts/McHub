@@ -181,6 +181,7 @@ fn body_from_upstream(
     max_bytes: Option<usize>,
     permit: MediaConcurrencyPermit,
     mut cancel_rx: Option<watch::Receiver<bool>>,
+    metrics: Option<(Arc<crate::metrics::Metrics>, &'static str)>,
 ) -> Body {
     let consumer_cancel = cancel_rx.clone();
     let aborted = Arc::new(AtomicBool::new(false));
@@ -221,6 +222,9 @@ fn body_from_upstream(
                         seen = seen.saturating_add(bytes.len());
                         if seen > cap {
                             pump_aborted.store(true, Ordering::Release);
+                            if let Some((ref m, stage)) = metrics {
+                                m.record_player_error(stage, "size_limit");
+                            }
                             let _ = tx.try_send(Err(std::io::Error::new(
                                 std::io::ErrorKind::InvalidData,
                                 "Upstream response exceeded size limit",
@@ -233,6 +237,9 @@ fn body_from_upstream(
                 Err(err) => {
                     tracing::debug!(error = %err.without_url(), "Upstream media stream interrupted");
                     pump_aborted.store(true, Ordering::Release);
+                    if let Some((ref m, stage)) = metrics {
+                        m.record_player_error(stage, "upstream_interrupted");
+                    }
                     let _ = tx.try_send(Err(std::io::Error::other("Upstream media stream failed")));
                     break;
                 }
@@ -256,6 +263,9 @@ fn body_from_upstream(
                 Err(mpsc::error::SendTimeoutError::Timeout(_)) => {
                     tracing::debug!("Closing upstream media stream after downstream idle timeout");
                     pump_aborted.store(true, Ordering::Release);
+                    if let Some((ref m, stage)) = metrics {
+                        m.record_player_error(stage, "downstream_timeout");
+                    }
                     break;
                 }
             }
@@ -436,7 +446,13 @@ pub async fn proxy_direct(
         drop(permit);
         Body::empty()
     } else {
-        body_from_upstream(resp, None, permit, Some(cancel_rx))
+        body_from_upstream(
+            resp,
+            None,
+            permit,
+            Some(cancel_rx),
+            Some((Arc::clone(&state.metrics), "direct_stream")),
+        )
     };
     builder
         .body(body)
@@ -574,7 +590,13 @@ pub async fn proxy_hls(
         Some(forced_mime),
         "private, no-store",
     )
-    .body(body_from_upstream(resp, None, permit, Some(cancel_rx)))
+    .body(body_from_upstream(
+        resp,
+        None,
+        permit,
+        Some(cancel_rx),
+        Some((Arc::clone(&state.metrics), "hls_stream")),
+    ))
     .map_err(|e| ApiError::Internal(format!("Failed to build HLS segment response: {e}")))
 }
 
@@ -656,7 +678,13 @@ pub async fn proxy_subtitle(
         drop(permit);
         Body::empty()
     } else {
-        body_from_upstream(resp, Some(MAX_SUBTITLE_BYTES), permit, Some(cancel_rx))
+        body_from_upstream(
+            resp,
+            Some(MAX_SUBTITLE_BYTES),
+            permit,
+            Some(cancel_rx),
+            Some((Arc::clone(&state.metrics), "subtitles")),
+        )
     };
     let ct = if status == StatusCode::NOT_MODIFIED || status == StatusCode::RANGE_NOT_SATISFIABLE {
         None
@@ -743,6 +771,7 @@ pub async fn proxy_attachment(
         Some(MAX_ATTACHMENT_BYTES),
         permit,
         Some(cancel_rx),
+        Some((Arc::clone(&state.metrics), "attachments")),
     ))
     .map_err(|e| ApiError::Internal(format!("Failed to build attachment response: {e}")))
 }
@@ -798,7 +827,7 @@ pub async fn proxy_trickplay(
 
     let ct = (status == StatusCode::OK).then_some("image/jpeg");
     let body = if status == StatusCode::OK {
-        body_from_upstream(resp, Some(MAX_TRICKPLAY_IMAGE_BYTES), permit, None)
+        body_from_upstream(resp, Some(MAX_TRICKPLAY_IMAGE_BYTES), permit, None, None)
     } else {
         drop(permit);
         Body::empty()
@@ -861,7 +890,7 @@ pub async fn proxy_chapter_image(
     };
 
     let body = if status == StatusCode::OK {
-        body_from_upstream(resp, Some(MAX_TRICKPLAY_IMAGE_BYTES), permit, None)
+        body_from_upstream(resp, Some(MAX_TRICKPLAY_IMAGE_BYTES), permit, None, None)
     } else {
         drop(permit);
         Body::empty()

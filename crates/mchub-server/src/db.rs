@@ -11,12 +11,13 @@ use mchub_models::{
     MarkChannelReadResponse, MediaKind, MediaRef, MergeIssueResponse, MessageReactionsResponse,
     MessageReportResponse, NotificationItem, NotificationKind, NotificationPrefs, Platform,
     PlatformInsightRow, PlayMethodKind, PlaybackSnapshot, PurgedMessageRef, ReactionSummary,
-    ReportReason, ReportResolveAction, ReportStatus, SyncedDraft, UpdateNotificationPrefsRequest,
-    UpdateWorkspaceStateRequest, UpsertDraftRequest, UsageInsightsResponse, UserBan, UserMute,
-    UserSummary, UserWorkspaceState, VoteResponse, DEFAULT_CHANNELS, DEFAULT_CHAT_PAGE_LIMIT,
-    DEFAULT_ISSUE_PAGE_LIMIT, MAX_ACTIVE_CHANNELS, MAX_ACTIVITY_SUMMARY_CHARS,
-    MAX_CHANNEL_SLUG_CHARS, MAX_CHAT_PAGE_LIMIT, MAX_DEVICE_LABEL_CHARS, MAX_DRAFT_JSON_CHARS,
-    MAX_ISSUE_PAGE_LIMIT, MAX_SEARCH_QUERY_CHARS, MAX_SYNC_PATH_CHARS, REACTION_CHOICES,
+    ReportReason, ReportResolveAction, ReportStatus, SyncedDraft, SyncedPlayerPrefs,
+    UpdateNotificationPrefsRequest, UpdateWorkspaceStateRequest, UpsertDraftRequest,
+    UsageInsightsResponse, UserBan, UserMute, UserSummary, UserWorkspaceState, VoteResponse,
+    DEFAULT_CHANNELS, DEFAULT_CHAT_PAGE_LIMIT, DEFAULT_ISSUE_PAGE_LIMIT, MAX_ACTIVE_CHANNELS,
+    MAX_ACTIVITY_SUMMARY_CHARS, MAX_CHANNEL_SLUG_CHARS, MAX_CHAT_PAGE_LIMIT,
+    MAX_DEVICE_LABEL_CHARS, MAX_DRAFT_JSON_CHARS, MAX_ISSUE_PAGE_LIMIT, MAX_SEARCH_QUERY_CHARS,
+    MAX_SYNCED_PLAYER_PREFS_BYTES, MAX_SYNC_PATH_CHARS, REACTION_CHOICES,
 };
 use r2d2::{CustomizeConnection, Pool, PooledConnection};
 use r2d2_sqlite::SqliteConnectionManager;
@@ -180,7 +181,7 @@ pub struct DeletedUserData {
     pub former_member: UserSummary,
 }
 
-pub const LATEST_SCHEMA_VERSION: i64 = 13;
+pub const LATEST_SCHEMA_VERSION: i64 = 14;
 /// Minimum binary schema version permitted to read a database written by this version.
 /// Shipped `<= v0.1.7` (schema v9) binaries do not inspect `schema_meta` and refuse any
 /// `user_version > 9`. Schema v11 is additive: bundled SQLite 3.54.1 compiles FTS5, so
@@ -188,7 +189,9 @@ pub const LATEST_SCHEMA_VERSION: i64 = 13;
 /// executing the sync triggers transparently. Schema v12 is also additive: it adds the
 /// optional `web_push_subscriptions` table without altering existing tables. Schema v13 is
 /// likewise additive: it adds the optional `seerr_user_links` table without altering existing
-/// tables.
+/// tables. Schema v14 is also additive: it adds the nullable `player_prefs_json` column to
+/// `user_workspace_state` without altering existing columns, so v10-v13 readers/writers
+/// using explicit column lists continue operating transparently.
 pub const MIN_READER_SCHEMA_VERSION: i64 = 10;
 pub const MAX_WEB_PUSH_SUBSCRIPTIONS_PER_USER: usize = 10;
 pub const PRE_MIGRATION_RETAIN_COUNT: usize = 5;
@@ -699,6 +702,15 @@ impl Db {
                 apply_migration_seerr_user_links(&tx)?;
                 tx.execute_batch("PRAGMA user_version = 13;")
                     .context("Failed to set PRAGMA user_version = 13")?;
+            }
+            if current_version < 14 {
+                apply_migration_player_prefs(&tx)?;
+                // Pre-release feature builds shipped two different v13 migrations
+                // (`seerr_user_links` and `player_prefs_json`). Both are idempotent, so
+                // re-asserting v13 here heals a database that took the other one.
+                apply_migration_seerr_user_links(&tx)?;
+                tx.execute_batch("PRAGMA user_version = 14;")
+                    .context("Failed to set PRAGMA user_version = 14")?;
             }
 
             upsert_schema_meta(&tx)?;
@@ -6405,9 +6417,27 @@ impl Db {
         if let Some(follow) = patch.follow_live_devices {
             state.follow_live_devices = follow;
         }
+        if let Some(player_prefs) = patch.player_prefs {
+            state.player_prefs = Some(player_prefs.sanitized());
+        }
 
         // Prevent stale or deleted issue/thread IDs from being stored or resurrected.
         heal_workspace_state_conn(&tx, &mut state)?;
+
+        let player_prefs_json = match state.player_prefs {
+            Some(prefs) => {
+                let encoded = serde_json::to_string(&prefs.sanitized()).map_err(|e| {
+                    ApiError::Internal(format!("Failed to serialize synced player prefs: {e}"))
+                })?;
+                if encoded.len() > MAX_SYNCED_PLAYER_PREFS_BYTES {
+                    return Err(ApiError::BadRequest(
+                        "Synced player preferences payload exceeds allowed size.".to_string(),
+                    ));
+                }
+                Some(encoded)
+            }
+            None => None,
+        };
 
         let now = now_iso();
         state.revision += 1;
@@ -6421,10 +6451,10 @@ impl Db {
                 last_device_label, theme, text_size, home_search_query, home_search_kind,
                 discuss_channel, discuss_thread_id, issues_status_filter, issues_media_filter,
                 issues_platform_filter, issues_sort, issues_mine_only, issues_search_query,
-                issues_detail_id, follow_live_devices, updated_at
+                issues_detail_id, follow_live_devices, updated_at, player_prefs_json
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
-                ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21
+                ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22
              )
              ON CONFLICT(user_id) DO UPDATE SET
                 revision = excluded.revision,
@@ -6446,7 +6476,8 @@ impl Db {
                 issues_search_query = excluded.issues_search_query,
                 issues_detail_id = excluded.issues_detail_id,
                 follow_live_devices = excluded.follow_live_devices,
-                updated_at = excluded.updated_at",
+                updated_at = excluded.updated_at,
+                player_prefs_json = excluded.player_prefs_json",
             params![
                 user_id,
                 state.revision,
@@ -6469,9 +6500,12 @@ impl Db {
                 state.issues_detail_id,
                 bool_to_i64(state.follow_live_devices),
                 state.updated_at,
+                player_prefs_json,
             ],
         )?;
 
+        let update_device_activity =
+            patch.last_path.is_some() || patch.last_activity_summary.is_some();
         upsert_device_presence_conn(
             &tx,
             user_id,
@@ -6481,6 +6515,7 @@ impl Db {
             &state.last_path,
             &state.last_activity_summary,
             &now,
+            update_device_activity,
         )?;
 
         tx.commit()?;
@@ -6517,6 +6552,7 @@ impl Db {
             &path,
             &summary,
             &now,
+            true,
         )?;
         tx.commit()?;
         Ok(())
@@ -6740,12 +6776,36 @@ fn sanitize_sync_path(raw: &str) -> String {
 }
 
 fn sanitize_activity_summary(raw: &str) -> String {
-    let trimmed = raw.trim();
+    let mut cleaned = String::with_capacity(raw.len().min(MAX_ACTIVITY_SUMMARY_CHARS * 4));
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            if !prev_space {
+                cleaned.push(' ');
+                prev_space = true;
+            }
+        } else {
+            cleaned.push(ch);
+            prev_space = false;
+        }
+    }
+    let trimmed = cleaned.trim();
     if trimmed.is_empty() {
         "Home".to_string()
     } else {
         clamp_chars(trimmed, MAX_ACTIVITY_SUMMARY_CHARS)
     }
+}
+
+fn parse_stored_player_prefs(raw: Option<String>) -> Option<SyncedPlayerPrefs> {
+    let text = raw?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_SYNCED_PLAYER_PREFS_BYTES {
+        return None;
+    }
+    serde_json::from_str::<SyncedPlayerPrefs>(trimmed)
+        .ok()
+        .map(SyncedPlayerPrefs::sanitized)
 }
 
 /// Home stores the "All" filter as `""`; fold legacy `all`/`any` into it so the
@@ -7202,11 +7262,12 @@ fn load_workspace_state_conn(conn: &Connection, user_id: &str) -> ApiResult<User
                 theme, text_size, home_search_query, home_search_kind, discuss_channel,
                 discuss_thread_id, issues_status_filter, issues_media_filter, issues_platform_filter,
                 issues_sort, issues_mine_only, issues_search_query, issues_detail_id,
-                follow_live_devices, updated_at
+                follow_live_devices, updated_at, player_prefs_json
              FROM user_workspace_state
              WHERE user_id = ?1",
             params![user_id],
             |r| {
+                let player_prefs_raw: Option<String> = r.get(20)?;
                 Ok(UserWorkspaceState {
                     revision: r.get(0)?,
                     last_path: r.get(1)?,
@@ -7227,6 +7288,7 @@ fn load_workspace_state_conn(conn: &Connection, user_id: &str) -> ApiResult<User
                     issues_search_query: r.get(16)?,
                     issues_detail_id: r.get(17)?,
                     follow_live_devices: r.get::<_, i64>(18)? != 0,
+                    player_prefs: parse_stored_player_prefs(player_prefs_raw),
                     updated_at: r.get(19)?,
                 })
             },
@@ -7251,6 +7313,7 @@ fn upsert_device_presence_conn(
     active_path: &str,
     active_summary: &str,
     last_seen_at: &str,
+    update_activity: bool,
 ) -> ApiResult<()> {
     conn.execute(
         "INSERT INTO user_devices (
@@ -7262,8 +7325,14 @@ fn upsert_device_presence_conn(
                 WHEN excluded.form_factor = 'unknown' THEN user_devices.form_factor
                 ELSE excluded.form_factor
             END,
-            active_path = excluded.active_path,
-            active_summary = excluded.active_summary,
+            active_path = CASE
+                WHEN ?8 != 0 THEN excluded.active_path
+                ELSE user_devices.active_path
+            END,
+            active_summary = CASE
+                WHEN ?8 != 0 THEN excluded.active_summary
+                ELSE user_devices.active_summary
+            END,
             last_seen_at = excluded.last_seen_at",
         params![
             user_id,
@@ -7273,6 +7342,7 @@ fn upsert_device_presence_conn(
             active_path,
             active_summary,
             last_seen_at,
+            bool_to_i64(update_activity),
         ],
     )?;
 
@@ -8201,6 +8271,13 @@ fn apply_migration_seerr_user_links(conn: &Connection) -> anyhow::Result<()> {
                  ON seerr_user_links(LOWER(seerr_email));",
         )
         .context("Failed to create seerr_user_links table in migration v13")?;
+    }
+    Ok(())
+}
+
+fn apply_migration_player_prefs(conn: &Connection) -> anyhow::Result<()> {
+    if table_exists(conn, "user_workspace_state")? {
+        ensure_column(conn, "user_workspace_state", "player_prefs_json", "TEXT")?;
     }
     Ok(())
 }
@@ -9252,7 +9329,10 @@ mod tests {
     fn seerr_user_links_upsert_lookup_priority_and_delete() {
         let dir = tempfile::tempdir().expect("tempdir");
         let db = Db::open(&dir.path().join("seerr-links.sqlite")).expect("open db");
-        assert_eq!(db.schema_version().expect("schema version"), 13);
+        assert_eq!(
+            db.schema_version().expect("schema version"),
+            LATEST_SCHEMA_VERSION
+        );
 
         let alice = db
             .upsert_user("u-alice", "alice", "Alice", false, None)
@@ -9343,5 +9423,265 @@ mod tests {
             Some(("Batch User 69", false))
         );
         assert!(!found.contains_key("u-does-not-exist"));
+    }
+
+    #[test]
+    fn sanitize_activity_summary_strips_control_chars_and_bounds_length() {
+        assert_eq!(
+            sanitize_activity_summary("  Watching · Dune\r\nPart\tTwo\x00 "),
+            "Watching · Dune Part Two"
+        );
+        assert_eq!(sanitize_activity_summary("  \r\n\t\x07 "), "Home");
+        let long = format!("Watching · {}", "A".repeat(200));
+        let bounded = sanitize_activity_summary(&long);
+        assert_eq!(bounded.chars().count(), MAX_ACTIVITY_SUMMARY_CHARS);
+        assert!(bounded.starts_with("Watching · "));
+    }
+
+    #[test]
+    fn player_prefs_clamped_persisted_preserved_and_resilient_to_corrupt_rows() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let db = Db::open(&temp.path().join("mchub.db")).expect("open db");
+        let user = db
+            .upsert_user("u-prefs", "prefsuser", "Prefs User", false, None)
+            .expect("insert user");
+
+        // Fresh user has no synced player prefs yet (protects existing browser localStorage).
+        let initial = db.get_workspace_state(&user.id).expect("initial state");
+        assert_eq!(initial.player_prefs, None);
+
+        // Seed Device A watching a movie and Device B browsing discuss.
+        db.update_workspace_state(
+            &user.id,
+            &UpdateWorkspaceStateRequest {
+                device_id: "dev-tv".to_string(),
+                device_label: "Living Room TV".to_string(),
+                form_factor: DeviceFormFactor::Tv,
+                last_path: Some("/watch/movie-42".to_string()),
+                last_activity_summary: Some("Watching · Dune: Part Two".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("seed tv watch state");
+
+        db.update_workspace_state(
+            &user.id,
+            &UpdateWorkspaceStateRequest {
+                device_id: "dev-phone".to_string(),
+                device_label: "Phone".to_string(),
+                form_factor: DeviceFormFactor::Phone,
+                last_path: Some("/discuss?channel=movies".to_string()),
+                last_activity_summary: Some("Chat · Movies".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("seed phone discuss state");
+
+        // Device A updates only `player_prefs` with out-of-bounds values; values clamp and
+        // Device A's own presence row retains `/watch/movie-42` + `"Watching · Dune: Part Two"`.
+        let mut incoming = SyncedPlayerPrefs {
+            skip_back_secs: 0,
+            skip_forward_secs: 9999,
+            autoplay_next: Some(false),
+            ..SyncedPlayerPrefs::default()
+        };
+        incoming.segment_actions.intro = mchub_models::SegmentAction::Skip;
+        incoming.subtitle_appearance.size = mchub_models::SubtitleSize::Large;
+        incoming.subtitle_appearance.color = mchub_models::SubtitleColor::Yellow;
+
+        let saved = db
+            .update_workspace_state(
+                &user.id,
+                &UpdateWorkspaceStateRequest {
+                    device_id: "dev-tv".to_string(),
+                    device_label: "Living Room TV".to_string(),
+                    form_factor: DeviceFormFactor::Tv,
+                    player_prefs: Some(incoming),
+                    ..Default::default()
+                },
+            )
+            .expect("save player prefs");
+
+        let stored_prefs = saved.player_prefs.expect("player_prefs stored");
+        assert_eq!(
+            stored_prefs.skip_back_secs,
+            mchub_models::DEFAULT_PLAYER_SKIP_BACK_SECS
+        );
+        assert_eq!(
+            stored_prefs.skip_forward_secs,
+            mchub_models::MAX_PLAYER_SKIP_SECS
+        );
+        assert_eq!(
+            stored_prefs.segment_actions.intro,
+            mchub_models::SegmentAction::Skip
+        );
+        assert_eq!(
+            stored_prefs.subtitle_appearance.size,
+            mchub_models::SubtitleSize::Large
+        );
+        assert_eq!(
+            stored_prefs.subtitle_appearance.color,
+            mchub_models::SubtitleColor::Yellow
+        );
+        assert_eq!(stored_prefs.autoplay_next, Some(false));
+        assert_eq!(saved.last_path, "/discuss?channel=movies");
+
+        // Device A's `user_devices` entry must NOT be overwritten with Device B's path.
+        let devices = db.list_user_devices(&user.id).expect("list devices");
+        let tv_dev = devices
+            .iter()
+            .find(|d| d.device_id == "dev-tv")
+            .expect("tv device");
+        assert_eq!(tv_dev.active_path, "/watch/movie-42");
+        assert_eq!(tv_dev.active_summary, "Watching · Dune: Part Two");
+
+        // Unrelated patch preserves `player_prefs`.
+        let after_theme = db
+            .update_workspace_state(
+                &user.id,
+                &UpdateWorkspaceStateRequest {
+                    device_id: "dev-phone".to_string(),
+                    device_label: "Phone".to_string(),
+                    form_factor: DeviceFormFactor::Phone,
+                    theme: Some("light".to_string()),
+                    ..Default::default()
+                },
+            )
+            .expect("update theme");
+        assert_eq!(after_theme.theme, "light");
+        assert_eq!(after_theme.player_prefs, Some(stored_prefs));
+
+        // Corrupt JSON in `player_prefs_json` falls back safely to `None` on read.
+        db.conn()
+            .expect("conn")
+            .execute(
+                "UPDATE user_workspace_state SET player_prefs_json = '{corrupt' WHERE user_id = ?1",
+                params![user.id],
+            )
+            .expect("corrupt player_prefs_json");
+        let recovered = db.get_workspace_state(&user.id).expect("recover state");
+        assert_eq!(recovered.player_prefs, None);
+        assert_eq!(recovered.theme, "light");
+    }
+
+    #[test]
+    fn migration_v12_to_latest_adds_seerr_links_and_player_prefs_and_writes_backup() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let db_path = temp.path().join("mchub.sqlite");
+
+        // Create a fresh DB then downgrade `user_workspace_state` to exact v12 shape.
+        let initial = Db::open(&db_path).expect("init db");
+        let user = initial
+            .upsert_user("u-mig", "miguser", "Mig User", false, None)
+            .expect("insert user");
+        initial
+            .update_workspace_state(
+                &user.id,
+                &UpdateWorkspaceStateRequest {
+                    device_id: "dev-legacy".to_string(),
+                    device_label: "Legacy Browser".to_string(),
+                    form_factor: DeviceFormFactor::Desktop,
+                    last_path: Some("/discuss?channel=tv".to_string()),
+                    last_activity_summary: Some("Chat · TV".to_string()),
+                    theme: Some("light".to_string()),
+                    ..Default::default()
+                },
+            )
+            .expect("seed workspace");
+        drop(initial);
+
+        {
+            let raw = Connection::open(&db_path).expect("open raw sqlite");
+            raw.execute_batch(
+                "ALTER TABLE user_workspace_state DROP COLUMN player_prefs_json;
+                 DROP TABLE seerr_user_links;
+                 UPDATE schema_meta SET schema_version = 12, min_reader_version = 10 WHERE id = 1;
+                 PRAGMA user_version = 12;",
+            )
+            .expect("simulate v12 database");
+        }
+
+        let upgraded = Db::open(&db_path).expect("upgrade v12 -> latest");
+        assert_eq!(
+            upgraded.schema_version().expect("version"),
+            LATEST_SCHEMA_VERSION
+        );
+        assert_eq!(
+            upgraded.schema_min_reader_version().expect("min reader"),
+            MIN_READER_SCHEMA_VERSION
+        );
+
+        // Existing workspace row is preserved with `player_prefs: None`.
+        let ws = upgraded
+            .get_workspace_state(&user.id)
+            .expect("load migrated workspace");
+        assert_eq!(ws.last_path, "/discuss?channel=tv");
+        assert_eq!(ws.theme, "light");
+        assert_eq!(ws.player_prefs, None);
+
+        {
+            let conn = upgraded.conn().expect("conn");
+            assert!(table_exists(&conn, "seerr_user_links").expect("seerr_user_links"));
+        }
+
+        // Pre-migration backup v12 -> latest exists.
+        let backups_dir = temp.path().join("backups");
+        let expected_prefix = format!("pre-migration-v12-to-v{LATEST_SCHEMA_VERSION}-");
+        let found_backup = std::fs::read_dir(&backups_dir)
+            .expect("read backups dir")
+            .filter_map(|e| e.ok())
+            .any(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                name.starts_with(&expected_prefix) && name.ends_with(".sqlite")
+            });
+        assert!(found_backup, "expected {expected_prefix}*.sqlite backup");
+    }
+
+    #[test]
+    fn migration_v14_heals_prerelease_v13_databases_from_either_feature_branch() {
+        // Before integration, the Requests and player-prefs feature branches each shipped a
+        // different v13. Opening either shape must end at the latest schema with both objects.
+        for missing in ["seerr_user_links", "player_prefs_json"] {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let db_path = temp.path().join("mchub.sqlite");
+            drop(Db::open(&db_path).expect("init db"));
+            {
+                let raw = Connection::open(&db_path).expect("open raw sqlite");
+                let drop_sql = if missing == "seerr_user_links" {
+                    "DROP TABLE seerr_user_links;"
+                } else {
+                    "ALTER TABLE user_workspace_state DROP COLUMN player_prefs_json;"
+                };
+                raw.execute_batch(&format!(
+                    "{drop_sql}
+                     UPDATE schema_meta SET schema_version = 13, min_reader_version = 10 WHERE id = 1;
+                     PRAGMA user_version = 13;"
+                ))
+                .expect("simulate pre-release v13 database");
+            }
+
+            let upgraded = Db::open(&db_path).expect("upgrade pre-release v13");
+            assert_eq!(
+                upgraded.schema_version().expect("version"),
+                LATEST_SCHEMA_VERSION
+            );
+            let conn = upgraded.conn().expect("conn");
+            assert!(
+                table_exists(&conn, "seerr_user_links").expect("seerr_user_links"),
+                "seerr_user_links missing after healing ({missing})"
+            );
+            let has_prefs: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('user_workspace_state') \
+                     WHERE name = 'player_prefs_json')",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("pragma_table_info");
+            assert!(
+                has_prefs,
+                "player_prefs_json missing after healing ({missing})"
+            );
+        }
     }
 }

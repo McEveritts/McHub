@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::net::{IpAddr, SocketAddr};
@@ -11,6 +11,7 @@ use aes_gcm::{Aes128Gcm, Key, Nonce};
 use anyhow::{anyhow, bail, Context};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
+use futures::stream::{self, StreamExt as _};
 use p256::ecdsa::signature::Signer as _;
 use p256::ecdsa::{Signature, SigningKey};
 use p256::elliptic_curve::sec1::ToSec1Point as _;
@@ -20,18 +21,23 @@ use rand::TryRng as _;
 use reqwest::header;
 use reqwest::redirect::Policy;
 use reqwest::StatusCode;
-use tokio::sync::{mpsc, Mutex as AsyncMutex};
+use tokio::sync::{mpsc, Mutex as AsyncMutex, Semaphore};
 use url::{Host, Url};
 use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::config::Config;
 use crate::crypto::Crypto;
 use crate::db::Db;
-use crate::state::AppState;
+use crate::error::{ApiError, ApiResult};
+use crate::metrics::Metrics;
+use crate::state::{AppState, LoginRateLimiter};
 
-const MAX_CONCURRENT_DISPATCHES: usize = 8;
+pub const MAX_CONCURRENT_DISPATCHES: usize = 8;
 const MAX_CONCURRENT_PER_USER: usize = 2;
+const MAX_CONCURRENT_ANNOUNCEMENT_BROADCASTS: usize = 4;
 const PUSH_QUEUE_CAPACITY: usize = 1024;
+pub const TEST_PUSH_RATE_LIMIT_MAX: usize = 3;
+pub const TEST_PUSH_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 const MAX_PUSH_ENDPOINT_BYTES: usize = 2048;
 const MAX_PUSH_PLAINTEXT_BYTES: usize = 3800;
 const RECORD_SIZE: u32 = 4096;
@@ -44,10 +50,62 @@ const WEBPUSH_INFO_PREFIX: &[u8] = b"WebPush: info\0";
 const CEK_INFO: &[u8] = b"Content-Encoding: aes128gcm\0";
 const NONCE_INFO: &[u8] = b"Content-Encoding: nonce\0";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WebPushDeliveryOutcome {
+    Sent,
+    Gone,
+    Failed,
+    Skipped,
+}
+
+impl WebPushDeliveryOutcome {
+    pub const fn as_metric_label(self) -> &'static str {
+        match self {
+            Self::Sent => "sent",
+            Self::Gone => "gone",
+            Self::Failed => "failed",
+            Self::Skipped => "skipped",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WebPushDeliverySummary {
+    pub attempted: usize,
+    pub sent: usize,
+    pub gone: usize,
+    pub failed: usize,
+    pub skipped: usize,
+}
+
+impl WebPushDeliverySummary {
+    pub fn record(&mut self, outcome: WebPushDeliveryOutcome) {
+        self.attempted = self.attempted.saturating_add(1);
+        match outcome {
+            WebPushDeliveryOutcome::Sent => self.sent = self.sent.saturating_add(1),
+            WebPushDeliveryOutcome::Gone => self.gone = self.gone.saturating_add(1),
+            WebPushDeliveryOutcome::Failed => self.failed = self.failed.saturating_add(1),
+            WebPushDeliveryOutcome::Skipped => self.skipped = self.skipped.saturating_add(1),
+        }
+    }
+}
+
+fn record_delivery_outcome(metrics: Option<&Arc<Metrics>>, outcome: WebPushDeliveryOutcome) {
+    if let Some(metrics) = metrics {
+        metrics.record_webpush_delivery(outcome.as_metric_label());
+    }
+}
+
+enum ClientResolveError {
+    Blocked(String),
+    Transient(String),
+}
+
 struct PushSubJob {
     service: Arc<WebPushService>,
     db: Db,
     crypto: Crypto,
+    metrics: Arc<Metrics>,
     sub: crate::db::StoredWebPushSubscription,
     payload: Arc<[u8]>,
 }
@@ -77,6 +135,9 @@ pub struct WebPushService {
     allow_insecure_loopback: bool,
     tx: OnceLock<mpsc::Sender<PushSubJob>>,
     user_in_flight: Arc<StdMutex<HashMap<String, usize>>>,
+    outbound_semaphore: Arc<Semaphore>,
+    announcement_semaphore: Arc<Semaphore>,
+    test_push_limiter: LoginRateLimiter,
 }
 
 fn load_or_create_vapid_key(key_path: &Path) -> anyhow::Result<SigningKey> {
@@ -216,6 +277,14 @@ impl WebPushService {
             allow_insecure_loopback: config.web_push_allow_insecure_loopback,
             tx: OnceLock::new(),
             user_in_flight: Arc::new(StdMutex::new(HashMap::new())),
+            outbound_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_DISPATCHES)),
+            announcement_semaphore: Arc::new(Semaphore::new(
+                MAX_CONCURRENT_ANNOUNCEMENT_BROADCASTS,
+            )),
+            test_push_limiter: LoginRateLimiter::new(
+                TEST_PUSH_RATE_LIMIT_MAX,
+                TEST_PUSH_RATE_LIMIT_WINDOW,
+            ),
         })))
     }
 
@@ -225,6 +294,10 @@ impl WebPushService {
 
     pub fn allow_insecure_loopback(&self) -> bool {
         self.allow_insecure_loopback
+    }
+
+    pub fn check_test_push_rate_limit(&self, user_id: &str) -> Result<(), u64> {
+        self.test_push_limiter.check_and_record(user_id)
     }
 
     fn sender(&self, handle: &tokio::runtime::Handle) -> &mpsc::Sender<PushSubJob> {
@@ -259,6 +332,10 @@ impl WebPushService {
                                 if queue.len() < MAX_PENDING_PER_USER {
                                     queue.push_back(job);
                                 } else {
+                                    record_delivery_outcome(
+                                        Some(&job.metrics),
+                                        WebPushDeliveryOutcome::Skipped,
+                                    );
                                     tracing::debug!(
                                         subscription_id = %job.sub.id,
                                         "Per-user Web Push backlog cap reached; dropping delivery"
@@ -273,15 +350,26 @@ impl WebPushService {
                         let mut user_guard = Some(user_guard);
                         loop {
                             let uid = current_job.sub.user_id.clone();
-                            current_job
-                                .service
-                                .deliver_single(
-                                    current_job.db,
-                                    current_job.crypto,
-                                    current_job.sub,
-                                    &current_job.payload,
-                                )
-                                .await;
+                            {
+                                let permit = current_job.service.outbound_semaphore.acquire().await;
+                                if let Ok(_permit) = permit {
+                                    let _ = current_job
+                                        .service
+                                        .deliver_single(
+                                            current_job.db,
+                                            current_job.crypto,
+                                            Some(&current_job.metrics),
+                                            current_job.sub,
+                                            &current_job.payload,
+                                        )
+                                        .await;
+                                } else {
+                                    record_delivery_outcome(
+                                        Some(&current_job.metrics),
+                                        WebPushDeliveryOutcome::Skipped,
+                                    );
+                                }
+                            }
                             let next_for_user = {
                                 let mut pending =
                                     pending_clone.lock().unwrap_or_else(|e| e.into_inner());
@@ -322,191 +410,298 @@ impl WebPushService {
         })
     }
 
+    pub async fn deliver_subscriptions_bounded(
+        self: &Arc<Self>,
+        db: Db,
+        crypto: Crypto,
+        metrics: Option<Arc<Metrics>>,
+        subs: Vec<crate::db::StoredWebPushSubscription>,
+        payload: Arc<[u8]>,
+        max_concurrency: usize,
+    ) -> WebPushDeliverySummary {
+        let limit = max_concurrency.clamp(1, MAX_CONCURRENT_DISPATCHES);
+        let mut summary = WebPushDeliverySummary::default();
+        let mut outcomes = stream::iter(subs)
+            .map(|sub| {
+                let service = Arc::clone(self);
+                let db = db.clone();
+                let crypto = crypto.clone();
+                let metrics = metrics.clone();
+                let payload = Arc::clone(&payload);
+                async move {
+                    let Ok(_permit) = service.outbound_semaphore.acquire().await else {
+                        record_delivery_outcome(metrics.as_ref(), WebPushDeliveryOutcome::Skipped);
+                        return WebPushDeliveryOutcome::Skipped;
+                    };
+                    service
+                        .deliver_single(db, crypto, metrics.as_ref(), sub, &payload)
+                        .await
+                }
+            })
+            .buffer_unordered(limit);
+
+        while let Some(outcome) = outcomes.next().await {
+            summary.record(outcome);
+        }
+        summary
+    }
+
+    pub async fn send_test_push(
+        self: &Arc<Self>,
+        state: &AppState,
+        user_id: &str,
+    ) -> ApiResult<(WebPushDeliverySummary, usize)> {
+        let db = state.db.clone();
+        let uid = user_id.to_string();
+        let subs = tokio::task::spawn_blocking(move || db.list_web_push_subscriptions(&uid))
+            .await
+            .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
+
+        if subs.is_empty() {
+            return Ok((WebPushDeliverySummary::default(), 0));
+        }
+
+        let Some(payload) = build_push_payload_bytes(
+            "McHub test notification",
+            "Browser push alerts are working on this device.",
+            "/",
+            "mchub-push-test",
+        ) else {
+            record_delivery_outcome(Some(&state.metrics), WebPushDeliveryOutcome::Skipped);
+            return Err(ApiError::Internal(
+                "Failed to serialize test Web Push payload".to_string(),
+            ));
+        };
+
+        let summary = self
+            .deliver_subscriptions_bounded(
+                state.db.clone(),
+                state.crypto.clone(),
+                Some(Arc::clone(&state.metrics)),
+                subs,
+                payload,
+                MAX_CONCURRENT_PER_USER,
+            )
+            .await;
+
+        let db = state.db.clone();
+        let uid = user_id.to_string();
+        let remaining = tokio::task::spawn_blocking(move || db.count_web_push_subscriptions(&uid))
+            .await
+            .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
+
+        Ok((summary, remaining))
+    }
+
     async fn deliver_single(
+        &self,
+        db: Db,
+        crypto: Crypto,
+        metrics: Option<&Arc<Metrics>>,
+        sub: crate::db::StoredWebPushSubscription,
+        payload: &[u8],
+    ) -> WebPushDeliveryOutcome {
+        let outcome = self.deliver_single_inner(db, crypto, sub, payload).await;
+        record_delivery_outcome(metrics, outcome);
+        outcome
+    }
+
+    async fn deliver_single_inner(
         &self,
         db: Db,
         crypto: Crypto,
         sub: crate::db::StoredWebPushSubscription,
         payload: &[u8],
-    ) {
+    ) -> WebPushDeliveryOutcome {
         if payload.len() > MAX_PUSH_PLAINTEXT_BYTES {
-            return;
+            return WebPushDeliveryOutcome::Skipped;
         }
         let Ok(now_unix) = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
         else {
             tracing::warn!("System clock is before UNIX epoch; skipping Web Push dispatch");
-            return;
+            return WebPushDeliveryOutcome::Skipped;
         };
         let exp_unix = now_unix.saturating_add(VAPID_TTL_SECS);
-        for sub in [sub] {
-            let (endpoint, p256dh, auth) = match (
-                crypto.decrypt_str(&sub.endpoint_enc),
-                crypto.decrypt_str(&sub.p256dh_enc),
-                crypto.decrypt_str(&sub.auth_enc),
-            ) {
-                (Ok(endpoint), Ok(p256dh), Ok(auth)) => (
-                    Zeroizing::new(endpoint),
-                    Zeroizing::new(p256dh),
-                    Zeroizing::new(auth),
-                ),
-                _ => {
-                    tracing::warn!(
-                        subscription_id = %sub.id,
-                        "Failed to decrypt stored Web Push subscription; skipping"
-                    );
-                    continue;
-                }
-            };
 
-            let p256dh_bytes = match decode_p256dh(&p256dh) {
-                Ok(bytes) => bytes,
-                Err(reason) => {
-                    tracing::warn!(
-                        subscription_id = %sub.id,
-                        reason = %reason,
-                        "Stored Web Push p256dh key is invalid; skipping"
-                    );
-                    continue;
-                }
-            };
-            let auth_bytes = match decode_auth_secret(&auth) {
-                Ok(bytes) => Zeroizing::new(bytes),
-                Err(reason) => {
-                    tracing::warn!(
-                        subscription_id = %sub.id,
-                        reason = %reason,
-                        "Stored Web Push auth secret is invalid; skipping"
-                    );
-                    continue;
-                }
-            };
-            let endpoint_url = match validate_push_endpoint(&endpoint, self.allow_insecure_loopback)
-            {
-                Ok(url) => url,
-                Err(reason) => {
-                    tracing::warn!(
-                        subscription_id = %sub.id,
-                        reason = %reason,
-                        "Stored Web Push endpoint failed SSRF validation; skipping"
-                    );
-                    continue;
-                }
-            };
-            let audience = match endpoint_audience(&endpoint_url) {
-                Ok(aud) => aud,
-                Err(reason) => {
-                    tracing::warn!(
-                        subscription_id = %sub.id,
-                        reason = %reason,
-                        "Failed to derive VAPID audience for stored subscription; skipping"
-                    );
-                    continue;
-                }
-            };
-            let encrypted_body = match encrypt_aes128gcm(&p256dh_bytes, &auth_bytes, payload) {
-                Ok(body) => body,
-                Err(reason) => {
-                    tracing::warn!(
-                        subscription_id = %sub.id,
-                        reason = %reason,
-                        "Failed to encrypt Web Push payload; skipping"
-                    );
-                    continue;
-                }
-            };
-            let authorization = match build_vapid_authorization(
-                &self.signing_key,
-                &self.public_key,
-                &audience,
-                &self.subject,
-                exp_unix,
-            ) {
-                Ok(header_val) => Zeroizing::new(header_val),
-                Err(reason) => {
-                    tracing::warn!(
-                        subscription_id = %sub.id,
-                        reason = %reason,
-                        "Failed to sign VAPID Authorization header; skipping"
-                    );
-                    continue;
-                }
-            };
+        let (endpoint, p256dh, auth) = match (
+            crypto.decrypt_str(&sub.endpoint_enc),
+            crypto.decrypt_str(&sub.p256dh_enc),
+            crypto.decrypt_str(&sub.auth_enc),
+        ) {
+            (Ok(endpoint), Ok(p256dh), Ok(auth)) => (
+                Zeroizing::new(endpoint),
+                Zeroizing::new(p256dh),
+                Zeroizing::new(auth),
+            ),
+            _ => {
+                tracing::warn!(
+                    subscription_id = %sub.id,
+                    "Failed to decrypt stored Web Push subscription; skipping"
+                );
+                return WebPushDeliveryOutcome::Skipped;
+            }
+        };
 
-            let client =
-                match resolve_and_build_client(&endpoint_url, self.allow_insecure_loopback).await {
-                    Ok(client) => client,
-                    Err(reason) => {
-                        tracing::debug!(
-                            subscription_id = %sub.id,
-                            reason = %reason,
-                            "Web Push endpoint blocked during DNS resolution; skipping"
-                        );
-                        continue;
-                    }
-                };
+        let p256dh_bytes = match decode_p256dh(&p256dh) {
+            Ok(bytes) => bytes,
+            Err(reason) => {
+                tracing::warn!(
+                    subscription_id = %sub.id,
+                    reason = %reason,
+                    "Stored Web Push p256dh key is invalid; skipping"
+                );
+                return WebPushDeliveryOutcome::Skipped;
+            }
+        };
+        let auth_bytes = match decode_auth_secret(&auth) {
+            Ok(bytes) => Zeroizing::new(bytes),
+            Err(reason) => {
+                tracing::warn!(
+                    subscription_id = %sub.id,
+                    reason = %reason,
+                    "Stored Web Push auth secret is invalid; skipping"
+                );
+                return WebPushDeliveryOutcome::Skipped;
+            }
+        };
+        let endpoint_url = match validate_push_endpoint(&endpoint, self.allow_insecure_loopback) {
+            Ok(url) => url,
+            Err(reason) => {
+                tracing::warn!(
+                    subscription_id = %sub.id,
+                    reason = %reason,
+                    "Stored Web Push endpoint failed SSRF validation; skipping"
+                );
+                return WebPushDeliveryOutcome::Skipped;
+            }
+        };
+        let audience = match endpoint_audience(&endpoint_url) {
+            Ok(aud) => aud,
+            Err(reason) => {
+                tracing::warn!(
+                    subscription_id = %sub.id,
+                    reason = %reason,
+                    "Failed to derive VAPID audience for stored subscription; skipping"
+                );
+                return WebPushDeliveryOutcome::Skipped;
+            }
+        };
+        let encrypted_body = match encrypt_aes128gcm(&p256dh_bytes, &auth_bytes, payload) {
+            Ok(body) => body,
+            Err(reason) => {
+                tracing::warn!(
+                    subscription_id = %sub.id,
+                    reason = %reason,
+                    "Failed to encrypt Web Push payload; skipping"
+                );
+                return WebPushDeliveryOutcome::Failed;
+            }
+        };
+        let authorization = match build_vapid_authorization(
+            &self.signing_key,
+            &self.public_key,
+            &audience,
+            &self.subject,
+            exp_unix,
+        ) {
+            Ok(header_val) => Zeroizing::new(header_val),
+            Err(reason) => {
+                tracing::warn!(
+                    subscription_id = %sub.id,
+                    reason = %reason,
+                    "Failed to sign VAPID Authorization header; skipping"
+                );
+                return WebPushDeliveryOutcome::Failed;
+            }
+        };
 
-            let response = client
-                .post(endpoint_url)
-                .header(header::CONTENT_ENCODING, "aes128gcm")
-                .header(header::CONTENT_TYPE, "application/octet-stream")
-                .header("TTL", "86400")
-                .header("Urgency", "normal")
-                .header(header::AUTHORIZATION, authorization.as_str())
-                .body(encrypted_body)
-                .send()
-                .await;
-
-            match response {
-                Ok(resp) => {
-                    let status = resp.status();
-                    if status == StatusCode::NOT_FOUND || status == StatusCode::GONE {
-                        let sub_id = sub.id.clone();
-                        match tokio::task::spawn_blocking({
-                            let db = db.clone();
-                            move || db.delete_web_push_subscription_by_id(&sub_id)
-                        })
-                        .await
-                        {
-                            Ok(Ok(())) => {
-                                tracing::debug!(
-                                    subscription_id = %sub.id,
-                                    status = status.as_u16(),
-                                    "Deleted expired Web Push subscription"
-                                );
-                            }
-                            Ok(Err(err)) => {
-                                tracing::warn!(
-                                    subscription_id = %sub.id,
-                                    error = %err,
-                                    "Failed to delete expired Web Push subscription"
-                                );
-                            }
-                            Err(err) => {
-                                tracing::warn!(
-                                    subscription_id = %sub.id,
-                                    error = %err,
-                                    "Web Push subscription deletion task failed"
-                                );
-                            }
-                        }
-                    } else if !status.is_success() {
-                        tracing::debug!(
-                            subscription_id = %sub.id,
-                            status = status.as_u16(),
-                            "Web Push service returned non-success status"
-                        );
-                    }
-                }
-                Err(err) => {
-                    let redacted = err.without_url();
+        let client =
+            match resolve_and_build_client(&endpoint_url, self.allow_insecure_loopback).await {
+                Ok(client) => client,
+                Err(ClientResolveError::Blocked(reason)) => {
                     tracing::debug!(
                         subscription_id = %sub.id,
-                        error = %redacted,
-                        "Web Push delivery request failed"
+                        reason = %reason,
+                        "Web Push endpoint blocked during DNS resolution; skipping"
                     );
+                    return WebPushDeliveryOutcome::Skipped;
                 }
+                Err(ClientResolveError::Transient(reason)) => {
+                    tracing::debug!(
+                        subscription_id = %sub.id,
+                        reason = %reason,
+                        "Web Push endpoint DNS or client setup failed"
+                    );
+                    return WebPushDeliveryOutcome::Failed;
+                }
+            };
+
+        let response = client
+            .post(endpoint_url)
+            .header(header::CONTENT_ENCODING, "aes128gcm")
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .header("TTL", "86400")
+            .header("Urgency", "normal")
+            .header(header::AUTHORIZATION, authorization.as_str())
+            .body(encrypted_body)
+            .send()
+            .await;
+
+        match response {
+            Ok(resp) => {
+                let status = resp.status();
+                if status == StatusCode::NOT_FOUND || status == StatusCode::GONE {
+                    let sub_id = sub.id.clone();
+                    match tokio::task::spawn_blocking({
+                        let db = db.clone();
+                        move || db.delete_web_push_subscription_by_id(&sub_id)
+                    })
+                    .await
+                    {
+                        Ok(Ok(())) => {
+                            tracing::debug!(
+                                subscription_id = %sub.id,
+                                status = status.as_u16(),
+                                "Deleted expired Web Push subscription"
+                            );
+                        }
+                        Ok(Err(err)) => {
+                            tracing::warn!(
+                                subscription_id = %sub.id,
+                                error = %err,
+                                "Failed to delete expired Web Push subscription"
+                            );
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                subscription_id = %sub.id,
+                                error = %err,
+                                "Web Push subscription deletion task failed"
+                            );
+                        }
+                    }
+                    WebPushDeliveryOutcome::Gone
+                } else if status.is_success() {
+                    WebPushDeliveryOutcome::Sent
+                } else {
+                    tracing::debug!(
+                        subscription_id = %sub.id,
+                        status = status.as_u16(),
+                        "Web Push service returned non-success status"
+                    );
+                    WebPushDeliveryOutcome::Failed
+                }
+            }
+            Err(err) => {
+                let redacted = err.without_url();
+                tracing::debug!(
+                    subscription_id = %sub.id,
+                    error = %redacted,
+                    "Web Push delivery request failed"
+                );
+                WebPushDeliveryOutcome::Failed
             }
         }
     }
@@ -679,10 +874,10 @@ pub fn validate_push_endpoint(raw: &str, allow_insecure_loopback: bool) -> Resul
 async fn resolve_and_build_client(
     url: &Url,
     allow_insecure_loopback: bool,
-) -> Result<reqwest::Client, String> {
-    let port = url
-        .port_or_known_default()
-        .ok_or_else(|| "Push endpoint URL has no known port".to_string())?;
+) -> Result<reqwest::Client, ClientResolveError> {
+    let port = url.port_or_known_default().ok_or_else(|| {
+        ClientResolveError::Blocked("Push endpoint URL has no known port".to_string())
+    })?;
     let scheme = url.scheme();
 
     let mut builder = reqwest::Client::builder()
@@ -695,38 +890,58 @@ async fn resolve_and_build_client(
     match url.host() {
         Some(Host::Ipv4(v4)) => {
             if !is_allowed_push_ip(IpAddr::V4(v4), scheme, allow_insecure_loopback) {
-                return Err("Push endpoint IP address is not permitted".to_string());
+                return Err(ClientResolveError::Blocked(
+                    "Push endpoint IP address is not permitted".to_string(),
+                ));
             }
         }
         Some(Host::Ipv6(v6)) => {
             if !is_allowed_push_ip(IpAddr::V6(v6), scheme, allow_insecure_loopback) {
-                return Err("Push endpoint IP address is not permitted".to_string());
+                return Err(ClientResolveError::Blocked(
+                    "Push endpoint IP address is not permitted".to_string(),
+                ));
             }
         }
         Some(Host::Domain(domain)) => {
             let addrs: Vec<SocketAddr> =
                 tokio::time::timeout(PUSH_DNS_TIMEOUT, tokio::net::lookup_host((domain, port)))
                     .await
-                    .map_err(|_| "Timed out resolving push endpoint host".to_string())?
-                    .map_err(|_| "Failed to resolve push endpoint host".to_string())?
+                    .map_err(|_| {
+                        ClientResolveError::Transient(
+                            "Timed out resolving push endpoint host".to_string(),
+                        )
+                    })?
+                    .map_err(|_| {
+                        ClientResolveError::Transient(
+                            "Failed to resolve push endpoint host".to_string(),
+                        )
+                    })?
                     .collect();
             if addrs.is_empty() {
-                return Err("Push endpoint host resolved to no addresses".to_string());
+                return Err(ClientResolveError::Transient(
+                    "Push endpoint host resolved to no addresses".to_string(),
+                ));
             }
             if !addrs
                 .iter()
                 .all(|addr| is_allowed_push_ip(addr.ip(), scheme, allow_insecure_loopback))
             {
-                return Err("Push endpoint host resolved to a disallowed IP address".to_string());
+                return Err(ClientResolveError::Blocked(
+                    "Push endpoint host resolved to a disallowed IP address".to_string(),
+                ));
             }
             builder = builder.resolve_to_addrs(domain, &addrs);
         }
-        None => return Err("Push endpoint URL is missing a host".to_string()),
+        None => {
+            return Err(ClientResolveError::Blocked(
+                "Push endpoint URL is missing a host".to_string(),
+            ))
+        }
     }
 
-    builder
-        .build()
-        .map_err(|_| "Failed to build Web Push HTTP client".to_string())
+    builder.build().map_err(|_| {
+        ClientResolveError::Transient("Failed to build Web Push HTTP client".to_string())
+    })
 }
 
 fn endpoint_audience(url: &Url) -> Result<String, String> {
@@ -925,6 +1140,144 @@ pub fn build_vapid_authorization(
     ))
 }
 
+pub fn sanitize_push_url(link_path: &str) -> &str {
+    let trimmed = link_path.trim();
+    if trimmed.starts_with('/')
+        && !trimmed.starts_with("//")
+        && !trimmed.starts_with("/\\")
+        && !trimmed.bytes().any(|b| b.is_ascii_control())
+    {
+        trimmed
+    } else {
+        "/"
+    }
+}
+
+pub fn build_push_payload_bytes(
+    title: &str,
+    body: &str,
+    link_path: &str,
+    tag: &str,
+) -> Option<Arc<[u8]>> {
+    let safe_url = sanitize_push_url(link_path);
+    let payload_vec = match serde_json::to_vec(&serde_json::json!({
+        "title": title,
+        "body": body,
+        "url": safe_url,
+        "tag": tag,
+    })) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            tracing::debug!("Failed to serialize Web Push payload; skipping push");
+            return None;
+        }
+    };
+    if payload_vec.len() > MAX_PUSH_PLAINTEXT_BYTES {
+        tracing::debug!(
+            payload_len = payload_vec.len(),
+            "Web Push payload exceeds maximum length; skipping delivery"
+        );
+        return None;
+    }
+    Some(Arc::from(payload_vec))
+}
+
+fn load_all_active_subscriptions(db: &Db) -> ApiResult<Vec<crate::db::StoredWebPushSubscription>> {
+    let users = db.list_users()?;
+    let mut seen_sub_ids = HashSet::new();
+    let mut all_subs = Vec::new();
+    for user in users {
+        match db.list_web_push_subscriptions(&user.id) {
+            Ok(user_subs) => {
+                for sub in user_subs {
+                    if seen_sub_ids.insert(sub.id.clone()) {
+                        all_subs.push(sub);
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "Failed to load Web Push subscriptions for household user; continuing"
+                );
+            }
+        }
+    }
+    Ok(all_subs)
+}
+
+pub fn dispatch_announcement(
+    state: &Arc<AppState>,
+    title: &str,
+    body: &str,
+    link_path: &str,
+    tag: &str,
+) {
+    let Some(service) = state.web_push.as_ref().map(Arc::clone) else {
+        return;
+    };
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let Some(payload) = build_push_payload_bytes(title, body, link_path, tag) else {
+        record_delivery_outcome(Some(&state.metrics), WebPushDeliveryOutcome::Skipped);
+        return;
+    };
+
+    let db = state.db.clone();
+    let crypto = state.crypto.clone();
+    let metrics = Arc::clone(&state.metrics);
+
+    handle.spawn(async move {
+        let Ok(_broadcast_permit) = service.announcement_semaphore.acquire().await else {
+            return;
+        };
+        let db_for_load = db.clone();
+        let subs =
+            match tokio::task::spawn_blocking(move || load_all_active_subscriptions(&db_for_load))
+                .await
+            {
+                Ok(Ok(subs)) => subs,
+                Ok(Err(err)) => {
+                    tracing::warn!(
+                        error = %err,
+                        "Failed to load household Web Push subscriptions for announcement"
+                    );
+                    return;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "Announcement Web Push subscription lookup task failed"
+                    );
+                    return;
+                }
+            };
+        if subs.is_empty() {
+            return;
+        }
+
+        let summary = service
+            .deliver_subscriptions_bounded(
+                db,
+                crypto,
+                Some(metrics),
+                subs,
+                payload,
+                MAX_CONCURRENT_DISPATCHES,
+            )
+            .await;
+        tracing::debug!(
+            attempted = summary.attempted,
+            sent = summary.sent,
+            gone = summary.gone,
+            failed = summary.failed,
+            skipped = summary.skipped,
+            "Completed household announcement Web Push dispatch"
+        );
+    });
+}
+
 pub fn dispatch_notification(
     state: &AppState,
     user_id: &str,
@@ -948,41 +1301,22 @@ pub fn dispatch_notification(
         }
     };
 
-    let safe_url = if link_path.starts_with('/')
-        && !link_path.starts_with("//")
-        && !link_path.bytes().any(|b| b.is_ascii_control())
-    {
-        link_path
-    } else {
-        "/"
-    };
-    let Ok(payload_vec) = serde_json::to_vec(&serde_json::json!({
-        "title": title,
-        "body": body,
-        "url": safe_url,
-        "tag": tag,
-    })) else {
-        tracing::debug!("Failed to serialize Web Push payload; skipping push");
+    let Some(payload) = build_push_payload_bytes(title, body, link_path, tag) else {
+        record_delivery_outcome(Some(&state.metrics), WebPushDeliveryOutcome::Skipped);
         return;
     };
-    if payload_vec.len() > MAX_PUSH_PLAINTEXT_BYTES {
-        tracing::debug!(
-            payload_len = payload_vec.len(),
-            "Web Push payload exceeds maximum length; skipping delivery"
-        );
-        return;
-    }
-    let payload: Arc<[u8]> = Arc::from(payload_vec);
     let tx = service.sender(&handle);
     for sub in subs {
         let job = PushSubJob {
             service: Arc::clone(&service),
             db: state.db.clone(),
             crypto: state.crypto.clone(),
+            metrics: Arc::clone(&state.metrics),
             sub,
             payload: Arc::clone(&payload),
         };
         if tx.try_send(job).is_err() {
+            record_delivery_outcome(Some(&state.metrics), WebPushDeliveryOutcome::Skipped);
             tracing::debug!("Web Push dispatch queue full; dropping delivery");
             break;
         }
@@ -1234,5 +1568,191 @@ mod tests {
         assert!(is_globally_routable_ip(
             "2606:4700:4700::1111".parse().expect("parse public ipv6")
         ));
+    }
+
+    #[test]
+    fn sanitize_push_url_rejects_open_redirects_and_control_chars() {
+        assert_eq!(sanitize_push_url("/"), "/");
+        assert_eq!(sanitize_push_url("/home"), "/home");
+        assert_eq!(
+            sanitize_push_url(" /discuss?channel=general "),
+            "/discuss?channel=general"
+        );
+        assert_eq!(sanitize_push_url(""), "/");
+        assert_eq!(sanitize_push_url("//evil.example/phish"), "/");
+        assert_eq!(sanitize_push_url("/\\evil.example/phish"), "/");
+        assert_eq!(sanitize_push_url("https://evil.example/phish"), "/");
+        assert_eq!(sanitize_push_url("javascript:alert(1)"), "/");
+        assert_eq!(sanitize_push_url("/home\r\nX-Injected: 1"), "/");
+    }
+
+    #[test]
+    fn build_push_payload_bytes_sanitizes_url_and_bounds_size() {
+        let bytes = build_push_payload_bytes(
+            "Announcement: Maintenance",
+            "Server restarts at 2am",
+            "//evil.example/x",
+            "announcement:abc",
+        )
+        .expect("payload bytes");
+        let parsed: serde_json::Value = serde_json::from_slice(&bytes).expect("valid json");
+        assert_eq!(parsed["title"], "Announcement: Maintenance");
+        assert_eq!(parsed["body"], "Server restarts at 2am");
+        assert_eq!(parsed["url"], "/");
+        assert_eq!(parsed["tag"], "announcement:abc");
+
+        let huge = "x".repeat(MAX_PUSH_PLAINTEXT_BYTES + 64);
+        assert!(build_push_payload_bytes("Title", &huge, "/", "tag").is_none());
+    }
+
+    #[test]
+    fn delivery_outcome_labels_and_summary_counts_match_metrics_contract() {
+        assert_eq!(WebPushDeliveryOutcome::Sent.as_metric_label(), "sent");
+        assert_eq!(WebPushDeliveryOutcome::Gone.as_metric_label(), "gone");
+        assert_eq!(WebPushDeliveryOutcome::Failed.as_metric_label(), "failed");
+        assert_eq!(WebPushDeliveryOutcome::Skipped.as_metric_label(), "skipped");
+
+        let mut summary = WebPushDeliverySummary::default();
+        summary.record(WebPushDeliveryOutcome::Sent);
+        summary.record(WebPushDeliveryOutcome::Sent);
+        summary.record(WebPushDeliveryOutcome::Gone);
+        summary.record(WebPushDeliveryOutcome::Failed);
+        summary.record(WebPushDeliveryOutcome::Skipped);
+        assert_eq!(
+            summary,
+            WebPushDeliverySummary {
+                attempted: 5,
+                sent: 2,
+                gone: 1,
+                failed: 1,
+                skipped: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn test_push_rate_limit_is_per_user_and_enforced() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut cfg = Config::default_for_tests(
+            "127.0.0.1:0".parse().expect("addr"),
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+        );
+        cfg.web_push_enabled = true;
+        let service = WebPushService::from_config(&cfg)
+            .expect("from_config")
+            .expect("enabled");
+
+        for _ in 0..TEST_PUSH_RATE_LIMIT_MAX {
+            assert!(service.check_test_push_rate_limit("user-a").is_ok());
+        }
+        let retry = service
+            .check_test_push_rate_limit("user-a")
+            .expect_err("expected per-user rate limit");
+        assert!(retry >= 1);
+
+        // Separate user remains unaffected.
+        assert!(service.check_test_push_rate_limit("user-b").is_ok());
+    }
+
+    #[tokio::test]
+    async fn deliver_subscriptions_bounded_enforces_concurrency_and_classifies_outcomes() {
+        use axum::extract::Path as AxumPath;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let peak_in_flight = Arc::new(AtomicUsize::new(0));
+        let in_flight_cl = Arc::clone(&in_flight);
+        let peak_cl = Arc::clone(&peak_in_flight);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock push server");
+        let addr = listener.local_addr().expect("local addr");
+
+        let app = axum::Router::new().route(
+            "/push/{kind}",
+            axum::routing::post(move |AxumPath(kind): AxumPath<String>| {
+                let in_flight = Arc::clone(&in_flight_cl);
+                let peak = Arc::clone(&peak_cl);
+                async move {
+                    let cur = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(cur, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                    match kind.as_str() {
+                        k if k.starts_with("ok") => axum::http::StatusCode::CREATED,
+                        "gone" => axum::http::StatusCode::GONE,
+                        "notfound" => axum::http::StatusCode::NOT_FOUND,
+                        _ => axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    }
+                }
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut cfg = Config::default_for_tests(
+            "127.0.0.1:0".parse().expect("addr"),
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+        );
+        cfg.web_push_enabled = true;
+        cfg.web_push_allow_insecure_loopback = true;
+        let service = WebPushService::from_config(&cfg)
+            .expect("service")
+            .expect("enabled");
+        let db = Db::open(&dir.path().join("mchub.sqlite")).expect("open db");
+        let crypto = Crypto::from_config(dir.path(), None).expect("crypto");
+
+        db.upsert_user("u-1", "alice", "Alice", false, None)
+            .expect("upsert user");
+        let p256dh =
+            "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4";
+        let auth_secret = "BTBZMqHH6r4Tts7J_aSIgg";
+
+        let endpoints = [
+            format!("http://{addr}/push/ok-1"),
+            format!("http://{addr}/push/ok-2"),
+            format!("http://{addr}/push/ok-3"),
+            format!("http://{addr}/push/ok-4"),
+            format!("http://{addr}/push/ok-5"),
+            format!("http://{addr}/push/ok-6"),
+            format!("http://{addr}/push/gone"),
+            format!("http://{addr}/push/notfound"),
+            format!("http://{addr}/push/fail"),
+            "https://169.254.169.254/latest/meta-data".to_string(),
+        ];
+        for endpoint in &endpoints {
+            let ep_hash = Crypto::hash_token(endpoint);
+            let ep_enc = crypto.encrypt_str(endpoint).expect("enc ep");
+            let p256_enc = crypto.encrypt_str(p256dh).expect("enc p256");
+            let auth_enc = crypto.encrypt_str(auth_secret).expect("enc auth");
+            db.upsert_web_push_subscription("u-1", &ep_hash, &ep_enc, &p256_enc, &auth_enc, None)
+                .expect("upsert sub");
+        }
+
+        let subs = db.list_web_push_subscriptions("u-1").expect("list subs");
+        assert_eq!(subs.len(), 10);
+
+        let payload = build_push_payload_bytes("Title", "Body", "/", "tag").expect("payload");
+        let summary = service
+            .deliver_subscriptions_bounded(db.clone(), crypto, None, subs, payload, 3)
+            .await;
+
+        assert_eq!(summary.attempted, 10);
+        assert_eq!(summary.sent, 6);
+        assert_eq!(summary.gone, 2);
+        assert_eq!(summary.failed, 1);
+        assert_eq!(summary.skipped, 1);
+        assert!(
+            peak_in_flight.load(Ordering::SeqCst) <= 3,
+            "expected peak concurrency <= 3, got {}",
+            peak_in_flight.load(Ordering::SeqCst)
+        );
+        // Only the 2 stale (404/410) subscriptions should be deleted; ok, 500, and skipped remain.
+        assert_eq!(db.count_web_push_subscriptions("u-1").expect("count"), 8);
     }
 }
