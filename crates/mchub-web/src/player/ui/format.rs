@@ -5,7 +5,7 @@ use mchub_models::{
     TrickplayManifest, PLAYER_QUALITY_PRESETS,
 };
 
-use crate::player::{AspectMode, QualityPreference, SegmentAction};
+use crate::player::{AspectMode, QualityPreference, SegmentAction, SleepTimerMode};
 
 /// Unicode minus sign (`−`) matching AetherFlow typography.
 pub const MINUS: char = '\u{2212}';
@@ -686,6 +686,114 @@ pub fn compute_anchored_menu_right(
     ideal.clamp(min_right, max_right)
 }
 
+/// Common ISO-639-2/B 3-letter language codes for Jellyfin remote subtitle search.
+pub const SUBTITLE_SEARCH_LANGUAGES: &[(&str, &str)] = &[
+    ("eng", "English"),
+    ("spa", "Spanish"),
+    ("fre", "French"),
+    ("ger", "German"),
+    ("ita", "Italian"),
+    ("por", "Portuguese"),
+    ("jpn", "Japanese"),
+    ("kor", "Korean"),
+    ("chi", "Chinese"),
+    ("ara", "Arabic"),
+    ("dut", "Dutch"),
+    ("pol", "Polish"),
+    ("rus", "Russian"),
+    ("swe", "Swedish"),
+    ("nor", "Norwegian"),
+    ("dan", "Danish"),
+    ("fin", "Finnish"),
+    ("tur", "Turkish"),
+    ("hin", "Hindi"),
+    ("vie", "Vietnamese"),
+    ("tha", "Thai"),
+    ("heb", "Hebrew"),
+    ("gre", "Greek"),
+    ("cze", "Czech"),
+    ("hun", "Hungarian"),
+    ("rum", "Romanian"),
+    ("ukr", "Ukrainian"),
+    ("ind", "Indonesian"),
+];
+
+/// Map a Jellyfin user's preferred subtitle language string (ISO-639-1, 639-2/T, or 639-2/B)
+/// onto one of [`SUBTITLE_SEARCH_LANGUAGES`], falling back to `"eng"`.
+pub fn default_subtitle_search_language(pref: Option<&str>) -> &'static str {
+    let raw = pref
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.split(['-', '_']).next().unwrap_or(s).to_ascii_lowercase());
+    let Some(code) = raw else {
+        return "eng";
+    };
+    let normalized = match code.as_str() {
+        "en" | "eng" => "eng",
+        "es" | "spa" => "spa",
+        "fr" | "fra" | "fre" => "fre",
+        "de" | "deu" | "ger" => "ger",
+        "it" | "ita" => "ita",
+        "pt" | "por" => "por",
+        "ja" | "jpn" => "jpn",
+        "ko" | "kor" => "kor",
+        "zh" | "zho" | "chi" => "chi",
+        "ar" | "ara" => "ara",
+        "nl" | "nld" | "dut" => "dut",
+        "pl" | "pol" => "pol",
+        "ru" | "rus" => "rus",
+        "sv" | "swe" => "swe",
+        "no" | "nb" | "nn" | "nor" => "nor",
+        "da" | "dan" => "dan",
+        "fi" | "fin" => "fin",
+        "tr" | "tur" => "tur",
+        "hi" | "hin" => "hin",
+        "vi" | "vie" => "vie",
+        "th" | "tha" => "tha",
+        "he" | "iw" | "heb" => "heb",
+        "el" | "ell" | "gre" => "gre",
+        "cs" | "ces" | "cze" => "cze",
+        "hu" | "hun" => "hun",
+        "ro" | "ron" | "rum" => "rum",
+        "uk" | "ukr" => "ukr",
+        "id" | "ind" => "ind",
+        _ => "eng",
+    };
+    SUBTITLE_SEARCH_LANGUAGES
+        .iter()
+        .find(|(c, _)| *c == normalized)
+        .map_or("eng", |(c, _)| *c)
+}
+
+/// Format remaining sleep timer seconds as `M:SS` or `H:MM:SS`.
+pub fn format_sleep_countdown(secs: u32) -> String {
+    format_time(f64::from(secs))
+}
+
+/// Summary label for the Settings menu's Sleep timer row.
+pub fn sleep_timer_summary(mode: SleepTimerMode, remaining_secs: Option<u32>) -> String {
+    match mode {
+        SleepTimerMode::Off => "Off".to_string(),
+        SleepTimerMode::Minutes(mins) => match remaining_secs {
+            Some(secs) => format_sleep_countdown(secs),
+            None => format!("{mins} min"),
+        },
+        SleepTimerMode::EndOfEpisode => "End of episode".to_string(),
+    }
+}
+
+/// Compact pill text shown in the OSD while the sleep timer is active (`None` when `Off`).
+pub fn sleep_timer_chip_label(mode: SleepTimerMode, remaining_secs: Option<u32>) -> Option<String> {
+    match mode {
+        SleepTimerMode::Off => None,
+        SleepTimerMode::Minutes(mins) => Some(match remaining_secs {
+            Some(secs) => format_sleep_countdown(secs),
+            None => format!("{mins}m"),
+        }),
+        SleepTimerMode::EndOfEpisode => Some("End of ep".to_string()),
+    }
+}
+
 /// Clamp a seek-bar tooltip center offset (px) inside the track width so it never clips.
 pub fn clamp_tooltip_px(ratio: f64, track_width: f64, half_tip_width: f64) -> f64 {
     if !track_width.is_finite() || track_width <= 0.0 {
@@ -908,5 +1016,40 @@ mod tests {
         assert_eq!(shifted_skip_secs(15), 30);
         assert_eq!(shifted_skip_secs(30), 60);
         assert_eq!(shifted_skip_secs(60), 120);
+    }
+
+    #[test]
+    fn normalizes_subtitle_search_languages_and_formats_sleep_timer() {
+        assert_eq!(default_subtitle_search_language(None), "eng");
+        assert_eq!(default_subtitle_search_language(Some("")), "eng");
+        assert_eq!(default_subtitle_search_language(Some("en-US")), "eng");
+        assert_eq!(default_subtitle_search_language(Some("es")), "spa");
+        assert_eq!(default_subtitle_search_language(Some("fra")), "fre");
+        assert_eq!(default_subtitle_search_language(Some("deu")), "ger");
+        assert_eq!(default_subtitle_search_language(Some("jpn")), "jpn");
+        assert_eq!(default_subtitle_search_language(Some("unknown")), "eng");
+
+        assert_eq!(sleep_timer_summary(SleepTimerMode::Off, None), "Off");
+        assert_eq!(
+            sleep_timer_summary(SleepTimerMode::Minutes(30), Some(1799)),
+            "29:59"
+        );
+        assert_eq!(
+            sleep_timer_summary(SleepTimerMode::Minutes(90), Some(5400)),
+            "1:30:00"
+        );
+        assert_eq!(
+            sleep_timer_summary(SleepTimerMode::EndOfEpisode, None),
+            "End of episode"
+        );
+        assert_eq!(sleep_timer_chip_label(SleepTimerMode::Off, None), None);
+        assert_eq!(
+            sleep_timer_chip_label(SleepTimerMode::Minutes(15), Some(65)),
+            Some("1:05".into())
+        );
+        assert_eq!(
+            sleep_timer_chip_label(SleepTimerMode::EndOfEpisode, None),
+            Some("End of ep".into())
+        );
     }
 }

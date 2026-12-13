@@ -19,6 +19,18 @@ use mchub_models::{
 use serde::{Deserialize, Serialize};
 use web_sys::{HtmlCanvasElement, HtmlElement, HtmlVideoElement};
 
+/// Duration presets (in minutes) offered by the player sleep timer menu.
+pub const SLEEP_TIMER_MINUTE_PRESETS: [u32; 5] = [15, 30, 45, 60, 90];
+
+/// Session-only sleep timer mode (kept strictly in memory, never saved to `localStorage`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SleepTimerMode {
+    #[default]
+    Off,
+    Minutes(u32),
+    EndOfEpisode,
+}
+
 /// Largest subtitle timing offset, either way, that the menu, the `G`/`H` keys and the engine
 /// accept.
 pub const SUBTITLE_OFFSET_LIMIT_SECS: f64 = 30.0;
@@ -397,6 +409,22 @@ pub struct PlayerController {
     pub estimated_auto_bitrate: RwSignal<Option<u64>>,
     pub prefs: RwSignal<PlayerLocalPrefs>,
 
+    // ----- user data (favorite & watched, hydrated from PlayerItem) -----
+    pub is_favorite: RwSignal<bool>,
+    pub is_played: RwSignal<bool>,
+    pub favorite_busy: RwSignal<bool>,
+    pub played_busy: RwSignal<bool>,
+
+    // ----- session-only sleep timer (strictly in-memory, never persisted) -----
+    pub sleep_timer_mode: RwSignal<SleepTimerMode>,
+    pub sleep_timer_remaining_secs: RwSignal<Option<u32>>,
+
+    // ----- remote subtitle refresh -----
+    pub subtitles_refreshing: RwSignal<bool>,
+
+    // ----- controller-emitted status notices `(seq, message, is_error)` -----
+    pub notice: RwSignal<Option<(u64, String, bool)>>,
+
     // ----- private engine routing state -----
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     instance_id: u64,
@@ -455,6 +483,14 @@ impl PlayerController {
             autoplay_blocked: RwSignal::new(false),
             estimated_auto_bitrate: RwSignal::new(None),
             prefs: RwSignal::new(prefs),
+            is_favorite: RwSignal::new(false),
+            is_played: RwSignal::new(false),
+            favorite_busy: RwSignal::new(false),
+            played_busy: RwSignal::new(false),
+            sleep_timer_mode: RwSignal::new(SleepTimerMode::Off),
+            sleep_timer_remaining_secs: RwSignal::new(None),
+            subtitles_refreshing: RwSignal::new(false),
+            notice: RwSignal::new(None),
             instance_id,
             app_ctx,
         }
@@ -489,6 +525,19 @@ impl PlayerController {
         if let Some(ctx) = self.app_ctx.or_else(use_context::<crate::AppContext>) {
             ctx.replace_path(path);
         }
+    }
+
+    /// Emit a one-shot player status notice for the UI live region and feedback chip.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub(crate) fn emit_notice(&self, message: impl Into<String>, is_error: bool) {
+        let next_seq = self
+            .notice
+            .try_with_untracked(|cur| cur.as_ref().map_or(0, |(seq, _, _)| *seq))
+            .unwrap_or(0)
+            .wrapping_add(1);
+        let _ = self
+            .notice
+            .try_set(Some((next_seq, message.into(), is_error)));
     }
 
     /// Derived: the chapter index containing the current position.
@@ -669,6 +718,31 @@ impl PlayerController {
     /// Retry after a recoverable error (renegotiates at the last position).
     pub fn retry(&self) {
         super::engine::retry(*self);
+    }
+
+    /// Optimistically toggle the current item's favorite state via the library API.
+    pub fn toggle_favorite(&self) {
+        super::engine::toggle_favorite(*self);
+    }
+
+    /// Optimistically toggle the current item's watched state via the library API.
+    pub fn toggle_played(&self) {
+        super::engine::toggle_played(*self);
+    }
+
+    /// Configure or cancel the session-only sleep timer (never persisted to `localStorage`).
+    pub fn set_sleep_timer(&self, mode: SleepTimerMode) {
+        super::engine::set_sleep_timer(*self, mode);
+    }
+
+    /// Re-fetch playback subtitle tracks after downloading a remote subtitle, preserving position.
+    pub fn refresh_subtitles(&self) {
+        super::engine::refresh_subtitles(*self);
+    }
+
+    /// Cleanly stop the active local playback handle after handing off playback to a TV session.
+    pub fn stop_local_for_remote(&self) {
+        super::engine::stop_local_for_remote(*self);
     }
 
     /// Report `Stopped`, release the stream handle and every renderer, and detach from the DOM.
