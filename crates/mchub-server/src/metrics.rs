@@ -4,6 +4,7 @@
 
 use crate::auth::OptionalConnectInfo;
 use crate::config::Config;
+use crate::player::registry::PlayerActiveMetricsSnapshot;
 use crate::state::AppState;
 use axum::extract::{ConnectInfo, OriginalUri, Request, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
@@ -24,6 +25,19 @@ use url::{Host, Url};
 use uuid::Uuid;
 
 pub const REQUEST_ID_HEADER: &str = "x-request-id";
+pub const ROUTE_MEDIA_STREAM: &str = "/api/hub/media/:id/stream";
+
+pub const S3_BACKUP_OUTCOME_UPLOADED: &str = "uploaded";
+pub const S3_BACKUP_OUTCOME_FAILED: &str = "failed";
+
+pub const WEBPUSH_OUTCOME_SENT: &str = "sent";
+pub const WEBPUSH_OUTCOME_GONE: &str = "gone";
+pub const WEBPUSH_OUTCOME_FAILED: &str = "failed";
+pub const WEBPUSH_OUTCOME_SKIPPED: &str = "skipped";
+
+const PLAYER_PLAY_METHOD_LABELS: [&str; 4] =
+    ["direct_play", "direct_stream", "transcode", "unknown"];
+const PLAYER_MEDIA_KIND_LABELS: [&str; 2] = ["live", "vod"];
 
 const MAX_REQUEST_ID_LEN: usize = 64;
 const DEFAULT_HEALTHCHECK_URL: &str = "http://127.0.0.1:8080/api/hub/ready";
@@ -47,13 +61,15 @@ const DURATION_BUCKET_BOUNDS: [(u128, &str); 11] = [
     (10_000_000_000, "10"),
 ];
 
-const ROUTE_PREFIXES: [&str; 16] = [
+const ROUTE_PREFIXES: [&str; 21] = [
     "/api/hub/health",
     "/api/hub/ready",
     "/api/hub/config",
     "/api/hub/auth",
     "/api/hub/media",
+    "/api/hub/library",
     "/api/hub/seerr",
+    "/api/hub/requests",
     "/api/hub/chat",
     "/api/hub/ws",
     "/api/hub/sync",
@@ -62,6 +78,9 @@ const ROUTE_PREFIXES: [&str; 16] = [
     "/api/hub/notifications",
     "/api/hub/account",
     "/api/hub/admin",
+    "/api/hub/push-devices",
+    "/api/hub/epg",
+    "/api/hub/syncplay",
     "/api/hub/webhooks",
     "/metrics",
 ];
@@ -69,9 +88,98 @@ const ROUTE_PREFIXES: [&str; 16] = [
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RequestId(pub String);
 
-/// Validates an incoming `x-request-id` header value. Accepts trimmed strings
-/// of 1..=64 ASCII bytes restricted to alphanumerics, `.`, `_`, and `-`.
-pub fn sanitize_request_id(raw: &str) -> Option<String> {
+const METRIC_METHODS: [&str; 8] = [
+    "DELETE", "GET", "HEAD", "OPTIONS", "OTHER", "PATCH", "POST", "PUT",
+];
+
+const METRIC_ROUTES: [&str; 23] = [
+    "/api/hub/account",
+    "/api/hub/admin",
+    "/api/hub/announcements",
+    "/api/hub/auth",
+    "/api/hub/chat",
+    "/api/hub/config",
+    "/api/hub/epg",
+    "/api/hub/health",
+    "/api/hub/issues",
+    "/api/hub/library",
+    "/api/hub/media",
+    "/api/hub/media/:id/stream",
+    "/api/hub/notifications",
+    "/api/hub/push-devices",
+    "/api/hub/ready",
+    "/api/hub/requests",
+    "/api/hub/seerr",
+    "/api/hub/sync",
+    "/api/hub/syncplay",
+    "/api/hub/webhooks",
+    "/api/hub/ws",
+    "/metrics",
+    "static",
+];
+
+const METRIC_STATUS_CLASSES: [&str; 5] = ["2xx", "3xx", "4xx", "5xx", "other"];
+const REQUEST_COUNTER_SLOTS: usize =
+    METRIC_METHODS.len() * METRIC_ROUTES.len() * METRIC_STATUS_CLASSES.len();
+
+fn method_to_idx(method: &Method) -> usize {
+    match *method {
+        Method::DELETE => 0,
+        Method::GET => 1,
+        Method::HEAD => 2,
+        Method::OPTIONS => 3,
+        Method::PATCH => 5,
+        Method::POST => 6,
+        Method::PUT => 7,
+        _ => 4, // OTHER
+    }
+}
+
+fn route_to_idx(route: &str) -> usize {
+    match route {
+        "/api/hub/account" => 0,
+        "/api/hub/admin" => 1,
+        "/api/hub/announcements" => 2,
+        "/api/hub/auth" => 3,
+        "/api/hub/chat" => 4,
+        "/api/hub/config" => 5,
+        "/api/hub/epg" => 6,
+        "/api/hub/health" => 7,
+        "/api/hub/issues" => 8,
+        "/api/hub/library" => 9,
+        "/api/hub/media" => 10,
+        "/api/hub/media/:id/stream" => 11,
+        "/api/hub/notifications" => 12,
+        "/api/hub/push-devices" => 13,
+        "/api/hub/ready" => 14,
+        "/api/hub/requests" => 15,
+        "/api/hub/seerr" => 16,
+        "/api/hub/sync" => 17,
+        "/api/hub/syncplay" => 18,
+        "/api/hub/webhooks" => 19,
+        "/api/hub/ws" => 20,
+        "/metrics" => 21,
+        _ => 22, // static
+    }
+}
+
+fn status_class_to_idx(status: StatusCode) -> usize {
+    match status.as_u16() {
+        200..=299 => 0,
+        300..=399 => 1,
+        400..=499 => 2,
+        500..=599 => 3,
+        _ => 4,
+    }
+}
+
+#[inline]
+fn request_counter_slot(method_idx: usize, route_idx: usize, status_idx: usize) -> usize {
+    (method_idx * METRIC_ROUTES.len() + route_idx) * METRIC_STATUS_CLASSES.len() + status_idx
+}
+
+/// Validates an incoming `x-request-id` header value without allocating.
+fn sanitize_request_id_ref(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_REQUEST_ID_LEN {
         return None;
@@ -80,10 +188,16 @@ pub fn sanitize_request_id(raw: &str) -> Option<String> {
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
     {
-        Some(trimmed.to_string())
+        Some(trimmed)
     } else {
         None
     }
+}
+
+/// Validates an incoming `x-request-id` header value. Accepts trimmed strings
+/// of 1..=64 ASCII bytes restricted to alphanumerics, `.`, `_`, and `-`.
+pub fn sanitize_request_id(raw: &str) -> Option<String> {
+    sanitize_request_id_ref(raw).map(str::to_string)
 }
 
 fn matches_route_prefix(path: &str, prefix: &str) -> bool {
@@ -93,23 +207,72 @@ fn matches_route_prefix(path: &str, prefix: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
+fn is_media_stream_proxy_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/hub/media/") else {
+        return false;
+    };
+    let Some((item_id, after_id)) = rest.split_once('/') else {
+        return false;
+    };
+    !item_id.is_empty() && (after_id == "stream" || after_id.starts_with("stream/"))
+}
+
+/// Returns `true` for long-lived media stream proxy route labels that must be excluded
+/// from the short-request HTTP latency histogram.
+pub fn is_long_lived_stream_route(route: &str) -> bool {
+    route == ROUTE_MEDIA_STREAM
+}
+
 /// Maps a raw HTTP URI path onto a fixed, low-cardinality route label.
+/// Long-lived media stream proxy paths (`/api/hub/media/{id}/stream/...`) are separated
+/// from fast `/api/hub/media` JSON API routes under [`ROUTE_MEDIA_STREAM`].
 pub fn classify_http_route(path: &str) -> &'static str {
+    if is_media_stream_proxy_path(path) {
+        return ROUTE_MEDIA_STREAM;
+    }
     for prefix in ROUTE_PREFIXES {
         if matches_route_prefix(path, prefix) {
             return prefix;
         }
     }
-    if matches_route_prefix(path, "/seerr-proxy")
-        || path.starts_with("/_next/")
-        || path.starts_with("/api/v1/")
-        || path.starts_with("/imageproxy/")
-        || path.starts_with("/avatarproxy/")
-        || path.starts_with("/images/")
-    {
-        return "/seerr-proxy";
-    }
     "static"
+}
+
+/// Normalizes a native-player error stage onto a fixed low-cardinality Prometheus label.
+pub fn classify_player_stage(raw: &str) -> &'static str {
+    match raw {
+        "negotiate" => "negotiate",
+        "direct_stream" => "direct_stream",
+        "hls_stream" => "hls_stream",
+        "events" => "events",
+        "stats" => "stats",
+        "subtitles" => "subtitles",
+        "attachments" => "attachments",
+        _ => "other",
+    }
+}
+
+/// Normalizes a native-player error reason onto a fixed low-cardinality Prometheus label.
+/// Guarantees arbitrary user IDs, item IDs, handle IDs, or free-form errors never enter labels.
+pub fn classify_player_error_reason(raw: &str) -> &'static str {
+    match raw {
+        "bad_request" => "bad_request",
+        "payload_too_large" => "payload_too_large",
+        "unauthorized" => "unauthorized",
+        "not_allowed" | "forbidden" => "not_allowed",
+        "not_playable" => "not_playable",
+        "no_compatible_stream" => "no_compatible_stream",
+        "handle_expired" => "handle_expired",
+        "not_found" => "not_found",
+        "rate_limited" | "too_many_requests" => "rate_limited",
+        "bad_gateway" => "bad_gateway",
+        "service_unavailable" => "service_unavailable",
+        "upstream_interrupted" => "upstream_interrupted",
+        "downstream_timeout" => "downstream_timeout",
+        "size_limit" => "size_limit",
+        "internal" | "internal_error" => "internal",
+        _ => "other",
+    }
 }
 
 /// Maps an HTTP method onto a bounded Prometheus label string.
@@ -151,13 +314,28 @@ pub fn escape_label_value(raw: &str) -> String {
     out
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Metrics {
     in_flight: AtomicU64,
-    requests: Mutex<BTreeMap<(&'static str, &'static str, &'static str), u64>>,
+    requests: Box<[AtomicU64]>,
     duration_buckets: [AtomicU64; 11],
     duration_count: AtomicU64,
     duration_sum_micros: AtomicU64,
+    player_negotiations_ok: AtomicU64,
+    player_negotiations_error: AtomicU64,
+    player_errors: Mutex<BTreeMap<(&'static str, &'static str), u64>>,
+    s3_backup_uploaded: AtomicU64,
+    s3_backup_failed: AtomicU64,
+    webpush_sent: AtomicU64,
+    webpush_gone: AtomicU64,
+    webpush_failed: AtomicU64,
+    webpush_skipped: AtomicU64,
+}
+
+impl Default for Metrics {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 #[derive(Debug)]
@@ -184,7 +362,25 @@ impl Drop for InFlightGuard {
 
 impl Metrics {
     pub fn new() -> Self {
-        Self::default()
+        let requests: Vec<AtomicU64> = (0..REQUEST_COUNTER_SLOTS)
+            .map(|_| AtomicU64::new(0))
+            .collect();
+        Self {
+            in_flight: AtomicU64::new(0),
+            requests: requests.into_boxed_slice(),
+            duration_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
+            duration_count: AtomicU64::new(0),
+            duration_sum_micros: AtomicU64::new(0),
+            player_negotiations_ok: AtomicU64::new(0),
+            player_negotiations_error: AtomicU64::new(0),
+            player_errors: Mutex::new(BTreeMap::new()),
+            s3_backup_uploaded: AtomicU64::new(0),
+            s3_backup_failed: AtomicU64::new(0),
+            webpush_sent: AtomicU64::new(0),
+            webpush_gone: AtomicU64::new(0),
+            webpush_failed: AtomicU64::new(0),
+            webpush_skipped: AtomicU64::new(0),
+        }
     }
 
     pub fn track_in_flight(self: &Arc<Self>) -> InFlightGuard {
@@ -201,15 +397,15 @@ impl Metrics {
         status: StatusCode,
         duration: Duration,
     ) {
-        let key = (
-            classify_http_method(method),
-            route,
-            classify_status_class(status),
+        let slot = request_counter_slot(
+            method_to_idx(method),
+            route_to_idx(route),
+            status_class_to_idx(status),
         );
-        {
-            let mut guard = self.requests.lock().unwrap_or_else(|e| e.into_inner());
-            let entry = guard.entry(key).or_insert(0);
-            *entry = entry.saturating_add(1);
+        self.requests[slot].fetch_add(1, Ordering::Relaxed);
+
+        if is_long_lived_stream_route(route) {
+            return;
         }
 
         let nanos = duration.as_nanos();
@@ -225,10 +421,66 @@ impl Metrics {
         self.duration_count.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Records a native-player playback negotiation attempt outcome (`ok` vs `error`).
+    pub fn record_player_negotiation(&self, ok: bool) {
+        if ok {
+            self.player_negotiations_ok.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.player_negotiations_error
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Records a native-player negotiation or stream error under strictly bounded
+    /// low-cardinality `(stage, reason)` labels.
+    pub fn record_player_error(&self, stage: &str, reason: &str) {
+        let key = (
+            classify_player_stage(stage),
+            classify_player_error_reason(reason),
+        );
+        let mut guard = self.player_errors.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.entry(key).or_insert(0);
+        *entry = entry.saturating_add(1);
+    }
+
+    /// Records an off-site S3 SQLite backup upload outcome (`"uploaded"` or `"failed"`).
+    /// Any unrecognized value maps to `"failed"` to preserve strict low cardinality.
+    pub fn record_s3_backup_outcome(&self, outcome: &str) {
+        match outcome {
+            S3_BACKUP_OUTCOME_UPLOADED => {
+                self.s3_backup_uploaded.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {
+                self.s3_backup_failed.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Records a Web Push delivery outcome with a strictly bounded low-cardinality label.
+    /// Accepted `outcome` values: `"sent"`, `"gone"`, `"failed"`, `"skipped"`.
+    /// Any unrecognized value maps to `"failed"` to preserve strict low cardinality.
+    pub fn record_webpush_delivery(&self, outcome: &str) {
+        match outcome {
+            WEBPUSH_OUTCOME_SENT => {
+                self.webpush_sent.fetch_add(1, Ordering::Relaxed);
+            }
+            WEBPUSH_OUTCOME_GONE => {
+                self.webpush_gone.fetch_add(1, Ordering::Relaxed);
+            }
+            WEBPUSH_OUTCOME_SKIPPED => {
+                self.webpush_skipped.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {
+                self.webpush_failed.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
     pub fn render_prometheus(
         &self,
         ws_active: usize,
         outbox: Option<&AlertOutboxHealth>,
+        player: Option<&PlayerActiveMetricsSnapshot>,
     ) -> String {
         let mut out = String::with_capacity(1024);
 
@@ -254,25 +506,29 @@ impl Metrics {
         let _ = writeln!(out, "# TYPE mchub_http_requests_in_flight gauge");
         let _ = writeln!(out, "mchub_http_requests_in_flight {in_flight}");
 
-        let request_snapshot: Vec<((&'static str, &'static str, &'static str), u64)> = {
-            let guard = self.requests.lock().unwrap_or_else(|e| e.into_inner());
-            guard.iter().map(|(&k, &v)| (k, v)).collect()
-        };
         let _ = writeln!(
             out,
             "# HELP mchub_http_requests_total Total HTTP requests handled, labeled by method, route, and status class."
         );
         let _ = writeln!(out, "# TYPE mchub_http_requests_total counter");
-        for ((method, route, status_class), count) in request_snapshot {
-            let _ = writeln!(
-                out,
-                "mchub_http_requests_total{{method=\"{method}\",route=\"{route}\",status_class=\"{status_class}\"}} {count}"
-            );
+        for (m_idx, &method) in METRIC_METHODS.iter().enumerate() {
+            for (r_idx, &route) in METRIC_ROUTES.iter().enumerate() {
+                for (s_idx, &status_class) in METRIC_STATUS_CLASSES.iter().enumerate() {
+                    let count = self.requests[request_counter_slot(m_idx, r_idx, s_idx)]
+                        .load(Ordering::Relaxed);
+                    if count > 0 {
+                        let _ = writeln!(
+                            out,
+                            "mchub_http_requests_total{{method=\"{method}\",route=\"{route}\",status_class=\"{status_class}\"}} {count}"
+                        );
+                    }
+                }
+            }
         }
 
         let _ = writeln!(
             out,
-            "# HELP mchub_http_request_duration_seconds HTTP request duration histogram in seconds."
+            "# HELP mchub_http_request_duration_seconds HTTP request duration histogram in seconds (excludes long-lived media stream proxy routes)."
         );
         let _ = writeln!(out, "# TYPE mchub_http_request_duration_seconds histogram");
         // Buckets hold disjoint counts and are summed monotonically here so
@@ -325,6 +581,112 @@ impl Metrics {
             );
         }
 
+        if let Some(snap) = player {
+            let _ = writeln!(
+                out,
+                "# HELP mchub_player_active_handles Number of currently active native-player stream handles."
+            );
+            let _ = writeln!(out, "# TYPE mchub_player_active_handles gauge");
+            let _ = writeln!(
+                out,
+                "mchub_player_active_handles {}",
+                snap.active_handles_total
+            );
+
+            let _ = writeln!(
+                out,
+                "# HELP mchub_player_active_handles_by_method Active native-player stream handles by play_method and media_kind."
+            );
+            let _ = writeln!(out, "# TYPE mchub_player_active_handles_by_method gauge");
+            for play_method in PLAYER_PLAY_METHOD_LABELS {
+                for media_kind in PLAYER_MEDIA_KIND_LABELS {
+                    let count = snap
+                        .by_method_and_kind
+                        .get(&(play_method, media_kind))
+                        .copied()
+                        .unwrap_or(0);
+                    let _ = writeln!(
+                        out,
+                        "mchub_player_active_handles_by_method{{play_method=\"{play_method}\",media_kind=\"{media_kind}\"}} {count}"
+                    );
+                }
+            }
+        }
+
+        let _ = writeln!(
+            out,
+            "# HELP mchub_player_negotiations_total Total native-player playback negotiation attempts by outcome."
+        );
+        let _ = writeln!(out, "# TYPE mchub_player_negotiations_total counter");
+        let _ = writeln!(
+            out,
+            "mchub_player_negotiations_total{{outcome=\"ok\"}} {}",
+            self.player_negotiations_ok.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "mchub_player_negotiations_total{{outcome=\"error\"}} {}",
+            self.player_negotiations_error.load(Ordering::Relaxed)
+        );
+
+        let player_err_snapshot: Vec<((&'static str, &'static str), u64)> = {
+            let guard = self.player_errors.lock().unwrap_or_else(|e| e.into_inner());
+            guard.iter().map(|(&k, &v)| (k, v)).collect()
+        };
+        let _ = writeln!(
+            out,
+            "# HELP mchub_player_errors_total Total native-player negotiation and stream proxy errors by stage and reason."
+        );
+        let _ = writeln!(out, "# TYPE mchub_player_errors_total counter");
+        for ((stage, reason), count) in player_err_snapshot {
+            let _ = writeln!(
+                out,
+                "mchub_player_errors_total{{stage=\"{stage}\",reason=\"{reason}\"}} {count}"
+            );
+        }
+
+        let _ = writeln!(
+            out,
+            "# HELP mchub_backup_s3_uploads_total Total off-site S3 SQLite backup upload outcomes."
+        );
+        let _ = writeln!(out, "# TYPE mchub_backup_s3_uploads_total counter");
+        let _ = writeln!(
+            out,
+            "mchub_backup_s3_uploads_total{{outcome=\"{S3_BACKUP_OUTCOME_UPLOADED}\"}} {}",
+            self.s3_backup_uploaded.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "mchub_backup_s3_uploads_total{{outcome=\"{S3_BACKUP_OUTCOME_FAILED}\"}} {}",
+            self.s3_backup_failed.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP mchub_webpush_deliveries_total Total Web Push delivery attempts by outcome."
+        );
+        let _ = writeln!(out, "# TYPE mchub_webpush_deliveries_total counter");
+        let _ = writeln!(
+            out,
+            "mchub_webpush_deliveries_total{{outcome=\"{WEBPUSH_OUTCOME_SENT}\"}} {}",
+            self.webpush_sent.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "mchub_webpush_deliveries_total{{outcome=\"{WEBPUSH_OUTCOME_GONE}\"}} {}",
+            self.webpush_gone.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "mchub_webpush_deliveries_total{{outcome=\"{WEBPUSH_OUTCOME_FAILED}\"}} {}",
+            self.webpush_failed.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "mchub_webpush_deliveries_total{{outcome=\"{WEBPUSH_OUTCOME_SKIPPED}\"}} {}",
+            self.webpush_skipped.load(Ordering::Relaxed)
+        );
+
         out
     }
 }
@@ -356,22 +718,24 @@ pub async fn request_id_and_metrics_middleware(
         .get::<ConnectInfo<SocketAddr>>()
         .map(|c| c.0);
     let header_name = HeaderName::from_static(REQUEST_ID_HEADER);
-    let req_id = if state.config.is_trusted_proxy(peer) {
+    let mut uuid_buf = [0u8; uuid::fmt::Hyphenated::LENGTH];
+    let trusted_id = if state.config.is_trusted_proxy(peer) {
         req.headers()
             .get(&header_name)
             .and_then(|v| v.to_str().ok())
-            .and_then(sanitize_request_id)
-            .unwrap_or_else(|| Uuid::new_v4().to_string())
+            .and_then(sanitize_request_id_ref)
+            .map(str::to_string)
     } else {
-        Uuid::new_v4().to_string()
+        None
     };
+    let uuid_str: &str = if trusted_id.is_none() {
+        Uuid::new_v4().hyphenated().encode_lower(&mut uuid_buf)
+    } else {
+        ""
+    };
+    let req_id_str: &str = trusted_id.as_deref().unwrap_or(uuid_str);
 
-    let header_val = HeaderValue::from_str(&req_id).ok();
-    req.extensions_mut().insert(RequestId(req_id.clone()));
-    if let Some(ref val) = header_val {
-        req.headers_mut().insert(header_name.clone(), val.clone());
-    }
-
+    let header_val = HeaderValue::from_bytes(req_id_str.as_bytes()).ok();
     let method = req.method().clone();
     let path = req
         .extensions()
@@ -379,15 +743,20 @@ pub async fn request_id_and_metrics_middleware(
         .map(|u| u.0.path())
         .unwrap_or_else(|| req.uri().path());
     let route = classify_http_route(path);
-    let started = Instant::now();
-    let _in_flight = state.metrics.track_in_flight();
-
     let span = tracing::info_span!(
         "http_request",
-        request_id = %req_id,
+        request_id = req_id_str,
         method = %method,
         route = route,
     );
+    let req_id_owned = trusted_id.unwrap_or_else(|| uuid_str.to_string());
+    req.extensions_mut().insert(RequestId(req_id_owned));
+    if let Some(ref val) = header_val {
+        req.headers_mut().insert(header_name.clone(), val.clone());
+    }
+
+    let started = Instant::now();
+    let _in_flight = state.metrics.track_in_flight();
     let mut resp = next.run(req).instrument(span).await;
 
     state
@@ -486,13 +855,16 @@ pub async fn metrics_handler(
     }
 
     let ws_active = state.chat.active_connection_count();
+    let player_snapshot = state.player.active_metrics_snapshot();
     let db = state.db.clone();
     let outbox = tokio::task::spawn_blocking(move || db.alert_outbox_health())
         .await
         .ok()
         .and_then(Result::ok);
 
-    let body = state.metrics.render_prometheus(ws_active, outbox.as_ref());
+    let body = state
+        .metrics
+        .render_prometheus(ws_active, outbox.as_ref(), Some(&player_snapshot));
     (
         StatusCode::OK,
         [
@@ -915,6 +1287,46 @@ mod tests {
         assert_eq!(classify_http_route("/api/hub/auth/login"), "/api/hub/auth");
         assert_eq!(classify_http_route("/api/hub/media/home"), "/api/hub/media");
         assert_eq!(
+            classify_http_route("/api/hub/media/item123/player"),
+            "/api/hub/media"
+        );
+        assert_eq!(
+            classify_http_route("/api/hub/media/item123/playback"),
+            "/api/hub/media"
+        );
+        assert_eq!(
+            classify_http_route("/api/hub/media/item123/playback/deadbeef/events"),
+            "/api/hub/media"
+        );
+        assert_eq!(
+            classify_http_route("/api/hub/media/stream"),
+            "/api/hub/media"
+        );
+        assert_eq!(
+            classify_http_route("/api/hub/media//stream/deadbeef/direct"),
+            "/api/hub/media"
+        );
+        assert_eq!(
+            classify_http_route("/api/hub/media/item123/streamsomething"),
+            "/api/hub/media"
+        );
+        assert_eq!(
+            classify_http_route("/api/hub/media/item123/stream"),
+            ROUTE_MEDIA_STREAM
+        );
+        assert_eq!(
+            classify_http_route("/api/hub/media/item123/stream/deadbeef/direct"),
+            ROUTE_MEDIA_STREAM
+        );
+        assert_eq!(
+            classify_http_route("/api/hub/media/item123/stream/deadbeef/hls/master.m3u8"),
+            ROUTE_MEDIA_STREAM
+        );
+        assert_eq!(
+            classify_http_route("/api/hub/media/item123/stream/deadbeef/hls/seg0001.m4s"),
+            ROUTE_MEDIA_STREAM
+        );
+        assert_eq!(
             classify_http_route("/api/hub/seerr/status"),
             "/api/hub/seerr"
         );
@@ -947,14 +1359,21 @@ mod tests {
             classify_http_route("/api/hub/webhooks/seerr"),
             "/api/hub/webhooks"
         );
-        assert_eq!(classify_http_route("/seerr-proxy"), "/seerr-proxy");
-        assert_eq!(classify_http_route("/seerr-proxy/discover"), "/seerr-proxy");
-        assert_eq!(classify_http_route("/seerr-proxy-other"), "static");
-        assert_eq!(classify_http_route("/_next/static/app.js"), "/seerr-proxy");
-        assert_eq!(classify_http_route("/api/v1/status"), "/seerr-proxy");
-        assert_eq!(classify_http_route("/imageproxy/poster"), "/seerr-proxy");
-        assert_eq!(classify_http_route("/avatarproxy/u1"), "/seerr-proxy");
-        assert_eq!(classify_http_route("/images/logo.png"), "/seerr-proxy");
+        assert_eq!(
+            classify_http_route("/api/hub/requests/discover"),
+            "/api/hub/requests"
+        );
+        assert_eq!(
+            classify_http_route("/api/hub/requests/title/movie/693134"),
+            "/api/hub/requests"
+        );
+        assert_eq!(classify_http_route("/seerr-proxy"), "static");
+        assert_eq!(classify_http_route("/seerr-proxy/discover"), "static");
+        assert_eq!(classify_http_route("/_next/static/app.js"), "static");
+        assert_eq!(classify_http_route("/api/v1/status"), "static");
+        assert_eq!(classify_http_route("/imageproxy/poster"), "static");
+        assert_eq!(classify_http_route("/avatarproxy/u1"), "static");
+        assert_eq!(classify_http_route("/images/logo.png"), "static");
         assert_eq!(classify_http_route("/metrics"), "/metrics");
         assert_eq!(classify_http_route("/metrics-public"), "static");
         assert_eq!(classify_http_route("/assets/app.wasm"), "static");
@@ -966,6 +1385,47 @@ mod tests {
         assert_eq!(
             escape_label_value("v1.0\\test\"line1\nline2"),
             "v1.0\\\\test\\\"line1\\nline2"
+        );
+    }
+
+    #[test]
+    fn every_classified_route_owns_one_request_counter_slot() {
+        let mut seen = std::collections::HashSet::new();
+        for route in ROUTE_PREFIXES
+            .iter()
+            .copied()
+            .chain([ROUTE_MEDIA_STREAM, "static"])
+        {
+            let idx = route_to_idx(route);
+            assert_eq!(
+                METRIC_ROUTES[idx], route,
+                "route {route} must be counted under its own label"
+            );
+            assert!(seen.insert(idx), "route {route} shares a counter slot");
+        }
+        assert_eq!(
+            seen.len(),
+            METRIC_ROUTES.len(),
+            "METRIC_ROUTES has a slot no classified route can reach"
+        );
+        assert_eq!(
+            classify_http_route("/api/hub/requests/movie/603"),
+            "/api/hub/requests"
+        );
+        assert_eq!(
+            classify_http_route("/api/hub/syncplay/rooms/ABC123"),
+            "/api/hub/syncplay"
+        );
+        assert_eq!(classify_http_route("/api/hub/sync/state"), "/api/hub/sync");
+        assert_eq!(classify_http_route("/api/hub/epg/guide"), "/api/hub/epg");
+        assert_eq!(
+            classify_http_route("/api/hub/library/items/abc123/favorite"),
+            "/api/hub/library"
+        );
+        assert_eq!(classify_http_route("/api/hub/librarian"), "static");
+        assert_eq!(
+            classify_http_route("/api/hub/push-devices"),
+            "/api/hub/push-devices"
         );
     }
 
@@ -999,7 +1459,7 @@ mod tests {
             last_error: None,
             last_error_at: None,
         };
-        let text = metrics.render_prometheus(7, Some(&outbox));
+        let text = metrics.render_prometheus(7, Some(&outbox), None);
 
         assert!(text.contains("# TYPE mchub_build_info gauge\nmchub_build_info{version=\""));
         assert!(text.contains("mchub_http_requests_in_flight 1\n"));
@@ -1023,7 +1483,7 @@ mod tests {
         drop(guard);
         // Simulate a concurrent finite-bucket increment observed before duration_count updates.
         metrics.duration_buckets[0].fetch_add(5, Ordering::Relaxed);
-        let skewed = metrics.render_prometheus(0, None);
+        let skewed = metrics.render_prometheus(0, None, None);
         assert!(skewed.contains("mchub_http_requests_in_flight 0\n"));
         assert!(!skewed.contains("mchub_alert_outbox_rows"));
         let bucket_values: Vec<u64> = skewed
@@ -1041,6 +1501,109 @@ mod tests {
         assert!(bucket_values.windows(2).all(|pair| pair[0] <= pair[1]));
         assert_eq!(bucket_values.last().copied(), Some(7));
         assert!(skewed.contains("mchub_http_request_duration_seconds_count 7\n"));
+    }
+
+    #[test]
+    fn stream_proxy_routes_are_excluded_from_short_http_duration_histogram() {
+        let metrics = Metrics::new();
+
+        // Fast JSON media route IS included in duration histogram.
+        metrics.record_request(
+            &Method::GET,
+            classify_http_route("/api/hub/media/movie-123/player"),
+            StatusCode::OK,
+            Duration::from_millis(20),
+        );
+
+        // Long-lived direct and HLS stream proxy responses MUST NOT pollute the duration histogram.
+        metrics.record_request(
+            &Method::GET,
+            classify_http_route("/api/hub/media/movie-123/stream/abcdef0123456789/direct"),
+            StatusCode::PARTIAL_CONTENT,
+            Duration::from_secs(7200),
+        );
+        metrics.record_request(
+            &Method::GET,
+            classify_http_route("/api/hub/media/movie-123/stream/abcdef0123456789/hls/master.m3u8"),
+            StatusCode::OK,
+            Duration::from_secs(120),
+        );
+
+        let text = metrics.render_prometheus(0, None, None);
+        assert!(text.contains(
+            "mchub_http_requests_total{method=\"GET\",route=\"/api/hub/media\",status_class=\"2xx\"} 1\n"
+        ));
+        assert!(text.contains(
+            "mchub_http_requests_total{method=\"GET\",route=\"/api/hub/media/:id/stream\",status_class=\"2xx\"} 2\n"
+        ));
+        assert!(text.contains("mchub_http_request_duration_seconds_count 1\n"));
+        assert!(text.contains("mchub_http_request_duration_seconds_sum 0.020000\n"));
+        assert!(text.contains("mchub_http_request_duration_seconds_bucket{le=\"0.025\"} 1\n"));
+        assert!(!text.contains("movie-123"));
+        assert!(!text.contains("abcdef0123456789"));
+    }
+
+    #[test]
+    fn player_s3_and_webpush_metrics_render_with_strict_low_cardinality() {
+        let metrics = Metrics::new();
+        metrics.record_player_negotiation(true);
+        metrics.record_player_negotiation(true);
+        metrics.record_player_negotiation(false);
+        metrics.record_player_error("negotiate", "no_compatible_stream");
+        metrics.record_player_error("direct_stream", "upstream_interrupted");
+        // Unrecognized high-cardinality values MUST collapse to "other".
+        metrics.record_player_error("user-secret-999", "item-id-deadbeef");
+
+        metrics.record_s3_backup_outcome(S3_BACKUP_OUTCOME_UPLOADED);
+        metrics.record_s3_backup_outcome(S3_BACKUP_OUTCOME_UPLOADED);
+        metrics.record_s3_backup_outcome(S3_BACKUP_OUTCOME_FAILED);
+        metrics.record_s3_backup_outcome("arbitrary-untrusted-label");
+
+        metrics.record_webpush_delivery(WEBPUSH_OUTCOME_SENT);
+        metrics.record_webpush_delivery(WEBPUSH_OUTCOME_GONE);
+        metrics.record_webpush_delivery(WEBPUSH_OUTCOME_FAILED);
+        metrics.record_webpush_delivery(WEBPUSH_OUTCOME_SKIPPED);
+        metrics.record_webpush_delivery("unexpected-outcome");
+
+        let mut by_method_and_kind = BTreeMap::new();
+        by_method_and_kind.insert(("direct_play", "vod"), 2);
+        by_method_and_kind.insert(("transcode", "live"), 1);
+        let player_snap = PlayerActiveMetricsSnapshot {
+            active_handles_total: 3,
+            by_method_and_kind,
+        };
+
+        let text = metrics.render_prometheus(0, None, Some(&player_snap));
+        assert!(text.contains("mchub_player_active_handles 3\n"));
+        assert!(text.contains(
+            "mchub_player_active_handles_by_method{play_method=\"direct_play\",media_kind=\"vod\"} 2\n"
+        ));
+        assert!(text.contains(
+            "mchub_player_active_handles_by_method{play_method=\"transcode\",media_kind=\"live\"} 1\n"
+        ));
+        assert!(text.contains(
+            "mchub_player_active_handles_by_method{play_method=\"direct_stream\",media_kind=\"vod\"} 0\n"
+        ));
+        assert!(text.contains("mchub_player_negotiations_total{outcome=\"ok\"} 2\n"));
+        assert!(text.contains("mchub_player_negotiations_total{outcome=\"error\"} 1\n"));
+        assert!(text.contains(
+            "mchub_player_errors_total{stage=\"negotiate\",reason=\"no_compatible_stream\"} 1\n"
+        ));
+        assert!(text.contains(
+            "mchub_player_errors_total{stage=\"direct_stream\",reason=\"upstream_interrupted\"} 1\n"
+        ));
+        assert!(text.contains("mchub_player_errors_total{stage=\"other\",reason=\"other\"} 1\n"));
+        assert!(text.contains("mchub_backup_s3_uploads_total{outcome=\"uploaded\"} 2\n"));
+        assert!(text.contains("mchub_backup_s3_uploads_total{outcome=\"failed\"} 2\n"));
+        assert!(text.contains("mchub_webpush_deliveries_total{outcome=\"sent\"} 1\n"));
+        assert!(text.contains("mchub_webpush_deliveries_total{outcome=\"gone\"} 1\n"));
+        assert!(text.contains("mchub_webpush_deliveries_total{outcome=\"failed\"} 2\n"));
+        assert!(text.contains("mchub_webpush_deliveries_total{outcome=\"skipped\"} 1\n"));
+
+        assert!(!text.contains("user-secret-999"));
+        assert!(!text.contains("item-id-deadbeef"));
+        assert!(!text.contains("arbitrary-untrusted-label"));
+        assert!(!text.contains("unexpected-outcome"));
     }
 
     #[test]

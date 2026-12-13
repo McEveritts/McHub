@@ -8,11 +8,12 @@ use crate::player::jf::{compare_channel_numbers, episode_neighbors};
 use crate::player::not_playable;
 use crate::player::proxy::serve_static_bytes_with_range;
 use crate::player::registry::{
-    generate_handle, new_cancel_signal, StoredSubtitleTrack, StreamHandle, UpstreamStream,
+    generate_handle, new_cancel_signal, now_epoch_ms, HandleTelemetry, StoredSubtitleTrack,
+    StreamHandle, UpstreamStream,
 };
 use crate::state::AppState;
 use axum::body::Body;
-use axum::http::{header, HeaderMap, HeaderName, StatusCode};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::Response;
 use bytes::Bytes;
 use mchub_models::{
@@ -23,6 +24,8 @@ use mchub_models::{
     SubtitleRenderer, TrickplayManifest,
 };
 use std::collections::HashMap;
+use std::sync::atomic::AtomicU64;
+use std::sync::{Mutex, RwLock};
 use std::time::Instant;
 
 const DEMO_MP4: &[u8] = include_bytes!("../../assets/demo-player/demo.mp4");
@@ -229,6 +232,33 @@ const DEMO_EPISODES: &[DemoEpisodeSpec] = &[
     },
 ];
 
+const DEMO_CATALOG_ITEM_IDS: &[&str] = &[
+    "demo-movie-dune2",
+    "demo-movie-arrival",
+    "demo-movie-wildrobot",
+    "demo-movie-interstellar",
+    "demo-movie-conclave",
+    "demo-movie-blade2049",
+    "demo-show-severance",
+    "demo-show-silo",
+    "demo-show-andor",
+    "demo-show-shogun",
+    "demo-show-slowhorses",
+    "demo-show-fallout",
+    "demo-live-espn",
+    "demo-live-cbs",
+    "demo-live-nbcsn",
+    "demo-live-bbc",
+];
+
+/// Zero-allocation check matching every item id supported by [`player_item`] in demo mode.
+pub fn is_demo_item_id(item_id: &str) -> bool {
+    if !item_id.starts_with("demo-") {
+        return false;
+    }
+    DEMO_EPISODES.iter().any(|e| e.id == item_id) || DEMO_CATALOG_ITEM_IDS.contains(&item_id)
+}
+
 /// Looks up a synthetic sibling episode for SVG artwork proxying when it does not appear directly
 /// on the demo home shelf.
 pub fn find_demo_episode_media_item(item_id: &str) -> Option<MediaItem> {
@@ -322,6 +352,7 @@ fn demo_prefs() -> PlayerServerPrefs {
         remember_audio_selections: true,
         remember_subtitle_selections: true,
         enable_next_episode_auto_play: true,
+        can_manage_subtitles: true,
     }
 }
 
@@ -656,6 +687,8 @@ pub fn start_playback(
         req.start_position_ticks.unwrap_or(0).max(0)
     };
     let now = Instant::now();
+    let play_session_id = format!("demo-{handle_id}");
+    let media_source_id = format!("demo-src-{item_id}");
     let _ = state
         .player
         .insert_if_active(
@@ -667,13 +700,15 @@ pub fn start_playback(
                 is_demo: true,
                 jf_access_token: String::new(),
                 jf_device_id: auth.session.jf_device_id.clone(),
-                play_session_id: format!("demo-{handle_id}"),
-                media_source_id: format!("demo-src-{item_id}"),
+                jf_auth_header: HeaderValue::from_static(""),
+                pinned_hls_query_suffix: String::new(),
+                play_session_id,
+                media_source_id: media_source_id.clone(),
                 live_stream_id: None,
                 upstream: UpstreamStream::Demo {
                     mime_type: "video/mp4".to_string(),
                 },
-                allowed_hls_variants: None,
+                allowed_hls_variants: RwLock::new(None),
                 subtitles: stored_subtitles,
                 font_attachments: HashMap::new(),
                 play_method: PlayMethodKind::DirectPlay,
@@ -689,13 +724,15 @@ pub fn start_playback(
                 bitrate: Some(184_000),
                 transcode_reasons: Vec::new(),
                 audio_track_codecs: HashMap::from([(1, Some("aac".to_string()))]),
-                selected_audio_index: Some(1),
-                selected_subtitle_index,
                 burn_in_subtitles: false,
-                position_ticks: start_position_ticks,
-                is_paused: false,
+                telemetry: Mutex::new(HandleTelemetry {
+                    selected_audio_index: Some(1),
+                    selected_subtitle_index,
+                    position_ticks: start_position_ticks,
+                    is_paused: false,
+                }),
                 created_at: now,
-                last_activity: now,
+                last_activity_ms: AtomicU64::new(now_epoch_ms()),
                 cancel_tx: new_cancel_signal(),
             },
             stamp,
@@ -706,7 +743,7 @@ pub fn start_playback(
     Ok(PlaybackSession {
         handle: handle_id.clone(),
         item_id: item_id.to_string(),
-        media_source_id: format!("demo-src-{item_id}"),
+        media_source_id,
         play_method: PlayMethodKind::DirectPlay,
         stream: PlaybackStream::Progressive {
             url: player_paths::stream_direct(item_id, &handle_id),
@@ -779,7 +816,7 @@ pub fn serve_subtitle(index: i32, raw_ext: &str) -> ApiResult<Response> {
 }
 
 pub fn serve_trickplay(item_id: &str, width: u32, index: u32) -> ApiResult<Response> {
-    if player_item(item_id, None).is_err() || width != 320 || index != 0 {
+    if width != 320 || index != 0 || !is_demo_item_id(item_id) {
         return Err(ApiError::NotFound("Demo trickplay sheet not found".into()));
     }
     Response::builder()
@@ -794,4 +831,40 @@ pub fn serve_trickplay(item_id: &str, width: u32, index: u32) -> ApiResult<Respo
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .body(Body::from(Bytes::from_static(DEMO_TRICKPLAY_320)))
         .map_err(|e| ApiError::Internal(format!("Failed to build demo trickplay response: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_demo_item_id_matches_player_item_coverage() {
+        let catalog = jellyfin::demo_catalog(None);
+        for item in catalog
+            .continue_watching
+            .iter()
+            .chain(catalog.recent_movies.iter())
+            .chain(catalog.recent_shows.iter())
+            .chain(catalog.live_channels.iter())
+        {
+            assert!(
+                is_demo_item_id(&item.id),
+                "missing catalog id from is_demo_item_id: {}",
+                item.id
+            );
+            assert!(player_item(&item.id, None).is_ok());
+        }
+        for ep in DEMO_EPISODES {
+            assert!(is_demo_item_id(ep.id));
+            assert!(player_item(ep.id, None).is_ok());
+        }
+        for id in DEMO_CATALOG_ITEM_IDS {
+            assert!(
+                player_item(id, None).is_ok(),
+                "stale id in DEMO_CATALOG_ITEM_IDS: {id}"
+            );
+        }
+        assert!(!is_demo_item_id("demo-nonexistent"));
+        assert!(!is_demo_item_id("not-a-demo-id"));
+    }
 }

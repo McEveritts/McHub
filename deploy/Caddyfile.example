@@ -7,9 +7,9 @@
 hub.example.com {
     encode zstd gzip
 
-    # Matches McHub's 16 MiB Seerr proxy limit and 4 MiB screenshot upload limit.
+    # Comfortably covers McHub's 4 MiB screenshot upload limit (and 2 MiB JSON API cap).
     request_body {
-        max_size 16MB
+        max_size 8MB
     }
 
     header {

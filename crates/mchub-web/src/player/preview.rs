@@ -13,6 +13,7 @@ use std::cell::{Cell, RefCell};
 
 use gloo_timers::callback::{Interval, Timeout};
 use leptos::prelude::*;
+use leptos::reactive::effect::batch;
 use mchub_models::{
     secs_to_ticks, ticks_to_secs, MediaKind, MediaSegmentKind, PlayMethodKind, PlaybackServerStats,
     PlaybackSession, PlaybackStream, PlayerAudioTrack, PlayerChapter, PlayerItem,
@@ -23,8 +24,8 @@ use mchub_models::{
 
 use super::controller::{
     OpenOptions, PlaybackStats, PlayerController, PlayerDom, PlayerError, PlayerErrorCode,
-    PlayerLocalPrefs, PlayerStatus, QualityPreference, SegmentAction, StartAt, SubtitleCue,
-    UpNextReason, UpNextState,
+    PlayerLocalPrefs, PlayerStatus, QualityPreference, StartAt, SubtitleCue, UpNextReason,
+    UpNextState,
 };
 
 const TICK_MS: u32 = 250;
@@ -73,6 +74,7 @@ thread_local! {
     static AUTO_SKIPPED: RefCell<Vec<i64>> = const { RefCell::new(Vec::new()) };
     static BUFFER_START: Cell<f64> = const { Cell::new(0.0) };
     static LIVE_PAUSED_AT_MS: Cell<Option<f64>> = const { Cell::new(None) };
+    static LAST_STATS_MS: Cell<f64> = const { Cell::new(0.0) };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -151,61 +153,64 @@ pub(super) fn start(ctrl: PlayerController, at: StartAt) {
         pending.subtitle_index,
     );
 
-    ctrl.is_live.set(session.is_live);
-    ctrl.behind_live.set(false);
-    ctrl.duration_secs.set(
-        session
-            .runtime_ticks
-            .map(ticks_to_secs)
-            .filter(|_| !session.is_live),
-    );
-    ctrl.seekable.set(
-        session
-            .runtime_ticks
-            .filter(|_| session.can_seek)
-            .map(|ticks| (0.0, ticks_to_secs(ticks))),
-    );
-    ctrl.position_secs.set(start_secs);
     BUFFER_START.with(|cell| cell.set(start_secs));
-    ctrl.selected_audio.set(session.selected_audio_index);
-    ctrl.selected_subtitle.set(session.selected_subtitle_index);
-    ctrl.selected_version
-        .set(Some(session.media_source_id.clone()));
-    ctrl.video_size.set(Some((1920, 1080)));
-    ctrl.stats.set(PlaybackStats {
-        engine: if session.is_live {
-            "hls.js".into()
-        } else {
-            "Direct".into()
-        },
-        video_resolution: Some((1920, 1080)),
-        current_level: session.is_live.then(|| "1920x1080 · 8.0 Mbps".to_string()),
-        bandwidth_estimate_bps: Some(42_000_000.0),
-        server: Some(PlaybackServerStats {
-            play_method: session.play_method,
-            transcoding: session.is_live.then(|| PlayerTranscodingInfo {
-                video_codec: Some("h264".into()),
-                audio_codec: Some("aac".into()),
-                container: Some("ts".into()),
-                is_video_direct: true,
-                is_audio_direct: false,
-                bitrate: Some(8_000_000),
-                framerate: Some(59.94),
-                completion_percentage: None,
-                width: Some(1920),
-                height: Some(1080),
-                audio_channels: Some(2),
-                hardware_acceleration: Some("vaapi".into()),
-                transcode_reasons: vec!["AudioCodecNotSupported".into()],
-            }),
-        }),
-        ..PlaybackStats::default()
-    });
-    ctrl.session.set(Some(session));
+    LAST_STATS_MS.with(|cell| cell.set(0.0));
     UP_NEXT_DISMISSED.with(|cell| cell.set(false));
     AUTO_SKIPPED.with(|cell| cell.borrow_mut().clear());
 
-    ctrl.status.set(PlayerStatus::Playing);
+    batch(|| {
+        ctrl.is_live.set(session.is_live);
+        ctrl.behind_live.set(false);
+        ctrl.duration_secs.set(
+            session
+                .runtime_ticks
+                .map(ticks_to_secs)
+                .filter(|_| !session.is_live),
+        );
+        ctrl.seekable.set(
+            session
+                .runtime_ticks
+                .filter(|_| session.can_seek)
+                .map(|ticks| (0.0, ticks_to_secs(ticks))),
+        );
+        ctrl.position_secs.set(start_secs);
+        ctrl.selected_audio.set(session.selected_audio_index);
+        ctrl.selected_subtitle.set(session.selected_subtitle_index);
+        ctrl.selected_version
+            .set(Some(session.media_source_id.clone()));
+        ctrl.video_size.set(Some((1920, 1080)));
+        ctrl.stats.set(PlaybackStats {
+            engine: if session.is_live {
+                "hls.js".into()
+            } else {
+                "Direct".into()
+            },
+            video_resolution: Some((1920, 1080)),
+            current_level: session.is_live.then(|| "1920x1080 · 8.0 Mbps".to_string()),
+            bandwidth_estimate_bps: Some(42_000_000.0),
+            server: Some(PlaybackServerStats {
+                play_method: session.play_method,
+                transcoding: session.is_live.then(|| PlayerTranscodingInfo {
+                    video_codec: Some("h264".into()),
+                    audio_codec: Some("aac".into()),
+                    container: Some("ts".into()),
+                    is_video_direct: true,
+                    is_audio_direct: false,
+                    bitrate: Some(8_000_000),
+                    framerate: Some(59.94),
+                    completion_percentage: None,
+                    width: Some(1920),
+                    height: Some(1080),
+                    audio_channels: Some(2),
+                    hardware_acceleration: Some("vaapi".into()),
+                    transcode_reasons: vec!["AudioCodecNotSupported".into()],
+                }),
+            }),
+            ..PlaybackStats::default()
+        });
+        ctrl.session.set(Some(session));
+        ctrl.status.set(PlayerStatus::Playing);
+    });
     start_ticker(ctrl);
 }
 
@@ -506,11 +511,27 @@ pub(super) fn retry(ctrl: PlayerController) {
     }
 }
 
+pub(super) fn set_stats_open(ctrl: PlayerController, open: bool) {
+    if !open {
+        return;
+    }
+    let position = ctrl.position_secs.try_get_untracked().unwrap_or(0.0);
+    let duration = ctrl.duration_secs.try_get_untracked().flatten();
+    let buffer_end = duration.map_or(position + 30.0, |d| (position + 30.0).min(d));
+    LAST_STATS_MS.with(|cell| cell.set(js_sys::Date::now()));
+    let _ = ctrl.stats.try_update(|stats| {
+        stats.buffer_ahead_secs = (buffer_end - position).max(0.0);
+        stats.total_frames = (position * 23.976) as u32;
+        stats.dropped_frames = (position / 600.0) as u32;
+    });
+}
+
 pub(super) fn close(ctrl: PlayerController) {
     stop_ticker();
     SWITCH_TIMER.with(|slot| slot.borrow_mut().take());
     SEEK_TIMER.with(|slot| slot.borrow_mut().take());
     LIVE_PAUSED_AT_MS.with(|cell| cell.set(None));
+    LAST_STATS_MS.with(|cell| cell.set(0.0));
     if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
         if doc.fullscreen_element().is_some() {
             doc.exit_fullscreen();
@@ -518,11 +539,13 @@ pub(super) fn close(ctrl: PlayerController) {
     }
     DOM.with(|slot| slot.borrow_mut().take());
     PENDING.with(|slot| slot.borrow_mut().take());
-    let _ = ctrl.status.try_set(PlayerStatus::Idle);
-    let _ = ctrl.session.try_set(None);
-    let _ = ctrl.behind_live.try_set(false);
-    let _ = ctrl.up_next.try_set(None);
-    let _ = ctrl.requested_item_id.try_set(None);
+    batch(|| {
+        let _ = ctrl.status.try_set(PlayerStatus::Idle);
+        let _ = ctrl.session.try_set(None);
+        let _ = ctrl.behind_live.try_set(false);
+        let _ = ctrl.up_next.try_set(None);
+        let _ = ctrl.requested_item_id.try_set(None);
+    });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -530,23 +553,25 @@ pub(super) fn close(ctrl: PlayerController) {
 // ---------------------------------------------------------------------------------------------
 
 fn reset_timeline(ctrl: PlayerController) {
-    ctrl.session.set(None);
-    ctrl.switching.set(false);
-    ctrl.position_secs.set(0.0);
-    ctrl.duration_secs.set(None);
-    ctrl.buffered.set(Vec::new());
-    ctrl.seekable.set(None);
-    ctrl.is_live.set(false);
-    ctrl.behind_live.set(false);
-    ctrl.seeking.set(false);
-    ctrl.active_cues.set(Vec::new());
-    ctrl.secondary_cues.set(Vec::new());
-    ctrl.active_segment.set(None);
-    ctrl.up_next.set(None);
-    ctrl.selected_audio.set(None);
-    ctrl.selected_subtitle.set(None);
-    ctrl.secondary_subtitle.set(None);
-    ctrl.selected_version.set(None);
+    batch(|| {
+        ctrl.session.set(None);
+        ctrl.switching.set(false);
+        ctrl.position_secs.set(0.0);
+        ctrl.duration_secs.set(None);
+        ctrl.buffered.set(Vec::new());
+        ctrl.seekable.set(None);
+        ctrl.is_live.set(false);
+        ctrl.behind_live.set(false);
+        ctrl.seeking.set(false);
+        ctrl.active_cues.set(Vec::new());
+        ctrl.secondary_cues.set(Vec::new());
+        ctrl.active_segment.set(None);
+        ctrl.up_next.set(None);
+        ctrl.selected_audio.set(None);
+        ctrl.selected_subtitle.set(None);
+        ctrl.secondary_subtitle.set(None);
+        ctrl.selected_version.set(None);
+    });
 }
 
 fn stop_ticker() {
@@ -586,18 +611,29 @@ fn tick(ctrl: PlayerController) {
     }
     ctrl.position_secs.set(position);
 
-    let buffer_start = BUFFER_START.with(Cell::get);
-    let buffer_end = duration.map_or(position + 30.0, |d| (position + 30.0).min(d));
-    ctrl.buffered
-        .set(vec![(buffer_start.min(position), buffer_end)]);
-    if ctrl.is_live.get_untracked() {
+    let buffer_start =
+        super::engine::quantize_quarter_sec(BUFFER_START.with(Cell::get).min(position)).max(0.0);
+    let raw_buffer_end = duration.map_or(position + 30.0, |d| (position + 30.0).min(d));
+    let buffer_end = super::engine::quantize_quarter_sec(raw_buffer_end).max(buffer_start);
+    let next_buf = vec![(buffer_start, buffer_end)];
+    if ctrl.buffered.with_untracked(|cur| cur != &next_buf) {
+        ctrl.buffered.set(next_buf);
+    }
+    if ctrl.is_live.get_untracked() && ctrl.seekable.with_untracked(Option::is_some) {
         ctrl.seekable.set(None);
     }
-    ctrl.stats.update(|stats| {
-        stats.buffer_ahead_secs = (buffer_end - position).max(0.0);
-        stats.total_frames = (position * 23.976) as u32;
-        stats.dropped_frames = (position / 600.0) as u32;
-    });
+    if ctrl.stats_open.try_get_untracked() == Some(true) {
+        let now_ms = js_sys::Date::now();
+        let last_ms = LAST_STATS_MS.with(Cell::get);
+        if now_ms - last_ms >= 1000.0 {
+            LAST_STATS_MS.with(|cell| cell.set(now_ms));
+            ctrl.stats.update(|stats| {
+                stats.buffer_ahead_secs = (raw_buffer_end - position).max(0.0);
+                stats.total_frames = (position * 23.976) as u32;
+                stats.dropped_frames = (position / 600.0) as u32;
+            });
+        }
+    }
     refresh_overlays(ctrl, position);
 }
 
@@ -607,86 +643,127 @@ fn refresh_overlays(ctrl: PlayerController, position: f64) {
     let primary_is_text = primary
         .and_then(|idx| subtitle_renderer(ctrl, idx))
         .is_some_and(|r| r == SubtitleRenderer::Text);
-    ctrl.active_cues.set(if primary_is_text {
+    let next_primary = if primary_is_text {
         cues_at(position - offset, &CUE_LINES)
     } else {
         Vec::new()
-    });
-    ctrl.secondary_cues
-        .set(if ctrl.secondary_subtitle.get_untracked().is_some() {
-            cues_at(position - offset, &SECONDARY_CUE_LINES)
-        } else {
-            Vec::new()
-        });
-
-    let Some((segments, next, autoplay_server)) = ctrl.item.with_untracked(|item| {
-        item.as_ref().map(|i| {
-            (
-                i.segments.clone(),
-                i.next.clone(),
-                i.prefs.enable_next_episode_auto_play,
-            )
-        })
-    }) else {
-        return;
     };
-    let prefs = ctrl.prefs.get_untracked();
-    let ticks = secs_to_ticks(position);
-    let current = segments
-        .iter()
-        .find(|s| s.start_ticks <= ticks && ticks < s.end_ticks)
-        .cloned();
-    let mut asking = None;
-    if let Some(segment) = current.clone() {
-        match prefs.segment_actions.for_kind(segment.kind) {
-            SegmentAction::Ask => asking = Some(segment),
-            SegmentAction::Skip => {
-                let first_time = AUTO_SKIPPED.with(|cell| {
-                    let mut skipped = cell.borrow_mut();
-                    if skipped.contains(&segment.start_ticks) {
-                        false
-                    } else {
-                        skipped.push(segment.start_ticks);
-                        true
-                    }
+    if ctrl.active_cues.with_untracked(|cur| cur != &next_primary) {
+        ctrl.active_cues.set(next_primary);
+    }
+    let next_secondary = if ctrl.secondary_subtitle.get_untracked().is_some() {
+        cues_at(position - offset, &SECONDARY_CUE_LINES)
+    } else {
+        Vec::new()
+    };
+    if ctrl
+        .secondary_cues
+        .with_untracked(|cur| cur != &next_secondary)
+    {
+        ctrl.secondary_cues.set(next_secondary);
+    }
+
+    let is_live = ctrl.is_live.get_untracked();
+    if is_live {
+        return;
+    }
+    let duration = ctrl.duration_secs.get_untracked();
+    let dismissed = UP_NEXT_DISMISSED.with(Cell::get);
+
+    enum PreviewOverlayAction {
+        None,
+        AutoSkip(f64),
+        Apply {
+            active_segment: Option<Option<PlayerMediaSegment>>,
+            up_next: Option<Option<UpNextState>>,
+        },
+    }
+
+    let action = ctrl.item.with_untracked(|item_opt| {
+        let Some(item) = item_opt.as_ref() else {
+            return PreviewOverlayAction::None;
+        };
+        ctrl.prefs.with_untracked(|prefs| {
+            let decision = AUTO_SKIPPED.with(|skipped| {
+                super::engine::evaluate_overlays_light(
+                    position,
+                    duration,
+                    false,
+                    &item.segments,
+                    item.next.is_some(),
+                    item.prefs.enable_next_episode_auto_play,
+                    prefs,
+                    &skipped.borrow(),
+                    dismissed,
+                )
+            });
+            if let Some((seg_idx, target)) = decision.auto_skip {
+                AUTO_SKIPPED.with(|skipped| {
+                    skipped
+                        .borrow_mut()
+                        .push(item.segments[seg_idx].start_ticks);
                 });
-                if first_time {
-                    seek_to(ctrl, ticks_to_secs(segment.end_ticks));
-                    return;
+                return PreviewOverlayAction::AutoSkip(target);
+            }
+            let desired_seg = decision.ask_segment_idx.map(|i| &item.segments[i]);
+            let seg_changed = ctrl
+                .active_segment
+                .with_untracked(|cur| cur.as_ref() != desired_seg);
+            let active_segment = seg_changed.then(|| desired_seg.cloned());
+
+            let up_next_changed = match (decision.up_next, item.next.as_ref()) {
+                (Some((reason, countdown)), Some(entry)) => {
+                    ctrl.up_next.with_untracked(|cur| match cur.as_ref() {
+                        Some(u) => {
+                            u.reason != reason
+                                || u.countdown_secs != countdown
+                                || u.entry.id != entry.id
+                        }
+                        None => true,
+                    })
+                }
+                _ => ctrl.up_next.with_untracked(Option::is_some),
+            };
+            let up_next = up_next_changed.then(|| {
+                decision.up_next.and_then(|(reason, countdown_secs)| {
+                    item.next.as_ref().map(|entry| UpNextState {
+                        entry: entry.clone(),
+                        countdown_secs,
+                        reason,
+                    })
+                })
+            });
+
+            if active_segment.is_none() && up_next.is_none() {
+                PreviewOverlayAction::None
+            } else {
+                PreviewOverlayAction::Apply {
+                    active_segment,
+                    up_next,
                 }
             }
-            SegmentAction::Ignore => {}
-        }
-    }
-    if ctrl.active_segment.get_untracked() != asking {
-        ctrl.active_segment.set(asking);
-    }
+        })
+    });
 
-    let Some(next) = next else {
-        return;
-    };
-    if UP_NEXT_DISMISSED.with(Cell::get) {
-        return;
-    }
-    let duration = ctrl.duration_secs.get_untracked().unwrap_or(f64::MAX);
-    let in_outro = current
-        .as_ref()
-        .is_some_and(|s| s.kind == MediaSegmentKind::Outro);
-    let near_end = position >= duration - UP_NEXT_LEAD_SECS;
-    if in_outro || near_end {
-        let autoplay = prefs.autoplay_next.unwrap_or(autoplay_server);
-        let remaining = (duration - position).max(0.0).ceil() as u32;
-        ctrl.up_next.set(Some(UpNextState {
-            entry: next,
-            countdown_secs: autoplay.then_some(remaining),
-            reason: if in_outro {
-                UpNextReason::Outro
-            } else {
-                UpNextReason::NearEnd
-            },
-        }));
-    } else if ctrl.up_next.with_untracked(Option::is_some) {
-        ctrl.up_next.set(None);
+    match action {
+        PreviewOverlayAction::None => {}
+        PreviewOverlayAction::AutoSkip(target) => {
+            if ctrl.active_segment.with_untracked(Option::is_some) {
+                ctrl.active_segment.set(None);
+            }
+            seek_to(ctrl, target);
+        }
+        PreviewOverlayAction::Apply {
+            active_segment,
+            up_next,
+        } => {
+            if let Some(seg) = active_segment {
+                ctrl.active_segment.set(seg);
+            }
+            if let Some(next) = up_next {
+                ctrl.up_next.set(next);
+            }
+        }
     }
 }
 
@@ -821,6 +898,7 @@ fn episode_fixture(item_id: &str) -> PlayerItemResponse {
             remember_audio_selections: true,
             remember_subtitle_selections: true,
             enable_next_episode_auto_play: true,
+            can_manage_subtitles: true,
         },
         chapters: [
             (0.0, "Cold open"),

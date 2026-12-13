@@ -2,14 +2,18 @@
 
 pub mod account;
 pub mod admin_pulse;
+pub mod admin_s3_backups;
 pub mod admin_updates;
 pub mod api;
+pub mod command_palette;
 pub mod components;
 pub mod dialog;
 pub mod icons;
 pub mod modals;
 pub mod pages;
 pub mod player;
+pub mod push_devices;
+pub mod remote;
 pub mod report_modal;
 pub mod sessions;
 pub mod shell;
@@ -47,7 +51,10 @@ const MAX_QUEUED_TOASTS: usize = 5;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Route {
     Home,
-    Seerr,
+    Requests,
+    /// Native library browse & title detail (`/library` and `/library/*`).
+    Library,
+    Epg,
     Discuss,
     Issues,
     Guide,
@@ -61,13 +68,17 @@ impl Route {
         let pathname = raw.split('?').next().unwrap_or("/");
         let trimmed = pathname.trim_end_matches('/');
         match trimmed {
-            "/seerr" => Route::Seerr,
+            "/requests" | "/seerr" => Route::Requests,
+            "/library" => Route::Library,
+            "/epg" => Route::Epg,
             "/discuss" => Route::Discuss,
             "/issues" => Route::Issues,
             "/guide" => Route::Guide,
             "/login" => Route::Login,
             "/watch" => Route::Watch,
-            p if p.starts_with("/seerr/") => Route::Seerr,
+            p if p.starts_with("/requests/") || p.starts_with("/seerr/") => Route::Requests,
+            p if p.starts_with("/library/") => Route::Library,
+            p if p.starts_with("/epg/") => Route::Epg,
             p if p.starts_with("/discuss/") => Route::Discuss,
             p if p.starts_with("/issues/") => Route::Issues,
             p if p.starts_with("/guide/") => Route::Guide,
@@ -80,7 +91,9 @@ impl Route {
     pub fn title(self) -> &'static str {
         match self {
             Route::Home => "Home",
-            Route::Seerr => "Requests",
+            Route::Requests => "Requests",
+            Route::Library => "Library",
+            Route::Epg => "TV Guide",
             Route::Discuss => "Chat",
             Route::Issues => "Help & Fixes",
             Route::Guide => "TV & App Setup",
@@ -92,7 +105,9 @@ impl Route {
     pub fn short_title(self) -> &'static str {
         match self {
             Route::Home => "Home",
-            Route::Seerr => "Requests",
+            Route::Requests => "Requests",
+            Route::Library => "Library",
+            Route::Epg => "Guide",
             Route::Discuss => "Chat",
             Route::Issues => "Help",
             Route::Guide => "TV Setup",
@@ -104,7 +119,9 @@ impl Route {
     pub fn subtitle(self) -> &'static str {
         match self {
             Route::Home => "Continue watching, library search, and live TV",
-            Route::Seerr => "Ask for movies and TV shows",
+            Route::Requests => "Ask for movies and TV shows",
+            Route::Library => "Browse movies, shows, collections, and favorites",
+            Route::Epg => "Live TV timetable and upcoming broadcasts",
             Route::Discuss => "Show talk and community channels",
             Route::Issues => "Report playback problems and track fixes",
             Route::Guide => "Connect your TV, phone, or computer",
@@ -114,7 +131,7 @@ impl Route {
     }
 
     pub fn is_full_bleed(self) -> bool {
-        matches!(self, Route::Seerr | Route::Discuss | Route::Watch)
+        matches!(self, Route::Discuss | Route::Watch)
     }
 
     /// Routes that cover the whole viewport (no sidebar, header, or mobile nav).
@@ -135,7 +152,9 @@ pub(crate) fn page_title_for_route_kind(
     }
     match route {
         Route::Home => "Home — McHub",
-        Route::Seerr => "Requests — McHub",
+        Route::Requests => "Requests — McHub",
+        Route::Library => "Library — McHub",
+        Route::Epg => "TV Guide — McHub",
         Route::Discuss => "Chat — McHub",
         Route::Issues => "Help & Fixes — McHub",
         Route::Guide => "TV & App Setup — McHub",
@@ -407,6 +426,9 @@ fn merge_workspace_patch(
     if next.follow_live_devices.is_some() {
         base.follow_live_devices = next.follow_live_devices;
     }
+    if next.player_prefs.is_some() {
+        base.player_prefs = next.player_prefs;
+    }
 }
 
 fn workspace_state_matches_patch(
@@ -473,6 +495,10 @@ fn workspace_state_matches_patch(
         && patch
             .follow_live_devices
             .is_none_or(|v| state.follow_live_devices == v)
+        && patch
+            .player_prefs
+            .as_ref()
+            .is_none_or(|v| state.player_prefs.as_ref() == Some(&v.sanitized()))
 }
 
 impl PendingSyncQueue {
@@ -527,6 +553,12 @@ impl PendingSyncQueue {
         self.workspace_patch
             .as_ref()
             .is_some_and(|p| p.follow_live_devices.is_some())
+    }
+
+    pub(crate) fn has_pending_player_prefs(&self) -> bool {
+        self.workspace_patch
+            .as_ref()
+            .is_some_and(|p| p.player_prefs.is_some())
     }
 
     pub(crate) fn record_draft_upsert(
@@ -742,9 +774,46 @@ pub struct AppContext {
     pending_sync: StoredValue<RefCell<PendingSyncQueue>, LocalStorage>,
 }
 
+/// Canonicalize the path published to multi-device workspace sync.
+/// For `/watch/{id}` routes, strip ephemeral query parameters like `?t=120` or `?start=resume`
+/// so seeking / return-to-watch links never cause PATCH storms or pollute other devices' resume URLs.
+pub(crate) fn canonical_sync_path(path: &str, route: Route) -> String {
+    if route == Route::Watch {
+        if let Some(id) = pages::watch::watch_item_id(path) {
+            return format!("/watch/{id}");
+        }
+    }
+    path.to_string()
+}
+
+/// Decide whether a client route transition should publish a workspace sync patch.
+/// Skips login routes and skips query-only `/watch/{id}` transitions for the same item id
+/// (e.g., `?t=` updates), preventing PATCH storms and preserving rich `Watching · <Title>` summaries.
+pub(crate) fn should_sync_route_change(
+    prev_path: &str,
+    next_path: &str,
+    next_route: Route,
+) -> bool {
+    if next_route == Route::Login {
+        return false;
+    }
+    if next_route == Route::Watch {
+        if let (Some(prev_id), Some(next_id)) = (
+            pages::watch::watch_item_id(prev_path),
+            pages::watch::watch_item_id(next_path),
+        ) {
+            if prev_id == next_id {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 impl AppContext {
     pub fn navigate(&self, path: &str) {
         let normalized = if path.is_empty() { "/" } else { path };
+        let prev_path = self.path.get_untracked();
         let prev_route = self.route.get_untracked();
         let next_route = Route::from_path(normalized);
         let watch_back = compute_watch_back_eligible(prev_route, next_route, false, false);
@@ -757,13 +826,15 @@ impl AppContext {
         self.route.set(next_route);
 
         self.clear_continuity_resume_for(normalized);
-        self.sync_route(normalized, next_route);
+        self.sync_route(&prev_path, normalized, next_route);
     }
 
     /// Drop the "continue where you left off" offer once this tab is on that path.
     fn clear_continuity_resume_for(&self, path: &str) {
         if let Some((resume_path, _, _)) = self.continuity_resume.get_untracked() {
-            if resume_path == path {
+            let same_watch = pages::watch::watch_item_id(&resume_path).is_some()
+                && pages::watch::watch_item_id(&resume_path) == pages::watch::watch_item_id(path);
+            if resume_path == path || same_watch {
                 self.continuity_resume.set(None);
             }
         }
@@ -771,14 +842,14 @@ impl AppContext {
 
     /// Record the route this tab moved to in the synced workspace state, so following devices
     /// and the continuity offer see where it is. Skipped for moves applied from another device
-    /// (`navigate_without_sync`) and for the login page.
-    fn sync_route(&self, path: &str, route: Route) {
+    /// (`navigate_without_sync`), for the login page, and for query-only `/watch/{id}` changes.
+    fn sync_route(&self, prev_path: &str, path: &str, route: Route) {
         if self.session.get_untracked().is_some()
             && !self.suppress_route_sync.get_untracked()
-            && route != Route::Login
+            && should_sync_route_change(prev_path, path, route)
         {
             let mut patch = self.new_workspace_patch();
-            patch.last_path = Some(path.to_string());
+            patch.last_path = Some(canonical_sync_path(path, route));
             patch.last_activity_summary = Some(route.title().to_string());
             self.push_workspace_patch(patch);
         }
@@ -789,6 +860,7 @@ impl AppContext {
     /// the player uses this for in-place episode, version, and channel changes.
     pub fn replace_path(&self, path: &str) {
         let normalized = if path.is_empty() { "/" } else { path };
+        let prev_path = self.path.get_untracked();
         let prev_route = self.route.get_untracked();
         let next_route = Route::from_path(normalized);
         let prev_eligible = self.can_history_back_from_watch.get_untracked();
@@ -800,7 +872,7 @@ impl AppContext {
         if prev_route != next_route {
             self.route.set(next_route);
         }
-        self.sync_route(normalized, next_route);
+        self.sync_route(&prev_path, normalized, next_route);
     }
 
     /// Open the report page from the player for `item_id`, tagging the new history entry so
@@ -915,6 +987,7 @@ impl AppContext {
             .ws_outbound_queue
             .try_with_value(|q| q.borrow_mut().clear());
         let _ = self.pending_sync.try_with_value(|q| q.borrow_mut().clear());
+        crate::player::clear_pending_player_prefs_sync();
     }
 
     pub fn handle_session_expired(&self) {
@@ -1163,6 +1236,12 @@ impl AppContext {
         self.pending_sync
             .try_with_value(|q| q.borrow().events_to_replay())
             .unwrap_or_default()
+    }
+
+    pub(crate) fn has_pending_player_prefs(&self) -> bool {
+        self.pending_sync
+            .try_with_value(|q| q.borrow().has_pending_player_prefs())
+            .unwrap_or(false)
     }
 
     pub(crate) fn ack_workspace_synced(&self, state: &UserWorkspaceState, origin_device_id: &str) {
@@ -1592,7 +1671,6 @@ impl AppContext {
     }
 
     pub fn open_discuss_with_media(&self, item: &MediaItem) {
-        let channel = item.kind.default_channel().to_string();
         let subtitle = item
             .subtitle
             .clone()
@@ -1604,12 +1682,38 @@ impl AppContext {
             kind: item.kind,
             subtitle,
             year: item.year,
+            tmdb_id: None,
         };
+        self.open_discuss_with_media_ref(media_ref);
+    }
+
+    pub fn open_discuss_with_media_ref(&self, media_ref: MediaRef) {
+        let channel = media_ref.kind.default_channel().to_string();
         self.discuss_draft.set(Some(PendingDiscussDraft {
             channel: channel.clone(),
             media_ref,
         }));
         self.navigate(&format!("/discuss?channel={channel}"));
+    }
+
+    pub fn open_issue_for_title(
+        &self,
+        kind: MediaKind,
+        item_id: Option<String>,
+        title: String,
+        detail: Option<String>,
+    ) {
+        self.issue_draft.set(Some(PendingIssueDraft {
+            media_kind: kind,
+            media_item_id: item_id,
+            media_title: title,
+            media_detail: detail,
+            platform: None,
+            from_native_player: false,
+            diagnostics: None,
+            return_position_secs: None,
+        }));
+        self.navigate("/issues?new=1");
     }
 
     pub fn open_issue_with_media(&self, item: &MediaItem) {
@@ -1621,17 +1725,12 @@ impl AppContext {
                 .map(|ch| format!("Channel {ch}"))
                 .or_else(|| item.subtitle.clone()),
         };
-        self.issue_draft.set(Some(PendingIssueDraft {
-            media_kind: item.kind,
-            media_item_id: Some(item.id.clone()),
-            media_title: item.title.clone(),
+        self.open_issue_for_title(
+            item.kind,
+            Some(item.id.clone()),
+            item.title.clone(),
             media_detail,
-            platform: None,
-            from_native_player: false,
-            diagnostics: None,
-            return_position_secs: None,
-        }));
-        self.navigate("/issues?new=1");
+        );
     }
 
     pub fn check_server_build_skew(&self) {
@@ -2041,6 +2140,7 @@ pub fn App() -> impl IntoView {
     let popstate_listener = StoredValue::new_local(None::<EventListener>);
     if let Some(window) = web_sys::window() {
         let listener = EventListener::new(&window, "popstate", move |_| {
+            let prev_path = ctx.path.get_untracked();
             let landed = format!("{}{}", api::current_pathname(), api::current_search());
             let next_path = ctx.resolve_watch_return(landed);
             let next_route = Route::from_path(&next_path);
@@ -2050,7 +2150,7 @@ pub fn App() -> impl IntoView {
             ctx.path.set(next_path.clone());
             ctx.route.set(next_route);
             ctx.clear_continuity_resume_for(&next_path);
-            ctx.sync_route(&next_path, next_route);
+            ctx.sync_route(&prev_path, &next_path, next_route);
         });
         popstate_listener.set_value(Some(listener));
         on_cleanup(move || popstate_listener.set_value(None));
@@ -2309,9 +2409,22 @@ mod tests {
         assert_eq!(page_title_for_route(None, "/login"), "Sign in — McHub");
         assert_eq!(page_title_for_route(Some(true), "/"), "Home — McHub");
         assert_eq!(
+            page_title_for_route(Some(true), "/requests"),
+            "Requests — McHub"
+        );
+        assert_eq!(
+            page_title_for_route(Some(true), "/requests/movie/42"),
+            "Requests — McHub"
+        );
+        assert_eq!(
+            page_title_for_route(Some(true), "/seerr"),
+            "Requests — McHub"
+        );
+        assert_eq!(
             page_title_for_route(Some(true), "/seerr/movie/42"),
             "Requests — McHub"
         );
+        assert!(!Route::Requests.is_full_bleed());
         assert_eq!(
             page_title_for_route(Some(true), "/discuss?channel=tv"),
             "Chat — McHub"
@@ -2531,5 +2644,93 @@ mod tests {
             false,
             false
         ));
+    }
+
+    #[test]
+    fn watch_route_sync_canonicalizes_and_skips_same_item_query_updates() {
+        assert_eq!(
+            canonical_sync_path("/watch/mov-42?t=120&start=resume", Route::Watch),
+            "/watch/mov-42"
+        );
+        assert_eq!(
+            canonical_sync_path("/discuss?channel=movies", Route::Discuss),
+            "/discuss?channel=movies"
+        );
+
+        // Navigating to /watch/mov-42 from Home DOES sync.
+        assert!(should_sync_route_change(
+            "/",
+            "/watch/mov-42?t=15",
+            Route::Watch
+        ));
+        // Updating `?t=` on the same `/watch/mov-42` does NOT re-sync (prevents PATCH storms).
+        assert!(!should_sync_route_change(
+            "/watch/mov-42?t=15",
+            "/watch/mov-42?t=90",
+            Route::Watch
+        ));
+        assert!(!should_sync_route_change(
+            "/watch/mov-42",
+            "/watch/mov-42?start=resume",
+            Route::Watch
+        ));
+        // Switching to a different episode DOES sync.
+        assert!(should_sync_route_change(
+            "/watch/ep-1",
+            "/watch/ep-2",
+            Route::Watch
+        ));
+        // Login never syncs.
+        assert!(!should_sync_route_change("/", "/login", Route::Login));
+    }
+
+    #[test]
+    fn pending_sync_queue_merges_and_acks_player_prefs() {
+        let mut q = PendingSyncQueue::default();
+        let p1 = UpdateWorkspaceStateRequest {
+            device_id: "dev-1".to_string(),
+            device_label: "Laptop".to_string(),
+            form_factor: DeviceFormFactor::Desktop,
+            last_path: Some("/watch/ep-1".to_string()),
+            ..Default::default()
+        };
+        q.record_workspace_patch(p1);
+        assert!(!q.has_pending_player_prefs());
+
+        let mut prefs = mchub_models::SyncedPlayerPrefs {
+            skip_back_secs: 0,
+            skip_forward_secs: 999,
+            autoplay_next: Some(false),
+            ..Default::default()
+        };
+        prefs.subtitle_appearance.color = mchub_models::SubtitleColor::Yellow;
+        let p2 = UpdateWorkspaceStateRequest {
+            device_id: "dev-1".to_string(),
+            device_label: "Laptop".to_string(),
+            form_factor: DeviceFormFactor::Desktop,
+            player_prefs: Some(prefs),
+            ..Default::default()
+        };
+        q.record_workspace_patch(p2);
+        assert!(q.has_pending_player_prefs());
+
+        // Stale echo without `player_prefs` must NOT ack the pending patch.
+        let stale = UserWorkspaceState {
+            last_path: "/watch/ep-1".to_string(),
+            player_prefs: None,
+            ..Default::default()
+        };
+        q.ack_workspace_synced(&stale, "dev-1", "dev-1");
+        assert!(q.has_pending_player_prefs());
+
+        // Echo with server-sanitized `player_prefs` DOES ack the pending patch.
+        let acked = UserWorkspaceState {
+            last_path: "/watch/ep-1".to_string(),
+            player_prefs: Some(prefs.sanitized()),
+            ..Default::default()
+        };
+        q.ack_workspace_synced(&acked, "dev-1", "dev-1");
+        assert!(!q.has_pending_player_prefs());
+        assert!(q.events_to_replay().is_empty());
     }
 }

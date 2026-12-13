@@ -12,13 +12,13 @@ use mchub_models::{
     ApiErrorResponse, DeleteAccountDataRequest, DeleteAccountDataResponse, NotificationKind,
     NotificationPrefsResponse, UpdateNotificationPrefsRequest, WebPushConfigResponse,
     WebPushStatusResponse, WebPushSubscriptionKeys, WebPushSubscriptionRequest,
-    WebPushUnsubscribeRequest,
+    WebPushTestResponse, WebPushUnsubscribeRequest,
 };
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::{spawn_local, JsFuture};
 use web_sys::{Headers, Request, RequestCache, RequestCredentials, RequestInit, Response};
 
-use crate::api::{api_get, api_post, api_put, focus_by_id};
+use crate::api::{api_get, api_post, api_put, focus_by_id, send_test_push, ApiErr};
 use crate::components::{Callout, Chip};
 use crate::dialog::trap_tab_in_element;
 use crate::icons::{Icon, IconName};
@@ -391,6 +391,73 @@ enum PrefSaveState {
     Failed(String),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PushTestState {
+    Idle,
+    Sending,
+    Success(String),
+    RateLimited(String),
+    Error(String),
+}
+
+fn should_show_test_push_button(vapid_enabled: bool, subscribed: bool) -> bool {
+    vapid_enabled && subscribed
+}
+
+fn format_push_test_outcome(resp: &WebPushTestResponse) -> PushTestState {
+    let server_msg = resp
+        .message
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    if resp.sent > 0 {
+        let summary = server_msg.unwrap_or_else(|| {
+            if resp.sent == 1 {
+                "Sent test notification to 1 device.".to_string()
+            } else {
+                format!("Sent test notification to {} devices.", resp.sent)
+            }
+        });
+        PushTestState::Success(summary)
+    } else if resp.attempted == 0 {
+        PushTestState::Error(server_msg.unwrap_or_else(|| {
+            "No active push subscriptions found for this account. Enable browser push alerts on a device first."
+                .to_string()
+        }))
+    } else if resp.removed_stale > 0 && resp.failed == 0 {
+        PushTestState::Error(server_msg.unwrap_or_else(|| {
+            "Removed expired push subscription. Re-enable browser push alerts on this device to receive notifications."
+                .to_string()
+        }))
+    } else {
+        PushTestState::Error(server_msg.unwrap_or_else(|| {
+            "Could not deliver the test notification. Check browser notification settings and try again."
+                .to_string()
+        }))
+    }
+}
+
+fn format_push_test_api_error(err: &ApiErr) -> PushTestState {
+    let trimmed = err.message.trim();
+    if err.status == 429 {
+        let msg = if trimmed.is_empty() {
+            "Too many test notifications sent. Wait a moment and try again.".to_string()
+        } else {
+            trimmed.to_string()
+        };
+        PushTestState::RateLimited(msg)
+    } else {
+        let msg = if trimmed.is_empty() {
+            "Could not send test notification. Please try again.".to_string()
+        } else {
+            trimmed.to_string()
+        };
+        PushTestState::Error(msg)
+    }
+}
+
 #[component]
 pub fn NotificationSettingsModal(open: RwSignal<bool>) -> impl IntoView {
     let ctx = crate::app();
@@ -408,6 +475,8 @@ pub fn NotificationSettingsModal(open: RwSignal<bool>) -> impl IntoView {
     let push_unavailable = RwSignal::new(false);
     let push_toggling = StoredValue::new(false);
     let push_load_gen = StoredValue::new(0u64);
+    let push_test_state = RwSignal::new(PushTestState::Idle);
+    let push_test_gen = StoredValue::new(0u64);
 
     let backdrop_pressed = StoredValue::new(false);
     let dialog_ref = NodeRef::<leptos::html::Div>::new();
@@ -540,6 +609,9 @@ pub fn NotificationSettingsModal(open: RwSignal<bool>) -> impl IntoView {
             save_state.set(PrefSaveState::Idle);
             load_error.set(None);
             saving_kind.set(None);
+            push_test_state.set(PushTestState::Idle);
+            let next_test_gen = push_test_gen.try_get_value().unwrap_or(0).wrapping_add(1);
+            let _ = push_test_gen.try_set_value(next_test_gen);
             load_prefs();
             load_push_state();
             spawn_local(async move {
@@ -618,6 +690,9 @@ pub fn NotificationSettingsModal(open: RwSignal<bool>) -> impl IntoView {
         let currently_subscribed = push_subscribed.get_untracked();
         let next_gen = push_load_gen.try_get_value().unwrap_or(0).wrapping_add(1);
         let _ = push_load_gen.try_set_value(next_gen);
+        let next_test_gen = push_test_gen.try_get_value().unwrap_or(0).wrapping_add(1);
+        let _ = push_test_gen.try_set_value(next_test_gen);
+        push_test_state.set(PushTestState::Idle);
         let _ = push_toggling.try_set_value(true);
         push_busy.set(true);
         if currently_subscribed {
@@ -752,6 +827,31 @@ pub fn NotificationSettingsModal(open: RwSignal<bool>) -> impl IntoView {
 
             let _ = push_toggling.try_set_value(false);
             let _ = push_busy.try_set(false);
+        });
+    };
+
+    let on_send_test_push = move || {
+        if push_busy.get_untracked()
+            || !should_show_test_push_button(
+                push_vapid_key.with_untracked(Option::is_some),
+                push_subscribed.get_untracked(),
+            )
+            || matches!(push_test_state.get_untracked(), PushTestState::Sending)
+        {
+            return;
+        }
+        let next_gen = push_test_gen.try_get_value().unwrap_or(0).wrapping_add(1);
+        let _ = push_test_gen.try_set_value(next_gen);
+        push_test_state.set(PushTestState::Sending);
+
+        spawn_local(async move {
+            let outcome = match send_test_push().await {
+                Ok(resp) => format_push_test_outcome(&resp),
+                Err(err) => format_push_test_api_error(&err),
+            };
+            if push_test_gen.try_get_value() == Some(next_gen) {
+                let _ = push_test_state.try_set(outcome);
+            }
         });
     };
 
@@ -949,6 +1049,122 @@ pub fn NotificationSettingsModal(open: RwSignal<bool>) -> impl IntoView {
                                                 <span class="mh-switch-thumb"></span>
                                             </span>
                                         </button>
+
+                                        <Show when=move || {
+                                            should_show_test_push_button(
+                                                push_vapid_key.with(Option::is_some),
+                                                push_subscribed.get(),
+                                            )
+                                        }>
+                                            <div class="mh-push-test-row">
+                                                <div class="mh-push-test-bar">
+                                                    <span class="mh-pref-copy">
+                                                        <span class="mh-pref-title">
+                                                            "Test push delivery"
+                                                        </span>
+                                                        <span
+                                                            id="notif-push-test-hint"
+                                                            class="mh-pref-hint"
+                                                        >
+                                                            "Send a quick test alert to verify notifications reach this device."
+                                                        </span>
+                                                    </span>
+                                                    <button
+                                                        id="notif-push-test-btn"
+                                                        type="button"
+                                                        class="af-v2-btn mh-push-test-btn"
+                                                        data-tone="accent"
+                                                        aria-describedby="notif-push-test-hint"
+                                                        aria-busy=move || {
+                                                            matches!(
+                                                                push_test_state.get(),
+                                                                PushTestState::Sending
+                                                            )
+                                                            .to_string()
+                                                        }
+                                                        disabled=move || {
+                                                            push_busy.get()
+                                                                || matches!(
+                                                                    push_test_state.get(),
+                                                                    PushTestState::Sending
+                                                                )
+                                                        }
+                                                        on:click=move |_| on_send_test_push()
+                                                    >
+                                                        <Icon
+                                                            name=IconName::BellRing
+                                                            class="af-icon--sm"
+                                                        />
+                                                        <span>
+                                                            {move || {
+                                                                if matches!(
+                                                                    push_test_state.get(),
+                                                                    PushTestState::Sending
+                                                                ) {
+                                                                    "Sending…"
+                                                                } else {
+                                                                    "Send test notification"
+                                                                }
+                                                            }}
+                                                        </span>
+                                                    </button>
+                                                </div>
+                                                <div
+                                                    class="mh-push-test-feedback"
+                                                    role="status"
+                                                    aria-live="polite"
+                                                    aria-atomic="true"
+                                                >
+                                                    {move || match push_test_state.get() {
+                                                        PushTestState::Idle => None,
+                                                        PushTestState::Sending => Some(
+                                                            view! {
+                                                                <span class="mh-pref-status-text">
+                                                                    <span>"Sending test notification…"</span>
+                                                                </span>
+                                                            }
+                                                            .into_any(),
+                                                        ),
+                                                        PushTestState::Success(msg) => Some(
+                                                            view! {
+                                                                <span class="mh-pref-status-text mh-pref-status-text--ok">
+                                                                    <Icon
+                                                                        name=IconName::Check
+                                                                        class="af-icon--sm"
+                                                                    />
+                                                                    <span>{msg}</span>
+                                                                </span>
+                                                            }
+                                                            .into_any(),
+                                                        ),
+                                                        PushTestState::RateLimited(msg) => Some(
+                                                            view! {
+                                                                <span class="mh-pref-status-text mh-pref-status-text--warn">
+                                                                    <Icon
+                                                                        name=IconName::Clock
+                                                                        class="af-icon--sm"
+                                                                    />
+                                                                    <span>{msg}</span>
+                                                                </span>
+                                                            }
+                                                            .into_any(),
+                                                        ),
+                                                        PushTestState::Error(msg) => Some(
+                                                            view! {
+                                                                <span class="mh-pref-status-text mh-pref-status-text--bad">
+                                                                    <Icon
+                                                                        name=IconName::CircleAlert
+                                                                        class="af-icon--sm"
+                                                                    />
+                                                                    <span>{msg}</span>
+                                                                </span>
+                                                            }
+                                                            .into_any(),
+                                                        ),
+                                                    }}
+                                                </div>
+                                            </div>
+                                        </Show>
                                     </Show>
 
                                     <div class="mh-pref-row mh-pref-row--locked">
@@ -964,6 +1180,11 @@ pub fn NotificationSettingsModal(open: RwSignal<bool>) -> impl IntoView {
                             }
                             .into_any()
                         }}
+
+                        <crate::push_devices::PushDevicesPanel
+                            open=open
+                            push_subscribed=push_subscribed
+                        />
                     </div>
 
                     <div class="mh-dialog-foot mh-account-foot">
@@ -1521,7 +1742,13 @@ pub fn YourDataModal(open: RwSignal<bool>) -> impl IntoView {
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_base64url, encode_base64url, extract_disposition_filename};
+    use super::{
+        decode_base64url, encode_base64url, extract_disposition_filename,
+        format_push_test_api_error, format_push_test_outcome, should_show_test_push_button,
+        PushTestState,
+    };
+    use crate::api::ApiErr;
+    use mchub_models::WebPushTestResponse;
 
     #[test]
     fn extracts_quoted_and_unquoted_export_filenames() {
@@ -1582,6 +1809,137 @@ mod tests {
                 None,
                 "expected None for {invalid:?}"
             );
+        }
+    }
+
+    #[test]
+    fn test_push_button_visibility_requires_enabled_and_subscribed() {
+        assert!(!should_show_test_push_button(false, false));
+        assert!(!should_show_test_push_button(false, true));
+        assert!(!should_show_test_push_button(true, false));
+        assert!(should_show_test_push_button(true, true));
+    }
+
+    #[test]
+    fn format_push_test_outcome_handles_success_empty_stale_and_failure() {
+        let ok_resp = WebPushTestResponse {
+            ok: true,
+            attempted: 2,
+            sent: 2,
+            failed: 0,
+            removed_stale: 0,
+            skipped: 0,
+            remaining_subscriptions: 2,
+            message: Some("Sent test notification to 2 devices.".to_string()),
+        };
+        assert_eq!(
+            format_push_test_outcome(&ok_resp),
+            PushTestState::Success("Sent test notification to 2 devices.".to_string())
+        );
+
+        let ok_fallback = WebPushTestResponse {
+            ok: true,
+            attempted: 1,
+            sent: 1,
+            failed: 0,
+            removed_stale: 0,
+            skipped: 0,
+            remaining_subscriptions: 1,
+            message: None,
+        };
+        assert_eq!(
+            format_push_test_outcome(&ok_fallback),
+            PushTestState::Success("Sent test notification to 1 device.".to_string())
+        );
+
+        let empty_resp = WebPushTestResponse {
+            ok: false,
+            attempted: 0,
+            sent: 0,
+            failed: 0,
+            removed_stale: 0,
+            skipped: 0,
+            remaining_subscriptions: 0,
+            message: None,
+        };
+        match format_push_test_outcome(&empty_resp) {
+            PushTestState::Error(msg) => assert!(msg.contains("No active push subscriptions")),
+            other => panic!("expected Error state, got {other:?}"),
+        }
+
+        let stale_only = WebPushTestResponse {
+            ok: false,
+            attempted: 1,
+            sent: 0,
+            failed: 0,
+            removed_stale: 1,
+            skipped: 0,
+            remaining_subscriptions: 0,
+            message: Some("Removed 1 expired push subscription.".to_string()),
+        };
+        assert_eq!(
+            format_push_test_outcome(&stale_only),
+            PushTestState::Error("Removed 1 expired push subscription.".to_string())
+        );
+
+        let failed_only = WebPushTestResponse {
+            ok: false,
+            attempted: 1,
+            sent: 0,
+            failed: 1,
+            removed_stale: 0,
+            skipped: 0,
+            remaining_subscriptions: 1,
+            message: None,
+        };
+        match format_push_test_outcome(&failed_only) {
+            PushTestState::Error(msg) => assert!(msg.contains("Could not deliver")),
+            other => panic!("expected Error state, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn format_push_test_api_error_distinguishes_429_rate_limit_from_other_errors() {
+        let rate_limited = ApiErr {
+            status: 429,
+            code: "too_many_requests".to_string(),
+            message: "Too many test notifications. Wait 45s and try again.".to_string(),
+        };
+        assert_eq!(
+            format_push_test_api_error(&rate_limited),
+            PushTestState::RateLimited(
+                "Too many test notifications. Wait 45s and try again.".to_string()
+            )
+        );
+
+        let rate_limited_empty = ApiErr {
+            status: 429,
+            code: "too_many_requests".to_string(),
+            message: "   ".to_string(),
+        };
+        match format_push_test_api_error(&rate_limited_empty) {
+            PushTestState::RateLimited(msg) => assert!(msg.contains("Too many test notifications")),
+            other => panic!("expected RateLimited fallback, got {other:?}"),
+        }
+
+        let disabled = ApiErr {
+            status: 503,
+            code: "service_unavailable".to_string(),
+            message: "Web Push notifications are not enabled.".to_string(),
+        };
+        assert_eq!(
+            format_push_test_api_error(&disabled),
+            PushTestState::Error("Web Push notifications are not enabled.".to_string())
+        );
+
+        let generic_empty = ApiErr {
+            status: 500,
+            code: "internal_error".to_string(),
+            message: String::new(),
+        };
+        match format_push_test_api_error(&generic_empty) {
+            PushTestState::Error(msg) => assert!(msg.contains("Could not send test notification")),
+            other => panic!("expected Error fallback, got {other:?}"),
         }
     }
 }

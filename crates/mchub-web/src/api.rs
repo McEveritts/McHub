@@ -90,12 +90,22 @@ pub(crate) fn should_notify_unauthorized_with_code(
     ) {
         return code != "step_up_failed";
     }
-    // Wrong Jellyseerr or account-delete passwords also return 401; only expire the McHub
+    // Wrong Seerr or account-delete passwords also return 401; only expire the McHub
     // session when the error comes from McHub's session extractor or Jellyfin revocation.
     if matches!(
         path_only,
         "/api/hub/seerr/connect" | "/api/hub/account/delete"
     ) {
+        if matches!(
+            code,
+            "seerr_auth_failed"
+                | "seerr_invalid_credentials"
+                | "seerr_not_connected"
+                | "seerr_session_expired"
+                | "invalid_credentials"
+        ) {
+            return false;
+        }
         return matches!(
             message,
             "Authentication required"
@@ -310,6 +320,93 @@ pub async fn get_json_cancellable<T: DeserializeOwned>(
     outcome.filter(|_| canceler.is_current(seq))
 }
 
+/// Response payload returned by `GET /api/hub/chat/search`.
+#[derive(Clone, Debug, Default, serde::Deserialize, PartialEq, Eq)]
+pub struct ChatSearchResponse {
+    #[serde(default)]
+    pub query: String,
+    #[serde(default)]
+    pub messages: Vec<mchub_models::ChatMessage>,
+    #[serde(default)]
+    pub has_more: bool,
+}
+
+/// Maximum pagination offset accepted by `GET /api/hub/chat/search`.
+pub const CHAT_SEARCH_MAX_OFFSET: usize = 10_000;
+
+/// Build a validated `GET /api/hub/chat/search` request URL.
+/// Returns `None` when the trimmed query is empty, exceeds `MAX_SEARCH_QUERY_CHARS`,
+/// or when `channel` is non-empty and fails slug validation.
+pub fn build_chat_search_url(
+    query: &str,
+    channel: Option<&str>,
+    limit: usize,
+    offset: usize,
+) -> Option<String> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > mchub_models::MAX_SEARCH_QUERY_CHARS {
+        return None;
+    }
+    let validated_channel = match channel.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(slug) => {
+            if !mchub_models::is_valid_channel_slug(slug) {
+                return None;
+            }
+            Some(slug)
+        }
+        None => None,
+    };
+    let max_limit = usize::try_from(mchub_models::MAX_CHAT_PAGE_LIMIT).unwrap_or(150);
+    let eff_limit = limit.clamp(1, max_limit);
+    let eff_offset = offset.min(CHAT_SEARCH_MAX_OFFSET);
+    let mut url = format!(
+        "/api/hub/chat/search?q={}&limit={eff_limit}&offset={eff_offset}",
+        encode_uri_component(trimmed)
+    );
+    if let Some(slug) = validated_channel {
+        url.push_str("&channel=");
+        url.push_str(&encode_uri_component(slug));
+    }
+    Some(url)
+}
+
+/// Search chat messages across all active channels & threads (or a single channel when
+/// `channel` is `Some`), cancelling any superseded in-flight search on `canceler`.
+pub async fn search_chat_messages(
+    query: &str,
+    channel: Option<&str>,
+    limit: usize,
+    offset: usize,
+    canceler: &RequestCanceler,
+) -> Option<Result<ChatSearchResponse, ApiErr>> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Some(Err(ApiErr {
+            status: 400,
+            code: "bad_request".to_string(),
+            message: "Search query must not be empty.".to_string(),
+        }));
+    }
+    if trimmed.chars().count() > mchub_models::MAX_SEARCH_QUERY_CHARS {
+        return Some(Err(ApiErr {
+            status: 400,
+            code: "bad_request".to_string(),
+            message: format!(
+                "Search query exceeds {} characters.",
+                mchub_models::MAX_SEARCH_QUERY_CHARS
+            ),
+        }));
+    }
+    let Some(url) = build_chat_search_url(trimmed, channel, limit, offset) else {
+        return Some(Err(ApiErr {
+            status: 400,
+            code: "bad_request".to_string(),
+            message: "Invalid channel filter.".to_string(),
+        }));
+    };
+    get_json_cancellable::<ChatSearchResponse>(&url, canceler).await
+}
+
 pub async fn api_post<B: Serialize, T: DeserializeOwned>(
     path: &str,
     body: &B,
@@ -324,6 +421,11 @@ pub async fn api_post<B: Serialize, T: DeserializeOwned>(
 
 pub async fn api_post_empty<T: DeserializeOwned>(path: &str) -> Result<T, ApiErr> {
     request_json("POST", path, None).await
+}
+
+/// Send a Web Push self-test notification to the signed-in user's registered devices.
+pub async fn send_test_push() -> Result<mchub_models::WebPushTestResponse, ApiErr> {
+    api_post_empty("/api/hub/notifications/push/test").await
 }
 
 pub async fn api_patch<B: Serialize, T: DeserializeOwned>(
@@ -1075,6 +1177,30 @@ mod tests {
             "/api/hub/issues",
             500,
             "Internal error"
+        ));
+        assert!(!should_notify_unauthorized_with_code(
+            "/api/hub/requests/bootstrap",
+            428,
+            "seerr_not_connected",
+            "Connect your Requests account to browse and request titles."
+        ));
+        assert!(!should_notify_unauthorized_with_code(
+            "/api/hub/requests/discover",
+            428,
+            "seerr_session_expired",
+            "Your Requests session expired. Please sign in again."
+        ));
+        assert!(!should_notify_unauthorized_with_code(
+            "/api/hub/seerr/connect",
+            401,
+            "seerr_invalid_credentials",
+            "Invalid credentials"
+        ));
+        assert!(should_notify_unauthorized_with_code(
+            "/api/hub/requests/bootstrap",
+            401,
+            "unauthorized",
+            "Session expired or invalid"
         ));
     }
 }

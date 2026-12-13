@@ -15,6 +15,7 @@ use axum::{
 };
 use chrono::{Duration as ChronoDuration, SecondsFormat, Utc};
 use futures::{SinkExt, StreamExt};
+use mchub_models::requests::{requests_paths, DiscoverSection};
 use mchub_models::{
     derive_issue_summary, AdminAuditEntry, AdminLivePulseResponse, AlertTestResponse, Announcement,
     AnnouncementTone, AnnouncementsResponse, BackupFileInfo, BackupStatusResponse,
@@ -25,11 +26,12 @@ use mchub_models::{
     MediaKind, MergeIssueRequest, MergeIssueResponse, MessageReactionsResponse, NotificationKind,
     NotificationReadResponse, NotificationsResponse, OpsStatusResponse, PinMessageRequest,
     Platform, PlaybackContextResponse, QuickConnectAuthorizeRequest, QuickConnectAuthorizeResponse,
-    QuickConnectStatus, RefreshMetadataResponse, ScreenshotUploadResponse, SeerrAuthType,
-    SeerrConnectRequest, SendMessageRequest, SessionResponse, SyncSnapshotResponse, SyncedDraft,
-    ThreadResponse, ToggleReactionRequest, UpcomingDrop, UpdateIssueRequest,
-    UpdateWorkspaceStateRequest, UpsertDraftRequest, UsageInsightsResponse, UserMute, UserSummary,
-    UserWorkspaceState, VoteResponse, WsClientEvent, WsServerEvent, MAX_SCREENSHOT_BYTES,
+    QuickConnectStatus, RefreshMetadataResponse, RequestBootstrapResponse, RequestsPagedTitles,
+    ScreenshotUploadResponse, SeerrAuthType, SeerrConnectRequest, SendMessageRequest,
+    SessionResponse, SyncSnapshotResponse, SyncedDraft, ThreadResponse, ToggleReactionRequest,
+    UpcomingDrop, UpdateIssueRequest, UpdateWorkspaceStateRequest, UpsertDraftRequest,
+    UsageInsightsResponse, UserMute, UserSummary, UserWorkspaceState, VoteResponse, WsClientEvent,
+    WsServerEvent, MAX_SCREENSHOT_BYTES,
 };
 use mchub_server::{build_router, config::Config, state::AppState};
 use tokio::net::TcpListener;
@@ -595,6 +597,7 @@ async fn demo_auth_chat_threads_ws_and_issues_lifecycle() {
 #[derive(Clone, Default)]
 struct MockSeerrState {
     recorded_cookies: Arc<Mutex<Vec<(String, String)>>>,
+    legacy_proxy_hits: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 async fn spawn_mock_jellyfin() -> String {
@@ -671,9 +674,14 @@ async fn spawn_mock_jellyfin() -> String {
 }
 
 async fn spawn_mock_jellyseerr() -> (String, MockSeerrState) {
+    use std::sync::atomic::Ordering;
+
     let state = MockSeerrState::default();
     let st_root = state.clone();
     let st_me = state.clone();
+    let st_quota = state.clone();
+    let st_count = state.clone();
+    let st_trending = state.clone();
 
     let app = Router::new()
         .route(
@@ -682,7 +690,8 @@ async fn spawn_mock_jellyseerr() -> (String, MockSeerrState) {
                 let mut resp = Json(serde_json::json!({
                     "id": 1,
                     "jellyfinUsername": "Sam",
-                    "email": "sam@example.com"
+                    "email": "sam@example.com",
+                    "permissions": 32
                 }))
                 .into_response();
                 resp.headers_mut().insert(
@@ -693,50 +702,18 @@ async fn spawn_mock_jellyseerr() -> (String, MockSeerrState) {
             }),
         )
         .route(
-            "/",
-            get(move |headers: HeaderMap| {
-                let st = st_root.clone();
-                async move {
-                    let cookie = headers
-                        .get(header::COOKIE)
-                        .and_then(|v| v.to_str().ok())
-                        .unwrap_or("")
-                        .to_string();
-                    st.recorded_cookies
-                        .lock()
-                        .unwrap()
-                        .push(("/".to_string(), cookie.clone()));
-
-                    if !cookie.contains("connect.sid=initial_sid") {
-                        return (StatusCode::UNAUTHORIZED, "missing initial_sid").into_response();
-                    }
-                    if cookie.contains("mchub_session") {
-                        return (StatusCode::BAD_REQUEST, "leaked mchub_session").into_response();
-                    }
-
-                    let html = "<!doctype html><html><head><title>Jellyseerr</title></head><body><a href=\"/discover\">Discover</a></body></html>";
-                    let mut resp = (StatusCode::OK, html).into_response();
-                    let h = resp.headers_mut();
-                    h.insert(
-                        header::CONTENT_TYPE,
-                        HeaderValue::from_static("text/html; charset=utf-8"),
-                    );
-                    h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
-                    h.insert(
-                        header::SET_COOKIE,
-                        HeaderValue::from_static("connect.sid=rotated_sid; Path=/; HttpOnly"),
-                    );
-                    resp
-                }
-            }),
+            "/api/v1/status",
+            get(|| async { Json(serde_json::json!({ "version": "3.0.0" })) }),
         )
         .route(
-            "/redirect-me",
+            "/api/v1/settings/public",
             get(|| async {
-                let mut resp = (StatusCode::FOUND, "").into_response();
-                resp.headers_mut()
-                    .insert(header::LOCATION, HeaderValue::from_static("/requests"));
-                resp
+                Json(serde_json::json!({
+                    "initialized": true,
+                    "movie4kEnabled": true,
+                    "series4kEnabled": true,
+                    "partialRequestsEnabled": true
+                }))
             }),
         )
         .route(
@@ -754,19 +731,134 @@ async fn spawn_mock_jellyseerr() -> (String, MockSeerrState) {
                         .unwrap()
                         .push(("/api/v1/auth/me".to_string(), cookie.clone()));
 
-                    if !cookie.contains("connect.sid=rotated_sid") {
-                        return (StatusCode::UNAUTHORIZED, "missing rotated_sid").into_response();
-                    }
                     if cookie.contains("mchub_session") {
                         return (StatusCode::BAD_REQUEST, "leaked mchub_session").into_response();
                     }
+                    if !cookie.contains("connect.sid=initial_sid")
+                        && !cookie.contains("connect.sid=rotated_sid")
+                    {
+                        return (StatusCode::UNAUTHORIZED, "missing connect.sid").into_response();
+                    }
 
-                    Json(serde_json::json!({
+                    let mut resp = Json(serde_json::json!({
                         "id": 1,
                         "jellyfinUsername": "Sam",
-                        "email": "sam@example.com"
+                        "email": "sam@example.com",
+                        "permissions": 32
+                    }))
+                    .into_response();
+                    if cookie.contains("connect.sid=initial_sid") {
+                        resp.headers_mut().insert(
+                            header::SET_COOKIE,
+                            HeaderValue::from_static("connect.sid=rotated_sid; Path=/; HttpOnly"),
+                        );
+                    }
+                    resp
+                }
+            }),
+        )
+        .route(
+            "/api/v1/user/1/quota",
+            get(move |headers: HeaderMap| {
+                let st = st_quota.clone();
+                async move {
+                    let cookie = headers
+                        .get(header::COOKIE)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    st.recorded_cookies
+                        .lock()
+                        .unwrap()
+                        .push(("/api/v1/user/1/quota".to_string(), cookie.clone()));
+                    if cookie.contains("mchub_session") {
+                        return (StatusCode::BAD_REQUEST, "leaked mchub_session").into_response();
+                    }
+                    Json(serde_json::json!({
+                        "movie": { "days": 7, "limit": 5, "used": 0, "remaining": 5, "restricted": false },
+                        "tv": { "days": 7, "limit": 5, "used": 0, "remaining": 5, "restricted": false }
                     }))
                     .into_response()
+                }
+            }),
+        )
+        .route(
+            "/api/v1/request/count",
+            get(move |headers: HeaderMap| {
+                let st = st_count.clone();
+                async move {
+                    let cookie = headers
+                        .get(header::COOKIE)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    st.recorded_cookies
+                        .lock()
+                        .unwrap()
+                        .push(("/api/v1/request/count".to_string(), cookie.clone()));
+                    if cookie.contains("mchub_session") {
+                        return (StatusCode::BAD_REQUEST, "leaked mchub_session").into_response();
+                    }
+                    Json(serde_json::json!({
+                        "total": 0,
+                        "pending": 0,
+                        "approved": 0,
+                        "processing": 0,
+                        "available": 0,
+                        "declined": 0,
+                        "failed": 0,
+                        "completed": 0
+                    }))
+                    .into_response()
+                }
+            }),
+        )
+        .route(
+            "/api/v1/discover/trending",
+            get(move |headers: HeaderMap| {
+                let st = st_trending.clone();
+                async move {
+                    let cookie = headers
+                        .get(header::COOKIE)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    st.recorded_cookies
+                        .lock()
+                        .unwrap()
+                        .push(("/api/v1/discover/trending".to_string(), cookie.clone()));
+                    if cookie.contains("mchub_session") {
+                        return (StatusCode::BAD_REQUEST, "leaked mchub_session").into_response();
+                    }
+                    if !cookie.contains("connect.sid=rotated_sid") {
+                        return (StatusCode::UNAUTHORIZED, "missing rotated_sid").into_response();
+                    }
+                    Json(serde_json::json!({
+                        "page": 1,
+                        "totalPages": 1,
+                        "totalResults": 1,
+                        "results": [
+                            {
+                                "id": 693134,
+                                "mediaType": "movie",
+                                "title": "Dune: Part Two",
+                                "overview": "Paul Atreides unites with the Fremen.",
+                                "releaseDate": "2024-02-27",
+                                "posterPath": "/dune2.jpg"
+                            }
+                        ]
+                    }))
+                    .into_response()
+                }
+            }),
+        )
+        .route(
+            "/",
+            get(move || {
+                let st = st_root.clone();
+                async move {
+                    st.legacy_proxy_hits.fetch_add(1, Ordering::SeqCst);
+                    (StatusCode::OK, "unexpected legacy proxy hit")
                 }
             }),
         );
@@ -782,13 +874,15 @@ async fn spawn_mock_jellyseerr() -> (String, MockSeerrState) {
 }
 
 #[tokio::test]
-async fn live_mock_jellyfin_and_jellyseerr_sso_proxy() {
+async fn live_mock_jellyfin_and_jellyseerr_sso_native_requests() {
+    use std::sync::atomic::Ordering;
+
     let jf_url = spawn_mock_jellyfin().await;
     let (seerr_url, seerr_state) = spawn_mock_jellyseerr().await;
     let srv = spawn_mchub(false, Some(jf_url), Some(seerr_url)).await;
     let client = test_http_client();
 
-    // 1. Login to McHub -> triggers Jellyfin auth + automatic Jellyseerr SSO
+    // 1. Login to McHub -> triggers Jellyfin auth + automatic Seerr SSO
     let login_resp = client
         .post(srv.url("/api/hub/auth/login"))
         .header(reqwest::header::ORIGIN, &srv.origin)
@@ -806,31 +900,39 @@ async fn live_mock_jellyfin_and_jellyseerr_sso_proxy() {
     assert!(session.seerr.connected);
     assert_eq!(session.seerr.username.as_deref(), Some("Sam"));
 
-    // 2. Proxy root HTML: verify header sanitization, script injection, attr rewrite, cookie rotation
-    let proxy_root_resp = client
-        .get(srv.url("/seerr-proxy/"))
+    // 2. Native Requests bootstrap: verify strict CSP (frame-src 'none'), X-Frame-Options: DENY,
+    //    no upstream Set-Cookie leakage, and cookie rotation capture on /api/v1/auth/me.
+    let boot_resp = client
+        .get(srv.url(requests_paths::bootstrap()))
         .header(reqwest::header::COOKIE, &mchub_cookie)
         .send()
         .await
-        .expect("GET /seerr-proxy/");
+        .expect("GET /api/hub/requests/bootstrap");
 
-    assert_eq!(proxy_root_resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(boot_resp.status(), reqwest::StatusCode::OK);
     assert_eq!(
-        proxy_root_resp
+        boot_resp
             .headers()
             .get(reqwest::header::X_FRAME_OPTIONS)
             .and_then(|v| v.to_str().ok()),
-        Some("SAMEORIGIN")
+        Some("DENY")
     );
-    let csp = proxy_root_resp
+    let csp = boot_resp
         .headers()
         .get(reqwest::header::CONTENT_SECURITY_POLICY)
         .and_then(|v| v.to_str().ok())
         .expect("CSP header");
-    assert!(csp.contains("frame-ancestors 'self'"));
+    assert!(
+        csp.contains("frame-src 'none'"),
+        "expected frame-src 'none' in CSP, got: {csp}"
+    );
+    assert!(
+        csp.contains("frame-ancestors 'none'"),
+        "expected frame-ancestors 'none' in CSP, got: {csp}"
+    );
 
     // Upstream Set-Cookie (connect.sid) must NEVER leak to McHub origin
-    let leaked_set_cookies: Vec<_> = proxy_root_resp
+    let leaked_set_cookies: Vec<_> = boot_resp
         .headers()
         .get_all(reqwest::header::SET_COOKIE)
         .iter()
@@ -843,36 +945,34 @@ async fn live_mock_jellyfin_and_jellyseerr_sso_proxy() {
         "upstream Set-Cookie leaked: {leaked_set_cookies:?}"
     );
 
-    let html = proxy_root_resp.text().await.expect("read proxy html");
-    assert!(html.contains(r#"<script src="/seerr-bridge.js"></script>"#));
-    assert!(html.contains(r#"href="/seerr-proxy/discover""#));
+    let boot: RequestBootstrapResponse = boot_resp.json().await.expect("parse bootstrap");
+    assert!(boot.status.connected);
+    assert_eq!(boot.seerr_user_id, Some(1));
+    assert!(boot.features.movie_4k_enabled);
+    assert!(boot.capabilities.can_request_movie);
 
-    // 3. Redirect rewriting
-    let redir_resp = client
-        .get(srv.url("/seerr-proxy/redirect-me"))
+    // 3. Subsequent native Requests discover call must send rotated_sid (and verify=true also works)
+    let trend_resp = client
+        .get(srv.url(&requests_paths::discover_section(
+            DiscoverSection::Trending,
+            1,
+        )))
         .header(reqwest::header::COOKIE, &mchub_cookie)
         .send()
         .await
-        .expect("GET /seerr-proxy/redirect-me");
-    assert_eq!(redir_resp.status(), reqwest::StatusCode::FOUND);
-    assert_eq!(
-        redir_resp
-            .headers()
-            .get(reqwest::header::LOCATION)
-            .and_then(|v| v.to_str().ok()),
-        Some("/seerr-proxy/requests")
+        .expect("GET discover trending");
+    assert_eq!(trend_resp.status(), reqwest::StatusCode::OK);
+    let trending: RequestsPagedTitles = trend_resp.json().await.expect("parse trending");
+    assert_eq!(trending.results.len(), 1);
+    assert_eq!(trending.results[0].title, "Dune: Part Two");
+    let poster_url = trending.results[0]
+        .poster_url
+        .as_deref()
+        .expect("poster_url mapped");
+    assert!(
+        poster_url.starts_with("/api/hub/requests/image/") && poster_url.ends_with("/dune2.jpg"),
+        "expected same-origin TMDB image proxy URL for dune2.jpg, got: {poster_url}"
     );
-
-    // 4. Subsequent request must send rotated_sid (and verify=true also probes /api/v1/auth/me)
-    let me_resp = client
-        .get(srv.url("/seerr-proxy/api/v1/auth/me"))
-        .header(reqwest::header::COOKIE, &mchub_cookie)
-        .send()
-        .await
-        .expect("GET /seerr-proxy/api/v1/auth/me");
-    assert_eq!(me_resp.status(), reqwest::StatusCode::OK);
-    let me_json: serde_json::Value = me_resp.json().await.expect("parse me json");
-    assert_eq!(me_json["jellyfinUsername"], "Sam");
 
     let status_verify_resp = client
         .get(srv.url("/api/hub/seerr/status?verify=true"))
@@ -885,19 +985,34 @@ async fn live_mock_jellyfin_and_jellyseerr_sso_proxy() {
     let recorded = seerr_state.recorded_cookies.lock().unwrap().clone();
     assert!(recorded
         .iter()
-        .any(|(path, c)| path == "/" && c.contains("connect.sid=initial_sid")));
+        .any(|(path, c)| path == "/api/v1/auth/me" && c.contains("connect.sid=initial_sid")));
     assert!(recorded
         .iter()
-        .any(|(path, c)| path == "/api/v1/auth/me" && c.contains("connect.sid=rotated_sid")));
+        .any(|(path, c)| path == "/api/v1/discover/trending"
+            && c.contains("connect.sid=rotated_sid")));
     assert!(recorded.iter().all(|(_, c)| !c.contains("mchub_session")));
 
-    // 5. Reject path traversal & scheme/protocol-relative tricks sent raw on the wire
-    //    (reqwest collapses `/%2e%2e/` client-side per WHATWG URL rules before sending).
-    for bad_path in [
-        "/seerr-proxy/..%2fetc/passwd",
-        "/seerr-proxy/%2e%2e/secret",
-        "/seerr-proxy//evil.com/phish",
-    ] {
+    // 4. Legacy /seerr-proxy/ is removed (never proxies upstream) and raw traversal paths still 400.
+    let legacy_resp = client
+        .get(srv.url("/seerr-proxy/"))
+        .header(reqwest::header::COOKIE, &mchub_cookie)
+        .send()
+        .await
+        .expect("GET removed /seerr-proxy/");
+    assert_eq!(
+        legacy_resp
+            .headers()
+            .get(reqwest::header::X_FRAME_OPTIONS)
+            .and_then(|v| v.to_str().ok()),
+        Some("DENY")
+    );
+    assert_eq!(
+        seerr_state.legacy_proxy_hits.load(Ordering::SeqCst),
+        0,
+        "/seerr-proxy/ must not proxy to Seerr"
+    );
+
+    for bad_path in ["/seerr-proxy/..%2fetc/passwd", "/seerr-proxy/%2e%2e/secret"] {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut stream = tokio::net::TcpStream::connect(srv.addr)
             .await
@@ -1390,7 +1505,7 @@ async fn notifications_mentions_thread_replies_issue_watchers_and_seerr_webhook(
         }));
     }
 
-    // 4. Seerr webhook: auth failures (401), Bearer secret -> alex "/", X-McHub-Webhook-Secret -> sam "/seerr"
+    // 4. Seerr webhook: auth failures (401), Bearer secret -> alex "/", X-McHub-Webhook-Secret -> sam "/requests"
     let no_auth = client
         .post(srv.url("/api/hub/webhooks/seerr"))
         .json(&serde_json::json!({ "subject": "No Secret" }))
@@ -1453,7 +1568,7 @@ async fn notifications_mentions_thread_replies_issue_watchers_and_seerr_webhook(
     assert!(sam_notifs
         .notifications
         .iter()
-        .any(|n| { n.kind == NotificationKind::SeerrAvailable && n.link_path == "/seerr" }));
+        .any(|n| { n.kind == NotificationKind::SeerrAvailable && n.link_path == "/requests" }));
 
     // 5. Mark single read and read-all
     let before_read: NotificationsResponse = client

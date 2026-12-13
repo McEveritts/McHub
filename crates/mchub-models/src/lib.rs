@@ -11,8 +11,20 @@ where
     Deserialize::deserialize(deserializer).map(Some)
 }
 
+pub mod library;
+pub use library::*;
+pub mod epg;
 pub mod player;
+pub mod push_devices;
+pub mod s3_ops;
+pub mod syncplay;
+pub use epg::*;
 pub use player::*;
+pub mod requests;
+pub use push_devices::*;
+pub use requests::*;
+pub use s3_ops::*;
+pub use syncplay::*;
 
 pub const MAX_CHAT_BODY_CHARS: usize = 4_000;
 pub const MAX_THREAD_TITLE_CHARS: usize = 120;
@@ -304,7 +316,12 @@ pub struct SeerrStatus {
     pub username: Option<String>,
     pub email: Option<String>,
     pub demo_mode: bool,
+    /// Legacy compatibility field retained for one release (defaults to `"/requests"`).
+    #[serde(default)]
     pub proxy_url: String,
+    /// Optional external browser-facing Seerr URL (`JELLYSEERR_PUBLIC_URL`) for admin escape-hatch links.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_url: Option<String>,
     pub last_error: Option<String>,
 }
 
@@ -502,6 +519,8 @@ pub struct UpcomingDrop {
     pub source: String,
     pub monitored: bool,
     pub available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tmdb_id: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -552,6 +571,8 @@ pub struct MediaRef {
     pub kind: MediaKind,
     pub subtitle: Option<String>,
     pub year: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tmdb_id: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -808,6 +829,8 @@ pub struct UserWorkspaceState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issues_detail_id: Option<String>,
     pub follow_live_devices: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub player_prefs: Option<SyncedPlayerPrefs>,
     pub updated_at: String,
 }
 
@@ -833,6 +856,7 @@ impl Default for UserWorkspaceState {
             issues_search_query: String::new(),
             issues_detail_id: None,
             follow_live_devices: false,
+            player_prefs: None,
             updated_at: String::new(),
         }
     }
@@ -884,6 +908,8 @@ pub struct UpdateWorkspaceStateRequest {
     pub issues_detail_id: Option<Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub follow_live_devices: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub player_prefs: Option<SyncedPlayerPrefs>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -1432,6 +1458,14 @@ pub enum WsServerEvent {
     SeerrStatusUpdated {
         seerr: SeerrStatus,
     },
+    RequestsUpdated {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        media_type: Option<RequestMediaKind>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tmdb_id: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<u64>,
+    },
     SyncSnapshot {
         snapshot: SyncSnapshotResponse,
     },
@@ -1876,6 +1910,61 @@ pub struct ActiveStreamSummary {
     pub is_live: bool,
 }
 
+/// Safe, secret-free metadata for an active McHub native-player stream handle surfaced
+/// in Admin Live Pulse. Never contains Jellyfin access tokens, session hashes, upstream
+/// URLs, or raw stream capability handles.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AdminNativePlayerHandle {
+    /// Opaque admin-scoped identifier used only for admin inspection and stop-handle actions.
+    pub handle_id: String,
+    pub user_id: String,
+    pub username: String,
+    pub browser: String,
+    pub media_title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_detail: Option<String>,
+    pub media_kind: MediaKind,
+    pub play_method: PlayMethodKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_codec: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_codec: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bitrate_kbps: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_label: Option<String>,
+    #[serde(default)]
+    pub subtitle_burn_in: bool,
+    pub is_paused: bool,
+    pub is_live: bool,
+    #[serde(default)]
+    pub is_demo: bool,
+    /// Seconds since this handle was negotiated.
+    pub age_secs: u64,
+    /// Seconds since the most recent playback event or stream/segment request on this handle.
+    pub idle_secs: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct NativePlayerPulseSummary {
+    pub active_handles: usize,
+    pub direct_play_count: usize,
+    pub direct_stream_count: usize,
+    pub transcode_count: usize,
+    pub live_count: usize,
+    pub paused_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handles: Vec<AdminNativePlayerHandle>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StopNativePlayerHandleResponse {
+    pub stopped: bool,
+    pub handle_id: String,
+    pub media_title: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AdminLivePulseResponse {
     pub active_streams: usize,
@@ -1892,6 +1981,8 @@ pub struct AdminLivePulseResponse {
     pub demo_mode: bool,
     #[serde(default)]
     pub jellyfin_reachable: bool,
+    #[serde(default)]
+    pub native_player: NativePlayerPulseSummary,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -2159,6 +2250,49 @@ pub struct BackupFileInfo {
     pub created_at: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum S3BackupUploadOutcome {
+    Uploaded,
+    Failed,
+}
+
+impl S3BackupUploadOutcome {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Uploaded => "uploaded",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Uploaded => "Uploaded",
+            Self::Failed => "Failed",
+        }
+    }
+}
+
+/// Safe, secret-free off-site S3 backup metadata and last upload outcome.
+/// Never includes access keys, secret keys, Authorization headers, credentials, or presigned URLs.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct S3BackupStatus {
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bucket: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_outcome: Option<S3BackupUploadOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_upload_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_filename: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BackupStatusResponse {
     pub enabled: bool,
@@ -2170,6 +2304,8 @@ pub struct BackupStatusResponse {
     pub pre_migration_backups: Vec<BackupFileInfo>,
     #[serde(default)]
     pub pre_migration_retain_count: usize,
+    #[serde(default)]
+    pub s3: S3BackupStatus,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -2355,6 +2491,182 @@ impl UpdateSchemaChange {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateSignaturePolicy {
+    #[default]
+    Auto,
+    Required,
+    Off,
+}
+
+impl UpdateSignaturePolicy {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Required => "required",
+            Self::Off => "off",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "required" => Some(Self::Required),
+            "off" => Some(Self::Off),
+            _ => None,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (v0.1.9+ required)",
+            Self::Required => "Required",
+            Self::Off => "Off",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateSignatureStatus {
+    Verified,
+    LegacyUnsigned,
+    CustomRepoUnsigned,
+    Missing,
+    Invalid,
+    Disabled,
+    #[default]
+    Unknown,
+}
+
+impl UpdateSignatureStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Verified => "verified",
+            Self::LegacyUnsigned => "legacy_unsigned",
+            Self::CustomRepoUnsigned => "custom_repo_unsigned",
+            Self::Missing => "missing",
+            Self::Invalid => "invalid",
+            Self::Disabled => "disabled",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Verified => "Signed",
+            Self::LegacyUnsigned => "Legacy checksum-only",
+            Self::CustomRepoUnsigned => "Checksum-only (custom repo)",
+            Self::Missing => "Signature required / missing",
+            Self::Invalid => "Signature invalid",
+            Self::Disabled => "Verification off",
+            Self::Unknown => "Unchecked",
+        }
+    }
+
+    pub const fn blocks_apply(self) -> bool {
+        matches!(self, Self::Missing | Self::Invalid)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateContainerHookKind {
+    Watchtower,
+    Portainer,
+    #[default]
+    Generic,
+}
+
+impl UpdateContainerHookKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Watchtower => "watchtower",
+            Self::Portainer => "portainer",
+            Self::Generic => "generic",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "watchtower" => Some(Self::Watchtower),
+            "portainer" => Some(Self::Portainer),
+            "generic" => Some(Self::Generic),
+            _ => None,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Watchtower => "Watchtower",
+            Self::Portainer => "Portainer",
+            Self::Generic => "Generic webhook",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpdateContainerHookSummary {
+    pub kind: UpdateContainerHookKind,
+    pub target_host: String,
+    #[serde(default)]
+    pub token_configured: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpdateAutoWindowSummary {
+    pub window: String,
+    pub next_start_at: String,
+    #[serde(default)]
+    pub active_now: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateReadinessStatus {
+    Pass,
+    #[default]
+    Warn,
+    Fail,
+}
+
+impl UpdateReadinessStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Warn => "warn",
+            Self::Fail => "fail",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Pass => "Pass",
+            Self::Warn => "Warn",
+            Self::Fail => "Fail",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpdateReadinessCheck {
+    pub id: String,
+    pub title: String,
+    pub status: UpdateReadinessStatus,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpdateReadinessResponse {
+    pub mode: UpdateMode,
+    pub overall: UpdateReadinessStatus,
+    pub checked_at: String,
+    pub checks: Vec<UpdateReadinessCheck>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UpdateReleaseInfo {
     pub tag: String,
@@ -2394,6 +2706,12 @@ pub struct UpdateReleaseInfo {
     pub recommended_snapshot_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pull_command: Option<String>,
+    #[serde(default)]
+    pub signature_status: UpdateSignatureStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_key_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_detail: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -2579,6 +2897,10 @@ pub struct UpdateOperationSummary {
     pub snapshot_schema_version: Option<i64>,
     #[serde(default)]
     pub has_log: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_status: Option<UpdateSignatureStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_key_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -2590,11 +2912,19 @@ pub struct UpdateStatusResponse {
     pub disabled_reason: Option<UpdateDisabledReason>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pull_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollback_pull_command: Option<String>,
     pub layout_ok: bool,
     pub recovery_required: bool,
     pub allow_ui_downgrade: bool,
     #[serde(default)]
     pub require_password: bool,
+    #[serde(default)]
+    pub signature_policy: UpdateSignaturePolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_hook: Option<UpdateContainerHookSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_window: Option<UpdateAutoWindowSummary>,
     pub current: UpdateBuildInfo,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous: Option<UpdateSlotInfo>,
@@ -2695,6 +3025,8 @@ pub struct OpsStatusResponse {
     pub last_backup_at: Option<String>,
     #[serde(default)]
     pub alert_outbox: AlertOutboxHealth,
+    #[serde(default)]
+    pub backup_s3: S3BackupStatus,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -2752,6 +3084,22 @@ impl std::fmt::Debug for WebPushUnsubscribeRequest {
 pub struct WebPushStatusResponse {
     pub ok: bool,
     pub subscription_count: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WebPushTestResponse {
+    pub ok: bool,
+    pub attempted: usize,
+    pub sent: usize,
+    pub failed: usize,
+    #[serde(default)]
+    pub removed_stale: usize,
+    #[serde(default)]
+    pub skipped: usize,
+    #[serde(default)]
+    pub remaining_subscriptions: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -3894,6 +4242,12 @@ mod tests {
                 issues_search_query: "subtitles".to_string(),
                 issues_detail_id: Some("iss-7".to_string()),
                 follow_live_devices: true,
+                player_prefs: Some(SyncedPlayerPrefs {
+                    skip_back_secs: 15,
+                    skip_forward_secs: 45,
+                    autoplay_next: Some(false),
+                    ..SyncedPlayerPrefs::default()
+                }),
                 updated_at: "2026-01-02T03:04:05Z".to_string(),
             },
             drafts: vec![SyncedDraft {
@@ -3977,6 +4331,7 @@ mod tests {
         let state_json = test_json::to_string(&default_state).expect("serialize default state");
         assert!(!state_json.contains("discuss_thread_id"));
         assert!(!state_json.contains("issues_detail_id"));
+        assert!(!state_json.contains("player_prefs"));
         let decoded_state: UserWorkspaceState =
             test_json::from_str(&state_json).expect("deserialize default state");
         assert_eq!(decoded_state, default_state);
@@ -4116,9 +4471,15 @@ mod tests {
                     username: Some("alex".to_string()),
                     email: Some("alex@example.com".to_string()),
                     demo_mode: false,
-                    proxy_url: "/seerr".to_string(),
+                    proxy_url: "/requests".to_string(),
+                    public_url: Some("https://seerr.example.com".to_string()),
                     last_error: None,
                 },
+            },
+            WsServerEvent::RequestsUpdated {
+                media_type: Some(RequestMediaKind::Movie),
+                tmdb_id: Some(693134),
+                request_id: Some(42),
             },
             WsServerEvent::SyncSnapshot {
                 snapshot: snapshot.clone(),
@@ -4263,5 +4624,60 @@ mod tests {
         .expect("deserialize populated double options");
         assert_eq!(set.discuss_thread_id, Some(Some("t-99".to_string())));
         assert_eq!(set.issues_detail_id, Some(Some("t-99".to_string())));
+    }
+
+    #[test]
+    fn workspace_state_player_prefs_backward_compatible_deserialization() {
+        // Legacy workspace state payload without `player_prefs` deserializes with `None`.
+        let legacy_state: UserWorkspaceState = test_json::from_str(
+            r#"{
+                "revision": 3,
+                "last_path": "/watch/movie-1",
+                "last_activity_summary": "Watching · Dune",
+                "last_device_id": "dev-1",
+                "last_device_label": "Desktop",
+                "theme": "dark",
+                "text_size": "normal",
+                "home_search_query": "",
+                "home_search_kind": "",
+                "discuss_channel": "tv",
+                "issues_status_filter": "",
+                "issues_media_filter": "",
+                "issues_platform_filter": "",
+                "issues_sort": "newest",
+                "issues_mine_only": false,
+                "issues_search_query": "",
+                "follow_live_devices": true,
+                "updated_at": "2026-12-12T00:00:00Z"
+            }"#,
+        )
+        .expect("deserialize legacy UserWorkspaceState");
+        assert_eq!(legacy_state.player_prefs, None);
+        assert_eq!(legacy_state.last_activity_summary, "Watching · Dune");
+
+        // Partial `player_prefs` in patch fills missing fields with defaults.
+        let partial_req: UpdateWorkspaceStateRequest = test_json::from_str(
+            r#"{
+                "device_id": "dev-1",
+                "device_label": "Desktop",
+                "player_prefs": {
+                    "skip_back_secs": 15,
+                    "subtitle_appearance": {"color": "cyan"}
+                }
+            }"#,
+        )
+        .expect("deserialize partial player_prefs patch");
+        let prefs = partial_req.player_prefs.expect("player_prefs present");
+        assert_eq!(prefs.skip_back_secs, 15);
+        assert_eq!(prefs.skip_forward_secs, DEFAULT_PLAYER_SKIP_FORWARD_SECS);
+        assert_eq!(prefs.subtitle_appearance.color, SubtitleColor::Cyan);
+        assert_eq!(prefs.subtitle_appearance.size, SubtitleSize::Normal);
+        assert_eq!(prefs.autoplay_next, None);
+
+        // Absent `player_prefs` in patch deserializes as `None`.
+        let absent_req: UpdateWorkspaceStateRequest =
+            test_json::from_str(r#"{"device_id":"dev-1","device_label":"Desktop"}"#)
+                .expect("deserialize absent player_prefs patch");
+        assert_eq!(absent_req.player_prefs, None);
     }
 }

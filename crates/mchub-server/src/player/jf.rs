@@ -7,24 +7,25 @@
 
 use crate::auth::AuthUser;
 use crate::error::{ApiError, ApiResult};
-use crate::jellyfin::build_auth_header;
+use crate::jellyfin::{build_auth_header, read_json_bounded};
 use crate::player::hls::{
     extract_transcode_reasons, is_safe_msid_segment, split_hls_transcoding_url,
     validate_attachment_delivery_url, validate_subtitle_delivery_url,
 };
 use crate::player::profile::{
-    build_device_profile, clamp_jellyfin_bitrate, effective_max_audio_channels,
+    build_device_profile, clamp_jellyfin_bitrate, effective_max_audio_channels, DeviceProfile,
 };
 use crate::player::registry::{
-    generate_handle, new_cancel_signal, InsertOutcome, ItemSummaryMeta, PlaybackStartStamp,
-    PlayerRegistry, StoredSubtitleTrack, StreamHandle, UpstreamStream,
+    generate_handle, new_cancel_signal, now_epoch_ms, HandleTelemetry, InsertOutcome,
+    ItemSummaryMeta, PlaybackStartStamp, PlayerRegistry, StoredSubtitleTrack, StreamHandle,
+    UpstreamStream,
 };
 use crate::player::{
     bad_gateway, handle_expired, no_compatible_stream, not_allowed, not_playable, rate_limited,
     service_unavailable,
 };
 use crate::state::AppState;
-use axum::http::StatusCode;
+use axum::http::{header, HeaderValue, StatusCode};
 use chrono::{DateTime, SecondsFormat, Utc};
 use futures::StreamExt;
 use mchub_models::{
@@ -36,10 +37,11 @@ use mchub_models::{
     SubtitlePlaybackMode, SubtitleRenderer, TrickplayManifest, MAX_PLAYER_CHAPTERS,
     MAX_PLAYER_EPISODES,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 const PLAYER_ITEM_FIELDS: &str =
@@ -49,6 +51,8 @@ const SEASON_EPISODES_LIMIT: usize = 500;
 const MAX_EPISODE_SCAN: usize = 5000;
 const LIVE_GUIDE_PAGE_SIZE: usize = 500;
 const MAX_LIVE_CHANNELS_SCAN: usize = 5000;
+const MULTI_PAGE_FETCH_CONCURRENCY: usize = 4;
+const MAX_PLAYBACK_INFO_BYTES: usize = 8 * 1024 * 1024;
 
 /// Per-request upper bound for best-effort upstream teardown calls (`Stopped`,
 /// `/LiveStreams/Close`, `DELETE /Videos/ActiveEncodings`, `/Sessions/Logout`).
@@ -86,7 +90,7 @@ impl TeardownCtx {
     }
 }
 
-fn jellyfin_base(state: &AppState) -> ApiResult<&str> {
+pub(crate) fn jellyfin_base(state: &AppState) -> ApiResult<&str> {
     state
         .config
         .jellyfin_url
@@ -95,7 +99,7 @@ fn jellyfin_base(state: &AppState) -> ApiResult<&str> {
         .ok_or_else(|| service_unavailable("Jellyfin server URL is not configured"))
 }
 
-async fn jf_get_required<T: serde::de::DeserializeOwned>(
+pub(crate) async fn jf_get_required<T: serde::de::DeserializeOwned>(
     state: &AppState,
     url: &str,
     auth_header: &str,
@@ -136,7 +140,7 @@ async fn jf_get_required<T: serde::de::DeserializeOwned>(
     }
 }
 
-async fn jf_get_optional<T: serde::de::DeserializeOwned>(
+pub(crate) async fn jf_get_optional<T: serde::de::DeserializeOwned>(
     state: &AppState,
     url: &str,
     auth_header: &str,
@@ -162,6 +166,14 @@ async fn jf_get_optional<T: serde::de::DeserializeOwned>(
 #[serde(rename_all = "PascalCase", default)]
 struct JfUserMe {
     configuration: Option<JfUserConfiguration>,
+    policy: Option<JfUserPolicy>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+struct JfUserPolicy {
+    is_administrator: bool,
+    enable_subtitle_management: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -384,6 +396,64 @@ struct JfSessionTranscodingInfo {
     transcode_reasons: Vec<String>,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct JfPlaybackInfoDto<'a> {
+    user_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    start_time_ticks: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    media_source_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    audio_stream_index: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subtitle_stream_index: Option<i32>,
+    max_streaming_bitrate: i32,
+    max_audio_channels: i32,
+    device_profile: &'a DeviceProfile,
+    enable_direct_play: bool,
+    enable_direct_stream: bool,
+    enable_transcoding: bool,
+    allow_video_stream_copy: bool,
+    allow_audio_stream_copy: bool,
+    auto_open_live_stream: bool,
+    always_burn_in_subtitle_when_transcoding: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct JfSessionReportBody<'a> {
+    item_id: &'a str,
+    media_source_id: &'a str,
+    play_session_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    live_stream_id: Option<&'a str>,
+    play_method: &'static str,
+    position_ticks: i64,
+    is_paused: bool,
+    is_muted: bool,
+    volume_level: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    audio_stream_index: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subtitle_stream_index: Option<i32>,
+    can_seek: bool,
+    repeat_mode: &'static str,
+    playback_order: &'static str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct JfStoppedReportBody<'a> {
+    item_id: &'a str,
+    media_source_id: &'a str,
+    play_session_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    live_stream_id: Option<&'a str>,
+    position_ticks: i64,
+    failed: bool,
+}
+
 // ---------------------------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------------------------
@@ -467,9 +537,14 @@ fn summarize_item_meta(item: &JfItemDto) -> ItemSummaryMeta {
 }
 
 fn map_user_prefs(me: Option<JfUserMe>) -> PlayerServerPrefs {
+    let can_manage_subtitles = me
+        .as_ref()
+        .and_then(|u| u.policy.as_ref())
+        .is_some_and(|p| p.enable_subtitle_management || p.is_administrator);
     let Some(cfg) = me.and_then(|u| u.configuration) else {
         return PlayerServerPrefs {
             play_default_audio_track: true,
+            can_manage_subtitles,
             ..Default::default()
         };
     };
@@ -488,7 +563,29 @@ fn map_user_prefs(me: Option<JfUserMe>) -> PlayerServerPrefs {
         remember_audio_selections: cfg.remember_audio_selections,
         remember_subtitle_selections: cfg.remember_subtitle_selections,
         enable_next_episode_auto_play: cfg.enable_next_episode_auto_play,
+        can_manage_subtitles,
     }
+}
+
+/// Checks Jellyfin `GET /Users/Me` with the caller's own token to determine whether this user is
+/// allowed to search/download remote subtitles (`EnableSubtitleManagement || IsAdministrator`).
+/// Returns `true` in Demo Mode.
+pub(crate) async fn user_can_manage_subtitles(
+    state: &AppState,
+    auth: &AuthUser,
+) -> ApiResult<bool> {
+    if crate::player::is_demo_mode(state) {
+        return Ok(true);
+    }
+    let base = jellyfin_base(state)?;
+    let auth_header = build_auth_header(&auth.session.jf_device_id, Some(&auth.jf_access_token));
+    let url = format!("{base}/Users/Me");
+    let me: JfUserMe =
+        jf_get_required(state, &url, &auth_header, "Jellyfin user profile not found").await?;
+    Ok(me
+        .policy
+        .as_ref()
+        .is_some_and(|p| p.enable_subtitle_management || p.is_administrator))
 }
 
 fn format_episode_subtitle(
@@ -583,6 +680,24 @@ fn window_around_id<T>(
     items.drain(start..start + max_len).collect()
 }
 
+fn window_slice_around_id<T: Clone>(
+    items: &[T],
+    current_id: &str,
+    max_len: usize,
+    id_fn: impl Fn(&T) -> &str,
+) -> Vec<T> {
+    if items.len() <= max_len {
+        return items.to_vec();
+    }
+    let Some(pos) = items.iter().position(|item| id_fn(item) == current_id) else {
+        return items[..max_len].to_vec();
+    };
+    let half = max_len / 2;
+    let max_start = items.len() - max_len;
+    let start = pos.saturating_sub(half).min(max_start);
+    items[start..start + max_len].to_vec()
+}
+
 fn rfc3339_gte(a: &str, b: &str) -> bool {
     match (
         DateTime::parse_from_rfc3339(a.trim()),
@@ -603,6 +718,7 @@ fn rfc3339_eq(a: &str, b: &str) -> bool {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn fetch_series_episodes_window(
     state: &AppState,
     base: &str,
@@ -611,13 +727,21 @@ async fn fetch_series_episodes_window(
     current_id: &str,
     current_season: Option<u32>,
     auth_header: &str,
+    prefetched_first: Option<(JfItemsEnvelope, usize)>,
 ) -> Vec<JfItemDto> {
-    let first_url = format!(
-        "{base}/Shows/{series_id}/Episodes?userId={uid}&fields=Overview&enableUserData=true&startIndex=0&limit={MAX_PLAYER_EPISODES}"
-    );
-    let Some(first) = jf_get_optional::<JfItemsEnvelope>(state, &first_url, auth_header).await
-    else {
-        return Vec::new();
+    let (first, first_limit) = match prefetched_first {
+        Some((env, limit)) => (env, limit),
+        None => {
+            let first_url = format!(
+                "{base}/Shows/{series_id}/Episodes?userId={uid}&fields=Overview&enableUserData=true&startIndex=0&limit={MAX_PLAYER_EPISODES}"
+            );
+            let Some(env) =
+                jf_get_optional::<JfItemsEnvelope>(state, &first_url, auth_header).await
+            else {
+                return Vec::new();
+            };
+            (env, MAX_PLAYER_EPISODES)
+        }
     };
     let mut total_hint = first.total_record_count;
     let mut raw_fetched = first.items.len();
@@ -645,33 +769,73 @@ async fn fetch_series_episodes_window(
             })
     };
 
-    if raw_fetched >= MAX_PLAYER_EPISODES && !has_full_window(&all) {
-        while raw_fetched < MAX_EPISODE_SCAN && total_hint.is_none_or(|t| raw_fetched < t) {
-            let page_url = format!(
-                "{base}/Shows/{series_id}/Episodes?userId={uid}&fields=Overview&enableUserData=true&startIndex={raw_fetched}&limit={MAX_PLAYER_EPISODES}"
-            );
-            let Some(page) =
-                jf_get_optional::<JfItemsEnvelope>(state, &page_url, auth_header).await
-            else {
-                break;
-            };
-            if page.total_record_count.is_some() {
-                total_hint = page.total_record_count;
-            }
-            let page_len = page.items.len();
-            if page_len == 0 {
-                break;
-            }
-            raw_fetched = raw_fetched.saturating_add(page_len);
-            let mut added = 0usize;
-            for ep in page.items {
-                if seen.insert(ep.id.clone()) {
-                    all.push(ep);
-                    added += 1;
+    if raw_fetched >= first_limit && !has_full_window(&all) {
+        if let Some(total) = total_hint {
+            let capped_total = total.min(MAX_EPISODE_SCAN);
+            let starts: Vec<usize> = (raw_fetched..capped_total)
+                .step_by(MAX_PLAYER_EPISODES)
+                .collect();
+            'batches: for batch in starts.chunks(MULTI_PAGE_FETCH_CONCURRENCY) {
+                let pages: Vec<Option<JfItemsEnvelope>> = futures::stream::iter(batch.iter().copied())
+                    .map(|start| {
+                        let page_url = format!(
+                            "{base}/Shows/{series_id}/Episodes?userId={uid}&fields=Overview&enableUserData=true&startIndex={start}&limit={MAX_PLAYER_EPISODES}"
+                        );
+                        async move {
+                            jf_get_optional::<JfItemsEnvelope>(state, &page_url, auth_header).await
+                        }
+                    })
+                    .buffered(MULTI_PAGE_FETCH_CONCURRENCY)
+                    .collect()
+                    .await;
+                for page_opt in pages {
+                    let Some(page) = page_opt else {
+                        break 'batches;
+                    };
+                    let page_len = page.items.len();
+                    if page_len == 0 {
+                        break 'batches;
+                    }
+                    let mut added = 0usize;
+                    for ep in page.items {
+                        if seen.insert(ep.id.clone()) {
+                            all.push(ep);
+                            added += 1;
+                        }
+                    }
+                    if added == 0 || page_len < MAX_PLAYER_EPISODES || has_full_window(&all) {
+                        break 'batches;
+                    }
                 }
             }
-            if added == 0 || page_len < MAX_PLAYER_EPISODES || has_full_window(&all) {
-                break;
+        } else {
+            while raw_fetched < MAX_EPISODE_SCAN && total_hint.is_none_or(|t| raw_fetched < t) {
+                let page_url = format!(
+                    "{base}/Shows/{series_id}/Episodes?userId={uid}&fields=Overview&enableUserData=true&startIndex={raw_fetched}&limit={MAX_PLAYER_EPISODES}"
+                );
+                let Some(page) =
+                    jf_get_optional::<JfItemsEnvelope>(state, &page_url, auth_header).await
+                else {
+                    break;
+                };
+                if page.total_record_count.is_some() {
+                    total_hint = page.total_record_count;
+                }
+                let page_len = page.items.len();
+                if page_len == 0 {
+                    break;
+                }
+                raw_fetched = raw_fetched.saturating_add(page_len);
+                let mut added = 0usize;
+                for ep in page.items {
+                    if seen.insert(ep.id.clone()) {
+                        all.push(ep);
+                        added += 1;
+                    }
+                }
+                if added == 0 || page_len < MAX_PLAYER_EPISODES || has_full_window(&all) {
+                    break;
+                }
             }
         }
     }
@@ -686,10 +850,69 @@ async fn fetch_all_live_channels(
     uid: &str,
     auth_header: &str,
 ) -> Vec<JfItemDto> {
-    let mut all = Vec::new();
-    let mut seen = HashSet::new();
-    let mut start_index = 0usize;
-    let mut total_hint: Option<usize> = None;
+    let first_url = format!(
+        "{base}/LiveTv/Channels?userId={uid}&startIndex=0&limit={LIVE_GUIDE_PAGE_SIZE}&sortBy=SortName&addCurrentProgram=true"
+    );
+    let Some(first) = jf_get_optional::<JfItemsEnvelope>(state, &first_url, auth_header).await
+    else {
+        return Vec::new();
+    };
+    let mut total_hint = first.total_record_count;
+    let first_len = first.items.len();
+    let expected_cap = total_hint
+        .map(|t| t.min(MAX_LIVE_CHANNELS_SCAN))
+        .unwrap_or(first_len);
+    let mut all = Vec::with_capacity(expected_cap);
+    let mut seen = HashSet::with_capacity(expected_cap);
+    for ch in first.items {
+        if seen.insert(ch.id.clone()) {
+            all.push(ch);
+        }
+    }
+    if first_len == 0 || first_len < LIVE_GUIDE_PAGE_SIZE {
+        return all;
+    }
+
+    if let Some(total) = total_hint {
+        let capped_total = total.min(MAX_LIVE_CHANNELS_SCAN);
+        let starts: Vec<usize> = (first_len..capped_total)
+            .step_by(LIVE_GUIDE_PAGE_SIZE)
+            .collect();
+        if !starts.is_empty() {
+            let pages: Vec<Option<JfItemsEnvelope>> = futures::stream::iter(starts)
+                .map(|start| {
+                    let url = format!(
+                        "{base}/LiveTv/Channels?userId={uid}&startIndex={start}&limit={LIVE_GUIDE_PAGE_SIZE}&sortBy=SortName&addCurrentProgram=true"
+                    );
+                    async move { jf_get_optional::<JfItemsEnvelope>(state, &url, auth_header).await }
+                })
+                .buffered(MULTI_PAGE_FETCH_CONCURRENCY)
+                .collect()
+                .await;
+            for page_opt in pages {
+                let Some(page) = page_opt else {
+                    break;
+                };
+                let page_len = page.items.len();
+                if page_len == 0 {
+                    break;
+                }
+                let mut added = 0usize;
+                for ch in page.items {
+                    if seen.insert(ch.id.clone()) {
+                        all.push(ch);
+                        added += 1;
+                    }
+                }
+                if added == 0 || page_len < LIVE_GUIDE_PAGE_SIZE {
+                    break;
+                }
+            }
+        }
+        return all;
+    }
+
+    let mut start_index = first_len;
     while start_index < MAX_LIVE_CHANNELS_SCAN && total_hint.is_none_or(|t| start_index < t) {
         let url = format!(
             "{base}/LiveTv/Channels?userId={uid}&startIndex={start_index}&limit={LIVE_GUIDE_PAGE_SIZE}&sortBy=SortName&addCurrentProgram=true"
@@ -779,44 +1002,71 @@ pub fn episode_neighbors(
         return (prev, next);
     }
 
-    let regular: Vec<&PlayerQueueEntry> = episodes
-        .iter()
-        .filter(|e| e.season_number != Some(0))
-        .collect();
-    let Some(pos) = regular.iter().position(|e| e.id == current_id) else {
-        return (None, None);
-    };
-    let prev = pos
-        .checked_sub(1)
-        .and_then(|i| regular.get(i))
-        .copied()
-        .cloned();
-    let next = regular.get(pos + 1).copied().cloned();
-    (prev, next)
+    let mut prev: Option<&PlayerQueueEntry> = None;
+    let mut found = false;
+    for ep in episodes {
+        if ep.season_number == Some(0) {
+            continue;
+        }
+        if found {
+            return (prev.cloned(), Some(ep.clone()));
+        }
+        if ep.id == current_id {
+            found = true;
+        } else {
+            prev = Some(ep);
+        }
+    }
+    if found {
+        (prev.cloned(), None)
+    } else {
+        (None, None)
+    }
+}
+
+fn cmp_ascii_case_insensitive(a: &str, b: &str) -> Ordering {
+    a.bytes()
+        .map(|c| c.to_ascii_lowercase())
+        .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
+}
+
+fn valid_numeric_channel_str(raw: Option<&str>) -> Option<&str> {
+    let s = raw?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    for seg in s.split('.') {
+        seg.parse::<u64>().ok()?;
+    }
+    Some(s)
 }
 
 /// Compares broadcast channel numbers numerically (e.g. `"4.1"` < `"101"` < `"206"`), falling
-/// back to ASCII case-insensitive lexical ordering.
+/// back to ASCII case-insensitive lexical ordering without heap allocations.
 pub fn compare_channel_numbers(a: Option<&str>, b: Option<&str>) -> Ordering {
-    fn parse_parts(raw: Option<&str>) -> Option<Vec<u64>> {
-        let s = raw?.trim();
-        if s.is_empty() {
-            return None;
+    match (valid_numeric_channel_str(a), valid_numeric_channel_str(b)) {
+        (Some(sa), Some(sb)) => {
+            let mut ia = sa.split('.');
+            let mut ib = sb.split('.');
+            loop {
+                match (ia.next(), ib.next()) {
+                    (Some(pa), Some(pb)) => {
+                        let na = pa.parse::<u64>().unwrap_or(0);
+                        let nb = pb.parse::<u64>().unwrap_or(0);
+                        match na.cmp(&nb) {
+                            Ordering::Equal => continue,
+                            ord => return ord,
+                        }
+                    }
+                    (Some(_), None) => return Ordering::Greater,
+                    (None, Some(_)) => return Ordering::Less,
+                    (None, None) => return Ordering::Equal,
+                }
+            }
         }
-        let mut out = Vec::new();
-        for seg in s.split('.') {
-            out.push(seg.parse::<u64>().ok()?);
-        }
-        Some(out)
-    }
-    match (parse_parts(a), parse_parts(b)) {
-        (Some(pa), Some(pb)) => pa.cmp(&pb),
         (Some(_), None) => Ordering::Less,
         (None, Some(_)) => Ordering::Greater,
-        (None, None) => a
-            .unwrap_or("")
-            .to_ascii_lowercase()
-            .cmp(&b.unwrap_or("").to_ascii_lowercase()),
+        (None, None) => cmp_ascii_case_insensitive(a.unwrap_or(""), b.unwrap_or("")),
     }
 }
 
@@ -978,10 +1228,42 @@ pub async fn fetch_player_item(
 
     let initial_url =
         format!("{base}/Items/{requested_id}?userId={uid}&fields={PLAYER_ITEM_FIELDS}");
-    let initial: JfItemDto =
-        jf_get_required(state, &initial_url, &auth_header, "Media item not found").await?;
+    let me_url = format!("{base}/Users/Me");
+    let speculative_segs_url = format!("{base}/MediaSegments/{requested_id}");
+    let cached_prefs = state.player.get_user_prefs(&auth.session.user.id);
 
-    let (item, resolved_from) = match initial.item_type.as_deref() {
+    // Wave 1: fetch the target item, user prefs (on cache miss), and speculative MediaSegments
+    // concurrently in a single RTT. Speculative segments are discarded for Series/Season/TvChannel.
+    let (initial_res, me_res, speculative_segs) = tokio::join!(
+        jf_get_required::<JfItemDto>(state, &initial_url, &auth_header, "Media item not found"),
+        async {
+            if cached_prefs.is_some() {
+                None
+            } else {
+                jf_get_optional::<JfUserMe>(state, &me_url, &auth_header).await
+            }
+        },
+        jf_get_optional::<JfMediaSegmentsEnvelope>(state, &speculative_segs_url, &auth_header),
+    );
+
+    let prefs = match cached_prefs {
+        Some(p) => p,
+        None => {
+            let has_me = me_res.is_some();
+            let mapped = map_user_prefs(me_res);
+            if has_me {
+                state
+                    .player
+                    .cache_user_prefs(&auth.session.user.id, mapped.clone());
+            }
+            mapped
+        }
+    };
+
+    let initial = initial_res?;
+    let mut prefetched_series_episodes: Option<(String, JfItemsEnvelope, usize)> = None;
+
+    let (item, resolved_from, segs_res) = match initial.item_type.as_deref() {
         Some("Series") => {
             let next_up_url =
                 format!("{base}/Shows/NextUp?seriesId={requested_id}&userId={uid}&limit=1");
@@ -995,34 +1277,44 @@ pub async fn fetch_player_item(
                 Some(id) => id,
                 None => {
                     let eps_url = format!(
-                        "{base}/Shows/{requested_id}/Episodes?userId={uid}&limit={SERIES_FALLBACK_EPISODES_LIMIT}"
+                        "{base}/Shows/{requested_id}/Episodes?userId={uid}&fields=Overview&enableUserData=true&startIndex=0&limit={SERIES_FALLBACK_EPISODES_LIMIT}"
                     );
-                    let eps = jf_get_required::<JfItemsEnvelope>(
+                    let eps_env = jf_get_required::<JfItemsEnvelope>(
                         state,
                         &eps_url,
                         &auth_header,
                         "This series has no playable episodes",
                     )
-                    .await?
-                    .items;
-                    eps.iter()
+                    .await?;
+                    let chosen = eps_env
+                        .items
+                        .iter()
                         .find(|e| e.parent_index_number != Some(0) && is_safe_media_id(&e.id))
-                        .or_else(|| eps.iter().find(|e| is_safe_media_id(&e.id)))
+                        .or_else(|| eps_env.items.iter().find(|e| is_safe_media_id(&e.id)))
                         .map(|e| e.id.clone())
-                        .ok_or_else(|| not_playable("This series has no playable episodes"))?
+                        .ok_or_else(|| not_playable("This series has no playable episodes"))?;
+                    prefetched_series_episodes = Some((
+                        requested_id.to_string(),
+                        eps_env,
+                        SERIES_FALLBACK_EPISODES_LIMIT,
+                    ));
+                    chosen
                 }
             };
 
             let resolved_url =
                 format!("{base}/Items/{chosen_id}?userId={uid}&fields={PLAYER_ITEM_FIELDS}");
-            let resolved: JfItemDto = jf_get_required(
-                state,
-                &resolved_url,
-                &auth_header,
-                "Resolved episode not found",
-            )
-            .await?;
-            (resolved, Some(requested_id.to_string()))
+            let resolved_segs_url = format!("{base}/MediaSegments/{chosen_id}");
+            let (resolved_res, resolved_segs) = tokio::join!(
+                jf_get_required::<JfItemDto>(
+                    state,
+                    &resolved_url,
+                    &auth_header,
+                    "Resolved episode not found",
+                ),
+                jf_get_optional::<JfMediaSegmentsEnvelope>(state, &resolved_segs_url, &auth_header),
+            );
+            (resolved_res?, Some(requested_id.to_string()), resolved_segs)
         }
         Some("Season") => {
             let series_id = initial
@@ -1053,16 +1345,19 @@ pub async fn fetch_player_item(
 
             let resolved_url =
                 format!("{base}/Items/{chosen_id}?userId={uid}&fields={PLAYER_ITEM_FIELDS}");
-            let resolved: JfItemDto = jf_get_required(
-                state,
-                &resolved_url,
-                &auth_header,
-                "Resolved episode not found",
-            )
-            .await?;
-            (resolved, Some(requested_id.to_string()))
+            let resolved_segs_url = format!("{base}/MediaSegments/{chosen_id}");
+            let (resolved_res, resolved_segs) = tokio::join!(
+                jf_get_required::<JfItemDto>(
+                    state,
+                    &resolved_url,
+                    &auth_header,
+                    "Resolved episode not found",
+                ),
+                jf_get_optional::<JfMediaSegmentsEnvelope>(state, &resolved_segs_url, &auth_header),
+            );
+            (resolved_res?, Some(requested_id.to_string()), resolved_segs)
         }
-        _ => (initial, None),
+        _ => (initial, None, speculative_segs),
     };
 
     if !is_playable_type(item.item_type.as_deref()) || !is_safe_media_id(&item.id) {
@@ -1074,17 +1369,26 @@ pub async fn fetch_player_item(
     let is_live = item.item_type.as_deref() == Some("TvChannel");
     let is_episode = item.item_type.as_deref() == Some("Episode");
     let item_id = item.id.clone();
+    let segs_res = if is_live { None } else { segs_res };
 
     state
         .player
         .cache_item_meta(&auth.session.user.id, &item_id, summarize_item_meta(&item));
 
-    let me_url = format!("{base}/Users/Me");
-    let segs_url = format!("{base}/MediaSegments/{item_id}");
     let episode_series_id = if is_episode {
         item.series_id
             .as_deref()
             .filter(|sid| is_safe_media_id(sid))
+    } else {
+        None
+    };
+    let matching_prefetched = match (prefetched_series_episodes, episode_series_id) {
+        (Some((sid, env, limit)), Some(target_sid)) if sid == target_sid => Some((env, limit)),
+        _ => None,
+    };
+
+    let cached_live_guide = if is_live {
+        state.player.get_live_guide(&auth.session.user.id)
     } else {
         None
     };
@@ -1099,15 +1403,7 @@ pub async fn fetch_player_item(
         )
     });
 
-    let (me_res, segs_res, eps_items, live_ch_res, live_progs_res, live_guide_items) = tokio::join!(
-        jf_get_optional::<JfUserMe>(state, &me_url, &auth_header),
-        async {
-            if is_live {
-                None
-            } else {
-                jf_get_optional::<JfMediaSegmentsEnvelope>(state, &segs_url, &auth_header).await
-            }
-        },
+    let (eps_items, live_ch_res, live_progs_res, live_guide_items) = tokio::join!(
         async {
             match episode_series_id {
                 Some(sid) => {
@@ -1119,6 +1415,7 @@ pub async fn fetch_player_item(
                         &item_id,
                         item.parent_index_number,
                         &auth_header,
+                        matching_prefetched,
                     )
                     .await
                 }
@@ -1138,15 +1435,13 @@ pub async fn fetch_player_item(
             }
         },
         async {
-            if is_live {
+            if is_live && cached_live_guide.is_none() {
                 fetch_all_live_channels(state, base, &uid, &auth_header).await
             } else {
                 Vec::new()
             }
         },
     );
-
-    let prefs = map_user_prefs(me_res);
 
     let chapters: Vec<PlayerChapter> = item
         .chapters
@@ -1257,43 +1552,55 @@ pub async fn fetch_player_item(
             next_program_start: next_prog.and_then(|p| p.start_date.clone()),
         });
 
-        let mut raw_channels = live_guide_items;
-        raw_channels.retain(|ch| is_safe_media_id(&ch.id));
-        raw_channels.sort_by(|a, b| {
-            let na = a.channel_number.as_deref().or(a.number.as_deref());
-            let nb = b.channel_number.as_deref().or(b.number.as_deref());
-            compare_channel_numbers(na, nb).then_with(|| {
-                a.name
-                    .to_ascii_lowercase()
-                    .cmp(&b.name.to_ascii_lowercase())
-            })
-        });
-        let all_guide: Vec<PlayerQueueEntry> = raw_channels
-            .into_iter()
-            .map(|ch| {
-                let num = non_empty_trimmed(ch.channel_number.or(ch.number));
-                let title = match num {
-                    Some(n) => format!("{n} · {}", ch.name),
-                    None => ch.name,
-                };
-                PlayerQueueEntry {
-                    image_url: ch
-                        .image_tags
-                        .contains_key("Primary")
-                        .then(|| player_paths::image(&ch.id, "primary")),
-                    id: ch.id,
-                    title,
-                    subtitle: ch.current_program.and_then(|p| non_empty_trimmed(p.name)),
-                    kind: MediaKind::LiveTv,
-                    season_number: None,
-                    episode_number: None,
-                    runtime_ticks: None,
-                    resume_position_ticks: 0,
-                    played: false,
-                    played_percentage: None,
+        let all_guide: Arc<Vec<PlayerQueueEntry>> = match cached_live_guide {
+            Some(cached) => cached,
+            None => {
+                let mut raw_channels = live_guide_items;
+                raw_channels.retain(|ch| is_safe_media_id(&ch.id));
+                raw_channels.sort_by(|a, b| {
+                    let na = a.channel_number.as_deref().or(a.number.as_deref());
+                    let nb = b.channel_number.as_deref().or(b.number.as_deref());
+                    compare_channel_numbers(na, nb)
+                        .then_with(|| cmp_ascii_case_insensitive(&a.name, &b.name))
+                });
+                let built: Arc<Vec<PlayerQueueEntry>> = Arc::new(
+                    raw_channels
+                        .into_iter()
+                        .map(|ch| {
+                            let num = non_empty_trimmed(ch.channel_number.or(ch.number));
+                            let title = match num {
+                                Some(n) => format!("{n} · {}", ch.name),
+                                None => ch.name,
+                            };
+                            PlayerQueueEntry {
+                                image_url: ch
+                                    .image_tags
+                                    .contains_key("Primary")
+                                    .then(|| player_paths::image(&ch.id, "primary")),
+                                id: ch.id,
+                                title,
+                                subtitle: ch
+                                    .current_program
+                                    .and_then(|p| non_empty_trimmed(p.name)),
+                                kind: MediaKind::LiveTv,
+                                season_number: None,
+                                episode_number: None,
+                                runtime_ticks: None,
+                                resume_position_ticks: 0,
+                                played: false,
+                                played_percentage: None,
+                            }
+                        })
+                        .collect(),
+                );
+                if !built.is_empty() {
+                    state
+                        .player
+                        .cache_live_guide(&auth.session.user.id, Arc::clone(&built));
                 }
-            })
-            .collect();
+                built
+            }
+        };
         let (prev, next) = if all_guide.len() > 1 {
             if let Some(pos) = all_guide.iter().position(|c| c.id == item_id) {
                 let prev_idx = (pos + all_guide.len() - 1) % all_guide.len();
@@ -1308,7 +1615,7 @@ pub async fn fetch_player_item(
         } else {
             (None, None)
         };
-        let guide = window_around_id(all_guide, &item_id, MAX_PLAYER_EPISODES, |c| &c.id);
+        let guide = window_slice_around_id(&all_guide, &item_id, MAX_PLAYER_EPISODES, |c| &c.id);
         (guide, prev, next)
     } else if is_episode {
         let series_id_fallback = item.series_id.as_deref().filter(|s| is_safe_media_id(s));
@@ -1465,19 +1772,17 @@ async fn resolve_item_summary(
     Ok(meta)
 }
 
-fn collect_live_stream_ids_from_value(raw: &serde_json::Value) -> Vec<String> {
+fn collect_live_stream_ids(pb: &JfPlaybackInfoResponse) -> Vec<String> {
     let mut ids = Vec::new();
-    if let Some(sources) = raw.get("MediaSources").and_then(|v| v.as_array()) {
-        for src in sources {
-            if let Some(lsid) = src
-                .get("LiveStreamId")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                if !ids.iter().any(|existing| existing == lsid) {
-                    ids.push(lsid.to_string());
-                }
+    for src in &pb.media_sources {
+        if let Some(lsid) = src
+            .live_stream_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !ids.iter().any(|existing| existing == lsid) {
+                ids.push(lsid.to_string());
             }
         }
     }
@@ -1518,14 +1823,6 @@ async fn start_playback_inner(
     let allow_audio_stream_copy = req.allow_audio_stream_copy.unwrap_or(true);
     let start_position_ticks = req.start_position_ticks.unwrap_or(0).max(0);
 
-    let mut dto = serde_json::Map::new();
-    dto.insert("UserId".into(), serde_json::json!(&auth.session.user.id));
-    if req.start_position_ticks.is_some() {
-        dto.insert(
-            "StartTimeTicks".into(),
-            serde_json::json!(start_position_ticks),
-        );
-    }
     // Jellyfin 12.4 ignores AudioStreamIndex and SubtitleStreamIndex in PlaybackInfoDto unless
     // MediaSourceId is also populated. Default to the item's primary non-live media source when
     // the caller specifies explicit track indices without specifying a version id.
@@ -1540,59 +1837,31 @@ async fn start_playback_inner(
         } else {
             None
         });
-    if let Some(msid) = effective_msid {
-        dto.insert("MediaSourceId".into(), serde_json::json!(msid));
-    }
-    if let Some(idx) = req.audio_stream_index {
-        dto.insert("AudioStreamIndex".into(), serde_json::json!(idx));
-    }
-    if let Some(idx) = req.subtitle_stream_index {
-        dto.insert("SubtitleStreamIndex".into(), serde_json::json!(idx));
-    }
-    dto.insert(
-        "MaxStreamingBitrate".into(),
-        serde_json::json!(clamp_jellyfin_bitrate(req.max_streaming_bitrate)),
-    );
-    dto.insert(
-        "MaxAudioChannels".into(),
-        serde_json::json!(i32::from(effective_max_audio_channels(&req.capabilities))),
-    );
-    dto.insert(
-        "DeviceProfile".into(),
-        serde_json::to_value(&device_profile)?,
-    );
-    dto.insert(
-        "EnableDirectPlay".into(),
-        serde_json::json!(enable_direct_play),
-    );
-    dto.insert(
-        "EnableDirectStream".into(),
-        serde_json::json!(enable_direct_stream),
-    );
-    dto.insert("EnableTranscoding".into(), serde_json::json!(true));
-    dto.insert(
-        "AllowVideoStreamCopy".into(),
-        serde_json::json!(allow_video_stream_copy),
-    );
-    dto.insert(
-        "AllowAudioStreamCopy".into(),
-        serde_json::json!(allow_audio_stream_copy),
-    );
-    dto.insert(
-        "AutoOpenLiveStream".into(),
-        serde_json::json!(item_meta.is_live),
-    );
-    dto.insert(
-        "AlwaysBurnInSubtitleWhenTranscoding".into(),
-        serde_json::json!(burn_in),
-    );
+
+    let dto = JfPlaybackInfoDto {
+        user_id: &auth.session.user.id,
+        start_time_ticks: req.start_position_ticks.map(|_| start_position_ticks),
+        media_source_id: effective_msid,
+        audio_stream_index: req.audio_stream_index,
+        subtitle_stream_index: req.subtitle_stream_index,
+        max_streaming_bitrate: clamp_jellyfin_bitrate(req.max_streaming_bitrate),
+        max_audio_channels: i32::from(effective_max_audio_channels(&req.capabilities)),
+        device_profile: &device_profile,
+        enable_direct_play,
+        enable_direct_stream,
+        enable_transcoding: true,
+        allow_video_stream_copy,
+        allow_audio_stream_copy,
+        auto_open_live_stream: item_meta.is_live,
+        always_burn_in_subtitle_when_transcoding: burn_in,
+    };
 
     let url = format!("{base}/Items/{item_id}/PlaybackInfo");
     let resp = state
         .http
         .post(&url)
         .header("Authorization", &auth_header)
-        .json(&serde_json::Value::Object(dto))
+        .json(&dto)
         .send()
         .await
         .map_err(|err| {
@@ -1632,11 +1901,14 @@ async fn start_playback_inner(
         )));
     }
 
-    let raw_pb: serde_json::Value = resp.json().await.map_err(|err| {
-        tracing::warn!(error = %err.without_url(), "Failed decoding Jellyfin PlaybackInfo JSON");
-        bad_gateway("Invalid playback negotiation response from Jellyfin")
-    })?;
-    let opened_live_stream_ids = collect_live_stream_ids_from_value(&raw_pb);
+    let pb: JfPlaybackInfoResponse =
+        read_json_bounded(resp, MAX_PLAYBACK_INFO_BYTES, "Jellyfin PlaybackInfo")
+            .await
+            .map_err(|err| {
+                tracing::warn!(error = %err, "Failed decoding Jellyfin PlaybackInfo JSON");
+                bad_gateway("Invalid playback negotiation response from Jellyfin")
+            })?;
+    let opened_live_stream_ids = collect_live_stream_ids(&pb);
     let ctx = TeardownCtx::from_state(state);
 
     let (session, outcome) = match finalize_playback_info(
@@ -1650,7 +1922,7 @@ async fn start_playback_inner(
         enable_direct_stream,
         start_position_ticks,
         stamp,
-        raw_pb,
+        pb,
     ) {
         Ok(ok) => ok,
         Err(err) => {
@@ -1667,29 +1939,35 @@ async fn start_playback_inner(
         }
     };
 
-    if let Some(old) = outcome.replaced {
-        if !old.is_demo {
-            if old.item_id != item_id {
-                // Switching to a different item (e.g. next episode): treat as a normal stop so
-                // Jellyfin records resume/played state and releases the live stream reference.
-                old.cancel();
-                report_stopped_and_close_ctx(&ctx, &old, false).await;
-            } else {
-                // Same-item stream renegotiation: tear down the old transcode and ALWAYS release
-                // the old handle's live-stream reference (even when Jellyfin returns the same
-                // shared LiveStreamId, because AutoOpenLiveStream increments the consumer count).
-                stop_active_encodings_ctx(&ctx, &old).await;
-                if let Some(ref old_live) = old.live_stream_id {
-                    close_live_stream_raw(&ctx, &old.jf_device_id, &old.jf_access_token, old_live)
-                        .await;
+    let replaced_fut = async {
+        if let Some(old) = outcome.replaced {
+            if !old.is_demo {
+                if old.item_id != item_id {
+                    // Switching to a different item (e.g. next episode): treat as a normal stop so
+                    // Jellyfin records resume/played state and releases the live stream reference.
+                    old.cancel();
+                    report_stopped_and_close_ctx(&ctx, &old, false).await;
+                } else {
+                    // Same-item stream renegotiation: tear down the old transcode and ALWAYS release
+                    // the old handle's live-stream reference (even when Jellyfin returns the same
+                    // shared LiveStreamId, because AutoOpenLiveStream increments the consumer count).
+                    let enc_fut = stop_active_encodings_ctx(&ctx, &old);
+                    let close_fut = async {
+                        if let Some(ref old_live) = old.live_stream_id {
+                            close_live_stream_with_auth(&ctx, &old.jf_auth_header, old_live).await;
+                        }
+                    };
+                    tokio::join!(enc_fut, close_fut);
                 }
             }
         }
-    }
-
-    if !outcome.evicted.is_empty() {
-        stop_handles_batch(&ctx, outcome.evicted, false).await;
-    }
+    };
+    let evicted_fut = async {
+        if !outcome.evicted.is_empty() {
+            stop_handles_batch(&ctx, outcome.evicted, false).await;
+        }
+    };
+    tokio::join!(replaced_fut, evicted_fut);
 
     Ok(session)
 }
@@ -1706,13 +1984,8 @@ fn finalize_playback_info(
     enable_direct_stream: bool,
     start_position_ticks: i64,
     stamp: PlaybackStartStamp,
-    raw_pb: serde_json::Value,
+    pb: JfPlaybackInfoResponse,
 ) -> ApiResult<(PlaybackSession, InsertOutcome)> {
-    let pb: JfPlaybackInfoResponse = serde_json::from_value(raw_pb).map_err(|err| {
-        tracing::warn!(error = %err, "Failed decoding Jellyfin PlaybackInfo payload");
-        bad_gateway("Invalid playback negotiation response from Jellyfin")
-    })?;
-
     if let Some(ref code) = pb.error_code {
         return match code.as_str() {
             "NotAllowed" => Err(not_allowed("Playback of this item is not allowed")),
@@ -2000,6 +2273,14 @@ fn finalize_playback_info(
         .and_then(|c| c.clone())
         .or_else(|| audio_tracks.first().and_then(|t| t.codec.clone()));
     let now = Instant::now();
+    let jf_auth_header =
+        StreamHandle::build_jf_auth_header(&auth.session.jf_device_id, &auth.jf_access_token);
+    let pinned_hls_query_suffix = StreamHandle::build_pinned_suffix(
+        &auth.session.jf_device_id,
+        &play_session_id,
+        &chosen.id,
+        live_stream_id.as_deref(),
+    );
     let record = StreamHandle {
         handle: handle_id.clone(),
         session_token_hash: auth.session.token_hash.clone(),
@@ -2008,11 +2289,13 @@ fn finalize_playback_info(
         is_demo: false,
         jf_access_token: auth.jf_access_token.clone(),
         jf_device_id: auth.session.jf_device_id.clone(),
+        jf_auth_header,
+        pinned_hls_query_suffix,
         play_session_id,
         media_source_id: chosen.id.clone(),
         live_stream_id,
         upstream,
-        allowed_hls_variants: None,
+        allowed_hls_variants: RwLock::new(None),
         subtitles: stored_subtitles,
         font_attachments,
         play_method,
@@ -2028,13 +2311,15 @@ fn finalize_playback_info(
         bitrate: chosen.bitrate,
         transcode_reasons: transcode_reasons.clone(),
         audio_track_codecs,
-        selected_audio_index,
-        selected_subtitle_index,
         burn_in_subtitles: burn_in,
-        position_ticks: start_position_ticks,
-        is_paused: false,
+        telemetry: Mutex::new(HandleTelemetry {
+            selected_audio_index,
+            selected_subtitle_index,
+            position_ticks: start_position_ticks,
+            is_paused: false,
+        }),
         created_at: now,
-        last_activity: now,
+        last_activity_ms: AtomicU64::new(now_epoch_ms()),
         cancel_tx: new_cancel_signal(),
     };
 
@@ -2100,47 +2385,27 @@ fn build_direct_upstream_path(
     format!("{base_path}?{query}")
 }
 
-fn build_session_report_body(
-    handle: &StreamHandle,
+fn build_session_report_body<'a>(
+    handle: &'a StreamHandle,
+    telem: HandleTelemetry,
     req: &PlaybackEventRequest,
-) -> serde_json::Value {
-    let mut map = serde_json::Map::new();
-    map.insert("ItemId".into(), serde_json::json!(&handle.item_id));
-    map.insert(
-        "MediaSourceId".into(),
-        serde_json::json!(&handle.media_source_id),
-    );
-    map.insert(
-        "PlaySessionId".into(),
-        serde_json::json!(&handle.play_session_id),
-    );
-    if let Some(ref lsid) = handle.live_stream_id {
-        map.insert("LiveStreamId".into(), serde_json::json!(lsid));
+) -> JfSessionReportBody<'a> {
+    JfSessionReportBody {
+        item_id: &handle.item_id,
+        media_source_id: &handle.media_source_id,
+        play_session_id: &handle.play_session_id,
+        live_stream_id: handle.live_stream_id.as_deref(),
+        play_method: play_method_to_jf(handle.play_method),
+        position_ticks: telem.position_ticks.max(0),
+        is_paused: telem.is_paused,
+        is_muted: req.is_muted,
+        volume_level: req.volume_level.min(100),
+        audio_stream_index: req.audio_stream_index.or(telem.selected_audio_index),
+        subtitle_stream_index: req.subtitle_stream_index.or(telem.selected_subtitle_index),
+        can_seek: handle.can_seek,
+        repeat_mode: "RepeatNone",
+        playback_order: "Default",
     }
-    map.insert(
-        "PlayMethod".into(),
-        serde_json::json!(play_method_to_jf(handle.play_method)),
-    );
-    map.insert(
-        "PositionTicks".into(),
-        serde_json::json!(handle.position_ticks.max(0)),
-    );
-    map.insert("IsPaused".into(), serde_json::json!(handle.is_paused));
-    map.insert("IsMuted".into(), serde_json::json!(req.is_muted));
-    map.insert(
-        "VolumeLevel".into(),
-        serde_json::json!(req.volume_level.min(100)),
-    );
-    if let Some(idx) = req.audio_stream_index.or(handle.selected_audio_index) {
-        map.insert("AudioStreamIndex".into(), serde_json::json!(idx));
-    }
-    if let Some(idx) = req.subtitle_stream_index.or(handle.selected_subtitle_index) {
-        map.insert("SubtitleStreamIndex".into(), serde_json::json!(idx));
-    }
-    map.insert("CanSeek".into(), serde_json::json!(handle.can_seek));
-    map.insert("RepeatMode".into(), serde_json::json!("RepeatNone"));
-    map.insert("PlaybackOrder".into(), serde_json::json!("Default"));
-    serde_json::Value::Object(map)
 }
 
 pub async fn handle_event(
@@ -2203,7 +2468,6 @@ pub async fn handle_event(
     }
 
     let base = jellyfin_base(state)?;
-    let auth_header = build_auth_header(&handle.jf_device_id, Some(&handle.jf_access_token));
 
     // `Start` and progress-type reports set the device session's Now Playing, so they wait for a
     // stop still in flight on the same device (see `PlayerRegistry::device_report_lock`). Pings
@@ -2219,11 +2483,12 @@ pub async fn handle_event(
 
     let resp = match req.kind {
         PlaybackEventKind::Start => {
-            let body = build_session_report_body(&handle, req);
+            let telem = handle.telemetry_snapshot();
+            let body = build_session_report_body(&handle, telem, req);
             state
                 .http
                 .post(format!("{base}/Sessions/Playing"))
-                .header("Authorization", &auth_header)
+                .header(header::AUTHORIZATION, handle.jf_auth_header.clone())
                 .json(&body)
                 .send()
                 .await
@@ -2237,7 +2502,7 @@ pub async fn handle_event(
             state
                 .http
                 .post(url)
-                .header("Authorization", &auth_header)
+                .header(header::AUTHORIZATION, handle.jf_auth_header.clone())
                 .send()
                 .await
         }
@@ -2250,11 +2515,12 @@ pub async fn handle_event(
         | PlaybackEventKind::AudioTrackChange
         | PlaybackEventKind::SubtitleTrackChange
         | PlaybackEventKind::RateChange => {
-            let body = build_session_report_body(&handle, req);
+            let telem = handle.telemetry_snapshot();
+            let body = build_session_report_body(&handle, telem, req);
             state
                 .http
                 .post(format!("{base}/Sessions/Playing/Progress"))
-                .header("Authorization", &auth_header)
+                .header(header::AUTHORIZATION, handle.jf_auth_header.clone())
                 .json(&body)
                 .send()
                 .await
@@ -2295,7 +2561,6 @@ pub async fn fetch_stats(
     handle: &StreamHandle,
 ) -> ApiResult<PlaybackServerStats> {
     let base = jellyfin_base(state)?;
-    let auth_header = build_auth_header(&handle.jf_device_id, Some(&handle.jf_access_token));
     let url = format!(
         "{base}/Sessions?deviceId={}",
         urlencoding::encode(&handle.jf_device_id)
@@ -2303,7 +2568,7 @@ pub async fn fetch_stats(
     let resp = state
         .http
         .get(&url)
-        .header("Authorization", &auth_header)
+        .header(header::AUTHORIZATION, handle.jf_auth_header.clone())
         .send()
         .await
         .map_err(|err| {
@@ -2415,7 +2680,6 @@ pub async fn stop_active_encodings_ctx(ctx: &TeardownCtx, handle: &StreamHandle)
     let Some(base) = ctx.base.as_deref() else {
         return;
     };
-    let auth_header = build_auth_header(&handle.jf_device_id, Some(&handle.jf_access_token));
     let url = format!(
         "{base}/Videos/ActiveEncodings?deviceId={}&playSessionId={}",
         urlencoding::encode(&handle.jf_device_id),
@@ -2425,7 +2689,7 @@ pub async fn stop_active_encodings_ctx(ctx: &TeardownCtx, handle: &StreamHandle)
         .http
         .delete(&url)
         .timeout(TEARDOWN_REQUEST_TIMEOUT)
-        .header("Authorization", &auth_header)
+        .header(header::AUTHORIZATION, handle.jf_auth_header.clone())
         .send()
         .await
     {
@@ -2442,16 +2706,14 @@ pub async fn stop_active_encodings_ctx(ctx: &TeardownCtx, handle: &StreamHandle)
     }
 }
 
-pub async fn close_live_stream_raw(
+async fn close_live_stream_with_auth(
     ctx: &TeardownCtx,
-    device_id: &str,
-    access_token: &str,
+    auth_header: &HeaderValue,
     live_stream_id: &str,
 ) {
     let Some(base) = ctx.base.as_deref() else {
         return;
     };
-    let auth_header = build_auth_header(device_id, Some(access_token));
     let url = format!(
         "{base}/LiveStreams/Close?liveStreamId={}",
         urlencoding::encode(live_stream_id)
@@ -2460,7 +2722,7 @@ pub async fn close_live_stream_raw(
         .http
         .post(&url)
         .timeout(TEARDOWN_REQUEST_TIMEOUT)
-        .header("Authorization", &auth_header)
+        .header(header::AUTHORIZATION, auth_header.clone())
         .send()
         .await
     {
@@ -2477,15 +2739,27 @@ pub async fn close_live_stream_raw(
     }
 }
 
+pub async fn close_live_stream_raw(
+    ctx: &TeardownCtx,
+    device_id: &str,
+    access_token: &str,
+    live_stream_id: &str,
+) {
+    let auth_header = StreamHandle::build_jf_auth_header(device_id, access_token);
+    close_live_stream_with_auth(ctx, &auth_header, live_stream_id).await;
+}
+
 async fn close_live_streams_batch(
     ctx: &TeardownCtx,
     device_id: &str,
     access_token: &str,
     live_stream_ids: Vec<String>,
 ) {
+    let auth_header = StreamHandle::build_jf_auth_header(device_id, access_token);
+    let auth_ref = &auth_header;
     futures::stream::iter(live_stream_ids)
         .for_each_concurrent(TEARDOWN_CONCURRENCY, |lsid| async move {
-            close_live_stream_raw(ctx, device_id, access_token, &lsid).await;
+            close_live_stream_with_auth(ctx, auth_ref, &lsid).await;
         })
         .await;
 }
@@ -2519,26 +2793,15 @@ pub async fn report_stopped_and_close_ctx(ctx: &TeardownCtx, handle: &StreamHand
     let report_guard = tokio::time::timeout(REPORT_ORDER_WAIT, report_lock.read())
         .await
         .ok();
-    let auth_header = build_auth_header(&handle.jf_device_id, Some(&handle.jf_access_token));
-    let mut body = serde_json::Map::new();
-    body.insert("ItemId".into(), serde_json::json!(&handle.item_id));
-    body.insert(
-        "MediaSourceId".into(),
-        serde_json::json!(&handle.media_source_id),
-    );
-    body.insert(
-        "PlaySessionId".into(),
-        serde_json::json!(&handle.play_session_id),
-    );
-    if let Some(ref lsid) = handle.live_stream_id {
-        body.insert("LiveStreamId".into(), serde_json::json!(lsid));
-    }
-    body.insert(
-        "PositionTicks".into(),
-        serde_json::json!(handle.position_ticks.max(0)),
-    );
-    body.insert("Failed".into(), serde_json::json!(failed));
-    let body = serde_json::Value::Object(body);
+    let telem = handle.telemetry_snapshot();
+    let body = JfStoppedReportBody {
+        item_id: &handle.item_id,
+        media_source_id: &handle.media_source_id,
+        play_session_id: &handle.play_session_id,
+        live_stream_id: handle.live_stream_id.as_deref(),
+        position_ticks: telem.position_ticks.max(0),
+        failed,
+    };
 
     let mut stopped_ok = false;
     for attempt in 0..2 {
@@ -2546,7 +2809,7 @@ pub async fn report_stopped_and_close_ctx(ctx: &TeardownCtx, handle: &StreamHand
             .http
             .post(format!("{base}/Sessions/Playing/Stopped"))
             .timeout(TEARDOWN_REQUEST_TIMEOUT)
-            .header("Authorization", &auth_header)
+            .header(header::AUTHORIZATION, handle.jf_auth_header.clone())
             .json(&body)
             .send()
             .await
@@ -2582,7 +2845,7 @@ pub async fn report_stopped_and_close_ctx(ctx: &TeardownCtx, handle: &StreamHand
     drop(report_guard);
     if !stopped_ok {
         if let Some(ref lsid) = handle.live_stream_id {
-            close_live_stream_raw(ctx, &handle.jf_device_id, &handle.jf_access_token, lsid).await;
+            close_live_stream_with_auth(ctx, &handle.jf_auth_header, lsid).await;
         }
     }
 }
@@ -2605,7 +2868,7 @@ fn stopped_status_is_retryable(status: StatusCode) -> bool {
 /// down) cannot cancel the report after the handle has already left the registry.
 pub async fn report_stopped_and_close_detached(
     state: &AppState,
-    handle: StreamHandle,
+    handle: Arc<StreamHandle>,
     failed: bool,
 ) {
     let ctx = TeardownCtx::from_state(state);
@@ -2619,7 +2882,7 @@ pub async fn report_stopped_and_close_detached(
 
 /// Runs [`report_stopped_and_close_ctx`] across a batch of drained handles with bounded
 /// concurrency ([`TEARDOWN_CONCURRENCY`]).
-pub async fn stop_handles_batch(ctx: &TeardownCtx, handles: Vec<StreamHandle>, failed: bool) {
+pub async fn stop_handles_batch(ctx: &TeardownCtx, handles: Vec<Arc<StreamHandle>>, failed: bool) {
     futures::stream::iter(handles)
         .for_each_concurrent(TEARDOWN_CONCURRENCY, |handle| async move {
             report_stopped_and_close_ctx(ctx, &handle, failed).await;
@@ -2795,5 +3058,39 @@ mod tests {
         assert_eq!(win.first().unwrap(), "ep-100");
         assert_eq!(win.last().unwrap(), "ep-299");
         assert!(win.iter().any(|id| id == "ep-250"));
+    }
+
+    #[test]
+    fn map_user_prefs_maps_subtitle_management_policy() {
+        let regular = map_user_prefs(Some(JfUserMe {
+            configuration: Some(JfUserConfiguration::default()),
+            policy: Some(JfUserPolicy {
+                is_administrator: false,
+                enable_subtitle_management: false,
+            }),
+        }));
+        assert!(!regular.can_manage_subtitles);
+
+        let delegated = map_user_prefs(Some(JfUserMe {
+            configuration: Some(JfUserConfiguration::default()),
+            policy: Some(JfUserPolicy {
+                is_administrator: false,
+                enable_subtitle_management: true,
+            }),
+        }));
+        assert!(delegated.can_manage_subtitles);
+
+        // Admin without Configuration still gets can_manage_subtitles = true.
+        let admin_no_cfg = map_user_prefs(Some(JfUserMe {
+            configuration: None,
+            policy: Some(JfUserPolicy {
+                is_administrator: true,
+                enable_subtitle_management: false,
+            }),
+        }));
+        assert!(admin_no_cfg.can_manage_subtitles);
+        assert!(admin_no_cfg.play_default_audio_track);
+
+        assert!(!map_user_prefs(None).can_manage_subtitles);
     }
 }

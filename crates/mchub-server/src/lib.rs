@@ -8,18 +8,24 @@ pub mod chat;
 pub mod config;
 pub mod crypto;
 pub mod db;
+pub mod epg;
 pub mod error;
 pub mod ingest;
 pub mod issues;
 pub mod jellyfin;
+pub mod library;
 pub mod media;
 pub mod metrics;
 pub mod moderation;
 pub mod notifications;
 pub mod player;
+pub mod push_devices;
+pub mod requests;
+pub mod s3_ops;
 pub mod seerr;
 pub mod state;
 pub mod sync;
+pub mod syncplay;
 pub mod upcoming;
 pub mod updater;
 pub mod webhooks;
@@ -32,7 +38,7 @@ use axum::extract::{ConnectInfo, DefaultBodyLimit, Request, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, get, post};
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use bytes::{Bytes, BytesMut};
 use mchub_models::PublicConfig;
@@ -46,8 +52,7 @@ use tokio::io::AsyncReadExt;
 use tower_http::compression::CompressionLayer;
 
 const HUB_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
-const SEERR_PROXY_MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
-const STATIC_STREAM_CHUNK_BYTES: usize = 64 * 1024;
+const STATIC_STREAM_CHUNK_BYTES: usize = 262_144;
 
 pub fn build_strict_csp(public_origin: Option<&str>) -> String {
     let ws_origin = public_origin.and_then(|origin| {
@@ -64,7 +69,7 @@ pub fn build_strict_csp(public_origin: Option<&str>) -> String {
         None => "'self'".to_string(),
     };
     format!(
-        "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; connect-src {connect_src}; frame-src 'self'; frame-ancestors 'none'; manifest-src 'self'; worker-src 'self'; base-uri 'self'; object-src 'none'; form-action 'self'"
+        "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; connect-src {connect_src}; frame-src 'none'; frame-ancestors 'none'; manifest-src 'self'; worker-src 'self'; base-uri 'self'; object-src 'none'; form-action 'self'"
     )
 }
 
@@ -76,6 +81,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .merge(auth::router())
         .merge(media::router())
         .nest("/seerr", seerr::api_router())
+        .nest("/requests", requests::api_router())
         .nest("/chat", chat::api_router())
         .route("/ws", get(chat::ws_handler))
         .nest("/sync", sync::api_router())
@@ -84,6 +90,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .nest("/notifications", notifications::api_router())
         .nest("/account", account::api_router())
         .nest("/admin", admin::api_router())
+        .nest("/push-devices", push_devices::router())
+        .nest("/epg", epg::router())
+        .nest("/syncplay", syncplay::router())
         .route(
             "/webhooks/seerr",
             post(notifications::seerr_webhook_handler),
@@ -96,6 +105,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/webhooks/github-release",
             post(updater::github_release_webhook_handler),
         )
+        .layer(middleware::from_fn(image_conditional_headers_middleware))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             auth::csrf_origin_middleware,
@@ -117,34 +127,27 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             mchub_models::MAX_SCREENSHOT_BYTES + 4096,
         ));
 
-    let seerr_proxy = Router::new()
-        .route("/seerr-proxy", any(seerr::proxy_root))
-        .route("/seerr-proxy/", any(seerr::proxy_root))
-        .route("/seerr-proxy/{*path}", any(seerr::proxy_subpath))
-        .route("/_next/{*path}", any(seerr::root_passthrough))
-        .route("/api/v1/{*path}", any(seerr::root_passthrough))
-        .route("/imageproxy/{*path}", any(seerr::root_passthrough))
-        .route("/avatarproxy/{*path}", any(seerr::root_passthrough))
-        .route("/images/{*path}", any(seerr::root_passthrough))
-        .layer(DefaultBodyLimit::max(SEERR_PROXY_MAX_BODY_BYTES));
-
     let strict_csp = HeaderValue::from_str(&build_strict_csp(state.config.public_origin.as_deref()))
         .unwrap_or_else(|_| {
             HeaderValue::from_static(
-                "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; connect-src 'self'; frame-src 'self'; frame-ancestors 'none'; manifest-src 'self'; worker-src 'self'; base-uri 'self'; object-src 'none'; form-action 'self'",
+                "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; connect-src 'self'; frame-src 'none'; frame-ancestors 'none'; manifest-src 'self'; worker-src 'self'; base-uri 'self'; object-src 'none'; form-action 'self'",
             )
         });
 
     let static_fallback = Router::new()
         .fallback(spa_fallback)
-        .layer(CompressionLayer::new().gzip(true).br(true))
+        .layer(
+            CompressionLayer::new()
+                .gzip(true)
+                .br(true)
+                .quality(tower_http::CompressionLevel::Fastest),
+        )
         .with_state(Arc::clone(&state));
 
     Router::new()
         .route("/metrics", get(metrics::metrics_handler))
         .nest("/api/hub", hub_api)
         .merge(screenshot_routes)
-        .merge(seerr_proxy)
         .fallback_service(static_fallback)
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
@@ -227,14 +230,23 @@ async fn config_handler(State(state): State<Arc<AppState>>) -> Json<PublicConfig
     Json(state.config.public_config())
 }
 
-fn is_seerr_route(path: &str) -> bool {
-    path == "/seerr-proxy"
-        || path.starts_with("/seerr-proxy/")
-        || path.starts_with("/_next/")
-        || path.starts_with("/api/v1/")
-        || path.starts_with("/imageproxy/")
-        || path.starts_with("/avatarproxy/")
-        || path.starts_with("/images/")
+async fn image_conditional_headers_middleware(req: Request, next: Next) -> Response {
+    if *req.method() == Method::GET {
+        let path = req
+            .extensions()
+            .get::<axum::extract::OriginalUri>()
+            .map(|u| u.0.path())
+            .unwrap_or_else(|| req.uri().path());
+        if path.starts_with("/api/hub/media/image/") || path.starts_with("/media/image/") {
+            let cond = jellyfin::ConditionalImageHeaders::from_headers(req.headers());
+            if !cond.is_empty() {
+                return jellyfin::IMAGE_CONDITIONAL_HEADERS
+                    .scope(cond, next.run(req))
+                    .await;
+            }
+        }
+    }
+    next.run(req).await
 }
 
 async fn strip_untrusted_proxy_headers_middleware(
@@ -262,7 +274,6 @@ async fn security_headers_middleware(
     req: Request,
     next: Next,
 ) -> Response {
-    let seerr_route = is_seerr_route(req.uri().path());
     let mut resp = next.run(req).await;
     let headers = resp.headers_mut();
 
@@ -278,12 +289,9 @@ async fn security_headers_middleware(
         HeaderName::from_static("permissions-policy"),
         HeaderValue::from_static("camera=(), microphone=(), geolocation=()"),
     );
-
-    if !seerr_route {
-        headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
-        if !headers.contains_key(header::CONTENT_SECURITY_POLICY) {
-            headers.insert(header::CONTENT_SECURITY_POLICY, strict_csp);
-        }
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    if !headers.contains_key(header::CONTENT_SECURITY_POLICY) {
+        headers.insert(header::CONTENT_SECURITY_POLICY, strict_csp);
     }
 
     resp
@@ -301,8 +309,16 @@ async fn spa_fallback(State(state): State<Arc<AppState>>, req: Request) -> Respo
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
     }
 
-    let Ok(canonical_dist) = tokio::fs::canonicalize(&state.config.dist_dir).await else {
-        return (StatusCode::NOT_FOUND, "Not found").into_response();
+    let fallback_canonical;
+    let canonical_dist: &Path = match state.canonical_dist_dir.as_deref() {
+        Some(dir) => dir,
+        None => {
+            let Ok(dir) = tokio::fs::canonicalize(&state.config.dist_dir).await else {
+                return (StatusCode::NOT_FOUND, "Not found").into_response();
+            };
+            fallback_canonical = dir;
+            &fallback_canonical
+        }
     };
 
     let head_only = method == Method::HEAD;
@@ -314,7 +330,7 @@ async fn spa_fallback(State(state): State<Arc<AppState>>, req: Request) -> Respo
     if !rel_path.as_os_str().is_empty() {
         let candidate = canonical_dist.join(&rel_path);
         if let Some(resp) =
-            try_serve_contained_file(&canonical_dist, &candidate, req.headers(), head_only).await
+            try_serve_contained_file(canonical_dist, &candidate, req.headers(), head_only).await
         {
             return resp;
         }
@@ -330,7 +346,7 @@ async fn spa_fallback(State(state): State<Arc<AppState>>, req: Request) -> Respo
 
     let index_candidate = canonical_dist.join("index.html");
     if let Some(resp) =
-        try_serve_contained_file(&canonical_dist, &index_candidate, req.headers(), head_only).await
+        try_serve_contained_file(canonical_dist, &index_candidate, req.headers(), head_only).await
     {
         return resp;
     }
@@ -577,7 +593,8 @@ async fn try_serve_contained_file(
     if !canonical_file.starts_with(canonical_dist) {
         return None;
     }
-    if !tokio::fs::metadata(&canonical_file).await.ok()?.is_file() {
+    let base_meta = tokio::fs::metadata(&canonical_file).await.ok()?;
+    if !base_meta.is_file() {
         return None;
     }
 
@@ -606,11 +623,7 @@ async fn try_serve_contained_file(
                 ) if a == "player" && b == "vendor"
             )
         });
-    let is_no_cache_asset = is_html
-        || is_sw
-        || is_manifest
-        || file_name == "pwa-register.js"
-        || file_name == "seerr-bridge.js";
+    let is_no_cache_asset = is_html || is_sw || is_manifest || file_name == "pwa-register.js";
     let is_compressible = is_compressible_extension(ext.as_deref());
 
     let cache_control = if is_no_cache_asset {
@@ -637,38 +650,32 @@ async fn try_serve_contained_file(
         mime.essence_str().to_string()
     };
 
-    let (serve_file, serve_meta, selected_encoding) = {
-        let (serve_path, selected_encoding) = if is_compressible {
-            let preferred = negotiate_precompressed_encodings(req_headers);
-            if let Some((path, _sidecar_meta, encoding)) =
-                resolve_precompressed_sidecar(canonical_dist, &canonical_file, &preferred).await
-            {
-                (path, Some(encoding))
-            } else {
-                (canonical_file, None)
-            }
+    let (serve_path, stat_meta, selected_encoding) = if is_compressible {
+        let preferred = negotiate_precompressed_encodings(req_headers);
+        if let Some((path, sidecar_meta, encoding)) =
+            resolve_precompressed_sidecar(canonical_dist, &canonical_file, &preferred).await
+        {
+            (path, sidecar_meta, Some(encoding))
         } else {
-            (canonical_file, None)
-        };
-        let file = tokio::fs::File::open(&serve_path).await.ok()?;
-        let open_meta = file.metadata().await.ok()?;
-        if !open_meta.is_file() {
-            return None;
+            (canonical_file, base_meta, None)
         }
-        (file, open_meta, selected_encoding)
+    } else {
+        (canonical_file, base_meta, None)
     };
 
-    let etag = build_weak_etag(&serve_meta, selected_encoding);
+    // Check conditional If-None-Match BEFORE calling File::open so 304 responses avoid opening
+    // the file descriptor altogether.
+    let stat_etag = build_weak_etag(&stat_meta, selected_encoding);
     let not_modified = req_headers
         .get_all(header::IF_NONE_MATCH)
         .iter()
         .filter_map(|v| v.to_str().ok())
-        .any(|v| etag_matches_if_none_match(v, &etag));
+        .any(|v| etag_matches_if_none_match(v, &stat_etag));
 
     if not_modified {
         let mut builder = Response::builder()
             .status(StatusCode::NOT_MODIFIED)
-            .header(header::ETAG, etag)
+            .header(header::ETAG, stat_etag)
             .header(header::CACHE_CONTROL, cache_control);
 
         if is_compressible {
@@ -684,18 +691,41 @@ async fn try_serve_contained_file(
         return builder.body(Body::empty()).ok();
     }
 
-    let body = if head_only {
-        Body::empty()
-    } else {
-        file_body_stream(serve_file)
-    };
+    if head_only {
+        let mut builder = Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, content_type)
+            .header(header::CACHE_CONTROL, cache_control)
+            .header(header::ETAG, stat_etag)
+            .header(header::CONTENT_LENGTH, stat_meta.len());
+
+        if is_compressible {
+            builder = builder.header(header::VARY, "Accept-Encoding");
+        }
+        if let Some(encoding) = selected_encoding {
+            builder = builder.header(header::CONTENT_ENCODING, encoding.header_value());
+        }
+        if is_sw {
+            builder = builder.header("Service-Worker-Allowed", "/");
+        }
+
+        return builder.body(Body::empty()).ok();
+    }
+
+    let serve_file = tokio::fs::File::open(&serve_path).await.ok()?;
+    let open_meta = serve_file.metadata().await.ok()?;
+    if !open_meta.is_file() {
+        return None;
+    }
+    let etag = build_weak_etag(&open_meta, selected_encoding);
+    let body = file_body_stream(serve_file);
 
     let mut builder = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, content_type)
         .header(header::CACHE_CONTROL, cache_control)
         .header(header::ETAG, etag)
-        .header(header::CONTENT_LENGTH, serve_meta.len());
+        .header(header::CONTENT_LENGTH, open_meta.len());
 
     if is_compressible {
         builder = builder.header(header::VARY, "Accept-Encoding");

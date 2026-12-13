@@ -241,16 +241,24 @@ impl ChatHub {
         active_path: &str,
         active_summary: &str,
         last_seen_at: &str,
+        update_activity: bool,
     ) {
         let mut guard = self.devices.lock().unwrap_or_else(|e| e.into_inner());
         let user_map = guard.entry(user_id.to_string()).or_default();
+        let existing = user_map.get(&conn_id);
         let resolved_form_factor = if form_factor == DeviceFormFactor::Unknown {
-            user_map
-                .get(&conn_id)
-                .map(|existing| existing.form_factor)
+            existing
+                .map(|d| d.form_factor)
                 .unwrap_or(DeviceFormFactor::Unknown)
         } else {
             form_factor
+        };
+        let (resolved_path, resolved_summary) = if update_activity {
+            (active_path.to_string(), active_summary.to_string())
+        } else if let Some(prev) = existing {
+            (prev.active_path.clone(), prev.active_summary.clone())
+        } else {
+            (active_path.to_string(), active_summary.to_string())
         };
         user_map.insert(
             conn_id,
@@ -258,8 +266,8 @@ impl ChatHub {
                 device_id: device_id.to_string(),
                 device_label: device_label.to_string(),
                 form_factor: resolved_form_factor,
-                active_path: active_path.to_string(),
-                active_summary: active_summary.to_string(),
+                active_path: resolved_path,
+                active_summary: resolved_summary,
                 online: true,
                 last_seen_at: last_seen_at.to_string(),
             },
@@ -1209,6 +1217,7 @@ fn validate_media_ref(media: MediaRef) -> ApiResult<MediaRef> {
         kind: media.kind,
         subtitle,
         year: media.year,
+        tmdb_id: media.tmdb_id.filter(|id| *id > 0),
     })
 }
 
@@ -1848,6 +1857,8 @@ async fn handle_ws(state: Arc<AppState>, mut auth: AuthUser, mut socket: WebSock
                                 let chat = state.chat.clone();
                                 let uid_c = uid.clone();
                                 let patch_form_factor = patch.form_factor;
+                                let update_live_activity = patch.last_path.is_some()
+                                    || patch.last_activity_summary.is_some();
                                 let sync_res = tokio::task::spawn_blocking(move || -> ApiResult<_> {
                                     let ws_state = db.update_workspace_state(&uid_c, &patch)?;
                                     chat.update_device_connection(
@@ -1859,6 +1870,7 @@ async fn handle_ws(state: Arc<AppState>, mut auth: AuthUser, mut socket: WebSock
                                         &ws_state.last_path,
                                         &ws_state.last_activity_summary,
                                         &ws_state.updated_at,
+                                        update_live_activity,
                                     );
                                     let devices = chat.merged_devices(&db, &uid_c).ok();
                                     Ok((ws_state, devices))

@@ -22,6 +22,7 @@ mod prefs;
 mod preview;
 mod session;
 mod subtitles;
+pub mod syncplay;
 pub mod ui;
 
 pub use controller::*;

@@ -34,6 +34,9 @@ env:
   CARGO_TERM_COLOR: always
   TRUNK_VERSION: "v0.22.2"
   TRUNK_SHA256_X86_64: "26fca8a9952e46cd7d8b8b9a2e2c1786c090fc14b8e10b6678ab4d0f9f1a385f"
+  MINISIGN_VERSION: "0.12"
+  MINISIGN_SHA256_LINUX: "9a599b48ba6eb7b1e80f12f36b94ceca7c00b7a5173c95c3efc88d9822957e73"
+  MINISIGN_PUBLIC_KEY: "RWSqBcBX9Sf6nFKNRkWKNes3zZc0W15Lk48DEgkgoy+1lNo6x639EIjt"
 
 jobs:
   resolve:
@@ -497,6 +500,7 @@ jobs:
     name: Publish GitHub Release
     needs: [resolve, build-linux]
     runs-on: ubuntu-latest
+    environment: release
     concurrency:
       group: publish-${{ needs.resolve.outputs.channel }}
       cancel-in-progress: false
@@ -683,6 +687,67 @@ jobs:
           sha256sum --strict --check sha256sums.txt
           cat sha256sums.txt
 
+      - name: Sign sha256sums.txt with Minisign (${{ env.MINISIGN_VERSION }})
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
+          CHANNEL: ${{ needs.resolve.outputs.channel }}
+          MCHUB_MINISIGN_SECRET_KEY: ${{ secrets.MCHUB_MINISIGN_SECRET_KEY }}
+          MCHUB_MINISIGN_KEY_PASSWORD: ${{ secrets.MCHUB_MINISIGN_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${MCHUB_MINISIGN_SECRET_KEY}" || -z "${MCHUB_MINISIGN_KEY_PASSWORD}" ]]; then
+            echo "::error::Missing MCHUB_MINISIGN_SECRET_KEY or MCHUB_MINISIGN_KEY_PASSWORD in 'release' environment"
+            exit 1
+          fi
+
+          SIGN_TMP="$(mktemp -d)"
+          trap 'rm -rf "${SIGN_TMP}"' EXIT
+          chmod 0700 "${SIGN_TMP}"
+
+          curl -fsSL "https://github.com/jedisct1/minisign/releases/download/${MINISIGN_VERSION}/minisign-${MINISIGN_VERSION}-linux.tar.gz" -o "${SIGN_TMP}/minisign.tar.gz"
+          printf '%s  %s\n' "${MINISIGN_SHA256_LINUX}" "${SIGN_TMP}/minisign.tar.gz" | sha256sum --strict --check
+          tar -xzf "${SIGN_TMP}/minisign.tar.gz" -C "${SIGN_TMP}" minisign-linux/x86_64/minisign
+          MINISIGN_BIN="${SIGN_TMP}/minisign-linux/x86_64/minisign"
+          chmod 0755 "${MINISIGN_BIN}"
+          MINISIGN_VER="$("${MINISIGN_BIN}" -v)"
+          echo "Using ${MINISIGN_VER}"
+          if [[ "${MINISIGN_VER}" != *"${MINISIGN_VERSION}"* ]]; then
+            echo "::error::Unexpected minisign version: ${MINISIGN_VER} (expected ${MINISIGN_VERSION})"
+            exit 1
+          fi
+
+          KEY_FILE="${SIGN_TMP}/minisign.key"
+          umask 077
+          printf '%s\n' "${MCHUB_MINISIGN_SECRET_KEY}" > "${KEY_FILE}"
+          chmod 0600 "${KEY_FILE}"
+
+          TRUSTED_COMMENT="mchub release tag=${RELEASE_TAG} channel=${CHANNEL}"
+          printf '%s\n' "${MCHUB_MINISIGN_KEY_PASSWORD}" | "${MINISIGN_BIN}" -S \
+            -s "${KEY_FILE}" \
+            -m release-assets/sha256sums.txt \
+            -x release-assets/sha256sums.txt.minisig \
+            -c "mchub release ${RELEASE_TAG}" \
+            -t "${TRUSTED_COMMENT}"
+
+          rm -f "${KEY_FILE}"
+
+          SIG_SIZE="$(wc -c < release-assets/sha256sums.txt.minisig)"
+          if (( SIG_SIZE == 0 || SIG_SIZE > 4096 )); then
+            echo "::error::Unexpected sha256sums.txt.minisig size (${SIG_SIZE} bytes; expected 1..=4096)"
+            exit 1
+          fi
+
+          VERIFY_OUT="$("${MINISIGN_BIN}" -V -H \
+            -P "${MINISIGN_PUBLIC_KEY}" \
+            -m release-assets/sha256sums.txt \
+            -x release-assets/sha256sums.txt.minisig)"
+          echo "${VERIFY_OUT}"
+          if ! grep -Fqx "Trusted comment: ${TRUSTED_COMMENT}" <<< "${VERIFY_OUT}"; then
+            echo "::error::Verified Minisign trusted comment did not match expected '${TRUSTED_COMMENT}'"
+            exit 1
+          fi
+
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
@@ -690,6 +755,7 @@ jobs:
             release-assets/*.tar.gz
             release-assets/release-manifest.json
             release-assets/sha256sums.txt
+            release-assets/sha256sums.txt.minisig
 
       - name: Create and publish GitHub Release atomically
         shell: bash
@@ -709,6 +775,7 @@ jobs:
           METADATA=(
             release-assets/release-manifest.json
             release-assets/sha256sums.txt
+            release-assets/sha256sums.txt.minisig
           )
           if (( ${#TARBALLS[@]} == 0 )); then
             echo "::error::No release tarballs found under release-assets/"
@@ -769,7 +836,7 @@ jobs:
             case "${name}" in
               *.tar.gz) content_type="application/gzip" ;;
               *.json) content_type="application/json" ;;
-              *.txt) content_type="text/plain; charset=utf-8" ;;
+              *.txt|*.minisig) content_type="text/plain; charset=utf-8" ;;
               *) content_type="application/octet-stream" ;;
             esac
             echo "Uploading ${name} to draft release id=${REL_ID}"

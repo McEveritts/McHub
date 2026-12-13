@@ -15,6 +15,7 @@ const MAX_SKIPPED_RELEASES: usize = 15;
 const MAX_SKIPPED_TAG_CHARS: usize = 128;
 const NOTES_TRUNCATED_SUFFIX: &str = "\n…(truncated)";
 const SHA256SUMS_ASSET: &str = "sha256sums.txt";
+const SHA256SUMS_MINISIG_ASSET: &str = "sha256sums.txt.minisig";
 const RELEASE_MANIFEST_ASSET: &str = "release-manifest.json";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -353,6 +354,7 @@ pub struct SelectedRelease {
     pub asset_name: String,
     pub asset_size: Option<u64>,
     pub has_manifest: bool,
+    pub has_minisig: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -448,6 +450,10 @@ fn evaluate_release(
         UpdateChannel::Stable
     };
     let has_manifest = rel.assets.iter().any(|a| a.name == RELEASE_MANIFEST_ASSET);
+    let has_minisig = rel
+        .assets
+        .iter()
+        .any(|a| a.name == SHA256SUMS_MINISIG_ASSET);
     ReleaseCheck::Eligible(Box::new(SelectedRelease {
         release: rel.clone(),
         version,
@@ -455,6 +461,7 @@ fn evaluate_release(
         asset_name,
         asset_size: (tarball.size > 0).then_some(tarball.size),
         has_manifest,
+        has_minisig,
     }))
 }
 

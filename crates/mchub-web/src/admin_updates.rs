@@ -6,7 +6,8 @@ use leptos::prelude::*;
 use mchub_models::{
     ApiErrorResponse, ApplyUpdateRequest, RollbackUpdateRequest, SetUpdateChannelRequest,
     UpdateChannel, UpdateMode, UpdateOperationAccepted, UpdateOperationAction,
-    UpdateOperationState, UpdateOperationSummary, UpdateStatusResponse,
+    UpdateOperationState, UpdateOperationSummary, UpdateReadinessResponse, UpdateReadinessStatus,
+    UpdateSignatureStatus, UpdateStatusResponse,
 };
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::{spawn_local, JsFuture};
@@ -85,11 +86,46 @@ fn focus_deferred(element_id: &'static str) {
 }
 
 fn release_supports_in_app_update(st: &UpdateStatusResponse) -> bool {
+    let sig_ok = !st
+        .available
+        .as_ref()
+        .is_some_and(|avail| avail.signature_status.blocks_apply());
+    if !sig_ok {
+        return false;
+    }
     st.mode != UpdateMode::Systemd
         || st
             .available
             .as_ref()
             .is_some_and(|avail| avail.updater_protocol.unwrap_or(0) >= 1)
+}
+
+fn sig_status_badge(status: UpdateSignatureStatus) -> (&'static str, &'static str) {
+    let tone = match status {
+        UpdateSignatureStatus::Verified => "ok",
+        UpdateSignatureStatus::LegacyUnsigned
+        | UpdateSignatureStatus::CustomRepoUnsigned
+        | UpdateSignatureStatus::Disabled => "warn",
+        UpdateSignatureStatus::Missing | UpdateSignatureStatus::Invalid => "bad",
+        UpdateSignatureStatus::Unknown => "idle",
+    };
+    (tone, status.label())
+}
+
+fn readiness_tone(status: UpdateReadinessStatus) -> &'static str {
+    match status {
+        UpdateReadinessStatus::Pass => "ok",
+        UpdateReadinessStatus::Warn => "warn",
+        UpdateReadinessStatus::Fail => "bad",
+    }
+}
+
+fn readiness_overall_label(status: UpdateReadinessStatus) -> &'static str {
+    match status {
+        UpdateReadinessStatus::Pass => "Ready",
+        UpdateReadinessStatus::Warn => "Review",
+        UpdateReadinessStatus::Fail => "Action needed",
+    }
 }
 
 fn is_legacy_rollback_blocked(st: &UpdateStatusResponse) -> bool {
@@ -263,6 +299,8 @@ fn synthetic_accepted_op(
     channel: UpdateChannel,
     from_version: String,
     to_version: Option<String>,
+    signature_status: Option<UpdateSignatureStatus>,
+    signature_key_id: Option<String>,
 ) -> UpdateOperationSummary {
     UpdateOperationSummary {
         id: accepted.operation_id.clone(),
@@ -279,6 +317,8 @@ fn synthetic_accepted_op(
         snapshot_path: None,
         snapshot_schema_version: None,
         has_log: false,
+        signature_status,
+        signature_key_id,
     }
 }
 
@@ -373,6 +413,40 @@ fn render_mode_callout(
                 .and_then(|r| r.pull_command.clone())
                 .or_else(|| st.pull_command.clone())
                 .filter(|s| !s.trim().is_empty());
+            if let Some(hook) = st.container_hook.as_ref() {
+                let body = format!(
+                    "Connected to {} ({}). Install asks your container orchestrator to pull the \
+                     new image and restart McHub. Manual pull commands remain below.",
+                    hook.kind.label(),
+                    hook.target_host
+                );
+                return Some(match pull_cmd {
+                    Some(cmd) => view! {
+                        <Callout
+                            tone="ok"
+                            title="Container update hook connected"
+                            body=body
+                        >
+                            {render_copyable_command(
+                                "pull",
+                                cmd,
+                                "Copy container image pull command",
+                                copied_key,
+                                on_copy,
+                            )}
+                        </Callout>
+                    }
+                    .into_any(),
+                    None => view! {
+                        <Callout
+                            tone="ok"
+                            title="Container update hook connected"
+                            body=body
+                        />
+                    }
+                    .into_any(),
+                });
+            }
             Some(match pull_cmd {
                 Some(cmd) => view! {
                     <Callout
@@ -714,6 +788,10 @@ fn render_receipt_row(
     let op_id_panel = op.id.clone();
     let has_log = op.has_log;
     let err_note = op.error.filter(|e| !e.trim().is_empty());
+    let sig_badge = op
+        .signature_status
+        .filter(|s| *s != UpdateSignatureStatus::Unknown)
+        .map(sig_status_badge);
 
     view! {
         <div class="mh-audit-row">
@@ -722,6 +800,9 @@ fn render_receipt_row(
                     <Chip tone=tone xs=true>{state_label}</Chip>
                     <span class="mh-upd-receipt-action">{action_label}</span>
                     <code class="mh-upd-mono">{transition}</code>
+                    {sig_badge.map(|(sig_tone, sig_label)| {
+                        view! { <Chip tone=sig_tone xs=true>{sig_label}</Chip> }
+                    })}
                 </div>
                 <div class="mh-upd-receipt-meta">
                     <span class="mh-muted">{rel_time}</span>
@@ -801,6 +882,9 @@ pub fn AdminUpdatesPanel(
     let ctx = crate::app();
 
     let status_data = RwSignal::new(None::<UpdateStatusResponse>);
+    let readiness_data = RwSignal::new(None::<UpdateReadinessResponse>);
+    let readiness_loading = RwSignal::new(false);
+    let readiness_error = RwSignal::new(None::<String>);
     let initial_loading = RwSignal::new(true);
     let checking = RwSignal::new(false);
     let saving_channel = RwSignal::new(false);
@@ -1212,9 +1296,43 @@ pub fn AdminUpdatesPanel(
         });
     };
 
+    let readiness_notice = RwSignal::new(String::new());
+
+    let load_readiness = move || {
+        if readiness_loading.try_get_untracked().unwrap_or(false) {
+            return;
+        }
+        let _ = readiness_loading.try_set(true);
+        let _ = readiness_error.try_set(None);
+        spawn_local(async move {
+            let res = api_get::<UpdateReadinessResponse>("/api/hub/admin/updates/readiness").await;
+            if poll_gen.try_get_untracked().is_none() {
+                return;
+            }
+            let _ = readiness_loading.try_set(false);
+            match res {
+                Ok(resp) => {
+                    let overall = readiness_overall_label(resp.overall);
+                    let _ = readiness_data.try_set(Some(resp));
+                    let _ = readiness_notice.try_set(format!("Update readiness: {overall}."));
+                }
+                Err(err) => {
+                    if err.status == 401 {
+                        ctx.handle_session_expired();
+                        return;
+                    }
+                    let _ = readiness_error.try_set(Some(err.message));
+                    let _ = readiness_notice
+                        .try_set("Could not run update readiness checks.".to_string());
+                }
+            }
+        });
+    };
+
     Effect::new(move |_| {
         if active.get() {
             load_status();
+            load_readiness();
         } else {
             let _ = install_password.try_set(String::new());
             let _ = rollback_password.try_set(String::new());
@@ -1295,6 +1413,7 @@ pub fn AdminUpdatesPanel(
                         ("warn", "Unable to check for updates.".to_string())
                     };
                     apply_status(resp);
+                    load_readiness();
                     ctx.show_toast(toast.0, toast.1);
                 }
                 Err(err) => {
@@ -1334,6 +1453,7 @@ pub fn AdminUpdatesPanel(
                     let _ = draft_dirty.try_set(false);
                     let _ = draft_channel.try_set(saved);
                     apply_status(resp);
+                    load_readiness();
 
                     let mut rate_limited = false;
                     if can_check {
@@ -1398,8 +1518,11 @@ pub fn AdminUpdatesPanel(
         poll_timed_out.set(None);
 
         let target_tag = avail.tag.clone();
+        let avail_sig_status = avail.signature_status;
+        let avail_sig_key_id = avail.signature_key_id.clone();
         let current_ver = st.current.version.clone();
         let channel = st.channel;
+        let is_container_hook = st.mode == UpdateMode::Container && st.container_hook.is_some();
         let req = ApplyUpdateRequest {
             target_tag: target_tag.clone(),
             expected_current_version: current_ver.clone(),
@@ -1424,10 +1547,17 @@ pub fn AdminUpdatesPanel(
                         channel,
                         current_ver,
                         Some(target_tag.clone()),
+                        Some(avail_sig_status),
+                        avail_sig_key_id,
                     );
                     let _ = tracked_op.try_set(Some(op));
                     start_polling(Some(op_id), true);
-                    ctx.show_toast("accent", format!("Update to {target_tag} started."));
+                    let msg = if is_container_hook {
+                        format!("Container update hook triggered for {target_tag}.")
+                    } else {
+                        format!("Update to {target_tag} started.")
+                    };
+                    ctx.show_toast("accent", msg);
                 }
                 Err(err) if is_proxy_restart_err(&err) => {
                     let _ = confirm_install.try_set(false);
@@ -1517,6 +1647,8 @@ pub fn AdminUpdatesPanel(
                         channel,
                         current_ver,
                         Some(target_tag.clone()),
+                        None,
+                        None,
                     );
                     let _ = tracked_op.try_set(Some(op));
                     start_polling(Some(op_id), true);
@@ -1677,10 +1809,27 @@ pub fn AdminUpdatesPanel(
                                     status_data.with(|s| {
                                         s.as_ref().map(|st| {
                                             let label = st.channel.label();
+                                            let sig_chip = st
+                                                .available
+                                                .as_ref()
+                                                .filter(|r| {
+                                                    r.signature_status
+                                                        != UpdateSignatureStatus::Unknown
+                                                })
+                                                .map(|r| sig_status_badge(r.signature_status));
                                             view! {
-                                                <Chip small=true class="mh-upd-chan-chip">
-                                                    {label}
-                                                </Chip>
+                                                <>
+                                                    <Chip small=true class="mh-upd-chan-chip">
+                                                        {label}
+                                                    </Chip>
+                                                    {sig_chip.map(|(tone, sig_label)| {
+                                                        view! {
+                                                            <Chip tone=tone xs=true>
+                                                                {sig_label}
+                                                            </Chip>
+                                                        }
+                                                    })}
+                                                </>
                                             }
                                         })
                                     })
@@ -1830,6 +1979,31 @@ pub fn AdminUpdatesPanel(
                 </div>
 
                 {move || {
+                    let sig_blocked_msg = status_data.with(|s| {
+                        let st = s.as_ref()?;
+                        let avail = st.available.as_ref()?;
+                        if st.update_available && avail.signature_status.blocks_apply() {
+                            Some(avail.signature_detail.clone().unwrap_or_else(|| {
+                                "This release failed cryptographic Minisign signature \
+                                 verification and cannot be installed."
+                                    .to_string()
+                            }))
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(msg) = sig_blocked_msg {
+                        return Some(
+                            view! {
+                                <Callout
+                                    tone="bad"
+                                    title="Release signature required"
+                                    body=msg
+                                />
+                            }
+                            .into_any(),
+                        );
+                    }
                     let manual_cli_only = status_data.with(|s| {
                         s.as_ref().is_some_and(|st| {
                             st.mode == UpdateMode::Systemd
@@ -1848,6 +2022,7 @@ pub fn AdminUpdatesPanel(
                                  in-app; update manually from the CLI."
                             </p>
                         }
+                        .into_any()
                     })
                 }}
 
@@ -1855,7 +2030,7 @@ pub fn AdminUpdatesPanel(
                     if !confirm_install.get() || is_op_active.get() {
                         return None;
                     }
-                    let (tag, require_pw) = status_data.with(|s| {
+                    let (tag, require_pw, confirm_copy) = status_data.with(|s| {
                         let st = s.as_ref()?;
                         if st.update_available
                             && st.capabilities.can_apply
@@ -1863,22 +2038,38 @@ pub fn AdminUpdatesPanel(
                             && release_supports_in_app_update(st)
                             && draft_channel.get() == st.channel
                         {
-                            st.available
-                                .as_ref()
-                                .map(|r| (r.tag.clone(), st.require_password))
+                            st.available.as_ref().map(|r| {
+                                let copy = if st.mode == UpdateMode::Container {
+                                    if let Some(hook) = st.container_hook.as_ref() {
+                                        format!(
+                                            "Trigger container update to {} via {} ({})? Your \
+                                             container orchestrator will pull the new image and \
+                                             briefly restart McHub.",
+                                            r.tag,
+                                            hook.kind.label(),
+                                            hook.target_host
+                                        )
+                                    } else {
+                                        format!("Trigger container update to {}?", r.tag)
+                                    }
+                                } else {
+                                    format!(
+                                        "Install {}? A verified VACUUM INTO database snapshot is \
+                                         taken automatically and McHub will restart briefly while \
+                                         switching slots.",
+                                        r.tag
+                                    )
+                                };
+                                (r.tag.clone(), st.require_password, copy)
+                            })
                         } else {
                             None
                         }
                     })?;
+                    let _ = &tag;
                     Some(view! {
                         <div class="mh-admin-chan-confirm">
-                            <span class="mh-admin-chan-confirm-copy">
-                                {format!(
-                                    "Install {tag}? A verified VACUUM INTO database snapshot is \
-                                     taken automatically and McHub will restart briefly while \
-                                     switching slots."
-                                )}
-                            </span>
+                            <span class="mh-admin-chan-confirm-copy">{confirm_copy}</span>
                             {require_pw.then(|| {
                                 render_password_confirm_field(PasswordFieldProps {
                                     input_id: "upd-install-password",
@@ -2111,6 +2302,31 @@ pub fn AdminUpdatesPanel(
                     .as_deref()
                     .map(fmt_relative_time)
                     .unwrap_or_else(|| "Never".to_string());
+                let sig_policy_val = match st
+                    .available
+                    .as_ref()
+                    .and_then(|r| r.signature_key_id.as_deref())
+                {
+                    Some(kid) => format!("{} ({kid})", st.signature_policy.label()),
+                    None => st.signature_policy.label().to_string(),
+                };
+                let (auto_window_val, auto_window_sub) = match st.auto_window.as_ref() {
+                    Some(aw) => {
+                        let next_fmt = fmt_date_time(&aw.next_start_at);
+                        let sub = if aw.active_now {
+                            format!("Active now · Next: {next_fmt} (local time)")
+                        } else {
+                            format!("Next: {next_fmt} (local time)")
+                        };
+                        (format!("{} UTC", aw.window), Some(sub))
+                    }
+                    None => ("Manual only".to_string(), None),
+                };
+                let is_container_mode = st.mode == UpdateMode::Container;
+                let container_rollback_cmd = st
+                    .rollback_pull_command
+                    .clone()
+                    .filter(|s| !s.trim().is_empty());
 
                 let previous_slot = st.previous.clone();
                 let notes_entry = st.available.as_ref().and_then(|r| {
@@ -2304,12 +2520,137 @@ pub fn AdminUpdatesPanel(
                                 <dt class="af-v2-fact-label">"Last checked"</dt>
                                 <dd class="af-v2-fact-value">{last_checked_val}</dd>
                             </div>
+                            <div class="af-v2-fact">
+                                <dt class="af-v2-fact-label">"Signature policy"</dt>
+                                <dd class="af-v2-fact-value mh-upd-mono">{sig_policy_val}</dd>
+                            </div>
+                            <div class="af-v2-fact">
+                                <dt class="af-v2-fact-label">"Auto-update window"</dt>
+                                <dd class="af-v2-fact-value">
+                                    <span class="mh-upd-mono">{auto_window_val}</span>
+                                    {auto_window_sub.map(|sub| {
+                                        view! {
+                                            <span class="mh-upd-fact-sub">{sub}</span>
+                                        }
+                                    })}
+                                </dd>
+                            </div>
                         </dl>
+
+                        <section class="mh-ops-card mh-upd-readiness">
+                            <div class="mh-ops-bar">
+                                <div class="mh-upd-ready-head">
+                                    <h3 class="mh-ops-card-title">"Update readiness"</h3>
+                                    {move || {
+                                        readiness_data.with(|r| {
+                                            r.as_ref().map(|resp| {
+                                                let tone = readiness_tone(resp.overall);
+                                                let label = readiness_overall_label(resp.overall);
+                                                view! {
+                                                    <Chip tone=tone xs=true>{label}</Chip>
+                                                }
+                                            })
+                                        })
+                                    }}
+                                </div>
+                                <button
+                                    type="button"
+                                    class="af-v2-btn af-v2-btn--xs mh-upd-recheck-btn"
+                                    data-variant="ghost"
+                                    aria-disabled=move || readiness_loading.get().to_string()
+                                    on:click=move |_| load_readiness()
+                                >
+                                    <span
+                                        class="mh-upd-spin-wrap"
+                                        class:mh-icon-spin=move || readiness_loading.get()
+                                    >
+                                        <Icon name=IconName::RefreshCw class="af-icon--sm" />
+                                    </span>
+                                    <span>
+                                        {move || {
+                                            if readiness_loading.get() {
+                                                "Checking…"
+                                            } else {
+                                                "Re-check"
+                                            }
+                                        }}
+                                    </span>
+                                </button>
+                            </div>
+
+                            <span class="af-sr-only" role="status" aria-live="polite">
+                                {move || readiness_notice.get()}
+                            </span>
+
+                            {move || {
+                                if readiness_error.with(Option::is_some) {
+                                    return view! {
+                                        <Callout
+                                            tone="warn"
+                                            title="Could not load readiness checks"
+                                            body="Couldn't run the pre-update checks. Select Re-check to try again."
+                                        />
+                                    }
+                                    .into_any();
+                                }
+                                let Some(resp) = readiness_data.get() else {
+                                    return view! {
+                                        <p class="af-v2-hint">"Checking host update readiness…"</p>
+                                    }
+                                    .into_any();
+                                };
+                                view! {
+                                    <ul class="mh-upd-ready-list" aria-label="Update readiness checks">
+                                        {resp
+                                            .checks
+                                            .into_iter()
+                                            .map(|chk| {
+                                                let tone = readiness_tone(chk.status);
+                                                let badge = chk.status.label();
+                                                let detail = chk
+                                                    .detail
+                                                    .filter(|d| !d.trim().is_empty());
+                                                view! {
+                                                    <li class="mh-upd-ready-row">
+                                                        <div class="mh-upd-ready-top">
+                                                            <div class="mh-upd-ready-label">
+                                                                <Dot tone=tone />
+                                                                <span class="mh-upd-ready-title">
+                                                                    {chk.title}
+                                                                </span>
+                                                            </div>
+                                                            <Chip tone=tone xs=true>{badge}</Chip>
+                                                        </div>
+                                                        <p class="mh-upd-ready-summary">
+                                                            {chk.summary}
+                                                        </p>
+                                                        {detail.map(|d| {
+                                                            view! {
+                                                                <code class="mh-upd-ready-detail">
+                                                                    {d}
+                                                                </code>
+                                                            }
+                                                        })}
+                                                    </li>
+                                                }
+                                            })
+                                            .collect_view()}
+                                    </ul>
+                                }
+                                .into_any()
+                            }}
+                        </section>
 
                         <section class="mh-ops-card">
                             <div class="mh-ops-bar">
-                                <h3 class="mh-ops-card-title">"Rollback slot"</h3>
-                                {previous_slot.as_ref().map(|prev| {
+                                <h3 class="mh-ops-card-title">
+                                    {if is_container_mode {
+                                        "Container rollback"
+                                    } else {
+                                        "Rollback slot"
+                                    }}
+                                </h3>
+                                {(!is_container_mode).then(|| previous_slot.as_ref().map(|prev| {
                                     let btn_label = format!("Roll back to {}", prev.tag);
                                     view! {
                                         <button
@@ -2350,90 +2691,119 @@ pub fn AdminUpdatesPanel(
                                             <span>{btn_label}</span>
                                         </button>
                                     }
-                                })}
+                                }))}
                             </div>
 
-                            {match previous_slot {
-                                Some(prev) => {
-                                    let confirm_tag = prev.tag.clone();
-                                    let snapshot_avail = prev.snapshot_available;
-                                    let snap_meta =
-                                        prev.snapshot_created_at.as_deref().map(|ts| {
-                                            match prev.snapshot_schema_version {
-                                                Some(sv) => format!(
-                                                    "Snapshot saved {} (schema v{sv})",
-                                                    fmt_date_time(ts)
-                                                ),
-                                                None => {
-                                                    format!("Snapshot saved {}", fmt_date_time(ts))
-                                                }
-                                            }
-                                        });
-                                    view! {
-                                        <>
-                                            <div class="mh-ops-list-row">
-                                                <div class="mh-upd-slot-copy">
-                                                    <strong class="mh-upd-mono">{prev.tag}</strong>
-                                                    {snap_meta.map(|m| {
-                                                        view! {
-                                                            <span class="mh-ops-subtext">{m}</span>
-                                                        }
-                                                    })}
-                                                    {rollback_blocked.then(|| {
-                                                        view! {
-                                                            <span class="mh-ops-subtext">
-                                                                "Previous slot predates the \
-                                                                 internal updater; roll back from \
-                                                                 the CLI with --force."
-                                                            </span>
-                                                        }
-                                                    })}
-                                                </div>
-                                                <div class="mh-upd-slot-chips">
-                                                    {prev.db_schema_version.map(|sv| {
-                                                        view! {
-                                                            <Chip xs=true class="mh-upd-chan-chip">
-                                                                {format!("Schema v{sv}")}
-                                                            </Chip>
-                                                        }
-                                                    })}
-                                                    {snapshot_avail.then(|| {
-                                                        view! {
-                                                            <Chip tone="ok" xs=true>
-                                                                "Snapshot ready"
-                                                            </Chip>
-                                                        }
-                                                    })}
-                                                </div>
-                                            </div>
-                                            {move || {
-                                                let show = confirm_rollback.get()
-                                                    && !rollback_blocked
-                                                    && !is_op_active.get();
-                                                show.then(|| {
-                                                    render_rollback_confirm(RollbackConfirmProps {
-                                                        confirm_tag: confirm_tag.clone(),
-                                                        snapshot_avail,
-                                                        restore_snapshot,
-                                                        confirm_rollback,
-                                                        rollback_password: require_pw
-                                                            .then_some(rollback_password),
-                                                        rollback_pw_error,
-                                                        submitting_action,
-                                                        on_submit: on_confirm_rollback,
-                                                    })
-                                                })
-                                            }}
-                                        </>
+                            {if is_container_mode {
+                                match container_rollback_cmd {
+                                    Some(cmd) => view! {
+                                        <div class="mh-upd-container-rb">
+                                            <p class="af-v2-hint">
+                                                "To roll back a container deployment, pull the \
+                                                 previous image tag below and recreate your \
+                                                 container."
+                                            </p>
+                                            {render_copyable_command(
+                                                "rollback-pull",
+                                                cmd,
+                                                "Copy container rollback image pull command",
+                                                copied_key,
+                                                on_copy,
+                                            )}
+                                        </div>
                                     }
-                                    .into_any()
+                                    .into_any(),
+                                    None => view! {
+                                        <p class="af-v2-hint">
+                                            "Pull a previous image tag from GHCR and recreate \
+                                             your container to roll back."
+                                        </p>
+                                    }
+                                    .into_any(),
                                 }
-                                None => view! {
-                                    <p class="af-v2-hint">
-                                        "No previous release slot is recorded on this host yet."
-                                    </p>
+                            } else {
+                                match previous_slot {
+                                    Some(prev) => {
+                                        let confirm_tag = prev.tag.clone();
+                                        let snapshot_avail = prev.snapshot_available;
+                                        let snap_meta =
+                                            prev.snapshot_created_at.as_deref().map(|ts| {
+                                                match prev.snapshot_schema_version {
+                                                    Some(sv) => format!(
+                                                        "Snapshot saved {} (schema v{sv})",
+                                                        fmt_date_time(ts)
+                                                    ),
+                                                    None => {
+                                                        format!("Snapshot saved {}", fmt_date_time(ts))
+                                                    }
+                                                }
+                                            });
+                                        view! {
+                                            <>
+                                                <div class="mh-ops-list-row">
+                                                    <div class="mh-upd-slot-copy">
+                                                        <strong class="mh-upd-mono">{prev.tag}</strong>
+                                                        {snap_meta.map(|m| {
+                                                            view! {
+                                                                <span class="mh-ops-subtext">{m}</span>
+                                                            }
+                                                        })}
+                                                        {rollback_blocked.then(|| {
+                                                            view! {
+                                                                <span class="mh-ops-subtext">
+                                                                    "Previous slot predates the \
+                                                                     internal updater; roll back from \
+                                                                     the CLI with --force."
+                                                                </span>
+                                                            }
+                                                        })}
+                                                    </div>
+                                                    <div class="mh-upd-slot-chips">
+                                                        {prev.db_schema_version.map(|sv| {
+                                                            view! {
+                                                                <Chip xs=true class="mh-upd-chan-chip">
+                                                                    {format!("Schema v{sv}")}
+                                                                </Chip>
+                                                            }
+                                                        })}
+                                                        {snapshot_avail.then(|| {
+                                                            view! {
+                                                                <Chip tone="ok" xs=true>
+                                                                    "Snapshot ready"
+                                                                </Chip>
+                                                            }
+                                                        })}
+                                                    </div>
+                                                </div>
+                                                {move || {
+                                                    let show = confirm_rollback.get()
+                                                        && !rollback_blocked
+                                                        && !is_op_active.get();
+                                                    show.then(|| {
+                                                        render_rollback_confirm(RollbackConfirmProps {
+                                                            confirm_tag: confirm_tag.clone(),
+                                                            snapshot_avail,
+                                                            restore_snapshot,
+                                                            confirm_rollback,
+                                                            rollback_password: require_pw
+                                                                .then_some(rollback_password),
+                                                            rollback_pw_error,
+                                                            submitting_action,
+                                                            on_submit: on_confirm_rollback,
+                                                        })
+                                                    })
+                                                }}
+                                            </>
+                                        }
+                                        .into_any()
+                                    }
+                                    None => view! {
+                                        <p class="af-v2-hint">
+                                            "No previous release slot is recorded on this host yet."
+                                        </p>
+                                    }
+                                    .into_any(),
                                 }
-                                .into_any(),
                             }}
                         </section>
 

@@ -184,6 +184,7 @@ pub struct Config {
     pub jellyfin_api_key: Option<String>,
     pub jellyseerr_url: Option<String>,
     pub jellyseerr_public_url: Option<String>,
+    pub requests_image_via_seerr: bool,
     pub seerr_webhook_secret: Option<String>,
     pub sonarr_url: Option<String>,
     pub sonarr_api_key: Option<String>,
@@ -210,6 +211,7 @@ pub struct Config {
     pub backup_enabled: bool,
     pub backup_interval_hours: u64,
     pub backup_retain_count: usize,
+    pub backup_s3_retain_count: usize,
     pub retention_notif_read_days: i64,
     pub retention_notif_unread_days: i64,
     pub retention_audit_days: i64,
@@ -228,6 +230,9 @@ pub struct Config {
     pub update_allow_ui_downgrade: bool,
     pub update_require_provenance: bool,
     pub update_require_password: bool,
+    pub update_signature_policy: mchub_models::UpdateSignaturePolicy,
+    pub update_trusted_keys: Vec<String>,
+    pub update_container_hook: Option<crate::updater::container_hook::ContainerHookConfig>,
     pub update_api_base: String,
     pub update_download_base: String,
     pub update_allow_insecure_loopback: bool,
@@ -264,6 +269,7 @@ impl fmt::Debug for Config {
             .field("jellyfin_api_key", &redacted_opt(&self.jellyfin_api_key))
             .field("jellyseerr_url", &self.jellyseerr_url)
             .field("jellyseerr_public_url", &self.jellyseerr_public_url)
+            .field("requests_image_via_seerr", &self.requests_image_via_seerr)
             .field(
                 "seerr_webhook_secret",
                 &redacted_opt(&self.seerr_webhook_secret),
@@ -317,6 +323,7 @@ impl fmt::Debug for Config {
             .field("backup_enabled", &self.backup_enabled)
             .field("backup_interval_hours", &self.backup_interval_hours)
             .field("backup_retain_count", &self.backup_retain_count)
+            .field("backup_s3_retain_count", &self.backup_s3_retain_count)
             .field("retention_notif_read_days", &self.retention_notif_read_days)
             .field(
                 "retention_notif_unread_days",
@@ -344,6 +351,9 @@ impl fmt::Debug for Config {
             .field("update_allow_ui_downgrade", &self.update_allow_ui_downgrade)
             .field("update_require_provenance", &self.update_require_provenance)
             .field("update_require_password", &self.update_require_password)
+            .field("update_signature_policy", &self.update_signature_policy)
+            .field("update_trusted_keys_count", &self.update_trusted_keys.len())
+            .field("update_container_hook", &self.update_container_hook)
             .field("update_api_base", &self.update_api_base)
             .field("update_download_base", &self.update_download_base)
             .field(
@@ -422,6 +432,7 @@ impl Config {
             jellyfin_api_key: None,
             jellyseerr_url: None,
             jellyseerr_public_url: None,
+            requests_image_via_seerr: false,
             seerr_webhook_secret: None,
             sonarr_url: None,
             sonarr_api_key: None,
@@ -448,6 +459,7 @@ impl Config {
             backup_enabled: false,
             backup_interval_hours: 6,
             backup_retain_count: 14,
+            backup_s3_retain_count: 14,
             retention_notif_read_days: 90,
             retention_notif_unread_days: 180,
             retention_audit_days: 365,
@@ -469,6 +481,9 @@ impl Config {
             update_allow_ui_downgrade: false,
             update_require_provenance: false,
             update_require_password: false,
+            update_signature_policy: mchub_models::UpdateSignaturePolicy::Auto,
+            update_trusted_keys: Vec::new(),
+            update_container_hook: None,
             update_api_base: "https://api.github.com".to_string(),
             update_download_base: "https://github.com".to_string(),
             update_allow_insecure_loopback: false,
@@ -600,6 +615,8 @@ impl Config {
             Some(raw) => Some(validate_http_url("JELLYSEERR_PUBLIC_URL", &raw)?),
             None => None,
         };
+        let requests_image_via_seerr = env_non_empty("MCHUB_REQUESTS_IMAGE_UPSTREAM")
+            .is_some_and(|v| v.eq_ignore_ascii_case("seerr"));
         let seerr_webhook_secret = env_non_empty("MCHUB_SEERR_WEBHOOK_SECRET");
         let sonarr_url = match env_non_empty("SONARR_URL") {
             Some(raw) => Some(validate_http_url("SONARR_URL", &raw)?),
@@ -651,6 +668,8 @@ impl Config {
         let backup_enabled = parse_bool_env("MCHUB_BACKUP_ENABLED", true);
         let backup_interval_hours = parse_u64_env("MCHUB_BACKUP_INTERVAL_HOURS", 6).clamp(1, 168);
         let backup_retain_count = parse_usize_env("MCHUB_BACKUP_RETAIN_COUNT", 14).clamp(1, 365);
+        let backup_s3_retain_count =
+            parse_usize_env("MCHUB_BACKUP_S3_RETAIN_COUNT", backup_retain_count).clamp(1, 365);
         let retention_notif_read_days =
             parse_i64_env("MCHUB_RETENTION_NOTIF_READ_DAYS", 90).clamp(1, 3650);
         let retention_notif_unread_days =
@@ -727,6 +746,50 @@ impl Config {
         let update_allow_ui_downgrade = parse_bool_env("MCHUB_UPDATE_ALLOW_UI_DOWNGRADE", false);
         let update_require_provenance = parse_bool_env("MCHUB_UPDATE_REQUIRE_PROVENANCE", false);
         let update_require_password = parse_bool_env("MCHUB_UPDATE_REQUIRE_PASSWORD", false);
+        let update_signature_policy = match env_non_empty("MCHUB_UPDATE_SIGNATURE") {
+            Some(raw) => mchub_models::UpdateSignaturePolicy::parse(&raw).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "MCHUB_UPDATE_SIGNATURE must be one of: auto, required, off (got '{raw}')"
+                )
+            })?,
+            None => mchub_models::UpdateSignaturePolicy::Auto,
+        };
+        let update_trusted_keys = match env_non_empty("MCHUB_UPDATE_TRUSTED_KEYS") {
+            Some(raw) => {
+                crate::updater::signing::parse_trusted_keys_env(&raw).map_err(anyhow::Error::msg)?
+            }
+            None => Vec::new(),
+        };
+        if update_signature_policy == mchub_models::UpdateSignaturePolicy::Required {
+            let resolved =
+                crate::updater::signing::resolve_trusted_keys(&update_repo, &update_trusted_keys)
+                    .map_err(anyhow::Error::msg)?;
+            if resolved.is_empty() {
+                anyhow::bail!(
+                    "MCHUB_UPDATE_SIGNATURE=required requires MCHUB_UPDATE_TRUSTED_KEYS for custom repository '{update_repo}'"
+                );
+            }
+        }
+        let update_container_hook_kind = match env_non_empty("MCHUB_UPDATE_CONTAINER_HOOK_KIND") {
+            Some(raw) => mchub_models::UpdateContainerHookKind::parse(&raw).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "MCHUB_UPDATE_CONTAINER_HOOK_KIND must be one of: watchtower, portainer, generic (got '{raw}')"
+                )
+            })?,
+            None => mchub_models::UpdateContainerHookKind::Generic,
+        };
+        let update_container_hook_token = env_non_empty("MCHUB_UPDATE_CONTAINER_HOOK_TOKEN");
+        let update_container_hook = match env_non_empty("MCHUB_UPDATE_CONTAINER_HOOK_URL") {
+            Some(raw_url) => Some(
+                crate::updater::container_hook::ContainerHookConfig::parse_and_validate(
+                    &raw_url,
+                    update_container_hook_token,
+                    update_container_hook_kind,
+                )
+                .map_err(anyhow::Error::msg)?,
+            ),
+            None => None,
+        };
         let update_api_base = match env_non_empty("MCHUB_UPDATE_API_BASE") {
             Some(raw) => crate::updater::github::validate_github_base_url(
                 "MCHUB_UPDATE_API_BASE",
@@ -796,6 +859,7 @@ impl Config {
             jellyfin_api_key,
             jellyseerr_url,
             jellyseerr_public_url,
+            requests_image_via_seerr,
             seerr_webhook_secret,
             sonarr_url,
             sonarr_api_key,
@@ -822,6 +886,7 @@ impl Config {
             backup_enabled,
             backup_interval_hours,
             backup_retain_count,
+            backup_s3_retain_count,
             retention_notif_read_days,
             retention_notif_unread_days,
             retention_audit_days,
@@ -840,6 +905,9 @@ impl Config {
             update_allow_ui_downgrade,
             update_require_provenance,
             update_require_password,
+            update_signature_policy,
+            update_trusted_keys,
+            update_container_hook,
             update_api_base,
             update_download_base,
             update_allow_insecure_loopback: false,
@@ -1118,6 +1186,14 @@ mod tests {
             Some("https://discord.com/api/webhooks/1/secret-token".to_string());
         cfg.ingest_webhook_secret = Some("ingest-secret-xyz".to_string());
         cfg.update_webhook_secret = Some("gh-release-webhook-secret".to_string());
+        cfg.update_container_hook = Some(
+            crate::updater::container_hook::ContainerHookConfig::parse_and_validate(
+                "http://watchtower:8080/v1/update?tok=hook-url-secret",
+                Some("container-hook-bearer-secret".to_string()),
+                mchub_models::UpdateContainerHookKind::Watchtower,
+            )
+            .expect("valid hook config"),
+        );
         cfg.metrics_token = Some("prom-metrics-bearer-token".to_string());
         cfg.backup_s3 = Some(S3BackupConfig {
             endpoint: "https://s3.example.com".to_string(),
@@ -1137,6 +1213,8 @@ mod tests {
         assert!(!dbg.contains("secret-token"));
         assert!(!dbg.contains("ingest-secret-xyz"));
         assert!(!dbg.contains("gh-release-webhook-secret"));
+        assert!(!dbg.contains("hook-url-secret"));
+        assert!(!dbg.contains("container-hook-bearer-secret"));
         assert!(!dbg.contains("prom-metrics-bearer-token"));
         assert!(!dbg.contains("AKIAEXAMPLEACCESSKEY"));
         assert!(!dbg.contains("super-secret-s3-key-value"));

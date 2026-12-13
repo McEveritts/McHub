@@ -4,26 +4,34 @@ use std::cell::Cell;
 
 use gloo_timers::callback::Timeout;
 use leptos::prelude::*;
-use mchub_models::{MediaKind, MediaSegmentKind, SubtitleRenderer, PLAYER_PLAYBACK_RATES};
+use mchub_models::{
+    player_paths, MediaKind, MediaSegmentKind, RemoteSubtitleCandidate,
+    RemoteSubtitleDownloadRequest, RemoteSubtitleDownloadResponse, RemoteSubtitleSearchResponse,
+    SubtitleRenderer, PLAYER_PLAYBACK_RATES,
+};
 use wasm_bindgen::JsCast;
+use wasm_bindgen_futures::spawn_local;
 use web_sys::{Element, HtmlElement, KeyboardEvent, MouseEvent, PointerEvent};
 
+use crate::api::{api_post, get_json_cancellable, RequestCanceler};
 use crate::icons::{Icon, IconName};
 use crate::player::{
     clamp_subtitle_offset, AspectMode, PlayerController, QualityPreference, SegmentAction,
-    SubtitleAppearance, SubtitleBackground, SubtitleColor, SubtitleEdge, SubtitleFont,
-    SubtitlePosition, SubtitleSize,
+    SleepTimerMode, SubtitleAppearance, SubtitleBackground, SubtitleColor, SubtitleEdge,
+    SubtitleFont, SubtitlePosition, SubtitleSize, SLEEP_TIMER_MINUTE_PRESETS,
 };
 
 use super::format::{
     aspect_hint, aspect_label, clean_subtitle_label, compute_anchored_menu_right,
-    contains_whole_word_ci, format_bitrate, format_bitrate_f64, format_offset, format_rate_label,
-    quality_options, quality_summary, segment_action_label, segment_kind_label,
-    subtitle_renderer_badge, MINUS,
+    contains_whole_word_ci, default_subtitle_search_language, format_bitrate, format_bitrate_f64,
+    format_offset, format_rate_label, format_sleep_countdown, quality_options, quality_summary,
+    segment_action_label, segment_actions_summary, segment_kind_label, sleep_timer_summary,
+    subtitle_renderer_badge, MINUS, SUBTITLE_SEARCH_LANGUAGES,
 };
 use super::state::{
-    focus_initial_in, handle_menu_arrow_keys, handle_radiogroup_arrow_keys,
-    is_portrait_bottom_sheet, trap_tab_focus, PlayerMenu, SettingsView, SubtitlesView, UiState,
+    bool_attr, focus_initial_in, handle_menu_arrow_keys, handle_radiogroup_arrow_keys,
+    is_editable_target, is_portrait_bottom_sheet, trap_tab_focus, PlayerMenu, SettingsView,
+    SubtitlesView, UiState,
 };
 use super::subtitles::{bg_attr, color_attr, edge_attr, effective_edge, font_attr, size_attr};
 
@@ -38,9 +46,11 @@ fn submenu_key(menu: PlayerMenu) -> Option<&'static str> {
         PlayerMenu::Settings(SettingsView::Version) => "version",
         PlayerMenu::Settings(SettingsView::SkipLengths) => "skip-lengths",
         PlayerMenu::Settings(SettingsView::Segments) => "segments",
+        PlayerMenu::Settings(SettingsView::SleepTimer) => "sleep-timer",
         PlayerMenu::Subtitles(SubtitlesView::Style) => "style",
         PlayerMenu::Subtitles(SubtitlesView::Offset) => "offset",
         PlayerMenu::Subtitles(SubtitlesView::Secondary) => "secondary",
+        PlayerMenu::Subtitles(SubtitlesView::Search) => "search",
         _ => return None,
     })
 }
@@ -49,8 +59,9 @@ fn menu_aria_label(menu: PlayerMenu) -> &'static str {
     match menu {
         PlayerMenu::Subtitles(SubtitlesView::Root) => "Subtitles",
         PlayerMenu::Subtitles(SubtitlesView::Style) => "Subtitle appearance",
-        PlayerMenu::Subtitles(SubtitlesView::Offset) => "Subtitle timing offset",
-        PlayerMenu::Subtitles(SubtitlesView::Secondary) => "Secondary subtitle",
+        PlayerMenu::Subtitles(SubtitlesView::Offset) => "Subtitle timing",
+        PlayerMenu::Subtitles(SubtitlesView::Secondary) => "Second subtitle language",
+        PlayerMenu::Subtitles(SubtitlesView::Search) => "Find subtitles online",
         PlayerMenu::Audio => "Audio track",
         PlayerMenu::Settings(SettingsView::Root) => "Playback settings",
         PlayerMenu::Settings(SettingsView::Quality) => "Quality settings",
@@ -59,6 +70,7 @@ fn menu_aria_label(menu: PlayerMenu) -> &'static str {
         PlayerMenu::Settings(SettingsView::Version) => "Video version",
         PlayerMenu::Settings(SettingsView::SkipLengths) => "Skip lengths",
         PlayerMenu::Settings(SettingsView::Segments) => "Skip segment behavior",
+        PlayerMenu::Settings(SettingsView::SleepTimer) => "Sleep timer",
     }
 }
 
@@ -127,26 +139,42 @@ fn SubmenuHeader(
 }
 
 #[component]
+fn FlatSwitch(#[prop(into)] checked: Signal<bool>) -> impl IntoView {
+    view! {
+        <span
+            class="mh-player-switch"
+            class:mh-player-switch--on=move || checked.get()
+            aria-hidden="true"
+        >
+            <span class="mh-player-switch-knob"></span>
+        </span>
+    }
+}
+
+#[component]
 fn SubtitlesMenu(controller: PlayerController, ui: UiState) -> impl IntoView {
-    let tracks = move || {
+    let tracks = Memo::new(move |_| {
         controller.session.with(|s| {
             s.as_ref()
                 .map(|x| x.subtitle_tracks.clone())
                 .unwrap_or_default()
         })
-    };
-    let selected = move || controller.selected_subtitle.get();
-    let has_text_tracks = move || {
-        tracks()
-            .iter()
-            .any(|t| t.renderer == SubtitleRenderer::Text)
-    };
-    let has_active_subtitle = move || {
-        controller.selected_subtitle.get().is_some()
-            || controller.secondary_subtitle.get().is_some()
-    };
-    let burn_in_only = move || selected_subtitle_is_burn_in_only(controller);
-    let offset_label = move || format_offset(controller.subtitle_offset_secs.get());
+    });
+    let selected = Memo::new(move |_| controller.selected_subtitle.get());
+    let has_text_tracks = Memo::new(move |_| {
+        tracks.with(|list| list.iter().any(|t| t.renderer == SubtitleRenderer::Text))
+    });
+    let has_active_subtitle = Memo::new(move |_| {
+        selected.get().is_some() || controller.secondary_subtitle.get().is_some()
+    });
+    let burn_in_only = Memo::new(move |_| selected_subtitle_is_burn_in_only(controller));
+    let offset_label = Memo::new(move |_| format_offset(controller.subtitle_offset_secs.get()));
+    let can_manage_subtitles = Memo::new(move |_| {
+        !controller.is_live.get()
+            && controller
+                .item
+                .with(|item| item.as_ref().is_some_and(|i| i.prefs.can_manage_subtitles))
+    });
 
     view! {
         <div class="mh-player-menu-head">
@@ -179,7 +207,7 @@ fn SubtitlesMenu(controller: PlayerController, ui: UiState) -> impl IntoView {
                 type="button"
                 class="mh-player-menu-row"
                 role="menuitemradio"
-                aria-checked=move || selected().is_none().to_string()
+                aria-checked=move || bool_attr(selected.get().is_none())
                 on:click=move |ev: MouseEvent| {
                     controller.select_subtitle(None);
                     ui.announce("Subtitles off");
@@ -187,14 +215,14 @@ fn SubtitlesMenu(controller: PlayerController, ui: UiState) -> impl IntoView {
                 }
             >
                 <span class="mh-player-menu-check" aria-hidden="true">
-                    <Show when=move || selected().is_none()>
+                    <Show when=move || selected.get().is_none()>
                         <Icon name=IconName::Check class="af-icon--sm" />
                     </Show>
                 </span>
                 <span class="mh-player-menu-label">"Off"</span>
             </button>
 
-            <For each=tracks key=|t| t.index let:track>
+            <For each=move || tracks.get() key=|t| t.index let:track>
                 {
                     let idx = track.index;
                     let renderer = track.renderer;
@@ -215,7 +243,7 @@ fn SubtitlesMenu(controller: PlayerController, ui: UiState) -> impl IntoView {
                             class="mh-player-menu-row"
                             role="menuitemradio"
                             disabled=disabled
-                            aria-checked=move || (selected() == Some(idx)).to_string()
+                            aria-checked=move || bool_attr(selected.get() == Some(idx))
                             on:click=move |ev: MouseEvent| {
                                 controller.select_subtitle(Some(idx));
                                 if renderer == SubtitleRenderer::BurnIn {
@@ -229,73 +257,78 @@ fn SubtitlesMenu(controller: PlayerController, ui: UiState) -> impl IntoView {
                             }
                         >
                             <span class="mh-player-menu-check" aria-hidden="true">
-                                <Show when=move || selected() == Some(idx)>
+                                <Show when=move || selected.get() == Some(idx)>
                                     <Icon name=IconName::Check class="af-icon--sm" />
                                 </Show>
                             </span>
-                            <span class="mh-player-menu-copy">
-                                <span class="mh-player-menu-label">{label}</span>
-                                {(show_forced || show_sdh || show_badge.is_some()).then(|| {
-                                    view! {
-                                        <span class="mh-player-menu-tags">
-                                            {show_forced.then(|| view! { <span class="mh-player-tag">"Forced"</span> })}
-                                            {show_sdh.then(|| view! { <span class="mh-player-tag">"SDH"</span> })}
-                                            {show_badge.map(|b| {
-                                                let tone = (renderer == SubtitleRenderer::BurnIn)
-                                                    .then_some("warn");
-                                                view! { <span class="mh-player-tag" data-tone=tone>{b}</span> }
-                                            })}
-                                        </span>
-                                    }
-                                })}
-                            </span>
+                            <span class="mh-player-menu-label">{label}</span>
+                            {(show_forced || show_sdh || show_badge.is_some()).then(|| {
+                                view! {
+                                    <span class="mh-player-menu-tags">
+                                        {show_forced.then(|| view! { <span class="mh-player-tag">"Forced"</span> })}
+                                        {show_sdh.then(|| view! { <span class="mh-player-tag">"SDH"</span> })}
+                                        {show_badge.map(|b| {
+                                            let tone = (renderer == SubtitleRenderer::BurnIn)
+                                                .then_some("warn");
+                                            view! { <span class="mh-player-tag" data-tone=tone>{b}</span> }
+                                        })}
+                                    </span>
+                                }
+                            })}
                         </button>
                     }
                 }
             </For>
 
-            <Show when=move || has_active_subtitle() || has_text_tracks()>
+            <Show when=move || tracks.with(Vec::is_empty)>
+                <p class="mh-player-menu-hint mh-player-menu-hint--padded">
+                    "This video has no subtitles yet."
+                </p>
+            </Show>
+
+            <Show when=move || {
+                has_active_subtitle.get() || has_text_tracks.get() || can_manage_subtitles.get()
+            }>
                 <div class="mh-player-menu-sep" role="separator"></div>
             </Show>
 
-            <Show when=has_active_subtitle>
+            <Show when=move || has_active_subtitle.get()>
                 <button
                     type="button"
                     class="mh-player-menu-row mh-player-menu-row--nav"
                     role="menuitem"
-                    disabled=burn_in_only
-                    data-opens-submenu=move || (!burn_in_only()).then_some("true")
+                    disabled=move || burn_in_only.get()
+                    data-opens-submenu=move || (!burn_in_only.get()).then_some("true")
                     data-submenu="offset"
                     on:click=move |_| {
-                        if burn_in_only() {
+                        if burn_in_only.get_untracked() {
                             return;
                         }
                         ui.active_menu
                             .set(Some(PlayerMenu::Subtitles(SubtitlesView::Offset)));
                     }
                 >
-                    <span class="mh-player-menu-copy">
-                        <span class="mh-player-menu-label">"Subtitle offset"</span>
-                        {move || {
-                            burn_in_only().then(|| {
-                                view! {
-                                    <span class="mh-player-menu-sub">
-                                        "Not available for burned-in tracks"
-                                    </span>
-                                }
-                            })
-                        }}
+                    <span class="mh-player-menu-leading">
+                        <Icon name=IconName::Clock class="af-icon--sm" />
+                        <span class="mh-player-menu-copy">
+                            <span class="mh-player-menu-label">"Subtitle timing"</span>
+                            <Show when=move || burn_in_only.get()>
+                                <span class="mh-player-menu-sub">
+                                    "Not available for subtitles built into the picture"
+                                </span>
+                            </Show>
+                        </span>
                     </span>
-                    <Show when=move || !burn_in_only()>
+                    <Show when=move || !burn_in_only.get()>
                         <span class="mh-player-menu-val">
-                            <span>{offset_label}</span>
+                            <span>{move || offset_label.get()}</span>
                             <Icon name=IconName::ChevronRight class="af-icon--sm" />
                         </span>
                     </Show>
                 </button>
             </Show>
 
-            <Show when=has_text_tracks>
+            <Show when=move || has_text_tracks.get()>
                 <button
                     type="button"
                     class="mh-player-menu-row mh-player-menu-row--nav"
@@ -307,11 +340,39 @@ fn SubtitlesMenu(controller: PlayerController, ui: UiState) -> impl IntoView {
                             .set(Some(PlayerMenu::Subtitles(SubtitlesView::Secondary)));
                     }
                 >
-                    <span class="mh-player-menu-label">"Secondary subtitle"</span>
+                    <span class="mh-player-menu-leading">
+                        <Icon name=IconName::Captions class="af-icon--sm" />
+                        <span class="mh-player-menu-label">"Second subtitle language"</span>
+                    </span>
                     <span class="mh-player-menu-val">
                         <span class="mh-player-menu-val-text">
                             {move || secondary_subtitle_summary(controller)}
                         </span>
+                        <Icon name=IconName::ChevronRight class="af-icon--sm" />
+                    </span>
+                </button>
+            </Show>
+
+            <Show when=move || can_manage_subtitles.get()>
+                <button
+                    type="button"
+                    class="mh-player-menu-row mh-player-menu-row--nav"
+                    role="menuitem"
+                    data-opens-submenu="true"
+                    data-submenu="search"
+                    on:click=move |_| {
+                        ui.active_menu
+                            .set(Some(PlayerMenu::Subtitles(SubtitlesView::Search)));
+                    }
+                >
+                    <span class="mh-player-menu-leading">
+                        <Icon name=IconName::Search class="af-icon--sm" />
+                        <span class="mh-player-menu-label">"Find subtitles online"</span>
+                    </span>
+                    <span class="mh-player-menu-val">
+                        <Show when=move || controller.subtitles_refreshing.get()>
+                            <span class="mh-player-menu-val-text">"Updating…"</span>
+                        </Show>
                         <Icon name=IconName::ChevronRight class="af-icon--sm" />
                     </span>
                 </button>
@@ -322,14 +383,14 @@ fn SubtitlesMenu(controller: PlayerController, ui: UiState) -> impl IntoView {
 
 #[component]
 fn AudioMenu(controller: PlayerController, ui: UiState) -> impl IntoView {
-    let tracks = move || {
+    let tracks = Memo::new(move |_| {
         controller.session.with(|s| {
             s.as_ref()
                 .map(|x| x.audio_tracks.clone())
                 .unwrap_or_default()
         })
-    };
-    let selected = move || controller.selected_audio.get();
+    });
+    let selected = Memo::new(move |_| controller.selected_audio.get());
 
     view! {
         <div class="mh-player-menu-head">
@@ -345,7 +406,7 @@ fn AudioMenu(controller: PlayerController, ui: UiState) -> impl IntoView {
         </div>
 
         <div class="mh-player-menu-list af-v2-scroll" role="menu" aria-label="Audio tracks">
-            <For each=tracks key=|t| t.index let:track>
+            <For each=move || tracks.get() key=|t| t.index let:track>
                 {
                     let idx = track.index;
                     let label = track.display_title.clone();
@@ -361,7 +422,7 @@ fn AudioMenu(controller: PlayerController, ui: UiState) -> impl IntoView {
                             type="button"
                             class="mh-player-menu-row"
                             role="menuitemradio"
-                            aria-checked=move || (selected() == Some(idx)).to_string()
+                            aria-checked=move || bool_attr(selected.get() == Some(idx))
                             on:click=move |ev: MouseEvent| {
                                 controller.select_audio(idx);
                                 ui.announce(format!("Audio set to {announce_title}"));
@@ -369,7 +430,7 @@ fn AudioMenu(controller: PlayerController, ui: UiState) -> impl IntoView {
                             }
                         >
                             <span class="mh-player-menu-check" aria-hidden="true">
-                                <Show when=move || selected() == Some(idx)>
+                                <Show when=move || selected.get() == Some(idx)>
                                     <Icon name=IconName::Check class="af-icon--sm" />
                                 </Show>
                             </span>
@@ -419,13 +480,13 @@ fn auto_bitrate_hint(controller: PlayerController) -> Option<String> {
 #[component]
 fn SettingsRoot(controller: PlayerController, ui: UiState) -> impl IntoView {
     let go = move |sub: SettingsView| ui.active_menu.set(Some(PlayerMenu::Settings(sub)));
-    let is_live = move || controller.is_live.get();
-    let has_versions = move || {
+    let is_live = Memo::new(move |_| controller.is_live.get());
+    let has_versions = Memo::new(move |_| {
         controller
             .item
             .with(|item| item.as_ref().is_some_and(|i| i.versions.len() >= 2))
-    };
-    let active_version_name = move || {
+    });
+    let active_version_name = Memo::new(move |_| {
         let selected = controller.selected_version.get();
         controller
             .item
@@ -438,29 +499,34 @@ fn SettingsRoot(controller: PlayerController, ui: UiState) -> impl IntoView {
                     .map(|v| v.name.clone())
             })
             .unwrap_or_default()
-    };
-    let has_autoplay_next = move || {
-        !is_live()
+    });
+    let has_autoplay_next = Memo::new(move |_| {
+        !is_live.get()
             && controller.item.with(|item| {
                 item.as_ref()
                     .is_some_and(|i| i.item.kind == MediaKind::Episode && i.next.is_some())
             })
-    };
-    let skip_lengths_summary = move || {
-        let p = controller.prefs.get();
-        format!("{}{}s / +{}s", MINUS, p.skip_back_secs, p.skip_forward_secs)
-    };
-    let autoplay_enabled = move || {
+    });
+    let skip_lengths_summary = Memo::new(move |_| {
+        controller
+            .prefs
+            .with(|p| format!("{}{}s / +{}s", MINUS, p.skip_back_secs, p.skip_forward_secs))
+    });
+    let segments_summary = Memo::new(move |_| {
+        controller
+            .prefs
+            .with(|p| segment_actions_summary(p.segment_actions))
+    });
+    let autoplay_enabled = Memo::new(move |_| {
         let server_default = controller.item.with(|i| {
             i.as_ref()
                 .is_some_and(|x| x.prefs.enable_next_episode_auto_play)
         });
         controller
             .prefs
-            .get()
-            .autoplay_next
+            .with(|p| p.autoplay_next)
             .unwrap_or(server_default)
-    };
+    });
 
     view! {
         <div class="mh-player-menu-head">
@@ -496,7 +562,7 @@ fn SettingsRoot(controller: PlayerController, ui: UiState) -> impl IntoView {
                 </span>
             </button>
 
-            <Show when=move || !is_live()>
+            <Show when=move || !is_live.get()>
                 <button
                     type="button"
                     class="mh-player-menu-row mh-player-menu-row--nav"
@@ -534,7 +600,7 @@ fn SettingsRoot(controller: PlayerController, ui: UiState) -> impl IntoView {
                 </span>
             </button>
 
-            <Show when=has_versions>
+            <Show when=move || has_versions.get()>
                 <button
                     type="button"
                     class="mh-player-menu-row mh-player-menu-row--nav"
@@ -548,13 +614,13 @@ fn SettingsRoot(controller: PlayerController, ui: UiState) -> impl IntoView {
                         <span class="mh-player-menu-label">"Version"</span>
                     </span>
                     <span class="mh-player-menu-val">
-                        <span class="mh-player-menu-val-text">{active_version_name}</span>
+                        <span class="mh-player-menu-val-text">{move || active_version_name.get()}</span>
                         <Icon name=IconName::ChevronRight class="af-icon--sm" />
                     </span>
                 </button>
             </Show>
 
-            <Show when=move || !is_live()>
+            <Show when=move || !is_live.get()>
                 <div class="mh-player-menu-sep" role="separator"></div>
 
                 <button
@@ -570,7 +636,7 @@ fn SettingsRoot(controller: PlayerController, ui: UiState) -> impl IntoView {
                         <span class="mh-player-menu-label">"Skip lengths"</span>
                     </span>
                     <span class="mh-player-menu-val">
-                        <span>{skip_lengths_summary}</span>
+                        <span>{move || skip_lengths_summary.get()}</span>
                         <Icon name=IconName::ChevronRight class="af-icon--sm" />
                     </span>
                 </button>
@@ -588,18 +654,19 @@ fn SettingsRoot(controller: PlayerController, ui: UiState) -> impl IntoView {
                         <span class="mh-player-menu-label">"Skip segments"</span>
                     </span>
                     <span class="mh-player-menu-val">
+                        <span>{move || segments_summary.get()}</span>
                         <Icon name=IconName::ChevronRight class="af-icon--sm" />
                     </span>
                 </button>
 
-                <Show when=has_autoplay_next>
+                <Show when=move || has_autoplay_next.get()>
                     <button
                         type="button"
                         class="mh-player-menu-row mh-player-menu-row--nav"
                         role="menuitemcheckbox"
-                        aria-checked=move || autoplay_enabled().to_string()
+                        aria-checked=move || bool_attr(autoplay_enabled.get())
                         on:click=move |_| {
-                            let next = !autoplay_enabled();
+                            let next = !autoplay_enabled.get_untracked();
                             controller.update_prefs(|p| p.autoplay_next = Some(next));
                             ui.announce(if next {
                                 "Autoplay next episode on"
@@ -612,17 +679,7 @@ fn SettingsRoot(controller: PlayerController, ui: UiState) -> impl IntoView {
                             <Icon name=IconName::SkipForward class="af-icon--sm" />
                             <span class="mh-player-menu-label">"Autoplay next"</span>
                         </span>
-                        <span
-                            class=move || {
-                                if autoplay_enabled() {
-                                    "mh-player-state-pill mh-player-state-pill--on"
-                                } else {
-                                    "mh-player-state-pill"
-                                }
-                            }
-                        >
-                            {move || if autoplay_enabled() { "On" } else { "Off" }}
-                        </span>
+                        <FlatSwitch checked=autoplay_enabled />
                     </button>
                 </Show>
 
@@ -630,7 +687,7 @@ fn SettingsRoot(controller: PlayerController, ui: UiState) -> impl IntoView {
                     type="button"
                     class="mh-player-menu-row mh-player-menu-row--nav"
                     role="menuitemcheckbox"
-                    aria-checked=move || ui.repeat_one.get().to_string()
+                    aria-checked=move || bool_attr(ui.repeat_one.get())
                     on:click=move |_| {
                         let next = !ui.repeat_one.get_untracked();
                         ui.repeat_one.set(next);
@@ -645,16 +702,91 @@ fn SettingsRoot(controller: PlayerController, ui: UiState) -> impl IntoView {
                         <Icon name=IconName::Repeat class="af-icon--sm" />
                         <span class="mh-player-menu-label">"Repeat"</span>
                     </span>
+                    <FlatSwitch checked=ui.repeat_one />
+                </button>
+            </Show>
+
+            <button
+                type="button"
+                class="mh-player-menu-row mh-player-menu-row--nav"
+                role="menuitem"
+                data-opens-submenu="true"
+                data-submenu="sleep-timer"
+                on:click=move |_| go(SettingsView::SleepTimer)
+            >
+                <span class="mh-player-menu-leading">
+                    <Icon name=IconName::Timer class="af-icon--sm" />
+                    <span class="mh-player-menu-label">"Sleep timer"</span>
+                </span>
+                <span class="mh-player-menu-val">
+                    <span class="mh-player-menu-val-text">
+                        {move || {
+                            sleep_timer_summary(
+                                controller.sleep_timer_mode.get(),
+                                controller.sleep_timer_remaining_secs.get(),
+                            )
+                        }}
+                    </span>
+                    <Icon name=IconName::ChevronRight class="af-icon--sm" />
+                </span>
+            </button>
+
+            <Show when=move || !is_live.get()>
+                <div class="mh-player-menu-sep" role="separator"></div>
+
+                <button
+                    type="button"
+                    class="mh-player-menu-row mh-player-menu-row--nav"
+                    role="menuitemcheckbox"
+                    aria-checked=move || controller.is_favorite.get().to_string()
+                    disabled=move || controller.favorite_busy.get()
+                    on:click=move |_| controller.toggle_favorite()
+                >
+                    <span class="mh-player-menu-leading">
+                        {move || {
+                            if controller.is_favorite.get() {
+                                view! { <Icon name=IconName::Heart class="af-icon--sm af-icon--filled mh-player-fav-icon--active" /> }.into_any()
+                            } else {
+                                view! { <Icon name=IconName::Heart class="af-icon--sm" /> }.into_any()
+                            }
+                        }}
+                        <span class="mh-player-menu-label">"Favorite"</span>
+                    </span>
                     <span
                         class=move || {
-                            if ui.repeat_one.get() {
+                            if controller.is_favorite.get() {
                                 "mh-player-state-pill mh-player-state-pill--on"
                             } else {
                                 "mh-player-state-pill"
                             }
                         }
                     >
-                        {move || if ui.repeat_one.get() { "This video" } else { "Off" }}
+                        {move || if controller.is_favorite.get() { "Saved" } else { "Off" }}
+                    </span>
+                </button>
+
+                <button
+                    type="button"
+                    class="mh-player-menu-row mh-player-menu-row--nav"
+                    role="menuitemcheckbox"
+                    aria-checked=move || controller.is_played.get().to_string()
+                    disabled=move || controller.played_busy.get()
+                    on:click=move |_| controller.toggle_played()
+                >
+                    <span class="mh-player-menu-leading">
+                        <Icon name=IconName::CheckCircle class="af-icon--sm" />
+                        <span class="mh-player-menu-label">"Watched"</span>
+                    </span>
+                    <span
+                        class=move || {
+                            if controller.is_played.get() {
+                                "mh-player-state-pill mh-player-state-pill--on"
+                            } else {
+                                "mh-player-state-pill"
+                            }
+                        }
+                    >
+                        {move || if controller.is_played.get() { "Watched" } else { "Unwatched" }}
                     </span>
                 </button>
             </Show>
@@ -666,7 +798,7 @@ fn SettingsRoot(controller: PlayerController, ui: UiState) -> impl IntoView {
                     type="button"
                     class="mh-player-menu-row mh-player-menu-row--nav mh-player-menu-mobile-only"
                     role="menuitemcheckbox"
-                    aria-checked=move || controller.pip.get().to_string()
+                    aria-checked=move || bool_attr(controller.pip.get())
                     on:click=move |ev: MouseEvent| {
                         controller.toggle_pip();
                         ui.close_menu_for(ev.detail() == 0, Some(controller));
@@ -676,17 +808,7 @@ fn SettingsRoot(controller: PlayerController, ui: UiState) -> impl IntoView {
                         <Icon name=IconName::PictureInPicture2 class="af-icon--sm" />
                         <span class="mh-player-menu-label">"Picture in Picture"</span>
                     </span>
-                    <span
-                        class=move || {
-                            if controller.pip.get() {
-                                "mh-player-state-pill mh-player-state-pill--on"
-                            } else {
-                                "mh-player-state-pill"
-                            }
-                        }
-                    >
-                        {move || if controller.pip.get() { "On" } else { "Off" }}
-                    </span>
+                    <FlatSwitch checked=controller.pip />
                 </button>
             </Show>
 
@@ -711,7 +833,7 @@ fn SettingsRoot(controller: PlayerController, ui: UiState) -> impl IntoView {
                 type="button"
                 class="mh-player-menu-row mh-player-menu-row--nav"
                 role="menuitemcheckbox"
-                aria-checked=move || ui.stats_open.get().to_string()
+                aria-checked=move || bool_attr(ui.stats_open.get())
                 on:click=move |ev: MouseEvent| {
                     let next = !ui.stats_open.get_untracked();
                     ui.stats_open.set(next);
@@ -727,7 +849,10 @@ fn SettingsRoot(controller: PlayerController, ui: UiState) -> impl IntoView {
                     <Icon name=IconName::Activity class="af-icon--sm" />
                     <span class="mh-player-menu-label">"Playback info"</span>
                 </span>
-                <kbd class="mh-player-kbd">"I"</kbd>
+                <span class="mh-player-menu-val">
+                    <kbd class="mh-player-kbd">"I"</kbd>
+                    <FlatSwitch checked=ui.stats_open />
+                </span>
             </button>
 
             <button
@@ -748,29 +873,37 @@ fn SettingsRoot(controller: PlayerController, ui: UiState) -> impl IntoView {
 
 #[component]
 fn QualitySubmenu(controller: PlayerController, ui: UiState, back: Callback<()>) -> impl IntoView {
-    let active = move || controller.quality.get();
-    let options = Memo::new(move |_| {
-        let session = controller.session.get();
-        let stats = controller.stats.get();
-        let source_dims = session
-            .as_ref()
-            .and_then(|s| s.video.as_ref().and_then(|v| v.width.zip(v.height)))
-            .or(stats.video_resolution)
-            .or_else(|| controller.video_size.get());
-        let source_bitrate = session
-            .as_ref()
-            .and_then(|s| {
-                s.bitrate
-                    .or_else(|| s.video.as_ref().and_then(|v| v.bitrate))
+    let active = Memo::new(move |_| controller.quality.get());
+    // Read source dims & bitrate via `.with(...)` (zero full `session` / `stats` clones).
+    let source_dims = Memo::new(move |_| {
+        controller
+            .session
+            .with(|s| {
+                s.as_ref()
+                    .and_then(|x| x.video.as_ref().and_then(|v| v.width.zip(v.height)))
+            })
+            .or_else(|| controller.stats.with(|st| st.video_resolution))
+            .or_else(|| controller.video_size.get())
+    });
+    let source_bitrate = Memo::new(move |_| {
+        controller
+            .session
+            .with(|s| {
+                s.as_ref().and_then(|x| {
+                    x.bitrate
+                        .or_else(|| x.video.as_ref().and_then(|v| v.bitrate))
+                })
             })
             .or_else(|| {
-                stats
-                    .server
-                    .as_ref()
-                    .and_then(|sv| sv.transcoding.as_ref().and_then(|t| t.bitrate))
-            });
-        quality_options(source_dims, source_bitrate, active())
+                controller.stats.with(|st| {
+                    st.server
+                        .as_ref()
+                        .and_then(|sv| sv.transcoding.as_ref().and_then(|t| t.bitrate))
+                })
+            })
     });
+    let options =
+        Memo::new(move |_| quality_options(source_dims.get(), source_bitrate.get(), active.get()));
 
     view! {
         <SubmenuHeader title="Quality" back_label="Back to settings" on_back=back controller=controller ui=ui />
@@ -779,7 +912,7 @@ fn QualitySubmenu(controller: PlayerController, ui: UiState, back: Callback<()>)
                 type="button"
                 class="mh-player-menu-row"
                 role="menuitemradio"
-                aria-checked=move || (active() == QualityPreference::Auto).to_string()
+                aria-checked=move || bool_attr(active.get() == QualityPreference::Auto)
                 on:click=move |ev: MouseEvent| {
                     controller.set_quality(QualityPreference::Auto);
                     ui.announce("Quality set to Auto");
@@ -787,7 +920,7 @@ fn QualitySubmenu(controller: PlayerController, ui: UiState, back: Callback<()>)
                 }
             >
                 <span class="mh-player-menu-check" aria-hidden="true">
-                    <Show when=move || active() == QualityPreference::Auto>
+                    <Show when=move || active.get() == QualityPreference::Auto>
                         <Icon name=IconName::Check class="af-icon--sm" />
                     </Show>
                 </span>
@@ -813,7 +946,7 @@ fn QualitySubmenu(controller: PlayerController, ui: UiState, back: Callback<()>)
                             type="button"
                             class="mh-player-menu-row"
                             role="menuitemradio"
-                            aria-checked=move || (active() == target).to_string()
+                            aria-checked=move || bool_attr(active.get() == target)
                             on:click=move |ev: MouseEvent| {
                                 controller.set_quality(target);
                                 ui.announce(format!("Quality set to {announce_label}"));
@@ -821,7 +954,7 @@ fn QualitySubmenu(controller: PlayerController, ui: UiState, back: Callback<()>)
                             }
                         >
                             <span class="mh-player-menu-check" aria-hidden="true">
-                                <Show when=move || active() == target>
+                                <Show when=move || active.get() == target>
                                     <Icon name=IconName::Check class="af-icon--sm" />
                                 </Show>
                             </span>
@@ -854,7 +987,7 @@ fn SpeedSubmenu(controller: PlayerController, ui: UiState, back: Callback<()>) -
                             type="button"
                             class="mh-player-menu-row"
                             role="menuitemradio"
-                            aria-checked=move || is_active().to_string()
+                            aria-checked=move || bool_attr(is_active())
                             on:click=move |ev: MouseEvent| {
                                 controller.set_playback_rate(rate);
                                 ui.announce(format!("Playback speed {announce_label}"));
@@ -891,7 +1024,7 @@ fn AspectSubmenu(controller: PlayerController, ui: UiState, back: Callback<()>) 
                             type="button"
                             class="mh-player-menu-row"
                             role="menuitemradio"
-                            aria-checked=move || (controller.aspect.get() == mode).to_string()
+                            aria-checked=move || bool_attr(controller.aspect.get() == mode)
                             on:click=move |ev: MouseEvent| {
                                 controller.set_aspect(mode);
                                 ui.announce(format!("Aspect ratio {label}"));
@@ -921,10 +1054,10 @@ fn SubtitleStyleSubmenu(
     ui: UiState,
     back: Callback<()>,
 ) -> impl IntoView {
-    let style = move || controller.prefs.get().subtitle_appearance;
-    let is_default = move || style() == SubtitleAppearance::default();
-    let bg_is_none = move || style().background == SubtitleBackground::None;
-    let cur_edge = move || effective_edge(style());
+    let style = Memo::new(move |_| controller.prefs.with(|p| p.subtitle_appearance));
+    let is_default = Memo::new(move |_| style.get() == SubtitleAppearance::default());
+    let bg_is_none = Memo::new(move |_| style.get().background == SubtitleBackground::None);
+    let cur_edge = Memo::new(move |_| effective_edge(style.get()));
 
     view! {
         <SubmenuHeader title="Subtitle appearance" back_label="Back to subtitles" on_back=back controller=controller ui=ui />
@@ -932,11 +1065,11 @@ fn SubtitleStyleSubmenu(
             <div class="mh-player-sub-preview" aria-hidden="true">
                 <span
                     class="mh-player-cue-line mh-player-cue-line--sample"
-                    data-size=move || size_attr(style().size)
-                    data-color=move || color_attr(style().color)
-                    data-bg=move || bg_attr(style().background)
-                    data-edge=move || edge_attr(cur_edge())
-                    data-font=move || font_attr(style().font)
+                    data-size=move || size_attr(style.get().size)
+                    data-color=move || color_attr(style.get().color)
+                    data-bg=move || bg_attr(style.get().background)
+                    data-edge=move || edge_attr(cur_edge.get())
+                    data-font=move || font_attr(style.get().font)
                 >
                     "Did you hear the foghorn?"
                 </span>
@@ -956,16 +1089,11 @@ fn SubtitleStyleSubmenu(
                         view! {
                             <button
                                 type="button"
-                                class=move || {
-                                    if style().size == val {
-                                        "mh-player-seg-btn mh-player-seg-btn--active"
-                                    } else {
-                                        "mh-player-seg-btn"
-                                    }
-                                }
+                                class="mh-player-seg-btn"
+                                class:mh-player-seg-btn--active=move || style.get().size == val
                                 role="radio"
-                                tabindex=move || if style().size == val { "0" } else { "-1" }
-                                aria-checked=move || (style().size == val).to_string()
+                                tabindex=move || if style.get().size == val { "0" } else { "-1" }
+                                aria-checked=move || bool_attr(style.get().size == val)
                                 on:click=move |_| {
                                     controller.update_prefs(|p| p.subtitle_appearance.size = val);
                                     ui.announce(format!("Subtitle size {label}"));
@@ -993,16 +1121,11 @@ fn SubtitleStyleSubmenu(
                         view! {
                             <button
                                 type="button"
-                                class=move || {
-                                    if style().color == val {
-                                        "mh-player-seg-btn mh-player-seg-btn--active"
-                                    } else {
-                                        "mh-player-seg-btn"
-                                    }
-                                }
+                                class="mh-player-seg-btn"
+                                class:mh-player-seg-btn--active=move || style.get().color == val
                                 role="radio"
-                                tabindex=move || if style().color == val { "0" } else { "-1" }
-                                aria-checked=move || (style().color == val).to_string()
+                                tabindex=move || if style.get().color == val { "0" } else { "-1" }
+                                aria-checked=move || bool_attr(style.get().color == val)
                                 on:click=move |_| {
                                     controller.update_prefs(|p| p.subtitle_appearance.color = val);
                                     ui.announce(format!("Subtitle color {label}"));
@@ -1030,16 +1153,11 @@ fn SubtitleStyleSubmenu(
                         view! {
                             <button
                                 type="button"
-                                class=move || {
-                                    if style().background == val {
-                                        "mh-player-seg-btn mh-player-seg-btn--active"
-                                    } else {
-                                        "mh-player-seg-btn"
-                                    }
-                                }
+                                class="mh-player-seg-btn"
+                                class:mh-player-seg-btn--active=move || style.get().background == val
                                 role="radio"
-                                tabindex=move || if style().background == val { "0" } else { "-1" }
-                                aria-checked=move || (style().background == val).to_string()
+                                tabindex=move || if style.get().background == val { "0" } else { "-1" }
+                                aria-checked=move || bool_attr(style.get().background == val)
                                 on:click=move |_| {
                                     controller.update_prefs(|p| {
                                         p.subtitle_appearance.background = val;
@@ -1067,26 +1185,21 @@ fn SubtitleStyleSubmenu(
                     ]
                     .into_iter()
                     .map(|(val, label)| {
-                        let is_disabled = move || val == SubtitleEdge::None && bg_is_none();
+                        let is_disabled = move || val == SubtitleEdge::None && bg_is_none.get();
                         view! {
                             <button
                                 type="button"
-                                class=move || {
-                                    if cur_edge() == val {
-                                        "mh-player-seg-btn mh-player-seg-btn--active"
-                                    } else {
-                                        "mh-player-seg-btn"
-                                    }
-                                }
+                                class="mh-player-seg-btn"
+                                class:mh-player-seg-btn--active=move || cur_edge.get() == val
                                 role="radio"
-                                tabindex=move || if cur_edge() == val { "0" } else { "-1" }
+                                tabindex=move || if cur_edge.get() == val { "0" } else { "-1" }
                                 disabled=is_disabled
                                 title=move || {
                                     is_disabled().then_some(
                                         "Outline stays on when background is off for legibility",
                                     )
                                 }
-                                aria-checked=move || (cur_edge() == val).to_string()
+                                aria-checked=move || bool_attr(cur_edge.get() == val)
                                 on:click=move |_| {
                                     if is_disabled() {
                                         return;
@@ -1116,16 +1229,11 @@ fn SubtitleStyleSubmenu(
                         view! {
                             <button
                                 type="button"
-                                class=move || {
-                                    if style().position == val {
-                                        "mh-player-seg-btn mh-player-seg-btn--active"
-                                    } else {
-                                        "mh-player-seg-btn"
-                                    }
-                                }
+                                class="mh-player-seg-btn"
+                                class:mh-player-seg-btn--active=move || style.get().position == val
                                 role="radio"
-                                tabindex=move || if style().position == val { "0" } else { "-1" }
-                                aria-checked=move || (style().position == val).to_string()
+                                tabindex=move || if style.get().position == val { "0" } else { "-1" }
+                                aria-checked=move || bool_attr(style.get().position == val)
                                 on:click=move |_| {
                                     controller.update_prefs(|p| p.subtitle_appearance.position = val);
                                     ui.announce(format!("Subtitle position {label}"));
@@ -1152,16 +1260,11 @@ fn SubtitleStyleSubmenu(
                         view! {
                             <button
                                 type="button"
-                                class=move || {
-                                    if style().font == val {
-                                        "mh-player-seg-btn mh-player-seg-btn--active"
-                                    } else {
-                                        "mh-player-seg-btn"
-                                    }
-                                }
+                                class="mh-player-seg-btn"
+                                class:mh-player-seg-btn--active=move || style.get().font == val
                                 role="radio"
-                                tabindex=move || if style().font == val { "0" } else { "-1" }
-                                aria-checked=move || (style().font == val).to_string()
+                                tabindex=move || if style.get().font == val { "0" } else { "-1" }
+                                aria-checked=move || bool_attr(style.get().font == val)
                                 on:click=move |_| {
                                     controller.update_prefs(|p| p.subtitle_appearance.font = val);
                                     ui.announce(format!("Subtitle font {label}"));
@@ -1178,7 +1281,7 @@ fn SubtitleStyleSubmenu(
             <button
                 type="button"
                 class="af-v2-btn af-v2-btn--sm af-v2-btn--block mh-player-menu-btn"
-                disabled=is_default
+                disabled=move || is_default.get()
                 on:click=move |_| {
                     controller.update_prefs(|p| p.subtitle_appearance = SubtitleAppearance::default());
                     ui.announce("Subtitle appearance reset to defaults");
@@ -1198,9 +1301,9 @@ fn SubtitleOffsetSubmenu(
     back: Callback<()>,
 ) -> impl IntoView {
     let offset = move || controller.subtitle_offset_secs.get();
-    let burn_in_only = move || selected_subtitle_is_burn_in_only(controller);
+    let burn_in_only = Memo::new(move |_| selected_subtitle_is_burn_in_only(controller));
     let adjust = move |delta: f64| {
-        if burn_in_only() {
+        if burn_in_only.get_untracked() {
             return;
         }
         let next = clamp_subtitle_offset(controller.subtitle_offset_secs.get_untracked() + delta);
@@ -1208,8 +1311,8 @@ fn SubtitleOffsetSubmenu(
         ui.announce(format!("Subtitle offset {}", format_offset(next)));
     };
     let status_hint = move || {
-        if burn_in_only() {
-            return "Unavailable for burned-in tracks";
+        if burn_in_only.get() {
+            return "Unavailable for subtitles built into the picture";
         }
         let v = offset();
         if v.abs() < 0.05 {
@@ -1222,14 +1325,14 @@ fn SubtitleOffsetSubmenu(
     };
 
     view! {
-        <SubmenuHeader title="Subtitle offset" back_label="Back to subtitles" on_back=back controller=controller ui=ui />
+        <SubmenuHeader title="Subtitle timing" back_label="Back to subtitles" on_back=back controller=controller ui=ui />
         <div class="mh-player-menu-body af-v2-scroll">
             <p class="mh-player-menu-hint">
                 {move || {
-                    if burn_in_only() {
-                        "Burned-in subtitles are encoded into the video and can't be shifted."
+                    if burn_in_only.get() {
+                        "These subtitles are part of the picture, so their timing can't be changed."
                     } else {
-                        "Nudge text, styled, and bitmap subtitles earlier or later. Burned-in tracks can't be shifted."
+                        "Move subtitles earlier or later if they don't match the voices."
                     }
                 }}
             </p>
@@ -1241,7 +1344,7 @@ fn SubtitleOffsetSubmenu(
                 <button
                     type="button"
                     class="af-v2-btn af-v2-btn--sm mh-player-menu-btn"
-                    disabled=burn_in_only
+                    disabled=move || burn_in_only.get()
                     aria-label="5 seconds earlier"
                     on:click=move |_| adjust(-5.0)
                 >
@@ -1250,7 +1353,7 @@ fn SubtitleOffsetSubmenu(
                 <button
                     type="button"
                     class="af-v2-btn af-v2-btn--sm mh-player-menu-btn"
-                    disabled=burn_in_only
+                    disabled=move || burn_in_only.get()
                     aria-label="1 second earlier"
                     on:click=move |_| adjust(-1.0)
                 >
@@ -1259,7 +1362,7 @@ fn SubtitleOffsetSubmenu(
                 <button
                     type="button"
                     class="af-v2-btn af-v2-btn--sm mh-player-menu-btn"
-                    disabled=burn_in_only
+                    disabled=move || burn_in_only.get()
                     aria-label="1 second later"
                     on:click=move |_| adjust(1.0)
                 >
@@ -1268,7 +1371,7 @@ fn SubtitleOffsetSubmenu(
                 <button
                     type="button"
                     class="af-v2-btn af-v2-btn--sm mh-player-menu-btn"
-                    disabled=burn_in_only
+                    disabled=move || burn_in_only.get()
                     aria-label="5 seconds later"
                     on:click=move |_| adjust(5.0)
                 >
@@ -1277,7 +1380,7 @@ fn SubtitleOffsetSubmenu(
                 <button
                     type="button"
                     class="af-v2-btn af-v2-btn--sm mh-player-menu-btn"
-                    disabled=burn_in_only
+                    disabled=move || burn_in_only.get()
                     aria-label="0.5 seconds earlier"
                     on:click=move |_| adjust(-0.5)
                 >
@@ -1286,7 +1389,7 @@ fn SubtitleOffsetSubmenu(
                 <button
                     type="button"
                     class="af-v2-btn af-v2-btn--sm mh-player-menu-btn"
-                    disabled=burn_in_only
+                    disabled=move || burn_in_only.get()
                     aria-label="0.1 seconds earlier"
                     on:click=move |_| adjust(-0.1)
                 >
@@ -1295,7 +1398,7 @@ fn SubtitleOffsetSubmenu(
                 <button
                     type="button"
                     class="af-v2-btn af-v2-btn--sm mh-player-menu-btn"
-                    disabled=burn_in_only
+                    disabled=move || burn_in_only.get()
                     aria-label="0.1 seconds later"
                     on:click=move |_| adjust(0.1)
                 >
@@ -1304,7 +1407,7 @@ fn SubtitleOffsetSubmenu(
                 <button
                     type="button"
                     class="af-v2-btn af-v2-btn--sm mh-player-menu-btn"
-                    disabled=burn_in_only
+                    disabled=move || burn_in_only.get()
                     aria-label="0.5 seconds later"
                     on:click=move |_| adjust(0.5)
                 >
@@ -1314,9 +1417,9 @@ fn SubtitleOffsetSubmenu(
             <button
                 type="button"
                 class="af-v2-btn af-v2-btn--sm af-v2-btn--block mh-player-menu-btn"
-                disabled=move || burn_in_only() || offset().abs() < 0.05
+                disabled=move || burn_in_only.get() || offset().abs() < 0.05
                 on:click=move |_| {
-                    if burn_in_only() {
+                    if burn_in_only.get_untracked() {
                         return;
                     }
                     controller.set_subtitle_offset(0.0);
@@ -1336,7 +1439,7 @@ fn SecondarySubtitleSubmenu(
     ui: UiState,
     back: Callback<()>,
 ) -> impl IntoView {
-    let tracks = move || {
+    let tracks = Memo::new(move |_| {
         let primary = controller.selected_subtitle.get();
         controller.session.with(|s| {
             s.as_ref()
@@ -1351,20 +1454,20 @@ fn SecondarySubtitleSubmenu(
                 })
                 .unwrap_or_default()
         })
-    };
-    let selected = move || controller.secondary_subtitle.get();
+    });
+    let selected = Memo::new(move |_| controller.secondary_subtitle.get());
 
     view! {
-        <SubmenuHeader title="Secondary subtitle" back_label="Back to subtitles" on_back=back controller=controller ui=ui />
+        <SubmenuHeader title="Second subtitle language" back_label="Back to subtitles" on_back=back controller=controller ui=ui />
         <p class="mh-player-menu-hint mh-player-menu-hint--padded">
-            "Shown above the primary track. Text subtitles only."
+            "Shows a second language above the first."
         </p>
         <div class="mh-player-menu-list af-v2-scroll" role="menu" aria-label="Secondary subtitle tracks">
             <button
                 type="button"
                 class="mh-player-menu-row"
                 role="menuitemradio"
-                aria-checked=move || selected().is_none().to_string()
+                aria-checked=move || bool_attr(selected.get().is_none())
                 on:click=move |ev: MouseEvent| {
                     controller.select_secondary_subtitle(None);
                     ui.announce("Secondary subtitle off");
@@ -1372,14 +1475,14 @@ fn SecondarySubtitleSubmenu(
                 }
             >
                 <span class="mh-player-menu-check" aria-hidden="true">
-                    <Show when=move || selected().is_none()>
+                    <Show when=move || selected.get().is_none()>
                         <Icon name=IconName::Check class="af-icon--sm" />
                     </Show>
                 </span>
                 <span class="mh-player-menu-label">"Off"</span>
             </button>
 
-            <For each=tracks key=|t| t.index let:track>
+            <For each=move || tracks.get() key=|t| t.index let:track>
                 {
                     let idx = track.index;
                     let label = track.display_title.clone();
@@ -1389,7 +1492,7 @@ fn SecondarySubtitleSubmenu(
                             type="button"
                             class="mh-player-menu-row"
                             role="menuitemradio"
-                            aria-checked=move || (selected() == Some(idx)).to_string()
+                            aria-checked=move || bool_attr(selected.get() == Some(idx))
                             on:click=move |ev: MouseEvent| {
                                 controller.select_secondary_subtitle(Some(idx));
                                 ui.announce(format!("Secondary subtitle set to {announce_title}"));
@@ -1397,7 +1500,7 @@ fn SecondarySubtitleSubmenu(
                             }
                         >
                             <span class="mh-player-menu-check" aria-hidden="true">
-                                <Show when=move || selected() == Some(idx)>
+                                <Show when=move || selected.get() == Some(idx)>
                                     <Icon name=IconName::Check class="af-icon--sm" />
                                 </Show>
                             </span>
@@ -1407,29 +1510,494 @@ fn SecondarySubtitleSubmenu(
                 }
             </For>
         </div>
-        <Show when=move || tracks().is_empty()>
+        <Show when=move || tracks.with(Vec::is_empty)>
             <p class="mh-player-menu-hint mh-player-menu-hint--padded">
-                "No other text subtitle tracks are available for this video."
+                "No other subtitle languages are available for this video."
             </p>
         </Show>
     }
 }
 
+fn format_count_with_commas(n: u64) -> String {
+    let digits = n.to_string();
+    let len = digits.len();
+    let mut out = String::with_capacity(len + len / 3);
+    for (idx, ch) in digits.chars().enumerate() {
+        if idx > 0 && (len - idx).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+#[component]
+fn SubtitleSearchSubmenu(
+    controller: PlayerController,
+    ui: UiState,
+    back: Callback<()>,
+) -> impl IntoView {
+    let default_lang = controller.item.with_untracked(|opt| {
+        default_subtitle_search_language(
+            opt.as_ref()
+                .and_then(|i| i.prefs.subtitle_language.as_deref()),
+        )
+    });
+    let language = RwSignal::new(default_lang.to_string());
+    let results = RwSignal::new(Vec::<RemoteSubtitleCandidate>::new());
+    let searching = RwSignal::new(false);
+    let searched = RwSignal::new(false);
+    let search_error = RwSignal::new(Option::<String>::None);
+    let download_error = RwSignal::new(Option::<String>::None);
+    let downloading_id = RwSignal::new(Option::<String>::None);
+    let downloaded_ids = RwSignal::new(Vec::<String>::new());
+    let search_seq = RwSignal::new(0u64);
+    let canceler = StoredValue::new_local(RequestCanceler::new());
+
+    on_cleanup(move || {
+        let _ = canceler.try_with_value(RequestCanceler::abort);
+    });
+
+    let current_item_id = move || {
+        controller
+            .item
+            .try_with_untracked(|opt| opt.as_ref().map(|i| i.item.id.clone()))
+            .flatten()
+            .filter(|id| !id.trim().is_empty())
+    };
+
+    let run_search = move || {
+        if searching.try_get_untracked().unwrap_or(false) {
+            return;
+        }
+        let Some(item_id) = current_item_id() else {
+            return;
+        };
+        let lang = language
+            .try_get_untracked()
+            .unwrap_or_else(|| "eng".to_string());
+        let next_seq = search_seq.try_get_untracked().unwrap_or(0).wrapping_add(1);
+        let _ = search_seq.try_set(next_seq);
+        let _ = searching.try_set(true);
+        let _ = search_error.try_set(None);
+        let _ = download_error.try_set(None);
+
+        let Some(req_canceler) = canceler.try_get_value() else {
+            return;
+        };
+        let url = player_paths::subtitle_search(&item_id, &lang);
+        spawn_local(async move {
+            let Some(outcome) =
+                get_json_cancellable::<RemoteSubtitleSearchResponse>(&url, &req_canceler).await
+            else {
+                return;
+            };
+            if search_seq.try_get_untracked() != Some(next_seq) {
+                return;
+            }
+            match outcome {
+                Ok(resp) => {
+                    let count = resp.results.len();
+                    let _ = results.try_set(resp.results);
+                    let _ = searched.try_set(true);
+                    let _ = search_error.try_set(None);
+                    ui.announce(if count == 0 {
+                        "No subtitles found".to_string()
+                    } else if count == 1 {
+                        "Found 1 subtitle".to_string()
+                    } else {
+                        format!("Found {count} subtitles")
+                    });
+                }
+                Err(err) => {
+                    let _ = search_error
+                        .try_set(Some(crate::pages::library::friendly_household_error(&err)));
+                }
+            }
+            let _ = searching.try_set(false);
+        });
+    };
+
+    let download_candidate = move |sub_id: String, sub_name: String| {
+        if downloading_id
+            .try_with_untracked(Option::is_some)
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let Some(item_id) = current_item_id() else {
+            return;
+        };
+        let _ = downloading_id.try_set(Some(sub_id.clone()));
+        let _ = download_error.try_set(None);
+        let url = player_paths::subtitle_download(&item_id);
+        let req = RemoteSubtitleDownloadRequest {
+            subtitle_id: sub_id.clone(),
+        };
+        spawn_local(async move {
+            match api_post::<RemoteSubtitleDownloadRequest, RemoteSubtitleDownloadResponse>(
+                &url, &req,
+            )
+            .await
+            {
+                Ok(_) => {
+                    if current_item_id().as_deref() == Some(item_id.as_str()) {
+                        let _ = downloaded_ids.try_update(|ids| {
+                            if !ids.contains(&sub_id) {
+                                ids.push(sub_id.clone());
+                            }
+                        });
+                        ui.announce(format!(
+                            "Downloaded {sub_name}. Checking for new subtitle tracks."
+                        ));
+                        controller.refresh_subtitles();
+                    }
+                }
+                Err(err) => {
+                    let _ = download_error
+                        .try_set(Some(crate::pages::library::friendly_household_error(&err)));
+                }
+            }
+            let _ = downloading_id.try_set(None);
+        });
+    };
+
+    view! {
+        <SubmenuHeader
+            title="Find subtitles online"
+            back_label="Back to subtitles"
+            on_back=back
+            controller=controller
+            ui=ui
+        />
+        <div class="mh-player-menu-body mh-player-subsearch af-v2-scroll">
+            <div class="mh-player-subsearch-bar">
+                <label class="af-sr-only" for="mhp-subsearch-lang">"Subtitle language"</label>
+                <select
+                    id="mhp-subsearch-lang"
+                    class="af-v2-select mh-player-subsearch-select"
+                    prop:value=move || language.get()
+                    on:change=move |ev| language.set(event_target_value(&ev))
+                >
+                    {SUBTITLE_SEARCH_LANGUAGES
+                        .iter()
+                        .map(|(code, label)| {
+                            view! { <option value=*code>{*label}</option> }
+                        })
+                        .collect_view()}
+                </select>
+                <button
+                    type="button"
+                    class="af-v2-btn-primary mh-player-subsearch-go"
+                    aria-disabled=move || searching.get().to_string()
+                    on:click=move |_| run_search()
+                >
+                    <Icon name=IconName::Search class="af-icon--sm" />
+                    <span>{move || if searching.get() { "Searching…" } else { "Search" }}</span>
+                </button>
+            </div>
+
+            <Show when=move || controller.subtitles_refreshing.get()>
+                <div class="mh-player-subsearch-status" role="status" aria-live="polite">
+                    <span class="mh-spinner mh-player-spinner--sm" aria-hidden="true"></span>
+                    <span>"Refreshing subtitle tracks…"</span>
+                </div>
+            </Show>
+
+            <Show when=move || !controller.subtitles_refreshing.get() && !downloaded_ids.with(Vec::is_empty)>
+                <div class="mh-player-subsearch-ready">
+                    <span>"Subtitle added to this video."</span>
+                    <button
+                        type="button"
+                        class="mh-player-menu-link"
+                        on:click=move |_| back.run(())
+                    >
+                        "View tracks"
+                    </button>
+                </div>
+            </Show>
+
+            {move || {
+                search_error.get().map(|err| {
+                    view! {
+                        <p class="mh-player-subsearch-error" role="alert">{err}</p>
+                    }
+                })
+            }}
+
+            {move || {
+                download_error.get().map(|err| {
+                    view! {
+                        <p class="mh-player-subsearch-error" role="alert">{err}</p>
+                    }
+                })
+            }}
+
+            <Show when=move || searching.get()>
+                <div class="mh-player-subsearch-status" role="status" aria-live="polite">
+                    <span class="mh-spinner mh-player-spinner--sm" aria-hidden="true"></span>
+                    <span>"Searching online…"</span>
+                </div>
+            </Show>
+
+            <Show when=move || !searching.get() && searched.get() && results.with(Vec::is_empty)>
+                <p class="mh-player-menu-hint">
+                    "No subtitles found — ask your server admin if subtitle providers are configured"
+                </p>
+            </Show>
+
+            <Show when=move || !searching.get() && !results.with(Vec::is_empty)>
+                <ul class="mh-player-subsearch-list" aria-label="Subtitle search results">
+                    <For
+                        each=move || results.get()
+                        key=|cand| cand.id.clone()
+                        let:cand
+                    >
+                        {
+                            let id = StoredValue::new(cand.id.clone());
+                            let name_for_dl = StoredValue::new(cand.name.clone());
+                            let is_downloading = move || {
+                                let cur_id = id.get_value();
+                                downloading_id.with(|d| d.as_deref() == Some(cur_id.as_str()))
+                            };
+                            let is_downloaded = move || {
+                                let cur_id = id.get_value();
+                                downloaded_ids.with(|list| list.iter().any(|x| x == &cur_id))
+                            };
+                            let mut meta_parts: Vec<String> = Vec::new();
+                            if let Some(prov) = cand
+                                .provider
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                meta_parts.push(prov.to_string());
+                            }
+                            if let Some(dl_count) = cand.download_count.filter(|c| *c > 0) {
+                                let formatted = format_count_with_commas(dl_count);
+                                let noun = if dl_count == 1 { "download" } else { "downloads" };
+                                meta_parts.push(format!("{formatted} {noun}"));
+                            }
+                            let meta_line = (!meta_parts.is_empty()).then(|| meta_parts.join(" · "));
+                            let has_tags =
+                                cand.is_hash_match || cand.is_forced || cand.is_hearing_impaired;
+                            let aria_dl = format!("Add {}", cand.name);
+
+                            view! {
+                                <li class="mh-player-subsearch-row">
+                                    <div class="mh-player-subsearch-copy">
+                                        <span class="mh-player-subsearch-name">{cand.name}</span>
+                                        {meta_line.map(|m| view! {
+                                            <span class="mh-player-menu-sub">{m}</span>
+                                        })}
+                                        {has_tags.then(|| view! {
+                                            <span class="mh-player-menu-tags">
+                                                {cand.is_hash_match.then(|| view! {
+                                                    <span class="mh-player-tag" data-tone="ok">"Best match"</span>
+                                                })}
+                                                {cand.is_forced.then(|| view! {
+                                                    <span class="mh-player-tag">"Foreign parts only"</span>
+                                                })}
+                                                {cand.is_hearing_impaired.then(|| view! {
+                                                    <span class="mh-player-tag">"With sound descriptions"</span>
+                                                })}
+                                            </span>
+                                        })}
+                                    </div>
+                                    <button
+                                        type="button"
+                                        class=move || {
+                                            if is_downloaded() {
+                                                "af-v2-btn af-v2-btn--sm mh-player-subsearch-dl mh-player-subsearch-dl--done"
+                                            } else {
+                                                "af-v2-btn af-v2-btn--sm mh-player-subsearch-dl"
+                                            }
+                                        }
+                                        aria-label=aria_dl
+                                        aria-disabled=move || {
+                                            (downloading_id.with(Option::is_some) || is_downloaded())
+                                                .to_string()
+                                        }
+                                        on:click=move |_| {
+                                            if downloading_id
+                                                .try_with_untracked(Option::is_some)
+                                                .unwrap_or(false)
+                                                || is_downloaded()
+                                            {
+                                                return;
+                                            }
+                                            download_candidate(
+                                                id.get_value(),
+                                                name_for_dl.get_value(),
+                                            );
+                                        }
+                                    >
+                                        {move || {
+                                            if is_downloaded() {
+                                                view! {
+                                                    <Icon name=IconName::Check class="af-icon--sm" />
+                                                    <span>"Added"</span>
+                                                }
+                                                .into_any()
+                                            } else if is_downloading() {
+                                                view! { <span>"Saving…"</span> }.into_any()
+                                            } else {
+                                                view! {
+                                                    <Icon name=IconName::Download class="af-icon--sm" />
+                                                    <span>"Add"</span>
+                                                }
+                                                .into_any()
+                                            }
+                                        }}
+                                    </button>
+                                </li>
+                            }
+                        }
+                    </For>
+                </ul>
+            </Show>
+
+            <Show when=move || !searching.get() && !searched.get() && search_error.with(Option::is_none)>
+                <p class="mh-player-menu-hint">
+                    "Pick a language, then tap Search."
+                </p>
+            </Show>
+        </div>
+    }
+}
+
+#[component]
+fn SleepTimerSubmenu(
+    controller: PlayerController,
+    ui: UiState,
+    back: Callback<()>,
+) -> impl IntoView {
+    let active_mode = move || controller.sleep_timer_mode.get();
+    let is_episode = move || {
+        !controller.is_live.get()
+            && controller.item.with(|item| {
+                item.as_ref()
+                    .is_some_and(|i| i.item.kind == MediaKind::Episode)
+            })
+    };
+
+    view! {
+        <SubmenuHeader
+            title="Sleep timer"
+            back_label="Back to settings"
+            on_back=back
+            controller=controller
+            ui=ui
+        />
+        {move || {
+            let status_text = match active_mode() {
+                SleepTimerMode::Off => None,
+                SleepTimerMode::Minutes(_) => controller
+                    .sleep_timer_remaining_secs
+                    .get()
+                    .map(|rem| format!("Pauses in {}", format_sleep_countdown(rem))),
+                SleepTimerMode::EndOfEpisode => {
+                    Some("Playback will pause when this episode finishes.".to_string())
+                }
+            };
+            status_text.map(|msg| {
+                view! {
+                    <p class="mh-player-menu-hint mh-player-menu-hint--padded mh-player-sleep-status">
+                        {msg}
+                    </p>
+                }
+            })
+        }}
+        <div class="mh-player-menu-list af-v2-scroll" role="menu" aria-label="Sleep timer options">
+            <button
+                type="button"
+                class="mh-player-menu-row"
+                role="menuitemradio"
+                aria-checked=move || (active_mode() == SleepTimerMode::Off).to_string()
+                on:click=move |ev: MouseEvent| {
+                    controller.set_sleep_timer(SleepTimerMode::Off);
+                    ui.announce("Sleep timer off");
+                    ui.close_menu_for(ev.detail() == 0, Some(controller));
+                }
+            >
+                <span class="mh-player-menu-check" aria-hidden="true">
+                    <Show when=move || active_mode() == SleepTimerMode::Off>
+                        <Icon name=IconName::Check class="af-icon--sm" />
+                    </Show>
+                </span>
+                <span class="mh-player-menu-label">"Off"</span>
+            </button>
+
+            {SLEEP_TIMER_MINUTE_PRESETS
+                .into_iter()
+                .map(|mins| {
+                    let target = SleepTimerMode::Minutes(mins);
+                    let label = format!("{mins} minutes");
+                    view! {
+                        <button
+                            type="button"
+                            class="mh-player-menu-row"
+                            role="menuitemradio"
+                            aria-checked=move || (active_mode() == target).to_string()
+                            on:click=move |ev: MouseEvent| {
+                                controller.set_sleep_timer(target);
+                                ui.announce(format!("Sleep timer set to {mins} minutes"));
+                                ui.close_menu_for(ev.detail() == 0, Some(controller));
+                            }
+                        >
+                            <span class="mh-player-menu-check" aria-hidden="true">
+                                <Show when=move || active_mode() == target>
+                                    <Icon name=IconName::Check class="af-icon--sm" />
+                                </Show>
+                            </span>
+                            <span class="mh-player-menu-label">{label}</span>
+                        </button>
+                    }
+                })
+                .collect_view()}
+
+            <Show when=is_episode>
+                <button
+                    type="button"
+                    class="mh-player-menu-row"
+                    role="menuitemradio"
+                    aria-checked=move || (active_mode() == SleepTimerMode::EndOfEpisode).to_string()
+                    on:click=move |ev: MouseEvent| {
+                        controller.set_sleep_timer(SleepTimerMode::EndOfEpisode);
+                        ui.announce("Sleep timer set to end of episode");
+                        ui.close_menu_for(ev.detail() == 0, Some(controller));
+                    }
+                >
+                    <span class="mh-player-menu-check" aria-hidden="true">
+                        <Show when=move || active_mode() == SleepTimerMode::EndOfEpisode>
+                            <Icon name=IconName::Check class="af-icon--sm" />
+                        </Show>
+                    </span>
+                    <span class="mh-player-menu-copy">
+                        <span class="mh-player-menu-label">"End of episode"</span>
+                        <span class="mh-player-menu-sub">"Pauses instead of playing the next episode"</span>
+                    </span>
+                </button>
+            </Show>
+        </div>
+    }
+}
+
 #[component]
 fn VersionSubmenu(controller: PlayerController, ui: UiState, back: Callback<()>) -> impl IntoView {
-    let versions = move || {
+    let versions = Memo::new(move |_| {
         controller.item.with(|item| {
             item.as_ref()
                 .map(|i| i.versions.clone())
                 .unwrap_or_default()
         })
-    };
-    let selected = move || controller.selected_version.get();
+    });
+    let selected = Memo::new(move |_| controller.selected_version.get());
 
     view! {
         <SubmenuHeader title="Version" back_label="Back to settings" on_back=back controller=controller ui=ui />
         <div class="mh-player-menu-list af-v2-scroll" role="menu" aria-label="Video versions">
-            <For each=versions key=|v| v.media_source_id.clone() let:version>
+            <For each=move || versions.get() key=|v| v.media_source_id.clone() let:version>
                 {
                     let id = version.media_source_id.clone();
                     let id_check = id.clone();
@@ -1440,7 +2008,7 @@ fn VersionSubmenu(controller: PlayerController, ui: UiState, back: Callback<()>)
                             type="button"
                             class="mh-player-menu-row"
                             role="menuitemradio"
-                            aria-checked=move || (selected().as_deref() == Some(id_check.as_str())).to_string()
+                            aria-checked=move || bool_attr(selected.with(|s| s.as_deref() == Some(id_check.as_str())))
                             on:click=move |ev: MouseEvent| {
                                 controller.select_version(&id);
                                 ui.announce(format!("Switched version to {announce_name}"));
@@ -1448,7 +2016,7 @@ fn VersionSubmenu(controller: PlayerController, ui: UiState, back: Callback<()>)
                             }
                         >
                             <span class="mh-player-menu-check" aria-hidden="true">
-                                <Show when=move || selected().as_deref() == Some(version.media_source_id.as_str())>
+                                <Show when=move || selected.with(|s| s.as_deref() == Some(version.media_source_id.as_str()))>
                                     <Icon name=IconName::Check class="af-icon--sm" />
                                 </Show>
                             </span>
@@ -1469,9 +2037,9 @@ fn SkipLengthsSubmenu(
 ) -> impl IntoView {
     let back_choices: [u32; 4] = [5, 10, 15, 30];
     let forward_choices: [u32; 4] = [10, 15, 30, 60];
-    let skip_back = move || controller.prefs.get().skip_back_secs;
-    let skip_forward = move || controller.prefs.get().skip_forward_secs;
-    let is_default = move || skip_back() == 10 && skip_forward() == 30;
+    let skip_back = Memo::new(move |_| controller.prefs.with(|p| p.skip_back_secs));
+    let skip_forward = Memo::new(move |_| controller.prefs.with(|p| p.skip_forward_secs));
+    let is_default = Memo::new(move |_| skip_back.get() == 10 && skip_forward.get() == 30);
 
     view! {
         <SubmenuHeader title="Skip lengths" back_label="Back to settings" on_back=back controller=controller ui=ui />
@@ -1489,16 +2057,11 @@ fn SkipLengthsSubmenu(
                             view! {
                                 <button
                                     type="button"
-                                    class=move || {
-                                        if skip_back() == secs {
-                                            "mh-player-seg-btn mh-player-seg-btn--active"
-                                        } else {
-                                            "mh-player-seg-btn"
-                                        }
-                                    }
+                                    class="mh-player-seg-btn"
+                                    class:mh-player-seg-btn--active=move || skip_back.get() == secs
                                     role="radio"
-                                    tabindex=move || if skip_back() == secs { "0" } else { "-1" }
-                                    aria-checked=move || (skip_back() == secs).to_string()
+                                    tabindex=move || if skip_back.get() == secs { "0" } else { "-1" }
+                                    aria-checked=move || bool_attr(skip_back.get() == secs)
                                     on:click=move |_| {
                                         controller.update_prefs(|p| p.skip_back_secs = secs);
                                         ui.announce(format!("Skip back {secs} seconds"));
@@ -1521,16 +2084,11 @@ fn SkipLengthsSubmenu(
                             view! {
                                 <button
                                     type="button"
-                                    class=move || {
-                                        if skip_forward() == secs {
-                                            "mh-player-seg-btn mh-player-seg-btn--active"
-                                        } else {
-                                            "mh-player-seg-btn"
-                                        }
-                                    }
+                                    class="mh-player-seg-btn"
+                                    class:mh-player-seg-btn--active=move || skip_forward.get() == secs
                                     role="radio"
-                                    tabindex=move || if skip_forward() == secs { "0" } else { "-1" }
-                                    aria-checked=move || (skip_forward() == secs).to_string()
+                                    tabindex=move || if skip_forward.get() == secs { "0" } else { "-1" }
+                                    aria-checked=move || bool_attr(skip_forward.get() == secs)
                                     on:click=move |_| {
                                         controller.update_prefs(|p| p.skip_forward_secs = secs);
                                         ui.announce(format!("Skip forward {secs} seconds"));
@@ -1547,7 +2105,7 @@ fn SkipLengthsSubmenu(
             <button
                 type="button"
                 class="af-v2-btn af-v2-btn--sm af-v2-btn--block mh-player-menu-btn"
-                disabled=is_default
+                disabled=move || is_default.get()
                 on:click=move |_| {
                     controller.update_prefs(|p| {
                         p.skip_back_secs = 10;
@@ -1577,6 +2135,7 @@ fn SegmentsSubmenu(controller: PlayerController, ui: UiState, back: Callback<()>
         SegmentAction::Skip,
         SegmentAction::Ignore,
     ];
+    let segment_actions = Memo::new(move |_| controller.prefs.with(|p| p.segment_actions));
 
     view! {
         <SubmenuHeader title="Skip segments" back_label="Back to settings" on_back=back controller=controller ui=ui />
@@ -1588,7 +2147,7 @@ fn SegmentsSubmenu(controller: PlayerController, ui: UiState, back: Callback<()>
                 .into_iter()
                 .map(|kind| {
                     let kind_name = segment_kind_label(kind);
-                    let current = move || controller.prefs.get().segment_actions.for_kind(kind);
+                    let current = move || segment_actions.get().for_kind(kind);
                     let label_id = format!("mhp-seg-lbl-{kind_name}");
                     view! {
                         <div class="mh-player-seg-row">
@@ -1601,16 +2160,11 @@ fn SegmentsSubmenu(controller: PlayerController, ui: UiState, back: Callback<()>
                                         view! {
                                             <button
                                                 type="button"
-                                                class=move || {
-                                                    if current() == act {
-                                                        "mh-player-seg-btn mh-player-seg-btn--active"
-                                                    } else {
-                                                        "mh-player-seg-btn"
-                                                    }
-                                                }
+                                                class="mh-player-seg-btn"
+                                                class:mh-player-seg-btn--active=move || current() == act
                                                 role="radio"
                                                 tabindex=move || if current() == act { "0" } else { "-1" }
-                                                aria-checked=move || (current() == act).to_string()
+                                                aria-checked=move || bool_attr(current() == act)
                                                 on:click=move |_| {
                                                     controller.update_prefs(|p| match kind {
                                                         MediaSegmentKind::Intro => p.segment_actions.intro = act,
@@ -1646,7 +2200,9 @@ pub fn PlayerMenuHost(controller: PlayerController, ui: UiState) -> impl IntoVie
     let anchor_tick = RwSignal::new(0u64);
 
     let anchor_resize = window_event_listener(leptos::ev::resize, move |_| {
-        let _ = anchor_tick.try_update(|n| *n = n.wrapping_add(1));
+        if ui.active_menu.try_get_untracked().flatten().is_some() {
+            let _ = anchor_tick.try_update(|n| *n = n.wrapping_add(1));
+        }
     });
 
     on_cleanup(move || {
@@ -1654,8 +2210,8 @@ pub fn PlayerMenuHost(controller: PlayerController, ui: UiState) -> impl IntoVie
         let _ = focus_timer.try_update_value(|slot| slot.take());
     });
 
-    // Anchor CC and Audio popovers directly above their trigger buttons on wide viewports,
-    // clamped inside stage insets and clear of any docked side panel.
+    // Anchor CC, Audio, and Settings popovers directly above their trigger buttons on wide
+    // viewports, clamped inside stage insets and clear of any docked side panel.
     let menu_anchor_right = move || -> String {
         let _ = anchor_tick.get();
         if ui.compact_viewport.get() {
@@ -1667,7 +2223,7 @@ pub fn PlayerMenuHost(controller: PlayerController, ui: UiState) -> impl IntoVie
         let trigger_id = match menu {
             PlayerMenu::Subtitles(_) => "mhp-btn-cc",
             PlayerMenu::Audio => "mhp-btn-audio",
-            PlayerMenu::Settings(_) => return String::new(),
+            PlayerMenu::Settings(_) => "mhp-btn-settings",
         };
         let has_panel = ui.active_panel.get().is_some();
         let Some(root_el) = ui.root_ref.get_untracked() else {
@@ -1694,7 +2250,7 @@ pub fn PlayerMenuHost(controller: PlayerController, ui: UiState) -> impl IntoVie
         };
         let is_wide_menu = matches!(
             menu,
-            PlayerMenu::Subtitles(SubtitlesView::Style)
+            PlayerMenu::Subtitles(SubtitlesView::Style | SubtitlesView::Search)
                 | PlayerMenu::Settings(SettingsView::Segments)
         );
         let target_w: f64 = if is_wide_menu { 360.0 } else { 336.0 };
@@ -1748,7 +2304,8 @@ pub fn PlayerMenuHost(controller: PlayerController, ui: UiState) -> impl IntoVie
                 SettingsView::Quality
                 | SettingsView::Speed
                 | SettingsView::Aspect
-                | SettingsView::Version,
+                | SettingsView::Version
+                | SettingsView::SleepTimer,
             ) => Some("[role='menuitemradio'][aria-checked='true'], [role='menuitemradio']"),
             PlayerMenu::Settings(SettingsView::Root) => Some("[role='menuitem']"),
             _ => None,
@@ -1792,6 +2349,9 @@ pub fn PlayerMenuHost(controller: PlayerController, ui: UiState) -> impl IntoVie
             return;
         }
         trap_tab_focus(el.as_ref(), &ev);
+        if is_editable_target(&ev) {
+            return;
+        }
         if handle_radiogroup_arrow_keys(&ev) {
             return;
         }
@@ -1868,90 +2428,97 @@ pub fn PlayerMenuHost(controller: PlayerController, ui: UiState) -> impl IntoVie
         }
     };
 
-    view! {
-        {move || {
-            let menu = ui.active_menu.get()?;
-            let is_wide = matches!(
-                menu,
-                PlayerMenu::Subtitles(SubtitlesView::Style)
+    let menu_open = Memo::new(move |_| ui.active_menu.get().is_some());
+    let is_wide = Memo::new(move |_| {
+        matches!(
+            ui.active_menu.get(),
+            Some(
+                PlayerMenu::Subtitles(SubtitlesView::Style | SubtitlesView::Search)
                     | PlayerMenu::Settings(SettingsView::Segments)
-            );
-            Some(view! {
-                <div class="mh-player-menu-layer">
-                    <div
-                        class="mh-player-scrim mh-player-scrim--mobile"
-                        aria-hidden="true"
-                        on:click=move |_| ui.close_menu_for(false, Some(controller))
-                    ></div>
-                    <div
-                        id="mhp-active-menu"
-                        node_ref=menu_ref
-                        class=if is_wide {
-                            "mh-player-menu mh-player-menu--wide"
+            )
+        )
+    });
+
+    view! {
+        <Show when=move || menu_open.get()>
+            <div class="mh-player-menu-layer">
+                <div
+                    class="mh-player-scrim mh-player-scrim--mobile"
+                    aria-hidden="true"
+                    on:click=move |_| ui.close_menu_for(false, Some(controller))
+                ></div>
+                <div
+                    id="mhp-active-menu"
+                    node_ref=menu_ref
+                    class="mh-player-menu"
+                    class:mh-player-menu--wide=move || is_wide.get()
+                    role="dialog"
+                    aria-modal=move || ui.compact_viewport.get().then_some("true")
+                    aria-label=move || ui.active_menu.get().map_or("Menu", menu_aria_label)
+                    data-has-panel=move || bool_attr(ui.active_panel.get().is_some())
+                    style:right=menu_anchor_right
+                    style:transform=move || {
+                        let dy = drag_offset_y.get();
+                        if dy > 0.5 {
+                            format!("translateY({dy:.0}px)")
                         } else {
-                            "mh-player-menu"
+                            String::new()
                         }
-                        role="dialog"
-                        aria-modal=move || ui.compact_viewport.get().then_some("true")
-                        aria-label=menu_aria_label(menu)
-                        data-has-panel=move || ui.active_panel.get().is_some().to_string()
-                        style:right=menu_anchor_right
-                        style:transform=move || {
-                            let dy = drag_offset_y.get();
-                            if dy > 0.5 {
-                                format!("translateY({dy:.0}px)")
-                            } else {
-                                String::new()
-                            }
+                    }
+                    on:keydown=on_key_down
+                    on:pointerdown=on_drag_pointer_down
+                    on:pointermove=on_drag_pointer_move
+                    on:pointerup=move |ev: PointerEvent| finish_drag(ev, true)
+                    on:pointercancel=move |ev: PointerEvent| finish_drag(ev, false)
+                >
+                    <span class="mh-player-sheet-grip" aria-hidden="true"></span>
+                    {move || match ui.active_menu.get() {
+                        Some(PlayerMenu::Subtitles(SubtitlesView::Root)) => {
+                            view! { <SubtitlesMenu controller=controller ui=ui /> }.into_any()
                         }
-                        on:keydown=on_key_down
-                        on:pointerdown=on_drag_pointer_down
-                        on:pointermove=on_drag_pointer_move
-                        on:pointerup=move |ev: PointerEvent| finish_drag(ev, true)
-                        on:pointercancel=move |ev: PointerEvent| finish_drag(ev, false)
-                    >
-                        <span class="mh-player-sheet-grip" aria-hidden="true"></span>
-                        {match menu {
-                            PlayerMenu::Subtitles(SubtitlesView::Root) => {
-                                view! { <SubtitlesMenu controller=controller ui=ui /> }.into_any()
-                            }
-                            PlayerMenu::Subtitles(SubtitlesView::Style) => {
-                                view! { <SubtitleStyleSubmenu controller=controller ui=ui back=back_to_subtitles /> }.into_any()
-                            }
-                            PlayerMenu::Subtitles(SubtitlesView::Offset) => {
-                                view! { <SubtitleOffsetSubmenu controller=controller ui=ui back=back_to_subtitles /> }.into_any()
-                            }
-                            PlayerMenu::Subtitles(SubtitlesView::Secondary) => {
-                                view! { <SecondarySubtitleSubmenu controller=controller ui=ui back=back_to_subtitles /> }.into_any()
-                            }
-                            PlayerMenu::Audio => {
-                                view! { <AudioMenu controller=controller ui=ui /> }.into_any()
-                            }
-                            PlayerMenu::Settings(SettingsView::Root) => {
-                                view! { <SettingsRoot controller=controller ui=ui /> }.into_any()
-                            }
-                            PlayerMenu::Settings(SettingsView::Quality) => {
-                                view! { <QualitySubmenu controller=controller ui=ui back=back_to_settings /> }.into_any()
-                            }
-                            PlayerMenu::Settings(SettingsView::Speed) => {
-                                view! { <SpeedSubmenu controller=controller ui=ui back=back_to_settings /> }.into_any()
-                            }
-                            PlayerMenu::Settings(SettingsView::Aspect) => {
-                                view! { <AspectSubmenu controller=controller ui=ui back=back_to_settings /> }.into_any()
-                            }
-                            PlayerMenu::Settings(SettingsView::Version) => {
-                                view! { <VersionSubmenu controller=controller ui=ui back=back_to_settings /> }.into_any()
-                            }
-                            PlayerMenu::Settings(SettingsView::SkipLengths) => {
-                                view! { <SkipLengthsSubmenu controller=controller ui=ui back=back_to_settings /> }.into_any()
-                            }
-                            PlayerMenu::Settings(SettingsView::Segments) => {
-                                view! { <SegmentsSubmenu controller=controller ui=ui back=back_to_settings /> }.into_any()
-                            }
-                        }}
-                    </div>
+                        Some(PlayerMenu::Subtitles(SubtitlesView::Style)) => {
+                            view! { <SubtitleStyleSubmenu controller=controller ui=ui back=back_to_subtitles /> }.into_any()
+                        }
+                        Some(PlayerMenu::Subtitles(SubtitlesView::Offset)) => {
+                            view! { <SubtitleOffsetSubmenu controller=controller ui=ui back=back_to_subtitles /> }.into_any()
+                        }
+                        Some(PlayerMenu::Subtitles(SubtitlesView::Secondary)) => {
+                            view! { <SecondarySubtitleSubmenu controller=controller ui=ui back=back_to_subtitles /> }.into_any()
+                        }
+                        Some(PlayerMenu::Subtitles(SubtitlesView::Search)) => {
+                            view! { <SubtitleSearchSubmenu controller=controller ui=ui back=back_to_subtitles /> }.into_any()
+                        }
+                        Some(PlayerMenu::Audio) => {
+                            view! { <AudioMenu controller=controller ui=ui /> }.into_any()
+                        }
+                        Some(PlayerMenu::Settings(SettingsView::Root)) => {
+                            view! { <SettingsRoot controller=controller ui=ui /> }.into_any()
+                        }
+                        Some(PlayerMenu::Settings(SettingsView::Quality)) => {
+                            view! { <QualitySubmenu controller=controller ui=ui back=back_to_settings /> }.into_any()
+                        }
+                        Some(PlayerMenu::Settings(SettingsView::Speed)) => {
+                            view! { <SpeedSubmenu controller=controller ui=ui back=back_to_settings /> }.into_any()
+                        }
+                        Some(PlayerMenu::Settings(SettingsView::Aspect)) => {
+                            view! { <AspectSubmenu controller=controller ui=ui back=back_to_settings /> }.into_any()
+                        }
+                        Some(PlayerMenu::Settings(SettingsView::Version)) => {
+                            view! { <VersionSubmenu controller=controller ui=ui back=back_to_settings /> }.into_any()
+                        }
+                        Some(PlayerMenu::Settings(SettingsView::SkipLengths)) => {
+                            view! { <SkipLengthsSubmenu controller=controller ui=ui back=back_to_settings /> }.into_any()
+                        }
+                        Some(PlayerMenu::Settings(SettingsView::Segments)) => {
+                            view! { <SegmentsSubmenu controller=controller ui=ui back=back_to_settings /> }.into_any()
+                        }
+                        Some(PlayerMenu::Settings(SettingsView::SleepTimer)) => {
+                            view! { <SleepTimerSubmenu controller=controller ui=ui back=back_to_settings /> }.into_any()
+                        }
+                        None => ().into_any(),
+                    }}
                 </div>
-            })
-        }}
+            </div>
+        </Show>
     }
 }

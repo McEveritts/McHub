@@ -52,6 +52,10 @@ function loadHlsModule() {
   return hlsModulePromise;
 }
 
+export function preloadHlsModule() {
+  loadHlsModule().catch(() => {});
+}
+
 function loadJassubModule() {
   if (!jassubModulePromise) {
     jassubModulePromise = import(JASSUB_MODULE_URL)
@@ -86,10 +90,29 @@ function parseErrorCode(text) {
   }
 }
 
+function decodeShortBuffer(buf) {
+  if (buf instanceof ArrayBuffer) {
+    if (buf.byteLength > 0 && buf.byteLength <= 4096) {
+      return new TextDecoder().decode(buf);
+    }
+    return "";
+  }
+  if (ArrayBuffer.isView(buf) && buf.byteLength > 0 && buf.byteLength <= 4096) {
+    return new TextDecoder().decode(buf);
+  }
+  return "";
+}
+
 function extractHlsApiCode(data) {
   const candidates = [];
-  if (typeof data?.response?.data === "string") {
-    candidates.push(data.response.data);
+  const respData = data?.response?.data;
+  if (typeof respData === "string") {
+    candidates.push(respData);
+  } else {
+    const decoded = decodeShortBuffer(respData);
+    if (decoded) {
+      candidates.push(decoded);
+    }
   }
   try {
     const nd = data?.networkDetails;
@@ -99,12 +122,11 @@ function extractHlsApiCode(data) {
         typeof nd.responseText === "string"
       ) {
         candidates.push(nd.responseText);
-      } else if (
-        nd.response instanceof ArrayBuffer &&
-        nd.response.byteLength > 0 &&
-        nd.response.byteLength <= 4096
-      ) {
-        candidates.push(new TextDecoder().decode(nd.response));
+      } else {
+        const decoded = decodeShortBuffer(nd.response);
+        if (decoded) {
+          candidates.push(decoded);
+        }
       }
     }
   } catch {
@@ -307,6 +329,7 @@ export async function attachHls(
   url,
   startPosition,
   isLive,
+  initialBandwidthBps,
   isCurrent,
   onManifestParsed,
   onLevelSwitched,
@@ -325,12 +348,22 @@ export async function attachHls(
   if (!Hls || typeof Hls.isSupported !== "function" || !Hls.isSupported()) {
     return null;
   }
+  const abrEstimate =
+    Number.isFinite(initialBandwidthBps) && initialBandwidthBps > 0
+      ? initialBandwidthBps
+      : 5_000_000;
   const hls = new Hls({
     enableWorker: true,
     workerPath: absUrl(HLS_WORKER_URL),
     startPosition: isLive ? -1 : startPosition >= 0 ? startPosition : -1,
-    maxBufferLength: 30,
-    backBufferLength: 90,
+    startFragPrefetch: true,
+    progressive: true,
+    maxBufferLength: isLive ? 20 : 30,
+    maxMaxBufferLength: isLive ? 30 : 60,
+    backBufferLength: isLive ? 15 : 60,
+    maxBufferHole: 0.5,
+    abrEwmaDefaultEstimate: abrEstimate,
+    testBandwidth: false,
     // One 20 s manifest attempt with no internal retries: the engine owns manifest retries
     // (bounded `loadSource` backoff, then one renegotiation), so a slow or failing manifest
     // reaches it as a fatal error instead of being retried behind its load watchdog.
@@ -344,6 +377,9 @@ export async function attachHls(
     },
     fragLoadingTimeOut: 60000,
     lowLatencyMode: false,
+    fetchSetup(context, initParams) {
+      return new Request(context.url, { ...initParams, credentials: "include" });
+    },
     xhrSetup(xhr) {
       xhr.withCredentials = true;
     },
@@ -385,6 +421,32 @@ export async function attachHls(
       const details = String(data?.details ?? "");
       const statusCode = Number(data?.response?.code || 0);
       const apiCode = extractHlsApiCode(data);
+      const nd = data?.networkDetails;
+      if (
+        !apiCode &&
+        statusCode >= 400 &&
+        typeof Response !== "undefined" &&
+        nd instanceof Response &&
+        !nd.bodyUsed
+      ) {
+        nd.clone()
+          .text()
+          .then((text) => {
+            try {
+              onError(fatal, errType, details, statusCode, parseErrorCode(text));
+            } catch {
+              /* ignore */
+            }
+          })
+          .catch(() => {
+            try {
+              onError(fatal, errType, details, statusCode, "");
+            } catch {
+              /* ignore */
+            }
+          });
+        return;
+      }
       onError(fatal, errType, details, statusCode, apiCode);
     } catch {
       /* ignore */
@@ -495,6 +557,7 @@ export async function createJassub(video, canvas, subUrl, fontsJson, timeOffset,
     availableFonts: { "liberation sans": defaultFontUrl },
     defaultFont: "liberation sans",
     queryFonts: false,
+    maxRenderHeight: 1440,
     workerUrl: absUrl(JASSUB_WORKER_URL),
     wasmUrl: absUrl(JASSUB_WASM_URL),
     modernWasmUrl: absUrl(JASSUB_MODERN_WASM_URL),
@@ -502,6 +565,14 @@ export async function createJassub(video, canvas, subUrl, fontsJson, timeOffset,
     modernWasmWorkerUrl: absUrl(JASSUB_MODERN_WASM_WORKER_URL),
     timeOffset: Number.isFinite(timeOffset) ? timeOffset : 0,
   });
+
+  // Disconnect jassub's internal ResizeObserver so it never competes with the engine's
+  // ResizeObserver (which accounts for AspectMode and debounces worker resizes).
+  try {
+    instance._ro?.disconnect();
+  } catch {
+    /* ignore */
+  }
 
   try {
     await instance.ready;
@@ -520,26 +591,24 @@ export async function createJassub(video, canvas, subUrl, fontsJson, timeOffset,
     throw wrapped;
   }
 
-  const handle = { instance, video, canvas: activeCanvas, destroyed: false };
-  if (checkCurrent(isCurrent) && video.videoWidth > 0 && video.videoHeight > 0) {
-    try {
-      await instance.resize(true);
-      if (checkCurrent(isCurrent)) {
-        await instance.manualRender(
-          {
-            expectedDisplayTime: performance.now(),
-            mediaTime: video.currentTime || 0,
-            width: video.videoWidth,
-            height: video.videoHeight,
-          },
-          true,
-        );
-      }
-    } catch {
-      /* ignore initial repaint race */
-    }
+  try {
+    instance._ro?.disconnect();
+  } catch {
+    /* ignore */
   }
-  return handle;
+
+  // Initial resize and repaint are driven once by `finish_jassub_ready` -> `resizeJassub`,
+  // avoiding a duplicate startup worker resize.
+  return {
+    instance,
+    video,
+    canvas: activeCanvas,
+    destroyed: false,
+    lastBox: null,
+    lastRenderSize: null,
+    resizeTimer: null,
+    needsInitialRender: true,
+  };
 }
 
 export function jassubCanvas(handle) {
@@ -583,27 +652,97 @@ export function setJassubTimeOffset(handle, timeOffset) {
   }
 }
 
+const JASSUB_MAX_RENDER_HEIGHT = 1440;
+const JASSUB_RESIZE_DEBOUNCE_MS = 90;
+
 export function resizeJassub(handle, forceRepaint, left, top, width, height) {
   if (!handle || handle.destroyed || !handle.instance || !handle.canvas) {
     return;
   }
   const canvas = handle.canvas;
-  const applyBox = () => {
-    if (width > 0 && height > 0) {
-      canvas.style.setProperty("left", `${left}px`);
-      canvas.style.setProperty("top", `${top}px`);
-      canvas.style.setProperty("width", `${Math.round(width)}px`);
-      canvas.style.setProperty("height", `${Math.round(height)}px`);
+  const roundedW = width > 0 ? Math.round(width) : 0;
+  const roundedH = height > 0 ? Math.round(height) : 0;
+  const applyBox = (forceWrite) => {
+    if (handle.destroyed || roundedW <= 0 || roundedH <= 0) {
+      return;
     }
+    const prev = handle.lastBox;
+    if (
+      !forceWrite &&
+      prev &&
+      prev.left === left &&
+      prev.top === top &&
+      prev.width === roundedW &&
+      prev.height === roundedH
+    ) {
+      return;
+    }
+    handle.lastBox = { left, top, width: roundedW, height: roundedH };
+    canvas.style.setProperty("left", `${left}px`);
+    canvas.style.setProperty("top", `${top}px`);
+    canvas.style.setProperty("width", `${roundedW}px`);
+    canvas.style.setProperty("height", `${roundedH}px`);
   };
-  applyBox();
-  const dpr = window.devicePixelRatio || 1;
-  const rw = width > 0 ? Math.round(width * dpr) : 0;
-  const rh = height > 0 ? Math.round(height * dpr) : 0;
-  handle.instance
-    .resize(Boolean(forceRepaint), rw, rh)
-    .then(applyBox)
-    .catch(() => {});
+  applyBox(false);
+
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  let rw = width > 0 ? Math.round(width * dpr) : 0;
+  let rh = height > 0 ? Math.round(height * dpr) : 0;
+  if (rh > JASSUB_MAX_RENDER_HEIGHT && rw > 0) {
+    const scale = JASSUB_MAX_RENDER_HEIGHT / rh;
+    rw = Math.max(1, Math.round(rw * scale));
+    rh = JASSUB_MAX_RENDER_HEIGHT;
+  }
+
+  const isInitial = Boolean(handle.needsInitialRender);
+  const prevSize = handle.lastRenderSize;
+  const sizeUnchanged = prevSize && prevSize.rw === rw && prevSize.rh === rh;
+  if (handle.resizeTimer !== null) {
+    window.clearTimeout(handle.resizeTimer);
+    handle.resizeTimer = null;
+  }
+  if (!isInitial && sizeUnchanged && !forceRepaint) {
+    return;
+  }
+
+  const commitWorkerResize = () => {
+    handle.resizeTimer = null;
+    if (handle.destroyed || !handle.instance) {
+      return;
+    }
+    const doInitialRender = Boolean(handle.needsInitialRender);
+    handle.needsInitialRender = false;
+    handle.lastRenderSize = { rw, rh };
+    handle.instance
+      .resize(Boolean(forceRepaint), rw, rh)
+      .then(() => {
+        if (handle.destroyed) {
+          return;
+        }
+        // jassub's internal resize overwrites canvas CSS with letterbox dimensions; re-apply ours.
+        applyBox(true);
+        const video = handle.video;
+        if (doInitialRender && video && video.videoWidth > 0 && video.videoHeight > 0) {
+          return handle.instance.manualRender(
+            {
+              expectedDisplayTime: performance.now(),
+              mediaTime: video.currentTime || 0,
+              width: video.videoWidth,
+              height: video.videoHeight,
+            },
+            true,
+          );
+        }
+        return undefined;
+      })
+      .catch(() => {});
+  };
+
+  if (isInitial) {
+    commitWorkerResize();
+  } else {
+    handle.resizeTimer = window.setTimeout(commitWorkerResize, JASSUB_RESIZE_DEBOUNCE_MS);
+  }
 }
 
 export function destroyJassub(handle) {
@@ -611,6 +750,10 @@ export function destroyJassub(handle) {
     return null;
   }
   handle.destroyed = true;
+  if (handle.resizeTimer !== null) {
+    window.clearTimeout(handle.resizeTimer);
+    handle.resizeTimer = null;
+  }
   const oldCanvas = handle.canvas;
   const replacement = swapFreshCanvas(oldCanvas);
   if (replacement && oldCanvas) {
@@ -628,56 +771,94 @@ export function destroyJassub(handle) {
 // libbitsub (PGS / VobSub / DVB bitmap subtitles)
 // ---------------------------------------------------------------------------
 
-async function sniffMatroskaSub(url) {
-  try {
-    const resp = await fetch(url, {
-      method: "GET",
-      credentials: "include",
-      headers: { Range: "bytes=0-3" },
-    });
-    if (!resp.ok) {
-      if (resp.body && typeof resp.body.cancel === "function") {
-        resp.body.cancel().catch(() => {});
-      }
-      return false;
+function isEbmlMagic(bytes) {
+  return (
+    bytes.byteLength >= 4 &&
+    bytes[0] === 0x1a &&
+    bytes[1] === 0x45 &&
+    bytes[2] === 0xdf &&
+    bytes[3] === 0xa3
+  );
+}
+
+async function fetchVobSubIfMatroska(url, isCurrent, canvas) {
+  const resp = await fetch(url, { credentials: "include" });
+  if (!checkCurrent(isCurrent) || !canvas.isConnected) {
+    if (resp.body && typeof resp.body.cancel === "function") {
+      resp.body.cancel().catch(() => {});
     }
-    let buf;
-    if (resp.status === 206) {
-      buf = new Uint8Array(await resp.arrayBuffer());
-    } else if (resp.body && typeof resp.body.getReader === "function") {
-      const reader = resp.body.getReader();
-      const bytes = new Uint8Array(4);
-      let filled = 0;
-      try {
-        while (filled < 4) {
-          const { value, done } = await reader.read();
-          if (done || !value) {
-            break;
-          }
-          const take = Math.min(4 - filled, value.byteLength);
-          bytes.set(value.subarray(0, take), filled);
-          filled += take;
-        }
-      } finally {
-        reader.cancel().catch(() => {});
-      }
-      buf = bytes.subarray(0, filled);
-    } else {
-      if (resp.body && typeof resp.body.cancel === "function") {
-        resp.body.cancel().catch(() => {});
-      }
-      return false;
-    }
-    return (
-      buf.byteLength >= 4 &&
-      buf[0] === 0x1a &&
-      buf[1] === 0x45 &&
-      buf[2] === 0xdf &&
-      buf[3] === 0xa3
-    );
-  } catch {
-    return false;
+    return { cancelled: true, mksBuffer: null };
   }
+  if (!resp.ok) {
+    if (resp.body && typeof resp.body.cancel === "function") {
+      resp.body.cancel().catch(() => {});
+    }
+    return { cancelled: false, mksBuffer: null };
+  }
+  if (!resp.body || typeof resp.body.getReader !== "function") {
+    const buf = await resp.arrayBuffer();
+    if (!checkCurrent(isCurrent) || !canvas.isConnected) {
+      return { cancelled: true, mksBuffer: null };
+    }
+    const view = new Uint8Array(buf, 0, Math.min(4, buf.byteLength));
+    return { cancelled: false, mksBuffer: isEbmlMagic(view) ? buf : null };
+  }
+
+  const reader = resp.body.getReader();
+  const chunks = [];
+  let totalBytes = 0;
+  let checkedMagic = false;
+  let isMks = false;
+  const head = new Uint8Array(4);
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (!checkCurrent(isCurrent) || !canvas.isConnected) {
+        reader.cancel().catch(() => {});
+        return { cancelled: true, mksBuffer: null };
+      }
+      if (done) {
+        break;
+      }
+      if (!value || value.byteLength === 0) {
+        continue;
+      }
+      if (!checkedMagic) {
+        const take = Math.min(4 - totalBytes, value.byteLength);
+        head.set(value.subarray(0, take), totalBytes);
+      }
+      chunks.push(value);
+      totalBytes += value.byteLength;
+      if (!checkedMagic && totalBytes >= 4) {
+        checkedMagic = true;
+        isMks = isEbmlMagic(head);
+        if (!isMks) {
+          reader.cancel().catch(() => {});
+          return { cancelled: false, mksBuffer: null };
+        }
+      }
+    }
+  } catch (err) {
+    reader.cancel().catch(() => {});
+    if (isMks) {
+      throw err;
+    }
+    return { cancelled: false, mksBuffer: null };
+  }
+
+  if (!isMks || totalBytes === 0) {
+    return { cancelled: false, mksBuffer: null };
+  }
+  if (chunks.length === 1 && chunks[0].byteOffset === 0 && chunks[0].byteLength === chunks[0].buffer.byteLength) {
+    return { cancelled: false, mksBuffer: chunks[0].buffer };
+  }
+  const combined = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { cancelled: false, mksBuffer: combined.buffer };
 }
 
 export async function createBitmapSubtitle(
@@ -700,12 +881,16 @@ export async function createBitmapSubtitle(
     return null;
   }
   const fullUrl = absUrl(subUrl);
+  const handle = { renderer: null, canvas, disposed: false };
   const opts = {
     video,
     canvas,
     timeOffset: Number.isFinite(timeOffset) ? timeOffset : 0,
     offscreenRender: false,
     onLoaded() {
+      if (handle.disposed) {
+        return;
+      }
       try {
         onLoaded();
       } catch {
@@ -713,6 +898,9 @@ export async function createBitmapSubtitle(
       }
     },
     onError(err) {
+      if (handle.disposed) {
+        return;
+      }
       try {
         onError(String(err?.message ?? err ?? "bitmap subtitle error"));
       } catch {
@@ -723,26 +911,17 @@ export async function createBitmapSubtitle(
 
   let renderer;
   if (format === "vobsub") {
-    const isMksSub = /\.sub($|\?)/i.test(fullUrl) && (await sniffMatroskaSub(fullUrl));
-    if (!checkCurrent(isCurrent) || !canvas.isConnected) {
-      return null;
-    }
-    if (isMksSub) {
-      const resp = await fetch(fullUrl, { credentials: "include" });
-      if (!checkCurrent(isCurrent) || !canvas.isConnected) {
-        if (resp.body && typeof resp.body.cancel === "function") {
-          resp.body.cancel().catch(() => {});
-        }
+    if (/\.sub($|\?)/i.test(fullUrl)) {
+      const { cancelled, mksBuffer } = await fetchVobSubIfMatroska(fullUrl, isCurrent, canvas);
+      if (cancelled || !checkCurrent(isCurrent) || !canvas.isConnected) {
         return null;
       }
-      if (!resp.ok) {
-        throw new Error(`HTTP ${resp.status} loading VobSub stream`);
+      if (mksBuffer) {
+        opts.subContent = mksBuffer;
+        opts.fileName = "subtitle.mks";
+      } else {
+        opts.subUrl = fullUrl;
       }
-      opts.subContent = await resp.arrayBuffer();
-      if (!checkCurrent(isCurrent) || !canvas.isConnected) {
-        return null;
-      }
-      opts.fileName = "subtitle.mks";
     } else {
       opts.subUrl = fullUrl;
       if (/\.mks($|\?)/i.test(fullUrl)) {
@@ -758,7 +937,8 @@ export async function createBitmapSubtitle(
     renderer = new lib.PgsRenderer(opts);
   }
 
-  return { renderer, canvas, disposed: false };
+  handle.renderer = renderer;
+  return handle;
 }
 
 export function setBitmapTimeOffset(handle, timeOffset) {
@@ -883,6 +1063,83 @@ export function sendStopBeacon(url, jsonBody) {
     /* ignore unload network errors */
   }
   return false;
+}
+
+export async function streamBitrateProbe(url, maxBps, safetyFactor) {
+  const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+  const started = performance.now();
+  let bytes = 0;
+  let reader = null;
+  let earlyStopped = false;
+  try {
+    const resp = await fetch(url, {
+      method: "GET",
+      credentials: "include",
+      cache: "no-store",
+      signal: controller ? controller.signal : undefined,
+    });
+    if (!resp.ok) {
+      if (resp.body && typeof resp.body.cancel === "function") {
+        resp.body.cancel().catch(() => {});
+      }
+      return "";
+    }
+    if (resp.body && typeof resp.body.getReader === "function") {
+      reader = resp.body.getReader();
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) {
+          break;
+        }
+        if (value && value.byteLength) {
+          bytes += value.byteLength;
+        }
+        const elapsedMs = performance.now() - started;
+        if (bytes >= 262_144) {
+          const hitTimeFloor = elapsedMs >= 250;
+          const hitCeiling =
+            elapsedMs > 0 && ((bytes * 8) / (elapsedMs / 1000)) * safetyFactor >= maxBps;
+          if (hitTimeFloor || hitCeiling) {
+            earlyStopped = true;
+            if (controller) {
+              controller.abort();
+            }
+            break;
+          }
+        }
+      }
+    } else {
+      const buf = await resp.arrayBuffer();
+      bytes = buf.byteLength;
+    }
+    const elapsedMs = Math.max(performance.now() - started, 0.001);
+    if (bytes <= 0) {
+      return "";
+    }
+    return JSON.stringify({ bytes, elapsed_ms: elapsedMs });
+  } catch {
+    if (earlyStopped && bytes > 0) {
+      const elapsedMs = Math.max(performance.now() - started, 0.001);
+      return JSON.stringify({ bytes, elapsed_ms: elapsedMs });
+    }
+    return "";
+  } finally {
+    if (reader) {
+      reader.cancel().catch(() => {});
+    }
+  }
+}
+
+export function readNavigatorDownlinkBps() {
+  try {
+    const dl = Number(navigator?.connection?.downlink);
+    if (Number.isFinite(dl) && dl > 0) {
+      return dl * 1_000_000;
+    }
+  } catch {
+    /* ignore */
+  }
+  return -1;
 }
 
 export async function probeMediaErrorJson(url) {

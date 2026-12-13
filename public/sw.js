@@ -5,13 +5,17 @@
 
 const ASSET_CACHE = "mchub-assets-v2";
 const FONT_CACHE = "mchub-fonts-v2";
-const KEEP_CACHES = new Set([ASSET_CACHE, FONT_CACHE]);
+const VENDOR_CACHE = "mchub-vendor-v1";
+const KEEP_CACHES = new Set([ASSET_CACHE, FONT_CACHE, VENDOR_CACHE]);
 const MAX_ASSET_ENTRIES = 64;
 const MAX_FONT_ENTRIES = 8;
+const MAX_VENDOR_ENTRIES = 24;
 
 const HASHED_ASSET_RE =
   /^\/[^/]+-[0-9a-f]{16,64}(?:_bg\.wasm|\.(?:js|wasm|css))$/i;
 const FONT_ASSET_RE = /^\/fonts\/[^/]+\.woff2$/i;
+const VENDOR_ASSET_RE = /^\/player\/vendor\/.+\.(?:mjs|js|wasm|woff2)$/i;
+const ORIGIN_API_PREFIX = `${self.location.origin}/api/`;
 
 const OFFLINE_HEADERS = {
   "Content-Type": "text/html; charset=utf-8",
@@ -111,7 +115,7 @@ function matchesExpectedContentType(pathname, contentType) {
     return false;
   }
   const lower = pathname.toLowerCase();
-  if (lower.endsWith(".js")) {
+  if (lower.endsWith(".js") || lower.endsWith(".mjs")) {
     return ct.includes("javascript");
   }
   if (lower.endsWith(".wasm")) {
@@ -235,6 +239,12 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
+  // Zero-alloc prefix fast-path for API/media stream requests (especially on Firefox/Safari
+  // without Service Worker Static Routing).
+  if (req.url.startsWith(ORIGIN_API_PREFIX)) {
+    return;
+  }
+
   let url;
   try {
     url = new URL(req.url);
@@ -247,15 +257,7 @@ self.addEventListener("fetch", (event) => {
   }
 
   const p = url.pathname;
-  if (
-    p.startsWith("/api/") ||
-    p === "/seerr-proxy" ||
-    p.startsWith("/seerr-proxy/") ||
-    p.startsWith("/_next/") ||
-    p.startsWith("/imageproxy/") ||
-    p.startsWith("/avatarproxy/") ||
-    p.startsWith("/images/")
-  ) {
+  if (p.startsWith("/api/")) {
     return;
   }
 
@@ -274,6 +276,11 @@ self.addEventListener("fetch", (event) => {
 
   if (!url.search && HASHED_ASSET_RE.test(p)) {
     event.respondWith(handleCacheFirst(event, req, p, ASSET_CACHE, MAX_ASSET_ENTRIES));
+    return;
+  }
+
+  if (!url.search && VENDOR_ASSET_RE.test(p)) {
+    event.respondWith(handleCacheFirst(event, req, p, VENDOR_CACHE, MAX_VENDOR_ENTRIES));
     return;
   }
 

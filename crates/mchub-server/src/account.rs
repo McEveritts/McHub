@@ -8,7 +8,7 @@ use axum::{
     Json, Router,
 };
 use chrono::Utc;
-use mchub_models::{DeleteAccountDataRequest, DeleteAccountDataResponse};
+use mchub_models::{AccountExportEnvelope, DeleteAccountDataRequest, DeleteAccountDataResponse};
 
 use crate::{
     auth::{self, AuthUser, SESSION_COOKIE_NAME},
@@ -63,7 +63,18 @@ async fn export_account_data(
     let db = state.db.clone();
     let user_id = auth.session.user.id.clone();
     let current_hash = auth.session.token_hash.clone();
-    let export = tokio::task::spawn_blocking(move || db.export_user_data(&user_id, &current_hash))
+    let export =
+        tokio::task::spawn_blocking(move || -> ApiResult<Option<AccountExportEnvelope>> {
+            let Some(base) = db.export_user_data(&user_id, &current_hash)? else {
+                return Ok(None);
+            };
+            let push_subs = db.list_web_push_subscriptions(&user_id)?;
+            let web_push_devices = crate::push_devices::summaries_from_stored(&push_subs);
+            Ok(Some(AccountExportEnvelope {
+                base,
+                web_push_devices,
+            }))
+        })
         .await
         .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??
         .ok_or_else(|| ApiError::NotFound("Account not found.".into()))?;
@@ -170,9 +181,21 @@ async fn delete_account_data(
 
     // Invalidate caches and close every WebSocket for this user immediately (code 4001).
     let mut handles = state.player.drain_user(&user_id);
+    let mut seerr_logouts = Vec::new();
     for row in deleted.sessions {
         state.session_validation_cache.invalidate(&row.token_hash);
         state.session_last_seen_throttle.invalidate(&row.token_hash);
+        state.requests.invalidate_session(&row.token_hash);
+        if state.config.jellyseerr_url.is_some() {
+            if let Some(cookies) = row
+                .seerr_cookies_enc
+                .as_deref()
+                .and_then(|enc| state.crypto.decrypt_str(enc).ok())
+                .filter(|s| !s.trim().is_empty())
+            {
+                seerr_logouts.push(cookies);
+            }
+        }
         state.chat.disconnect_session(&user_id, &row.token_hash);
         handles.extend(state.player.drain_session(&row.token_hash));
         if let Ok(jf_token) = state.crypto.decrypt_str(&row.jf_token_enc) {
@@ -182,7 +205,16 @@ async fn delete_account_data(
             });
         }
     }
+    if !seerr_logouts.is_empty() {
+        let state_clone = Arc::clone(&state);
+        tokio::spawn(async move {
+            for cookies in seerr_logouts {
+                crate::requests::client::logout_best_effort(&state_clone, &cookies).await;
+            }
+        });
+    }
     state.chat.disconnect_user_sessions(&user_id);
+    state.syncplay.disconnect_user(&user_id);
     state.media_home_cache.invalidate_user(&user_id);
 
     if deleted.anonymized_chat_count

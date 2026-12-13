@@ -8,9 +8,10 @@ use web_sys::{Element, KeyboardEvent};
 use crate::player::{clamp_subtitle_offset, PlayerController, PlayerStatus};
 
 use super::format::{
-    format_offset, format_rate_chip, format_rate_label, format_time, shifted_skip_secs,
+    chapter_index_at, format_offset, format_rate_chip, format_rate_label, format_time,
+    shifted_skip_secs,
 };
-use super::state::{is_editable_target, FeedbackSide, UiState};
+use super::state::{is_editable_target, set_if_changed, FeedbackSide, UiState};
 
 fn target_is_interactive_button(ev: &KeyboardEvent) -> bool {
     ev.target()
@@ -146,14 +147,7 @@ pub(crate) fn find_chapter_jump(
     } else {
         0.0
     };
-    let mut current_idx: Option<usize> = None;
-    for (idx, ch) in chapters.iter().enumerate() {
-        if ticks_to_secs(ch.start_ticks) <= pos + 0.25 {
-            current_idx = Some(idx);
-        } else {
-            break;
-        }
-    }
+    let current_idx = chapter_index_at(chapters, pos);
     let target_idx = if next {
         match current_idx {
             Some(i) if i + 1 < chapters.len() => i + 1,
@@ -281,7 +275,13 @@ pub fn install_keyboard_shortcuts(controller: PlayerController, ui: UiState) {
 }
 
 fn handle_keydown(controller: PlayerController, ui: UiState, ev: &KeyboardEvent) {
-    if ev.is_composing() {
+    if ev.is_composing() || crate::remote::is_remote_dialog_open() {
+        return;
+    }
+
+    if use_context::<crate::player::syncplay::SyncPlayUiHandle>()
+        .is_some_and(|h| h.panel_open.try_get_untracked().unwrap_or(false))
+    {
         return;
     }
 
@@ -331,7 +331,7 @@ fn handle_keydown(controller: PlayerController, ui: UiState, ev: &KeyboardEvent)
         } else if target_in_osd(ev) {
             // Hand focus back to the video so the controls can auto-hide again.
             ev.prevent_default();
-            ui.focus_in_osd.set(false);
+            set_if_changed(ui.focus_in_osd, false);
             ui.focus_stage();
             ui.bump_osd(controller);
         } else if controller.fullscreen.get_untracked() {
@@ -393,22 +393,14 @@ fn handle_keydown(controller: PlayerController, ui: UiState, ev: &KeyboardEvent)
             ev.prevent_default();
             let will_pause = matches!(status, PlayerStatus::Playing | PlayerStatus::Buffering);
             controller.toggle_play();
-            ui.show_feedback(
-                FeedbackSide::Center,
-                if will_pause { "Paused" } else { "Playing" },
-                false,
-            );
+            ui.announce(if will_pause { "Paused" } else { "Playing" });
             ui.bump_osd(controller);
         }
         "k" | "K" => {
             ev.prevent_default();
             let will_pause = matches!(status, PlayerStatus::Playing | PlayerStatus::Buffering);
             controller.toggle_play();
-            ui.show_feedback(
-                FeedbackSide::Center,
-                if will_pause { "Paused" } else { "Playing" },
-                false,
-            );
+            ui.announce(if will_pause { "Paused" } else { "Playing" });
             ui.bump_osd(controller);
         }
         "j" | "J" => {

@@ -50,6 +50,9 @@ extern "C" {
     pub fn has_offscreen_canvas() -> bool;
 
     // ----- hls.js -----
+    #[wasm_bindgen(js_name = preloadHlsModule)]
+    pub fn preload_hls_module();
+
     #[wasm_bindgen(js_name = attachHls)]
     #[allow(clippy::too_many_arguments)]
     pub fn attach_hls(
@@ -57,6 +60,7 @@ extern "C" {
         url: &str,
         start_position: f64,
         is_live: bool,
+        initial_bandwidth_bps: f64,
         is_current: &Function,
         on_manifest_parsed: &Function,
         on_level_switched: &Function,
@@ -160,6 +164,12 @@ extern "C" {
 
     #[wasm_bindgen(js_name = sendStopBeacon)]
     pub fn send_stop_beacon(url: &str, json_body: &str) -> bool;
+
+    #[wasm_bindgen(js_name = streamBitrateProbe)]
+    pub fn stream_bitrate_probe(url: &str, max_bps: f64, safety_factor: f64) -> Promise;
+
+    #[wasm_bindgen(js_name = readNavigatorDownlinkBps)]
+    pub fn read_navigator_downlink_bps() -> f64;
 
     #[wasm_bindgen(js_name = probeMediaErrorJson)]
     pub fn probe_media_error_json(url: &str) -> Promise;

@@ -3,7 +3,7 @@ use crate::config::Config;
 use crate::error::{ApiError, ApiResult};
 use crate::state::{AppState, CacheLookup, SingleflightValueCache};
 use axum::body::Body;
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::Response;
 use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
 use futures::StreamExt;
@@ -455,8 +455,21 @@ pub async fn revalidate_session(
         state
             .session_last_seen_throttle
             .invalidate(&auth.session.token_hash);
+        state.requests.invalidate_session(&auth.session.token_hash);
+        if state.config.jellyseerr_url.is_some() {
+            if let Some(cookies) = auth
+                .seerr_cookies
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                crate::requests::client::logout_best_effort(state, cookies).await;
+            }
+        }
         state
             .chat
+            .disconnect_session(&auth.session.user.id, &auth.session.token_hash);
+        state
+            .syncplay
             .disconnect_session(&auth.session.user.id, &auth.session.token_hash);
         let drained = state.player.drain_session(&auth.session.token_hash);
         crate::player::spawn_teardown(state, drained);
@@ -507,15 +520,28 @@ pub async fn revalidate_session(
         let removed_sessions = tokio::task::spawn_blocking(move || {
             let removed = db.delete_all_user_sessions(&user_id);
             let _ = db.delete_all_web_push_subscriptions_for_user(&user_id);
+            let _ = db.delete_seerr_user_link(&user_id);
             removed
         })
         .await
         .ok()
         .and_then(Result::ok)
         .unwrap_or_default();
+        let mut seerr_logouts: Vec<String> = Vec::new();
         for row in &removed_sessions {
             state.session_validation_cache.invalidate(&row.token_hash);
             state.session_last_seen_throttle.invalidate(&row.token_hash);
+            state.requests.invalidate_session(&row.token_hash);
+            if state.config.jellyseerr_url.is_some() {
+                if let Some(cookies) = row
+                    .seerr_cookies_enc
+                    .as_deref()
+                    .and_then(|enc| state.crypto.decrypt_str(enc).ok())
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    seerr_logouts.push(cookies);
+                }
+            }
         }
         state
             .session_validation_cache
@@ -523,7 +549,26 @@ pub async fn revalidate_session(
         state
             .session_last_seen_throttle
             .invalidate(&auth.session.token_hash);
+        state.requests.invalidate_session(&auth.session.token_hash);
+        if state.config.jellyseerr_url.is_some() && seerr_logouts.is_empty() {
+            if let Some(cookies) = auth
+                .seerr_cookies
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                seerr_logouts.push(cookies.to_string());
+            }
+        }
+        if !seerr_logouts.is_empty() {
+            futures::future::join_all(
+                seerr_logouts
+                    .iter()
+                    .map(|c| crate::requests::client::logout_best_effort(state, c)),
+            )
+            .await;
+        }
         state.chat.disconnect_user_sessions(&auth.session.user.id);
+        state.syncplay.disconnect_user(&auth.session.user.id);
         let mut drained = state.player.drain_user(&auth.session.user.id);
         for row in &removed_sessions {
             drained.extend(state.player.drain_session(&row.token_hash));
@@ -602,6 +647,49 @@ async fn verify_caller_before_service_key(
         return Err(ApiError::Forbidden("Admin privileges required".into()));
     }
     Ok(())
+}
+
+/// Verifies that the authenticated viewer can access Jellyfin item `item_id`.
+/// Used by Native Requests to confirm `jellyfinMediaId` before surfacing a direct
+/// `/watch/{item_id}` link.
+pub async fn verify_user_can_access_item(state: &AppState, auth: &AuthUser, item_id: &str) -> bool {
+    if !is_safe_media_id(item_id) {
+        return false;
+    }
+    if state.config.demo_mode && state.config.jellyfin_url.is_none() {
+        return demo_catalog(None).find(item_id).is_some();
+    }
+    let Some(base) = state.config.jellyfin_url.as_deref() else {
+        return false;
+    };
+    if auth.jf_access_token.is_empty() {
+        return false;
+    }
+    let auth_header = build_auth_header(&auth.session.jf_device_id, Some(&auth.jf_access_token));
+    let url = format!(
+        "{}/Items/{item_id}?userId={}",
+        base.trim_end_matches('/'),
+        urlencoding::encode(&auth.session.user.id)
+    );
+    match state
+        .http
+        .get(&url)
+        .timeout(Duration::from_secs(3))
+        .header("X-Emby-Authorization", &auth_header)
+        .header("Authorization", &auth_header)
+        .send()
+        .await
+    {
+        Ok(resp) => resp.status().is_success(),
+        Err(err) => {
+            tracing::debug!(
+                error = %err.without_url(),
+                item_id = %item_id,
+                "Jellyfin item access verification failed"
+            );
+            false
+        }
+    }
 }
 
 pub async fn quick_connect_status(state: &AppState) -> ApiResult<QuickConnectStatus> {
@@ -1274,12 +1362,61 @@ fn apply_live_programs(channels: &mut [MediaItem], programs: &[JfProgram], min_s
     }
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct ConditionalImageHeaders {
+    pub if_none_match: Option<HeaderValue>,
+    pub if_modified_since: Option<HeaderValue>,
+    pub accept: Option<HeaderValue>,
+}
+
+impl ConditionalImageHeaders {
+    pub(crate) fn from_headers(headers: &HeaderMap) -> Self {
+        Self {
+            if_none_match: headers.get(header::IF_NONE_MATCH).cloned(),
+            if_modified_since: headers.get(header::IF_MODIFIED_SINCE).cloned(),
+            accept: headers.get(header::ACCEPT).cloned(),
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.if_none_match.is_none() && self.if_modified_since.is_none() && self.accept.is_none()
+    }
+}
+
+tokio::task_local! {
+    pub(crate) static IMAGE_CONDITIONAL_HEADERS: ConditionalImageHeaders;
+}
+
 pub async fn proxy_item_image(
     state: &AppState,
     auth: &AuthUser,
     item_id: &str,
     max_width: Option<u32>,
     kind: Option<&str>,
+) -> ApiResult<Response> {
+    let cond = IMAGE_CONDITIONAL_HEADERS.try_with(Clone::clone).ok();
+    proxy_item_image_inner(state, auth, item_id, max_width, kind, cond.as_ref()).await
+}
+
+pub async fn proxy_item_image_with_headers(
+    state: &AppState,
+    auth: &AuthUser,
+    item_id: &str,
+    max_width: Option<u32>,
+    kind: Option<&str>,
+    incoming_headers: &HeaderMap,
+) -> ApiResult<Response> {
+    let cond = ConditionalImageHeaders::from_headers(incoming_headers);
+    proxy_item_image_inner(state, auth, item_id, max_width, kind, Some(&cond)).await
+}
+
+async fn proxy_item_image_inner(
+    state: &AppState,
+    auth: &AuthUser,
+    item_id: &str,
+    max_width: Option<u32>,
+    kind: Option<&str>,
+    cond: Option<&ConditionalImageHeaders>,
 ) -> ApiResult<Response> {
     if !is_safe_media_id(item_id) {
         return Err(ApiError::BadRequest("Invalid media item ID".into()));
@@ -1327,11 +1464,11 @@ pub async fn proxy_item_image(
         "logo" => format!("{base}/Items/{item_id}/Images/Logo?maxWidth={width}&quality=88"),
         _ => format!("{base}/Items/{item_id}/Images/Primary?maxWidth={width}&quality=88"),
     };
-    let resp = fetch_upstream_image(state, &url, &auth_header).await?;
+    let resp = fetch_upstream_image(state, &url, &auth_header, cond).await?;
     if normalized_kind == "primary" && resp.status() == StatusCode::NOT_FOUND {
         let backdrop_url =
             format!("{base}/Items/{item_id}/Images/Backdrop/0?maxWidth={width}&quality=88");
-        let fallback = fetch_upstream_image(state, &backdrop_url, &auth_header).await?;
+        let fallback = fetch_upstream_image(state, &backdrop_url, &auth_header, cond).await?;
         return build_image_proxy_response(fallback).await;
     }
 
@@ -1358,7 +1495,7 @@ pub async fn proxy_user_avatar(
     })?;
     let auth_header = build_auth_header(&auth.session.jf_device_id, Some(&auth.jf_access_token));
     let url = format!("{base}/Users/{user_id}/Images/Primary?maxWidth=128&quality=90");
-    let resp = fetch_upstream_image(state, &url, &auth_header).await?;
+    let resp = fetch_upstream_image(state, &url, &auth_header, None).await?;
     build_image_proxy_response(resp).await
 }
 
@@ -1442,24 +1579,59 @@ async fn fetch_upstream_image(
     state: &AppState,
     url: &str,
     auth_header: &str,
+    cond: Option<&ConditionalImageHeaders>,
 ) -> ApiResult<reqwest::Response> {
-    state
+    let mut req = state
         .http
         .get(url)
         .header("X-Emby-Authorization", auth_header)
-        .header("Authorization", auth_header)
-        .send()
-        .await
-        .map_err(|err| {
-            tracing::warn!(error = %err.without_url(), "Failed to proxy image from Jellyfin");
-            ApiError::BadGateway("Failed to load artwork from Jellyfin".into())
-        })
+        .header("Authorization", auth_header);
+    if let Some(c) = cond {
+        if let Some(ref val) = c.if_none_match {
+            req = req.header(header::IF_NONE_MATCH, val);
+        }
+        if let Some(ref val) = c.if_modified_since {
+            req = req.header(header::IF_MODIFIED_SINCE, val);
+        }
+        if let Some(ref val) = c.accept {
+            req = req.header(header::ACCEPT, val);
+        }
+    }
+    req.send().await.map_err(|err| {
+        tracing::warn!(error = %err.without_url(), "Failed to proxy image from Jellyfin");
+        ApiError::BadGateway("Failed to load artwork from Jellyfin".into())
+    })
 }
 
 async fn build_image_proxy_response(resp: reqwest::Response) -> ApiResult<Response> {
     let status = resp.status();
     if status == StatusCode::NOT_FOUND {
         return Err(ApiError::NotFound("Artwork not found".into()));
+    }
+    if status == StatusCode::NOT_MODIFIED {
+        let mut builder = Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .header(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("private, max-age=300"),
+            )
+            .header(
+                "cross-origin-resource-policy",
+                HeaderValue::from_static("same-origin"),
+            )
+            .header(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            );
+        if let Some(val) = resp.headers().get(header::ETAG) {
+            builder = builder.header(header::ETAG, val);
+        }
+        if let Some(val) = resp.headers().get(header::LAST_MODIFIED) {
+            builder = builder.header(header::LAST_MODIFIED, val);
+        }
+        return builder
+            .body(Body::empty())
+            .map_err(|e| ApiError::Internal(format!("Failed to build 304 image response: {e}")));
     }
     if !status.is_success() {
         return Err(ApiError::BadGateway(format!(
@@ -1473,31 +1645,50 @@ async fn build_image_proxy_response(resp: reqwest::Response) -> ApiResult<Respon
         return Err(ApiError::PayloadTooLarge("Upstream image too large".into()));
     }
 
-    let content_type = resp
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .map(|ct| {
-            ct.split(';')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase()
-        })
-        .unwrap_or_default();
-
-    let safe_mime = match content_type.as_str() {
-        "image/jpeg" | "image/jpg" => "image/jpeg",
-        "image/png" => "image/png",
-        "image/webp" => "image/webp",
-        "image/gif" => "image/gif",
-        "image/avif" => "image/avif",
-        _ => {
+    let safe_mime = {
+        let essence = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|ct| ct.split(';').next().unwrap_or("").trim())
+            .unwrap_or("");
+        if essence.eq_ignore_ascii_case("image/jpeg") || essence.eq_ignore_ascii_case("image/jpg") {
+            "image/jpeg"
+        } else if essence.eq_ignore_ascii_case("image/png") {
+            "image/png"
+        } else if essence.eq_ignore_ascii_case("image/webp") {
+            "image/webp"
+        } else if essence.eq_ignore_ascii_case("image/gif") {
+            "image/gif"
+        } else if essence.eq_ignore_ascii_case("image/avif") {
+            "image/avif"
+        } else {
             return Err(ApiError::BadGateway(
                 "Unsupported upstream image type".into(),
-            ))
+            ));
         }
     };
+
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, HeaderValue::from_static(safe_mime))
+        .header(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, max-age=300"),
+        )
+        .header(
+            "cross-origin-resource-policy",
+            HeaderValue::from_static("same-origin"),
+        );
+    if let Some(val) = resp.headers().get(header::ETAG) {
+        builder = builder.header(header::ETAG, val);
+    }
+    if let Some(val) = resp.headers().get(header::LAST_MODIFIED) {
+        builder = builder.header(header::LAST_MODIFIED, val);
+    }
+    if let Some(len) = content_length {
+        builder = builder.header(header::CONTENT_LENGTH, len);
+    }
 
     let mut seen: usize = 0;
     let capped = resp.bytes_stream().map(move |chunk| match chunk {
@@ -1520,20 +1711,6 @@ async fn build_image_proxy_response(resp: reqwest::Response) -> ApiResult<Respon
         }
     });
 
-    let mut builder = Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, HeaderValue::from_static(safe_mime))
-        .header(
-            header::CACHE_CONTROL,
-            HeaderValue::from_static("private, max-age=300"),
-        )
-        .header(
-            "cross-origin-resource-policy",
-            HeaderValue::from_static("same-origin"),
-        );
-    if let Some(len) = content_length {
-        builder = builder.header(header::CONTENT_LENGTH, len);
-    }
     builder
         .body(Body::from_stream(capped))
         .map_err(|e| ApiError::Internal(format!("Failed to build image stream response: {e}")))
@@ -2885,6 +3062,7 @@ pub async fn fetch_admin_pulse(
             fetched_at: now,
             demo_mode: true,
             jellyfin_reachable: true,
+            native_player: Default::default(),
         });
     }
 
@@ -2901,6 +3079,7 @@ pub async fn fetch_admin_pulse(
             fetched_at: now,
             demo_mode: false,
             jellyfin_reachable: false,
+            native_player: Default::default(),
         });
     };
 
@@ -2935,6 +3114,7 @@ pub async fn fetch_admin_pulse(
             fetched_at: now,
             demo_mode: false,
             jellyfin_reachable: false,
+            native_player: Default::default(),
         });
     };
 
@@ -3019,6 +3199,7 @@ pub async fn fetch_admin_pulse(
         fetched_at: now,
         demo_mode: false,
         jellyfin_reachable: true,
+        native_player: Default::default(),
     })
 }
 

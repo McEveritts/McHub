@@ -11,12 +11,13 @@ use mchub_models::{
     MarkChannelReadResponse, MediaKind, MediaRef, MergeIssueResponse, MessageReactionsResponse,
     MessageReportResponse, NotificationItem, NotificationKind, NotificationPrefs, Platform,
     PlatformInsightRow, PlayMethodKind, PlaybackSnapshot, PurgedMessageRef, ReactionSummary,
-    ReportReason, ReportResolveAction, ReportStatus, SyncedDraft, UpdateNotificationPrefsRequest,
-    UpdateWorkspaceStateRequest, UpsertDraftRequest, UsageInsightsResponse, UserBan, UserMute,
-    UserSummary, UserWorkspaceState, VoteResponse, DEFAULT_CHANNELS, DEFAULT_CHAT_PAGE_LIMIT,
-    DEFAULT_ISSUE_PAGE_LIMIT, MAX_ACTIVE_CHANNELS, MAX_ACTIVITY_SUMMARY_CHARS,
-    MAX_CHANNEL_SLUG_CHARS, MAX_CHAT_PAGE_LIMIT, MAX_DEVICE_LABEL_CHARS, MAX_DRAFT_JSON_CHARS,
-    MAX_ISSUE_PAGE_LIMIT, MAX_SEARCH_QUERY_CHARS, MAX_SYNC_PATH_CHARS, REACTION_CHOICES,
+    ReportReason, ReportResolveAction, ReportStatus, SyncedDraft, SyncedPlayerPrefs,
+    UpdateNotificationPrefsRequest, UpdateWorkspaceStateRequest, UpsertDraftRequest,
+    UsageInsightsResponse, UserBan, UserMute, UserSummary, UserWorkspaceState, VoteResponse,
+    DEFAULT_CHANNELS, DEFAULT_CHAT_PAGE_LIMIT, DEFAULT_ISSUE_PAGE_LIMIT, MAX_ACTIVE_CHANNELS,
+    MAX_ACTIVITY_SUMMARY_CHARS, MAX_CHANNEL_SLUG_CHARS, MAX_CHAT_PAGE_LIMIT,
+    MAX_DEVICE_LABEL_CHARS, MAX_DRAFT_JSON_CHARS, MAX_ISSUE_PAGE_LIMIT, MAX_SEARCH_QUERY_CHARS,
+    MAX_SYNCED_PLAYER_PREFS_BYTES, MAX_SYNC_PATH_CHARS, REACTION_CHOICES,
 };
 use r2d2::{CustomizeConnection, Pool, PooledConnection};
 use r2d2_sqlite::SqliteConnectionManager;
@@ -24,6 +25,7 @@ use rusqlite::types::Value;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 
 #[derive(Debug)]
 struct SqlitePragmaCustomizer;
@@ -91,6 +93,7 @@ pub struct UserSessionRow {
     pub token_hash: String,
     pub jf_token_enc: Vec<u8>,
     pub jf_device_id: String,
+    pub seerr_cookies_enc: Option<Vec<u8>>,
     pub created_at: String,
     pub last_seen_at: String,
     pub expires_at: String,
@@ -104,6 +107,10 @@ impl std::fmt::Debug for UserSessionRow {
             .field("token_hash", &"[REDACTED]")
             .field("jf_token_enc", &"[REDACTED]")
             .field("jf_device_id", &self.jf_device_id)
+            .field(
+                "seerr_cookies_enc",
+                &self.seerr_cookies_enc.as_ref().map(|_| "[REDACTED]"),
+            )
             .field("created_at", &self.created_at)
             .field("last_seen_at", &self.last_seen_at)
             .field("expires_at", &self.expires_at)
@@ -175,13 +182,17 @@ pub struct DeletedUserData {
     pub former_member: UserSummary,
 }
 
-pub const LATEST_SCHEMA_VERSION: i64 = 12;
+pub const LATEST_SCHEMA_VERSION: i64 = 14;
 /// Minimum binary schema version permitted to read a database written by this version.
 /// Shipped `<= v0.1.7` (schema v9) binaries do not inspect `schema_meta` and refuse any
 /// `user_version > 9`. Schema v11 is additive: bundled SQLite 3.54.1 compiles FTS5, so
 /// v10 binaries inserting, updating, or deleting `chat_messages` or `issues` continue
 /// executing the sync triggers transparently. Schema v12 is also additive: it adds the
-/// optional `web_push_subscriptions` table without altering existing tables.
+/// optional `web_push_subscriptions` table without altering existing tables. Schema v13 is
+/// likewise additive: it adds the optional `seerr_user_links` table without altering existing
+/// tables. Schema v14 is also additive: it adds the nullable `player_prefs_json` column to
+/// `user_workspace_state` without altering existing columns, so v10-v13 readers/writers
+/// using explicit column lists continue operating transparently.
 pub const MIN_READER_SCHEMA_VERSION: i64 = 10;
 pub const MAX_WEB_PUSH_SUBSCRIPTIONS_PER_USER: usize = 10;
 pub const PRE_MIGRATION_RETAIN_COUNT: usize = 5;
@@ -302,6 +313,7 @@ pub fn tighten_db_file_permissions(_db_path: &Path) {}
 #[derive(Clone)]
 pub struct Db {
     pool: Pool<SqliteConnectionManager>,
+    auth_cache: Arc<crate::state::AuthSessionCache>,
 }
 
 const CHANNEL_USER_SELECT: &str = "
@@ -440,13 +452,20 @@ impl Db {
             .build(manager)
             .with_context(|| format!("Failed to open SQLite database at {}", path.display()))?;
 
-        let db = Self { pool };
+        let db = Self {
+            pool,
+            auth_cache: Arc::new(crate::state::AuthSessionCache::new()),
+        };
         db.init_schema(path)?;
         if let Ok(conn) = db.conn() {
             let _ = conn.execute_batch("PRAGMA optimize = 0x10002;");
         }
         tighten_db_file_permissions(path);
         Ok(db)
+    }
+
+    pub fn auth_session_cache(&self) -> Arc<crate::state::AuthSessionCache> {
+        Arc::clone(&self.auth_cache)
     }
 
     pub fn schema_version(&self) -> ApiResult<i64> {
@@ -688,6 +707,20 @@ impl Db {
                 tx.execute_batch("PRAGMA user_version = 12;")
                     .context("Failed to set PRAGMA user_version = 12")?;
             }
+            if current_version < 13 {
+                apply_migration_seerr_user_links(&tx)?;
+                tx.execute_batch("PRAGMA user_version = 13;")
+                    .context("Failed to set PRAGMA user_version = 13")?;
+            }
+            if current_version < 14 {
+                apply_migration_player_prefs(&tx)?;
+                // Pre-release feature builds shipped two different v13 migrations
+                // (`seerr_user_links` and `player_prefs_json`). Both are idempotent, so
+                // re-asserting v13 here heals a database that took the other one.
+                apply_migration_seerr_user_links(&tx)?;
+                tx.execute_batch("PRAGMA user_version = 14;")
+                    .context("Failed to set PRAGMA user_version = 14")?;
+            }
 
             upsert_schema_meta(&tx)?;
             tx.commit()
@@ -772,6 +805,7 @@ impl Db {
                 kind: MediaKind::Series,
                 subtitle: Some("Season 2".to_string()),
                 year: Some(2022),
+                tmdb_id: Some(95396),
             })?;
             let silo_ref = serde_json::to_string(&MediaRef {
                 item_id: Some("demo-show-silo".to_string()),
@@ -779,6 +813,7 @@ impl Db {
                 kind: MediaKind::Series,
                 subtitle: Some("Season 2".to_string()),
                 year: Some(2023),
+                tmdb_id: Some(125988),
             })?;
             let dune_ref = serde_json::to_string(&MediaRef {
                 item_id: Some("demo-movie-dune2".to_string()),
@@ -786,6 +821,7 @@ impl Db {
                 kind: MediaKind::Movie,
                 subtitle: Some("4K HDR10".to_string()),
                 year: Some(2024),
+                tmdb_id: Some(693134),
             })?;
             let live_ref = serde_json::to_string(&MediaRef {
                 item_id: Some("demo-live-espn".to_string()),
@@ -793,6 +829,7 @@ impl Db {
                 kind: MediaKind::LiveTv,
                 subtitle: Some("Ch 206".to_string()),
                 year: None,
+                tmdb_id: None,
             })?;
 
             tx.execute(
@@ -1319,6 +1356,7 @@ impl Db {
                  updated_at = excluded.updated_at",
             params![id, username, display_name, bool_to_i64(is_admin), tag, now],
         )?;
+        self.auth_cache.invalidate_user(id);
 
         Ok(build_user_summary(
             id.to_string(),
@@ -1346,6 +1384,38 @@ impl Db {
         )
         .optional()
         .map_err(ApiError::from)
+    }
+
+    pub fn get_users_by_ids(&self, ids: &[String]) -> ApiResult<HashMap<String, UserSummary>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let conn = self.conn()?;
+        let mut users = HashMap::with_capacity(ids.len());
+        for chunk in ids.chunks(64) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = format!(
+                "SELECT id, username, display_name, is_admin, primary_image_tag
+                 FROM users
+                 WHERE id IN ({placeholders})"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows =
+                stmt.query_map(params_from_iter(chunk.iter().map(String::as_str)), |row| {
+                    Ok(build_user_summary(
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get::<_, i64>(3)? != 0,
+                        row.get(4)?,
+                    ))
+                })?;
+            for row in rows {
+                let user = row?;
+                users.insert(user.id.clone(), user);
+            }
+        }
+        Ok(users)
     }
 
     pub fn list_users(&self) -> ApiResult<Vec<UserSummary>> {
@@ -1400,6 +1470,139 @@ impl Db {
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    pub fn find_user_by_username(&self, username: &str) -> ApiResult<Option<UserSummary>> {
+        let trimmed = username.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let conn = self.conn()?;
+        conn.query_row(
+            "SELECT id, username, display_name, is_admin, primary_image_tag
+             FROM users
+             WHERE id NOT IN ('system-mchub-bot', 'system-former-member')
+               AND LOWER(username) = LOWER(?1)
+             LIMIT 1",
+            params![trimmed],
+            |row| {
+                Ok(build_user_summary(
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get::<_, i64>(3)? != 0,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(ApiError::from)
+    }
+
+    pub fn upsert_seerr_user_link(
+        &self,
+        mchub_user_id: &str,
+        seerr_user_id: Option<i64>,
+        seerr_username: Option<&str>,
+        seerr_email: Option<&str>,
+        jellyfin_user_id: Option<&str>,
+    ) -> ApiResult<()> {
+        let clean_username = seerr_username.map(str::trim).filter(|s| !s.is_empty());
+        let clean_email = seerr_email.map(str::trim).filter(|s| !s.is_empty());
+        let clean_jf_id = jellyfin_user_id.map(str::trim).filter(|s| !s.is_empty());
+        let conn = self.conn()?;
+        let now = now_iso();
+        conn.execute(
+            "INSERT INTO seerr_user_links (
+                 mchub_user_id, seerr_user_id, seerr_username, seerr_email, jellyfin_user_id, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(mchub_user_id) DO UPDATE SET
+                 seerr_user_id = excluded.seerr_user_id,
+                 seerr_username = excluded.seerr_username,
+                 seerr_email = excluded.seerr_email,
+                 jellyfin_user_id = excluded.jellyfin_user_id,
+                 updated_at = excluded.updated_at",
+            params![
+                mchub_user_id,
+                seerr_user_id,
+                clean_username,
+                clean_email,
+                clean_jf_id,
+                now,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn find_user_id_by_seerr_link(
+        &self,
+        seerr_user_id: Option<i64>,
+        username: Option<&str>,
+        email: Option<&str>,
+    ) -> ApiResult<Option<String>> {
+        let conn = self.conn()?;
+
+        if let Some(sid) = seerr_user_id {
+            if let Some(uid) = conn
+                .query_row(
+                    "SELECT mchub_user_id
+                     FROM seerr_user_links
+                     WHERE seerr_user_id = ?1
+                     ORDER BY updated_at DESC
+                     LIMIT 1",
+                    params![sid],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+            {
+                return Ok(Some(uid));
+            }
+        }
+
+        if let Some(clean_email) = email.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(uid) = conn
+                .query_row(
+                    "SELECT mchub_user_id
+                     FROM seerr_user_links
+                     WHERE LOWER(seerr_email) = LOWER(?1)
+                     ORDER BY updated_at DESC
+                     LIMIT 1",
+                    params![clean_email],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+            {
+                return Ok(Some(uid));
+            }
+        }
+
+        if let Some(clean_user) = username.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(uid) = conn
+                .query_row(
+                    "SELECT mchub_user_id
+                     FROM seerr_user_links
+                     WHERE LOWER(seerr_username) = LOWER(?1)
+                     ORDER BY updated_at DESC
+                     LIMIT 1",
+                    params![clean_user],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+            {
+                return Ok(Some(uid));
+            }
+        }
+
+        Ok(None)
+    }
+
+    pub fn delete_seerr_user_link(&self, mchub_user_id: &str) -> ApiResult<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "DELETE FROM seerr_user_links WHERE mchub_user_id = ?1",
+            params![mchub_user_id],
+        )?;
+        Ok(())
     }
 
     pub fn find_user_by_name_or_display(&self, name: &str) -> ApiResult<Option<UserSummary>> {
@@ -1477,13 +1680,129 @@ impl Db {
                 ip_prefix,
             ],
         )?;
+        self.auth_cache.invalidate_token(token_hash);
         Ok(())
+    }
+
+    /// Loads a session, its owning user, and any active ban in a single prepared SQLite query on
+    /// one pooled connection (used on `AuthSessionCache` miss).
+    pub fn get_session_with_ban(
+        &self,
+        token_hash: &str,
+    ) -> ApiResult<Option<(SessionRecord, Option<UserBan>)>> {
+        let conn = self.conn()?;
+        let row_opt = {
+            let mut stmt = conn.prepare_cached(
+                "SELECT
+                    s.token_hash,
+                    s.jf_token_enc,
+                    s.jf_device_id,
+                    s.seerr_cookies_enc,
+                    s.seerr_username,
+                    s.seerr_email,
+                    s.seerr_last_error,
+                    s.expires_at,
+                    u.id,
+                    u.username,
+                    u.display_name,
+                    u.is_admin,
+                    u.primary_image_tag,
+                    b.reason,
+                    b.banned_until,
+                    bb.id,
+                    bb.username,
+                    bb.display_name,
+                    bb.is_admin,
+                    bb.primary_image_tag,
+                    b.created_at
+                 FROM sessions s
+                 JOIN users u ON u.id = s.user_id
+                 LEFT JOIN user_bans b ON b.user_id = u.id
+                 LEFT JOIN users bb ON bb.id = b.banned_by
+                 WHERE s.token_hash = ?1",
+            )?;
+            stmt.query_row(params![token_hash], |row| {
+                let user = build_user_summary(
+                    row.get(8)?,
+                    row.get(9)?,
+                    row.get(10)?,
+                    row.get::<_, i64>(11)? != 0,
+                    row.get(12)?,
+                );
+                let ban = match row.get::<_, Option<String>>(13)? {
+                    Some(reason) => {
+                        let banned_by = match row.get::<_, Option<String>>(15)? {
+                            Some(uid) => build_user_summary(
+                                uid,
+                                row.get::<_, Option<String>>(16)?.unwrap_or_default(),
+                                row.get::<_, Option<String>>(17)?.unwrap_or_default(),
+                                row.get::<_, Option<i64>>(18)?.unwrap_or(0) != 0,
+                                row.get(19)?,
+                            ),
+                            None => build_user_summary(
+                                "system".to_string(),
+                                "admin".to_string(),
+                                "Administrator".to_string(),
+                                true,
+                                None,
+                            ),
+                        };
+                        Some(UserBan {
+                            user: user.clone(),
+                            reason,
+                            banned_until: row.get(14)?,
+                            banned_by,
+                            created_at: row.get::<_, Option<String>>(20)?.unwrap_or_default(),
+                        })
+                    }
+                    None => None,
+                };
+                let sess = SessionRecord {
+                    token_hash: row.get(0)?,
+                    user,
+                    jf_token_enc: row.get(1)?,
+                    jf_device_id: row.get(2)?,
+                    seerr_cookies_enc: row.get(3)?,
+                    seerr_username: row.get(4)?,
+                    seerr_email: row.get(5)?,
+                    seerr_last_error: row.get(6)?,
+                    expires_at: row.get(7)?,
+                };
+                Ok((sess, ban))
+            })
+            .optional()?
+        };
+
+        let Some((sess, mut ban)) = row_opt else {
+            return Ok(None);
+        };
+
+        if is_expired(&sess.expires_at) {
+            let _ = conn.execute(
+                "DELETE FROM sessions WHERE token_hash = ?1",
+                params![token_hash],
+            );
+            self.auth_cache.invalidate_token(token_hash);
+            return Ok(None);
+        }
+
+        if let Some(ref active_ban) = ban {
+            if active_ban.banned_until.as_deref().is_some_and(is_expired) {
+                let _ = conn.execute(
+                    "DELETE FROM user_bans WHERE user_id = ?1",
+                    params![&sess.user.id],
+                );
+                ban = None;
+            }
+        }
+
+        Ok(Some((sess, ban)))
     }
 
     pub fn get_session(&self, token_hash: &str) -> ApiResult<Option<SessionRecord>> {
         let conn = self.conn()?;
         let record: Option<SessionRecord> = conn
-            .query_row(
+            .prepare_cached(
                 "SELECT
                     s.token_hash,
                     s.jf_token_enc,
@@ -1501,28 +1820,27 @@ impl Db {
                  FROM sessions s
                  JOIN users u ON u.id = s.user_id
                  WHERE s.token_hash = ?1",
-                params![token_hash],
-                |row| {
-                    let user = build_user_summary(
-                        row.get(8)?,
-                        row.get(9)?,
-                        row.get(10)?,
-                        row.get::<_, i64>(11)? != 0,
-                        row.get(12)?,
-                    );
-                    Ok(SessionRecord {
-                        token_hash: row.get(0)?,
-                        user,
-                        jf_token_enc: row.get(1)?,
-                        jf_device_id: row.get(2)?,
-                        seerr_cookies_enc: row.get(3)?,
-                        seerr_username: row.get(4)?,
-                        seerr_email: row.get(5)?,
-                        seerr_last_error: row.get(6)?,
-                        expires_at: row.get(7)?,
-                    })
-                },
-            )
+            )?
+            .query_row(params![token_hash], |row| {
+                let user = build_user_summary(
+                    row.get(8)?,
+                    row.get(9)?,
+                    row.get(10)?,
+                    row.get::<_, i64>(11)? != 0,
+                    row.get(12)?,
+                );
+                Ok(SessionRecord {
+                    token_hash: row.get(0)?,
+                    user,
+                    jf_token_enc: row.get(1)?,
+                    jf_device_id: row.get(2)?,
+                    seerr_cookies_enc: row.get(3)?,
+                    seerr_username: row.get(4)?,
+                    seerr_email: row.get(5)?,
+                    seerr_last_error: row.get(6)?,
+                    expires_at: row.get(7)?,
+                })
+            })
             .optional()?;
 
         if let Some(ref sess) = record {
@@ -1531,6 +1849,7 @@ impl Db {
                     "DELETE FROM sessions WHERE token_hash = ?1",
                     params![token_hash],
                 );
+                self.auth_cache.invalidate_token(token_hash);
                 return Ok(None);
             }
         }
@@ -1544,6 +1863,7 @@ impl Db {
             "UPDATE sessions SET jf_token_enc = ?1 WHERE token_hash = ?2",
             params![jf_token_enc, token_hash],
         )?;
+        self.auth_cache.invalidate_token(token_hash);
         Ok(())
     }
 
@@ -1571,6 +1891,7 @@ impl Db {
                 token_hash,
             ],
         )?;
+        self.auth_cache.invalidate_token(token_hash);
         Ok(())
     }
 
@@ -1589,6 +1910,9 @@ impl Db {
              WHERE token_hash = ?2 AND seerr_cookies_enc = ?3",
             params![new_enc, token_hash, expected_enc],
         )?;
+        if changed > 0 {
+            self.auth_cache.invalidate_token(token_hash);
+        }
         Ok(changed > 0)
     }
 
@@ -1598,6 +1922,7 @@ impl Db {
             "DELETE FROM sessions WHERE token_hash = ?1",
             params![token_hash],
         )?;
+        self.auth_cache.invalidate_token(token_hash);
         Ok(())
     }
 
@@ -1608,6 +1933,7 @@ impl Db {
                 token_hash,
                 jf_token_enc,
                 jf_device_id,
+                seerr_cookies_enc,
                 created_at,
                 COALESCE(last_seen_at, created_at) AS last_seen_at,
                 expires_at,
@@ -1623,11 +1949,12 @@ impl Db {
                     token_hash: row.get(0)?,
                     jf_token_enc: row.get(1)?,
                     jf_device_id: row.get(2)?,
-                    created_at: row.get(3)?,
-                    last_seen_at: row.get(4)?,
-                    expires_at: row.get(5)?,
-                    user_agent: row.get(6)?,
-                    ip_prefix: row.get(7)?,
+                    seerr_cookies_enc: row.get(3)?,
+                    created_at: row.get(4)?,
+                    last_seen_at: row.get(5)?,
+                    expires_at: row.get(6)?,
+                    user_agent: row.get(7)?,
+                    ip_prefix: row.get(8)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1639,6 +1966,7 @@ impl Db {
                     "DELETE FROM sessions WHERE token_hash = ?1",
                     params![row.token_hash],
                 );
+                self.auth_cache.invalidate_token(&row.token_hash);
             } else {
                 active.push(row);
             }
@@ -1671,6 +1999,7 @@ impl Db {
                     token_hash,
                     jf_token_enc,
                     jf_device_id,
+                    seerr_cookies_enc,
                     created_at,
                     COALESCE(last_seen_at, created_at) AS last_seen_at,
                     expires_at,
@@ -1685,11 +2014,12 @@ impl Db {
                         token_hash: row.get(0)?,
                         jf_token_enc: row.get(1)?,
                         jf_device_id: row.get(2)?,
-                        created_at: row.get(3)?,
-                        last_seen_at: row.get(4)?,
-                        expires_at: row.get(5)?,
-                        user_agent: row.get(6)?,
-                        ip_prefix: row.get(7)?,
+                        seerr_cookies_enc: row.get(3)?,
+                        created_at: row.get(4)?,
+                        last_seen_at: row.get(5)?,
+                        expires_at: row.get(6)?,
+                        user_agent: row.get(7)?,
+                        ip_prefix: row.get(8)?,
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -1700,6 +2030,8 @@ impl Db {
             params![user_id, keep_token_hash],
         )?;
         tx.commit()?;
+        self.auth_cache
+            .invalidate_other_user_sessions(user_id, keep_token_hash);
         Ok(removed)
     }
 
@@ -1714,6 +2046,7 @@ impl Db {
                     token_hash,
                     jf_token_enc,
                     jf_device_id,
+                    seerr_cookies_enc,
                     created_at,
                     COALESCE(last_seen_at, created_at) AS last_seen_at,
                     expires_at,
@@ -1728,11 +2061,12 @@ impl Db {
                         token_hash: row.get(0)?,
                         jf_token_enc: row.get(1)?,
                         jf_device_id: row.get(2)?,
-                        created_at: row.get(3)?,
-                        last_seen_at: row.get(4)?,
-                        expires_at: row.get(5)?,
-                        user_agent: row.get(6)?,
-                        ip_prefix: row.get(7)?,
+                        seerr_cookies_enc: row.get(3)?,
+                        created_at: row.get(4)?,
+                        last_seen_at: row.get(5)?,
+                        expires_at: row.get(6)?,
+                        user_agent: row.get(7)?,
+                        ip_prefix: row.get(8)?,
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -1740,6 +2074,7 @@ impl Db {
         };
         tx.execute("DELETE FROM sessions WHERE user_id = ?1", params![user_id])?;
         tx.commit()?;
+        self.auth_cache.invalidate_user(user_id);
         Ok(removed)
     }
 
@@ -1747,6 +2082,9 @@ impl Db {
         let conn = self.conn()?;
         let now = now_iso();
         let deleted = conn.execute("DELETE FROM sessions WHERE expires_at <= ?1", params![now])?;
+        if deleted > 0 {
+            self.auth_cache.clear();
+        }
         Ok(deleted)
     }
 
@@ -5037,7 +5375,7 @@ impl Db {
         // Capture sessions so caller can invalidate caches, close WS sockets, and notify Jellyfin.
         let sessions = {
             let mut stmt = tx.prepare(
-                "SELECT token_hash, jf_token_enc, jf_device_id, created_at,
+                "SELECT token_hash, jf_token_enc, jf_device_id, seerr_cookies_enc, created_at,
                         COALESCE(last_seen_at, created_at) AS last_seen_at,
                         expires_at, user_agent, ip_prefix
                  FROM sessions
@@ -5049,11 +5387,12 @@ impl Db {
                         token_hash: row.get(0)?,
                         jf_token_enc: row.get(1)?,
                         jf_device_id: row.get(2)?,
-                        created_at: row.get(3)?,
-                        last_seen_at: row.get(4)?,
-                        expires_at: row.get(5)?,
-                        user_agent: row.get(6)?,
-                        ip_prefix: row.get(7)?,
+                        seerr_cookies_enc: row.get(3)?,
+                        created_at: row.get(4)?,
+                        last_seen_at: row.get(5)?,
+                        expires_at: row.get(6)?,
+                        user_agent: row.get(7)?,
+                        ip_prefix: row.get(8)?,
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -5161,6 +5500,10 @@ impl Db {
             params![user_id],
         )?;
         tx.execute(
+            "DELETE FROM seerr_user_links WHERE mchub_user_id = ?1",
+            params![user_id],
+        )?;
+        tx.execute(
             "DELETE FROM chat_reactions WHERE user_id = ?1",
             params![user_id],
         )?;
@@ -5202,6 +5545,7 @@ impl Db {
         );
 
         tx.commit()?;
+        self.auth_cache.invalidate_user(user_id);
         Ok(DeletedUserData {
             sessions,
             anonymized_chat_count,
@@ -5810,8 +6154,13 @@ impl Db {
             "DELETE FROM web_push_subscriptions WHERE user_id = ?1",
             params![user_id],
         )?;
+        tx.execute(
+            "DELETE FROM seerr_user_links WHERE mchub_user_id = ?1",
+            params![user_id],
+        )?;
         tx.commit()?;
         drop(conn);
+        self.auth_cache.invalidate_user(user_id);
         self.get_active_ban(user_id)?
             .ok_or_else(|| ApiError::Internal("Inserted ban could not be loaded".into()))
     }
@@ -5819,6 +6168,7 @@ impl Db {
     pub fn delete_user_ban(&self, user_id: &str) -> ApiResult<bool> {
         let conn = self.conn()?;
         let changed = conn.execute("DELETE FROM user_bans WHERE user_id = ?1", params![user_id])?;
+        self.auth_cache.invalidate_user(user_id);
         Ok(changed > 0)
     }
 
@@ -5829,6 +6179,9 @@ impl Db {
             "DELETE FROM user_bans WHERE banned_until IS NOT NULL AND banned_until <= ?1",
             params![now],
         )?;
+        if changed > 0 {
+            self.auth_cache.clear();
+        }
         Ok(changed)
     }
 
@@ -6209,9 +6562,27 @@ impl Db {
         if let Some(follow) = patch.follow_live_devices {
             state.follow_live_devices = follow;
         }
+        if let Some(player_prefs) = patch.player_prefs {
+            state.player_prefs = Some(player_prefs.sanitized());
+        }
 
         // Prevent stale or deleted issue/thread IDs from being stored or resurrected.
         heal_workspace_state_conn(&tx, &mut state)?;
+
+        let player_prefs_json = match state.player_prefs {
+            Some(prefs) => {
+                let encoded = serde_json::to_string(&prefs.sanitized()).map_err(|e| {
+                    ApiError::Internal(format!("Failed to serialize synced player prefs: {e}"))
+                })?;
+                if encoded.len() > MAX_SYNCED_PLAYER_PREFS_BYTES {
+                    return Err(ApiError::BadRequest(
+                        "Synced player preferences payload exceeds allowed size.".to_string(),
+                    ));
+                }
+                Some(encoded)
+            }
+            None => None,
+        };
 
         let now = now_iso();
         state.revision += 1;
@@ -6225,10 +6596,10 @@ impl Db {
                 last_device_label, theme, text_size, home_search_query, home_search_kind,
                 discuss_channel, discuss_thread_id, issues_status_filter, issues_media_filter,
                 issues_platform_filter, issues_sort, issues_mine_only, issues_search_query,
-                issues_detail_id, follow_live_devices, updated_at
+                issues_detail_id, follow_live_devices, updated_at, player_prefs_json
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
-                ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21
+                ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22
              )
              ON CONFLICT(user_id) DO UPDATE SET
                 revision = excluded.revision,
@@ -6250,7 +6621,8 @@ impl Db {
                 issues_search_query = excluded.issues_search_query,
                 issues_detail_id = excluded.issues_detail_id,
                 follow_live_devices = excluded.follow_live_devices,
-                updated_at = excluded.updated_at",
+                updated_at = excluded.updated_at,
+                player_prefs_json = excluded.player_prefs_json",
             params![
                 user_id,
                 state.revision,
@@ -6273,9 +6645,12 @@ impl Db {
                 state.issues_detail_id,
                 bool_to_i64(state.follow_live_devices),
                 state.updated_at,
+                player_prefs_json,
             ],
         )?;
 
+        let update_device_activity =
+            patch.last_path.is_some() || patch.last_activity_summary.is_some();
         upsert_device_presence_conn(
             &tx,
             user_id,
@@ -6285,6 +6660,7 @@ impl Db {
             &state.last_path,
             &state.last_activity_summary,
             &now,
+            update_device_activity,
         )?;
 
         tx.commit()?;
@@ -6321,6 +6697,7 @@ impl Db {
             &path,
             &summary,
             &now,
+            true,
         )?;
         tx.commit()?;
         Ok(())
@@ -6544,12 +6921,36 @@ fn sanitize_sync_path(raw: &str) -> String {
 }
 
 fn sanitize_activity_summary(raw: &str) -> String {
-    let trimmed = raw.trim();
+    let mut cleaned = String::with_capacity(raw.len().min(MAX_ACTIVITY_SUMMARY_CHARS * 4));
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            if !prev_space {
+                cleaned.push(' ');
+                prev_space = true;
+            }
+        } else {
+            cleaned.push(ch);
+            prev_space = false;
+        }
+    }
+    let trimmed = cleaned.trim();
     if trimmed.is_empty() {
         "Home".to_string()
     } else {
         clamp_chars(trimmed, MAX_ACTIVITY_SUMMARY_CHARS)
     }
+}
+
+fn parse_stored_player_prefs(raw: Option<String>) -> Option<SyncedPlayerPrefs> {
+    let text = raw?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_SYNCED_PLAYER_PREFS_BYTES {
+        return None;
+    }
+    serde_json::from_str::<SyncedPlayerPrefs>(trimmed)
+        .ok()
+        .map(SyncedPlayerPrefs::sanitized)
 }
 
 /// Home stores the "All" filter as `""`; fold legacy `all`/`any` into it so the
@@ -7006,11 +7407,12 @@ fn load_workspace_state_conn(conn: &Connection, user_id: &str) -> ApiResult<User
                 theme, text_size, home_search_query, home_search_kind, discuss_channel,
                 discuss_thread_id, issues_status_filter, issues_media_filter, issues_platform_filter,
                 issues_sort, issues_mine_only, issues_search_query, issues_detail_id,
-                follow_live_devices, updated_at
+                follow_live_devices, updated_at, player_prefs_json
              FROM user_workspace_state
              WHERE user_id = ?1",
             params![user_id],
             |r| {
+                let player_prefs_raw: Option<String> = r.get(20)?;
                 Ok(UserWorkspaceState {
                     revision: r.get(0)?,
                     last_path: r.get(1)?,
@@ -7031,6 +7433,7 @@ fn load_workspace_state_conn(conn: &Connection, user_id: &str) -> ApiResult<User
                     issues_search_query: r.get(16)?,
                     issues_detail_id: r.get(17)?,
                     follow_live_devices: r.get::<_, i64>(18)? != 0,
+                    player_prefs: parse_stored_player_prefs(player_prefs_raw),
                     updated_at: r.get(19)?,
                 })
             },
@@ -7055,6 +7458,7 @@ fn upsert_device_presence_conn(
     active_path: &str,
     active_summary: &str,
     last_seen_at: &str,
+    update_activity: bool,
 ) -> ApiResult<()> {
     conn.execute(
         "INSERT INTO user_devices (
@@ -7066,8 +7470,14 @@ fn upsert_device_presence_conn(
                 WHEN excluded.form_factor = 'unknown' THEN user_devices.form_factor
                 ELSE excluded.form_factor
             END,
-            active_path = excluded.active_path,
-            active_summary = excluded.active_summary,
+            active_path = CASE
+                WHEN ?8 != 0 THEN excluded.active_path
+                ELSE user_devices.active_path
+            END,
+            active_summary = CASE
+                WHEN ?8 != 0 THEN excluded.active_summary
+                ELSE user_devices.active_summary
+            END,
             last_seen_at = excluded.last_seen_at",
         params![
             user_id,
@@ -7077,6 +7487,7 @@ fn upsert_device_presence_conn(
             active_path,
             active_summary,
             last_seen_at,
+            bool_to_i64(update_activity),
         ],
     )?;
 
@@ -7982,6 +8393,36 @@ fn apply_migration_web_push(conn: &Connection) -> anyhow::Result<()> {
                  ON web_push_subscriptions(user_id);",
         )
         .context("Failed to create web_push_subscriptions table in migration v12")?;
+    }
+    Ok(())
+}
+
+fn apply_migration_seerr_user_links(conn: &Connection) -> anyhow::Result<()> {
+    if table_exists(conn, "users")? {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS seerr_user_links (
+                 mchub_user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+                 seerr_user_id INTEGER,
+                 seerr_username TEXT,
+                 seerr_email TEXT,
+                 jellyfin_user_id TEXT,
+                 updated_at TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_seerr_user_links_seerr_id
+                 ON seerr_user_links(seerr_user_id);
+             CREATE INDEX IF NOT EXISTS idx_seerr_user_links_username
+                 ON seerr_user_links(LOWER(seerr_username));
+             CREATE INDEX IF NOT EXISTS idx_seerr_user_links_email
+                 ON seerr_user_links(LOWER(seerr_email));",
+        )
+        .context("Failed to create seerr_user_links table in migration v13")?;
+    }
+    Ok(())
+}
+
+fn apply_migration_player_prefs(conn: &Connection) -> anyhow::Result<()> {
+    if table_exists(conn, "user_workspace_state")? {
+        ensure_column(conn, "user_workspace_state", "player_prefs_json", "TEXT")?;
     }
     Ok(())
 }
@@ -9027,5 +9468,365 @@ mod tests {
             after_del.last_activity_summary,
             "Help & Fixes · Viewing report"
         );
+    }
+
+    #[test]
+    fn seerr_user_links_upsert_lookup_priority_and_delete() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Db::open(&dir.path().join("seerr-links.sqlite")).expect("open db");
+        assert_eq!(
+            db.schema_version().expect("schema version"),
+            LATEST_SCHEMA_VERSION
+        );
+
+        let alice = db
+            .upsert_user("u-alice", "alice", "Alice", false, None)
+            .expect("alice");
+        let bob = db
+            .upsert_user("u-bob", "bob", "Bob", false, None)
+            .expect("bob");
+
+        db.upsert_seerr_user_link(
+            &alice.id,
+            Some(42),
+            Some("alice_seerr"),
+            Some("Alice@Example.COM"),
+            Some("jf-alice"),
+        )
+        .expect("upsert alice link");
+        db.upsert_seerr_user_link(
+            &bob.id,
+            Some(99),
+            Some("bob_seerr"),
+            Some("bob@example.com"),
+            Some("jf-bob"),
+        )
+        .expect("upsert bob link");
+
+        // seerr_user_id wins over conflicting email/username.
+        assert_eq!(
+            db.find_user_id_by_seerr_link(Some(42), Some("bob_seerr"), Some("bob@example.com"))
+                .expect("lookup by id"),
+            Some(alice.id.clone())
+        );
+        // Case-insensitive email wins over username when id is absent.
+        assert_eq!(
+            db.find_user_id_by_seerr_link(None, Some("bob_seerr"), Some("alice@example.com"))
+                .expect("lookup by email"),
+            Some(alice.id.clone())
+        );
+        // Case-insensitive username lookup.
+        assert_eq!(
+            db.find_user_id_by_seerr_link(None, Some("BOB_SEERR"), None)
+                .expect("lookup by username"),
+            Some(bob.id.clone())
+        );
+
+        db.delete_seerr_user_link(&alice.id)
+            .expect("delete alice link");
+        assert_eq!(
+            db.find_user_id_by_seerr_link(Some(42), Some("alice_seerr"), Some("alice@example.com"))
+                .expect("lookup after delete"),
+            None
+        );
+    }
+
+    #[test]
+    fn get_users_by_ids_batches_empty_subset_and_chunks_over_64() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Db::open(&dir.path().join("batch-users.sqlite")).expect("open db");
+
+        assert!(db
+            .get_users_by_ids(&[])
+            .expect("empty ids lookup")
+            .is_empty());
+
+        let mut query_ids = Vec::with_capacity(71);
+        for i in 0..70 {
+            let id = format!("u-batch-{i}");
+            let uname = format!("batch_{i}");
+            let display = format!("Batch User {i}");
+            db.upsert_user(&id, &uname, &display, i == 0, None)
+                .expect("upsert batch user");
+            query_ids.push(id);
+        }
+
+        // Lookup spanning two 64-ID chunks plus a missing ID.
+        query_ids.push("u-does-not-exist".to_string());
+        let found = db.get_users_by_ids(&query_ids).expect("batch lookup");
+        assert_eq!(found.len(), 70);
+        assert_eq!(
+            found
+                .get("u-batch-0")
+                .map(|u| (u.display_name.as_str(), u.is_admin)),
+            Some(("Batch User 0", true))
+        );
+        assert_eq!(
+            found
+                .get("u-batch-69")
+                .map(|u| (u.display_name.as_str(), u.is_admin)),
+            Some(("Batch User 69", false))
+        );
+        assert!(!found.contains_key("u-does-not-exist"));
+    }
+
+    #[test]
+    fn sanitize_activity_summary_strips_control_chars_and_bounds_length() {
+        assert_eq!(
+            sanitize_activity_summary("  Watching · Dune\r\nPart\tTwo\x00 "),
+            "Watching · Dune Part Two"
+        );
+        assert_eq!(sanitize_activity_summary("  \r\n\t\x07 "), "Home");
+        let long = format!("Watching · {}", "A".repeat(200));
+        let bounded = sanitize_activity_summary(&long);
+        assert_eq!(bounded.chars().count(), MAX_ACTIVITY_SUMMARY_CHARS);
+        assert!(bounded.starts_with("Watching · "));
+    }
+
+    #[test]
+    fn player_prefs_clamped_persisted_preserved_and_resilient_to_corrupt_rows() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let db = Db::open(&temp.path().join("mchub.db")).expect("open db");
+        let user = db
+            .upsert_user("u-prefs", "prefsuser", "Prefs User", false, None)
+            .expect("insert user");
+
+        // Fresh user has no synced player prefs yet (protects existing browser localStorage).
+        let initial = db.get_workspace_state(&user.id).expect("initial state");
+        assert_eq!(initial.player_prefs, None);
+
+        // Seed Device A watching a movie and Device B browsing discuss.
+        db.update_workspace_state(
+            &user.id,
+            &UpdateWorkspaceStateRequest {
+                device_id: "dev-tv".to_string(),
+                device_label: "Living Room TV".to_string(),
+                form_factor: DeviceFormFactor::Tv,
+                last_path: Some("/watch/movie-42".to_string()),
+                last_activity_summary: Some("Watching · Dune: Part Two".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("seed tv watch state");
+
+        db.update_workspace_state(
+            &user.id,
+            &UpdateWorkspaceStateRequest {
+                device_id: "dev-phone".to_string(),
+                device_label: "Phone".to_string(),
+                form_factor: DeviceFormFactor::Phone,
+                last_path: Some("/discuss?channel=movies".to_string()),
+                last_activity_summary: Some("Chat · Movies".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("seed phone discuss state");
+
+        // Device A updates only `player_prefs` with out-of-bounds values; values clamp and
+        // Device A's own presence row retains `/watch/movie-42` + `"Watching · Dune: Part Two"`.
+        let mut incoming = SyncedPlayerPrefs {
+            skip_back_secs: 0,
+            skip_forward_secs: 9999,
+            autoplay_next: Some(false),
+            ..SyncedPlayerPrefs::default()
+        };
+        incoming.segment_actions.intro = mchub_models::SegmentAction::Skip;
+        incoming.subtitle_appearance.size = mchub_models::SubtitleSize::Large;
+        incoming.subtitle_appearance.color = mchub_models::SubtitleColor::Yellow;
+
+        let saved = db
+            .update_workspace_state(
+                &user.id,
+                &UpdateWorkspaceStateRequest {
+                    device_id: "dev-tv".to_string(),
+                    device_label: "Living Room TV".to_string(),
+                    form_factor: DeviceFormFactor::Tv,
+                    player_prefs: Some(incoming),
+                    ..Default::default()
+                },
+            )
+            .expect("save player prefs");
+
+        let stored_prefs = saved.player_prefs.expect("player_prefs stored");
+        assert_eq!(
+            stored_prefs.skip_back_secs,
+            mchub_models::DEFAULT_PLAYER_SKIP_BACK_SECS
+        );
+        assert_eq!(
+            stored_prefs.skip_forward_secs,
+            mchub_models::MAX_PLAYER_SKIP_SECS
+        );
+        assert_eq!(
+            stored_prefs.segment_actions.intro,
+            mchub_models::SegmentAction::Skip
+        );
+        assert_eq!(
+            stored_prefs.subtitle_appearance.size,
+            mchub_models::SubtitleSize::Large
+        );
+        assert_eq!(
+            stored_prefs.subtitle_appearance.color,
+            mchub_models::SubtitleColor::Yellow
+        );
+        assert_eq!(stored_prefs.autoplay_next, Some(false));
+        assert_eq!(saved.last_path, "/discuss?channel=movies");
+
+        // Device A's `user_devices` entry must NOT be overwritten with Device B's path.
+        let devices = db.list_user_devices(&user.id).expect("list devices");
+        let tv_dev = devices
+            .iter()
+            .find(|d| d.device_id == "dev-tv")
+            .expect("tv device");
+        assert_eq!(tv_dev.active_path, "/watch/movie-42");
+        assert_eq!(tv_dev.active_summary, "Watching · Dune: Part Two");
+
+        // Unrelated patch preserves `player_prefs`.
+        let after_theme = db
+            .update_workspace_state(
+                &user.id,
+                &UpdateWorkspaceStateRequest {
+                    device_id: "dev-phone".to_string(),
+                    device_label: "Phone".to_string(),
+                    form_factor: DeviceFormFactor::Phone,
+                    theme: Some("light".to_string()),
+                    ..Default::default()
+                },
+            )
+            .expect("update theme");
+        assert_eq!(after_theme.theme, "light");
+        assert_eq!(after_theme.player_prefs, Some(stored_prefs));
+
+        // Corrupt JSON in `player_prefs_json` falls back safely to `None` on read.
+        db.conn()
+            .expect("conn")
+            .execute(
+                "UPDATE user_workspace_state SET player_prefs_json = '{corrupt' WHERE user_id = ?1",
+                params![user.id],
+            )
+            .expect("corrupt player_prefs_json");
+        let recovered = db.get_workspace_state(&user.id).expect("recover state");
+        assert_eq!(recovered.player_prefs, None);
+        assert_eq!(recovered.theme, "light");
+    }
+
+    #[test]
+    fn migration_v12_to_latest_adds_seerr_links_and_player_prefs_and_writes_backup() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let db_path = temp.path().join("mchub.sqlite");
+
+        // Create a fresh DB then downgrade `user_workspace_state` to exact v12 shape.
+        let initial = Db::open(&db_path).expect("init db");
+        let user = initial
+            .upsert_user("u-mig", "miguser", "Mig User", false, None)
+            .expect("insert user");
+        initial
+            .update_workspace_state(
+                &user.id,
+                &UpdateWorkspaceStateRequest {
+                    device_id: "dev-legacy".to_string(),
+                    device_label: "Legacy Browser".to_string(),
+                    form_factor: DeviceFormFactor::Desktop,
+                    last_path: Some("/discuss?channel=tv".to_string()),
+                    last_activity_summary: Some("Chat · TV".to_string()),
+                    theme: Some("light".to_string()),
+                    ..Default::default()
+                },
+            )
+            .expect("seed workspace");
+        drop(initial);
+
+        {
+            let raw = Connection::open(&db_path).expect("open raw sqlite");
+            raw.execute_batch(
+                "ALTER TABLE user_workspace_state DROP COLUMN player_prefs_json;
+                 DROP TABLE seerr_user_links;
+                 UPDATE schema_meta SET schema_version = 12, min_reader_version = 10 WHERE id = 1;
+                 PRAGMA user_version = 12;",
+            )
+            .expect("simulate v12 database");
+        }
+
+        let upgraded = Db::open(&db_path).expect("upgrade v12 -> latest");
+        assert_eq!(
+            upgraded.schema_version().expect("version"),
+            LATEST_SCHEMA_VERSION
+        );
+        assert_eq!(
+            upgraded.schema_min_reader_version().expect("min reader"),
+            MIN_READER_SCHEMA_VERSION
+        );
+
+        // Existing workspace row is preserved with `player_prefs: None`.
+        let ws = upgraded
+            .get_workspace_state(&user.id)
+            .expect("load migrated workspace");
+        assert_eq!(ws.last_path, "/discuss?channel=tv");
+        assert_eq!(ws.theme, "light");
+        assert_eq!(ws.player_prefs, None);
+
+        {
+            let conn = upgraded.conn().expect("conn");
+            assert!(table_exists(&conn, "seerr_user_links").expect("seerr_user_links"));
+        }
+
+        // Pre-migration backup v12 -> latest exists.
+        let backups_dir = temp.path().join("backups");
+        let expected_prefix = format!("pre-migration-v12-to-v{LATEST_SCHEMA_VERSION}-");
+        let found_backup = std::fs::read_dir(&backups_dir)
+            .expect("read backups dir")
+            .filter_map(|e| e.ok())
+            .any(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                name.starts_with(&expected_prefix) && name.ends_with(".sqlite")
+            });
+        assert!(found_backup, "expected {expected_prefix}*.sqlite backup");
+    }
+
+    #[test]
+    fn migration_v14_heals_prerelease_v13_databases_from_either_feature_branch() {
+        // Before integration, the Requests and player-prefs feature branches each shipped a
+        // different v13. Opening either shape must end at the latest schema with both objects.
+        for missing in ["seerr_user_links", "player_prefs_json"] {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let db_path = temp.path().join("mchub.sqlite");
+            drop(Db::open(&db_path).expect("init db"));
+            {
+                let raw = Connection::open(&db_path).expect("open raw sqlite");
+                let drop_sql = if missing == "seerr_user_links" {
+                    "DROP TABLE seerr_user_links;"
+                } else {
+                    "ALTER TABLE user_workspace_state DROP COLUMN player_prefs_json;"
+                };
+                raw.execute_batch(&format!(
+                    "{drop_sql}
+                     UPDATE schema_meta SET schema_version = 13, min_reader_version = 10 WHERE id = 1;
+                     PRAGMA user_version = 13;"
+                ))
+                .expect("simulate pre-release v13 database");
+            }
+
+            let upgraded = Db::open(&db_path).expect("upgrade pre-release v13");
+            assert_eq!(
+                upgraded.schema_version().expect("version"),
+                LATEST_SCHEMA_VERSION
+            );
+            let conn = upgraded.conn().expect("conn");
+            assert!(
+                table_exists(&conn, "seerr_user_links").expect("seerr_user_links"),
+                "seerr_user_links missing after healing ({missing})"
+            );
+            let has_prefs: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('user_workspace_state') \
+                     WHERE name = 'player_prefs_json')",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("pragma_table_info");
+            assert!(
+                has_prefs,
+                "player_prefs_json missing after healing ({missing})"
+            );
+        }
     }
 }
