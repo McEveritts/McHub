@@ -94,19 +94,27 @@ pub fn run_backup(state: &AppState, actor: Option<&UserSummary>) -> ApiResult<Ba
 }
 
 /// Builds a safe, secret-free S3 backup error summary, scrubbing any accidentally echoed
-/// credentials, SigV4 auth headers, presigned query tokens, or control characters.
+/// credentials, internal endpoint URLs, SigV4 auth headers, presigned query tokens, or control
+/// characters.
 pub fn sanitize_s3_error_summary(raw: &str, cfg: &S3BackupConfig) -> String {
     let mut cleaned: String = raw
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
-    for secret in [cfg.access_key_id.as_str(), cfg.secret_access_key.as_str()] {
+    let endpoint_trimmed = cfg.endpoint.trim();
+    let endpoint_no_slash = endpoint_trimmed.trim_end_matches('/');
+    for secret in [
+        cfg.access_key_id.as_str(),
+        cfg.secret_access_key.as_str(),
+        endpoint_trimmed,
+        endpoint_no_slash,
+    ] {
         if !secret.is_empty() {
             cleaned = cleaned.replace(secret, "[REDACTED]");
         }
     }
     let lower = cleaned.to_ascii_lowercase();
-    for marker in [
+    if let Some(earliest) = [
         "aws4-hmac-sha256",
         "authorization:",
         "x-amz-signature=",
@@ -114,12 +122,13 @@ pub fn sanitize_s3_error_summary(raw: &str, cfg: &S3BackupConfig) -> String {
         "x-amz-security-token=",
         "credential=",
         "signature=",
-    ] {
-        if let Some(pos) = lower.find(marker) {
-            cleaned.truncate(pos);
-            cleaned.push_str("[REDACTED]");
-            break;
-        }
+    ]
+    .into_iter()
+    .filter_map(|marker| lower.find(marker))
+    .min()
+    {
+        cleaned.truncate(earliest);
+        cleaned.push_str("[REDACTED]");
     }
     let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut out: String = collapsed.chars().take(MAX_S3_ERROR_SUMMARY_CHARS).collect();
@@ -1116,8 +1125,38 @@ mod tests {
         let presigned =
             "Upload failed for https://s3.example.com/b/k?X-Amz-Signature=deadbeef&X-Amz-Credential=abc";
         let safe_presigned = sanitize_s3_error_summary(presigned, &cfg);
+        assert!(!safe_presigned.contains("s3.example.com"));
         assert!(!safe_presigned.contains("deadbeef"));
         assert!(!safe_presigned.contains("X-Amz-Signature"));
+        assert!(!safe_presigned.contains("X-Amz-Credential"));
+
+        // Earliest marker must win regardless of marker array order.
+        let cred_before_sig =
+            "PUT https://s3.example.com/b/k?X-Amz-Credential=LEAKED_CRED&X-Amz-Signature=deadbeef";
+        let safe_cred_before_sig = sanitize_s3_error_summary(cred_before_sig, &cfg);
+        assert!(!safe_cred_before_sig.contains("s3.example.com"));
+        assert!(!safe_cred_before_sig.contains("LEAKED_CRED"));
+        assert!(!safe_cred_before_sig.contains("deadbeef"));
+        assert!(!safe_cred_before_sig.contains("X-Amz-Credential"));
+
+        let token_before_sig =
+            "PUT https://s3.example.com/b/k?X-Amz-Security-Token=LEAKED_SESSION_TOK&X-Amz-Signature=deadbeef";
+        let safe_token_before_sig = sanitize_s3_error_summary(token_before_sig, &cfg);
+        assert!(!safe_token_before_sig.contains("LEAKED_SESSION_TOK"));
+        assert!(!safe_token_before_sig.contains("deadbeef"));
+        assert!(!safe_token_before_sig.contains("X-Amz-Security-Token"));
+
+        let auth_before_sigv4 = "Authorization: Bearer LEAKED_BEARER aws4-hmac-sha256";
+        let safe_auth_before_sigv4 = sanitize_s3_error_summary(auth_before_sigv4, &cfg);
+        assert!(!safe_auth_before_sigv4.contains("LEAKED_BEARER"));
+        assert!(!safe_auth_before_sigv4.contains("Authorization:"));
+        assert!(!safe_auth_before_sigv4.contains("aws4-hmac-sha256"));
+        assert_eq!(safe_auth_before_sigv4, "[REDACTED]");
+
+        let endpoint_echo = "Connect failed to https://s3.example.com/internal";
+        let safe_endpoint_echo = sanitize_s3_error_summary(endpoint_echo, &cfg);
+        assert!(!safe_endpoint_echo.contains("https://s3.example.com"));
+        assert!(safe_endpoint_echo.contains("[REDACTED]"));
     }
 
     #[tokio::test]

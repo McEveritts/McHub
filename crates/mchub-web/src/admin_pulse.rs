@@ -230,6 +230,42 @@ fn stop_native_handle_url(handle_id: &str) -> String {
     )
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StopConfirmEscapeAction {
+    /// No active confirmation bar for a currently mounted handle; fall through to next Escape handler.
+    FallThrough,
+    /// Active confirmation bar is open and idle; dismiss it.
+    Dismiss,
+    /// Stop request is currently in flight for an active confirmation bar; swallow Escape without dismissing.
+    WaitInFlight,
+}
+
+fn should_clear_stale_stop_confirm(
+    confirm_id: Option<&str>,
+    active_ids: &[String],
+    in_flight: bool,
+) -> bool {
+    if in_flight {
+        return false;
+    }
+    confirm_id.is_some_and(|id| !active_ids.iter().any(|cur| cur == id))
+}
+
+fn decide_stop_confirm_escape(
+    confirm_id: Option<&str>,
+    active_ids: &[String],
+    in_flight: bool,
+) -> StopConfirmEscapeAction {
+    let mounted = confirm_id.is_some_and(|id| active_ids.iter().any(|cur| cur == id));
+    if !mounted {
+        StopConfirmEscapeAction::FallThrough
+    } else if in_flight {
+        StopConfirmEscapeAction::WaitInFlight
+    } else {
+        StopConfirmEscapeAction::Dismiss
+    }
+}
+
 fn is_document_hidden() -> bool {
     web_sys::window()
         .and_then(|w| w.document())
@@ -670,6 +706,17 @@ pub fn AdminOpsDrawer(
         }
     });
 
+    // Clear stale stop-handle confirmation if the target handle ends naturally during a Live Pulse refresh.
+    Effect::new(move |_| {
+        let ids = pulse_native_handle_ids.get();
+        let in_flight = stopping_handle_id.get_untracked().is_some();
+        let stale = confirm_stop_handle
+            .with_untracked(|cur| should_clear_stale_stop_confirm(cur.as_deref(), &ids, in_flight));
+        if stale {
+            confirm_stop_handle.set(None);
+        }
+    });
+
     // Manage focus for the nested Edit Channel dialog: focus first input on open, restore to Edit button on close.
     Effect::new(move |prev: Option<Option<String>>| {
         let cur = edit_chan_slug.get();
@@ -711,12 +758,22 @@ pub fn AdminOpsDrawer(
                 let edit_open = edit_chan_slug.try_get_untracked().flatten().is_some();
                 if ke.key() == "Escape" {
                     ke.prevent_default();
+                    let stop_escape = pulse_native_handle_ids
+                        .try_with_untracked(|ids| {
+                            let confirm_id = confirm_stop_handle.try_get_untracked().flatten();
+                            let in_flight =
+                                stopping_handle_id.try_get_untracked().flatten().is_some();
+                            decide_stop_confirm_escape(confirm_id.as_deref(), ids, in_flight)
+                        })
+                        .unwrap_or(StopConfirmEscapeAction::FallThrough);
                     if edit_open {
                         edit_chan_slug.try_set(None);
                     } else if confirm_archive.try_get_untracked().flatten().is_some() {
                         confirm_archive.try_set(None);
-                    } else if confirm_stop_handle.try_get_untracked().flatten().is_some() {
+                    } else if stop_escape == StopConfirmEscapeAction::Dismiss {
                         confirm_stop_handle.try_set(None);
+                    } else if stop_escape == StopConfirmEscapeAction::WaitInFlight {
+                        // Keep busy confirmation bar mounted while stop request completes.
                     } else if let Some(cb) = dismiss_subconfirm.try_get_untracked().flatten() {
                         let _ = cb.try_run(());
                     } else {
@@ -1123,12 +1180,12 @@ pub fn AdminOpsDrawer(
             return;
         }
         stopping_handle_id.set(Some(handle_id.clone()));
-        confirm_stop_handle.set(None);
         pulse_action_error.set(None);
         spawn_local(async move {
             let url = stop_native_handle_url(&handle_id);
             let res = api_post_empty::<StopNativePlayerHandleResponse>(&url).await;
             let _ = stopping_handle_id.try_set(None);
+            let _ = confirm_stop_handle.try_set(None);
             match res {
                 Ok(done) => {
                     let msg = format!("Stopped native stream for {}.", done.media_title);
@@ -1699,6 +1756,7 @@ pub fn AdminOpsDrawer(
                                                                     children=move |hid: String| {
                                                                         let hid_lookup = hid.clone();
                                                                         let hid_btn = hid.clone();
+                                                                        let hid_expanded = hid.clone();
                                                                         let hid_check = hid.clone();
                                                                         let hid_stop = hid.clone();
                                                                         let hid_busy = hid.clone();
@@ -1835,6 +1893,11 @@ pub fn AdminOpsDrawer(
                                                                                         class="af-v2-btn af-v2-btn--sm mh-pulse-stop-btn"
                                                                                         data-variant="ghost"
                                                                                         data-tone="bad"
+                                                                                        aria-expanded=move || {
+                                                                                            (confirm_stop_handle.get().as_deref()
+                                                                                                == Some(hid_expanded.as_str()))
+                                                                                                .to_string()
+                                                                                        }
                                                                                         aria-label=move || {
                                                                                             handle.with(|opt| match opt {
                                                                                                 Some(h) => format!(
@@ -3664,6 +3727,44 @@ mod tests {
         assert_eq!(
             stop_native_handle_url("550e8400-e29b-41d4-a716-446655440000"),
             "/api/hub/admin/pulse/handles/550e8400-e29b-41d4-a716-446655440000/stop"
+        );
+    }
+
+    #[test]
+    fn stop_confirm_guards_stale_handles_and_in_flight_escape() {
+        let active = vec!["h-1".to_string(), "h-2".to_string()];
+
+        // Active confirm bar while idle -> Escape dismisses, not stale.
+        assert!(!should_clear_stale_stop_confirm(
+            Some("h-1"),
+            &active,
+            false
+        ));
+        assert_eq!(
+            decide_stop_confirm_escape(Some("h-1"), &active, false),
+            StopConfirmEscapeAction::Dismiss
+        );
+
+        // Active confirm bar while stop request is in flight -> Escape waits, bar stays mounted.
+        assert!(!should_clear_stale_stop_confirm(Some("h-1"), &active, true));
+        assert_eq!(
+            decide_stop_confirm_escape(Some("h-1"), &active, true),
+            StopConfirmEscapeAction::WaitInFlight
+        );
+
+        // Handle ended naturally during refresh -> stale confirm clears and never swallows Escape.
+        assert!(should_clear_stale_stop_confirm(
+            Some("h-gone"),
+            &active,
+            false
+        ));
+        assert_eq!(
+            decide_stop_confirm_escape(Some("h-gone"), &active, false),
+            StopConfirmEscapeAction::FallThrough
+        );
+        assert_eq!(
+            decide_stop_confirm_escape(None, &active, false),
+            StopConfirmEscapeAction::FallThrough
         );
     }
 }
