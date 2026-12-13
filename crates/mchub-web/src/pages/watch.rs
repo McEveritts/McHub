@@ -51,6 +51,7 @@ pub fn WatchPage() -> impl IntoView {
     let ctx = crate::app();
     let controller = PlayerController::new();
     provide_context(controller);
+    provide_context(crate::player::syncplay::SyncPlayUiHandle::new());
 
     let item_id = Memo::new(move |_| ctx.path.with(|path| watch_item_id(path)));
 

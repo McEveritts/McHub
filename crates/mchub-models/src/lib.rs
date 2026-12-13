@@ -11,8 +11,16 @@ where
     Deserialize::deserialize(deserializer).map(Some)
 }
 
+pub mod epg;
 pub mod player;
+pub mod push_devices;
+pub mod s3_ops;
+pub mod syncplay;
+pub use epg::*;
 pub use player::*;
+pub use push_devices::*;
+pub use s3_ops::*;
+pub use syncplay::*;
 
 pub const MAX_CHAT_BODY_CHARS: usize = 4_000;
 pub const MAX_THREAD_TITLE_CHARS: usize = 120;

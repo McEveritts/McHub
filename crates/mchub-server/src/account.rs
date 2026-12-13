@@ -183,6 +183,7 @@ async fn delete_account_data(
         }
     }
     state.chat.disconnect_user_sessions(&user_id);
+    state.syncplay.disconnect_user(&user_id);
     state.media_home_cache.invalidate_user(&user_id);
 
     if deleted.anonymized_chat_count

@@ -155,6 +155,7 @@ pub fn TopBar(controller: PlayerController, ui: UiState, visible: Signal<bool>) 
             </div>
 
             <div class="mh-player-top-actions">
+                <crate::player::syncplay::SyncPlayTopButton />
                 <button
                     id="mhp-btn-chat"
                     type="button"

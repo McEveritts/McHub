@@ -2894,6 +2894,8 @@ pub fn AdminOpsDrawer(
                                             .into_any()
                                         }}
                                     </section>
+
+                                    <crate::admin_s3_backups::AdminS3BackupsPanel />
                                 </div>
                             }.into_any(),
 

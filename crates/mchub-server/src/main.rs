@@ -163,6 +163,10 @@ async fn run_server() -> anyhow::Result<()> {
                     if reaped > 0 {
                         tracing::debug!(reaped, "Reaped idle native-player stream handles");
                     }
+                    let reaped_rooms = pruner_state.syncplay.reap_idle_rooms();
+                    if reaped_rooms > 0 {
+                        tracing::debug!(reaped_rooms, "Reaped idle SyncPlay rooms");
+                    }
                 }
                 _ = pruner_shutdown.changed() => {
                     break;
@@ -205,10 +209,14 @@ async fn run_server() -> anyhow::Result<()> {
                         tracing::info!(filename = %info.filename, "Cancelling initial S3 backup upload on shutdown; local snapshot preserved");
                         return;
                     }
-                    _ = mchub_server::backup::upload_backup_to_s3_if_configured(
-                        &backup_state,
-                        &info.filename,
-                    ) => {}
+                    _ = async {
+                        mchub_server::backup::upload_backup_to_s3_if_configured(
+                            &backup_state,
+                            &info.filename,
+                        )
+                        .await;
+                        mchub_server::s3_ops::prune_s3_backups_if_configured(&backup_state).await;
+                    } => {}
                 }
             }
             Ok(Err(err)) => tracing::warn!(error = %err, "Initial SQLite backup failed"),
@@ -240,10 +248,15 @@ async fn run_server() -> anyhow::Result<()> {
                                     tracing::info!(filename = %info.filename, "Cancelling scheduled S3 backup upload on shutdown; local snapshot preserved");
                                     break;
                                 }
-                                _ = mchub_server::backup::upload_backup_to_s3_if_configured(
-                                    &backup_state,
-                                    &info.filename,
-                                ) => {}
+                                _ = async {
+                                    mchub_server::backup::upload_backup_to_s3_if_configured(
+                                        &backup_state,
+                                        &info.filename,
+                                    )
+                                    .await;
+                                    mchub_server::s3_ops::prune_s3_backups_if_configured(&backup_state)
+                                        .await;
+                                } => {}
                             }
                         }
                         Ok(Err(err)) => tracing::warn!(error = %err, "Scheduled SQLite backup failed"),
@@ -271,11 +284,12 @@ async fn run_server() -> anyhow::Result<()> {
     );
 
     let signal_chat = shutdown_state.chat.clone();
+    let signal_syncplay = std::sync::Arc::clone(&shutdown_state.syncplay);
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal(shutdown_tx, signal_chat))
+    .with_graceful_shutdown(shutdown_signal(shutdown_tx, signal_chat, signal_syncplay))
     .await?;
 
     let flushed = shutdown_state
@@ -292,7 +306,11 @@ async fn run_server() -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn shutdown_signal(shutdown_tx: watch::Sender<bool>, chat: mchub_server::chat::ChatHub) {
+async fn shutdown_signal(
+    shutdown_tx: watch::Sender<bool>,
+    chat: mchub_server::chat::ChatHub,
+    syncplay: std::sync::Arc<mchub_server::syncplay::SyncPlayState>,
+) {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };
@@ -317,5 +335,6 @@ async fn shutdown_signal(shutdown_tx: watch::Sender<bool>, chat: mchub_server::c
     }
 
     chat.close_all_for_restart();
+    syncplay.close_all();
     let _ = shutdown_tx.send(true);
 }

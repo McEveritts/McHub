@@ -74,6 +74,7 @@ pub fn api_router() -> Router<Arc<AppState>> {
         .route("/channels/reorder", post(reorder_admin_channels))
         .route("/channels/{slug}", patch(update_admin_channel))
         .nest("/updates", crate::updater::api_router())
+        .nest("/s3-backups", crate::s3_ops::router())
 }
 
 pub(crate) async fn require_admin_revalidated(
@@ -287,6 +288,7 @@ async fn trigger_backup(
         let filename = info.filename.clone();
         tokio::spawn(async move {
             backup::upload_backup_to_s3_if_configured(&upload_state, &filename).await;
+            crate::s3_ops::prune_s3_backups_if_configured(&upload_state).await;
         });
     }
     Ok(Json(info))

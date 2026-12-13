@@ -412,6 +412,7 @@ pub async fn create_ban(
         }
     }
     state.chat.disconnect_user_sessions(&ban.user.id);
+    state.syncplay.disconnect_user(&ban.user.id);
     crate::player::spawn_teardown_then_logout(&state, handles, logouts);
 
     Ok(no_store_json(StatusCode::OK, ban))

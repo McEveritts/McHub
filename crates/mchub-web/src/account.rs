@@ -964,6 +964,11 @@ pub fn NotificationSettingsModal(open: RwSignal<bool>) -> impl IntoView {
                             }
                             .into_any()
                         }}
+
+                        <crate::push_devices::PushDevicesPanel
+                            open=open
+                            push_subscribed=push_subscribed
+                        />
                     </div>
 
                     <div class="mh-dialog-foot mh-account-foot">

@@ -866,6 +866,8 @@ pub struct AppState {
     pub update_action_limiter: LoginRateLimiter,
     pub update_password_limiter: AuthRateLimiter,
     pub metrics: Arc<crate::metrics::Metrics>,
+    pub epg: Arc<crate::epg::EpgState>,
+    pub syncplay: Arc<crate::syncplay::SyncPlayState>,
 }
 
 impl AppState {
@@ -1073,6 +1075,8 @@ impl AppState {
                 Duration::from_secs(900),
             ),
             metrics: Arc::new(crate::metrics::Metrics::new()),
+            epg: Arc::new(crate::epg::EpgState::new()),
+            syncplay: Arc::new(crate::syncplay::SyncPlayState::new()),
         }))
     }
 }

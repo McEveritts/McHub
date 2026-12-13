@@ -945,6 +945,7 @@ fn AuthenticatedShell() -> impl IntoView {
     let sessions_modal_open = RwSignal::new(false);
     let notif_settings_open = RwSignal::new(false);
     let your_data_open = RwSignal::new(false);
+    let command_palette_open = RwSignal::new(false);
     let devices_open = RwSignal::new(false);
     let account_open = RwSignal::new(false);
     let devices_popover_ref = NodeRef::<leptos::html::Div>::new();
@@ -974,6 +975,7 @@ fn AuthenticatedShell() -> impl IntoView {
             devices_open.set(false);
             account_open.set(false);
             signout_confirm.set(false);
+            command_palette_open.set(false);
             ctx.notif_popover_open.set(false);
         }
     });
@@ -1060,21 +1062,12 @@ fn AuthenticatedShell() -> impl IntoView {
             && !ev.is_composing()
             && key.eq_ignore_ascii_case("k")
             && !ctx.route.get_untracked().is_immersive()
-            && !is_text_input_focused()
         {
             ev.prevent_default();
             devices_open.set(false);
             account_open.set(false);
             ctx.notif_popover_open.set(false);
-            if ctx.route.get_untracked() != Route::Home {
-                ctx.navigate("/");
-                spawn_local(async move {
-                    TimeoutFuture::new(40).await;
-                    focus_by_id("home-library-search");
-                });
-            } else {
-                focus_by_id("home-library-search");
-            }
+            command_palette_open.update(|v| *v = !*v);
             return;
         }
 
@@ -1083,6 +1076,7 @@ fn AuthenticatedShell() -> impl IntoView {
             && !ev.ctrl_key()
             && !ev.alt_key()
             && !ctx.route.get_untracked().is_immersive()
+            && !command_palette_open.try_get_untracked().unwrap_or(false)
             && !is_text_input_focused()
         {
             ev.prevent_default();
@@ -1319,6 +1313,7 @@ fn AuthenticatedShell() -> impl IntoView {
 
                 <nav class="af-sidebar-nav" aria-label="Primary">
                     {nav_row(Route::Home, "/", IconName::Home, "af-nav-home")}
+                    {nav_row(Route::Epg, "/epg", IconName::Calendar, "af-nav-epg")}
                     {nav_row(Route::Seerr, "/seerr", IconName::Compass, "af-nav-seerr")}
                     {nav_row(Route::Discuss, "/discuss", IconName::MessageSquare, "af-nav-discuss")}
                     {nav_row(Route::Issues, "/issues", IconName::CircleAlert, "af-nav-issues")}
@@ -1460,6 +1455,7 @@ fn AuthenticatedShell() -> impl IntoView {
                     </div>
 
                     <div class="af-header-actions">
+                        <crate::command_palette::CommandPaletteTrigger open=command_palette_open />
                         <div class="mh-pop-wrap af-header-sync-wrap">
                             <button
                                 id="header-sync-btn"
@@ -2367,6 +2363,7 @@ fn AuthenticatedShell() -> impl IntoView {
                     </Show>
                     {move || match ctx.route.get() {
                         Route::Home => view! { <pages::home::HomePage /> }.into_any(),
+                        Route::Epg => view! { <pages::epg::EpgPage /> }.into_any(),
                         Route::Seerr => view! { <pages::seerr::SeerrPage /> }.into_any(),
                         Route::Discuss => view! { <pages::discuss::DiscussPage /> }.into_any(),
                         Route::Issues => view! { <pages::issues::IssuesPage /> }.into_any(),
@@ -2382,13 +2379,15 @@ fn AuthenticatedShell() -> impl IntoView {
                 <button
                     type="button"
                     class=move || {
-                        if ctx.route.get() == Route::Home {
+                        if matches!(ctx.route.get(), Route::Home | Route::Epg) {
                             "af-mobile-nav-btn af-mobile-nav-active"
                         } else {
                             "af-mobile-nav-btn"
                         }
                     }
-                    aria-current=move || (ctx.route.get() == Route::Home).then_some("page")
+                    aria-current=move || {
+                        matches!(ctx.route.get(), Route::Home | Route::Epg).then_some("page")
+                    }
                     on:click=move |_| ctx.navigate("/")
                 >
                     <Icon name=IconName::Home />
@@ -2497,6 +2496,7 @@ fn AuthenticatedShell() -> impl IntoView {
 
             <modals::QuickConnectModal />
             <modals::AnnouncementModal />
+            <crate::command_palette::CommandPalette open=command_palette_open />
             <crate::sessions::SessionsModal open=sessions_modal_open />
             <crate::account::NotificationSettingsModal open=notif_settings_open />
             <crate::account::YourDataModal open=your_data_open />
