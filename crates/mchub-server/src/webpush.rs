@@ -91,12 +91,9 @@ impl WebPushDeliverySummary {
 }
 
 fn record_delivery_outcome(metrics: Option<&Arc<Metrics>>, outcome: WebPushDeliveryOutcome) {
-    // Integration hook for `ops-metrics` (`crates/mchub-server/src/metrics.rs`):
-    // Replace the line below with:
-    //   if let Some(metrics) = metrics {
-    //       metrics.record_webpush_delivery(outcome.as_metric_label());
-    //   }
-    let _ = (metrics, outcome.as_metric_label());
+    if let Some(metrics) = metrics {
+        metrics.record_webpush_delivery(outcome.as_metric_label());
+    }
 }
 
 enum ClientResolveError {

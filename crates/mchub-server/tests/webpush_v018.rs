@@ -692,11 +692,14 @@ async fn test_push_endpoint_reports_outcomes_prunes_stale_and_leaks_no_secrets()
     let vapid_public_b64 =
         "BP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A8";
 
+    let metrics_token = "webpush-metrics-test-bearer-token-32-chars";
     let srv = spawn_test_server(|cfg, _| {
         cfg.web_push_enabled = true;
         cfg.web_push_allow_insecure_loopback = true;
         cfg.web_push_vapid_public_key = Some(vapid_public_b64.to_string());
         cfg.web_push_vapid_private_key = Some(vapid_private_b64.to_string());
+        cfg.metrics_enabled = true;
+        cfg.metrics_token = Some(metrics_token.to_string());
     })
     .await;
     let client = http_client();
@@ -769,6 +772,40 @@ async fn test_push_endpoint_reports_outcomes_prunes_stale_and_leaks_no_secrets()
     assert_eq!(payload["tag"].as_str(), Some("mchub-push-test"));
     assert!(!payload.to_string().contains(vapid_private_b64));
     assert!(!payload.to_string().contains(&sess.user.id));
+
+    // Verify Prometheus `/metrics` records non-zero Web Push delivery outcome counters.
+    let metrics_resp = client
+        .get(srv.url("/metrics"))
+        .header("Authorization", format!("Bearer {metrics_token}"))
+        .send()
+        .await
+        .expect("scrape metrics");
+    assert_eq!(metrics_resp.status(), StatusCode::OK);
+    let metrics_body = metrics_resp.text().await.expect("metrics body");
+    for expected_line in [
+        "mchub_webpush_deliveries_total{outcome=\"sent\"} 1",
+        "mchub_webpush_deliveries_total{outcome=\"gone\"} 1",
+        "mchub_webpush_deliveries_total{outcome=\"failed\"} 1",
+        "mchub_webpush_deliveries_total{outcome=\"skipped\"} 0",
+    ] {
+        assert!(
+            metrics_body.lines().any(|line| line == expected_line),
+            "expected `{expected_line}` in /metrics output:\n{metrics_body}"
+        );
+    }
+    for secret in [
+        vapid_private_b64,
+        UA_PUBLIC_B64,
+        UA_AUTH_B64,
+        "ok-secret-token-xyz",
+        "gone-secret-token-123",
+        "err-secret-token-999",
+    ] {
+        assert!(
+            !metrics_body.contains(secret),
+            "/metrics must not leak `{secret}`"
+        );
+    }
 }
 
 #[tokio::test]
