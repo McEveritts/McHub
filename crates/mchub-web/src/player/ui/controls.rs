@@ -197,13 +197,7 @@ pub fn TopBar(controller: PlayerController, ui: UiState, visible: Signal<bool>) 
                                 "mh-player-icon-btn mh-player-top-wide-only mh-player-fav-btn"
                             }
                         }
-                        aria-label=move || {
-                            if controller.is_favorite.get() {
-                                "Remove from favorites"
-                            } else {
-                                "Add to favorites"
-                            }
-                        }
+                        aria-label="Favorite"
                         aria-pressed=move || controller.is_favorite.get().to_string()
                         title=move || {
                             if controller.is_favorite.get() {
@@ -212,7 +206,7 @@ pub fn TopBar(controller: PlayerController, ui: UiState, visible: Signal<bool>) 
                                 "Add to favorites"
                             }
                         }
-                        disabled=move || controller.favorite_busy.get()
+                        aria-disabled=move || controller.favorite_busy.get().to_string()
                         on:click=move |ev: MouseEvent| {
                             controller.toggle_favorite();
                             after_pointer_action(&ev, ui);
@@ -238,13 +232,7 @@ pub fn TopBar(controller: PlayerController, ui: UiState, visible: Signal<bool>) 
                                 "mh-player-icon-btn mh-player-top-wide-only mh-player-played-btn"
                             }
                         }
-                        aria-label=move || {
-                            if controller.is_played.get() {
-                                "Mark as unwatched"
-                            } else {
-                                "Mark as watched"
-                            }
-                        }
+                        aria-label="Watched"
                         aria-pressed=move || controller.is_played.get().to_string()
                         title=move || {
                             if controller.is_played.get() {
@@ -253,14 +241,20 @@ pub fn TopBar(controller: PlayerController, ui: UiState, visible: Signal<bool>) 
                                 "Mark as watched"
                             }
                         }
-                        disabled=move || controller.played_busy.get()
+                        aria-disabled=move || controller.played_busy.get().to_string()
                         on:click=move |ev: MouseEvent| {
                             controller.toggle_played();
                             after_pointer_action(&ev, ui);
                             ui.bump_osd(controller);
                         }
                     >
-                        <Icon name=IconName::CheckCircle />
+                        {move || {
+                            if controller.is_played.get() {
+                                view! { <Icon name=IconName::CheckCircle /> }.into_any()
+                            } else {
+                                view! { <Icon name=IconName::Check /> }.into_any()
+                            }
+                        }}
                     </button>
                 </Show>
 
@@ -971,6 +965,20 @@ pub fn BottomBar(
                                                 type="button"
                                                 class="mh-player-sleep-pill mh-player-sleep-pill--mobile"
                                                 aria-haspopup="dialog"
+                                                aria-expanded=move || {
+                                                    matches!(
+                                                        ui.active_menu.get(),
+                                                        Some(PlayerMenu::Settings(SettingsView::SleepTimer))
+                                                    )
+                                                    .to_string()
+                                                }
+                                                aria-controls=move || {
+                                                    matches!(
+                                                        ui.active_menu.get(),
+                                                        Some(PlayerMenu::Settings(SettingsView::SleepTimer))
+                                                    )
+                                                    .then_some("mhp-active-menu")
+                                                }
                                                 aria-label=aria
                                                 title="Sleep timer"
                                                 on:click=move |ev: MouseEvent| {
@@ -1305,6 +1313,20 @@ pub fn BottomBar(
                                     type="button"
                                     class=cls
                                     aria-haspopup="dialog"
+                                    aria-expanded=move || {
+                                        matches!(
+                                            ui.active_menu.get(),
+                                            Some(PlayerMenu::Settings(SettingsView::SleepTimer))
+                                        )
+                                        .to_string()
+                                    }
+                                    aria-controls=move || {
+                                        matches!(
+                                            ui.active_menu.get(),
+                                            Some(PlayerMenu::Settings(SettingsView::SleepTimer))
+                                        )
+                                        .then_some("mhp-active-menu")
+                                    }
                                     aria-label=aria
                                     title="Sleep timer"
                                     on:click=move |ev: MouseEvent| {

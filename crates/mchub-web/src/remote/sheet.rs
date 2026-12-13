@@ -16,6 +16,7 @@ use crate::api::{api_post, get_json_cancellable, RequestCanceler};
 use crate::components::{Callout, Dot, EmptyState};
 use crate::dialog::trap_tab_in_element;
 use crate::icons::{Icon, IconName};
+use crate::pages::library::friendly_household_error;
 
 use super::{
     compute_progress_pct, compute_seek_target_ticks, dec_open_dialogs, format_ticks_clock,
@@ -37,6 +38,31 @@ fn active_fullscreen_element() -> Option<web_sys::Element> {
     web_sys::window()
         .and_then(|w| w.document())
         .and_then(|d| d.fullscreen_element())
+}
+
+fn clean_tv_app_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() > 9 && trimmed[..9].eq_ignore_ascii_case("jellyfin ") {
+        let rest = trimmed[9..].trim();
+        if !rest.is_empty() {
+            return rest.to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+fn focus_fallback_after_close() {
+    let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
+        return;
+    };
+    for selector in ["#mhp-btn-settings", ".mh-player", "main"] {
+        if let Ok(Some(el)) = doc.query_selector(selector) {
+            if let Some(html) = el.dyn_ref::<web_sys::HtmlElement>() {
+                let _ = html.focus();
+                return;
+            }
+        }
+    }
 }
 
 fn focus_first_in_dialog(container: &web_sys::Element) {
@@ -134,7 +160,7 @@ pub(super) fn RemoteSheet(
                 }
                 Err(err) => {
                     if !silent || !loaded_once.try_get_untracked().unwrap_or(false) {
-                        let _ = load_error.try_set(Some(err.message));
+                        let _ = load_error.try_set(Some(friendly_household_error(&err)));
                     }
                 }
             }
@@ -177,7 +203,11 @@ pub(super) fn RemoteSheet(
             if let Some(Some(el)) = trigger_el.try_update_value(|slot| slot.take()) {
                 if el.is_connected() {
                     let _ = el.focus();
+                } else {
+                    focus_fallback_after_close();
                 }
+            } else {
+                focus_fallback_after_close();
             }
         }
         is_open
@@ -205,12 +235,29 @@ pub(super) fn RemoteSheet(
         }
     });
 
-    // Global Escape handler while open so Escape closes Play on TV without leaking to player/shell.
+    // Global Escape & fallback Tab trap while open so Escape closes Play on TV without leaking
+    // and Tab pulls focus back inside if a button became disabled while focused.
     let keydown_handle = window_event_listener(leptos::ev::keydown, move |ev| {
-        if ev.key() == "Escape" && open.try_get_untracked().unwrap_or(false) {
+        if !open.try_get_untracked().unwrap_or(false) {
+            return;
+        }
+        if ev.key() == "Escape" {
             ev.prevent_default();
             ev.stop_propagation();
             close_sheet();
+            return;
+        }
+        if ev.key() == "Tab" {
+            if let Some(el) = dialog_ref.try_get_untracked().flatten() {
+                let dlg_node: &web_sys::Node = el.as_ref();
+                let inside = web_sys::window()
+                    .and_then(|w| w.document())
+                    .and_then(|d| d.active_element())
+                    .is_some_and(|act| dlg_node.contains(Some(act.as_ref())));
+                if !inside {
+                    trap_tab_in_element(&ev, el.as_ref());
+                }
+            }
         }
     });
 
@@ -252,7 +299,6 @@ pub(super) fn RemoteSheet(
             start_position_ticks: ticks,
         };
         let url = player_paths::remote_play(&sid);
-        let app_ctx = use_context::<crate::AppContext>();
 
         spawn_local(async move {
             match api_post::<RemotePlayRequest, RemoteActionResponse>(&url, &req).await {
@@ -267,10 +313,7 @@ pub(super) fn RemoteSheet(
                     let _ = selected_sid.try_set(Some(sid));
                     let _ = awaiting_tv_start.try_set(!has_np);
                     let msg = format!("Playing on {device_name}");
-                    let _ = sent_notice.try_set(Some(msg.clone()));
-                    if let Some(ctx) = app_ctx {
-                        ctx.show_toast("ok", msg);
-                    }
+                    let _ = sent_notice.try_set(Some(msg));
                     if let Some(after) = on_after_handoff {
                         after.run(());
                     }
@@ -279,7 +322,7 @@ pub(super) fn RemoteSheet(
                     }
                 }
                 Err(err) => {
-                    let _ = action_error.try_set(Some(err.message));
+                    let _ = action_error.try_set(Some(friendly_household_error(&err)));
                 }
             }
             let _ = sending_play_sid.try_set(None);
@@ -307,10 +350,13 @@ pub(super) fn RemoteSheet(
                     if is_stop {
                         let _ = awaiting_tv_start.try_set(false);
                         let _ = sent_notice.try_set(Some("Playback stopped on TV".to_string()));
+                        if let Some(el) = dialog_ref.try_get_untracked().flatten() {
+                            focus_first_in_dialog(el.as_ref());
+                        }
                     }
                 }
                 Err(err) => {
-                    let _ = action_error.try_set(Some(err.message));
+                    let _ = action_error.try_set(Some(friendly_household_error(&err)));
                 }
             }
             let _ = cmd_busy.try_set(false);
@@ -341,7 +387,7 @@ pub(super) fn RemoteSheet(
                 .map(|t| t.trim().to_string())
                 .filter(|t| !t.is_empty())
                 .map_or_else(
-                    || "Choose an open Jellyfin TV app to control.".to_string(),
+                    || "Choose a TV to control.".to_string(),
                     |t| format!("Choose a TV to play {t}."),
                 )
         };
@@ -405,8 +451,12 @@ pub(super) fn RemoteSheet(
                                 data-variant="ghost"
                                 aria-label="Refresh TV list"
                                 title="Refresh"
-                                disabled=move || loading.get()
-                                on:click=move |_| fetch_sessions(false)
+                                aria-disabled=move || loading.get().to_string()
+                                on:click=move |_| {
+                                    if !loading.try_get_untracked().unwrap_or(false) {
+                                        fetch_sessions(false);
+                                    }
+                                }
                             >
                                 <Icon name=IconName::RefreshCw class="af-icon--sm" />
                             </button>
@@ -479,12 +529,12 @@ pub(super) fn RemoteSheet(
                         <Show when=is_empty_list>
                             <EmptyState
                                 icon=IconName::Tv
-                                title="No TV apps open"
-                                hint="No TV apps are open right now. Open Jellyfin on your TV or streaming box, then tap Refresh."
+                                title="No TVs found"
+                                hint="Open the Jellyfin app on your TV, then tap Refresh."
                             >
                                 <button
                                     type="button"
-                                    class="af-v2-btn af-v2-btn--primary mh-remote-touch-btn"
+                                    class="af-v2-btn-primary mh-remote-touch-btn"
                                     on:click=move |_| fetch_sessions(false)
                                 >
                                     <Icon name=IconName::RefreshCw class="af-icon--sm" />
@@ -523,6 +573,15 @@ pub(super) fn RemoteSheet(
                                                 live_target()
                                                     .is_some_and(|t| t.now_playing.is_some())
                                             };
+                                            let is_playing_this_item = move || {
+                                                let cur = item_id.get();
+                                                let cur = cur.trim();
+                                                !cur.is_empty()
+                                                    && live_target()
+                                                        .and_then(|t| t.now_playing)
+                                                        .and_then(|np| np.item_id)
+                                                        .is_some_and(|np_id| np_id == cur)
+                                            };
 
                                             view! {
                                                 <li
@@ -543,7 +602,11 @@ pub(super) fn RemoteSheet(
                                                                 {move || live_target().map(|t| t.device_name).unwrap_or_default()}
                                                             </div>
                                                             <div class="mh-remote-client-name">
-                                                                {move || live_target().map(|t| t.client_name).unwrap_or_default()}
+                                                                {move || {
+                                                                    live_target()
+                                                                        .map(|t| clean_tv_app_name(&t.client_name))
+                                                                        .unwrap_or_default()
+                                                                }}
                                                             </div>
                                                             {move || {
                                                                 let np = live_target().and_then(|t| t.now_playing)?;
@@ -570,39 +633,63 @@ pub(super) fn RemoteSheet(
 
                                                     <div class="mh-remote-target-actions">
                                                         <Show when=has_item>
-                                                            <button
-                                                                type="button"
-                                                                class="af-v2-btn af-v2-btn--primary mh-remote-touch-btn"
-                                                                aria-label=move || {
-                                                                    let name = live_target()
-                                                                        .map(|t| t.device_name)
-                                                                        .unwrap_or_else(|| "TV".to_string());
-                                                                    format!("Play on {name}")
+                                                            {move || if is_playing_this_item() {
+                                                                view! {
+                                                                    <span
+                                                                        class="af-v2-chip af-v2-chip--sm"
+                                                                        data-tone="ok"
+                                                                    >
+                                                                        <Icon name=IconName::Check class="af-icon--sm" />
+                                                                        <span>"Playing here"</span>
+                                                                    </span>
                                                                 }
-                                                                disabled=move || sending_play_sid.with(Option::is_some)
-                                                                on:click=move |_| {
-                                                                    let id = sid.get_value();
-                                                                    let name = sessions
-                                                                        .with_untracked(|list| {
-                                                                            list.iter()
-                                                                                .find(|s| s.session_id == id)
-                                                                                .map(|s| s.device_name.clone())
-                                                                        })
-                                                                        .unwrap_or_else(|| "TV".to_string());
-                                                                    send_play(id, name);
-                                                                }
-                                                            >
-                                                                <Icon name=IconName::Play class="af-icon--sm" />
-                                                                <span>
-                                                                    {move || {
-                                                                        if is_sending() {
-                                                                            "Sending…"
-                                                                        } else {
-                                                                            "Play on this TV"
+                                                                .into_any()
+                                                            } else {
+                                                                view! {
+                                                                    <button
+                                                                        type="button"
+                                                                        class="af-v2-btn-primary mh-remote-touch-btn"
+                                                                        aria-label=move || {
+                                                                            let name = live_target()
+                                                                                .map(|t| t.device_name)
+                                                                                .unwrap_or_else(|| "TV".to_string());
+                                                                            format!("Play on this TV ({name})")
                                                                         }
-                                                                    }}
-                                                                </span>
-                                                            </button>
+                                                                        aria-disabled=move || {
+                                                                            sending_play_sid.with(Option::is_some).to_string()
+                                                                        }
+                                                                        on:click=move |_| {
+                                                                            if sending_play_sid
+                                                                                .try_with_untracked(Option::is_some)
+                                                                                .unwrap_or(false)
+                                                                            {
+                                                                                return;
+                                                                            }
+                                                                            let id = sid.get_value();
+                                                                            let name = sessions
+                                                                                .with_untracked(|list| {
+                                                                                    list.iter()
+                                                                                        .find(|s| s.session_id == id)
+                                                                                        .map(|s| s.device_name.clone())
+                                                                                })
+                                                                                .unwrap_or_else(|| "TV".to_string());
+                                                                            send_play(id, name);
+                                                                        }
+                                                                    >
+                                                                        <Icon name=IconName::Play class="af-icon--sm" />
+                                                                        <span>
+                                                                            {move || {
+                                                                                if is_sending() {
+                                                                                    "Sending…"
+                                                                                } else {
+                                                                                    "Play on this TV"
+                                                                                }
+                                                                            }}
+                                                                        </span>
+                                                                    </button>
+                                                                }
+                                                                .into_any()
+                                                            }}
                                                         </Show>
                                                         <Show when=move || has_now_playing() || is_selected()>
                                                             <button
@@ -612,9 +699,12 @@ pub(super) fn RemoteSheet(
                                                                     let name = live_target()
                                                                         .map(|t| t.device_name)
                                                                         .unwrap_or_else(|| "TV".to_string());
-                                                                    format!("Remote controls for {name}")
+                                                                    if is_selected() {
+                                                                        format!("Hide remote for {name}")
+                                                                    } else {
+                                                                        format!("Show remote for {name}")
+                                                                    }
                                                                 }
-                                                                aria-pressed=move || is_selected().to_string()
                                                                 on:click=move |_| {
                                                                     let id = sid.get_value();
                                                                     let already = selected_sid.with_untracked(|cur| {
@@ -627,7 +717,7 @@ pub(super) fn RemoteSheet(
                                                                     }
                                                                 }
                                                             >
-                                                                <span>{move || if is_selected() { "Controlling" } else { "Remote" }}</span>
+                                                                <span>{move || if is_selected() { "Hide remote" } else { "Show remote" }}</span>
                                                             </button>
                                                         </Show>
                                                     </div>
@@ -652,14 +742,14 @@ pub(super) fn RemoteSheet(
                                                     Some(n) if n.is_paused => "warn",
                                                     Some(_) => "ok",
                                                     None if awaiting_tv_start.get() => "accent",
-                                                    None => "neutral",
+                                                    None => "idle",
                                                 }
                                             >
                                                 {move || match active_target().and_then(|t| t.now_playing) {
                                                     Some(n) if n.is_paused => "Paused",
                                                     Some(_) => "Playing",
                                                     None if awaiting_tv_start.get() => "Starting…",
-                                                    None => "Idle",
+                                                    None => "Nothing playing",
                                                 }}
                                             </span>
                                         </div>
@@ -715,15 +805,17 @@ pub(super) fn RemoteSheet(
                                             <button
                                                 type="button"
                                                 class="af-v2-btn mh-remote-ctrl-btn"
-                                                aria-label="Seek back 15 seconds"
                                                 title="Back 15 seconds"
                                                 disabled=move || {
-                                                    cmd_busy.get()
-                                                        || !active_target()
-                                                            .and_then(|t| t.now_playing)
-                                                            .is_some_and(|n| n.can_seek)
+                                                    !active_target()
+                                                        .and_then(|t| t.now_playing)
+                                                        .is_some_and(|n| n.can_seek)
                                                 }
+                                                aria-disabled=move || cmd_busy.get().to_string()
                                                 on:click=move |_| {
+                                                    if cmd_busy.try_get_untracked().unwrap_or(false) {
+                                                        return;
+                                                    }
                                                     let Some(target) = active_target_untracked() else {
                                                         return;
                                                     };
@@ -745,11 +837,12 @@ pub(super) fn RemoteSheet(
                                             >
                                                 <Icon name=IconName::RotateCcw class="af-icon--sm" />
                                                 <span>"−15s"</span>
+                                                <span class="af-sr-only">" (seek back 15 seconds on TV)"</span>
                                             </button>
 
                                             <button
                                                 type="button"
-                                                class="af-v2-btn af-v2-btn--primary mh-remote-ctrl-btn mh-remote-ctrl-btn--primary"
+                                                class="af-v2-btn-primary mh-remote-ctrl-btn"
                                                 aria-label=move || {
                                                     if active_target()
                                                         .and_then(|t| t.now_playing)
@@ -765,16 +858,19 @@ pub(super) fn RemoteSheet(
                                                         .and_then(|t| t.now_playing)
                                                         .is_some_and(|n| n.is_paused)
                                                     {
-                                                        "Play"
+                                                        "Resume"
                                                     } else {
                                                         "Pause"
                                                     }
                                                 }
                                                 disabled=move || {
-                                                    cmd_busy.get()
-                                                        || active_target().and_then(|t| t.now_playing).is_none()
+                                                    active_target().and_then(|t| t.now_playing).is_none()
                                                 }
+                                                aria-disabled=move || cmd_busy.get().to_string()
                                                 on:click=move |_| {
+                                                    if cmd_busy.try_get_untracked().unwrap_or(false) {
+                                                        return;
+                                                    }
                                                     let Some(target) = active_target_untracked() else {
                                                         return;
                                                     };
@@ -796,7 +892,7 @@ pub(super) fn RemoteSheet(
                                                     {
                                                         view! {
                                                             <Icon name=IconName::Play class="af-icon--sm" />
-                                                            <span>"Play"</span>
+                                                            <span>"Resume"</span>
                                                         }
                                                         .into_any()
                                                     } else {
@@ -812,15 +908,17 @@ pub(super) fn RemoteSheet(
                                             <button
                                                 type="button"
                                                 class="af-v2-btn mh-remote-ctrl-btn"
-                                                aria-label="Seek forward 15 seconds"
                                                 title="Forward 15 seconds"
                                                 disabled=move || {
-                                                    cmd_busy.get()
-                                                        || !active_target()
-                                                            .and_then(|t| t.now_playing)
-                                                            .is_some_and(|n| n.can_seek)
+                                                    !active_target()
+                                                        .and_then(|t| t.now_playing)
+                                                        .is_some_and(|n| n.can_seek)
                                                 }
+                                                aria-disabled=move || cmd_busy.get().to_string()
                                                 on:click=move |_| {
+                                                    if cmd_busy.try_get_untracked().unwrap_or(false) {
+                                                        return;
+                                                    }
                                                     let Some(target) = active_target_untracked() else {
                                                         return;
                                                     };
@@ -842,6 +940,7 @@ pub(super) fn RemoteSheet(
                                             >
                                                 <Icon name=IconName::RotateCw class="af-icon--sm" />
                                                 <span>"+15s"</span>
+                                                <span class="af-sr-only">" (seek forward 15 seconds on TV)"</span>
                                             </button>
 
                                             <button
@@ -850,10 +949,13 @@ pub(super) fn RemoteSheet(
                                                 aria-label="Stop playback on TV"
                                                 title="Stop"
                                                 disabled=move || {
-                                                    cmd_busy.get()
-                                                        || active_target().and_then(|t| t.now_playing).is_none()
+                                                    active_target().and_then(|t| t.now_playing).is_none()
                                                 }
+                                                aria-disabled=move || cmd_busy.get().to_string()
                                                 on:click=move |_| {
+                                                    if cmd_busy.try_get_untracked().unwrap_or(false) {
+                                                        return;
+                                                    }
                                                     let Some(target) = active_target_untracked() else {
                                                         return;
                                                     };

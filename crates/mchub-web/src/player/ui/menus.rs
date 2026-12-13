@@ -58,8 +58,8 @@ fn menu_aria_label(menu: PlayerMenu) -> &'static str {
     match menu {
         PlayerMenu::Subtitles(SubtitlesView::Root) => "Subtitles",
         PlayerMenu::Subtitles(SubtitlesView::Style) => "Subtitle appearance",
-        PlayerMenu::Subtitles(SubtitlesView::Offset) => "Subtitle timing offset",
-        PlayerMenu::Subtitles(SubtitlesView::Secondary) => "Secondary subtitle",
+        PlayerMenu::Subtitles(SubtitlesView::Offset) => "Subtitle timing",
+        PlayerMenu::Subtitles(SubtitlesView::Secondary) => "Second subtitle language",
         PlayerMenu::Subtitles(SubtitlesView::Search) => "Find subtitles online",
         PlayerMenu::Audio => "Audio track",
         PlayerMenu::Settings(SettingsView::Root) => "Playback settings",
@@ -273,7 +273,7 @@ fn SubtitlesMenu(controller: PlayerController, ui: UiState) -> impl IntoView {
 
             <Show when=move || tracks().is_empty()>
                 <p class="mh-player-menu-hint mh-player-menu-hint--padded">
-                    "No subtitle tracks are attached to this video yet."
+                    "This video has no subtitles yet."
                 </p>
             </Show>
 
@@ -298,12 +298,12 @@ fn SubtitlesMenu(controller: PlayerController, ui: UiState) -> impl IntoView {
                     }
                 >
                     <span class="mh-player-menu-copy">
-                        <span class="mh-player-menu-label">"Subtitle offset"</span>
+                        <span class="mh-player-menu-label">"Subtitle timing"</span>
                         {move || {
                             burn_in_only().then(|| {
                                 view! {
                                     <span class="mh-player-menu-sub">
-                                        "Not available for burned-in tracks"
+                                        "Not available for subtitles built into the picture"
                                     </span>
                                 }
                             })
@@ -330,7 +330,7 @@ fn SubtitlesMenu(controller: PlayerController, ui: UiState) -> impl IntoView {
                             .set(Some(PlayerMenu::Subtitles(SubtitlesView::Secondary)));
                     }
                 >
-                    <span class="mh-player-menu-label">"Secondary subtitle"</span>
+                    <span class="mh-player-menu-label">"Second subtitle language"</span>
                     <span class="mh-player-menu-val">
                         <span class="mh-player-menu-val-text">
                             {move || secondary_subtitle_summary(controller)}
@@ -1342,7 +1342,7 @@ fn SubtitleOffsetSubmenu(
     };
     let status_hint = move || {
         if burn_in_only() {
-            return "Unavailable for burned-in tracks";
+            return "Unavailable for subtitles built into the picture";
         }
         let v = offset();
         if v.abs() < 0.05 {
@@ -1355,14 +1355,14 @@ fn SubtitleOffsetSubmenu(
     };
 
     view! {
-        <SubmenuHeader title="Subtitle offset" back_label="Back to subtitles" on_back=back controller=controller ui=ui />
+        <SubmenuHeader title="Subtitle timing" back_label="Back to subtitles" on_back=back controller=controller ui=ui />
         <div class="mh-player-menu-body af-v2-scroll">
             <p class="mh-player-menu-hint">
                 {move || {
                     if burn_in_only() {
-                        "Burned-in subtitles are encoded into the video and can't be shifted."
+                        "These subtitles are part of the picture, so their timing can't be changed."
                     } else {
-                        "Nudge text, styled, and bitmap subtitles earlier or later. Burned-in tracks can't be shifted."
+                        "Move subtitles earlier or later if they don't match the voices."
                     }
                 }}
             </p>
@@ -1488,9 +1488,9 @@ fn SecondarySubtitleSubmenu(
     let selected = move || controller.secondary_subtitle.get();
 
     view! {
-        <SubmenuHeader title="Secondary subtitle" back_label="Back to subtitles" on_back=back controller=controller ui=ui />
+        <SubmenuHeader title="Second subtitle language" back_label="Back to subtitles" on_back=back controller=controller ui=ui />
         <p class="mh-player-menu-hint mh-player-menu-hint--padded">
-            "Shown above the primary track. Text subtitles only."
+            "Shows a second language above the first."
         </p>
         <div class="mh-player-menu-list af-v2-scroll" role="menu" aria-label="Secondary subtitle tracks">
             <button
@@ -1542,10 +1542,23 @@ fn SecondarySubtitleSubmenu(
         </div>
         <Show when=move || tracks().is_empty()>
             <p class="mh-player-menu-hint mh-player-menu-hint--padded">
-                "No other text subtitle tracks are available for this video."
+                "No other subtitle languages are available for this video."
             </p>
         </Show>
     }
+}
+
+fn format_count_with_commas(n: u64) -> String {
+    let digits = n.to_string();
+    let len = digits.len();
+    let mut out = String::with_capacity(len + len / 3);
+    for (idx, ch) in digits.chars().enumerate() {
+        if idx > 0 && (len - idx).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 #[component]
@@ -1584,6 +1597,9 @@ fn SubtitleSearchSubmenu(
     };
 
     let run_search = move || {
+        if searching.try_get_untracked().unwrap_or(false) {
+            return;
+        }
         let Some(item_id) = current_item_id() else {
             return;
         };
@@ -1624,7 +1640,8 @@ fn SubtitleSearchSubmenu(
                     });
                 }
                 Err(err) => {
-                    let _ = search_error.try_set(Some(err.message));
+                    let _ = search_error
+                        .try_set(Some(crate::pages::library::friendly_household_error(&err)));
                 }
             }
             let _ = searching.try_set(false);
@@ -1665,7 +1682,8 @@ fn SubtitleSearchSubmenu(
                     controller.refresh_subtitles();
                 }
                 Err(err) => {
-                    let _ = download_error.try_set(Some(err.message));
+                    let _ = download_error
+                        .try_set(Some(crate::pages::library::friendly_household_error(&err)));
                 }
             }
             let _ = downloading_id.try_set(None);
@@ -1698,8 +1716,8 @@ fn SubtitleSearchSubmenu(
                 </select>
                 <button
                     type="button"
-                    class="af-v2-btn af-v2-btn--primary mh-player-subsearch-go"
-                    disabled=move || searching.get()
+                    class="af-v2-btn-primary mh-player-subsearch-go"
+                    aria-disabled=move || searching.get().to_string()
                     on:click=move |_| run_search()
                 >
                     <Icon name=IconName::Search class="af-icon--sm" />
@@ -1746,7 +1764,7 @@ fn SubtitleSearchSubmenu(
             <Show when=move || searching.get()>
                 <div class="mh-player-subsearch-status" role="status" aria-live="polite">
                     <span class="mh-spinner mh-player-spinner--sm" aria-hidden="true"></span>
-                    <span>"Searching subtitle providers…"</span>
+                    <span>"Searching online…"</span>
                 </div>
             </Show>
 
@@ -1783,21 +1801,15 @@ fn SubtitleSearchSubmenu(
                             {
                                 meta_parts.push(prov.to_string());
                             }
-                            if let Some(fmt) = cand
-                                .format
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                            {
-                                meta_parts.push(fmt.to_ascii_uppercase());
-                            }
                             if let Some(dl_count) = cand.download_count.filter(|c| *c > 0) {
-                                meta_parts.push(format!("{dl_count} downloads"));
+                                let formatted = format_count_with_commas(dl_count);
+                                let noun = if dl_count == 1 { "download" } else { "downloads" };
+                                meta_parts.push(format!("{formatted} {noun}"));
                             }
                             let meta_line = (!meta_parts.is_empty()).then(|| meta_parts.join(" · "));
                             let has_tags =
                                 cand.is_hash_match || cand.is_forced || cand.is_hearing_impaired;
-                            let aria_dl = format!("Download {}", cand.name);
+                            let aria_dl = format!("Add {}", cand.name);
 
                             view! {
                                 <li class="mh-player-subsearch-row">
@@ -1809,13 +1821,13 @@ fn SubtitleSearchSubmenu(
                                         {has_tags.then(|| view! {
                                             <span class="mh-player-menu-tags">
                                                 {cand.is_hash_match.then(|| view! {
-                                                    <span class="mh-player-tag" data-tone="ok">"Hash match"</span>
+                                                    <span class="mh-player-tag" data-tone="ok">"Best match"</span>
                                                 })}
                                                 {cand.is_forced.then(|| view! {
-                                                    <span class="mh-player-tag">"Forced"</span>
+                                                    <span class="mh-player-tag">"Foreign parts only"</span>
                                                 })}
                                                 {cand.is_hearing_impaired.then(|| view! {
-                                                    <span class="mh-player-tag">"SDH"</span>
+                                                    <span class="mh-player-tag">"With sound descriptions"</span>
                                                 })}
                                             </span>
                                         })}
@@ -1830,10 +1842,18 @@ fn SubtitleSearchSubmenu(
                                             }
                                         }
                                         aria-label=aria_dl
-                                        disabled=move || {
-                                            downloading_id.with(Option::is_some) || is_downloaded()
+                                        aria-disabled=move || {
+                                            (downloading_id.with(Option::is_some) || is_downloaded())
+                                                .to_string()
                                         }
                                         on:click=move |_| {
+                                            if downloading_id
+                                                .try_with_untracked(Option::is_some)
+                                                .unwrap_or(false)
+                                                || is_downloaded()
+                                            {
+                                                return;
+                                            }
                                             download_candidate(
                                                 id.get_value(),
                                                 name_for_dl.get_value(),
@@ -1852,7 +1872,7 @@ fn SubtitleSearchSubmenu(
                                             } else {
                                                 view! {
                                                     <Icon name=IconName::Download class="af-icon--sm" />
-                                                    <span>"Download"</span>
+                                                    <span>"Add"</span>
                                                 }
                                                 .into_any()
                                             }
@@ -1867,7 +1887,7 @@ fn SubtitleSearchSubmenu(
 
             <Show when=move || !searching.get() && !searched.get() && search_error.with(Option::is_none)>
                 <p class="mh-player-menu-hint">
-                    "Pick a language and select Search to look for downloadable subtitles."
+                    "Pick a language, then tap Search."
                 </p>
             </Show>
         </div>
@@ -1903,7 +1923,7 @@ fn SleepTimerSubmenu(
                 SleepTimerMode::Minutes(_) => controller
                     .sleep_timer_remaining_secs
                     .get()
-                    .map(|rem| format!("Playback will pause in {}", format_sleep_countdown(rem))),
+                    .map(|rem| format!("Pauses in {}", format_sleep_countdown(rem))),
                 SleepTimerMode::EndOfEpisode => {
                     Some("Playback will pause when this episode finishes.".to_string())
                 }

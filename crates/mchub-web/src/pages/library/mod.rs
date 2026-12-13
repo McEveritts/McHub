@@ -11,11 +11,23 @@ use leptos::prelude::*;
 use mchub_models::{
     is_safe_media_id, LibraryFilter, LibraryItem, LibraryKind, LibraryOrder, LibrarySort,
 };
-use wasm_bindgen::JsValue;
 
-use crate::api::{encode_uri_component, format_runtime};
+use crate::api::{encode_uri_component, format_runtime, ApiErr};
 use crate::components::Callout;
 use crate::{read_storage, save_storage};
+
+/// Map raw HTTP/server errors into plain-language household messages (no HTTP codes or server jargon).
+pub(crate) fn friendly_household_error(err: &ApiErr) -> String {
+    match err.status {
+        0 => "Can't connect right now. Check your internet and try again.".to_string(),
+        401 => "Your session expired. Refresh the page and sign in again.".to_string(),
+        403 => "Your account can't do this. Ask whoever runs McHub.".to_string(),
+        404 => "We couldn't find that. It may have been removed.".to_string(),
+        429 => "Too many tries. Wait a moment, then try again.".to_string(),
+        502..=504 => "The library isn't responding. Try again in a minute.".to_string(),
+        _ => "Something went wrong. Try again.".to_string(),
+    }
+}
 
 pub const LIBRARY_TAB_STORAGE_KEY: &str = "mchub_library_tab";
 pub const LIBRARY_DENSITY_STORAGE_KEY: &str = "mchub_library_density";
@@ -437,18 +449,45 @@ pub(crate) fn remaining_runtime_minutes(
     Some(total_mins)
 }
 
-/// Compute local `"Ends at hh:mm"` text from `js_sys::Date::now()` + `minutes`.
+#[cfg(target_arch = "wasm32")]
+fn format_locale_clock(epoch_ms: f64) -> String {
+    use wasm_bindgen::{JsCast, JsValue};
+
+    let date = js_sys::Date::new(&JsValue::from_f64(epoch_ms));
+    let opts = js_sys::Object::new();
+    let _ = js_sys::Reflect::set(&opts, &"hour".into(), &"numeric".into());
+    let _ = js_sys::Reflect::set(&opts, &"minute".into(), &"2-digit".into());
+    if let Ok(fn_val) = js_sys::Reflect::get(&date, &"toLocaleTimeString".into()) {
+        if let Ok(func) = fn_val.dyn_into::<js_sys::Function>() {
+            let args = js_sys::Array::of2(&JsValue::UNDEFINED, &opts.into());
+            if let Ok(res) = func.apply(&date, &args) {
+                if let Some(text) = res.as_string() {
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        return trimmed.to_string();
+                    }
+                }
+            }
+        }
+    }
+    format!("{:02}:{:02}", date.get_hours(), date.get_minutes())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn format_locale_clock(epoch_ms: f64) -> String {
+    let total_mins = ((epoch_ms / 60_000.0).floor() as i64).rem_euclid(24 * 60);
+    let hours = total_mins / 60;
+    let mins = total_mins % 60;
+    format!("{hours:02}:{mins:02}")
+}
+
+/// Compute local `"Ends at 9:45 PM"` / `"Ends at 21:45"` text from current time + `minutes`.
 pub(crate) fn format_ends_at(minutes: u32) -> Option<String> {
     if minutes == 0 {
         return None;
     }
     let end_ms = js_sys::Date::now() + f64::from(minutes) * 60_000.0;
-    let d = js_sys::Date::new(&JsValue::from_f64(end_ms));
-    Some(format!(
-        "Ends at {:02}:{:02}",
-        d.get_hours(),
-        d.get_minutes()
-    ))
+    Some(format!("Ends at {}", format_locale_clock(end_ms)))
 }
 
 const MONTHS: [&str; 12] = [
@@ -483,14 +522,18 @@ pub(crate) fn library_item_meta(item: &LibraryItem) -> String {
         return "Collection".to_string();
     }
 
+    let is_series = item.kind == mchub_models::MediaKind::Series
+        || item.item_type.eq_ignore_ascii_case("series");
     let mut parts: Vec<String> = Vec::new();
     if let Some(year) = item.year {
         parts.push(year.to_string());
     }
-    if let Some(mins) = item.runtime_minutes.filter(|&m| m > 0) {
-        let rt = format_runtime(mins);
-        if !rt.is_empty() {
-            parts.push(rt);
+    if !is_series {
+        if let Some(mins) = item.runtime_minutes.filter(|&m| m > 0) {
+            let rt = format_runtime(mins);
+            if !rt.is_empty() {
+                parts.push(rt);
+            }
         }
     }
     if let Some(rating) = item

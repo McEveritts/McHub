@@ -38,9 +38,8 @@ pub fn LibraryPosterCard(item: LibraryItem, #[prop(optional)] compact: bool) -> 
 
     let title = item.title.clone();
     let title_attr = title.clone();
-    let alt = title.clone();
-    let aria_label = format!("Open {title}");
     let meta = library_item_meta(&item);
+    let is_collection = item.is_collection || item.item_type.eq_ignore_ascii_case("boxset");
 
     let src = item
         .image_url
@@ -53,12 +52,16 @@ pub fn LibraryPosterCard(item: LibraryItem, #[prop(optional)] compact: bool) -> 
     let is_favorite = item.is_favorite;
     let is_played = item.played;
     let unplayed_count = item.unplayed_count.filter(|&n| n > 0);
-    let child_count = if item.is_collection || item.item_type.eq_ignore_ascii_case("boxset") {
+    let child_count = if is_collection {
         item.child_count.filter(|&n| n > 0)
     } else {
         None
     };
-    let rating = item.community_rating.filter(|&r| r.is_finite() && r > 0.0);
+    let rating = if is_collection {
+        None
+    } else {
+        item.community_rating.filter(|&r| r.is_finite() && r > 0.0)
+    };
     let progress = partial_progress_pct(
         item.played,
         item.played_percentage,
@@ -79,7 +82,6 @@ pub fn LibraryPosterCard(item: LibraryItem, #[prop(optional)] compact: bool) -> 
             <a
                 class="mh-lib-card-link"
                 href=href
-                aria-label=aria_label
                 on:click=move |ev| {
                     if is_plain_primary_click(&ev) {
                         ev.prevent_default();
@@ -96,14 +98,14 @@ pub fn LibraryPosterCard(item: LibraryItem, #[prop(optional)] compact: bool) -> 
                             <img
                                 class="mh-poster-img"
                                 src=url.clone()
-                                alt=alt.clone()
+                                alt=""
                                 loading="lazy"
                                 on:error=move |_| img_failed.set(true)
                             />
                         }
                         .into_any(),
                         _ => view! {
-                            <div class="mh-poster-fallback">
+                            <div class="mh-poster-fallback" aria-hidden="true">
                                 <Icon name=fallback_icon class="af-icon--lg" />
                                 <span>{fallback_label}</span>
                             </div>
@@ -117,6 +119,7 @@ pub fn LibraryPosterCard(item: LibraryItem, #[prop(optional)] compact: bool) -> 
                                 {is_favorite.then(|| view! {
                                     <span
                                         class="mh-lib-badge mh-lib-badge--fav"
+                                        role="img"
                                         title="Favorite"
                                         aria-label="Favorite"
                                     >
@@ -126,6 +129,7 @@ pub fn LibraryPosterCard(item: LibraryItem, #[prop(optional)] compact: bool) -> 
                                 {is_played.then(|| view! {
                                     <span
                                         class="mh-lib-badge mh-lib-badge--watched"
+                                        role="img"
                                         title="Watched"
                                         aria-label="Watched"
                                     >
@@ -145,6 +149,7 @@ pub fn LibraryPosterCard(item: LibraryItem, #[prop(optional)] compact: bool) -> 
                         view! {
                             <span
                                 class="mh-lib-badge mh-lib-badge--count mh-lib-poster-badge-tr"
+                                role="img"
                                 title=badge_title.clone()
                                 aria-label=badge_title
                             >
@@ -161,6 +166,7 @@ pub fn LibraryPosterCard(item: LibraryItem, #[prop(optional)] compact: bool) -> 
                         view! {
                             <span
                                 class="mh-lib-badge mh-lib-poster-badge-tr"
+                                role="img"
                                 title=badge_title.clone()
                                 aria-label=badge_title
                             >
@@ -176,6 +182,7 @@ pub fn LibraryPosterCard(item: LibraryItem, #[prop(optional)] compact: bool) -> 
                         view! {
                             <span class="mh-lib-rating-tag" title=format!("Rated {r:.1} out of 10")>
                                 <Icon name=IconName::Star class="af-icon--sm" />
+                                <span class="af-sr-only">"Rated "</span>
                                 <span>{format!("{r:.1}")}</span>
                             </span>
                         }

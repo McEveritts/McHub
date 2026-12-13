@@ -492,7 +492,7 @@ pub fn EndCardOverlay(controller: PlayerController) -> impl IntoView {
                                     }
                                 }
                                 aria-pressed=move || controller.is_favorite.get().to_string()
-                                disabled=move || controller.favorite_busy.get()
+                                aria-disabled=move || controller.favorite_busy.get().to_string()
                                 on:click=move |_| controller.toggle_favorite()
                             >
                                 {move || {
@@ -502,7 +502,7 @@ pub fn EndCardOverlay(controller: PlayerController) -> impl IntoView {
                                         view! { <Icon name=IconName::Heart class="af-icon--sm" /> }.into_any()
                                     }
                                 }}
-                                <span>{move || if controller.is_favorite.get() { "Favorited" } else { "Favorite" }}</span>
+                                <span>"Favorite"</span>
                             </button>
                             <button
                                 type="button"
@@ -514,11 +514,17 @@ pub fn EndCardOverlay(controller: PlayerController) -> impl IntoView {
                                     }
                                 }
                                 aria-pressed=move || controller.is_played.get().to_string()
-                                disabled=move || controller.played_busy.get()
+                                aria-disabled=move || controller.played_busy.get().to_string()
                                 on:click=move |_| controller.toggle_played()
                             >
-                                <Icon name=IconName::CheckCircle class="af-icon--sm" />
-                                <span>{move || if controller.is_played.get() { "Watched" } else { "Mark watched" }}</span>
+                                {move || {
+                                    if controller.is_played.get() {
+                                        view! { <Icon name=IconName::CheckCircle class="af-icon--sm" /> }.into_any()
+                                    } else {
+                                        view! { <Icon name=IconName::Check class="af-icon--sm" /> }.into_any()
+                                    }
+                                }}
+                                <span>"Watched"</span>
                             </button>
                         </div>
                     }

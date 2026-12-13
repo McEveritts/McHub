@@ -12,8 +12,8 @@ use wasm_bindgen_futures::spawn_local;
 
 use super::cards::{LibraryGridSkeleton, LibraryPosterCard};
 use super::{
-    collection_type_for_kind, count_noun, is_plain_primary_click, load_saved_density, save_density,
-    BrowseQuery, LibraryDensity,
+    collection_type_for_kind, count_noun, friendly_household_error, is_plain_primary_click,
+    load_saved_density, save_density, BrowseQuery, LibraryDensity,
 };
 use crate::api::{get_json_cancellable, RequestCanceler};
 use crate::components::{Callout, EmptyState};
@@ -140,7 +140,7 @@ pub fn LibraryBrowseView(kind: Signal<LibraryKind>, query: Signal<BrowseQuery>) 
                     let _ = loading.try_set(false);
                 }
                 Some(Err(err)) => {
-                    let _ = load_error.try_set(Some(err.message));
+                    let _ = load_error.try_set(Some(friendly_household_error(&err)));
                     let _ = items.try_set(Vec::new());
                     let _ = total_count.try_set(0);
                     let _ = has_more.try_set(false);
@@ -193,7 +193,7 @@ pub fn LibraryBrowseView(kind: Signal<LibraryKind>, query: Signal<BrowseQuery>) 
                     let _ = loading_more.try_set(false);
                 }
                 Some(Err(err)) => {
-                    let _ = more_error.try_set(Some(err.message));
+                    let _ = more_error.try_set(Some(friendly_household_error(&err)));
                     let _ = loading_more.try_set(false);
                 }
                 None => {
@@ -262,6 +262,9 @@ pub fn LibraryBrowseView(kind: Signal<LibraryKind>, query: Signal<BrowseQuery>) 
     };
 
     let refresh_now = move |_| {
+        if loading.try_get_untracked().unwrap_or(false) {
+            return;
+        }
         let k = kind.get_untracked();
         let q = query.get_untracked();
         fetch_views();
@@ -315,9 +318,9 @@ pub fn LibraryBrowseView(kind: Signal<LibraryKind>, query: Signal<BrowseQuery>) 
                     </div>
                     <button
                         type="button"
-                        class="af-v2-btn"
+                        class="af-v2-btn mh-lib-refresh-btn"
                         data-variant="ghost"
-                        disabled=move || loading.get()
+                        aria-disabled=move || loading.get().to_string()
                         on:click=refresh_now
                     >
                         <span class=move || if loading.get() { "mh-icon-spin" } else { "" }>
@@ -461,12 +464,12 @@ pub fn LibraryBrowseView(kind: Signal<LibraryKind>, query: Signal<BrowseQuery>) 
                             type="button"
                             class="af-v2-icon-btn mh-lib-order-btn"
                             aria-label=move || match query.get().order {
-                                LibraryOrder::Asc => "Sorted ascending. Switch to descending.",
-                                LibraryOrder::Desc => "Sorted descending. Switch to ascending.",
+                                LibraryOrder::Asc => "Sorted A to Z. Switch to Z to A.",
+                                LibraryOrder::Desc => "Sorted Z to A. Switch to A to Z.",
                             }
                             title=move || match query.get().order {
-                                LibraryOrder::Asc => "Ascending (A–Z / lowest first)",
-                                LibraryOrder::Desc => "Descending (Z–A / newest or highest first)",
+                                LibraryOrder::Asc => "A to Z / oldest or lowest first",
+                                LibraryOrder::Desc => "Z to A / newest or highest first",
                             }
                             on:click=move |_| {
                                 update_query(Box::new(|q| {
@@ -491,67 +494,74 @@ pub fn LibraryBrowseView(kind: Signal<LibraryKind>, query: Signal<BrowseQuery>) 
                     </div>
                 </div>
 
-                <div class="mh-lib-filters-row">
-                    <div
-                        class="af-v2-seg mh-lib-filter-seg"
-                        role="group"
-                        aria-label="Filter by watch status"
-                    >
-                        {move || {
-                            let active_kind = kind.get();
-                            LibraryFilter::ALL
-                                .into_iter()
-                                .filter(|f| {
-                                    !(active_kind == LibraryKind::Favorites
-                                        && *f == LibraryFilter::Favorites)
-                                })
-                                .map(|f| {
+                {move || {
+                    let active_kind = kind.get();
+                    let show_watch_filter = active_kind != LibraryKind::Collections;
+                    let show_reset = query.get().is_non_default(active_kind);
+                    (show_watch_filter || show_reset).then(|| {
+                        view! {
+                            <div class="mh-lib-filters-row">
+                                {show_watch_filter.then(|| {
+                                    view! {
+                                        <div
+                                            class="af-v2-seg mh-lib-filter-seg"
+                                            role="group"
+                                            aria-label="Filter by watch status"
+                                        >
+                                            {LibraryFilter::ALL
+                                                .into_iter()
+                                                .filter(|f| {
+                                                    !(active_kind == LibraryKind::Favorites
+                                                        && *f == LibraryFilter::Favorites)
+                                                })
+                                                .map(|f| {
+                                                    view! {
+                                                        <button
+                                                            type="button"
+                                                            class=move || {
+                                                                if query.get().filter == f {
+                                                                    "af-v2-seg-btn af-v2-seg-btn--active"
+                                                                } else {
+                                                                    "af-v2-seg-btn"
+                                                                }
+                                                            }
+                                                            aria-pressed=move || {
+                                                                (query.get().filter == f).to_string()
+                                                            }
+                                                            on:click=move |_| {
+                                                                update_query(Box::new(move |q| {
+                                                                    q.filter = f;
+                                                                }));
+                                                            }
+                                                        >
+                                                            {f.label()}
+                                                        </button>
+                                                    }
+                                                })
+                                                .collect_view()}
+                                        </div>
+                                    }
+                                })}
+
+                                {show_reset.then(|| {
                                     view! {
                                         <button
                                             type="button"
-                                            class=move || {
-                                                if query.get().filter == f {
-                                                    "af-v2-seg-btn af-v2-seg-btn--active"
-                                                } else {
-                                                    "af-v2-seg-btn"
-                                                }
-                                            }
-                                            aria-pressed=move || {
-                                                (query.get().filter == f).to_string()
-                                            }
+                                            class="af-v2-btn af-v2-btn--sm mh-lib-reset-btn"
+                                            data-variant="ghost"
                                             on:click=move |_| {
-                                                update_query(Box::new(move |q| {
-                                                    q.filter = f;
-                                                }));
+                                                ctx.replace_path(kind.get_untracked().path());
                                             }
                                         >
-                                            {f.label()}
+                                            <Icon name=IconName::X class="af-icon--sm" />
+                                            <span>"Reset filters"</span>
                                         </button>
                                     }
-                                })
-                                .collect_view()
-                        }}
-                    </div>
-
-                    {move || {
-                        let active_kind = kind.get();
-                        query.get().is_non_default(active_kind).then(|| {
-                            view! {
-                                <button
-                                    type="button"
-                                    class="af-v2-btn af-v2-btn--sm mh-lib-reset-btn"
-                                    data-variant="ghost"
-                                    on:click=move |_| {
-                                        ctx.replace_path(kind.get_untracked().path());
-                                    }
-                                >
-                                    <Icon name=IconName::X class="af-icon--sm" />
-                                    <span>"Reset filters"</span>
-                                </button>
-                            }
-                        })
-                    }}
-                </div>
+                                })}
+                            </div>
+                        }
+                    })
+                }}
             </div>
 
             <div class="mh-lib-summary" aria-live="polite">
@@ -652,7 +662,7 @@ pub fn LibraryBrowseView(kind: Signal<LibraryKind>, query: Signal<BrowseQuery>) 
                             <EmptyState
                                 icon=IconName::LayoutGrid
                                 title="No collections yet"
-                                hint="Movie sets and grouped collections from your media library will appear here."
+                                hint="Collections and movie sets will appear here."
                             />
                         }
                         .into_any(),
@@ -701,6 +711,7 @@ pub fn LibraryBrowseView(kind: Signal<LibraryKind>, query: Signal<BrowseQuery>) 
 
                 view! {
                     <>
+                        <h2 class="af-sr-only">{move || kind.get().label()}</h2>
                         <div class=grid_cls>
                             {list
                                 .into_iter()
@@ -750,7 +761,7 @@ pub fn LibraryBrowseView(kind: Signal<LibraryKind>, query: Signal<BrowseQuery>) 
                                         <button
                                             type="button"
                                             class="af-v2-btn mh-lib-load-more"
-                                            disabled=is_busy
+                                            aria-disabled=is_busy.to_string()
                                             on:click=move |_| fetch_more()
                                         >
                                             {btn_label}

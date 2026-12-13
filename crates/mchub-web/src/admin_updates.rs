@@ -415,9 +415,8 @@ fn render_mode_callout(
                 .filter(|s| !s.trim().is_empty());
             if let Some(hook) = st.container_hook.as_ref() {
                 let body = format!(
-                    "One-click container updates are connected to {} ({}). Triggering Install \
-                     asks your container orchestrator to pull the image and recreate McHub; \
-                     manual pull commands remain available below.",
+                    "Connected to {} ({}). Install asks your container orchestrator to pull the \
+                     new image and restart McHub. Manual pull commands remain below.",
                     hook.kind.label(),
                     hook.target_host
                 );
@@ -1297,7 +1296,12 @@ pub fn AdminUpdatesPanel(
         });
     };
 
+    let readiness_notice = RwSignal::new(String::new());
+
     let load_readiness = move || {
+        if readiness_loading.try_get_untracked().unwrap_or(false) {
+            return;
+        }
         let _ = readiness_loading.try_set(true);
         let _ = readiness_error.try_set(None);
         spawn_local(async move {
@@ -1308,7 +1312,9 @@ pub fn AdminUpdatesPanel(
             let _ = readiness_loading.try_set(false);
             match res {
                 Ok(resp) => {
+                    let overall = readiness_overall_label(resp.overall);
                     let _ = readiness_data.try_set(Some(resp));
+                    let _ = readiness_notice.try_set(format!("Update readiness: {overall}."));
                 }
                 Err(err) => {
                     if err.status == 401 {
@@ -1316,6 +1322,8 @@ pub fn AdminUpdatesPanel(
                         return;
                     }
                     let _ = readiness_error.try_set(Some(err.message));
+                    let _ = readiness_notice
+                        .try_set("Could not run update readiness checks.".to_string());
                 }
             }
         });
@@ -2306,9 +2314,9 @@ pub fn AdminUpdatesPanel(
                     Some(aw) => {
                         let next_fmt = fmt_date_time(&aw.next_start_at);
                         let sub = if aw.active_now {
-                            format!("Active now · Next start {next_fmt}")
+                            format!("Active now · Next: {next_fmt} (local time)")
                         } else {
-                            format!("Next start {next_fmt}")
+                            format!("Next: {next_fmt} (local time)")
                         };
                         (format!("{} UTC", aw.window), Some(sub))
                     }
@@ -2547,9 +2555,9 @@ pub fn AdminUpdatesPanel(
                                 </div>
                                 <button
                                     type="button"
-                                    class="af-v2-btn af-v2-btn--xs"
+                                    class="af-v2-btn af-v2-btn--xs mh-upd-recheck-btn"
                                     data-variant="ghost"
-                                    disabled=move || readiness_loading.get()
+                                    aria-disabled=move || readiness_loading.get().to_string()
                                     on:click=move |_| load_readiness()
                                 >
                                     <span
@@ -2570,13 +2578,17 @@ pub fn AdminUpdatesPanel(
                                 </button>
                             </div>
 
+                            <span class="af-sr-only" role="status" aria-live="polite">
+                                {move || readiness_notice.get()}
+                            </span>
+
                             {move || {
-                                if let Some(err) = readiness_error.get() {
+                                if readiness_error.with(Option::is_some) {
                                     return view! {
                                         <Callout
                                             tone="warn"
                                             title="Could not load readiness checks"
-                                            body=err
+                                            body="Couldn't run the pre-update checks. Select Re-check to try again."
                                         />
                                     }
                                     .into_any();
@@ -2588,7 +2600,7 @@ pub fn AdminUpdatesPanel(
                                     .into_any();
                                 };
                                 view! {
-                                    <div class="mh-upd-ready-list">
+                                    <ul class="mh-upd-ready-list" aria-label="Update readiness checks">
                                         {resp
                                             .checks
                                             .into_iter()
@@ -2599,7 +2611,7 @@ pub fn AdminUpdatesPanel(
                                                     .detail
                                                     .filter(|d| !d.trim().is_empty());
                                                 view! {
-                                                    <div class="mh-upd-ready-row">
+                                                    <li class="mh-upd-ready-row">
                                                         <div class="mh-upd-ready-top">
                                                             <div class="mh-upd-ready-label">
                                                                 <Dot tone=tone />
@@ -2619,11 +2631,11 @@ pub fn AdminUpdatesPanel(
                                                                 </code>
                                                             }
                                                         })}
-                                                    </div>
+                                                    </li>
                                                 }
                                             })
                                             .collect_view()}
-                                    </div>
+                                    </ul>
                                 }
                                 .into_any()
                             }}

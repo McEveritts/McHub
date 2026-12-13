@@ -459,14 +459,11 @@ fn item_image_urls(item: &JfItemDto) -> (Option<String>, Option<String>) {
 
     let backdrop_url = if is_safe_media_id(&item.id) && !item.backdrop_image_tags.is_empty() {
         Some(library_paths::image(&item.id, "backdrop"))
-    } else if let Some(pid) = item
-        .parent_backdrop_item_id
-        .as_deref()
-        .filter(|s| is_safe_media_id(s))
-    {
-        Some(library_paths::image(pid, "backdrop"))
     } else {
-        None
+        item.parent_backdrop_item_id
+            .as_deref()
+            .filter(|s| is_safe_media_id(s))
+            .map(|pid| library_paths::image(pid, "backdrop"))
     };
 
     (image_url, backdrop_url)

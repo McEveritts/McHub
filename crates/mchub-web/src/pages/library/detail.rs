@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use gloo_timers::callback::Interval;
+use gloo_timers::callback::{Interval, Timeout};
 use leptos::prelude::*;
 use mchub_models::{
     is_safe_media_id, library_paths, EpisodeEntry, LibraryChildrenResponse, LibraryItem,
@@ -13,9 +13,9 @@ use wasm_bindgen_futures::spawn_local;
 
 use super::cards::{LibraryGridSkeleton, LibraryPosterCard};
 use super::{
-    format_air_date, format_ends_at, is_plain_primary_click, load_saved_library_kind,
-    partial_progress_pct, peek_title_origin, pop_title_origin, remaining_runtime_minutes,
-    watch_href,
+    format_air_date, format_ends_at, friendly_household_error, is_plain_primary_click,
+    load_saved_library_kind, partial_progress_pct, peek_title_origin, pop_title_origin,
+    remaining_runtime_minutes, watch_href,
 };
 use crate::api::{
     api_delete, api_put, format_runtime, get_json_cancellable, initials, RequestCanceler,
@@ -166,6 +166,20 @@ fn grouped_crew(crew: &[PersonCredit]) -> Vec<(String, Vec<String>)> {
         .collect()
 }
 
+fn set_document_title(title: &str) {
+    if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+        doc.set_title(title);
+    }
+}
+
+fn is_youtube_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.starts_with("https://www.youtube.com/")
+        || lower.starts_with("https://youtube.com/")
+        || lower.starts_with("https://youtu.be/")
+        || lower.starts_with("https://m.youtube.com/")
+}
+
 fn scroll_to_top() {
     if let Some(window) = web_sys::window() {
         window.scroll_to_with_x_and_y(0.0, 0.0);
@@ -249,11 +263,6 @@ fn EpisodeRow(
         _ => String::new(),
     };
     let ep_title = episode.title.clone();
-    let thumb_alt = if number_label.is_empty() {
-        ep_title.clone()
-    } else {
-        format!("{number_label} · {ep_title}")
-    };
 
     let src = episode
         .image_url
@@ -301,11 +310,7 @@ fn EpisodeRow(
     } else {
         format!("Play {ep_title}")
     };
-    let toggle_aria = if is_played {
-        format!("Mark {ep_title} as unwatched")
-    } else {
-        format!("Mark {ep_title} as watched")
-    };
+    let toggle_aria = format!("Watched: {ep_title}");
 
     let thumb_number_label = number_label.clone();
     let thumb_content = view! {
@@ -315,14 +320,14 @@ fn EpisodeRow(
                     <img
                         class="mh-poster-img"
                         src=url.clone()
-                        alt=thumb_alt.clone()
+                        alt=""
                         loading="lazy"
                         on:error=move |_| img_failed.set(true)
                     />
                 }
                 .into_any(),
                 _ => view! {
-                    <div class="mh-poster-fallback">
+                    <div class="mh-poster-fallback" aria-hidden="true">
                         <Icon name=IconName::Tv class="af-icon--sm" />
                         {(!thumb_number_label.is_empty()).then(|| view! {
                             <span>{thumb_number_label.clone()}</span>
@@ -361,7 +366,8 @@ fn EpisodeRow(
                     <a
                         class="mh-episode-thumb-link"
                         href=play_href.clone()
-                        aria-label=watch_aria.clone()
+                        tabindex="-1"
+                        aria-hidden="true"
                         on:click=move |ev| {
                             if is_plain_primary_click(&ev) {
                                 ev.prevent_default();
@@ -374,23 +380,40 @@ fn EpisodeRow(
                 }
                 .into_any()
             } else {
-                view! { <div class="mh-episode-thumb-link mh-episode-thumb-link--disabled">{thumb_content}</div> }
-                    .into_any()
+                view! {
+                    <div
+                        class="mh-episode-thumb-link mh-episode-thumb-link--disabled"
+                        aria-hidden="true"
+                    >
+                        {thumb_content}
+                    </div>
+                }
+                .into_any()
             }}
 
             <div class="mh-episode-body">
                 <div class="mh-episode-title-row">
-                    {(!number_label.is_empty()).then(|| view! {
-                        <span class="mh-episode-num">{number_label}</span>
-                    })}
-                    <h3 class="mh-episode-title">{ep_title}</h3>
+                    <h3 class="mh-episode-title">
+                        {(!number_label.is_empty()).then(|| view! {
+                            <>
+                                <span class="mh-episode-num">{number_label}</span>
+                                " "
+                            </>
+                        })}
+                        <span>{ep_title}</span>
+                    </h3>
                     {is_played.then(|| view! {
-                        <span class="mh-episode-watched-mark" title="Watched" aria-label="Watched">
+                        <span
+                            class="mh-episode-watched-mark"
+                            role="img"
+                            title="Watched"
+                            aria-label="Watched"
+                        >
                             <Icon name=IconName::CheckCircle class="af-icon--sm" />
                         </span>
                     })}
                     {is_missing.then(|| view! {
-                        <Chip tone="bad" xs=true>"Missing"</Chip>
+                        <Chip tone="bad" xs=true>"Not available"</Chip>
                     })}
                     {is_unaired.then(|| view! {
                         <Chip tone="warn" xs=true>"Upcoming"</Chip>
@@ -403,9 +426,10 @@ fn EpisodeRow(
                             {runtime_text.map(|rt| view! { <span>{rt}</span> })}
                             {air_date.map(|d| view! { <span>{d}</span> })}
                             {rating.map(|r| view! {
-                                <span class="mh-episode-rating">
+                                <span class="mh-episode-rating" title=format!("Rated {r:.1} out of 10")>
                                     <Icon name=IconName::Star class="af-icon--sm" />
-                                    {format!("{r:.1}")}
+                                    <span class="af-sr-only">"Rated "</span>
+                                    <span>{format!("{r:.1}")}</span>
                                 </span>
                             })}
                         </div>
@@ -449,16 +473,20 @@ fn EpisodeRow(
                             data-tone=is_played.then_some("ok")
                             aria-pressed=is_played.to_string()
                             aria-label=toggle_aria
-                            title=if is_played { "Mark unwatched" } else { "Mark watched" }
-                            disabled=move || busy.get()
-                            on:click=move |_| on_toggle_played.run(ep_click.clone())
+                            title=if is_played { "Watched — select to mark unwatched" } else { "Mark watched" }
+                            aria-disabled=move || busy.get().to_string()
+                            on:click=move |_| {
+                                if !busy.get_untracked() {
+                                    on_toggle_played.run(ep_click.clone());
+                                }
+                            }
                         >
                             {if is_played {
                                 view! { <Icon name=IconName::CheckCircle class="af-icon--sm" /> }.into_any()
                             } else {
                                 view! { <Icon name=IconName::Check class="af-icon--sm" /> }.into_any()
                             }}
-                            <span>{if is_played { "Watched" } else { "Mark watched" }}</span>
+                            <span>"Watched"</span>
                         </button>
                     }
                 })}
@@ -542,8 +570,10 @@ pub fn TitleDetailView(
     let episodes_canceler = StoredValue::new_local(RequestCanceler::new());
     let children_canceler = StoredValue::new_local(RequestCanceler::new());
     let similar_canceler = StoredValue::new_local(RequestCanceler::new());
+    let heading_ref = NodeRef::<leptos::html::H1>::new();
+    let heading_focus_timer = StoredValue::new_local(Option::<Timeout>::None);
 
-    // Live minute clock tick so "Ends at hh:mm" stays up to date while viewing the page.
+    // Live minute clock tick so "Ends at ..." stays up to date while viewing the page.
     let clock_tick = RwSignal::new(0u64);
     let clock_interval = StoredValue::new_local(Some(Interval::new(30_000, move || {
         let _ = clock_tick.try_update(|n| *n = n.wrapping_add(1));
@@ -554,9 +584,13 @@ pub fn TitleDetailView(
         let _ = episodes_canceler.try_with_value(RequestCanceler::abort);
         let _ = children_canceler.try_with_value(RequestCanceler::abort);
         let _ = similar_canceler.try_with_value(RequestCanceler::abort);
+        let _ = heading_focus_timer.try_update_value(|slot| {
+            slot.take();
+        });
         let _ = clock_interval.try_update_value(|slot| {
             slot.take();
         });
+        set_document_title("Library — McHub");
     });
 
     let fetch_episodes = move |series_id: String, requested_season: Option<String>| {
@@ -594,7 +628,7 @@ pub fn TitleDetailView(
                     let _ = episodes_loading.try_set(false);
                 }
                 Some(Err(err)) => {
-                    let _ = episodes_error.try_set(Some(err.message));
+                    let _ = episodes_error.try_set(Some(friendly_household_error(&err)));
                     let _ = episodes_loading.try_set(false);
                 }
                 None => {}
@@ -630,7 +664,7 @@ pub fn TitleDetailView(
                     let _ = children_loading.try_set(false);
                 }
                 Some(Err(err)) => {
-                    let _ = children_error.try_set(Some(err.message));
+                    let _ = children_error.try_set(Some(friendly_household_error(&err)));
                     let _ = children_loading.try_set(false);
                 }
                 None => {}
@@ -736,6 +770,7 @@ pub fn TitleDetailView(
                             }
                         });
 
+                    let page_title = format!("{} — McHub", resp.title);
                     let _ = is_favorite.try_set(resp.user_data.is_favorite);
                     let _ = is_played.try_set(resp.user_data.played);
                     let _ = play_resume_ticks_sig.try_set(resp.play_resume_ticks);
@@ -744,6 +779,13 @@ pub fn TitleDetailView(
                     let _ = detail.try_set(Some(resp));
                     let _ = load_error.try_set(None);
                     let _ = loading.try_set(false);
+                    set_document_title(&page_title);
+                    let timer = Timeout::new(0, move || {
+                        if let Some(el) = heading_ref.try_get_untracked().flatten() {
+                            let _ = el.focus();
+                        }
+                    });
+                    let _ = heading_focus_timer.try_set_value(Some(timer));
 
                     if series_flag {
                         let pick_season = initial_season_hint.or(resolved_season);
@@ -754,7 +796,7 @@ pub fn TitleDetailView(
                     fetch_similar(canonical_id);
                 }
                 Some(Err(err)) => {
-                    let _ = load_error.try_set(Some(err.message));
+                    let _ = load_error.try_set(Some(friendly_household_error(&err)));
                     let _ = loading.try_set(false);
                 }
                 None => {}
@@ -845,7 +887,7 @@ pub fn TitleDetailView(
                 }
                 Err(err) => {
                     let _ = is_favorite.try_set(prev);
-                    ctx.show_toast("bad", format!("Couldn't update favorite: {}", err.message));
+                    ctx.show_toast("bad", friendly_household_error(&err));
                 }
             }
             let _ = fav_busy.try_set(false);
@@ -905,10 +947,7 @@ pub fn TitleDetailView(
                 }
                 Err(err) => {
                     let _ = is_played.try_set(prev);
-                    ctx.show_toast(
-                        "bad",
-                        format!("Couldn't update watched state: {}", err.message),
-                    );
+                    ctx.show_toast("bad", friendly_household_error(&err));
                 }
             }
             let _ = played_busy.try_set(false);
@@ -979,7 +1018,7 @@ pub fn TitleDetailView(
                     fetch_episodes(series_id, Some(sid));
                 }
                 Err(err) => {
-                    ctx.show_toast("bad", format!("Couldn't update season: {}", err.message));
+                    ctx.show_toast("bad", friendly_household_error(&err));
                 }
             }
             let _ = season_played_busy.try_set(false);
@@ -1060,7 +1099,7 @@ pub fn TitleDetailView(
                             entry.user_data = prev_user_data;
                         }
                     });
-                    ctx.show_toast("bad", format!("Couldn't update episode: {}", err.message));
+                    ctx.show_toast("bad", friendly_household_error(&err));
                 }
             }
             let _ = episode_busy_ids.try_update(|set| {
@@ -1175,35 +1214,72 @@ pub fn TitleDetailView(
                             let noun = if cnt == 1 { "title" } else { "titles" };
                             parts.push(format!("{cnt} {noun}"));
                         }
-                    } else if let Some(studio) = d
-                        .studios
-                        .first()
-                        .map(|s| s.trim())
-                        .filter(|s| !s.is_empty())
-                    {
-                        parts.push(studio.to_string());
+                    } else if !series_mode {
+                        if let Some(studio) = d
+                            .studios
+                            .first()
+                            .map(|s| s.trim())
+                            .filter(|s| !s.is_empty())
+                        {
+                            parts.push(studio.to_string());
+                        }
                     }
                     parts.join(" · ")
                 };
 
-                let year_label = year_range_label(d.year, d.end_year);
-                let official_rating = d
-                    .official_rating
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-                let community_rating = d.community_rating.filter(|&r| r.is_finite() && r > 0.0);
-                let critic_rating = d.critic_rating.filter(|&r| r.is_finite() && r > 0.0);
-                let runtime_text = d
-                    .runtime_minutes
-                    .filter(|&m| m > 0)
-                    .map(format_runtime)
-                    .filter(|s| !s.is_empty());
+                let year_label = if collection_mode {
+                    None
+                } else {
+                    year_range_label(d.year, d.end_year)
+                };
+                let official_rating = if collection_mode {
+                    None
+                } else {
+                    d.official_rating
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                };
+                let community_rating = if collection_mode {
+                    None
+                } else {
+                    d.community_rating.filter(|&r| r.is_finite() && r > 0.0)
+                };
+                let critic_rating = if collection_mode {
+                    None
+                } else {
+                    d.critic_rating.filter(|&r| r.is_finite() && r > 0.0)
+                };
+                let season_count_label = if series_mode {
+                    let regular_seasons = d.seasons.iter().filter(|s| s.season_number > 0).count();
+                    let count = if regular_seasons > 0 {
+                        regular_seasons
+                    } else {
+                        d.seasons.len()
+                    };
+                    (count > 0).then(|| {
+                        if count == 1 {
+                            "1 season".to_string()
+                        } else {
+                            format!("{count} seasons")
+                        }
+                    })
+                } else {
+                    None
+                };
+                let runtime_text = if series_mode || collection_mode {
+                    None
+                } else {
+                    d.runtime_minutes
+                        .filter(|&m| m > 0)
+                        .map(format_runtime)
+                        .filter(|s| !s.is_empty())
+                };
 
                 let runtime_mins_raw = d.runtime_minutes.filter(|&m| m > 0);
                 let runtime_ticks_raw = d.runtime_ticks;
-                let show_ends_at = !collection_mode && runtime_mins_raw.is_some();
+                let show_ends_at = !collection_mode && !series_mode && runtime_mins_raw.is_some();
 
                 let play_item = d
                     .play_item_id
@@ -1226,12 +1302,18 @@ pub fn TitleDetailView(
                     .cloned()
                     .collect();
 
-                let jf_url = d
-                    .jellyfin_url
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
-                    .map(str::to_string);
+                let is_admin = ctx
+                    .session
+                    .with_untracked(|s| s.as_ref().is_some_and(|x| x.user.is_admin));
+                let jf_url = if is_admin {
+                    d.jellyfin_url
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+                        .map(str::to_string)
+                } else {
+                    None
+                };
 
                 let specs_rows = d
                     .media_specs
@@ -1254,12 +1336,27 @@ pub fn TitleDetailView(
                     .filter(|s| !s.is_empty())
                     .map(str::to_string);
 
-                let title_for_alt = d.title.clone();
-                let title_for_poster = d.title.clone();
                 let title_for_tv = d.title.clone();
                 let series_id_for_seasons = d.id.clone();
                 let resolved_ep_id = d.resolved_episode_id.clone();
                 let col_id_for_retry = d.id.clone();
+
+                let local_trailer_count = safe_trailers
+                    .iter()
+                    .filter(|t| t.local_item_id.as_deref().is_some_and(is_safe_media_id))
+                    .count();
+                let remote_trailer_count = safe_trailers
+                    .iter()
+                    .filter(|t| {
+                        !t.local_item_id.as_deref().is_some_and(is_safe_media_id)
+                            && t.remote_url
+                                .as_deref()
+                                .and_then(safe_remote_trailer_url)
+                                .is_some()
+                    })
+                    .count();
+                let mut local_trailer_idx = 0usize;
+                let mut remote_trailer_idx = 0usize;
 
                 view! {
                     <div class="mh-title-stack">
@@ -1270,7 +1367,7 @@ pub fn TitleDetailView(
                                         <img
                                             class="mh-title-backdrop-img"
                                             src=url.clone()
-                                            alt=format!("{} backdrop", title_for_alt)
+                                            alt=""
                                             on:error=move |_| backdrop_failed.set(true)
                                         />
                                     </div>
@@ -1286,13 +1383,13 @@ pub fn TitleDetailView(
                                             <img
                                                 class="mh-poster-img"
                                                 src=url.clone()
-                                                alt=title_for_poster.clone()
+                                                alt=""
                                                 on:error=move |_| poster_failed.set(true)
                                             />
                                         }
                                         .into_any(),
                                         _ => view! {
-                                            <div class="mh-poster-fallback">
+                                            <div class="mh-poster-fallback" aria-hidden="true">
                                                 <Icon name=fallback_icon class="af-icon--lg" />
                                                 <span>{fallback_label}</span>
                                             </div>
@@ -1303,7 +1400,13 @@ pub fn TitleDetailView(
 
                                 <div class="mh-title-info">
                                     <div class="mh-title-eyebrow">{eyebrow}</div>
-                                    <h1 class="mh-title-heading">{d.title.clone()}</h1>
+                                    <h1
+                                        node_ref=heading_ref
+                                        tabindex="-1"
+                                        class="mh-title-heading"
+                                    >
+                                        {d.title.clone()}
+                                    </h1>
 
                                     <div class="mh-title-meta-row">
                                         {year_label.map(|yr| view! {
@@ -1315,9 +1418,10 @@ pub fn TitleDetailView(
                                         {community_rating.map(|r| view! {
                                             <span
                                                 class="mh-title-meta-item mh-title-rating"
-                                                title=format!("Community rating {r:.1} / 10")
+                                                title=format!("Rated {r:.1} out of 10")
                                             >
                                                 <Icon name=IconName::Star class="af-icon--sm" />
+                                                <span class="af-sr-only">"Rated "</span>
                                                 <span>{format!("{r:.1}")}</span>
                                             </span>
                                         })}
@@ -1325,6 +1429,9 @@ pub fn TitleDetailView(
                                             <span class="mh-title-meta-item" title="Critic score">
                                                 {format!("{c:.0}% critics")}
                                             </span>
+                                        })}
+                                        {season_count_label.map(|sc| view! {
+                                            <span class="mh-title-meta-item">{sc}</span>
                                         })}
                                         {runtime_text.map(|rt| view! {
                                             <span class="mh-title-meta-item">{rt}</span>
@@ -1336,11 +1443,7 @@ pub fn TitleDetailView(
                                                     <span>
                                                         {move || {
                                                             let _ = clock_tick.get();
-                                                            let resume_ticks = if series_mode {
-                                                                0
-                                                            } else {
-                                                                play_resume_ticks_sig.get()
-                                                            };
+                                                            let resume_ticks = play_resume_ticks_sig.get();
                                                             remaining_runtime_minutes(
                                                                 runtime_mins_raw,
                                                                 runtime_ticks_raw,
@@ -1357,12 +1460,12 @@ pub fn TitleDetailView(
 
                                     {(!genres_list.is_empty()).then(|| {
                                         view! {
-                                            <div class="mh-title-genres" aria-label="Genres">
+                                            <ul class="mh-title-genres" aria-label="Genres">
                                                 {genres_list
                                                     .into_iter()
-                                                    .map(|g| view! { <Chip small=true>{g}</Chip> })
+                                                    .map(|g| view! { <li><Chip small=true>{g}</Chip></li> })
                                                     .collect_view()}
-                                            </div>
+                                            </ul>
                                         }
                                     })}
 
@@ -1406,7 +1509,7 @@ pub fn TitleDetailView(
                                             class="af-v2-btn mh-title-action-btn"
                                             data-tone=move || is_favorite.get().then_some("bad")
                                             aria-pressed=move || is_favorite.get().to_string()
-                                            disabled=move || fav_busy.get()
+                                            aria-disabled=move || fav_busy.get().to_string()
                                             on:click=toggle_favorite
                                         >
                                             {move || if is_favorite.get() {
@@ -1423,9 +1526,7 @@ pub fn TitleDetailView(
                                                 }
                                                 .into_any()
                                             }}
-                                            <span>
-                                                {move || if is_favorite.get() { "Favorited" } else { "Favorite" }}
-                                            </span>
+                                            <span>"Favorite"</span>
                                         </button>
 
                                         {(!collection_mode).then(|| {
@@ -1435,7 +1536,7 @@ pub fn TitleDetailView(
                                                     class="af-v2-btn mh-title-action-btn"
                                                     data-tone=move || is_played.get().then_some("ok")
                                                     aria-pressed=move || is_played.get().to_string()
-                                                    disabled=move || played_busy.get()
+                                                    aria-disabled=move || played_busy.get().to_string()
                                                     on:click=toggle_played
                                                 >
                                                     {move || if is_played.get() {
@@ -1455,15 +1556,7 @@ pub fn TitleDetailView(
                                                         }
                                                         .into_any()
                                                     }}
-                                                    <span>
-                                                        {move || {
-                                                            if is_played.get() {
-                                                                "Watched"
-                                                            } else {
-                                                                "Mark watched"
-                                                            }
-                                                        }}
-                                                    </span>
+                                                    <span>"Watched"</span>
                                                 </button>
                                             }
                                         })}
@@ -1489,28 +1582,31 @@ pub fn TitleDetailView(
 
                                         {safe_trailers
                                             .into_iter()
-                                            .enumerate()
-                                            .map(|(idx, trailer)| {
-                                                let label = if trailer.name.trim().is_empty() {
-                                                    if idx == 0 {
-                                                        "Trailer".to_string()
-                                                    } else {
-                                                        format!("Trailer {}", idx + 1)
-                                                    }
-                                                } else {
-                                                    trailer.name.trim().to_string()
-                                                };
+                                            .map(|trailer| {
+                                                let raw_name = trailer.name.trim().to_string();
                                                 if let Some(tid) = trailer
                                                     .local_item_id
                                                     .as_deref()
                                                     .filter(|id| is_safe_media_id(id))
                                                 {
+                                                    local_trailer_idx += 1;
+                                                    let label = if local_trailer_count > 1 {
+                                                        format!("Watch trailer {local_trailer_idx}")
+                                                    } else {
+                                                        "Watch trailer".to_string()
+                                                    };
+                                                    let title_attr = if raw_name.is_empty() {
+                                                        label.clone()
+                                                    } else {
+                                                        raw_name
+                                                    };
                                                     let href = format!("/watch/{tid}");
                                                     let nav_href = href.clone();
                                                     view! {
                                                         <a
                                                             class="af-v2-btn mh-title-action-btn"
                                                             href=href
+                                                            title=title_attr
                                                             on:click=move |ev| {
                                                                 if is_plain_primary_click(&ev) {
                                                                     ev.prevent_default();
@@ -1528,11 +1624,28 @@ pub fn TitleDetailView(
                                                     .as_deref()
                                                     .and_then(safe_remote_trailer_url)
                                                 {
+                                                    remote_trailer_idx += 1;
+                                                    let base = if is_youtube_url(remote_url) {
+                                                        "Trailer on YouTube"
+                                                    } else {
+                                                        "Watch trailer"
+                                                    };
+                                                    let label = if remote_trailer_count > 1 {
+                                                        format!("{base} {remote_trailer_idx}")
+                                                    } else {
+                                                        base.to_string()
+                                                    };
+                                                    let title_attr = if raw_name.is_empty() {
+                                                        label.clone()
+                                                    } else {
+                                                        raw_name
+                                                    };
                                                     let href = remote_url.to_string();
                                                     view! {
                                                         <a
                                                             class="af-v2-btn mh-title-action-btn"
                                                             href=href
+                                                            title=title_attr
                                                             target="_blank"
                                                             rel="noopener noreferrer"
                                                         >
@@ -1592,9 +1705,9 @@ pub fn TitleDetailView(
                                                     view! {
                                                         <button
                                                             type="button"
-                                                            class="af-v2-btn af-v2-btn--sm"
+                                                            class="af-v2-btn af-v2-btn--sm mh-season-toggle-btn"
                                                             data-variant="ghost"
-                                                            disabled=is_busy
+                                                            aria-disabled=is_busy.to_string()
                                                             on:click=toggle_season_played
                                                         >
                                                             {if all_watched {
@@ -1635,7 +1748,7 @@ pub fn TitleDetailView(
                                             view! {
                                                 <div
                                                     class="mh-season-strip"
-                                                    role="tablist"
+                                                    role="group"
                                                     aria-label="Seasons"
                                                 >
                                                     {list
@@ -1661,7 +1774,6 @@ pub fn TitleDetailView(
                                                             view! {
                                                                 <button
                                                                     type="button"
-                                                                    role="tab"
                                                                     class=move || {
                                                                         if active_season_id.get().as_deref()
                                                                             == Some(sid_active.as_str())
@@ -1671,7 +1783,7 @@ pub fn TitleDetailView(
                                                                             "mh-season-chip"
                                                                         }
                                                                     }
-                                                                    aria-selected=move || {
+                                                                    aria-pressed=move || {
                                                                         (active_season_id.get().as_deref()
                                                                             == Some(sid_aria.as_str()))
                                                                         .to_string()
@@ -1697,13 +1809,29 @@ pub fn TitleDetailView(
                                                                 >
                                                                     <span>{sname}</span>
                                                                     {if let Some(n) = unplayed {
+                                                                        let badge_title = if n == 1 {
+                                                                            "1 unwatched episode".to_string()
+                                                                        } else {
+                                                                            format!("{n} unwatched episodes")
+                                                                        };
                                                                         view! {
-                                                                            <span class="mh-season-badge">{n}</span>
+                                                                            <span
+                                                                                class="mh-season-badge"
+                                                                                title=badge_title
+                                                                            >
+                                                                                {n}
+                                                                                <span class="af-sr-only">" unwatched"</span>
+                                                                            </span>
                                                                         }
                                                                         .into_any()
                                                                     } else if s_played {
                                                                         view! {
-                                                                            <span class="mh-season-done" aria-label="Watched">
+                                                                            <span
+                                                                                class="mh-season-done"
+                                                                                role="img"
+                                                                                title="Watched"
+                                                                                aria-label="Watched"
+                                                                            >
                                                                                 <Icon
                                                                                     name=IconName::Check
                                                                                     class="af-icon--sm"
@@ -1855,7 +1983,7 @@ pub fn TitleDetailView(
                                                     <EmptyState
                                                         icon=IconName::LayoutGrid
                                                         title="This collection is empty"
-                                                        hint="Titles added to this collection in your media server will appear here."
+                                                        hint="Titles added to this collection in your library will appear here."
                                                     />
                                                 </div>
                                             }

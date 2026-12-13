@@ -607,11 +607,15 @@ fn ShelfHead(
     #[prop(optional, into)] meta: String,
     #[prop(optional)] rail_id: Option<&'static str>,
     #[prop(optional, into)] link_label: String,
+    #[prop(optional, into)] link_aria: String,
+    #[prop(optional)] link_href: Option<&'static str>,
     #[prop(optional)] link_icon: Option<IconName>,
     #[prop(optional)] on_link: Option<Callback<()>>,
 ) -> impl IntoView {
+    let ctx = crate::app();
     let title_for_prev = title.clone();
     let title_for_next = title.clone();
+    let link_aria_opt = (!link_aria.is_empty()).then_some(link_aria);
     view! {
         <div class="af-v2-section-head">
             <h2 class="af-v2-section-title">
@@ -646,11 +650,31 @@ fn ShelfHead(
                         </div>
                     }
                 })}
-                {on_link.map(|cb| {
+                {if let Some(href) = link_href {
+                    view! {
+                        <a
+                            class="af-v2-section-link"
+                            href=href
+                            aria-label=link_aria_opt.clone()
+                            on:click=move |ev| {
+                                if is_plain_primary_click(&ev) {
+                                    ev.prevent_default();
+                                    ctx.navigate(href);
+                                }
+                            }
+                        >
+                            {link_icon.map(|i| view! { <Icon name=i class="af-icon--sm" /> })}
+                            <span>{link_label.clone()}</span>
+                            <Icon name=IconName::ChevronRight class="af-icon--sm" />
+                        </a>
+                    }
+                    .into_any()
+                } else if let Some(cb) = on_link {
                     view! {
                         <button
                             type="button"
                             class="af-v2-section-link"
+                            aria-label=link_aria_opt.clone()
                             on:click=move |_| cb.run(())
                         >
                             {link_icon.map(|i| view! { <Icon name=i class="af-icon--sm" /> })}
@@ -658,7 +682,10 @@ fn ShelfHead(
                             <Icon name=IconName::ChevronRight class="af-icon--sm" />
                         </button>
                     }
-                })}
+                    .into_any()
+                } else {
+                    ().into_any()
+                }}
             </div>
         </div>
     }
@@ -1078,9 +1105,6 @@ pub fn HomePage() -> impl IntoView {
     let go_discuss = Callback::new(move |_| ctx.navigate("/discuss"));
     let go_issues = Callback::new(move |_| ctx.navigate("/issues"));
     let go_live = Callback::new(move |_| ctx.navigate("/discuss?channel=live-tv"));
-    let go_library_movies_added =
-        Callback::new(move |_| ctx.navigate("/library/movies?sort=added"));
-    let go_library_shows_added = Callback::new(move |_| ctx.navigate("/library/shows?sort=added"));
 
     let clear_search = move || {
         let kind = search_kind.get_untracked();
@@ -1727,7 +1751,8 @@ pub fn HomePage() -> impl IntoView {
                                             count=movies_count
                                             rail_id="shelf-rail-movies"
                                             link_label="See all"
-                                            on_link=go_library_movies_added
+                                            link_aria="See all recently added movies"
+                                            link_href="/library/movies?sort=added"
                                         />
                                         {if data.recent_movies.is_empty() {
                                             view! {
@@ -1762,7 +1787,8 @@ pub fn HomePage() -> impl IntoView {
                                             count=shows_count
                                             rail_id="shelf-rail-shows"
                                             link_label="See all"
-                                            on_link=go_library_shows_added
+                                            link_aria="See all recently added TV shows"
+                                            link_href="/library/shows?sort=added"
                                         />
                                         {if data.recent_shows.is_empty() {
                                             view! {
