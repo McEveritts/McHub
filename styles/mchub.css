@@ -15319,6 +15319,225 @@ html[data-theme="light"] .mh-player {
 /* === END: S3 backups phase 2 === */
 
 /* === BEGIN: Push devices === */
+.mh-push-devices {
+  display: grid;
+  gap: 10px;
+  padding-top: 14px;
+  border-top: 1px solid var(--af-v2-border-subtle);
+}
+
+.mh-push-devices-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.mh-push-devices-head-copy {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.mh-push-devices-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.mh-push-devices-title {
+  margin: 0;
+  font-size: var(--af-ts-sm);
+  font-weight: 600;
+  color: var(--af-fg-primary);
+}
+
+.mh-push-devices-sub {
+  margin: 0;
+  font-size: var(--af-ts-xs);
+  color: var(--af-fg-muted);
+  line-height: 1.4;
+}
+
+.mh-push-devices-refresh {
+  flex-shrink: 0;
+}
+
+.mh-push-devices-body {
+  display: grid;
+  gap: 8px;
+}
+
+.mh-push-devices-note {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: var(--af-radius-sm);
+  background-color: var(--af-v2-surface-2);
+  border: 1px solid var(--af-v2-border-subtle);
+  font-size: var(--af-ts-xs);
+  color: var(--af-fg-secondary);
+  line-height: 1.45;
+}
+
+.mh-push-devices-list {
+  display: grid;
+  gap: 8px;
+}
+
+.mh-push-devices-state {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: var(--af-radius-md);
+  background-color: var(--af-v2-surface-1);
+  border: 1px solid var(--af-v2-border-subtle);
+}
+
+.mh-push-devices-state-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border-radius: var(--af-radius-sm);
+  background-color: var(--af-v2-surface-2);
+  color: var(--af-fg-muted);
+  flex-shrink: 0;
+}
+
+.mh-push-devices-state-copy {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.mh-push-devices-state-title {
+  font-size: var(--af-ts-sm);
+  font-weight: 600;
+  color: var(--af-fg-primary);
+}
+
+.mh-push-devices-state-hint {
+  margin: 0;
+  font-size: var(--af-ts-xs);
+  color: var(--af-fg-muted);
+  line-height: 1.45;
+}
+
+.mh-push-device-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px;
+  border-radius: var(--af-radius-md);
+  background-color: var(--af-v2-surface-1);
+  border: 1px solid var(--af-v2-border-subtle);
+}
+
+.mh-push-device-row--current {
+  background-color: var(--af-v2-accent-soft);
+  border-color: var(--af-v2-accent-rule);
+}
+
+.mh-push-device-main {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.mh-push-device-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border-radius: var(--af-radius-sm);
+  background-color: var(--af-v2-surface-2);
+  color: var(--af-fg-secondary);
+  flex-shrink: 0;
+}
+
+.mh-push-device-row--current .mh-push-device-icon {
+  background-color: var(--af-surface-overlay);
+  color: var(--af-v2-accent-fg);
+}
+
+.mh-push-device-copy {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.mh-push-device-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.mh-push-device-label {
+  font-size: var(--af-ts-sm);
+  font-weight: 600;
+  color: var(--af-fg-primary);
+  word-break: break-word;
+}
+
+.mh-push-device-meta {
+  font-size: var(--af-ts-xs);
+  color: var(--af-fg-muted);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.35;
+}
+
+.mh-push-device-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  margin-left: auto;
+}
+
+.mh-push-device-confirm {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.mh-push-device-action-btn {
+  padding: 0 10px;
+}
+
+@media (max-width: 599px), (hover: none) and (pointer: coarse) {
+  .mh-push-devices-refresh {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .mh-push-device-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .mh-push-device-actions {
+    margin-left: 0;
+    justify-content: flex-end;
+  }
+
+  .mh-push-device-action-btn {
+    min-height: 44px;
+    min-width: 44px;
+    padding: 0 14px;
+  }
+}
 /* === END: Push devices === */
 
 /* === BEGIN: Live TV EPG === */
