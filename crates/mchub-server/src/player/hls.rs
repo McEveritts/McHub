@@ -13,6 +13,14 @@ pub type CanonicalQuery = Vec<(String, String)>;
 pub struct AllowedHlsVariant {
     /// Playlist filename (`"main.m3u8"` or `"live.m3u8"`).
     pub playlist: String,
+    /// Rewritten (auth-stripped) query string verbatim from `master.m3u8`.
+    pub raw_query: String,
+    /// Query string from `master.m3u8` with auth and pinned identifiers stripped verbatim.
+    pub raw_stripped_query: String,
+    /// True if the variant's own query already includes `runtimeTicks` or
+    /// `actualSegmentLengthTicks`, disabling the prefix fast-path so duplicate timing params are
+    /// always caught by the canonical path.
+    pub has_timing_keys: bool,
     /// Canonicalized non-auth, non-pinned query parameters.
     pub query: CanonicalQuery,
 }
@@ -44,40 +52,133 @@ impl HlsPathKind {
     }
 }
 
-fn is_auth_query_key_lower(lower: &str) -> bool {
-    lower == "apikey"
-        || lower == "api_key"
-        || lower.starts_with("x-emby-")
-        || lower.starts_with("x-mediabrowser-")
+fn is_auth_query_key_ci(key: &str) -> bool {
+    let k = key.trim();
+    k.eq_ignore_ascii_case("apikey")
+        || k.eq_ignore_ascii_case("api_key")
+        || (k.len() >= 7 && k.as_bytes()[..7].eq_ignore_ascii_case(b"x-emby-"))
+        || (k.len() >= 15 && k.as_bytes()[..15].eq_ignore_ascii_case(b"x-mediabrowser-"))
 }
 
-fn is_pinned_hls_query_key(lower: &str) -> bool {
-    matches!(
-        lower,
-        "deviceid" | "playsessionid" | "mediasourceid" | "livestreamid"
-    )
+fn is_pinned_hls_query_key_ci(key: &str) -> bool {
+    let k = key.trim();
+    k.eq_ignore_ascii_case("deviceid")
+        || k.eq_ignore_ascii_case("playsessionid")
+        || k.eq_ignore_ascii_case("mediasourceid")
+        || k.eq_ignore_ascii_case("livestreamid")
 }
 
 /// Returns true for query parameter names that may carry Jellyfin credentials.
 pub fn is_auth_query_key(raw_key: &str) -> bool {
+    if !raw_key.as_bytes().contains(&b'%') {
+        return is_auth_query_key_ci(raw_key);
+    }
+    let decoded = urlencoding::decode(raw_key);
+    is_auth_query_key_ci(decoded.as_deref().unwrap_or(raw_key))
+}
+
+fn is_auth_or_pinned_query_key(raw_key: &str) -> bool {
+    if !raw_key.as_bytes().contains(&b'%') {
+        return is_auth_query_key_ci(raw_key) || is_pinned_hls_query_key_ci(raw_key);
+    }
     let decoded = urlencoding::decode(raw_key);
     let key = decoded.as_deref().unwrap_or(raw_key);
-    let lower = key.trim().to_ascii_lowercase();
-    is_auth_query_key_lower(&lower)
+    is_auth_query_key_ci(key) || is_pinned_hls_query_key_ci(key)
+}
+
+/// Appends `raw_query` to `out` with Jellyfin authentication query parameters removed,
+/// preserving the percent-encoding of all remaining parameters. Avoids allocations when no `%`
+/// appears in keys and performs a single `push_str` when no auth keys or empty pairs are present.
+pub fn strip_auth_query_into(raw_query: &str, out: &mut String) {
+    if raw_query.is_empty() {
+        return;
+    }
+    let mut needs_filter = false;
+    for pair in raw_query.split('&') {
+        if pair.is_empty() {
+            needs_filter = true;
+            break;
+        }
+        let key = pair.split_once('=').map_or(pair, |(k, _)| k);
+        if is_auth_query_key(key) {
+            needs_filter = true;
+            break;
+        }
+    }
+    if !needs_filter {
+        out.push_str(raw_query);
+        return;
+    }
+    let mut first = true;
+    for pair in raw_query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let key = pair.split_once('=').map_or(pair, |(k, _)| k);
+        if is_auth_query_key(key) {
+            continue;
+        }
+        if !first {
+            out.push('&');
+        }
+        out.push_str(pair);
+        first = false;
+    }
 }
 
 /// Removes Jellyfin authentication query parameters from a raw query string (without leading `?`),
 /// preserving the percent-encoding of all remaining parameters.
 pub fn strip_auth_query(raw_query: &str) -> String {
-    raw_query
-        .split('&')
-        .filter(|pair| !pair.is_empty())
-        .filter(|pair| {
-            let key = pair.split_once('=').map_or(*pair, |(k, _)| k);
-            !is_auth_query_key(key)
-        })
-        .collect::<Vec<_>>()
-        .join("&")
+    let mut out = String::with_capacity(raw_query.len());
+    strip_auth_query_into(raw_query, &mut out);
+    out
+}
+
+fn strip_auth_and_pinned_query(raw_query: &str) -> String {
+    let mut out = String::with_capacity(raw_query.len());
+    let mut first = true;
+    for pair in raw_query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let key = pair.split_once('=').map_or(pair, |(k, _)| k);
+        if is_auth_or_pinned_query_key(key) {
+            continue;
+        }
+        if !first {
+            out.push('&');
+        }
+        out.push_str(pair);
+        first = false;
+    }
+    out
+}
+
+/// Precomputes the authoritative pinned-identifier query suffix appended to upstream HLS requests
+/// (`DeviceId=...&PlaySessionId=...&MediaSourceId=...[&LiveStreamId=...]`).
+pub fn build_pinned_hls_query_suffix(
+    device_id: &str,
+    play_session_id: &str,
+    media_source_id: &str,
+    live_stream_id: Option<&str>,
+) -> String {
+    let mut out = String::with_capacity(
+        64 + device_id.len()
+            + play_session_id.len()
+            + media_source_id.len()
+            + live_stream_id.map_or(0, |s| 14 + s.len()),
+    );
+    out.push_str("DeviceId=");
+    out.push_str(&urlencoding::encode(device_id));
+    out.push_str("&PlaySessionId=");
+    out.push_str(&urlencoding::encode(play_session_id));
+    out.push_str("&MediaSourceId=");
+    out.push_str(&urlencoding::encode(media_source_id));
+    if let Some(lsid) = live_stream_id {
+        out.push_str("&LiveStreamId=");
+        out.push_str(&urlencoding::encode(lsid));
+    }
+    out
 }
 
 fn is_allowed_jf_path_byte(b: u8) -> bool {
@@ -114,16 +215,29 @@ fn ids_match_jf(segment: &str, expected: &str) -> bool {
 }
 
 fn contains_traversal_or_control(raw_path: &str, allow_leading_slash: bool) -> bool {
-    if raw_path.is_empty()
-        || (!allow_leading_slash && raw_path.starts_with('/'))
-        || raw_path.contains(':')
-        || raw_path.contains("//")
-        || raw_path.contains('\\')
-        || raw_path.contains("..")
-        || raw_path.to_ascii_lowercase().contains("%25")
-        || raw_path.bytes().any(|b| b.is_ascii_control() || b == b' ')
-    {
+    let bytes = raw_path.as_bytes();
+    if bytes.is_empty() || (!allow_leading_slash && bytes[0] == b'/') {
         return true;
+    }
+    let mut has_percent = false;
+    let mut prev: u8 = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b':' || b == b'\\' || b == b' ' || b.is_ascii_control() {
+            return true;
+        }
+        if (b == b'/' && prev == b'/') || (b == b'.' && prev == b'.') {
+            return true;
+        }
+        if b == b'%' {
+            has_percent = true;
+            if bytes.get(i + 1) == Some(&b'2') && bytes.get(i + 2) == Some(&b'5') {
+                return true;
+            }
+        }
+        prev = b;
+    }
+    if !has_percent {
+        return false;
     }
     if let Ok(decoded) = urlencoding::decode(raw_path) {
         let d = decoded.as_ref();
@@ -360,6 +474,14 @@ fn is_valid_ticks_param(val: &str) -> bool {
     (1..=19).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
+fn decode_query_part(raw: &str) -> Result<std::borrow::Cow<'_, str>, ()> {
+    if !raw.as_bytes().contains(&b'%') {
+        Ok(std::borrow::Cow::Borrowed(raw))
+    } else {
+        urlencoding::decode(raw).map_err(|_| ())
+    }
+}
+
 /// Canonicalizes an HLS query string into a sorted multiset of `(lowercased_key, value)` pairs
 /// after percent-decoding, dropping auth keys and server-pinned identifiers (`DeviceId`,
 /// `PlaySessionId`, `MediaSourceId`, `LiveStreamId`).
@@ -368,14 +490,14 @@ pub fn canonicalize_variant_query(raw_query: &str) -> Result<CanonicalQuery, &'s
     for pair in raw_query.split('&').filter(|p| !p.is_empty()) {
         let (raw_k, raw_v) = pair.split_once('=').unwrap_or((pair, ""));
         let decoded_k =
-            urlencoding::decode(raw_k).map_err(|_| "Invalid percent-encoding in HLS query key")?;
-        let lower_k = decoded_k.trim().to_ascii_lowercase();
-        if is_auth_query_key_lower(&lower_k) || is_pinned_hls_query_key(&lower_k) {
+            decode_query_part(raw_k).map_err(|_| "Invalid percent-encoding in HLS query key")?;
+        let trimmed_k = decoded_k.trim();
+        if is_auth_query_key_ci(trimmed_k) || is_pinned_hls_query_key_ci(trimmed_k) {
             continue;
         }
-        let decoded_v = urlencoding::decode(raw_v)
-            .map_err(|_| "Invalid percent-encoding in HLS query value")?;
-        canonical.push((lower_k, decoded_v.into_owned()));
+        let decoded_v =
+            decode_query_part(raw_v).map_err(|_| "Invalid percent-encoding in HLS query value")?;
+        canonical.push((trimmed_k.to_ascii_lowercase(), decoded_v.into_owned()));
     }
     canonical.sort();
     Ok(canonical)
@@ -384,7 +506,7 @@ pub fn canonicalize_variant_query(raw_query: &str) -> Result<CanonicalQuery, &'s
 /// Extracts canonicalized `main.m3u8` and `live.m3u8` variant lines from a rewritten master
 /// playlist so subsequent non-master requests can be matched against Jellyfin-issued parameters.
 pub fn extract_hls_variants(rewritten_master: &str) -> Vec<AllowedHlsVariant> {
-    let mut variants = Vec::new();
+    let mut variants: Vec<AllowedHlsVariant> = Vec::new();
     for raw_line in rewritten_master.lines() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -397,15 +519,300 @@ pub fn extract_hls_variants(rewritten_master: &str) -> Vec<AllowedHlsVariant> {
         let Ok(query) = canonicalize_variant_query(raw_query) else {
             continue;
         };
-        let variant = AllowedHlsVariant {
-            playlist: path.to_string(),
-            query,
-        };
-        if !variants.contains(&variant) {
-            variants.push(variant);
+        if variants
+            .iter()
+            .any(|v| v.playlist == path && v.query == query)
+        {
+            continue;
         }
+        let has_timing_keys = query
+            .iter()
+            .any(|(k, _)| k == "runtimeticks" || k == "actualsegmentlengthticks");
+        let raw_stripped_query = strip_auth_and_pinned_query(raw_query);
+        variants.push(AllowedHlsVariant {
+            playlist: path.to_string(),
+            raw_query: raw_query.to_string(),
+            raw_stripped_query,
+            has_timing_keys,
+            query,
+        });
     }
     variants
+}
+
+enum TimingTailStatus {
+    Valid,
+    InvalidTiming,
+    Fallback,
+}
+
+fn validate_segment_timing_tail(tail: &str) -> TimingTailStatus {
+    let mut seen_runtime_ticks = false;
+    let mut seen_segment_len_ticks = false;
+    for pair in tail.split('&') {
+        if pair.is_empty() {
+            return TimingTailStatus::Fallback;
+        }
+        let Some((k, val)) = pair.split_once('=') else {
+            return TimingTailStatus::Fallback;
+        };
+        if k.as_bytes().contains(&b'%') || val.as_bytes().contains(&b'%') {
+            return TimingTailStatus::Fallback;
+        }
+        if k.eq_ignore_ascii_case("runtimeticks") {
+            if seen_runtime_ticks || !is_valid_ticks_param(val) {
+                return TimingTailStatus::InvalidTiming;
+            }
+            seen_runtime_ticks = true;
+        } else if k.eq_ignore_ascii_case("actualsegmentlengthticks") {
+            if seen_segment_len_ticks || !is_valid_ticks_param(val) {
+                return TimingTailStatus::InvalidTiming;
+            }
+            seen_segment_len_ticks = true;
+        } else {
+            return TimingTailStatus::Fallback;
+        }
+    }
+    TimingTailStatus::Valid
+}
+
+fn join_stripped_and_pinned(
+    stripped: &str,
+    timing_tail: Option<&str>,
+    pinned_suffix: &str,
+) -> String {
+    let extra_tail = timing_tail.filter(|t| !t.is_empty());
+    let cap = stripped.len() + extra_tail.map_or(0, |t| t.len() + 1) + pinned_suffix.len() + 2;
+    let mut out = String::with_capacity(cap);
+    if !stripped.is_empty() {
+        out.push_str(stripped);
+    }
+    if let Some(tail) = extra_tail {
+        if !out.is_empty() {
+            out.push('&');
+        }
+        out.push_str(tail);
+    }
+    if !pinned_suffix.is_empty() {
+        if !out.is_empty() {
+            out.push('&');
+        }
+        out.push_str(pinned_suffix);
+    }
+    out
+}
+
+#[derive(Eq)]
+enum StackLowerKey {
+    Stack([u8; 64], u8),
+    Heap(String),
+}
+
+impl StackLowerKey {
+    fn from_str(s: &str) -> Self {
+        if s.len() <= 64 {
+            let mut buf = [0u8; 64];
+            for (dst, &src) in buf.iter_mut().zip(s.as_bytes()) {
+                *dst = src.to_ascii_lowercase();
+            }
+            Self::Stack(buf, s.len() as u8)
+        } else {
+            Self::Heap(s.to_ascii_lowercase())
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Stack(buf, len) => std::str::from_utf8(&buf[..usize::from(*len)]).unwrap_or(""),
+            Self::Heap(s) => s.as_str(),
+        }
+    }
+}
+
+impl PartialEq for StackLowerKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl PartialOrd for StackLowerKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for StackLowerKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.as_str().cmp(other.as_str())
+    }
+}
+
+fn canonical_matches(
+    variant_query: &[(String, String)],
+    candidate: &[(StackLowerKey, std::borrow::Cow<'_, str>)],
+) -> bool {
+    variant_query.len() == candidate.len()
+        && variant_query
+            .iter()
+            .zip(candidate.iter())
+            .all(|((vk, vv), (ck, cv))| vk == ck.as_str() && vv == cv.as_ref())
+}
+
+/// Fast-path variant of [`sanitize_hls_client_query`] reusing a handle's precomputed
+/// `pinned_suffix`.
+pub fn sanitize_hls_client_query_with_suffix(
+    kind: HlsPathKind,
+    subpath: &str,
+    raw_query: Option<&str>,
+    allowed_variants: Option<&[AllowedHlsVariant]>,
+    pinned_suffix: &str,
+) -> Result<String, HlsQueryError> {
+    let raw = raw_query.unwrap_or("");
+    if raw.len() > MAX_HLS_QUERY_BYTES {
+        return Err(HlsQueryError::BadRequest(
+            "HLS query string exceeds 4 KiB limit",
+        ));
+    }
+    if !raw.bytes().all(is_allowed_hls_query_byte) {
+        return Err(HlsQueryError::BadRequest(
+            "HLS query string contains disallowed characters",
+        ));
+    }
+    if matches!(kind, HlsPathKind::LiveSegment(_)) {
+        return Ok(String::new());
+    }
+    let variants = allowed_variants
+        .filter(|v| !v.is_empty())
+        .ok_or(HlsQueryError::NotFound("HLS variant not found"))?;
+
+    // Zero-sort fast path: matches Jellyfin's verbatim master variant query (or stripped query),
+    // plus optional validated `runtimeTicks`/`actualSegmentLengthTicks` tail on VOD segments.
+    match kind {
+        HlsPathKind::MediaPlaylist => {
+            if let Some(v) = variants.iter().find(|v| {
+                v.playlist == subpath && (raw == v.raw_query || raw == v.raw_stripped_query)
+            }) {
+                return Ok(join_stripped_and_pinned(
+                    &v.raw_stripped_query,
+                    None,
+                    pinned_suffix,
+                ));
+            }
+        }
+        HlsPathKind::Segment(_) => {
+            for v in variants {
+                if v.has_timing_keys {
+                    continue;
+                }
+                for prefix in [v.raw_query.as_str(), v.raw_stripped_query.as_str()] {
+                    if raw == prefix {
+                        return Ok(join_stripped_and_pinned(
+                            &v.raw_stripped_query,
+                            None,
+                            pinned_suffix,
+                        ));
+                    }
+                    if !prefix.is_empty()
+                        && raw.starts_with(prefix)
+                        && raw.as_bytes().get(prefix.len()) == Some(&b'&')
+                    {
+                        let tail = &raw[prefix.len() + 1..];
+                        match validate_segment_timing_tail(tail) {
+                            TimingTailStatus::Valid => {
+                                return Ok(join_stripped_and_pinned(
+                                    &v.raw_stripped_query,
+                                    Some(tail),
+                                    pinned_suffix,
+                                ));
+                            }
+                            TimingTailStatus::InvalidTiming => {
+                                return Err(HlsQueryError::NotFound(
+                                    "Invalid HLS segment timing query",
+                                ));
+                            }
+                            TimingTailStatus::Fallback => {}
+                        }
+                    }
+                }
+            }
+        }
+        HlsPathKind::Master | HlsPathKind::LiveSegment(_) => {}
+    }
+
+    // Canonical fallback for reordered parameters, percent-encoded keys, or stripped spoofed keys.
+    let is_vod_segment = matches!(kind, HlsPathKind::Segment(_));
+    let mut seen_runtime_ticks = false;
+    let mut seen_segment_len_ticks = false;
+    let mut canonical: Vec<(StackLowerKey, std::borrow::Cow<'_, str>)> = Vec::with_capacity(24);
+    let mut forwarded: Vec<&str> = Vec::with_capacity(24);
+    let mut forwarded_bytes: usize = 0;
+
+    for pair in raw.split('&').filter(|p| !p.is_empty()) {
+        let (raw_k, opt_v) = match pair.split_once('=') {
+            Some((k, v)) => (k, Some(v)),
+            None => (pair, None),
+        };
+        let decoded_k = decode_query_part(raw_k).map_err(|_| {
+            HlsQueryError::BadRequest("HLS query string contains invalid percent-encoding")
+        })?;
+        let trimmed_k = decoded_k.trim();
+        if is_auth_query_key_ci(trimmed_k) || is_pinned_hls_query_key_ci(trimmed_k) {
+            continue;
+        }
+        let decoded_v = decode_query_part(opt_v.unwrap_or("")).map_err(|_| {
+            HlsQueryError::BadRequest("HLS query string contains invalid percent-encoding")
+        })?;
+        if is_vod_segment && trimmed_k.eq_ignore_ascii_case("runtimeticks") {
+            if seen_runtime_ticks || opt_v.is_none() || !is_valid_ticks_param(&decoded_v) {
+                return Err(HlsQueryError::NotFound("Invalid HLS segment timing query"));
+            }
+            seen_runtime_ticks = true;
+            forwarded.push(pair);
+            forwarded_bytes += pair.len() + 1;
+            continue;
+        }
+        if is_vod_segment && trimmed_k.eq_ignore_ascii_case("actualsegmentlengthticks") {
+            if seen_segment_len_ticks || opt_v.is_none() || !is_valid_ticks_param(&decoded_v) {
+                return Err(HlsQueryError::NotFound("Invalid HLS segment timing query"));
+            }
+            seen_segment_len_ticks = true;
+            forwarded.push(pair);
+            forwarded_bytes += pair.len() + 1;
+            continue;
+        }
+        canonical.push((StackLowerKey::from_str(trimmed_k), decoded_v));
+        forwarded.push(pair);
+        forwarded_bytes += pair.len() + 1;
+    }
+
+    canonical.sort();
+    let matched = match kind {
+        HlsPathKind::MediaPlaylist => variants
+            .iter()
+            .any(|v| v.playlist == subpath && canonical_matches(&v.query, &canonical)),
+        HlsPathKind::Segment(_) => variants
+            .iter()
+            .any(|v| canonical_matches(&v.query, &canonical)),
+        HlsPathKind::Master | HlsPathKind::LiveSegment(_) => false,
+    };
+    if !matched {
+        return Err(HlsQueryError::NotFound("HLS variant not found"));
+    }
+
+    let mut out = String::with_capacity(forwarded_bytes + pinned_suffix.len());
+    for pair in forwarded {
+        if !out.is_empty() {
+            out.push('&');
+        }
+        out.push_str(pair);
+    }
+    if !pinned_suffix.is_empty() {
+        if !out.is_empty() {
+            out.push('&');
+        }
+        out.push_str(pinned_suffix);
+    }
+    Ok(out)
 }
 
 /// Validates and sanitizes a client-supplied HLS query string for non-master paths:
@@ -431,94 +838,19 @@ pub fn sanitize_hls_client_query(
     media_source_id: &str,
     live_stream_id: Option<&str>,
 ) -> Result<String, HlsQueryError> {
-    let raw = raw_query.unwrap_or("");
-    if raw.len() > MAX_HLS_QUERY_BYTES {
-        return Err(HlsQueryError::BadRequest(
-            "HLS query string exceeds 4 KiB limit",
-        ));
-    }
-    if !raw.bytes().all(is_allowed_hls_query_byte) {
-        return Err(HlsQueryError::BadRequest(
-            "HLS query string contains disallowed characters",
-        ));
-    }
-    if matches!(kind, HlsPathKind::LiveSegment(_)) {
-        return Ok(String::new());
-    }
-    let variants = allowed_variants
-        .filter(|v| !v.is_empty())
-        .ok_or(HlsQueryError::NotFound("HLS variant not found"))?;
-
-    let is_vod_segment = matches!(kind, HlsPathKind::Segment(_));
-    let mut seen_runtime_ticks = false;
-    let mut seen_segment_len_ticks = false;
-    let mut canonical = Vec::new();
-    let mut forwarded = Vec::new();
-
-    for pair in raw.split('&').filter(|p| !p.is_empty()) {
-        let (raw_k, opt_v) = match pair.split_once('=') {
-            Some((k, v)) => (k, Some(v)),
-            None => (pair, None),
-        };
-        let decoded_k = urlencoding::decode(raw_k).map_err(|_| {
-            HlsQueryError::BadRequest("HLS query string contains invalid percent-encoding")
-        })?;
-        let lower_k = decoded_k.trim().to_ascii_lowercase();
-        if is_auth_query_key_lower(&lower_k) || is_pinned_hls_query_key(&lower_k) {
-            continue;
-        }
-        let decoded_v = urlencoding::decode(opt_v.unwrap_or("")).map_err(|_| {
-            HlsQueryError::BadRequest("HLS query string contains invalid percent-encoding")
-        })?;
-        if is_vod_segment && lower_k == "runtimeticks" {
-            if seen_runtime_ticks || opt_v.is_none() || !is_valid_ticks_param(&decoded_v) {
-                return Err(HlsQueryError::NotFound("Invalid HLS segment timing query"));
-            }
-            seen_runtime_ticks = true;
-            forwarded.push(pair.to_string());
-            continue;
-        }
-        if is_vod_segment && lower_k == "actualsegmentlengthticks" {
-            if seen_segment_len_ticks || opt_v.is_none() || !is_valid_ticks_param(&decoded_v) {
-                return Err(HlsQueryError::NotFound("Invalid HLS segment timing query"));
-            }
-            seen_segment_len_ticks = true;
-            forwarded.push(pair.to_string());
-            continue;
-        }
-        canonical.push((lower_k, decoded_v.into_owned()));
-        forwarded.push(pair.to_string());
-    }
-
-    canonical.sort();
-    let matched = match kind {
-        HlsPathKind::MediaPlaylist => variants
-            .iter()
-            .any(|v| v.playlist == subpath && v.query == canonical),
-        HlsPathKind::Segment(_) => variants.iter().any(|v| v.query == canonical),
-        HlsPathKind::Master | HlsPathKind::LiveSegment(_) => false,
-    };
-    if !matched {
-        return Err(HlsQueryError::NotFound("HLS variant not found"));
-    }
-
-    forwarded.push(format!("DeviceId={}", urlencoding::encode(device_id)));
-    forwarded.push(format!(
-        "PlaySessionId={}",
-        urlencoding::encode(play_session_id)
-    ));
-    forwarded.push(format!(
-        "MediaSourceId={}",
-        urlencoding::encode(media_source_id)
-    ));
-    if let Some(lsid) = live_stream_id {
-        forwarded.push(format!("LiveStreamId={}", urlencoding::encode(lsid)));
-    }
-    Ok(forwarded.join("&"))
+    let pinned_suffix =
+        build_pinned_hls_query_suffix(device_id, play_session_id, media_source_id, live_stream_id);
+    sanitize_hls_client_query_with_suffix(
+        kind,
+        subpath,
+        raw_query,
+        allowed_variants,
+        &pinned_suffix,
+    )
 }
 
-fn sanitize_playlist_uri(raw_uri: &str) -> Result<String, &'static str> {
-    if raw_uri.is_empty() || raw_uri.contains('#') {
+fn sanitize_playlist_uri_into(raw_uri: &str, out: &mut String) -> Result<(), &'static str> {
+    if raw_uri.is_empty() || raw_uri.as_bytes().contains(&b'#') {
         return Err("Invalid playlist URI");
     }
     let (path, raw_query) = match raw_uri.split_once('?') {
@@ -528,15 +860,19 @@ fn sanitize_playlist_uri(raw_uri: &str) -> Result<String, &'static str> {
     if contains_traversal_or_control(path, false) {
         return Err("Playlist URI must be a safe relative path");
     }
+    out.push_str(path);
     if let Some(q) = raw_query {
         if q.bytes().any(|b| b.is_ascii_control() || b == b' ') {
             return Err("Playlist URI query contains invalid characters");
         }
-        let cleaned = strip_auth_query(q);
-        Ok(join_path_and_query(path, &cleaned))
-    } else {
-        Ok(path.to_string())
+        let len_before = out.len();
+        out.push('?');
+        strip_auth_query_into(q, out);
+        if out.len() == len_before + 1 {
+            out.truncate(len_before);
+        }
     }
+    Ok(())
 }
 
 fn check_key_tag_method(attrs: &str) -> Result<(), &'static str> {
@@ -578,45 +914,43 @@ fn is_uri_attribute_name(name: &[u8]) -> bool {
 }
 
 /// Rewrites every quoted URI-bearing attribute (any attribute whose ASCII name ends with `URI`,
-/// plus `X-ASSET-LIST`) inside an `#EXT-...` tag line using byte-safe boundary scanning.
-fn rewrite_tag_uri_attributes(line: &str) -> Result<String, &'static str> {
+/// plus `X-ASSET-LIST`) inside an `#EXT-...` tag line directly into `out` using byte-safe
+/// boundary scanning (UTF-8 multi-byte sequences have high bit set so ASCII scans never split them).
+fn rewrite_tag_uri_attributes_into(line: &str, out: &mut String) -> Result<(), &'static str> {
     let Some(colon_idx) = line.find(':') else {
-        return Ok(line.to_string());
+        out.push_str(line);
+        return Ok(());
     };
     let bytes = line.as_bytes();
-    let mut out = String::with_capacity(line.len());
+    let mut copy_start = 0usize;
     let mut pos = colon_idx + 1;
-    out.push_str(&line[..pos]);
-
     let mut in_quotes = false;
+
     while pos < bytes.len() {
         let b = bytes[pos];
         if in_quotes {
-            let ch = line[pos..].chars().next().ok_or("Invalid UTF-8")?;
-            if ch == '"' {
+            if b == b'"' {
                 in_quotes = false;
             }
-            out.push(ch);
-            pos += ch.len_utf8();
+            pos += 1;
             continue;
         }
         if b == b'"' {
             in_quotes = true;
-            out.push('"');
             pos += 1;
             continue;
         }
         let at_attr_boundary =
             pos == colon_idx + 1 || matches!(bytes[pos - 1], b',' | b' ' | b'\t');
-        if at_attr_boundary {
-            let mut name_end = pos;
+        if at_attr_boundary && (b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
+            let mut name_end = pos + 1;
             while name_end < bytes.len()
                 && (bytes[name_end].is_ascii_alphanumeric()
                     || matches!(bytes[name_end], b'-' | b'_'))
             {
                 name_end += 1;
             }
-            if name_end > pos && is_uri_attribute_name(&bytes[pos..name_end]) {
+            if is_uri_attribute_name(&bytes[pos..name_end]) {
                 let mut eq = name_end;
                 while matches!(bytes.get(eq), Some(b' ' | b'\t')) {
                     eq += 1;
@@ -632,40 +966,43 @@ fn rewrite_tag_uri_attributes(line: &str) -> Result<String, &'static str> {
                             return Err("Unterminated URI attribute in HLS playlist");
                         };
                         let raw_uri = &line[uri_start..uri_start + rel_end];
-                        let clean_uri = sanitize_playlist_uri(raw_uri)?;
-                        out.push_str(&line[pos..uri_start]);
-                        out.push_str(&clean_uri);
+                        out.push_str(&line[copy_start..uri_start]);
+                        sanitize_playlist_uri_into(raw_uri, out)?;
                         out.push('"');
                         pos = uri_start + rel_end + 1;
+                        copy_start = pos;
                         continue;
                     }
                 }
             }
+            pos = name_end;
+            continue;
         }
-        // Preserve multi-byte UTF-8 characters safely.
-        let ch = line[pos..].chars().next().ok_or("Invalid UTF-8")?;
-        out.push(ch);
-        pos += ch.len_utf8();
+        pos += 1;
     }
 
     if in_quotes {
         return Err("Unterminated quoted attribute in HLS playlist");
     }
-    Ok(out)
+    out.push_str(&line[copy_start..]);
+    Ok(())
 }
 
-fn is_dropped_hls_tag(upper_line: &str) -> bool {
-    const DROPPED: [&str; 4] = [
-        "#EXT-X-IMAGE-STREAM-INF",
-        "#EXT-X-I-FRAME-STREAM-INF",
-        "#EXT-X-CONTENT-STEERING",
-        "#EXT-X-DATERANGE",
+fn matches_hls_tag_ci(line: &str, tag: &[u8]) -> bool {
+    let b = line.as_bytes();
+    b.len() >= tag.len()
+        && b[..tag.len()].eq_ignore_ascii_case(tag)
+        && (b.len() == tag.len() || b[tag.len()] == b':')
+}
+
+fn is_dropped_hls_tag(line: &str) -> bool {
+    const DROPPED: [&[u8]; 4] = [
+        b"#EXT-X-IMAGE-STREAM-INF",
+        b"#EXT-X-I-FRAME-STREAM-INF",
+        b"#EXT-X-CONTENT-STEERING",
+        b"#EXT-X-DATERANGE",
     ];
-    DROPPED.iter().any(|tag| {
-        upper_line
-            .strip_prefix(tag)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
-    })
+    DROPPED.iter().any(|tag| matches_hls_tag_ci(line, tag))
 }
 
 /// Validates and rewrites an HLS playlist according to `docs/NATIVE_PLAYER.md` §4.6:
@@ -676,37 +1013,42 @@ fn is_dropped_hls_tag(upper_line: &str) -> bool {
 ///   is strictly relative (no leading `/`, no scheme, no `..`, no `\`, no `%25`) and strips auth
 ///   query keys.
 pub fn rewrite_hls_playlist(raw: &str) -> Result<String, &'static str> {
-    let mut lines = Vec::new();
+    let mut out = String::with_capacity(raw.len() + 1);
+    let mut line_count = 0usize;
     for raw_line in raw.split('\n') {
         let line = raw_line.trim_end_matches('\r');
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        if trimmed.starts_with('#') {
-            let upper = trimmed.to_ascii_uppercase();
-            if is_dropped_hls_tag(&upper) {
+        if trimmed.as_bytes()[0] == b'#' {
+            if is_dropped_hls_tag(trimmed) {
                 continue;
             }
-            if upper == "#EXT-X-KEY" || upper == "#EXT-X-SESSION-KEY" {
-                return Err("Encrypted HLS playlists are not supported");
+            if matches_hls_tag_ci(trimmed, b"#EXT-X-KEY")
+                || matches_hls_tag_ci(trimmed, b"#EXT-X-SESSION-KEY")
+            {
+                let Some(idx) = trimmed.find(':') else {
+                    return Err("Encrypted HLS playlists are not supported");
+                };
+                check_key_tag_method(&trimmed[idx + 1..])?;
             }
-            if let Some(idx) = trimmed.find(':') {
-                let tag = &upper[..idx];
-                if tag == "#EXT-X-KEY" || tag == "#EXT-X-SESSION-KEY" {
-                    check_key_tag_method(&trimmed[idx + 1..])?;
-                }
+            if !trimmed.as_bytes().contains(&b'"') {
+                out.push_str(trimmed);
+            } else {
+                rewrite_tag_uri_attributes_into(trimmed, &mut out)?;
             }
-            lines.push(rewrite_tag_uri_attributes(trimmed)?);
+            out.push('\n');
+            line_count += 1;
         } else {
-            lines.push(sanitize_playlist_uri(trimmed)?);
+            sanitize_playlist_uri_into(trimmed, &mut out)?;
+            out.push('\n');
+            line_count += 1;
         }
     }
-    if lines.is_empty() {
+    if line_count == 0 {
         return Err("Empty HLS playlist");
     }
-    let mut out = lines.join("\n");
-    out.push('\n');
     Ok(out)
 }
 
@@ -1121,5 +1463,87 @@ mod tests {
         // Double encoding blocked via %25 rejection.
         assert!(validate_jf_relative_path("/Videos/a/%252e%252e/System/Configuration").is_none());
         assert!(rewrite_hls_playlist("#EXTM3U\nhls1/%252e%252e/0.mp4\n").is_err());
+    }
+
+    #[test]
+    fn hls_fast_path_matches_real_jellyfin_vod_queries_and_rejects_tampering() {
+        let raw_variant_q = "DeviceId=fixture-device&MediaSourceId=ms1&VideoCodec=h264&AudioCodec=aac&PlaySessionId=ps1&TranscodeReasons=ContainerNotSupported%2CAudioCodecNotSupported";
+        let master =
+            format!("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\nmain.m3u8?{raw_variant_q}\n");
+        let variants = extract_hls_variants(&master);
+        assert_eq!(variants.len(), 1);
+        assert_eq!(variants[0].raw_query, raw_variant_q);
+        assert_eq!(
+            variants[0].raw_stripped_query,
+            "VideoCodec=h264&AudioCodec=aac&TranscodeReasons=ContainerNotSupported%2CAudioCodecNotSupported"
+        );
+        let suffix = build_pinned_hls_query_suffix("real-dev", "real-ps", "real-ms", None);
+
+        // Media playlist fast path (verbatim raw_query) replaces pinned identifiers.
+        let pl_out = sanitize_hls_client_query_with_suffix(
+            HlsPathKind::MediaPlaylist,
+            "main.m3u8",
+            Some(raw_variant_q),
+            Some(&variants),
+            &suffix,
+        )
+        .unwrap();
+        assert_eq!(
+            pl_out,
+            "VideoCodec=h264&AudioCodec=aac&TranscodeReasons=ContainerNotSupported%2CAudioCodecNotSupported&DeviceId=real-dev&PlaySessionId=real-ps&MediaSourceId=real-ms"
+        );
+
+        // VOD segment fast path (verbatim prefix + timing params).
+        let seg_q =
+            format!("{raw_variant_q}&runtimeTicks=60000000&actualSegmentLengthTicks=60000000");
+        let seg_out = sanitize_hls_client_query_with_suffix(
+            HlsPathKind::Segment("video/mp4"),
+            "hls1/main/1.mp4",
+            Some(&seg_q),
+            Some(&variants),
+            &suffix,
+        )
+        .unwrap();
+        assert_eq!(
+            seg_out,
+            "VideoCodec=h264&AudioCodec=aac&TranscodeReasons=ContainerNotSupported%2CAudioCodecNotSupported&runtimeTicks=60000000&actualSegmentLengthTicks=60000000&DeviceId=real-dev&PlaySessionId=real-ps&MediaSourceId=real-ms"
+        );
+
+        // Duplicate or invalid timing params on fast path still rejected as NotFound.
+        let dup_q = format!("{raw_variant_q}&runtimeTicks=0&runtimeTicks=1");
+        assert!(matches!(
+            sanitize_hls_client_query_with_suffix(
+                HlsPathKind::Segment("video/mp4"),
+                "hls1/main/1.mp4",
+                Some(&dup_q),
+                Some(&variants),
+                &suffix,
+            ),
+            Err(HlsQueryError::NotFound(_))
+        ));
+        let bad_q = format!("{raw_variant_q}&runtimeTicks=bad");
+        assert!(matches!(
+            sanitize_hls_client_query_with_suffix(
+                HlsPathKind::Segment("video/mp4"),
+                "hls1/main/1.mp4",
+                Some(&bad_q),
+                Some(&variants),
+                &suffix,
+            ),
+            Err(HlsQueryError::NotFound(_))
+        ));
+
+        // Reordered parameters still succeed via canonical fallback and enforce pinning.
+        let reordered = "AudioCodec=aac&VideoCodec=h264&DeviceId=spoof&TranscodeReasons=ContainerNotSupported,AudioCodecNotSupported&runtimeTicks=0";
+        let fallback_out = sanitize_hls_client_query_with_suffix(
+            HlsPathKind::Segment("video/mp4"),
+            "hls1/main/0.mp4",
+            Some(reordered),
+            Some(&variants),
+            &suffix,
+        )
+        .unwrap();
+        assert!(!fallback_out.contains("spoof"));
+        assert!(fallback_out.ends_with(&suffix));
     }
 }

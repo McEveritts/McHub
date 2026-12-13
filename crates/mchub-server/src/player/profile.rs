@@ -4,6 +4,7 @@
 
 use mchub_models::{ClientMediaCapabilities, CodecHdrSupport, VideoCodecSupport};
 use serde::Serialize;
+use std::borrow::Cow;
 
 pub const DEFAULT_MAX_STREAMING_BITRATE: u64 = 120_000_000;
 
@@ -41,7 +42,7 @@ pub struct TranscodingProfile {
     pub protocol: &'static str,
     pub context: &'static str,
     pub min_segments: i32,
-    pub max_audio_channels: String,
+    pub max_audio_channels: &'static str,
     pub break_on_non_key_frames: bool,
     pub enable_audio_vbr_encoding: bool,
 }
@@ -63,7 +64,7 @@ pub struct CodecProfile {
 pub struct ProfileCondition {
     pub condition: &'static str,
     pub property: &'static str,
-    pub value: String,
+    pub value: Cow<'static, str>,
     pub is_required: bool,
 }
 
@@ -79,13 +80,78 @@ pub struct SubtitleProfile {
 fn cond(
     condition: &'static str,
     property: &'static str,
-    value: impl Into<String>,
+    value: impl Into<Cow<'static, str>>,
 ) -> ProfileCondition {
     ProfileCondition {
         condition,
         property,
         value: value.into(),
         is_required: false,
+    }
+}
+
+fn channels_str(channels: u8) -> &'static str {
+    match channels {
+        1 => "1",
+        2 => "2",
+        3 => "3",
+        4 => "4",
+        5 => "5",
+        6 => "6",
+        7 => "7",
+        _ => "8",
+    }
+}
+
+struct StackStrList<const N: usize> {
+    items: [&'static str; N],
+    len: usize,
+}
+
+impl<const N: usize> StackStrList<N> {
+    fn new() -> Self {
+        Self {
+            items: [""; N],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, item: &'static str) {
+        if self.len < N {
+            self.items[self.len] = item;
+            self.len += 1;
+        }
+    }
+
+    fn push_unique(&mut self, item: &'static str) {
+        if !self.items[..self.len].contains(&item) {
+            self.push(item);
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn join(&self, sep: char) -> String {
+        let slice = &self.items[..self.len];
+        let cap: usize = slice.iter().map(|s| s.len()).sum::<usize>() + self.len.saturating_sub(1);
+        let mut out = String::with_capacity(cap);
+        for (i, s) in slice.iter().enumerate() {
+            if i > 0 {
+                out.push(sep);
+            }
+            out.push_str(s);
+        }
+        out
+    }
+
+    fn join_cow(&self, sep: char) -> Cow<'static, str> {
+        if self.len == 1 {
+            Cow::Borrowed(self.items[0])
+        } else {
+            Cow::Owned(self.join(sep))
+        }
     }
 }
 
@@ -103,110 +169,107 @@ pub fn effective_max_audio_channels(caps: &ClientMediaCapabilities) -> u8 {
     }
 }
 
-fn push_unique(out: &mut Vec<&'static str>, item: &'static str) {
-    if !out.contains(&item) {
-        out.push(item);
-    }
-}
-
-fn hevc_range_types(v: &VideoCodecSupport) -> String {
-    let mut ranges = vec!["SDR"];
+fn hevc_range_types(v: &VideoCodecSupport) -> Cow<'static, str> {
+    let mut ranges = StackStrList::<12>::new();
+    ranges.push("SDR");
     let hdr = if v.hevc_main10 {
         v.effective_hevc_hdr()
     } else {
         CodecHdrSupport::default()
     };
     if hdr.hdr10 {
-        push_unique(&mut ranges, "HDR10");
+        ranges.push_unique("HDR10");
     }
     if hdr.hdr10_plus {
-        push_unique(&mut ranges, "HDR10Plus");
+        ranges.push_unique("HDR10Plus");
     }
     if hdr.hlg {
-        push_unique(&mut ranges, "HLG");
+        ranges.push_unique("HLG");
     }
     for &profile in &v.dolby_vision_hevc_profiles {
         match profile {
-            5 => push_unique(&mut ranges, "DOVI"),
+            5 => ranges.push_unique("DOVI"),
             7 => {
                 if hdr.hdr10 {
-                    push_unique(&mut ranges, "DOVIWithHDR10");
-                    push_unique(&mut ranges, "DOVIWithEL");
+                    ranges.push_unique("DOVIWithHDR10");
+                    ranges.push_unique("DOVIWithEL");
                 }
                 if hdr.hdr10_plus {
-                    push_unique(&mut ranges, "DOVIWithHDR10Plus");
-                    push_unique(&mut ranges, "DOVIWithELHDR10Plus");
+                    ranges.push_unique("DOVIWithHDR10Plus");
+                    ranges.push_unique("DOVIWithELHDR10Plus");
                 }
                 if hdr.hlg {
-                    push_unique(&mut ranges, "DOVIWithHLG");
+                    ranges.push_unique("DOVIWithHLG");
                 }
-                push_unique(&mut ranges, "DOVIWithSDR");
+                ranges.push_unique("DOVIWithSDR");
             }
             8 => {
                 if hdr.hdr10 {
-                    push_unique(&mut ranges, "DOVIWithHDR10");
+                    ranges.push_unique("DOVIWithHDR10");
                 }
                 if hdr.hdr10_plus {
-                    push_unique(&mut ranges, "DOVIWithHDR10Plus");
+                    ranges.push_unique("DOVIWithHDR10Plus");
                 }
                 if hdr.hlg {
-                    push_unique(&mut ranges, "DOVIWithHLG");
+                    ranges.push_unique("DOVIWithHLG");
                 }
-                push_unique(&mut ranges, "DOVIWithSDR");
+                ranges.push_unique("DOVIWithSDR");
             }
             _ => {}
         }
     }
-    ranges.join("|")
+    ranges.join_cow('|')
 }
 
-fn av1_range_types(v: &VideoCodecSupport) -> String {
-    let mut ranges = vec!["SDR"];
+fn av1_range_types(v: &VideoCodecSupport) -> Cow<'static, str> {
+    let mut ranges = StackStrList::<10>::new();
+    ranges.push("SDR");
     let hdr = if v.av1_main10 {
         v.effective_av1_hdr()
     } else {
         CodecHdrSupport::default()
     };
     if hdr.hdr10 {
-        push_unique(&mut ranges, "HDR10");
+        ranges.push_unique("HDR10");
     }
     if hdr.hdr10_plus {
-        push_unique(&mut ranges, "HDR10Plus");
+        ranges.push_unique("HDR10Plus");
     }
     if hdr.hlg {
-        push_unique(&mut ranges, "HLG");
+        ranges.push_unique("HLG");
     }
     if v.dolby_vision_av1 {
-        push_unique(&mut ranges, "DOVI");
+        ranges.push_unique("DOVI");
         if hdr.hdr10 {
-            push_unique(&mut ranges, "DOVIWithHDR10");
+            ranges.push_unique("DOVIWithHDR10");
         }
         if hdr.hdr10_plus {
-            push_unique(&mut ranges, "DOVIWithHDR10Plus");
+            ranges.push_unique("DOVIWithHDR10Plus");
         }
         if hdr.hlg {
-            push_unique(&mut ranges, "DOVIWithHLG");
+            ranges.push_unique("DOVIWithHLG");
         }
-        push_unique(&mut ranges, "DOVIWithSDR");
+        ranges.push_unique("DOVIWithSDR");
     }
-    ranges.join("|")
+    ranges.join_cow('|')
 }
 
-fn vp9_range_types(v: &VideoCodecSupport) -> String {
-    let mut ranges = vec!["SDR"];
+fn vp9_range_types(v: &VideoCodecSupport) -> Cow<'static, str> {
+    let mut ranges = StackStrList::<4>::new();
+    ranges.push("SDR");
     if v.vp9_profile2 {
         let hdr = v.effective_vp9_hdr();
         if hdr.hdr10 {
-            push_unique(&mut ranges, "HDR10");
+            ranges.push_unique("HDR10");
         }
         if hdr.hdr10_plus {
-            push_unique(&mut ranges, "HDR10Plus");
+            ranges.push_unique("HDR10Plus");
         }
         if hdr.hlg {
-            push_unique(&mut ranges, "HLG");
+            ranges.push_unique("HLG");
         }
     }
-    ranges.join("|")
+    ranges.join_cow('|')
 }
 
 /// Builds a Jellyfin 12.4 [`DeviceProfile`] reflecting browser decode capabilities.
@@ -219,13 +282,14 @@ pub fn build_device_profile(
 ) -> DeviceProfile {
     let max_bitrate = clamp_jellyfin_bitrate(max_streaming_bitrate);
     let max_channels = effective_max_audio_channels(caps);
+    let max_channels_str = channels_str(max_channels);
     let v = &caps.video;
     let a = &caps.audio;
 
-    let mut direct_play_profiles = Vec::new();
+    let mut direct_play_profiles = Vec::with_capacity(5);
 
     if caps.containers.mp4 {
-        let mut vc = Vec::new();
+        let mut vc = StackStrList::<4>::new();
         if v.h264 {
             vc.push("h264");
         }
@@ -238,7 +302,7 @@ pub fn build_device_profile(
         if v.vp9 {
             vc.push("vp9");
         }
-        let mut ac = Vec::new();
+        let mut ac = StackStrList::<7>::new();
         if a.aac {
             ac.push("aac");
         }
@@ -264,14 +328,14 @@ pub fn build_device_profile(
             direct_play_profiles.push(DirectPlayProfile {
                 container: "mp4,m4v",
                 profile_type: "Video",
-                video_codec: vc.join(","),
-                audio_codec: ac.join(","),
+                video_codec: vc.join(','),
+                audio_codec: ac.join(','),
             });
         }
     }
 
     if caps.containers.webm {
-        let mut vc = Vec::new();
+        let mut vc = StackStrList::<3>::new();
         if v.vp8 {
             vc.push("vp8");
         }
@@ -281,7 +345,7 @@ pub fn build_device_profile(
         if v.av1 {
             vc.push("av1");
         }
-        let mut ac = Vec::new();
+        let mut ac = StackStrList::<2>::new();
         if a.opus {
             ac.push("opus");
         }
@@ -292,14 +356,14 @@ pub fn build_device_profile(
             direct_play_profiles.push(DirectPlayProfile {
                 container: "webm",
                 profile_type: "Video",
-                video_codec: vc.join(","),
-                audio_codec: ac.join(","),
+                video_codec: vc.join(','),
+                audio_codec: ac.join(','),
             });
         }
     }
 
     if caps.containers.mkv {
-        let mut vc = Vec::new();
+        let mut vc = StackStrList::<7>::new();
         if v.h264 {
             vc.push("h264");
         }
@@ -321,7 +385,7 @@ pub fn build_device_profile(
         if v.vc1 {
             vc.push("vc1");
         }
-        let mut ac = Vec::new();
+        let mut ac = StackStrList::<12>::new();
         if a.aac {
             ac.push("aac");
         }
@@ -360,14 +424,14 @@ pub fn build_device_profile(
             direct_play_profiles.push(DirectPlayProfile {
                 container: "mkv",
                 profile_type: "Video",
-                video_codec: vc.join(","),
-                audio_codec: ac.join(","),
+                video_codec: vc.join(','),
+                audio_codec: ac.join(','),
             });
         }
     }
 
     if caps.containers.mov {
-        let mut vc = Vec::new();
+        let mut vc = StackStrList::<4>::new();
         if v.h264 {
             vc.push("h264");
         }
@@ -380,7 +444,7 @@ pub fn build_device_profile(
         if v.vp9 {
             vc.push("vp9");
         }
-        let mut ac = Vec::new();
+        let mut ac = StackStrList::<7>::new();
         if a.aac {
             ac.push("aac");
         }
@@ -406,14 +470,14 @@ pub fn build_device_profile(
             direct_play_profiles.push(DirectPlayProfile {
                 container: "mov",
                 profile_type: "Video",
-                video_codec: vc.join(","),
-                audio_codec: ac.join(","),
+                video_codec: vc.join(','),
+                audio_codec: ac.join(','),
             });
         }
     }
 
     if caps.containers.ts {
-        let mut vc = Vec::new();
+        let mut vc = StackStrList::<4>::new();
         if v.h264 {
             vc.push("h264");
         }
@@ -426,7 +490,7 @@ pub fn build_device_profile(
         if v.vc1 {
             vc.push("vc1");
         }
-        let mut ac = Vec::new();
+        let mut ac = StackStrList::<5>::new();
         if a.aac {
             ac.push("aac");
         }
@@ -446,15 +510,15 @@ pub fn build_device_profile(
             direct_play_profiles.push(DirectPlayProfile {
                 container: "ts",
                 profile_type: "Video",
-                video_codec: vc.join(","),
-                audio_codec: ac.join(","),
+                video_codec: vc.join(','),
+                audio_codec: ac.join(','),
             });
         }
     }
 
-    let mut transcoding_profiles = Vec::new();
+    let mut transcoding_profiles = Vec::with_capacity(2);
     let hls = &caps.hls;
-    let mut hls_vc = Vec::new();
+    let mut hls_vc = StackStrList::<3>::new();
     if hls.h264 {
         hls_vc.push("h264");
     }
@@ -467,7 +531,7 @@ pub fn build_device_profile(
     if hls_vc.is_empty() {
         hls_vc.push("h264");
     }
-    let mut hls_ac = Vec::new();
+    let mut hls_ac = StackStrList::<6>::new();
     if hls.aac {
         hls_ac.push("aac");
     }
@@ -494,12 +558,12 @@ pub fn build_device_profile(
         transcoding_profiles.push(TranscodingProfile {
             container: "mp4",
             profile_type: "Video",
-            video_codec: hls_vc.join(","),
-            audio_codec: hls_ac.join(","),
+            video_codec: hls_vc.join(','),
+            audio_codec: hls_ac.join(','),
             protocol: "hls",
             context: "Streaming",
             min_segments: 1,
-            max_audio_channels: max_channels.to_string(),
+            max_audio_channels: max_channels_str,
             break_on_non_key_frames: false,
             enable_audio_vbr_encoding: true,
         });
@@ -515,25 +579,25 @@ pub fn build_device_profile(
             protocol: "hls",
             context: "Streaming",
             min_segments: 1,
-            max_audio_channels: max_channels.to_string(),
+            max_audio_channels: max_channels_str,
             break_on_non_key_frames: false,
             enable_audio_vbr_encoding: true,
         });
     }
 
-    let mut codec_profiles = Vec::new();
+    let mut codec_profiles = Vec::with_capacity(6);
 
     // H.264
     {
-        let mut profiles = vec!["high", "main", "baseline", "constrained baseline"];
-        if v.h264_high10 {
-            profiles.push("high 10");
-        }
-        let mut conditions = vec![
-            cond("EqualsAny", "VideoProfile", profiles.join("|")),
-            cond("EqualsAny", "VideoRangeType", "SDR"),
-            cond("NotEquals", "IsInterlaced", "true"),
-        ];
+        let h264_profiles = if v.h264_high10 {
+            "high|main|baseline|constrained baseline|high 10"
+        } else {
+            "high|main|baseline|constrained baseline"
+        };
+        let mut conditions = Vec::with_capacity(6);
+        conditions.push(cond("EqualsAny", "VideoProfile", h264_profiles));
+        conditions.push(cond("EqualsAny", "VideoRangeType", "SDR"));
+        conditions.push(cond("NotEquals", "IsInterlaced", "true"));
         if v.h264_max_level > 0 {
             conditions.push(cond(
                 "LessThanEqual",
@@ -562,11 +626,10 @@ pub fn build_device_profile(
         } else {
             "main"
         };
-        let mut conditions = vec![
-            cond("EqualsAny", "VideoProfile", profiles),
-            cond("EqualsAny", "VideoRangeType", hevc_range_types(v)),
-            cond("NotEquals", "IsInterlaced", "true"),
-        ];
+        let mut conditions = Vec::with_capacity(6);
+        conditions.push(cond("EqualsAny", "VideoProfile", profiles));
+        conditions.push(cond("EqualsAny", "VideoRangeType", hevc_range_types(v)));
+        conditions.push(cond("NotEquals", "IsInterlaced", "true"));
         if v.hevc_max_level > 0 {
             conditions.push(cond(
                 "LessThanEqual",
@@ -590,11 +653,10 @@ pub fn build_device_profile(
 
     // AV1
     if v.av1 || hls.av1 {
-        let mut conditions = vec![
-            cond("EqualsAny", "VideoProfile", "main"),
-            cond("EqualsAny", "VideoRangeType", av1_range_types(v)),
-            cond("NotEquals", "IsInterlaced", "true"),
-        ];
+        let mut conditions = Vec::with_capacity(7);
+        conditions.push(cond("EqualsAny", "VideoProfile", "main"));
+        conditions.push(cond("EqualsAny", "VideoRangeType", av1_range_types(v)));
+        conditions.push(cond("NotEquals", "IsInterlaced", "true"));
         if !v.av1_main10 {
             conditions.push(cond("LessThanEqual", "VideoBitDepth", "8"));
         }
@@ -621,10 +683,9 @@ pub fn build_device_profile(
 
     // VP9
     if v.vp9 {
-        let mut conditions = vec![
-            cond("EqualsAny", "VideoRangeType", vp9_range_types(v)),
-            cond("NotEquals", "IsInterlaced", "true"),
-        ];
+        let mut conditions = Vec::with_capacity(4);
+        conditions.push(cond("EqualsAny", "VideoRangeType", vp9_range_types(v)));
+        conditions.push(cond("NotEquals", "IsInterlaced", "true"));
         if !v.anamorphic {
             conditions.push(cond("NotEquals", "IsAnamorphic", "true"));
         }
@@ -650,11 +711,8 @@ pub fn build_device_profile(
     }
 
     // VideoAudio constraints.
-    let mut audio_conditions = vec![cond(
-        "LessThanEqual",
-        "AudioChannels",
-        max_channels.to_string(),
-    )];
+    let mut audio_conditions = Vec::with_capacity(2);
+    audio_conditions.push(cond("LessThanEqual", "AudioChannels", max_channels_str));
     if !caps.secondary_audio {
         audio_conditions.push(cond("Equals", "IsSecondaryAudio", "false"));
     }
@@ -665,7 +723,7 @@ pub fn build_device_profile(
         conditions: audio_conditions,
     });
 
-    let mut subtitle_profiles = Vec::new();
+    let mut subtitle_profiles = Vec::with_capacity(if burn_in_subtitles { 0 } else { 9 });
     if !burn_in_subtitles {
         // Always declare ass/ssa as External when not burning in: Jellyfin's StreamBuilder cannot
         // transcode ASS/SSA to VTT and would otherwise force burn-in, while McHub's text renderer

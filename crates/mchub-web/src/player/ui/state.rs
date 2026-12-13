@@ -1,11 +1,30 @@
 //! Local reactive UI state, OSD auto-hide scheduling, focus trapping, and DOM focus helpers.
 
+use std::cell::Cell;
+
 use gloo_timers::callback::Timeout;
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 use web_sys::{Element, HtmlElement, KeyboardEvent};
 
 use crate::player::{PlayerController, PlayerStatus};
+
+/// Update a reactive signal only when `val` differs from the current untracked value.
+pub(super) fn set_if_changed<T: PartialEq + Send + Sync + 'static>(sig: RwSignal<T>, val: T) {
+    if sig.try_with_untracked(|cur| *cur != val) == Some(true) {
+        let _ = sig.try_set(val);
+    }
+}
+
+/// Zero-allocation static `"true"` / `"false"` for HTML `data-*` and `aria-*` attributes.
+#[inline]
+pub(super) fn bool_attr(v: bool) -> &'static str {
+    if v {
+        "true"
+    } else {
+        "false"
+    }
+}
 
 pub const OSD_HIDE_DELAY_MS: u32 = 3_000;
 const FEEDBACK_CLEAR_DELAY_MS: u32 = 680;
@@ -74,16 +93,13 @@ pub enum TimeDisplayMode {
     Total,
     /// Elapsed / time remaining (`12:14 / −30:16`).
     Remaining,
-    /// Elapsed / local wall-clock end time (`12:14 / Ends at 21:45`).
-    EndsAt,
 }
 
 impl TimeDisplayMode {
     pub fn next(self) -> Self {
         match self {
             Self::Total => Self::Remaining,
-            Self::Remaining => Self::EndsAt,
-            Self::EndsAt => Self::Total,
+            Self::Remaining => Self::Total,
         }
     }
 
@@ -92,7 +108,6 @@ impl TimeDisplayMode {
         match self {
             Self::Total => "total",
             Self::Remaining => "remaining",
-            Self::EndsAt => "ends-at",
         }
     }
 }
@@ -132,14 +147,17 @@ pub struct UiState {
     pub scrubbing: RwSignal<bool>,
     pub scrub_secs: RwSignal<Option<f64>>,
     pub kbd_seek_preview: RwSignal<Option<f64>>,
+    pub seek_preview_active: RwSignal<bool>,
     pub seek_feedback: RwSignal<Option<SeekFeedback>>,
     pub compact_viewport: RwSignal<bool>,
     pub announce_a: RwSignal<String>,
     pub announce_b: RwSignal<String>,
-    announce_slot: RwSignal<bool>,
-    osd_seq: RwSignal<u64>,
-    feedback_seq: RwSignal<u64>,
-    kbd_preview_seq: RwSignal<u64>,
+    announce_slot: StoredValue<Cell<bool>, LocalStorage>,
+    osd_seq: StoredValue<Cell<u64>, LocalStorage>,
+    osd_deadline_ms: StoredValue<Cell<f64>, LocalStorage>,
+    osd_timer_active: StoredValue<Cell<bool>, LocalStorage>,
+    feedback_seq: StoredValue<Cell<u64>, LocalStorage>,
+    kbd_preview_seq: StoredValue<Cell<u64>, LocalStorage>,
     osd_timer: StoredValue<Option<Timeout>, LocalStorage>,
     feedback_timer: StoredValue<Option<Timeout>, LocalStorage>,
     focus_timer: StoredValue<Option<Timeout>, LocalStorage>,
@@ -173,14 +191,17 @@ impl UiState {
             scrubbing: RwSignal::new(false),
             scrub_secs: RwSignal::new(None),
             kbd_seek_preview: RwSignal::new(None),
+            seek_preview_active: RwSignal::new(false),
             seek_feedback: RwSignal::new(None),
             compact_viewport: RwSignal::new(is_compact_viewport()),
             announce_a: RwSignal::new(String::new()),
             announce_b: RwSignal::new(String::new()),
-            announce_slot: RwSignal::new(false),
-            osd_seq: RwSignal::new(0),
-            feedback_seq: RwSignal::new(0),
-            kbd_preview_seq: RwSignal::new(0),
+            announce_slot: StoredValue::new_local(Cell::new(false)),
+            osd_seq: StoredValue::new_local(Cell::new(0)),
+            osd_deadline_ms: StoredValue::new_local(Cell::new(0.0)),
+            osd_timer_active: StoredValue::new_local(Cell::new(false)),
+            feedback_seq: StoredValue::new_local(Cell::new(0)),
+            kbd_preview_seq: StoredValue::new_local(Cell::new(0)),
             osd_timer: StoredValue::new_local(None),
             feedback_timer: StoredValue::new_local(None),
             focus_timer: StoredValue::new_local(None),
@@ -198,6 +219,7 @@ impl UiState {
 
     /// Drop and cancel every stored UI timer (called on surface unmount).
     pub fn clear_timers(&self) {
+        let _ = self.osd_timer_active.try_with_value(|c| c.set(false));
         let _ = self.osd_timer.try_update_value(|slot| slot.take());
         let _ = self.feedback_timer.try_update_value(|slot| slot.take());
         let _ = self.focus_timer.try_update_value(|slot| slot.take());
@@ -212,16 +234,19 @@ impl UiState {
     /// ignore taps, so the second tap of a double tap doesn't land on one of them.
     pub fn guard_taps_briefly(&self) {
         let ui = *self;
-        let _ = self.tap_guard.try_set(true);
+        set_if_changed(self.tap_guard, true);
         let timer = Timeout::new(TAP_GUARD_MS, move || {
-            let _ = ui.tap_guard.try_set(false);
+            set_if_changed(ui.tap_guard, false);
         });
         let _ = self.tap_guard_timer.try_set_value(Some(timer));
     }
 
     /// Cancel any pending OSD auto-hide timer without changing visibility.
     pub fn cancel_osd_timer(&self) {
-        let _ = self.osd_seq.try_update(|s| *s = s.wrapping_add(1));
+        let _ = self
+            .osd_seq
+            .try_with_value(|c| c.set(c.get().wrapping_add(1)));
+        let _ = self.osd_timer_active.try_with_value(|c| c.set(false));
         let _ = self.osd_timer.try_update_value(|slot| slot.take());
     }
 
@@ -296,36 +321,68 @@ impl UiState {
         }
     }
 
-    /// Reveal the OSD and restart the 3-second auto-hide timer while playing or buffering.
+    /// Reveal the OSD and extend the 3-second auto-hide deadline while playing or buffering.
+    /// Timestamp-coalesced: allocates a `Timeout` only when no timer is currently armed.
     pub fn bump_osd(&self, controller: PlayerController) {
-        let _ = self.osd_visible.try_set(true);
-        let next_seq = self
-            .osd_seq
-            .try_get_untracked()
-            .unwrap_or(0)
-            .wrapping_add(1);
-        let _ = self.osd_seq.try_set(next_seq);
+        set_if_changed(self.osd_visible, true);
 
         let is_active = matches!(
             controller.status.try_get_untracked(),
             Some(PlayerStatus::Playing | PlayerStatus::Buffering)
         );
         if !is_active {
-            let _ = self.osd_timer.try_update_value(|slot| slot.take());
+            self.cancel_osd_timer();
             return;
         }
 
+        let deadline = js_sys::Date::now() + f64::from(OSD_HIDE_DELAY_MS);
+        let _ = self.osd_deadline_ms.try_with_value(|c| c.set(deadline));
+
+        let already_armed = self
+            .osd_timer_active
+            .try_with_value(Cell::get)
+            .unwrap_or(false);
+        if already_armed {
+            return;
+        }
+        self.arm_osd_timer(controller, OSD_HIDE_DELAY_MS);
+    }
+
+    fn arm_osd_timer(&self, controller: PlayerController, delay_ms: u32) {
+        let next_seq = self
+            .osd_seq
+            .try_with_value(|c| {
+                let n = c.get().wrapping_add(1);
+                c.set(n);
+                n
+            })
+            .unwrap_or(0);
+        let _ = self.osd_timer_active.try_with_value(|c| c.set(true));
+
         let ui = *self;
-        let timer = Timeout::new(OSD_HIDE_DELAY_MS, move || {
-            if ui.osd_seq.try_get_untracked() != Some(next_seq) {
+        let timer = Timeout::new(delay_ms, move || {
+            if ui.osd_seq.try_with_value(Cell::get) != Some(next_seq) {
                 return;
             }
+            let _ = ui.osd_timer_active.try_with_value(|c| c.set(false));
+
             let still_active = matches!(
                 controller.status.try_get_untracked(),
                 Some(PlayerStatus::Playing | PlayerStatus::Buffering)
             );
-            let pinned = !still_active
-                || ui.active_menu.try_get_untracked().flatten().is_some()
+            if !still_active {
+                return;
+            }
+
+            let remaining =
+                ui.osd_deadline_ms.try_with_value(Cell::get).unwrap_or(0.0) - js_sys::Date::now();
+            if remaining > 50.0 {
+                let wait_ms = (remaining.ceil() as u32).clamp(50, OSD_HIDE_DELAY_MS);
+                ui.arm_osd_timer(controller, wait_ms);
+                return;
+            }
+
+            let pinned = ui.active_menu.try_get_untracked().flatten().is_some()
                 || ui.shortcuts_open.try_get_untracked().unwrap_or(false)
                 || ui.is_active_panel_modal_untracked()
                 || ui.scrubbing.try_get_untracked().unwrap_or(false)
@@ -336,7 +393,7 @@ impl UiState {
                     .try_get_untracked()
                     .unwrap_or(false);
             if !pinned {
-                let _ = ui.osd_visible.try_set(false);
+                set_if_changed(ui.osd_visible, false);
             }
         });
         let _ = self.osd_timer.try_set_value(Some(timer));
@@ -351,9 +408,9 @@ impl UiState {
         ) && !self.has_modal_overlay_untracked()
         {
             self.cancel_osd_timer();
-            let _ = self.focus_in_osd.try_set(false);
-            let _ = self.pointer_down_in_chrome.try_set(false);
-            let _ = self.osd_visible.try_set(false);
+            set_if_changed(self.focus_in_osd, false);
+            set_if_changed(self.pointer_down_in_chrome, false);
+            set_if_changed(self.osd_visible, false);
         }
     }
 
@@ -549,7 +606,7 @@ impl UiState {
         } else {
             let _ = self.focus_timer.try_update_value(|slot| slot.take());
             let _ = self.focus_return_pending.try_set_value(false);
-            let _ = self.focus_in_osd.try_set(false);
+            set_if_changed(self.focus_in_osd, false);
             self.focus_stage();
         }
         // Re-arm the auto-hide timer: a dialog or menu pinned the OSD while it was open, and
@@ -675,23 +732,30 @@ impl UiState {
         }
         let seq = self
             .kbd_preview_seq
-            .try_get_untracked()
-            .unwrap_or(0)
-            .wrapping_add(1);
-        let _ = self.kbd_preview_seq.try_set(seq);
+            .try_with_value(|c| {
+                let n = c.get().wrapping_add(1);
+                c.set(n);
+                n
+            })
+            .unwrap_or(0);
         let _ = self.kbd_seek_preview.try_set(Some(secs.max(0.0)));
         let ui = *self;
         let timer = Timeout::new(KBD_PREVIEW_CLEAR_DELAY_MS, move || {
-            if ui.kbd_preview_seq.try_get_untracked() == Some(seq) {
+            if ui.kbd_preview_seq.try_with_value(Cell::get) == Some(seq) {
                 let _ = ui.kbd_seek_preview.try_set(None);
             }
         });
         let _ = self.kbd_preview_timer.try_set_value(Some(timer));
     }
 
-    /// Clear any active keyboard seek preview tooltip.
+    /// Clear any active keyboard seek preview tooltip (no-ops when already empty).
     pub fn clear_seek_preview(&self) {
-        let _ = self.kbd_preview_seq.try_update(|s| *s = s.wrapping_add(1));
+        if self.kbd_seek_preview.try_with_untracked(Option::is_none) == Some(true) {
+            return;
+        }
+        let _ = self
+            .kbd_preview_seq
+            .try_with_value(|c| c.set(c.get().wrapping_add(1)));
         let _ = self.kbd_preview_timer.try_update_value(|slot| slot.take());
         let _ = self.kbd_seek_preview.try_set(None);
     }
@@ -725,10 +789,12 @@ impl UiState {
     fn set_feedback_inner(&self, side: FeedbackSide, label: String, ripple: bool, delta_secs: i64) {
         let seq = self
             .feedback_seq
-            .try_get_untracked()
-            .unwrap_or(0)
-            .wrapping_add(1);
-        let _ = self.feedback_seq.try_set(seq);
+            .try_with_value(|c| {
+                let n = c.get().wrapping_add(1);
+                c.set(n);
+                n
+            })
+            .unwrap_or(0);
         let _ = self.seek_feedback.try_set(Some(SeekFeedback {
             id: seq,
             side,
@@ -738,7 +804,7 @@ impl UiState {
         }));
         let ui = *self;
         let timer = Timeout::new(FEEDBACK_CLEAR_DELAY_MS, move || {
-            if ui.feedback_seq.try_get_untracked() == Some(seq) {
+            if ui.feedback_seq.try_with_value(Cell::get) == Some(seq) {
                 let _ = ui.seek_feedback.try_set(None);
             }
         });
@@ -748,8 +814,14 @@ impl UiState {
     /// Push a polite screen-reader announcement, alternating nodes so repeated strings re-announce.
     pub fn announce(&self, message: impl Into<String>) {
         let msg = message.into();
-        let use_b = self.announce_slot.try_get_untracked().unwrap_or(false);
-        let _ = self.announce_slot.try_set(!use_b);
+        let use_b = self
+            .announce_slot
+            .try_with_value(|c| {
+                let cur = c.get();
+                c.set(!cur);
+                cur
+            })
+            .unwrap_or(false);
         if use_b {
             let _ = self.announce_a.try_set(String::new());
             let _ = self.announce_b.try_set(msg);
@@ -796,7 +868,7 @@ impl UiState {
         let Some(root) = self.root_ref.try_get_untracked().flatten() else {
             return;
         };
-        let _ = self.focus_in_osd.try_set(false);
+        set_if_changed(self.focus_in_osd, false);
         let primary = root
             .query_selector(CARD_PRIMARY_SELECTOR)
             .ok()
@@ -1152,17 +1224,32 @@ pub fn handle_radiogroup_arrow_keys(ev: &KeyboardEvent) -> bool {
     true
 }
 
+fn first_visible(container: &Element, selector: &str) -> Option<HtmlElement> {
+    let list = container.query_selector_all(selector).ok()?;
+    for idx in 0..list.length() {
+        let Some(node) = list.item(idx) else {
+            continue;
+        };
+        let Ok(html) = node.dyn_into::<HtmlElement>() else {
+            continue;
+        };
+        let rect = html.get_bounding_client_rect();
+        if rect.width() > 0.0 || rect.height() > 0.0 {
+            return Some(html);
+        }
+    }
+    None
+}
+
 /// Move focus to the preferred element inside a freshly mounted menu or dialog container.
 pub fn focus_initial_in(container: &Element, prefer_selector: Option<&str>) {
     if let Some(sel) = prefer_selector {
-        let preferred = collect_visible(container, sel);
-        if let Some(first) = preferred.first() {
+        if let Some(first) = first_visible(container, sel) {
             let _ = first.focus();
             return;
         }
     }
-    let items = collect_visible(container, FOCUSABLE_SELECTOR);
-    if let Some(first) = items.first() {
+    if let Some(first) = first_visible(container, FOCUSABLE_SELECTOR) {
         let _ = first.focus();
     }
 }

@@ -7,8 +7,8 @@ use crate::error::{ApiError, ApiResult};
 use crate::jellyfin::build_auth_header;
 pub(crate) use crate::player::hls::is_safe_msid_segment;
 use crate::player::hls::{
-    extract_hls_variants, join_path_and_query, rewrite_hls_playlist, sanitize_hls_client_query,
-    validate_hls_subpath, HlsPathKind, HlsQueryError,
+    extract_hls_variants, join_path_and_query, rewrite_hls_playlist,
+    sanitize_hls_client_query_with_suffix, validate_hls_subpath, HlsPathKind, HlsQueryError,
 };
 use crate::player::registry::{MediaConcurrencyPermit, StreamHandle, UpstreamStream};
 use crate::player::{bad_gateway, handle_expired, rate_limited, service_unavailable};
@@ -21,7 +21,7 @@ use bytes::Bytes;
 use futures::StreamExt;
 use mchub_models::MAX_BITRATE_TEST_BYTES;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 
@@ -32,9 +32,11 @@ pub const MAX_TRICKPLAY_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 pub const MIN_BITRATE_TEST_BYTES: u64 = 64 * 1024;
 pub const DEFAULT_BITRATE_TEST_BYTES: u64 = 512 * 1024;
 pub const DOWNSTREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
-const STREAM_PUMP_CHANNEL_CAPACITY: usize = 8;
+const STREAM_PUMP_CHANNEL_CAPACITY: usize = 64;
 const MAX_TRICKPLAY_WIDTH: u32 = 1920;
 const MAX_MEDIA_TILE_INDEX: u32 = 9999;
+
+static BITRATE_TEST_BYTES: OnceLock<Bytes> = OnceLock::new();
 
 const FORWARDED_REQUEST_HEADERS: [HeaderName; 5] = [
     header::RANGE,
@@ -113,18 +115,26 @@ fn apply_allowed_response_headers(
         )
 }
 
-fn upstream_content_type_essence(headers: &HeaderMap) -> String {
+fn upstream_content_type_essence(headers: &HeaderMap) -> &str {
     headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .map(|ct| {
-            ct.split(';')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase()
-        })
-        .unwrap_or_default()
+        .map(|ct| ct.split(';').next().unwrap_or("").trim())
+        .unwrap_or("")
+}
+
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len() && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+}
+
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
 }
 
 fn map_media_status(status: StatusCode, allow_range: bool) -> ApiResult<StatusCode> {
@@ -192,6 +202,8 @@ fn body_from_upstream(
         let _permit = permit;
         let mut upstream = resp.bytes_stream();
         let mut seen: usize = 0;
+        let idle_sleep = tokio::time::sleep(DOWNSTREAM_IDLE_TIMEOUT);
+        tokio::pin!(idle_sleep);
         loop {
             let next_chunk = match cancel_rx.as_mut() {
                 Some(crx) => {
@@ -244,29 +256,49 @@ fn body_from_upstream(
                     break;
                 }
             };
-            let send_res = match cancel_rx.as_mut() {
-                Some(crx) => {
-                    tokio::select! {
-                        biased;
-                        _ = wait_cancelled(crx) => {
+            // Fast path: non-blocking send avoids touching Tokio's timer wheel whenever the
+            // bounded channel has capacity.
+            match tx.try_send(Ok(bytes)) {
+                Ok(()) => continue,
+                Err(mpsc::error::TrySendError::Closed(_)) => break,
+                Err(mpsc::error::TrySendError::Full(item)) => {
+                    idle_sleep
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + DOWNSTREAM_IDLE_TIMEOUT);
+                    let reserved = match cancel_rx.as_mut() {
+                        Some(crx) => {
+                            tokio::select! {
+                                biased;
+                                _ = wait_cancelled(crx) => {
+                                    pump_aborted.store(true, Ordering::Release);
+                                    break;
+                                }
+                                res = tx.reserve() => Some(res),
+                                _ = &mut idle_sleep => None,
+                            }
+                        }
+                        None => {
+                            tokio::select! {
+                                biased;
+                                res = tx.reserve() => Some(res),
+                                _ = &mut idle_sleep => None,
+                            }
+                        }
+                    };
+                    match reserved {
+                        Some(Ok(permit)) => permit.send(item),
+                        Some(Err(_)) => break,
+                        None => {
+                            tracing::debug!(
+                                "Closing upstream media stream after downstream idle timeout"
+                            );
                             pump_aborted.store(true, Ordering::Release);
+                            if let Some((ref m, stage)) = metrics {
+                                m.record_player_error(stage, "downstream_timeout");
+                            }
                             break;
                         }
-                        res = tx.send_timeout(Ok(bytes), DOWNSTREAM_IDLE_TIMEOUT) => res,
                     }
-                }
-                None => tx.send_timeout(Ok(bytes), DOWNSTREAM_IDLE_TIMEOUT).await,
-            };
-            match send_res {
-                Ok(()) => {}
-                Err(mpsc::error::SendTimeoutError::Closed(_)) => break,
-                Err(mpsc::error::SendTimeoutError::Timeout(_)) => {
-                    tracing::debug!("Closing upstream media stream after downstream idle timeout");
-                    pump_aborted.store(true, Ordering::Release);
-                    if let Some((ref m, stage)) = metrics {
-                        m.record_player_error(stage, "downstream_timeout");
-                    }
-                    break;
                 }
             }
         }
@@ -355,7 +387,11 @@ async fn read_bounded(
             ));
         }
     }
-    let mut buf = Vec::new();
+    let initial_cap = resp
+        .content_length()
+        .and_then(|n| usize::try_from(n).ok())
+        .map_or(0, |n| n.min(max_bytes).min(256 * 1024));
+    let mut buf = Vec::with_capacity(initial_cap);
     let mut stream = resp.bytes_stream();
     loop {
         let next = tokio::select! {
@@ -399,14 +435,13 @@ pub async fn proxy_direct(
     let base = jellyfin_base(state)?;
     let permit = acquire_permit(state, &handle.user_id)?;
     let mut cancel_rx = handle.subscribe_cancel();
-    let auth_header = build_auth_header(&handle.jf_device_id, Some(&handle.jf_access_token));
     let url = format!("{base}{path_and_query}");
     let method = if head_only { Method::HEAD } else { Method::GET };
     let req = apply_forwarded_headers(
         state
             .media_http
             .request(method, &url)
-            .header("Authorization", &auth_header),
+            .header(header::AUTHORIZATION, handle.jf_auth_header.clone()),
         incoming_headers,
         true,
     );
@@ -419,26 +454,27 @@ pub async fn proxy_direct(
     .await?;
 
     let status = map_media_status(resp.status(), true)?;
-    let upstream_headers = resp.headers().clone();
-    let essence = upstream_content_type_essence(&upstream_headers);
-    let content_type =
-        if status == StatusCode::NOT_MODIFIED || status == StatusCode::RANGE_NOT_SATISFIABLE {
-            None
-        } else if essence.starts_with("video/")
-            || essence.starts_with("audio/")
-            || essence == "application/octet-stream"
-        {
-            Some(essence.as_str())
-        } else {
-            Some(mime_type.as_str())
-        };
-
-    let builder = apply_allowed_response_headers(
-        Response::builder().status(status),
-        &upstream_headers,
-        content_type,
-        "private, no-store",
-    );
+    let builder = {
+        let upstream_headers = resp.headers();
+        let essence = upstream_content_type_essence(upstream_headers);
+        let content_type =
+            if status == StatusCode::NOT_MODIFIED || status == StatusCode::RANGE_NOT_SATISFIABLE {
+                None
+            } else if starts_with_ignore_ascii_case(essence, "video/")
+                || starts_with_ignore_ascii_case(essence, "audio/")
+                || essence.eq_ignore_ascii_case("application/octet-stream")
+            {
+                Some(essence)
+            } else {
+                Some(mime_type.as_str())
+            };
+        apply_allowed_response_headers(
+            Response::builder().status(status),
+            upstream_headers,
+            content_type,
+            "private, no-store",
+        )
+    };
     let body = if head_only
         || status == StatusCode::NOT_MODIFIED
         || status == StatusCode::RANGE_NOT_SATISFIABLE
@@ -483,15 +519,13 @@ pub async fn proxy_hls(
     let upstream_rel = match kind {
         HlsPathKind::Master => join_path_and_query(master_path, master_query),
         other => {
-            let clean_query = sanitize_hls_client_query(
+            let variants_arc = handle.allowed_hls_variants_snapshot();
+            let clean_query = sanitize_hls_client_query_with_suffix(
                 other,
                 subpath,
                 raw_query,
-                handle.allowed_hls_variants.as_deref(),
-                &handle.jf_device_id,
-                &handle.play_session_id,
-                &handle.media_source_id,
-                handle.live_stream_id.as_deref(),
+                variants_arc.as_deref(),
+                &handle.pinned_hls_query_suffix,
             )
             .map_err(|err| match err {
                 HlsQueryError::BadRequest(msg) => ApiError::BadRequest(msg.into()),
@@ -503,13 +537,12 @@ pub async fn proxy_hls(
 
     let permit = acquire_permit(state, &handle.user_id)?;
     let mut cancel_rx = handle.subscribe_cancel();
-    let auth_header = build_auth_header(&handle.jf_device_id, Some(&handle.jf_access_token));
     let url = format!("{base}{upstream_rel}");
     let req = apply_forwarded_headers(
         state
             .media_http
             .get(&url)
-            .header("Authorization", &auth_header),
+            .header(header::AUTHORIZATION, handle.jf_auth_header.clone()),
         incoming_headers,
         !kind.is_playlist(),
     );
@@ -521,10 +554,9 @@ pub async fn proxy_hls(
     )
     .await?;
 
-    let is_playlist_response =
-        kind.is_playlist() || upstream_content_type_essence(resp.headers()).contains("mpegurl");
+    let is_playlist_response = kind.is_playlist()
+        || contains_ignore_ascii_case(upstream_content_type_essence(resp.headers()), "mpegurl");
     let status = map_media_status(resp.status(), !is_playlist_response)?;
-    let upstream_headers = resp.headers().clone();
 
     if status == StatusCode::NOT_MODIFIED || status == StatusCode::RANGE_NOT_SATISFIABLE {
         drop(permit);
@@ -535,7 +567,7 @@ pub async fn proxy_hls(
         };
         return apply_allowed_response_headers(
             Response::builder().status(status),
-            &upstream_headers,
+            resp.headers(),
             None,
             cache,
         )
@@ -584,20 +616,21 @@ pub async fn proxy_hls(
     let forced_mime = kind
         .forced_segment_mime()
         .unwrap_or("application/octet-stream");
-    apply_allowed_response_headers(
+    let builder = apply_allowed_response_headers(
         Response::builder().status(status),
-        &upstream_headers,
+        resp.headers(),
         Some(forced_mime),
         "private, no-store",
-    )
-    .body(body_from_upstream(
-        resp,
-        None,
-        permit,
-        Some(cancel_rx),
-        Some((Arc::clone(&state.metrics), "hls_stream")),
-    ))
-    .map_err(|e| ApiError::Internal(format!("Failed to build HLS segment response: {e}")))
+    );
+    builder
+        .body(body_from_upstream(
+            resp,
+            None,
+            permit,
+            Some(cancel_rx),
+            Some((Arc::clone(&state.metrics), "hls_stream")),
+        ))
+        .map_err(|e| ApiError::Internal(format!("Failed to build HLS segment response: {e}")))
 }
 
 pub async fn proxy_subtitle(
@@ -644,12 +677,11 @@ pub async fn proxy_subtitle(
     let base = jellyfin_base(state)?;
     let permit = acquire_permit(state, &handle.user_id)?;
     let mut cancel_rx = handle.subscribe_cancel();
-    let auth_header = build_auth_header(&handle.jf_device_id, Some(&handle.jf_access_token));
     let url = format!("{base}{upstream_rel}");
     let mut req = state
         .media_http
         .get(&url)
-        .header("Authorization", &auth_header);
+        .header(header::AUTHORIZATION, handle.jf_auth_header.clone());
     if is_bitmap_req {
         req = apply_forwarded_headers(req, incoming_headers, true);
     } else if let Some(val) = incoming_headers.get(header::IF_NONE_MATCH) {
@@ -672,7 +704,17 @@ pub async fn proxy_subtitle(
             ));
         }
     }
-    let upstream_headers = resp.headers().clone();
+    let ct = if status == StatusCode::NOT_MODIFIED || status == StatusCode::RANGE_NOT_SATISFIABLE {
+        None
+    } else {
+        Some(content_type)
+    };
+    let builder = apply_allowed_response_headers(
+        Response::builder().status(status),
+        resp.headers(),
+        ct,
+        "private, max-age=300",
+    );
     let body = if status == StatusCode::NOT_MODIFIED || status == StatusCode::RANGE_NOT_SATISFIABLE
     {
         drop(permit);
@@ -686,19 +728,9 @@ pub async fn proxy_subtitle(
             Some((Arc::clone(&state.metrics), "subtitles")),
         )
     };
-    let ct = if status == StatusCode::NOT_MODIFIED || status == StatusCode::RANGE_NOT_SATISFIABLE {
-        None
-    } else {
-        Some(content_type)
-    };
-    apply_allowed_response_headers(
-        Response::builder().status(status),
-        &upstream_headers,
-        ct,
-        "private, max-age=300",
-    )
-    .body(body)
-    .map_err(|e| ApiError::Internal(format!("Failed to build subtitle response: {e}")))
+    builder
+        .body(body)
+        .map_err(|e| ApiError::Internal(format!("Failed to build subtitle response: {e}")))
 }
 
 pub async fn proxy_attachment(
@@ -726,12 +758,11 @@ pub async fn proxy_attachment(
     let base = jellyfin_base(state)?;
     let permit = acquire_permit(state, &handle.user_id)?;
     let mut cancel_rx = handle.subscribe_cancel();
-    let auth_header = build_auth_header(&handle.jf_device_id, Some(&handle.jf_access_token));
     let url = format!("{base}{upstream_rel}");
     let req = state
         .media_http
         .get(&url)
-        .header("Authorization", &auth_header);
+        .header(header::AUTHORIZATION, handle.jf_auth_header.clone());
     let resp = send_with_cancel(
         req,
         &mut cancel_rx,
@@ -748,32 +779,35 @@ pub async fn proxy_attachment(
             ));
         }
     }
-    let upstream_headers = resp.headers().clone();
-    let essence = upstream_content_type_essence(&upstream_headers);
-    let content_type = if essence.starts_with("font/")
-        || essence.starts_with("application/font-")
-        || essence == "application/x-truetype-font"
-        || essence == "application/vnd.ms-opentype"
-    {
-        essence.as_str()
-    } else {
-        "application/octet-stream"
+    let builder = {
+        let upstream_headers = resp.headers();
+        let essence = upstream_content_type_essence(upstream_headers);
+        let content_type = if starts_with_ignore_ascii_case(essence, "font/")
+            || starts_with_ignore_ascii_case(essence, "application/font-")
+            || essence.eq_ignore_ascii_case("application/x-truetype-font")
+            || essence.eq_ignore_ascii_case("application/vnd.ms-opentype")
+        {
+            essence
+        } else {
+            "application/octet-stream"
+        };
+        apply_allowed_response_headers(
+            Response::builder().status(status),
+            upstream_headers,
+            Some(content_type),
+            "private, max-age=3600",
+        )
     };
 
-    apply_allowed_response_headers(
-        Response::builder().status(status),
-        &upstream_headers,
-        Some(content_type),
-        "private, max-age=3600",
-    )
-    .body(body_from_upstream(
-        resp,
-        Some(MAX_ATTACHMENT_BYTES),
-        permit,
-        Some(cancel_rx),
-        Some((Arc::clone(&state.metrics), "attachments")),
-    ))
-    .map_err(|e| ApiError::Internal(format!("Failed to build attachment response: {e}")))
+    builder
+        .body(body_from_upstream(
+            resp,
+            Some(MAX_ATTACHMENT_BYTES),
+            permit,
+            Some(cancel_rx),
+            Some((Arc::clone(&state.metrics), "attachments")),
+        ))
+        .map_err(|e| ApiError::Internal(format!("Failed to build attachment response: {e}")))
 }
 
 pub async fn proxy_trickplay(
@@ -783,6 +817,7 @@ pub async fn proxy_trickplay(
     width: u32,
     index: u32,
     msid: Option<&str>,
+    incoming_headers: &HeaderMap,
 ) -> ApiResult<Response> {
     if width == 0 || width > MAX_TRICKPLAY_WIDTH || index > MAX_MEDIA_TILE_INDEX {
         return Err(ApiError::BadRequest(
@@ -800,46 +835,51 @@ pub async fn proxy_trickplay(
         url.push_str("?mediaSourceId=");
         url.push_str(&urlencoding::encode(id));
     }
-    let resp = state
-        .media_http
-        .get(&url)
-        .header("Authorization", &auth_header)
-        .send()
-        .await
-        .map_err(|err| {
-            tracing::warn!(error = %err.without_url(), "Upstream trickplay request failed");
-            bad_gateway("Failed to fetch trickplay sheet from Jellyfin")
-        })?;
+    let req = apply_forwarded_headers(
+        state
+            .media_http
+            .get(&url)
+            .header(header::AUTHORIZATION, &auth_header),
+        incoming_headers,
+        false,
+    );
+    let resp = req.send().await.map_err(|err| {
+        tracing::warn!(error = %err.without_url(), "Upstream trickplay request failed");
+        bad_gateway("Failed to fetch trickplay sheet from Jellyfin")
+    })?;
 
     let status = map_media_status(resp.status(), false)?;
-    if let Some(len) = resp.content_length() {
-        if len > MAX_TRICKPLAY_IMAGE_BYTES as u64 {
-            return Err(ApiError::PayloadTooLarge(
-                "Upstream trickplay sheet exceeds 8 MiB limit".into(),
-            ));
+    if status == StatusCode::OK {
+        if let Some(len) = resp.content_length() {
+            if len > MAX_TRICKPLAY_IMAGE_BYTES as u64 {
+                return Err(ApiError::PayloadTooLarge(
+                    "Upstream trickplay sheet exceeds 8 MiB limit".into(),
+                ));
+            }
         }
-    }
-    let upstream_headers = resp.headers().clone();
-    let essence = upstream_content_type_essence(&upstream_headers);
-    if status == StatusCode::OK && !matches!(essence.as_str(), "image/jpeg" | "image/jpg") {
-        return Err(bad_gateway("Unexpected upstream trickplay content type"));
+        let essence = upstream_content_type_essence(resp.headers());
+        if !essence.eq_ignore_ascii_case("image/jpeg") && !essence.eq_ignore_ascii_case("image/jpg")
+        {
+            return Err(bad_gateway("Unexpected upstream trickplay content type"));
+        }
     }
 
     let ct = (status == StatusCode::OK).then_some("image/jpeg");
+    let builder = apply_allowed_response_headers(
+        Response::builder().status(status),
+        resp.headers(),
+        ct,
+        "private, max-age=3600",
+    );
     let body = if status == StatusCode::OK {
         body_from_upstream(resp, Some(MAX_TRICKPLAY_IMAGE_BYTES), permit, None, None)
     } else {
         drop(permit);
         Body::empty()
     };
-    apply_allowed_response_headers(
-        Response::builder().status(status),
-        &upstream_headers,
-        ct,
-        "private, max-age=3600",
-    )
-    .body(body)
-    .map_err(|e| ApiError::Internal(format!("Failed to build trickplay response: {e}")))
+    builder
+        .body(body)
+        .map_err(|e| ApiError::Internal(format!("Failed to build trickplay response: {e}")))
 }
 
 pub async fn proxy_chapter_image(
@@ -847,6 +887,7 @@ pub async fn proxy_chapter_image(
     auth: &AuthUser,
     item_id: &str,
     index: u32,
+    incoming_headers: &HeaderMap,
 ) -> ApiResult<Response> {
     if index > MAX_MEDIA_TILE_INDEX {
         return Err(ApiError::BadRequest(
@@ -857,85 +898,90 @@ pub async fn proxy_chapter_image(
     let permit = acquire_permit(state, &auth.session.user.id)?;
     let auth_header = build_auth_header(&auth.session.jf_device_id, Some(&auth.jf_access_token));
     let url = format!("{base}/Items/{item_id}/Images/Chapter/{index}");
-    let resp = state
-        .media_http
-        .get(&url)
-        .header("Authorization", &auth_header)
-        .send()
-        .await
-        .map_err(|err| {
-            tracing::warn!(error = %err.without_url(), "Upstream chapter image request failed");
-            bad_gateway("Failed to fetch chapter image from Jellyfin")
-        })?;
+    let req = apply_forwarded_headers(
+        state
+            .media_http
+            .get(&url)
+            .header(header::AUTHORIZATION, &auth_header),
+        incoming_headers,
+        false,
+    );
+    let resp = req.send().await.map_err(|err| {
+        tracing::warn!(error = %err.without_url(), "Upstream chapter image request failed");
+        bad_gateway("Failed to fetch chapter image from Jellyfin")
+    })?;
 
     let status = map_media_status(resp.status(), false)?;
-    if let Some(len) = resp.content_length() {
-        if len > MAX_TRICKPLAY_IMAGE_BYTES as u64 {
-            return Err(ApiError::PayloadTooLarge(
-                "Upstream chapter image exceeds 8 MiB limit".into(),
-            ));
+    if status == StatusCode::OK {
+        if let Some(len) = resp.content_length() {
+            if len > MAX_TRICKPLAY_IMAGE_BYTES as u64 {
+                return Err(ApiError::PayloadTooLarge(
+                    "Upstream chapter image exceeds 8 MiB limit".into(),
+                ));
+            }
         }
     }
-    let upstream_headers = resp.headers().clone();
     let safe_mime = if status == StatusCode::OK {
-        match upstream_content_type_essence(&upstream_headers).as_str() {
-            "image/jpeg" | "image/jpg" => Some("image/jpeg"),
-            "image/png" => Some("image/png"),
-            "image/webp" => Some("image/webp"),
-            "image/avif" => Some("image/avif"),
-            _ => return Err(bad_gateway("Unsupported upstream chapter image type")),
+        let essence = upstream_content_type_essence(resp.headers());
+        if essence.eq_ignore_ascii_case("image/jpeg") || essence.eq_ignore_ascii_case("image/jpg") {
+            Some("image/jpeg")
+        } else if essence.eq_ignore_ascii_case("image/png") {
+            Some("image/png")
+        } else if essence.eq_ignore_ascii_case("image/webp") {
+            Some("image/webp")
+        } else if essence.eq_ignore_ascii_case("image/avif") {
+            Some("image/avif")
+        } else {
+            return Err(bad_gateway("Unsupported upstream chapter image type"));
         }
     } else {
         None
     };
 
+    let builder = apply_allowed_response_headers(
+        Response::builder().status(status),
+        resp.headers(),
+        safe_mime,
+        "private, max-age=3600",
+    );
     let body = if status == StatusCode::OK {
         body_from_upstream(resp, Some(MAX_TRICKPLAY_IMAGE_BYTES), permit, None, None)
     } else {
         drop(permit);
         Body::empty()
     };
-    apply_allowed_response_headers(
-        Response::builder().status(status),
-        &upstream_headers,
-        safe_mime,
-        "private, max-age=3600",
-    )
-    .body(body)
-    .map_err(|e| ApiError::Internal(format!("Failed to build chapter image response: {e}")))
+    builder
+        .body(body)
+        .map_err(|e| ApiError::Internal(format!("Failed to build chapter image response: {e}")))
 }
 
-/// Streams deterministic pseudo-random (xorshift64*) incompressible bytes to measure the
-/// client <-> McHub bandwidth hop. Size is clamped to 64 KiB..=10 MiB.
+fn bitrate_test_buffer() -> &'static Bytes {
+    BITRATE_TEST_BYTES.get_or_init(|| {
+        let total = MAX_BITRATE_TEST_BYTES as usize;
+        let mut buf = vec![0u8; total];
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut i = 0;
+        while i < total {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            let word = state.wrapping_mul(0x2545_f491_4f6c_dd1d).to_le_bytes();
+            let take = (total - i).min(8);
+            buf[i..i + take].copy_from_slice(&word[..take]);
+            i += take;
+        }
+        Bytes::from(buf)
+    })
+}
+
+/// Serves deterministic pseudo-random (xorshift64*) incompressible bytes from a lazily initialized
+/// zero-copy buffer to measure the client <-> McHub bandwidth hop. Size is clamped to 64 KiB..=10 MiB.
 pub fn bitrate_test_response(requested_size: Option<u64>) -> ApiResult<Response> {
     let total = requested_size
         .unwrap_or(DEFAULT_BITRATE_TEST_BYTES)
         .clamp(MIN_BITRATE_TEST_BYTES, MAX_BITRATE_TEST_BYTES);
 
-    let stream = futures::stream::unfold(
-        (total, 0x9e37_79b9_7f4a_7c15_u64),
-        |(remaining, mut state)| async move {
-            if remaining == 0 {
-                return None;
-            }
-            let chunk_len = remaining.min(64 * 1024) as usize;
-            let mut buf = vec![0u8; chunk_len];
-            let mut i = 0;
-            while i < chunk_len {
-                state ^= state >> 12;
-                state ^= state << 25;
-                state ^= state >> 27;
-                let word = state.wrapping_mul(0x2545_f491_4f6c_dd1d).to_le_bytes();
-                let take = (chunk_len - i).min(8);
-                buf[i..i + take].copy_from_slice(&word[..take]);
-                i += take;
-            }
-            Some((
-                Ok::<Bytes, std::io::Error>(Bytes::from(buf)),
-                (remaining - chunk_len as u64, state),
-            ))
-        },
-    );
+    let body = Body::from(bitrate_test_buffer().slice(0..total as usize));
 
     Response::builder()
         .status(StatusCode::OK)
@@ -947,7 +993,7 @@ pub fn bitrate_test_response(requested_size: Option<u64>) -> ApiResult<Response>
             HeaderValue::from_static("same-origin"),
         )
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-        .body(Body::from_stream(stream))
+        .body(body)
         .map_err(|e| ApiError::Internal(format!("Failed to build bitrate test response: {e}")))
 }
 
@@ -1054,5 +1100,35 @@ fn parse_single_byte_range(header_val: &str, total: usize) -> Option<(usize, usi
             return None;
         }
         Some((start, end.min(total - 1)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bitrate_test_static_buffer_is_deterministic_and_matches_xorshift64star() {
+        let buf = bitrate_test_buffer();
+        assert_eq!(buf.len(), MAX_BITRATE_TEST_BYTES as usize);
+
+        // Verify the first 64 KiB + 32 bytes match the exact xorshift64* sequence.
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let check_len = 64 * 1024 + 32;
+        let mut expected = vec![0u8; check_len];
+        let mut i = 0;
+        while i < check_len {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            let word = state.wrapping_mul(0x2545_f491_4f6c_dd1d).to_le_bytes();
+            let take = (check_len - i).min(8);
+            expected[i..i + take].copy_from_slice(&word[..take]);
+            i += take;
+        }
+        assert_eq!(&buf[..check_len], expected.as_slice());
+
+        // Second call returns the exact same underlying buffer pointer (zero copy).
+        assert_eq!(buf.as_ptr(), bitrate_test_buffer().as_ptr());
     }
 }

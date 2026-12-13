@@ -1,16 +1,23 @@
-//! Browser media capability probe (§7.1). Cached once per page load.
+//! Browser media capability probe (§7.1). Cached in memory and `sessionStorage`.
 
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 
 #[cfg(target_arch = "wasm32")]
 use std::cell::RefCell;
+#[cfg(target_arch = "wasm32")]
+use std::collections::HashMap;
 
+#[cfg(target_arch = "wasm32")]
+use futures::channel::oneshot;
 #[cfg(target_arch = "wasm32")]
 use mchub_models::CodecHdrSupport;
 use mchub_models::{
     AudioCodecSupport, ClientBrowserFamily, ClientMediaCapabilities, ContainerSupport, HlsSupport,
     SubtitleRendererSupport, VideoCodecSupport,
 };
+use serde::{Deserialize, Serialize};
+
+pub const CAPS_STORAGE_KEY: &str = "mchub_player_caps_v1";
 
 #[cfg(target_arch = "wasm32")]
 const DECODING_INFO_TIMEOUT_MS: u32 = 300;
@@ -18,6 +25,42 @@ const DECODING_INFO_TIMEOUT_MS: u32 = 300;
 #[cfg(target_arch = "wasm32")]
 thread_local! {
     static CACHED_CAPS: RefCell<Option<ClientMediaCapabilities>> = const { RefCell::new(None) };
+    static IN_FLIGHT_CAPS: RefCell<Option<Vec<oneshot::Sender<ClientMediaCapabilities>>>> =
+        const { RefCell::new(None) };
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct CachedCapabilities {
+    user_agent: String,
+    caps: ClientMediaCapabilities,
+}
+
+pub(crate) fn parse_cached_caps(
+    raw: Option<&str>,
+    expected_ua: &str,
+) -> Option<ClientMediaCapabilities> {
+    if expected_ua.is_empty() {
+        return None;
+    }
+    let entry = serde_json::from_str::<CachedCapabilities>(raw?).ok()?;
+    if entry.user_agent != expected_ua {
+        return None;
+    }
+    Some(entry.caps)
+}
+
+pub(crate) fn format_cached_caps(
+    user_agent: &str,
+    caps: &ClientMediaCapabilities,
+) -> Option<String> {
+    if user_agent.is_empty() {
+        return None;
+    }
+    serde_json::to_string(&CachedCapabilities {
+        user_agent: user_agent.to_string(),
+        caps: caps.clone(),
+    })
+    .ok()
 }
 
 /// Pure snapshot of raw DOM/navigator probe outputs so mapping rules can be unit-tested natively.
@@ -184,17 +227,40 @@ struct UaChInfo {
 }
 
 #[cfg(target_arch = "wasm32")]
-fn can_play(video: &web_sys::HtmlVideoElement, mime: &str) -> bool {
-    !video.can_play_type(mime).is_empty()
+struct CanPlayMemo<'a> {
+    video: &'a web_sys::HtmlVideoElement,
+    results: HashMap<&'static str, String>,
 }
 
 #[cfg(target_arch = "wasm32")]
-fn can_play_probably(video: &web_sys::HtmlVideoElement, mime: &str) -> bool {
-    video.can_play_type(mime) == "probably"
+impl<'a> CanPlayMemo<'a> {
+    fn new(video: &'a web_sys::HtmlVideoElement) -> Self {
+        Self {
+            video,
+            results: HashMap::with_capacity(48),
+        }
+    }
+
+    fn query(&mut self, mime: &'static str) -> &str {
+        self.results
+            .entry(mime)
+            .or_insert_with(|| self.video.can_play_type(mime))
+    }
+
+    fn can_play(&mut self, mime: &'static str) -> bool {
+        !self.query(mime).is_empty()
+    }
+
+    fn can_play_probably(&mut self, mime: &'static str) -> bool {
+        self.query(mime) == "probably"
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
-fn highest_supported_level<F: Fn(&str) -> bool>(probes: &[(&str, u16)], check: F) -> u16 {
+fn highest_supported_level<F: FnMut(&'static str) -> bool>(
+    probes: &[(&'static str, u16)],
+    mut check: F,
+) -> u16 {
     for &(mime, level) in probes {
         if check(mime) {
             return level;
@@ -204,7 +270,11 @@ fn highest_supported_level<F: Fn(&str) -> bool>(probes: &[(&str, u16)], check: F
 }
 
 #[cfg(target_arch = "wasm32")]
-async fn probe_hdr_and_dv(video_el: &web_sys::HtmlVideoElement, video: &mut VideoCodecSupport) {
+async fn probe_hdr_and_dv(
+    can_play: &mut CanPlayMemo<'_>,
+    hevc_main10_hvc1: bool,
+    video: &mut VideoCodecSupport,
+) {
     let make_cfg = |content_type: &str, transfer: &str, hdr_meta: Option<&str>| {
         let mut video_obj = serde_json::json!({
             "contentType": content_type,
@@ -224,11 +294,15 @@ async fn probe_hdr_and_dv(video_el: &web_sys::HtmlVideoElement, video: &mut Vide
         })
     };
 
-    let hevc_main10_ct = if can_play(video_el, r#"video/mp4; codecs="hvc1.2.4.L120.B0""#) {
+    let hevc_main10_ct = if hevc_main10_hvc1 {
         r#"video/mp4; codecs="hvc1.2.4.L120.B0""#
     } else {
         r#"video/mp4; codecs="hev1.2.4.L120.B0""#
     };
+
+    let dvh1_p5 = video.hevc && can_play.can_play(r#"video/mp4; codecs="dvh1.05.06""#);
+    let dvh1_p8 = video.hevc && can_play.can_play(r#"video/mp4; codecs="dvh1.08.06""#);
+    let dav1_p10 = video.av1 && can_play.can_play(r#"video/mp4; codecs="dav1.10.08""#);
 
     let candidates: [(u8, &str, &str, Option<&str>, bool); 12] = [
         (
@@ -288,26 +362,14 @@ async fn probe_hdr_and_dv(video_el: &web_sys::HtmlVideoElement, video: &mut Vide
             None,
             video.vp9_profile2,
         ),
-        (
-            9,
-            r#"video/mp4; codecs="dvh1.05.06""#,
-            "pq",
-            None,
-            video.hevc && can_play(video_el, r#"video/mp4; codecs="dvh1.05.06""#),
-        ),
-        (
-            10,
-            r#"video/mp4; codecs="dvh1.08.06""#,
-            "pq",
-            None,
-            video.hevc && can_play(video_el, r#"video/mp4; codecs="dvh1.08.06""#),
-        ),
+        (9, r#"video/mp4; codecs="dvh1.05.06""#, "pq", None, dvh1_p5),
+        (10, r#"video/mp4; codecs="dvh1.08.06""#, "pq", None, dvh1_p8),
         (
             11,
             r#"video/mp4; codecs="dav1.10.08""#,
             "pq",
             None,
-            video.av1 && can_play(video_el, r#"video/mp4; codecs="dav1.10.08""#),
+            dav1_p10,
         ),
     ];
     video.hevc_hdr = Some(CodecHdrSupport::default());
@@ -377,11 +439,93 @@ async fn probe_hdr_and_dv(video_el: &web_sys::HtmlVideoElement, video: &mut Vide
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(crate) async fn probe_capabilities() -> ClientMediaCapabilities {
+fn load_cached_caps_from_storage(user_agent: &str) -> Option<ClientMediaCapabilities> {
+    let raw = web_sys::window()
+        .and_then(|w| w.session_storage().ok().flatten())
+        .and_then(|s| s.get_item(CAPS_STORAGE_KEY).ok().flatten());
+    parse_cached_caps(raw.as_deref(), user_agent)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn save_cached_caps_to_storage(user_agent: &str, caps: &ClientMediaCapabilities) {
+    let Some(json) = format_cached_caps(user_agent, caps) else {
+        return;
+    };
+    if let Some(storage) = web_sys::window().and_then(|w| w.session_storage().ok().flatten()) {
+        let _ = storage.set_item(CAPS_STORAGE_KEY, &json);
+    }
+}
+
+/// Synchronously return cached capabilities from memory or `sessionStorage` if already probed
+/// for the current user-agent.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn cached_capabilities_sync() -> Option<ClientMediaCapabilities> {
     if let Some(cached) = CACHED_CAPS.with(|slot| slot.borrow().clone()) {
+        return Some(cached);
+    }
+    let user_agent = web_sys::window()?.navigator().user_agent().ok()?;
+    let cached = load_cached_caps_from_storage(&user_agent)?;
+    CACHED_CAPS.with(|slot| *slot.borrow_mut() = Some(cached.clone()));
+    Some(cached)
+}
+
+#[cfg(target_arch = "wasm32")]
+struct InFlightCapsGuard {
+    finished: bool,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Drop for InFlightCapsGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            IN_FLIGHT_CAPS.with(|slot| {
+                let _ = slot.borrow_mut().take();
+            });
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) async fn probe_capabilities() -> ClientMediaCapabilities {
+    if let Some(cached) = cached_capabilities_sync() {
         return cached;
     }
 
+    // Deduplicate concurrent callers (e.g. speculative warm-up in `open_inner` + `begin_negotiation`).
+    let waiter = IN_FLIGHT_CAPS.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if let Some(waiters) = guard.as_mut() {
+            let (tx, rx) = oneshot::channel();
+            waiters.push(tx);
+            Some(rx)
+        } else {
+            *guard = Some(Vec::new());
+            None
+        }
+    });
+    if let Some(rx) = waiter {
+        return rx
+            .await
+            .ok()
+            .or_else(cached_capabilities_sync)
+            .unwrap_or_default();
+    }
+
+    let mut guard = InFlightCapsGuard { finished: false };
+    let caps = probe_capabilities_uncached().await;
+    guard.finished = true;
+
+    let waiters = IN_FLIGHT_CAPS
+        .with(|slot| slot.borrow_mut().take())
+        .unwrap_or_default();
+    for tx in waiters {
+        let _ = tx.send(caps.clone());
+    }
+    caps
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn probe_capabilities_uncached() -> ClientMediaCapabilities {
     let Some(window) = web_sys::window() else {
         return ClientMediaCapabilities::default();
     };
@@ -396,6 +540,11 @@ pub(crate) async fn probe_capabilities() -> ClientMediaCapabilities {
     };
 
     let user_agent = window.navigator().user_agent().unwrap_or_default();
+    if let Some(cached) = load_cached_caps_from_storage(&user_agent) {
+        CACHED_CAPS.with(|slot| *slot.borrow_mut() = Some(cached.clone()));
+        return cached;
+    }
+
     let uach_raw = super::bridge::get_ua_ch_info_json();
     let uach = serde_json::from_str::<UaChInfo>(&uach_raw).unwrap_or_default();
     let max_touch_points = super::bridge::max_touch_points().max(0.0) as u32;
@@ -404,12 +553,10 @@ pub(crate) async fn probe_capabilities() -> ClientMediaCapabilities {
     let has_managed_media_source = super::bridge::has_managed_media_source();
     let mse = has_media_source || has_managed_media_source;
 
-    let h264 = can_play(&video_el, r#"video/mp4; codecs="avc1.42E01E""#)
-        || can_play(&video_el, r#"video/mp4; codecs="avc1.4D401E""#)
-        || can_play(&video_el, r#"video/mp4; codecs="avc1.640028""#);
-    let h264_high10 = can_play(&video_el, r#"video/mp4; codecs="avc1.6E0028""#)
-        || can_play(&video_el, r#"video/mp4; codecs="avc1.6E0033""#);
-    let mut h264_max_level = highest_supported_level(
+    let mut memo = CanPlayMemo::new(&video_el);
+
+    // Probe H.264 highest-to-lowest once (includes High 4.0, Main 3.0, Baseline 3.0).
+    let h264_max_level = highest_supported_level(
         &[
             (r#"video/mp4; codecs="avc1.64003e""#, 62),
             (r#"video/mp4; codecs="avc1.640034""#, 52),
@@ -421,16 +568,16 @@ pub(crate) async fn probe_capabilities() -> ClientMediaCapabilities {
             (r#"video/mp4; codecs="avc1.4D401E""#, 30),
             (r#"video/mp4; codecs="avc1.42E01E""#, 30),
         ],
-        |m| can_play(&video_el, m),
+        |m| memo.can_play(m),
     );
-    if h264 && h264_max_level == 0 {
-        h264_max_level = 30;
-    }
+    let h264 = h264_max_level > 0;
+    let h264_high10 = memo.can_play(r#"video/mp4; codecs="avc1.6E0028""#)
+        || memo.can_play(r#"video/mp4; codecs="avc1.6E0033""#);
 
-    let hevc = can_play(&video_el, r#"video/mp4; codecs="hvc1.1.6.L120.90""#)
-        || can_play(&video_el, r#"video/mp4; codecs="hev1.1.6.L120.90""#);
-    let hevc_main10 = can_play(&video_el, r#"video/mp4; codecs="hvc1.2.4.L120.B0""#)
-        || can_play(&video_el, r#"video/mp4; codecs="hev1.2.4.L120.B0""#);
+    let hevc = memo.can_play(r#"video/mp4; codecs="hvc1.1.6.L120.90""#)
+        || memo.can_play(r#"video/mp4; codecs="hev1.1.6.L120.90""#);
+    let hevc_main10_hvc1 = memo.can_play(r#"video/mp4; codecs="hvc1.2.4.L120.B0""#);
+    let hevc_main10 = hevc_main10_hvc1 || memo.can_play(r#"video/mp4; codecs="hev1.2.4.L120.B0""#);
     let hevc_max_level = if hevc {
         highest_supported_level(
             &[
@@ -444,18 +591,16 @@ pub(crate) async fn probe_capabilities() -> ClientMediaCapabilities {
                 (r#"video/mp4; codecs="hev1.1.6.L150.90""#, 150),
                 (r#"video/mp4; codecs="hvc1.1.6.L123.90""#, 123),
                 (r#"video/mp4; codecs="hev1.1.6.L123.90""#, 123),
-                (r#"video/mp4; codecs="hvc1.1.6.L120.90""#, 120),
-                (r#"video/mp4; codecs="hev1.1.6.L120.90""#, 120),
             ],
-            |m| can_play(&video_el, m),
+            |m| memo.can_play(m),
         )
         .max(120)
     } else {
         0
     };
 
-    let av1 = can_play(&video_el, r#"video/mp4; codecs="av01.0.08M.08""#);
-    let av1_main10 = can_play(&video_el, r#"video/mp4; codecs="av01.0.08M.10""#);
+    let av1 = memo.can_play(r#"video/mp4; codecs="av01.0.08M.08""#);
+    let av1_main10 = memo.can_play(r#"video/mp4; codecs="av01.0.08M.10""#);
     let av1_max_level = if av1 {
         highest_supported_level(
             &[
@@ -463,9 +608,8 @@ pub(crate) async fn probe_capabilities() -> ClientMediaCapabilities {
                 (r#"video/mp4; codecs="av01.0.15M.08""#, 15),
                 (r#"video/mp4; codecs="av01.0.13M.08""#, 13),
                 (r#"video/mp4; codecs="av01.0.12M.08""#, 12),
-                (r#"video/mp4; codecs="av01.0.08M.08""#, 8),
             ],
-            |m| can_play(&video_el, m),
+            |m| memo.can_play(m),
         )
         .max(8)
     } else {
@@ -482,11 +626,11 @@ pub(crate) async fn probe_capabilities() -> ClientMediaCapabilities {
         av1,
         av1_main10,
         av1_max_level,
-        vp8: can_play(&video_el, r#"video/webm; codecs="vp8""#),
-        vp9: can_play(&video_el, r#"video/webm; codecs="vp9""#)
-            || can_play(&video_el, r#"video/mp4; codecs="vp09.00.41.08""#),
-        vp9_profile2: can_play(&video_el, r#"video/webm; codecs="vp09.02.41.10""#)
-            || can_play(&video_el, r#"video/mp4; codecs="vp09.02.41.10""#),
+        vp8: memo.can_play(r#"video/webm; codecs="vp8""#),
+        vp9: memo.can_play(r#"video/webm; codecs="vp9""#)
+            || memo.can_play(r#"video/mp4; codecs="vp09.00.41.08""#),
+        vp9_profile2: memo.can_play(r#"video/webm; codecs="vp09.02.41.10""#)
+            || memo.can_play(r#"video/mp4; codecs="vp09.02.41.10""#),
         mpeg2: false,
         vc1: false,
         hdr10: false,
@@ -499,34 +643,34 @@ pub(crate) async fn probe_capabilities() -> ClientMediaCapabilities {
         dolby_vision_av1: false,
         anamorphic: true,
     };
-    probe_hdr_and_dv(&video_el, &mut video).await;
+    probe_hdr_and_dv(&mut memo, hevc_main10_hvc1, &mut video).await;
 
     let audio = AudioCodecSupport {
-        aac: can_play(&video_el, r#"audio/mp4; codecs="mp4a.40.2""#),
-        aac_he: can_play(&video_el, r#"audio/mp4; codecs="mp4a.40.5""#),
-        mp3: can_play(&video_el, "audio/mpeg"),
-        mp3_in_mp4: can_play(&video_el, r#"audio/mp4; codecs="mp4a.69""#)
-            || can_play(&video_el, r#"audio/mp4; codecs="mp4a.6B""#)
-            || can_play(&video_el, r#"audio/mp4; codecs="mp3""#),
-        ac3: can_play_probably(&video_el, r#"audio/mp4; codecs="ac-3""#),
-        eac3: can_play_probably(&video_el, r#"audio/mp4; codecs="ec-3""#),
-        dts: can_play_probably(&video_el, r#"audio/mp4; codecs="dtsc""#)
-            || can_play_probably(&video_el, r#"audio/mp4; codecs="dtse""#)
-            || can_play_probably(&video_el, r#"audio/mp4; codecs="dtsh""#)
-            || can_play_probably(&video_el, r#"audio/mp4; codecs="dtsl""#)
-            || can_play_probably(&video_el, r#"audio/mp4; codecs="dtsx""#),
-        truehd: can_play_probably(&video_el, r#"audio/mp4; codecs="mlpa""#),
-        flac: can_play(&video_el, "audio/flac"),
-        flac_in_mp4: can_play(&video_el, r#"audio/mp4; codecs="fLaC""#)
-            || can_play(&video_el, r#"audio/mp4; codecs="flac""#),
-        alac: can_play_probably(&video_el, r#"audio/mp4; codecs="alac""#),
-        opus: can_play(&video_el, r#"audio/webm; codecs="opus""#)
-            || can_play(&video_el, r#"audio/ogg; codecs="opus""#),
-        opus_in_mp4: can_play(&video_el, r#"audio/mp4; codecs="Opus""#)
-            || can_play(&video_el, r#"audio/mp4; codecs="opus""#),
-        vorbis: can_play(&video_el, r#"audio/webm; codecs="vorbis""#)
-            || can_play(&video_el, r#"audio/ogg; codecs="vorbis""#),
-        pcm: can_play(&video_el, r#"audio/wav; codecs="1""#),
+        aac: memo.can_play(r#"audio/mp4; codecs="mp4a.40.2""#),
+        aac_he: memo.can_play(r#"audio/mp4; codecs="mp4a.40.5""#),
+        mp3: memo.can_play("audio/mpeg"),
+        mp3_in_mp4: memo.can_play(r#"audio/mp4; codecs="mp4a.69""#)
+            || memo.can_play(r#"audio/mp4; codecs="mp4a.6B""#)
+            || memo.can_play(r#"audio/mp4; codecs="mp3""#),
+        ac3: memo.can_play_probably(r#"audio/mp4; codecs="ac-3""#),
+        eac3: memo.can_play_probably(r#"audio/mp4; codecs="ec-3""#),
+        dts: memo.can_play_probably(r#"audio/mp4; codecs="dtsc""#)
+            || memo.can_play_probably(r#"audio/mp4; codecs="dtse""#)
+            || memo.can_play_probably(r#"audio/mp4; codecs="dtsh""#)
+            || memo.can_play_probably(r#"audio/mp4; codecs="dtsl""#)
+            || memo.can_play_probably(r#"audio/mp4; codecs="dtsx""#),
+        truehd: memo.can_play_probably(r#"audio/mp4; codecs="mlpa""#),
+        flac: memo.can_play("audio/flac"),
+        flac_in_mp4: memo.can_play(r#"audio/mp4; codecs="fLaC""#)
+            || memo.can_play(r#"audio/mp4; codecs="flac""#),
+        alac: memo.can_play_probably(r#"audio/mp4; codecs="alac""#),
+        opus: memo.can_play(r#"audio/webm; codecs="opus""#)
+            || memo.can_play(r#"audio/ogg; codecs="opus""#),
+        opus_in_mp4: memo.can_play(r#"audio/mp4; codecs="Opus""#)
+            || memo.can_play(r#"audio/mp4; codecs="opus""#),
+        vorbis: memo.can_play(r#"audio/webm; codecs="vorbis""#)
+            || memo.can_play(r#"audio/ogg; codecs="vorbis""#),
+        pcm: memo.can_play(r#"audio/wav; codecs="1""#),
     };
 
     let ua_lower = user_agent.to_ascii_lowercase();
@@ -534,16 +678,40 @@ pub(crate) async fn probe_capabilities() -> ClientMediaCapabilities {
         || ua_lower.contains("ipad")
         || ua_lower.contains("ipod")
         || (ua_lower.contains("macintosh") && max_touch_points > 1);
-    let hls_check = |mime: &str| {
-        if mse && !is_ios {
+    let use_mse_hls = mse && !is_ios;
+    let mut hls_check = |mime: &'static str| {
+        if use_mse_hls {
             super::bridge::mse_is_type_supported(mime)
         } else {
-            can_play(&video_el, mime)
+            memo.can_play(mime)
         }
     };
 
+    let hls_h264 = hls_check(r#"video/mp4; codecs="avc1.640028""#)
+        || hls_check(r#"video/mp4; codecs="avc1.4D401E""#)
+        || hls_check(r#"video/mp4; codecs="avc1.42E01E""#);
+    let hls_hevc = hls_check(r#"video/mp4; codecs="hvc1.1.6.L120.90""#);
+    let hls_av1 = hls_check(r#"video/mp4; codecs="av01.0.08M.08""#);
+    let hls_aac = hls_check(r#"audio/mp4; codecs="mp4a.40.2""#);
+    let hls_mp3 = hls_check(r#"audio/mp4; codecs="mp4a.69""#)
+        || hls_check(r#"audio/mp4; codecs="mp4a.6B""#)
+        || hls_check(r#"audio/mp4; codecs="mp3""#);
+    let hls_ac3 = audio.ac3 && hls_check(r#"audio/mp4; codecs="ac-3""#);
+    let hls_eac3 = audio.eac3 && hls_check(r#"audio/mp4; codecs="ec-3""#);
+    let hls_opus =
+        hls_check(r#"audio/mp4; codecs="Opus""#) || hls_check(r#"audio/mp4; codecs="opus""#);
+    let hls_flac =
+        hls_check(r#"audio/mp4; codecs="fLaC""#) || hls_check(r#"audio/mp4; codecs="flac""#);
+
+    let can_play_native_hls =
+        memo.can_play("application/vnd.apple.mpegurl") || memo.can_play("application/x-mpegURL");
+    let can_play_mp4 = memo.can_play("video/mp4");
+    let can_play_webm = memo.can_play("video/webm");
+    let can_play_mkv = memo.can_play("video/x-matroska");
+    let can_play_mov = memo.can_play("video/quicktime");
+
     let input = BrowserProbeInput {
-        user_agent,
+        user_agent: user_agent.clone(),
         ua_brands: uach.brands,
         ua_mobile: uach.mobile,
         max_touch_points,
@@ -552,35 +720,29 @@ pub(crate) async fn probe_capabilities() -> ClientMediaCapabilities {
         has_audio_tracks: super::bridge::has_audio_tracks(&video_el),
         has_wasm: super::bridge::has_web_assembly(),
         has_offscreen_canvas: super::bridge::has_offscreen_canvas(),
-        can_play_native_hls: can_play(&video_el, "application/vnd.apple.mpegurl")
-            || can_play(&video_el, "application/x-mpegURL"),
-        can_play_mp4: can_play(&video_el, "video/mp4"),
-        can_play_webm: can_play(&video_el, "video/webm"),
-        can_play_mkv: can_play(&video_el, "video/x-matroska"),
-        can_play_mov: can_play(&video_el, "video/quicktime"),
+        can_play_native_hls,
+        can_play_mp4,
+        can_play_webm,
+        can_play_mkv,
+        can_play_mov,
         hls_mse_fmp4: mse
             && super::bridge::mse_is_type_supported(r#"video/mp4; codecs="avc1.42E01E,mp4a.40.2""#),
-        hls_h264: hls_check(r#"video/mp4; codecs="avc1.640028""#)
-            || hls_check(r#"video/mp4; codecs="avc1.4D401E""#)
-            || hls_check(r#"video/mp4; codecs="avc1.42E01E""#),
-        hls_hevc: hls_check(r#"video/mp4; codecs="hvc1.1.6.L120.90""#),
-        hls_av1: hls_check(r#"video/mp4; codecs="av01.0.08M.08""#),
-        hls_aac: hls_check(r#"audio/mp4; codecs="mp4a.40.2""#),
-        hls_mp3: hls_check(r#"audio/mp4; codecs="mp4a.69""#)
-            || hls_check(r#"audio/mp4; codecs="mp4a.6B""#)
-            || hls_check(r#"audio/mp4; codecs="mp3""#),
-        hls_ac3: audio.ac3 && hls_check(r#"audio/mp4; codecs="ac-3""#),
-        hls_eac3: audio.eac3 && hls_check(r#"audio/mp4; codecs="ec-3""#),
-        hls_opus: hls_check(r#"audio/mp4; codecs="Opus""#)
-            || hls_check(r#"audio/mp4; codecs="opus""#),
-        hls_flac: hls_check(r#"audio/mp4; codecs="fLaC""#)
-            || hls_check(r#"audio/mp4; codecs="flac""#),
+        hls_h264,
+        hls_hevc,
+        hls_av1,
+        hls_aac,
+        hls_mp3,
+        hls_ac3,
+        hls_eac3,
+        hls_opus,
+        hls_flac,
         video,
         audio,
     };
 
     let caps = build_capabilities(&input);
     CACHED_CAPS.with(|slot| *slot.borrow_mut() = Some(caps.clone()));
+    save_cached_caps_to_storage(&user_agent, &caps);
     caps
 }
 
@@ -670,5 +832,28 @@ mod tests {
         assert_eq!(caps.browser, ClientBrowserFamily::Firefox);
         assert!(!caps.containers.mkv);
         assert!(!caps.native_hls);
+    }
+
+    #[test]
+    fn session_storage_caps_cache_round_trips_and_checks_user_agent() {
+        let caps = ClientMediaCapabilities {
+            browser: ClientBrowserFamily::Chromium,
+            mse: true,
+            max_audio_channels: 6,
+            ..ClientMediaCapabilities::default()
+        };
+        let ua = "Mozilla/5.0 Chrome/159.0";
+        let raw = format_cached_caps(ua, &caps).unwrap();
+        assert_eq!(parse_cached_caps(Some(&raw), ua), Some(caps));
+        assert_eq!(
+            parse_cached_caps(Some(&raw), "Mozilla/5.0 Firefox/136.0"),
+            None
+        );
+        assert_eq!(parse_cached_caps(Some("{bad"), ua), None);
+        assert_eq!(parse_cached_caps(None, ua), None);
+        assert_eq!(
+            format_cached_caps("", &ClientMediaCapabilities::default()),
+            None
+        );
     }
 }

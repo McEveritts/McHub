@@ -4,12 +4,10 @@
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 
 #[cfg(target_arch = "wasm32")]
-use std::cell::RefCell;
-#[cfg(target_arch = "wasm32")]
 use std::collections::HashMap;
-#[cfg(target_arch = "wasm32")]
-use std::rc::Rc;
 
+#[cfg(target_arch = "wasm32")]
+use gloo_timers::callback::Timeout;
 #[cfg(target_arch = "wasm32")]
 use leptos::prelude::*;
 use mchub_models::ticks_to_secs;
@@ -32,8 +30,8 @@ use super::controller::{AspectMode, SubtitleCue};
 #[cfg(target_arch = "wasm32")]
 use super::controller::{PlayerController, PlayerDom};
 
-#[cfg(target_arch = "wasm32")]
-const CUE_RAF_INTERVAL_MS: f64 = 100.0; // ~10 Hz (§7.6)
+const MIN_BOUNDARY_DELAY_MS: f64 = 16.0;
+const MAX_BOUNDARY_DELAY_MS: f64 = 60_000.0;
 
 #[derive(Debug, Default, Deserialize)]
 struct TrackEventsPayload {
@@ -53,6 +51,32 @@ struct RawTrackEvent {
     end_position_ticks: i64,
 }
 
+#[inline]
+fn trim_trailing_line_ws(out: &mut String) {
+    while let Some(ch) = out.chars().next_back() {
+        if ch == '\n' || !ch.is_whitespace() {
+            break;
+        }
+        out.pop();
+    }
+}
+
+#[inline]
+fn finish_line(out: &mut String) {
+    trim_trailing_line_ws(out);
+    if !out.is_empty() {
+        out.push('\n');
+    }
+}
+
+#[inline]
+fn finalize_lines(out: &mut String) {
+    trim_trailing_line_ws(out);
+    while out.ends_with('\n') {
+        out.pop();
+    }
+}
+
 /// Normalise untrusted subtitle cue text to plain text with `\n` line breaks (§3.9, §7.6).
 ///
 /// - Converts `\r\n`, `\r`, ASS `\N`, ASS `\n`, and HTML `<br>` / `<br/>` tags to `\n`.
@@ -61,63 +85,111 @@ struct RawTrackEvent {
 /// - Strips HTML-like tags (`<i>`, `</i>`, `<font ...>`, `<!-- ... -->`) while keeping ordinary
 ///   comparisons like `x < y > z` untouched.
 pub(crate) fn normalize_cue_text(raw: &str) -> String {
-    let unified = raw.replace("\r\n", "\n").replace('\r', "\n");
-    let chars: Vec<char> = unified.chars().collect();
-    let len = chars.len();
-    let mut out = String::with_capacity(unified.len());
+    let bytes = raw.as_bytes();
+    let has_special = bytes
+        .iter()
+        .any(|&b| matches!(b, b'\r' | b'\\' | b'{' | b'<'));
+
+    // Fast path for plain cues without CR, ASS escapes/overrides, or HTML tags.
+    if !has_special {
+        if !bytes.contains(&b'\n') {
+            let trimmed = raw.trim_end();
+            return if trimmed.trim().is_empty() {
+                String::new()
+            } else {
+                trimmed.to_string()
+            };
+        }
+        let mut out = String::with_capacity(raw.len());
+        let mut first = true;
+        for line in raw.split('\n') {
+            if !first {
+                finish_line(&mut out);
+            }
+            first = false;
+            out.push_str(line);
+        }
+        finalize_lines(&mut out);
+        return out;
+    }
+
+    let mut out = String::with_capacity(raw.len());
     let mut i = 0;
+    let mut chunk_start = 0;
+    let len = bytes.len();
 
     while i < len {
-        let ch = chars[i];
-        // ASS escape sequences: \N, \n, \h
-        if ch == '\\' && i + 1 < len {
-            match chars[i + 1] {
-                'N' | 'n' => {
-                    out.push('\n');
+        match bytes[i] {
+            b'\n' => {
+                out.push_str(&raw[chunk_start..i]);
+                finish_line(&mut out);
+                i += 1;
+                chunk_start = i;
+            }
+            b'\r' => {
+                out.push_str(&raw[chunk_start..i]);
+                finish_line(&mut out);
+                i += if i + 1 < len && bytes[i + 1] == b'\n' {
+                    2
+                } else {
+                    1
+                };
+                chunk_start = i;
+            }
+            b'\\' if i + 1 < len => match bytes[i + 1] {
+                b'N' | b'n' => {
+                    out.push_str(&raw[chunk_start..i]);
+                    finish_line(&mut out);
                     i += 2;
-                    continue;
+                    chunk_start = i;
                 }
-                'h' => {
+                b'h' => {
+                    out.push_str(&raw[chunk_start..i]);
                     out.push(' ');
                     i += 2;
-                    continue;
+                    chunk_start = i;
                 }
-                _ => {}
-            }
-        }
-        // ASS override tag block `{...}`
-        if ch == '{' {
-            if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == '}') {
-                i += rel_end + 2;
-                continue;
-            }
-        }
-        // HTML-like tag (`<tag...>`, `</tag>`, `<!...>`)
-        if ch == '<' && i + 1 < len {
-            let next = chars[i + 1];
-            if next.is_ascii_alphabetic() || next == '/' || next == '!' {
-                if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == '>') {
-                    let inner: String = chars[i + 1..i + 1 + rel_end].iter().collect();
-                    let trimmed = inner.trim().trim_end_matches('/').trim();
-                    if trimmed.eq_ignore_ascii_case("br") {
-                        out.push('\n');
-                    }
+                _ => {
+                    i += 1;
+                }
+            },
+            b'{' => {
+                if let Some(rel_end) = bytes[i + 1..].iter().position(|&b| b == b'}') {
+                    out.push_str(&raw[chunk_start..i]);
                     i += rel_end + 2;
-                    continue;
+                    chunk_start = i;
+                } else {
+                    i += 1;
                 }
             }
+            b'<' if i + 1 < len => {
+                let next = bytes[i + 1];
+                if next.is_ascii_alphabetic() || next == b'/' || next == b'!' {
+                    if let Some(rel_end) = bytes[i + 1..].iter().position(|&b| b == b'>') {
+                        out.push_str(&raw[chunk_start..i]);
+                        let inner = &raw[i + 1..i + 1 + rel_end];
+                        let trimmed = inner.trim().trim_end_matches('/').trim();
+                        if trimmed.eq_ignore_ascii_case("br") {
+                            finish_line(&mut out);
+                        }
+                        i += rel_end + 2;
+                        chunk_start = i;
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
         }
-        out.push(ch);
-        i += 1;
     }
 
-    let lines: Vec<&str> = out.split('\n').map(str::trim_end).collect();
-    let first = lines.iter().position(|l| !l.trim().is_empty());
-    let last = lines.iter().rposition(|l| !l.trim().is_empty());
-    match (first, last) {
-        (Some(start), Some(end)) => lines[start..=end].join("\n"),
-        _ => String::new(),
+    if chunk_start < len {
+        out.push_str(&raw[chunk_start..]);
     }
+    finalize_lines(&mut out);
+    out
 }
 
 /// Parse a Jellyfin `Stream.js` track-events document into sorted, normalised [`SubtitleCue`]s.
@@ -128,33 +200,29 @@ pub(crate) fn parse_track_events(json: &str) -> Result<Vec<SubtitleCue>, serde_j
 }
 
 fn parse_payload(payload: TrackEventsPayload) -> Result<Vec<SubtitleCue>, serde_json::Error> {
-    let mut cues: Vec<SubtitleCue> = payload
-        .track_events
-        .into_iter()
-        .enumerate()
-        .filter_map(|(idx, ev)| {
-            let start_secs = ticks_to_secs(ev.start_position_ticks);
-            let end_secs = ticks_to_secs(ev.end_position_ticks);
-            if !start_secs.is_finite() || !end_secs.is_finite() || end_secs <= start_secs {
-                return None;
-            }
-            let text = normalize_cue_text(&ev.text);
-            if text.is_empty() {
-                return None;
-            }
-            let id = if ev.id.is_empty() {
-                format!("cue-{idx}")
-            } else {
-                ev.id
-            };
-            Some(SubtitleCue {
-                id,
-                text,
-                start_secs,
-                end_secs,
-            })
-        })
-        .collect();
+    let mut cues = Vec::with_capacity(payload.track_events.len());
+    for (idx, ev) in payload.track_events.into_iter().enumerate() {
+        let start_secs = ticks_to_secs(ev.start_position_ticks);
+        let end_secs = ticks_to_secs(ev.end_position_ticks);
+        if !start_secs.is_finite() || !end_secs.is_finite() || end_secs <= start_secs {
+            continue;
+        }
+        let text = normalize_cue_text(&ev.text);
+        if text.is_empty() {
+            continue;
+        }
+        let id = if ev.id.is_empty() {
+            format!("cue-{idx}")
+        } else {
+            ev.id
+        };
+        cues.push(SubtitleCue {
+            id,
+            text,
+            start_secs,
+            end_secs,
+        });
+    }
     cues.sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
     Ok(cues)
 }
@@ -182,19 +250,71 @@ impl IndexedCues {
         }
     }
 
+    /// Fill `out_indices` with the sorted indices of cues active at `query` (`pos - offset`)
+    /// and return `valid_until`: the earliest cue-timeline timestamp (`> query`) at which the
+    /// active set can change (`min(min active cue end_secs, next upcoming cue start_secs)`),
+    /// or `f64::INFINITY` if no future boundary exists.
+    pub(crate) fn fill_active_indices_and_next_boundary(
+        &self,
+        query: f64,
+        out_indices: &mut Vec<usize>,
+    ) -> f64 {
+        out_indices.clear();
+        if !query.is_finite() {
+            return f64::INFINITY;
+        }
+        let upper = self.cues.partition_point(|cue| cue.start_secs <= query);
+        let lower = self.prefix_max_end[..upper].partition_point(|&max_end| max_end <= query);
+        let mut valid_until = self
+            .cues
+            .get(upper)
+            .map_or(f64::INFINITY, |cue| cue.start_secs);
+        for (rel_idx, cue) in self.cues[lower..upper].iter().enumerate() {
+            if query < cue.end_secs {
+                out_indices.push(lower + rel_idx);
+                if cue.end_secs < valid_until {
+                    valid_until = cue.end_secs;
+                }
+            }
+        }
+        valid_until
+    }
+
+    #[cfg(test)]
     pub(crate) fn active_at(&self, media_pos_secs: f64, offset_secs: f64) -> Vec<SubtitleCue> {
         if !media_pos_secs.is_finite() || !offset_secs.is_finite() {
             return Vec::new();
         }
         let query = media_pos_secs - offset_secs;
-        let upper = self.cues.partition_point(|cue| cue.start_secs <= query);
-        let lower = self.prefix_max_end[..upper].partition_point(|&max_end| max_end <= query);
-        self.cues[lower..upper]
-            .iter()
-            .filter(|cue| query < cue.end_secs)
-            .cloned()
+        let mut indices = Vec::new();
+        let _ = self.fill_active_indices_and_next_boundary(query, &mut indices);
+        indices
+            .into_iter()
+            .map(|idx| self.cues[idx].clone())
             .collect()
     }
+}
+
+/// Compute the precision timer delay (ms) until `next_change` at the current `playback_rate`.
+/// Returns `None` when there is no finite upcoming boundary.
+pub(crate) fn compute_next_boundary_delay_ms(
+    query: f64,
+    next_change: f64,
+    playback_rate: f64,
+) -> Option<u32> {
+    if !query.is_finite() || !next_change.is_finite() {
+        return None;
+    }
+    let rate = if playback_rate.is_finite() {
+        playback_rate.max(0.1)
+    } else {
+        1.0
+    };
+    let delta_ms = ((next_change - query) / rate) * 1000.0;
+    if !delta_ms.is_finite() {
+        return None;
+    }
+    Some((delta_ms.ceil() + 2.0).clamp(MIN_BOUNDARY_DELAY_MS, MAX_BOUNDARY_DELAY_MS) as u32)
 }
 
 /// Select every cue active at `media_pos_secs - offset_secs` (§7.6).
@@ -316,23 +436,110 @@ enum ActivePrimary {
 }
 
 #[cfg(target_arch = "wasm32")]
-type RafCallbackSlot = Rc<RefCell<Option<Closure<dyn FnMut(f64)>>>>;
-
-#[cfg(target_arch = "wasm32")]
-struct RafLoop {
-    raf_id: Rc<RefCell<Option<i32>>>,
-    _callback: RafCallbackSlot,
+struct TrackWindowState {
+    track_index: Option<i32>,
+    valid_from: f64,
+    valid_until: f64,
+    active_indices: Vec<usize>,
+    scratch_indices: Vec<usize>,
 }
 
 #[cfg(target_arch = "wasm32")]
-impl Drop for RafLoop {
-    fn drop(&mut self) {
-        if let Some(id) = self.raf_id.borrow_mut().take() {
-            if let Some(window) = web_sys::window() {
-                let _ = window.cancel_animation_frame(id);
+impl Default for TrackWindowState {
+    fn default() -> Self {
+        Self {
+            track_index: None,
+            valid_from: f64::INFINITY,
+            valid_until: f64::NEG_INFINITY,
+            active_indices: Vec::new(),
+            scratch_indices: Vec::new(),
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl TrackWindowState {
+    fn reset(&mut self) {
+        self.track_index = None;
+        self.valid_from = f64::INFINITY;
+        self.valid_until = f64::NEG_INFINITY;
+        self.active_indices.clear();
+    }
+
+    #[inline]
+    fn covers(&self, track_index: Option<i32>, query: f64) -> bool {
+        match track_index {
+            None => self.track_index.is_none(),
+            Some(idx) => {
+                self.track_index == Some(idx)
+                    && query >= self.valid_from
+                    && query < self.valid_until
             }
         }
-        *self._callback.borrow_mut() = None;
+    }
+
+    /// Evaluate the active cues for `track_index` at cue-timeline `query`.
+    /// Returns `valid_until` (next boundary timestamp in cue-timeline seconds, or `f64::INFINITY`).
+    fn evaluate(
+        &mut self,
+        cache: &HashMap<i32, IndexedCues>,
+        track_index: Option<i32>,
+        query: f64,
+        signal: RwSignal<Vec<SubtitleCue>>,
+    ) -> f64 {
+        let Some(idx) = track_index else {
+            if self.track_index.is_some() || !self.active_indices.is_empty() {
+                self.reset();
+            }
+            if signal.try_with_untracked(|cur| !cur.is_empty()) == Some(true) {
+                let _ = signal.try_set(Vec::new());
+            }
+            return f64::INFINITY;
+        };
+
+        // O(1) invariant window hit: 0 binary searches, 0 allocations, 0 signal writes.
+        if self.track_index == Some(idx) && query >= self.valid_from && query < self.valid_until {
+            return self.valid_until;
+        }
+
+        let Some(indexed) = cache.get(&idx) else {
+            self.reset();
+            if signal.try_with_untracked(|cur| !cur.is_empty()) == Some(true) {
+                let _ = signal.try_set(Vec::new());
+            }
+            return f64::INFINITY;
+        };
+
+        let valid_until =
+            indexed.fill_active_indices_and_next_boundary(query, &mut self.scratch_indices);
+        let track_changed = self.track_index != Some(idx);
+        let indices_changed = self.active_indices != self.scratch_indices;
+
+        if track_changed || indices_changed {
+            let was_empty = self.active_indices.is_empty();
+            std::mem::swap(&mut self.active_indices, &mut self.scratch_indices);
+            let now_empty = self.active_indices.is_empty();
+            if !(was_empty && now_empty) {
+                let next_cues: Vec<SubtitleCue> = self
+                    .active_indices
+                    .iter()
+                    .map(|&i| indexed.cues[i].clone())
+                    .collect();
+                if signal.try_with_untracked(|cur| cur != &next_cues) == Some(true) {
+                    let _ = signal.try_set(next_cues);
+                }
+            }
+        }
+
+        self.track_index = Some(idx);
+        if query.is_finite() {
+            self.valid_from = query;
+            self.valid_until = valid_until;
+        } else {
+            self.valid_from = f64::INFINITY;
+            self.valid_until = f64::NEG_INFINITY;
+        }
+        valid_until
     }
 }
 
@@ -344,7 +551,9 @@ pub(crate) struct SubtitleManager {
     secondary_gen: u64,
     primary: ActivePrimary,
     secondary: Option<i32>,
-    raf: Option<RafLoop>,
+    primary_window: TrackWindowState,
+    secondary_window: TrackWindowState,
+    boundary_timer: Option<Timeout>,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -357,7 +566,9 @@ impl Default for SubtitleManager {
             secondary_gen: 0,
             primary: ActivePrimary::None,
             secondary: None,
-            raf: None,
+            primary_window: TrackWindowState::default(),
+            secondary_window: TrackWindowState::default(),
+            boundary_timer: None,
         }
     }
 }
@@ -367,6 +578,9 @@ impl SubtitleManager {
     pub(crate) fn set_session_handle(&mut self, handle: &str) {
         if self.handle != handle {
             self.cache.clear();
+            self.primary_window.reset();
+            self.secondary_window.reset();
+            self.boundary_timer = None;
             self.handle = handle.to_string();
         }
     }
@@ -380,18 +594,20 @@ impl SubtitleManager {
         matches!(self.primary, ActivePrimary::Text(_)) || self.secondary.is_some()
     }
 
-    pub(crate) fn stop_raf(&mut self) {
-        self.raf = None;
+    fn primary_text_index(&self) -> Option<i32> {
+        match self.primary {
+            ActivePrimary::Text(idx) => Some(idx),
+            _ => None,
+        }
     }
 
-    pub(crate) fn start_raf_if_needed(&mut self, instance_id: u64, ctrl: PlayerController) {
-        if self.has_text_tracks() {
-            self.ensure_raf(instance_id, ctrl);
-        }
+    pub(crate) fn stop_timer(&mut self) {
+        self.boundary_timer = None;
     }
 
     pub(crate) fn clear_primary(&mut self, ctrl: PlayerController, dom: Option<&mut PlayerDom>) {
         self.primary_gen = self.primary_gen.wrapping_add(1);
+        self.primary_window.reset();
         let prev = std::mem::replace(&mut self.primary, ActivePrimary::None);
         match prev {
             ActivePrimary::Ass { handle, canvas } => {
@@ -412,18 +628,23 @@ impl SubtitleManager {
             }
             ActivePrimary::None | ActivePrimary::Text(_) => {}
         }
-        let _ = ctrl.active_cues.try_set(Vec::new());
+        if ctrl.active_cues.try_with_untracked(|c| !c.is_empty()) == Some(true) {
+            let _ = ctrl.active_cues.try_set(Vec::new());
+        }
         if self.secondary.is_none() {
-            self.raf = None;
+            self.boundary_timer = None;
         }
     }
 
     pub(crate) fn clear_secondary(&mut self, ctrl: PlayerController) {
         self.secondary_gen = self.secondary_gen.wrapping_add(1);
         self.secondary = None;
-        let _ = ctrl.secondary_cues.try_set(Vec::new());
+        self.secondary_window.reset();
+        if ctrl.secondary_cues.try_with_untracked(|c| !c.is_empty()) == Some(true) {
+            let _ = ctrl.secondary_cues.try_set(Vec::new());
+        }
         if !matches!(self.primary, ActivePrimary::Text(_)) {
-            self.raf = None;
+            self.boundary_timer = None;
         }
     }
 
@@ -433,7 +654,7 @@ impl SubtitleManager {
         }
         self.clear_primary(ctrl, dom.take());
         self.clear_secondary(ctrl);
-        self.raf = None;
+        self.boundary_timer = None;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -447,7 +668,9 @@ impl SubtitleManager {
         fonts: &[String],
         is_ios: bool,
         offset_secs: f64,
-        is_playing: bool,
+        pos_secs: f64,
+        playback_rate: f64,
+        is_playing_and_visible: bool,
     ) {
         bridge::clear_ios_text_tracks(&dom.video);
         self.clear_primary(ctrl, Some(dom));
@@ -467,11 +690,27 @@ impl SubtitleManager {
 
         match track.renderer {
             SubtitleRenderer::Text => {
-                self.activate_text_primary(instance_id, op_gen, ctrl, track, is_playing);
+                self.activate_text_primary(
+                    instance_id,
+                    op_gen,
+                    ctrl,
+                    track,
+                    pos_secs,
+                    playback_rate,
+                    is_playing_and_visible,
+                );
             }
             SubtitleRenderer::Ass => {
                 let Some(source_url) = track.source_url.clone() else {
-                    self.activate_text_primary(instance_id, op_gen, ctrl, track, is_playing);
+                    self.activate_text_primary(
+                        instance_id,
+                        op_gen,
+                        ctrl,
+                        track,
+                        pos_secs,
+                        playback_rate,
+                        is_playing_and_visible,
+                    );
                     return;
                 };
                 let sub_gen = self.next_primary_gen();
@@ -599,25 +838,32 @@ impl SubtitleManager {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn activate_text_primary(
         &mut self,
         instance_id: u64,
         op_gen: u64,
         ctrl: PlayerController,
         track: &PlayerSubtitleTrack,
-        is_playing: bool,
+        pos_secs: f64,
+        playback_rate: f64,
+        is_playing_and_visible: bool,
     ) {
         let Some(url) = track.events_url.clone() else {
             return;
         };
         let sub_gen = self.next_primary_gen();
         self.primary = ActivePrimary::Text(track.index);
-        if is_playing {
-            self.ensure_raf(instance_id, ctrl);
-        }
+        self.primary_window.reset();
 
         if self.cache.contains_key(&track.index) {
-            self.refresh_text_cues(ctrl, ctrl.position_secs.try_get_untracked().unwrap_or(0.0));
+            self.sync_text_cues_and_schedule(
+                instance_id,
+                ctrl,
+                pos_secs,
+                playback_rate,
+                is_playing_and_visible,
+            );
             return;
         }
         let handle = self.handle.clone();
@@ -650,13 +896,16 @@ impl SubtitleManager {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn activate_secondary(
         &mut self,
         instance_id: u64,
         op_gen: u64,
         ctrl: PlayerController,
         track: Option<&PlayerSubtitleTrack>,
-        is_playing: bool,
+        pos_secs: f64,
+        playback_rate: f64,
+        is_playing_and_visible: bool,
     ) {
         self.clear_secondary(ctrl);
         let Some(track) = track else {
@@ -671,12 +920,16 @@ impl SubtitleManager {
         self.secondary_gen = self.secondary_gen.wrapping_add(1);
         let sub_gen = self.secondary_gen;
         self.secondary = Some(track.index);
-        if is_playing {
-            self.ensure_raf(instance_id, ctrl);
-        }
+        self.secondary_window.reset();
 
         if self.cache.contains_key(&track.index) {
-            self.refresh_text_cues(ctrl, ctrl.position_secs.try_get_untracked().unwrap_or(0.0));
+            self.sync_text_cues_and_schedule(
+                instance_id,
+                ctrl,
+                pos_secs,
+                playback_rate,
+                is_playing_and_visible,
+            );
             return;
         }
         let handle = self.handle.clone();
@@ -707,6 +960,7 @@ impl SubtitleManager {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn finish_text_load(
         &mut self,
+        instance_id: u64,
         sub_gen: u64,
         is_primary: bool,
         handle: String,
@@ -714,18 +968,28 @@ impl SubtitleManager {
         cues: Vec<SubtitleCue>,
         ctrl: PlayerController,
         pos_secs: f64,
+        playback_rate: f64,
+        is_playing_and_visible: bool,
     ) {
         if self.handle != handle {
             return;
         }
         self.cache.insert(index, IndexedCues::from_sorted(cues));
         let matches_gen = if is_primary {
+            self.primary_window.reset();
             self.primary_gen == sub_gen
         } else {
+            self.secondary_window.reset();
             self.secondary_gen == sub_gen
         };
         if matches_gen {
-            self.refresh_text_cues(ctrl, pos_secs);
+            self.sync_text_cues_and_schedule(
+                instance_id,
+                ctrl,
+                pos_secs,
+                playback_rate,
+                is_playing_and_visible,
+            );
         }
     }
 
@@ -786,7 +1050,16 @@ impl SubtitleManager {
         };
     }
 
-    pub(crate) fn set_offset(&self, ctrl: PlayerController, pos_secs: f64, offset_secs: f64) {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn set_offset(
+        &mut self,
+        instance_id: u64,
+        ctrl: PlayerController,
+        pos_secs: f64,
+        offset_secs: f64,
+        playback_rate: f64,
+        is_playing_and_visible: bool,
+    ) {
         match &self.primary {
             ActivePrimary::Ass { handle, .. } => {
                 bridge::set_jassub_time_offset(handle, -offset_secs);
@@ -796,7 +1069,13 @@ impl SubtitleManager {
             }
             ActivePrimary::Text(_) | ActivePrimary::None => {}
         }
-        self.refresh_text_cues(ctrl, pos_secs);
+        self.sync_text_cues_and_schedule(
+            instance_id,
+            ctrl,
+            pos_secs,
+            playback_rate,
+            is_playing_and_visible,
+        );
     }
 
     pub(crate) fn resize(&self, dom: &PlayerDom, aspect: AspectMode, force_repaint: bool) {
@@ -805,83 +1084,91 @@ impl SubtitleManager {
         }
     }
 
-    pub(crate) fn refresh_text_cues(&self, ctrl: PlayerController, pos_secs: f64) {
+    /// Cheap O(1) drift/stall safety net invoked from `on_time_update`.
+    /// When `query` stays inside both invariant active-cue windows and the boundary timer is
+    /// already armed (or no finite boundary exists), this returns immediately with 0 allocations.
+    pub(crate) fn on_time_update_tick(
+        &mut self,
+        instance_id: u64,
+        ctrl: PlayerController,
+        pos_secs: f64,
+        playback_rate: f64,
+        is_playing_and_visible: bool,
+    ) {
+        if !self.has_text_tracks() {
+            return;
+        }
         let offset = ctrl.subtitle_offset_secs.try_get_untracked().unwrap_or(0.0);
-        let next_primary = match self.primary {
-            ActivePrimary::Text(idx) => self
-                .cache
-                .get(&idx)
-                .map(|cues| cues.active_at(pos_secs, offset))
-                .unwrap_or_default(),
-            _ => Vec::new(),
-        };
-        if ctrl
-            .active_cues
-            .try_with_untracked(|cur| cur != &next_primary)
-            == Some(true)
+        let query = pos_secs - offset;
+        let primary_idx = self.primary_text_index();
+        let secondary_idx = self.secondary;
+
+        if self.primary_window.covers(primary_idx, query)
+            && self.secondary_window.covers(secondary_idx, query)
         {
-            let _ = ctrl.active_cues.try_set(next_primary);
-        }
-
-        let next_secondary = match self.secondary {
-            Some(idx) => self
-                .cache
-                .get(&idx)
-                .map(|cues| cues.active_at(pos_secs, offset))
-                .unwrap_or_default(),
-            None => Vec::new(),
-        };
-        if ctrl
-            .secondary_cues
-            .try_with_untracked(|cur| cur != &next_secondary)
-            == Some(true)
-        {
-            let _ = ctrl.secondary_cues.try_set(next_secondary);
-        }
-    }
-
-    fn ensure_raf(&mut self, instance_id: u64, ctrl: PlayerController) {
-        if self.raf.is_some() {
-            return;
-        }
-        let Some(window) = web_sys::window() else {
-            return;
-        };
-        let raf_id = Rc::new(RefCell::new(None::<i32>));
-        let cb_slot: RafCallbackSlot = Rc::new(RefCell::new(None));
-        let last_tick = Rc::new(RefCell::new(0.0f64));
-
-        let raf_id_inner = Rc::clone(&raf_id);
-        let cb_slot_inner = Rc::clone(&cb_slot);
-        let closure = Closure::<dyn FnMut(f64)>::new(move |ts: f64| {
-            *raf_id_inner.borrow_mut() = None;
-            let should_refresh = {
-                let mut last = last_tick.borrow_mut();
-                if *last == 0.0 || ts - *last >= CUE_RAF_INTERVAL_MS {
-                    *last = ts;
-                    true
-                } else {
-                    false
-                }
-            };
-            if !super::engine::refresh_subtitles_from_raf(instance_id, ctrl, should_refresh) {
+            if !is_playing_and_visible {
+                self.boundary_timer = None;
                 return;
             }
-            if let Some(win) = web_sys::window() {
-                if let Some(cb) = cb_slot_inner.borrow().as_ref() {
-                    if let Ok(id) = win.request_animation_frame(cb.as_ref().unchecked_ref()) {
-                        *raf_id_inner.borrow_mut() = Some(id);
-                    }
-                }
+            let next_change = self
+                .primary_window
+                .valid_until
+                .min(self.secondary_window.valid_until);
+            if self.boundary_timer.is_some() || !next_change.is_finite() {
+                return;
             }
-        });
-        if let Ok(id) = window.request_animation_frame(closure.as_ref().unchecked_ref()) {
-            *raf_id.borrow_mut() = Some(id);
-            *cb_slot.borrow_mut() = Some(closure);
-            self.raf = Some(RafLoop {
-                raf_id,
-                _callback: cb_slot,
-            });
+        }
+
+        self.sync_text_cues_and_schedule(
+            instance_id,
+            ctrl,
+            pos_secs,
+            playback_rate,
+            is_playing_and_visible,
+        );
+    }
+
+    /// Evaluate active primary + secondary text cues (using the invariant window fast path when
+    /// valid) and schedule a single precision `Timeout` for the exact next cue boundary.
+    pub(crate) fn sync_text_cues_and_schedule(
+        &mut self,
+        instance_id: u64,
+        ctrl: PlayerController,
+        pos_secs: f64,
+        playback_rate: f64,
+        is_playing_and_visible: bool,
+    ) {
+        if !self.has_text_tracks() {
+            self.boundary_timer = None;
+            return;
+        }
+        let offset = ctrl.subtitle_offset_secs.try_get_untracked().unwrap_or(0.0);
+        let query = pos_secs - offset;
+        let primary_idx = self.primary_text_index();
+        let secondary_idx = self.secondary;
+
+        let next_primary =
+            self.primary_window
+                .evaluate(&self.cache, primary_idx, query, ctrl.active_cues);
+        let next_secondary =
+            self.secondary_window
+                .evaluate(&self.cache, secondary_idx, query, ctrl.secondary_cues);
+        let next_change = next_primary.min(next_secondary);
+
+        if !is_playing_and_visible {
+            self.boundary_timer = None;
+            return;
+        }
+
+        match compute_next_boundary_delay_ms(query, next_change, playback_rate) {
+            Some(delay_ms) => {
+                self.boundary_timer = Some(Timeout::new(delay_ms, move || {
+                    super::engine::on_subtitle_boundary_timer(instance_id, ctrl);
+                }));
+            }
+            None => {
+                self.boundary_timer = None;
+            }
         }
     }
 }
@@ -908,17 +1195,16 @@ fn apply_canvas_box(
         video_h,
         aspect,
     );
-    let style = web_sys::HtmlElement::style(canvas);
-    if width > 0.0 && height > 0.0 {
-        let _ = style.set_property("position", "absolute");
-        let _ = style.set_property("pointer-events", "none");
+    if let Some((handle, force_repaint)) = jassub {
+        // `resizeJassub` applies deduplicated CSSOM positioning and worker resizing;
+        // `.mh-player-ass` already sets `position: absolute; pointer-events: none` in CSS.
+        bridge::resize_jassub(handle, force_repaint, left, top, width, height);
+    } else if width > 0.0 && height > 0.0 {
+        let style = web_sys::HtmlElement::style(canvas);
         let _ = style.set_property("left", &format!("{left}px"));
         let _ = style.set_property("top", &format!("{top}px"));
         let _ = style.set_property("width", &format!("{}px", width.round()));
         let _ = style.set_property("height", &format!("{}px", height.round()));
-    }
-    if let Some((handle, force_repaint)) = jassub {
-        bridge::resize_jassub(handle, force_repaint, left, top, width, height);
     }
 }
 
@@ -945,6 +1231,90 @@ mod tests {
             "Unclosed {brace stays"
         );
         assert_eq!(normalize_cue_text("{\\i1}   {\\i0}"), "");
+        // Fast path, multi-byte UTF-8, indentation, internal blank lines, CR/CRLF.
+        assert_eq!(normalize_cue_text("Plain cue  "), "Plain cue");
+        assert_eq!(
+            normalize_cue_text("   \n  indented  \n   \n日本語  \n\t "),
+            "  indented\n\n日本語"
+        );
+        assert_eq!(
+            normalize_cue_text("Line 1\r\nLine 2\rLine 3  \r\n"),
+            "Line 1\nLine 2\nLine 3"
+        );
+        assert_eq!(normalize_cue_text("a < b and c > d"), "a < b and c > d");
+        assert_eq!(normalize_cue_text("<!-- comment -->Visible"), "Visible");
+    }
+
+    #[test]
+    fn invariant_cue_window_and_boundary_delay() {
+        let overlap = IndexedCues::from_sorted(vec![
+            SubtitleCue {
+                id: "sign".into(),
+                text: "Title card".into(),
+                start_secs: 1.0,
+                end_secs: 20.0,
+            },
+            SubtitleCue {
+                id: "d1".into(),
+                text: "First".into(),
+                start_secs: 2.0,
+                end_secs: 4.0,
+            },
+            SubtitleCue {
+                id: "d2".into(),
+                text: "Second".into(),
+                start_secs: 8.0,
+                end_secs: 10.0,
+            },
+        ]);
+        let mut idx = Vec::new();
+        // Before first cue: empty, valid until 1.0
+        assert_eq!(
+            overlap.fill_active_indices_and_next_boundary(0.2, &mut idx),
+            1.0
+        );
+        assert!(idx.is_empty());
+        // Inside sign before d1: [0], valid until d1 start 2.0
+        assert_eq!(
+            overlap.fill_active_indices_and_next_boundary(1.5, &mut idx),
+            2.0
+        );
+        assert_eq!(idx, vec![0]);
+        // Inside sign + d1: [0, 1], valid until d1 end 4.0
+        assert_eq!(
+            overlap.fill_active_indices_and_next_boundary(2.5, &mut idx),
+            4.0
+        );
+        assert_eq!(idx, vec![0, 1]);
+        // Between d1 and d2: [0], valid until d2 start 8.0
+        assert_eq!(
+            overlap.fill_active_indices_and_next_boundary(5.0, &mut idx),
+            8.0
+        );
+        assert_eq!(idx, vec![0]);
+        // After d2, inside sign: [0], valid until sign end 20.0
+        assert_eq!(
+            overlap.fill_active_indices_and_next_boundary(12.0, &mut idx),
+            20.0
+        );
+        assert_eq!(idx, vec![0]);
+        // Past all cues: empty, valid_until = INFINITY
+        assert!(overlap
+            .fill_active_indices_and_next_boundary(25.0, &mut idx)
+            .is_infinite());
+        assert!(idx.is_empty());
+
+        assert_eq!(compute_next_boundary_delay_ms(1.0, 2.0, 1.0), Some(1002));
+        assert_eq!(compute_next_boundary_delay_ms(1.0, 2.0, 2.0), Some(502));
+        assert_eq!(compute_next_boundary_delay_ms(1.0, 1.001, 1.0), Some(16));
+        assert_eq!(
+            compute_next_boundary_delay_ms(1.0, 200.0, 1.0),
+            Some(60_000)
+        );
+        assert_eq!(
+            compute_next_boundary_delay_ms(1.0, f64::INFINITY, 1.0),
+            None
+        );
     }
 
     #[test]

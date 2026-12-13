@@ -11,7 +11,7 @@ pub mod registry;
 pub mod remote;
 pub mod subtitle_search;
 
-use crate::auth::{self, AuthUser, OptionalConnectInfo};
+use crate::auth::{self, AuthUser, MaybeCsrfVerified, OptionalConnectInfo};
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 use axum::body::Bytes;
@@ -159,7 +159,7 @@ pub fn spawn_reap_idle_handles(state: &AppState) -> usize {
 
 /// Spawns best-effort upstream teardown for already-drained handles using an owned
 /// [`jf::TeardownCtx`]. Safe to call from synchronous `spawn_blocking` contexts.
-pub fn spawn_teardown(state: &AppState, handles: Vec<StreamHandle>) {
+pub fn spawn_teardown(state: &AppState, handles: Vec<Arc<StreamHandle>>) {
     spawn_teardown_then_logout(state, handles, Vec::new());
 }
 
@@ -168,7 +168,7 @@ pub fn spawn_teardown(state: &AppState, handles: Vec<StreamHandle>) {
 /// `Stopped` reaches Jellyfin before the session token is revoked, without stalling HTTP responses.
 pub fn spawn_teardown_then_logout(
     state: &AppState,
-    handles: Vec<StreamHandle>,
+    handles: Vec<Arc<StreamHandle>>,
     logouts: Vec<DeferredJfLogout>,
 ) {
     if handles.is_empty() && logouts.is_empty() {
@@ -280,15 +280,48 @@ async fn player_item_handler(
     Ok(Json(resp))
 }
 
+#[derive(Deserialize)]
+#[serde(default)]
+struct RawPlaybackEvent {
+    kind: PlaybackEventKind,
+    position_ticks: Option<i64>,
+    is_paused: Option<bool>,
+    is_muted: bool,
+    volume_level: u8,
+    audio_stream_index: Option<i32>,
+    subtitle_stream_index: Option<i32>,
+    playback_rate: f32,
+    failed: bool,
+}
+
+impl Default for RawPlaybackEvent {
+    fn default() -> Self {
+        Self {
+            kind: PlaybackEventKind::Progress,
+            position_ticks: None,
+            is_paused: None,
+            is_muted: false,
+            volume_level: 100,
+            audio_stream_index: None,
+            subtitle_stream_index: None,
+            playback_rate: 1.0,
+            failed: false,
+        }
+    }
+}
+
 async fn playback_start_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     remote: OptionalConnectInfo,
+    csrf: MaybeCsrfVerified,
     auth: AuthUser,
     Path(item_id): Path<String>,
     payload: Result<Json<PlaybackStartRequest>, JsonRejection>,
 ) -> ApiResult<Json<PlaybackSession>> {
-    auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
+    if !csrf.0 {
+        auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
+    }
     let res = playback_start_inner(&state, auth, item_id, payload).await;
     match &res {
         Ok(_) => state.metrics.record_player_negotiation(true),
@@ -343,11 +376,14 @@ async fn playback_events_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     remote: OptionalConnectInfo,
+    csrf: MaybeCsrfVerified,
     auth: AuthUser,
     Path((item_id, handle_id)): Path<(String, String)>,
     body: Result<Bytes, BytesRejection>,
 ) -> ApiResult<Json<PlaybackEventResponse>> {
-    auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
+    if !csrf.0 {
+        auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
+    }
     let res = playback_events_inner(&state, auth, item_id, handle_id, body).await;
     record_stage_err(&state, "events", res)
 }
@@ -388,19 +424,23 @@ async fn playback_events_inner(
     }
 
     // Accept any Content-Type (navigator.sendBeacon commonly transmits text/plain).
-    // Inspect field presence via serde_json::Value so omitted position_ticks/is_paused preserve
-    // stored handle telemetry instead of overwriting them with serde defaults.
-    let raw_val: serde_json::Value = serde_json::from_slice(&body)
+    // Deserialize directly into RawPlaybackEvent in a single pass so omitted position_ticks /
+    // is_paused preserve stored handle telemetry without allocating a serde_json::Value tree.
+    let raw: RawPlaybackEvent = serde_json::from_slice(&body)
         .map_err(|_| ApiError::BadRequest("Invalid playback event JSON".into()))?;
-    let obj = raw_val
-        .as_object()
-        .ok_or_else(|| ApiError::BadRequest("Invalid playback event JSON".into()))?;
-    let has_position = obj.get("position_ticks").is_some_and(|v| !v.is_null());
-    let has_paused = obj.get("is_paused").is_some_and(|v| !v.is_null());
-    let req: PlaybackEventRequest = serde_json::from_value(raw_val)
-        .map_err(|_| ApiError::BadRequest("Invalid playback event JSON".into()))?;
-    let position_override = has_position.then_some(req.position_ticks);
-    let paused_override = has_paused.then_some(req.is_paused);
+    let position_override = raw.position_ticks;
+    let paused_override = raw.is_paused;
+    let req = PlaybackEventRequest {
+        kind: raw.kind,
+        position_ticks: raw.position_ticks.unwrap_or(0),
+        is_paused: raw.is_paused.unwrap_or(false),
+        is_muted: raw.is_muted,
+        volume_level: raw.volume_level,
+        audio_stream_index: raw.audio_stream_index,
+        subtitle_stream_index: raw.subtitle_stream_index,
+        playback_rate: raw.playback_rate,
+        failed: raw.failed,
+    };
 
     if !registry::is_valid_handle(&handle_id) {
         return if req.kind == PlaybackEventKind::Stop {
@@ -639,6 +679,7 @@ struct TrickplayQuery {
 
 async fn trickplay_handler(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     auth: AuthUser,
     Path((item_id, width, file)): Path<(String, u32, String)>,
     Query(query): Query<TrickplayQuery>,
@@ -661,11 +702,21 @@ async fn trickplay_handler(
     if is_demo_mode(&state) {
         return demo::serve_trickplay(&item_id, width, index);
     }
-    proxy::proxy_trickplay(&state, &auth, &item_id, width, index, query.msid.as_deref()).await
+    proxy::proxy_trickplay(
+        &state,
+        &auth,
+        &item_id,
+        width,
+        index,
+        query.msid.as_deref(),
+        &headers,
+    )
+    .await
 }
 
 async fn chapter_image_handler(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     auth: AuthUser,
     Path((item_id, index)): Path<(String, u32)>,
 ) -> ApiResult<Response> {
@@ -675,7 +726,7 @@ async fn chapter_image_handler(
             "Chapter images are not included in demo mode".into(),
         ));
     }
-    proxy::proxy_chapter_image(&state, &auth, &item_id, index).await
+    proxy::proxy_chapter_image(&state, &auth, &item_id, index, &headers).await
 }
 
 #[derive(Deserialize)]

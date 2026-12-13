@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
 use axum::{
@@ -22,7 +22,9 @@ use mchub_server::{
     metrics::{
         WEBPUSH_OUTCOME_FAILED, WEBPUSH_OUTCOME_GONE, WEBPUSH_OUTCOME_SENT, WEBPUSH_OUTCOME_SKIPPED,
     },
-    player::registry::{new_cancel_signal, StreamHandle, UpstreamStream},
+    player::registry::{
+        new_cancel_signal, now_epoch_ms, HandleTelemetry, StreamHandle, UpstreamStream,
+    },
     state::AppState,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -683,6 +685,13 @@ async fn admin_live_pulse_native_player_visibility_and_stop_handle_security_and_
         is_demo: false,
         jf_access_token: secret_jf_token.to_string(),
         jf_device_id: "dev-secret-vod".to_string(),
+        jf_auth_header: StreamHandle::build_jf_auth_header("dev-secret-vod", secret_jf_token),
+        pinned_hls_query_suffix: StreamHandle::build_pinned_suffix(
+            "dev-secret-vod",
+            "ps-secret-vod",
+            "ms-vod-1",
+            None,
+        ),
         play_session_id: "ps-secret-vod".to_string(),
         media_source_id: "ms-vod-1".to_string(),
         live_stream_id: None,
@@ -690,7 +699,7 @@ async fn admin_live_pulse_native_player_visibility_and_stop_handle_security_and_
             path_and_query: "/Videos/itemvod001/stream?static=true".to_string(),
             mime_type: "video/mp4".to_string(),
         },
-        allowed_hls_variants: None,
+        allowed_hls_variants: RwLock::new(None),
         subtitles: HashMap::new(),
         font_attachments: HashMap::new(),
         play_method: PlayMethodKind::DirectPlay,
@@ -706,13 +715,15 @@ async fn admin_live_pulse_native_player_visibility_and_stop_handle_security_and_
         bitrate: Some(18_000_000),
         transcode_reasons: Vec::new(),
         audio_track_codecs: HashMap::new(),
-        selected_audio_index: Some(1),
-        selected_subtitle_index: None,
         burn_in_subtitles: false,
-        position_ticks: 120 * 10_000_000,
-        is_paused: false,
+        telemetry: Mutex::new(HandleTelemetry {
+            selected_audio_index: Some(1),
+            selected_subtitle_index: None,
+            position_ticks: 120 * 10_000_000,
+            is_paused: false,
+        }),
         created_at: now,
-        last_activity: now,
+        last_activity_ms: AtomicU64::new(now_epoch_ms()),
         cancel_tx: new_cancel_signal(),
     };
     let vod_cancel_rx = vod_handle.subscribe_cancel();
@@ -729,6 +740,13 @@ async fn admin_live_pulse_native_player_visibility_and_stop_handle_security_and_
         is_demo: false,
         jf_access_token: secret_jf_token.to_string(),
         jf_device_id: "dev-secret-live".to_string(),
+        jf_auth_header: StreamHandle::build_jf_auth_header("dev-secret-live", secret_jf_token),
+        pinned_hls_query_suffix: StreamHandle::build_pinned_suffix(
+            "dev-secret-live",
+            "ps-secret-live",
+            "ms-live-1",
+            Some("ls-live-1"),
+        ),
         play_session_id: "ps-secret-live".to_string(),
         media_source_id: "ms-live-1".to_string(),
         live_stream_id: Some("ls-live-1".to_string()),
@@ -737,7 +755,7 @@ async fn admin_live_pulse_native_player_visibility_and_stop_handle_security_and_
             master_path: "/Videos/itemlive002/master.m3u8".to_string(),
             master_query: String::new(),
         },
-        allowed_hls_variants: None,
+        allowed_hls_variants: RwLock::new(None),
         subtitles: HashMap::new(),
         font_attachments: HashMap::new(),
         play_method: PlayMethodKind::Transcode,
@@ -753,13 +771,15 @@ async fn admin_live_pulse_native_player_visibility_and_stop_handle_security_and_
         bitrate: Some(9_500_000),
         transcode_reasons: vec!["ContainerNotSupported".to_string()],
         audio_track_codecs: HashMap::new(),
-        selected_audio_index: None,
-        selected_subtitle_index: None,
         burn_in_subtitles: false,
-        position_ticks: 0,
-        is_paused: false,
+        telemetry: Mutex::new(HandleTelemetry {
+            selected_audio_index: None,
+            selected_subtitle_index: None,
+            position_ticks: 0,
+            is_paused: false,
+        }),
         created_at: now,
-        last_activity: now,
+        last_activity_ms: AtomicU64::new(now_epoch_ms()),
         cancel_tx: new_cancel_signal(),
     };
     srv.state

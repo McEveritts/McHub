@@ -1,11 +1,13 @@
 //! Pure formatting, timeline calculation, quality filtering, and grouping helpers for the player UI.
 
+use std::collections::HashMap;
+
 use mchub_models::{
-    ticks_to_secs, MediaSegmentKind, PlayerChapter, PlayerQueueEntry, SubtitleRenderer,
+    ticks_to_secs, MediaSegmentKind, PlayerChapter, PlayerItem, PlayerQueueEntry, SubtitleRenderer,
     TrickplayManifest, PLAYER_QUALITY_PRESETS,
 };
 
-use crate::player::{AspectMode, QualityPreference, SegmentAction, SleepTimerMode};
+use crate::player::{AspectMode, QualityPreference, SegmentAction, SegmentActions, SleepTimerMode};
 
 /// Unicode minus sign (`−`) matching AetherFlow typography.
 pub const MINUS: char = '\u{2212}';
@@ -66,46 +68,68 @@ pub fn compute_end_epoch_ms(
 }
 
 #[cfg(target_arch = "wasm32")]
-fn format_locale_clock(epoch_ms: f64) -> String {
-    use wasm_bindgen::{JsCast, JsValue};
-
-    let date = js_sys::Date::new(&JsValue::from_f64(epoch_ms));
+fn build_locale_clock_formatter() -> Option<js_sys::Function> {
     let opts = js_sys::Object::new();
     let _ = js_sys::Reflect::set(&opts, &"hour".into(), &"numeric".into());
     let _ = js_sys::Reflect::set(&opts, &"minute".into(), &"2-digit".into());
-    if let Ok(fn_val) = js_sys::Reflect::get(&date, &"toLocaleTimeString".into()) {
-        if let Ok(func) = fn_val.dyn_into::<js_sys::Function>() {
-            let args = js_sys::Array::of2(&JsValue::UNDEFINED, &opts.into());
-            if let Ok(res) = func.apply(&date, &args) {
-                if let Some(text) = res.as_string() {
-                    let trimmed = text.trim();
-                    if !trimmed.is_empty() {
-                        return trimmed.to_string();
-                    }
-                }
-            }
-        }
+    let locales = js_sys::Array::new();
+    Some(js_sys::Intl::DateTimeFormat::new(&locales, &opts).format())
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn format_locale_clock(epoch_ms: f64) -> String {
+    use wasm_bindgen::JsValue;
+
+    thread_local! {
+        static CLOCK_FMT: Option<js_sys::Function> = build_locale_clock_formatter();
     }
+
+    let formatted = CLOCK_FMT.with(|fmt| {
+        let func = fmt.as_ref()?;
+        let res = func
+            .call1(&JsValue::UNDEFINED, &JsValue::from_f64(epoch_ms))
+            .ok()?;
+        let text = res.as_string()?;
+        let trimmed = text.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    });
+    if let Some(text) = formatted {
+        return text;
+    }
+    let date = js_sys::Date::new(&JsValue::from_f64(epoch_ms));
     format!("{:02}:{:02}", date.get_hours(), date.get_minutes())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn format_locale_clock(epoch_ms: f64) -> String {
+pub fn format_locale_clock(epoch_ms: f64) -> String {
     let total_mins = ((epoch_ms / 60_000.0).floor() as i64).rem_euclid(24 * 60);
     let hours = total_mins / 60;
     let mins = total_mins % 60;
     format!("{hours:02}:{mins:02}")
 }
 
+/// Format just the local wall-clock completion time (`"9:45 PM"` / `"21:45"`),
+/// returning `None` when duration is unknown/zero or inputs are non-finite.
+pub fn format_end_clock(
+    position_secs: f64,
+    duration_secs: f64,
+    playback_rate: f64,
+    now_ms: f64,
+) -> Option<String> {
+    compute_end_epoch_ms(position_secs, duration_secs, playback_rate, now_ms)
+        .map(format_locale_clock)
+}
+
 /// Format the local wall-clock completion time (`"Ends at 9:45 PM"` / `"Ends at 21:45"`).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn format_ends_at(
     position_secs: f64,
     duration_secs: f64,
     playback_rate: f64,
     now_ms: f64,
 ) -> String {
-    match compute_end_epoch_ms(position_secs, duration_secs, playback_rate, now_ms) {
-        Some(end_ms) => format!("Ends at {}", format_locale_clock(end_ms)),
+    match format_end_clock(position_secs, duration_secs, playback_rate, now_ms) {
+        Some(clock) => format!("Ends at {clock}"),
         None => "Ends at —".to_string(),
     }
 }
@@ -264,6 +288,26 @@ pub fn segment_action_label(action: SegmentAction) -> &'static str {
         SegmentAction::Ask => "Ask",
         SegmentAction::Skip => "Skip",
         SegmentAction::Ignore => "Ignore",
+    }
+}
+
+/// Concise summary for the Skip segments row in Settings (`Ask`, `Auto`, `Off`, or `Custom`).
+pub fn segment_actions_summary(actions: SegmentActions) -> &'static str {
+    let all = [
+        actions.intro,
+        actions.recap,
+        actions.outro,
+        actions.preview,
+        actions.commercial,
+    ];
+    if all.iter().all(|a| *a == SegmentAction::Ask) {
+        "Ask"
+    } else if all.iter().all(|a| *a == SegmentAction::Skip) {
+        "Auto"
+    } else if all.iter().all(|a| *a == SegmentAction::Ignore) {
+        "Off"
+    } else {
+        "Custom"
     }
 }
 
@@ -494,20 +538,66 @@ pub fn clean_subtitle_label(display_title: &str, badge: Option<&str>) -> String 
     cur.to_string()
 }
 
+/// Find the index of the chapter containing `secs` via binary search
+/// (or `None` when the list is empty or `secs` precedes the first chapter).
+pub fn chapter_index_at(chapters: &[PlayerChapter], secs: f64) -> Option<usize> {
+    if chapters.is_empty() || secs.is_nan() {
+        return None;
+    }
+    let cutoff = secs + 0.25;
+    let idx = chapters.partition_point(|ch| ticks_to_secs(ch.start_ticks) <= cutoff);
+    idx.checked_sub(1)
+}
+
 /// Find the chapter containing `secs` (or `None` when the list is empty).
 pub fn chapter_at(chapters: &[PlayerChapter], secs: f64) -> Option<&PlayerChapter> {
-    let mut found = None;
-    for chapter in chapters {
-        if ticks_to_secs(chapter.start_ticks) <= secs + 0.25 {
-            found = Some(chapter);
-        } else {
-            break;
-        }
+    chapter_index_at(chapters, secs).and_then(|idx| chapters.get(idx))
+}
+
+/// Zero-padded episode code matching Home cards (`"S02E04"`, or `"E04"` without season).
+pub fn format_episode_code_padded(season: Option<u32>, episode: Option<u32>) -> Option<String> {
+    match (season, episode) {
+        (Some(s), Some(e)) => Some(format!("S{s:02}E{e:02}")),
+        (None, Some(e)) => Some(format!("E{e:02}")),
+        _ => None,
     }
-    found
+}
+
+/// Format the display subtitle for a `PlayerItem`, preferring zero-padded `S02E04` codes
+/// when season/episode numbers are available.
+pub fn format_item_subtitle(item: &PlayerItem) -> Option<String> {
+    let raw_sub = item
+        .subtitle
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(ch) = item
+        .channel_number
+        .as_deref()
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+    {
+        return Some(match raw_sub {
+            Some(s) => format!("Ch {ch} · {s}"),
+            None => format!("Channel {ch}"),
+        });
+    }
+    if let Some(code) = format_episode_code_padded(item.season_number, item.episode_number) {
+        let series = item
+            .series_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        return Some(match series {
+            Some(s) => format!("{s} · {code}"),
+            None => code,
+        });
+    }
+    raw_sub.map(str::to_string)
 }
 
 /// Concise episode code like `"S1 E3"` (or `None` when episode number is absent).
+#[allow(dead_code)]
 pub fn episode_code(season: Option<u32>, episode: Option<u32>, spaced_dot: bool) -> Option<String> {
     match (season, episode) {
         (Some(s), Some(e)) if spaced_dot => Some(format!("S{s} · E{e}")),
@@ -541,10 +631,13 @@ pub fn group_episodes_by_season(
     episodes: &[PlayerQueueEntry],
 ) -> Vec<(Option<u32>, Vec<PlayerQueueEntry>)> {
     let mut groups: Vec<(Option<u32>, Vec<PlayerQueueEntry>)> = Vec::new();
+    let mut idx_by_season: HashMap<Option<u32>, usize> = HashMap::new();
     for entry in episodes {
-        if let Some((_, bucket)) = groups.iter_mut().find(|(s, _)| *s == entry.season_number) {
-            bucket.push(entry.clone());
+        if let Some(&idx) = idx_by_season.get(&entry.season_number) {
+            groups[idx].1.push(entry.clone());
         } else {
+            let idx = groups.len();
+            idx_by_season.insert(entry.season_number, idx);
             groups.push((entry.season_number, vec![entry.clone()]));
         }
     }
@@ -1051,5 +1144,82 @@ mod tests {
             sleep_timer_chip_label(SleepTimerMode::EndOfEpisode, None),
             Some("End of ep".into())
         );
+    }
+
+    #[test]
+    fn formats_end_clock_padded_episode_codes_and_chapters() {
+        use mchub_models::secs_to_ticks;
+
+        let now = 10.0 * 3600.0 * 1000.0;
+        assert_eq!(
+            format_end_clock(0.0, 3600.0, 2.0, now),
+            Some("10:30".to_string())
+        );
+        assert_eq!(format_end_clock(0.0, 0.0, 1.0, now), None);
+        assert_eq!(format_end_clock(0.0, f64::NAN, 1.0, now), None);
+
+        assert_eq!(
+            format_episode_code_padded(Some(2), Some(4)),
+            Some("S02E04".to_string())
+        );
+        assert_eq!(
+            format_episode_code_padded(Some(12), Some(15)),
+            Some("S12E15".to_string())
+        );
+        assert_eq!(
+            format_episode_code_padded(None, Some(4)),
+            Some("E04".to_string())
+        );
+        assert_eq!(format_episode_code_padded(Some(2), None), None);
+
+        let chapters = vec![
+            PlayerChapter {
+                name: "Opening".into(),
+                start_ticks: secs_to_ticks(0.0),
+                image_url: None,
+            },
+            PlayerChapter {
+                name: "Middle".into(),
+                start_ticks: secs_to_ticks(120.0),
+                image_url: None,
+            },
+            PlayerChapter {
+                name: "Credits".into(),
+                start_ticks: secs_to_ticks(600.0),
+                image_url: None,
+            },
+        ];
+        assert_eq!(chapter_index_at(&chapters, 0.0), Some(0));
+        assert_eq!(chapter_index_at(&chapters, 119.5), Some(0));
+        assert_eq!(chapter_index_at(&chapters, 119.8), Some(1));
+        assert_eq!(chapter_index_at(&chapters, 700.0), Some(2));
+        assert_eq!(chapter_index_at(&chapters, f64::NAN), None);
+        assert_eq!(
+            chapter_at(&chapters, 120.0).map(|c| c.name.as_str()),
+            Some("Middle")
+        );
+
+        assert_eq!(segment_actions_summary(SegmentActions::default()), "Ask");
+        let all_skip = SegmentActions {
+            intro: SegmentAction::Skip,
+            outro: SegmentAction::Skip,
+            recap: SegmentAction::Skip,
+            preview: SegmentAction::Skip,
+            commercial: SegmentAction::Skip,
+        };
+        assert_eq!(segment_actions_summary(all_skip), "Auto");
+        let all_ignore = SegmentActions {
+            intro: SegmentAction::Ignore,
+            outro: SegmentAction::Ignore,
+            recap: SegmentAction::Ignore,
+            preview: SegmentAction::Ignore,
+            commercial: SegmentAction::Ignore,
+        };
+        assert_eq!(segment_actions_summary(all_ignore), "Off");
+        let custom = SegmentActions {
+            intro: SegmentAction::Skip,
+            ..SegmentActions::default()
+        };
+        assert_eq!(segment_actions_summary(custom), "Custom");
     }
 }

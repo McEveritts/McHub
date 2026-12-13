@@ -686,7 +686,9 @@ Files: `crates/mchub-web/src/player/{controller.rs, engine.rs, session.rs, capab
 
 ### 7.1 Capability probe (`capabilities.rs`)
 
-Fill `ClientMediaCapabilities` once per page load and cache it in memory. Use:
+Fill `ClientMediaCapabilities` once per session, caching it in memory and in
+`sessionStorage["mchub_player_caps_v1"]` (keyed by `navigator.userAgent`) with in-flight promise
+deduplication so capability probing runs concurrently with `GET /player`. Use:
 
 - `HTMLMediaElement.canPlayType`, for progressive.
 - `MediaSource.isTypeSupported` / `ManagedMediaSource.isTypeSupported`, for MSE/HLS.
@@ -716,14 +718,20 @@ Rules:
 ### 7.2 Stream attachment
 
 - **`Progressive`:** set `video.src` to the McHub URL (cookies flow automatically). On
-  `loadedmetadata`, seek to `start_position_ticks`. `preload` is `auto` for progressive direct
-  streams so the first frame loads even while paused, and `metadata` otherwise.
+  `loadedmetadata`, seek to `start_position_ticks`. `preload` is `metadata` while an initial resume
+  seek is pending (switching to `auto` once seeked) and `auto` for progressive streams starting from
+  0 so the first frame loads even while paused without wasting initial byte-0 prefetch on resume.
 - **`Hls`, using hls.js:** hls.js is used when `Hls.isSupported()` (MSE or ManagedMediaSource)
-  and the browser isn't iOS Safari. Config:
+  and the browser isn't iOS Safari. The module is preloaded speculatively for live TV and during
+  `AwaitingStart` when MSE is available. Config:
   - `workerPath: '/player/vendor/hls.js-1.7.5/hls.worker.js'`
   - `enableWorker: true`
   - `startPosition`: the start in seconds
-  - `maxBufferLength: 30`, `backBufferLength: 90`
+  - `startFragPrefetch: true`, `progressive: true` (with `fetchSetup` + `xhrSetup` credentials)
+  - `maxBufferLength`: 30 s VOD (20 s live), `maxMaxBufferLength`: 60 s VOD (30 s live),
+    `backBufferLength`: 60 s VOD (15 s live), `maxBufferHole: 0.5`
+  - `abrEwmaDefaultEstimate`: seeded from measured/configured bitrate (5 Mbps fallback),
+    `testBandwidth: false`
   - `manifestLoadingTimeOut: 20000`, `fragLoadingTimeOut: 60000` (transcodes start slowly)
   - `lowLatencyMode: false`
 - **`Hls`, natively:** used on iOS or when MSE is missing. Set `video.src`, then seek after
@@ -873,8 +881,10 @@ lasts more than 45 s, raise a recoverable error.
     once per track and cache it per handle and index.
   - Normalise the text: `\N`/`\n` become newlines; ASS `{…}` override blocks and HTML-like tags
     are stripped.
-  - Drive `active_cues`/`secondary_cues` from `requestAnimationFrame`, throttled to about
-    10 Hz, at `position - subtitle_offset_secs`.
+  - Drive `active_cues`/`secondary_cues` using an invariant `[valid_from, valid_until)` window and
+    an event-driven boundary `Timeout` scheduled for the next cue edge at
+    `position - subtitle_offset_secs` (with an O(1) bounds check on `timeupdate` and immediate
+    re-arm on seek/rate/offset/visibility changes).
 - **ASS:** jassub 2.5.38 with `canvas: ass_canvas`. Options:
   - `subUrl: source_url`, `fonts: session.fonts` plus the bundled `default.woff2`,
     `availableFonts: { "liberation sans": default.woff2 }`, `defaultFont: "liberation sans"`, and
@@ -908,9 +918,14 @@ lasts more than 45 s, raise a recoverable error.
 
 ### 7.7 Quality
 
-- **Auto** uses a bitrate test once per page load, cached in `sessionStorage` for 30 min:
-  1. Fetch `bitrate_test(512 KiB)`.
-  2. If that took under 1 s, fetch 2 MiB, then up to 10 MiB.
+- **Auto** uses a non-blocking streaming bitrate test cached in memory and `sessionStorage` for
+  30 min:
+  1. Launch a single `ReadableStream` fetch of `bitrate_test(2 MiB)` in parallel with `GET /player`,
+     aborting early once `>= 256 KiB` has arrived and either `250 ms` has elapsed or measured
+     `bps × 0.8 >= 120 Mbps`.
+  2. `POST /playback` waits at most 80 ms for an in-flight probe so startup is never blocked; if the
+     probe is still running it falls back to constrained `navigator.connection.downlink` or the
+     server default while caching the completed probe in the background for subsequent plays.
   3. Use the measured bits/s × 0.8 as `max_streaming_bitrate`, clamped to 420 kbps–120 Mbps.
 - **`MaxBitrate(n)`** uses `n` directly.
 - A quality change renegotiates with `reason: quality_change`.
@@ -994,18 +1009,19 @@ Files: `crates/mchub-web/src/player/ui/{mod.rs, controls.rs, seek_bar.rs, menus.
     pinned. Menus are popovers; CC and Audio anchor above their buttons, clamped to the stage
     and clear of a docked panel.
   - The dock is an inline-size container (`mhp-dock`), about 58 px narrower than the window and
-    380 px narrower again beside a docked panel. Its thresholds hold the worst case (a long
-    "Ends at" readout, the speed pill, AirPlay, coarse-pointer targets), so as it narrows,
-    controls step aside in this order:
-    1. AirPlay, and the speed pill beside an "Ends at" readout;
+    380 px narrower again beside a docked panel. Its thresholds keep the elapsed time and the
+    always-visible end-time readout legible alongside the controls, so as it narrows, controls step
+    aside in this order:
+    1. AirPlay, and `"Playback will end at hh:mm"` shortens to `"Ends at hh:mm"`;
     2. the volume slider;
     3. previous/next (VOD);
     4. Chapters (while the Chapters panel is docked, its toggle stays and Picture in Picture
        steps aside instead, so the toggle can close the panel; keyboard focus then waits for the
        widening dock to show the toggle again);
-    5. skip back/forward;
-    6. the speed pill (with any readout) and the elapsed part of an "Ends at" readout;
-    7. previous/next channel (Live TV).
+    5. skip back/forward and dock dividers;
+    6. the speed pill;
+    7. previous/next channel (Live TV), `"Ends at"` shortens to `"Ends"`, and the `/ total` half of
+       the duration readout steps aside.
 
     Each stays reachable from the keyboard, the Episodes/Channels panel, the seek bar, or
     Settings. In every layout the right-hand buttons keep their size and, as a last resort, the
@@ -1029,13 +1045,12 @@ Files: `crates/mchub-web/src/player/ui/{mod.rs, controls.rs, seek_bar.rs, menus.
 - A tap on a paused frame hides the OSD so the frame can be viewed clean.
 - On desktop the centre play button hides while playing; the dock's play button stays.
 
-- **Top bar:**
-  - Back: `history.back()` when the previous entry is in-app, otherwise `/`. It never leaves the
-    app.
-  - Title, and a subtitle such as "Series · S1 · E2 · Title" (the full text is in `title`). The
+- **Top bar:** split into two compact flat scrim islands so the upper centre of the video frame
+  stays unobstructed:
+  - Left island: Back (`history.back()` when the previous entry is in-app, otherwise `/`; never
+    leaves the app) plus title and subtitle (`Series · S01E02`, with full text in `title`). The
     document title follows the item.
-  - Chat (watch-party panel).
-  - Report a problem.
+  - Right island: borderless ghost actions for Chat (watch-party panel) and Report a problem.
 - **Centre:**
   - Big play/pause (tap targets of at least 44 px).
   - Buffering spinner.
@@ -1045,15 +1060,20 @@ Files: `crates/mchub-web/src/player/ui/{mod.rs, controls.rs, seek_bar.rs, menus.
     3 s without the app WebSocket.
 - **Bottom:**
   - Seek bar:
-    - buffered ranges and chapter ticks, with segment bands in their own lane below the track;
-    - a hover/scrub tooltip with the trickplay thumbnail (sprite cropped by CSSOM
+    - GPU-composited (`transform`) track, buffered ranges, integrated segment bands inside the
+      track, chapter ticks, borderless circular thumb, and hover preview fill + hover tick;
+    - a persistent hover/scrub tooltip with the trickplay thumbnail (sprite cropped by CSSOM
       `background-position`), the time, and the chapter name. It also shows briefly for keyboard
       seeks;
     - `role="slider"` with `aria-valuetext`. `←`/`→` step by the skip lengths (Shift for the
       larger step), PageUp/PageDown by 60 s, and Home/End jump to the ends.
-  - Times: elapsed, plus a toggle cycling total, remaining, and "Ends at hh:mm" (not on live; it
-    accounts for the playback rate). On mobile, a speed badge next to the time opens the Speed
-    menu while the rate isn't 1×.
+  - Times and always-visible end time:
+    - elapsed plus a 2-state toggle cycling total (`12:14 / 42:30`) and remaining
+      (`12:14 / −30:16`);
+    - a dedicated always-visible wall-clock finish readout (`"Playback will end at hh:mm"` on wide
+      docks, `"Ends at hh:mm"` on mid-width/docked/mobile portrait, omitted on Live TV) driven by a
+      cached `Intl.DateTimeFormat` and minute-aligned timer while paused, accounting for playback
+      rate with accent-tinted clock + co-located speed pill when rate ≠ 1×.
   - Controls row: play/pause, skip back/forward (labelled with the skip lengths),
     previous/next, and volume (button plus slider; the slider is hidden on touch). Live TV shows
     the LIVE badge and programme progress instead. While `behind_live`, the badge becomes a

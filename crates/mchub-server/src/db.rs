@@ -25,6 +25,7 @@ use rusqlite::types::Value;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 
 #[derive(Debug)]
 struct SqlitePragmaCustomizer;
@@ -312,6 +313,7 @@ pub fn tighten_db_file_permissions(_db_path: &Path) {}
 #[derive(Clone)]
 pub struct Db {
     pool: Pool<SqliteConnectionManager>,
+    auth_cache: Arc<crate::state::AuthSessionCache>,
 }
 
 const CHANNEL_USER_SELECT: &str = "
@@ -450,13 +452,20 @@ impl Db {
             .build(manager)
             .with_context(|| format!("Failed to open SQLite database at {}", path.display()))?;
 
-        let db = Self { pool };
+        let db = Self {
+            pool,
+            auth_cache: Arc::new(crate::state::AuthSessionCache::new()),
+        };
         db.init_schema(path)?;
         if let Ok(conn) = db.conn() {
             let _ = conn.execute_batch("PRAGMA optimize = 0x10002;");
         }
         tighten_db_file_permissions(path);
         Ok(db)
+    }
+
+    pub fn auth_session_cache(&self) -> Arc<crate::state::AuthSessionCache> {
+        Arc::clone(&self.auth_cache)
     }
 
     pub fn schema_version(&self) -> ApiResult<i64> {
@@ -1347,6 +1356,7 @@ impl Db {
                  updated_at = excluded.updated_at",
             params![id, username, display_name, bool_to_i64(is_admin), tag, now],
         )?;
+        self.auth_cache.invalidate_user(id);
 
         Ok(build_user_summary(
             id.to_string(),
@@ -1670,13 +1680,129 @@ impl Db {
                 ip_prefix,
             ],
         )?;
+        self.auth_cache.invalidate_token(token_hash);
         Ok(())
+    }
+
+    /// Loads a session, its owning user, and any active ban in a single prepared SQLite query on
+    /// one pooled connection (used on `AuthSessionCache` miss).
+    pub fn get_session_with_ban(
+        &self,
+        token_hash: &str,
+    ) -> ApiResult<Option<(SessionRecord, Option<UserBan>)>> {
+        let conn = self.conn()?;
+        let row_opt = {
+            let mut stmt = conn.prepare_cached(
+                "SELECT
+                    s.token_hash,
+                    s.jf_token_enc,
+                    s.jf_device_id,
+                    s.seerr_cookies_enc,
+                    s.seerr_username,
+                    s.seerr_email,
+                    s.seerr_last_error,
+                    s.expires_at,
+                    u.id,
+                    u.username,
+                    u.display_name,
+                    u.is_admin,
+                    u.primary_image_tag,
+                    b.reason,
+                    b.banned_until,
+                    bb.id,
+                    bb.username,
+                    bb.display_name,
+                    bb.is_admin,
+                    bb.primary_image_tag,
+                    b.created_at
+                 FROM sessions s
+                 JOIN users u ON u.id = s.user_id
+                 LEFT JOIN user_bans b ON b.user_id = u.id
+                 LEFT JOIN users bb ON bb.id = b.banned_by
+                 WHERE s.token_hash = ?1",
+            )?;
+            stmt.query_row(params![token_hash], |row| {
+                let user = build_user_summary(
+                    row.get(8)?,
+                    row.get(9)?,
+                    row.get(10)?,
+                    row.get::<_, i64>(11)? != 0,
+                    row.get(12)?,
+                );
+                let ban = match row.get::<_, Option<String>>(13)? {
+                    Some(reason) => {
+                        let banned_by = match row.get::<_, Option<String>>(15)? {
+                            Some(uid) => build_user_summary(
+                                uid,
+                                row.get::<_, Option<String>>(16)?.unwrap_or_default(),
+                                row.get::<_, Option<String>>(17)?.unwrap_or_default(),
+                                row.get::<_, Option<i64>>(18)?.unwrap_or(0) != 0,
+                                row.get(19)?,
+                            ),
+                            None => build_user_summary(
+                                "system".to_string(),
+                                "admin".to_string(),
+                                "Administrator".to_string(),
+                                true,
+                                None,
+                            ),
+                        };
+                        Some(UserBan {
+                            user: user.clone(),
+                            reason,
+                            banned_until: row.get(14)?,
+                            banned_by,
+                            created_at: row.get::<_, Option<String>>(20)?.unwrap_or_default(),
+                        })
+                    }
+                    None => None,
+                };
+                let sess = SessionRecord {
+                    token_hash: row.get(0)?,
+                    user,
+                    jf_token_enc: row.get(1)?,
+                    jf_device_id: row.get(2)?,
+                    seerr_cookies_enc: row.get(3)?,
+                    seerr_username: row.get(4)?,
+                    seerr_email: row.get(5)?,
+                    seerr_last_error: row.get(6)?,
+                    expires_at: row.get(7)?,
+                };
+                Ok((sess, ban))
+            })
+            .optional()?
+        };
+
+        let Some((sess, mut ban)) = row_opt else {
+            return Ok(None);
+        };
+
+        if is_expired(&sess.expires_at) {
+            let _ = conn.execute(
+                "DELETE FROM sessions WHERE token_hash = ?1",
+                params![token_hash],
+            );
+            self.auth_cache.invalidate_token(token_hash);
+            return Ok(None);
+        }
+
+        if let Some(ref active_ban) = ban {
+            if active_ban.banned_until.as_deref().is_some_and(is_expired) {
+                let _ = conn.execute(
+                    "DELETE FROM user_bans WHERE user_id = ?1",
+                    params![&sess.user.id],
+                );
+                ban = None;
+            }
+        }
+
+        Ok(Some((sess, ban)))
     }
 
     pub fn get_session(&self, token_hash: &str) -> ApiResult<Option<SessionRecord>> {
         let conn = self.conn()?;
         let record: Option<SessionRecord> = conn
-            .query_row(
+            .prepare_cached(
                 "SELECT
                     s.token_hash,
                     s.jf_token_enc,
@@ -1694,28 +1820,27 @@ impl Db {
                  FROM sessions s
                  JOIN users u ON u.id = s.user_id
                  WHERE s.token_hash = ?1",
-                params![token_hash],
-                |row| {
-                    let user = build_user_summary(
-                        row.get(8)?,
-                        row.get(9)?,
-                        row.get(10)?,
-                        row.get::<_, i64>(11)? != 0,
-                        row.get(12)?,
-                    );
-                    Ok(SessionRecord {
-                        token_hash: row.get(0)?,
-                        user,
-                        jf_token_enc: row.get(1)?,
-                        jf_device_id: row.get(2)?,
-                        seerr_cookies_enc: row.get(3)?,
-                        seerr_username: row.get(4)?,
-                        seerr_email: row.get(5)?,
-                        seerr_last_error: row.get(6)?,
-                        expires_at: row.get(7)?,
-                    })
-                },
-            )
+            )?
+            .query_row(params![token_hash], |row| {
+                let user = build_user_summary(
+                    row.get(8)?,
+                    row.get(9)?,
+                    row.get(10)?,
+                    row.get::<_, i64>(11)? != 0,
+                    row.get(12)?,
+                );
+                Ok(SessionRecord {
+                    token_hash: row.get(0)?,
+                    user,
+                    jf_token_enc: row.get(1)?,
+                    jf_device_id: row.get(2)?,
+                    seerr_cookies_enc: row.get(3)?,
+                    seerr_username: row.get(4)?,
+                    seerr_email: row.get(5)?,
+                    seerr_last_error: row.get(6)?,
+                    expires_at: row.get(7)?,
+                })
+            })
             .optional()?;
 
         if let Some(ref sess) = record {
@@ -1724,6 +1849,7 @@ impl Db {
                     "DELETE FROM sessions WHERE token_hash = ?1",
                     params![token_hash],
                 );
+                self.auth_cache.invalidate_token(token_hash);
                 return Ok(None);
             }
         }
@@ -1737,6 +1863,7 @@ impl Db {
             "UPDATE sessions SET jf_token_enc = ?1 WHERE token_hash = ?2",
             params![jf_token_enc, token_hash],
         )?;
+        self.auth_cache.invalidate_token(token_hash);
         Ok(())
     }
 
@@ -1764,6 +1891,7 @@ impl Db {
                 token_hash,
             ],
         )?;
+        self.auth_cache.invalidate_token(token_hash);
         Ok(())
     }
 
@@ -1782,6 +1910,9 @@ impl Db {
              WHERE token_hash = ?2 AND seerr_cookies_enc = ?3",
             params![new_enc, token_hash, expected_enc],
         )?;
+        if changed > 0 {
+            self.auth_cache.invalidate_token(token_hash);
+        }
         Ok(changed > 0)
     }
 
@@ -1791,6 +1922,7 @@ impl Db {
             "DELETE FROM sessions WHERE token_hash = ?1",
             params![token_hash],
         )?;
+        self.auth_cache.invalidate_token(token_hash);
         Ok(())
     }
 
@@ -1834,6 +1966,7 @@ impl Db {
                     "DELETE FROM sessions WHERE token_hash = ?1",
                     params![row.token_hash],
                 );
+                self.auth_cache.invalidate_token(&row.token_hash);
             } else {
                 active.push(row);
             }
@@ -1897,6 +2030,8 @@ impl Db {
             params![user_id, keep_token_hash],
         )?;
         tx.commit()?;
+        self.auth_cache
+            .invalidate_other_user_sessions(user_id, keep_token_hash);
         Ok(removed)
     }
 
@@ -1939,6 +2074,7 @@ impl Db {
         };
         tx.execute("DELETE FROM sessions WHERE user_id = ?1", params![user_id])?;
         tx.commit()?;
+        self.auth_cache.invalidate_user(user_id);
         Ok(removed)
     }
 
@@ -1946,6 +2082,9 @@ impl Db {
         let conn = self.conn()?;
         let now = now_iso();
         let deleted = conn.execute("DELETE FROM sessions WHERE expires_at <= ?1", params![now])?;
+        if deleted > 0 {
+            self.auth_cache.clear();
+        }
         Ok(deleted)
     }
 
@@ -5406,6 +5545,7 @@ impl Db {
         );
 
         tx.commit()?;
+        self.auth_cache.invalidate_user(user_id);
         Ok(DeletedUserData {
             sessions,
             anonymized_chat_count,
@@ -6020,6 +6160,7 @@ impl Db {
         )?;
         tx.commit()?;
         drop(conn);
+        self.auth_cache.invalidate_user(user_id);
         self.get_active_ban(user_id)?
             .ok_or_else(|| ApiError::Internal("Inserted ban could not be loaded".into()))
     }
@@ -6027,6 +6168,7 @@ impl Db {
     pub fn delete_user_ban(&self, user_id: &str) -> ApiResult<bool> {
         let conn = self.conn()?;
         let changed = conn.execute("DELETE FROM user_bans WHERE user_id = ?1", params![user_id])?;
+        self.auth_cache.invalidate_user(user_id);
         Ok(changed > 0)
     }
 
@@ -6037,6 +6179,9 @@ impl Db {
             "DELETE FROM user_bans WHERE banned_until IS NOT NULL AND banned_until <= ?1",
             params![now],
         )?;
+        if changed > 0 {
+            self.auth_cache.clear();
+        }
         Ok(changed)
     }
 

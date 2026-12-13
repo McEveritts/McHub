@@ -8,7 +8,7 @@ use crate::player::{
     SubtitleEdge, SubtitleFont, SubtitlePosition, SubtitleSize, UpNextReason,
 };
 
-use super::state::UiState;
+use super::state::{bool_attr, UiState};
 
 pub fn size_attr(size: SubtitleSize) -> &'static str {
     match size {
@@ -69,7 +69,11 @@ pub fn font_attr(font: SubtitleFont) -> &'static str {
 }
 
 #[component]
-pub fn SubtitleOverlay(controller: PlayerController, ui: UiState) -> impl IntoView {
+pub fn SubtitleOverlay(
+    controller: PlayerController,
+    ui: UiState,
+    chrome_visible: Memo<bool>,
+) -> impl IntoView {
     let has_cues = Memo::new(move |_| {
         let status = controller.status.get();
         if matches!(
@@ -108,29 +112,14 @@ pub fn SubtitleOverlay(controller: PlayerController, ui: UiState) -> impl IntoVi
         })
     });
 
-    // Read subtitle appearance once through a Memo so unrelated pref changes (e.g. volume)
-    // never trigger cue re-renders and individual cue lines hold no per-attribute subscriptions.
+    // Read subtitle appearance once through a Memo on the container so individual cue lines
+    // hold zero appearance subscriptions and changing style never tears down cue nodes.
     let appearance = Memo::new(move |_| controller.prefs.with(|p| p.subtitle_appearance));
 
-    let secondary_cues = Memo::new(move |_| {
-        let app = appearance.get();
-        controller.secondary_cues.with(|list| {
-            list.iter()
-                .cloned()
-                .map(|cue| (cue, app))
-                .collect::<Vec<_>>()
-        })
-    });
-
-    let primary_cues = Memo::new(move |_| {
-        let app = appearance.get();
-        controller.active_cues.with(|list| {
-            list.iter()
-                .cloned()
-                .map(|cue| (cue, app))
-                .collect::<Vec<_>>()
-        })
-    });
+    let secondary_cues = Memo::new(move |_| controller.secondary_cues.get());
+    let primary_cues = Memo::new(move |_| controller.active_cues.get());
+    let has_secondary = Memo::new(move |_| secondary_cues.with(|c| !c.is_empty()));
+    let has_primary = Memo::new(move |_| primary_cues.with(|c| !c.is_empty()));
 
     view! {
         <Show when=move || has_cues.get()>
@@ -138,79 +127,40 @@ pub fn SubtitleOverlay(controller: PlayerController, ui: UiState) -> impl IntoVi
                 class="mh-player-cues"
                 aria-hidden="true"
                 data-pos=move || position_attr(appearance.get().position)
-                data-osd-visible=move || ui.chrome_visible(controller).to_string()
-                data-has-panel=move || ui.active_panel.get().is_some().to_string()
-                data-has-upnext=move || upnext_visible.get().to_string()
-                data-has-skip=move || skip_visible.get().to_string()
+                data-size=move || size_attr(appearance.get().size)
+                data-color=move || color_attr(appearance.get().color)
+                data-bg=move || bg_attr(appearance.get().background)
+                data-edge=move || edge_attr(effective_edge(appearance.get()))
+                data-font=move || font_attr(appearance.get().font)
+                data-osd-visible=move || bool_attr(chrome_visible.get())
+                data-has-panel=move || bool_attr(ui.active_panel.get().is_some())
+                data-has-upnext=move || bool_attr(upnext_visible.get())
+                data-has-skip=move || bool_attr(skip_visible.get())
             >
-                <div class="mh-player-cues-stack mh-player-cues-stack--secondary">
-                    <For
-                        each=move || secondary_cues.get()
-                        key=|(cue, app)| {
-                            (
-                                cue.id.clone(),
-                                cue.start_secs.to_bits(),
-                                cue.text.clone(),
-                                size_attr(app.size),
-                                color_attr(app.color),
-                                bg_attr(app.background),
-                                edge_attr(effective_edge(*app)),
-                                font_attr(app.font),
-                            )
-                        }
-                        let:item
-                    >
-                        {
-                            let (cue, app) = item;
-                            view! {
-                                <p
-                                    class="mh-player-cue-line mh-player-cue-line--secondary"
-                                    data-size=size_attr(app.size)
-                                    data-color=color_attr(app.color)
-                                    data-bg=bg_attr(app.background)
-                                    data-edge=edge_attr(effective_edge(app))
-                                    data-font=font_attr(app.font)
-                                >
-                                    {cue.text}
-                                </p>
-                            }
-                        }
-                    </For>
-                </div>
-                <div class="mh-player-cues-stack mh-player-cues-stack--primary">
-                    <For
-                        each=move || primary_cues.get()
-                        key=|(cue, app)| {
-                            (
-                                cue.id.clone(),
-                                cue.start_secs.to_bits(),
-                                cue.text.clone(),
-                                size_attr(app.size),
-                                color_attr(app.color),
-                                bg_attr(app.background),
-                                edge_attr(effective_edge(*app)),
-                                font_attr(app.font),
-                            )
-                        }
-                        let:item
-                    >
-                        {
-                            let (cue, app) = item;
-                            view! {
-                                <p
-                                    class="mh-player-cue-line"
-                                    data-size=size_attr(app.size)
-                                    data-color=color_attr(app.color)
-                                    data-bg=bg_attr(app.background)
-                                    data-edge=edge_attr(effective_edge(app))
-                                    data-font=font_attr(app.font)
-                                >
-                                    {cue.text}
-                                </p>
-                            }
-                        }
-                    </For>
-                </div>
+                <Show when=move || has_secondary.get()>
+                    <div class="mh-player-cues-stack mh-player-cues-stack--secondary">
+                        <For
+                            each=move || secondary_cues.get()
+                            key=|cue| (cue.id.clone(), cue.start_secs.to_bits())
+                            let:cue
+                        >
+                            <p class="mh-player-cue-line mh-player-cue-line--secondary">
+                                {cue.text}
+                            </p>
+                        </For>
+                    </div>
+                </Show>
+                <Show when=move || has_primary.get()>
+                    <div class="mh-player-cues-stack mh-player-cues-stack--primary">
+                        <For
+                            each=move || primary_cues.get()
+                            key=|cue| (cue.id.clone(), cue.start_secs.to_bits())
+                            let:cue
+                        >
+                            <p class="mh-player-cue-line">{cue.text}</p>
+                        </For>
+                    </div>
+                </Show>
             </div>
         </Show>
     }
