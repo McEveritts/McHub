@@ -296,6 +296,17 @@ fn MediaCard(
     } else {
         format!("/watch/{watch_id}")
     };
+    let opens_detail = playable && !wide && item.kind != MediaKind::LiveTv;
+    let launch_href = if opens_detail {
+        crate::pages::library::title_href(&watch_id)
+    } else {
+        watch_href
+    };
+    let launch_aria = if opens_detail {
+        format!("View details for {title}")
+    } else {
+        watch_aria.clone()
+    };
     let jf_url = item.jellyfin_url.clone();
 
     let play_cls = if wide {
@@ -306,9 +317,11 @@ fn MediaCard(
 
     let overlay = view! {
         <>
-            <span class=play_cls aria-hidden="true">
-                <Icon name=IconName::Play class="af-icon--sm" />
-            </span>
+            {(!opens_detail).then(|| view! {
+                <span class=play_cls aria-hidden="true">
+                    <Icon name=IconName::Play class="af-icon--sm" />
+                </span>
+            })}
             {match (wide, pct, rating) {
                 (true, Some(p), _) => view! {
                     <>
@@ -355,16 +368,21 @@ fn MediaCard(
     view! {
         <article class=card_cls>
             {if playable {
-                let nav_target = watch_href.clone();
+                let nav_target = launch_href.clone();
                 view! {
                     <a
                         class="mh-media-launch"
-                        href=watch_href
-                        aria-label=watch_aria
+                        href=launch_href
+                        aria-label=launch_aria
                         on:click=move |ev| {
                             if is_plain_primary_click(&ev) {
                                 ev.prevent_default();
                                 if mchub_models::is_safe_media_id(&watch_id) {
+                                    if opens_detail {
+                                        crate::pages::library::remember_title_origin(
+                                            &ctx.path.get_untracked(),
+                                        );
+                                    }
                                     ctx.navigate(&nav_target);
                                 }
                             }
@@ -1060,6 +1078,9 @@ pub fn HomePage() -> impl IntoView {
     let go_discuss = Callback::new(move |_| ctx.navigate("/discuss"));
     let go_issues = Callback::new(move |_| ctx.navigate("/issues"));
     let go_live = Callback::new(move |_| ctx.navigate("/discuss?channel=live-tv"));
+    let go_library_movies_added =
+        Callback::new(move |_| ctx.navigate("/library/movies?sort=added"));
+    let go_library_shows_added = Callback::new(move |_| ctx.navigate("/library/shows?sort=added"));
 
     let clear_search = move || {
         let kind = search_kind.get_untracked();
@@ -1200,6 +1221,37 @@ pub fn HomePage() -> impl IntoView {
                     }
                 })
             }}
+
+            <nav class="mh-home-library-bar" aria-label="Browse library">
+                <span class="mh-home-library-label">"Browse"</span>
+                {[
+                    (mchub_models::LibraryKind::Movies, IconName::Film),
+                    (mchub_models::LibraryKind::Shows, IconName::Tv),
+                    (mchub_models::LibraryKind::Collections, IconName::LayoutGrid),
+                    (mchub_models::LibraryKind::Favorites, IconName::Heart),
+                ]
+                .into_iter()
+                .map(|(lib_kind, icon)| {
+                    let href = lib_kind.path();
+                    let label = lib_kind.label();
+                    view! {
+                        <a
+                            class="mh-home-lib-chip"
+                            href=href
+                            on:click=move |ev| {
+                                if is_plain_primary_click(&ev) {
+                                    ev.prevent_default();
+                                    ctx.navigate(href);
+                                }
+                            }
+                        >
+                            <Icon name=icon class="af-icon--sm" />
+                            <span>{label}</span>
+                        </a>
+                    }
+                })
+                .collect_view()}
+            </nav>
 
             {move || {
                 if onboarding_dismissed.get() {
@@ -1674,9 +1726,8 @@ pub fn HomePage() -> impl IntoView {
                                             title="Recently added movies"
                                             count=movies_count
                                             rail_id="shelf-rail-movies"
-                                            link_label="Request a title"
-                                            link_icon=IconName::Compass
-                                            on_link=go_seerr
+                                            link_label="See all"
+                                            on_link=go_library_movies_added
                                         />
                                         {if data.recent_movies.is_empty() {
                                             view! {
@@ -1710,6 +1761,8 @@ pub fn HomePage() -> impl IntoView {
                                             title="Recently added TV shows"
                                             count=shows_count
                                             rail_id="shelf-rail-shows"
+                                            link_label="See all"
+                                            on_link=go_library_shows_added
                                         />
                                         {if data.recent_shows.is_empty() {
                                             view! {
