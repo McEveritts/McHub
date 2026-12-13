@@ -11,7 +11,7 @@ use axum::{
 use base64::Engine as _;
 use mchub_models::{
     NotificationKind, NotificationPrefsResponse, NotificationReadResponse, NotificationsResponse,
-    UpdateNotificationPrefsRequest, WebPushConfigResponse, WebPushStatusResponse,
+    RequestMediaKind, UpdateNotificationPrefsRequest, WebPushConfigResponse, WebPushStatusResponse,
     WebPushSubscriptionRequest, WebPushUnsubscribeRequest, WsServerEvent,
 };
 use serde::Deserialize;
@@ -44,15 +44,95 @@ pub struct SeerrWebhookPayload {
     #[serde(default)]
     message: Option<String>,
     #[serde(default)]
+    media: Option<SeerrWebhookMediaInfo>,
+    #[serde(default)]
     request: Option<SeerrWebhookRequestInfo>,
 }
 
 #[derive(Debug, Deserialize)]
+pub struct SeerrWebhookMediaInfo {
+    #[serde(default, alias = "mediaType")]
+    media_type: Option<String>,
+    #[serde(
+        default,
+        rename = "tmdbId",
+        alias = "tmdb_id",
+        deserialize_with = "deserialize_opt_u64_tolerant"
+    )]
+    tmdb_id: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct SeerrWebhookRequestInfo {
+    #[serde(
+        default,
+        alias = "requestId",
+        deserialize_with = "deserialize_opt_string_tolerant"
+    )]
+    request_id: Option<String>,
+    #[serde(
+        default,
+        rename = "requestedBy_id",
+        alias = "requestedBy_userId",
+        deserialize_with = "deserialize_opt_i64_tolerant"
+    )]
+    requested_by_id: Option<i64>,
     #[serde(default, rename = "requestedBy_username")]
     requested_by_username: Option<String>,
     #[serde(default, rename = "requestedBy_email")]
     requested_by_email: Option<String>,
+}
+
+fn deserialize_opt_u64_tolerant<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    let Some(v) = val else {
+        return Ok(None);
+    };
+    match v {
+        serde_json::Value::Number(n) => Ok(n.as_u64().filter(|&id| id > 0)),
+        serde_json::Value::String(s) => Ok(s.trim().parse::<u64>().ok().filter(|&id| id > 0)),
+        _ => Ok(None),
+    }
+}
+
+fn deserialize_opt_i64_tolerant<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    let Some(v) = val else {
+        return Ok(None);
+    };
+    match v {
+        serde_json::Value::Number(n) => Ok(n.as_i64().filter(|&id| id > 0)),
+        serde_json::Value::String(s) => Ok(s.trim().parse::<i64>().ok().filter(|&id| id > 0)),
+        _ => Ok(None),
+    }
+}
+
+fn deserialize_opt_string_tolerant<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    let Some(v) = val else {
+        return Ok(None);
+    };
+    match v {
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed.to_string()))
+            }
+        }
+        serde_json::Value::Number(n) => Ok(Some(n.to_string())),
+        _ => Ok(None),
+    }
 }
 
 pub fn notify_user(
@@ -466,26 +546,39 @@ pub async fn seerr_webhook_handler(
     }
 
     let notified = tokio::task::spawn_blocking(move || -> ApiResult<usize> {
-        let mut target_user_ids: Vec<String> = Vec::new();
+        let mut matched_user_ids: Vec<String> = Vec::new();
         if let Some(req_info) = payload.request.as_ref() {
-            let candidates = [
+            if let Some(linked_uid) = state.db.find_user_id_by_seerr_link(
+                req_info.requested_by_id,
                 req_info.requested_by_username.as_deref(),
-                req_info
-                    .requested_by_email
-                    .as_deref()
-                    .and_then(|e| e.split('@').next()),
-            ];
-            for candidate in candidates.into_iter().flatten() {
-                if let Some(user) = state.db.find_user_by_name_or_display(candidate)? {
-                    target_user_ids.push(user.id);
-                    break;
+                req_info.requested_by_email.as_deref(),
+            )? {
+                matched_user_ids.push(linked_uid);
+            } else {
+                let candidates = [
+                    req_info.requested_by_username.as_deref(),
+                    req_info
+                        .requested_by_email
+                        .as_deref()
+                        .and_then(|e| e.split('@').next()),
+                ];
+                for candidate in candidates.into_iter().flatten() {
+                    if let Some(user) = state.db.find_user_by_username(candidate)? {
+                        matched_user_ids.push(user.id);
+                        break;
+                    }
                 }
             }
         }
 
-        if target_user_ids.is_empty() {
-            target_user_ids = state.db.list_admin_user_ids()?;
-        }
+        let admin_ids = state.db.list_admin_user_ids()?;
+        let admin_set: HashSet<&str> = admin_ids.iter().map(String::as_str).collect();
+
+        let mut target_user_ids = if matched_user_ids.is_empty() {
+            admin_ids.clone()
+        } else {
+            matched_user_ids.clone()
+        };
 
         let mut seen = HashSet::new();
         target_user_ids.retain(|id| seen.insert(id.clone()));
@@ -495,11 +588,30 @@ pub async fn seerr_webhook_handler(
             .as_deref()
             .unwrap_or("")
             .to_ascii_uppercase();
-        let link_path = if notif_type.contains("AVAILABLE") {
-            "/"
-        } else {
-            "/seerr"
+
+        let media_type = payload
+            .media
+            .as_ref()
+            .and_then(|m| m.media_type.as_deref())
+            .and_then(RequestMediaKind::parse);
+        let tmdb_id = payload.media.as_ref().and_then(|m| m.tmdb_id);
+        let request_id_num = payload
+            .request
+            .as_ref()
+            .and_then(|r| r.request_id.as_deref())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|&id| id > 0);
+
+        let link_path = match (media_type, tmdb_id) {
+            (Some(mt), Some(id)) => format!("/requests/{}/{id}", mt.as_str()),
+            _ if notif_type.contains("AVAILABLE") => "/".to_string(),
+            _ => "/requests".to_string(),
         };
+
+        state.requests.invalidate_all();
+        if notif_type.contains("AVAILABLE") {
+            state.media_home_cache.invalidate_all();
+        }
 
         let title = payload
             .subject
@@ -513,7 +625,7 @@ pub async fn seerr_webhook_handler(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
             })
-            .unwrap_or("Jellyseerr update");
+            .unwrap_or("Seerr update");
 
         let body = payload
             .message
@@ -527,20 +639,32 @@ pub async fn seerr_webhook_handler(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
             })
-            .unwrap_or("Check Seerr or your Jellyfin library for the latest status.");
+            .unwrap_or("Check Requests or your Jellyfin library for the latest status.");
 
         let notified = target_user_ids.len();
-        for uid in target_user_ids {
+        for uid in &target_user_ids {
             notify_user(
                 &state,
-                &uid,
+                uid,
                 NotificationKind::SeerrAvailable,
                 title,
                 body,
-                link_path,
+                &link_path,
                 None,
             );
         }
+
+        let detailed_event = WsServerEvent::RequestsUpdated {
+            media_type,
+            tmdb_id,
+            request_id: request_id_num,
+        };
+        for uid in &matched_user_ids {
+            if !admin_set.contains(uid.as_str()) {
+                state.chat.send_to_user(uid, detailed_event.clone());
+            }
+        }
+        state.chat.send_to_admins(detailed_event);
 
         Ok(notified)
     })

@@ -37,7 +37,7 @@ We handle reports on a best-effort maintainer schedule with the following target
 
 - Authentication, session handling, and Jellyfin / Jellyseerr credential vault encryption (`crates/mchub-server`)
 - Authorization boundaries (admin endpoints, moderation controls, user-scoped sync/drafts/notifications)
-- Reverse proxy isolation, path canonicalization, SSRF, header smuggling, and CSP enforcement (`/seerr-proxy/*`, `/api/hub/*`, WebSockets)
+- Native Requests isolation, upstream Seerr session/cookie handling, allowlisted TMDB image proxy (`GET /api/hub/requests/image/*`), SSRF/path canonicalization, header smuggling, and strict CSP enforcement (`frame-src 'none'`, `/api/hub/*`, WebSockets)
 - CSRF / CSWSH protections and rate-limiting bypasses
 - Inbound webhook authentication and screenshot upload sanitization
 - XSS or unsafe DOM injection in the WebAssembly frontend (`crates/mchub-web`, `public/`)

@@ -79,10 +79,23 @@ fn is_editing_form_or_modal(ctx: AppContext) -> bool {
         .is_some()
 }
 
-fn focus_page_search() {
+fn focus_page_search(route: Route) {
     let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
         return;
     };
+    let preferred_id = match route {
+        Route::Home => Some("home-library-search"),
+        Route::Requests => Some("requests-search-input"),
+        _ => None,
+    };
+    if let Some(id) = preferred_id {
+        if let Some(el) = doc.get_element_by_id(id) {
+            if let Ok(html) = el.dyn_into::<web_sys::HtmlElement>() {
+                let _ = html.focus();
+                return;
+            }
+        }
+    }
     if let Some(el) = doc.get_element_by_id("home-library-search") {
         if let Ok(html) = el.dyn_into::<web_sys::HtmlElement>() {
             let _ = html.focus();
@@ -670,6 +683,9 @@ fn connect_ws(state: Rc<RefCell<WsManagerState>>, ctx: AppContext, gen: u64, att
                     });
                 }
             }
+            WsServerEvent::RequestsUpdated { .. } => {
+                // Delivered to `RequestsPage` via `ctx.ws_event` below.
+            }
             WsServerEvent::IssueCreated { counts, .. }
             | WsServerEvent::IssueUpdated { counts, .. }
             | WsServerEvent::IssueDeleted { counts, .. }
@@ -1086,7 +1102,7 @@ fn AuthenticatedShell() -> impl IntoView {
             && !is_text_input_focused()
         {
             ev.prevent_default();
-            focus_page_search();
+            focus_page_search(ctx.route.get_untracked());
         }
     });
     on_cleanup(move || keydown_handle.remove());
@@ -1319,7 +1335,7 @@ fn AuthenticatedShell() -> impl IntoView {
 
                 <nav class="af-sidebar-nav" aria-label="Primary">
                     {nav_row(Route::Home, "/", IconName::Home, "af-nav-home")}
-                    {nav_row(Route::Seerr, "/seerr", IconName::Compass, "af-nav-seerr")}
+                    {nav_row(Route::Requests, "/requests", IconName::Compass, "af-nav-seerr")}
                     {nav_row(Route::Discuss, "/discuss", IconName::MessageSquare, "af-nav-discuss")}
                     {nav_row(Route::Issues, "/issues", IconName::CircleAlert, "af-nav-issues")}
                     {nav_row(Route::Guide, "/guide", IconName::BookOpen, "af-nav-guide")}
@@ -2367,7 +2383,7 @@ fn AuthenticatedShell() -> impl IntoView {
                     </Show>
                     {move || match ctx.route.get() {
                         Route::Home => view! { <pages::home::HomePage /> }.into_any(),
-                        Route::Seerr => view! { <pages::seerr::SeerrPage /> }.into_any(),
+                        Route::Requests => view! { <pages::requests::RequestsPage /> }.into_any(),
                         Route::Discuss => view! { <pages::discuss::DiscussPage /> }.into_any(),
                         Route::Issues => view! { <pages::issues::IssuesPage /> }.into_any(),
                         Route::Guide => view! { <pages::guide::GuidePage /> }.into_any(),
@@ -2398,17 +2414,17 @@ fn AuthenticatedShell() -> impl IntoView {
                 <button
                     type="button"
                     class=move || {
-                        if ctx.route.get() == Route::Seerr {
+                        if ctx.route.get() == Route::Requests {
                             "af-mobile-nav-btn af-mobile-nav-active"
                         } else {
                             "af-mobile-nav-btn"
                         }
                     }
-                    aria-current=move || (ctx.route.get() == Route::Seerr).then_some("page")
-                    on:click=move |_| ctx.navigate("/seerr")
+                    aria-current=move || (ctx.route.get() == Route::Requests).then_some("page")
+                    on:click=move |_| ctx.navigate("/requests")
                 >
                     <Icon name=IconName::Compass />
-                    <span>{Route::Seerr.short_title()}</span>
+                    <span>{Route::Requests.short_title()}</span>
                 </button>
 
                 <button

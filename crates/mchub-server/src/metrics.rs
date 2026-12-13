@@ -47,13 +47,14 @@ const DURATION_BUCKET_BOUNDS: [(u128, &str); 11] = [
     (10_000_000_000, "10"),
 ];
 
-const ROUTE_PREFIXES: [&str; 16] = [
+const ROUTE_PREFIXES: [&str; 17] = [
     "/api/hub/health",
     "/api/hub/ready",
     "/api/hub/config",
     "/api/hub/auth",
     "/api/hub/media",
     "/api/hub/seerr",
+    "/api/hub/requests",
     "/api/hub/chat",
     "/api/hub/ws",
     "/api/hub/sync",
@@ -99,15 +100,6 @@ pub fn classify_http_route(path: &str) -> &'static str {
         if matches_route_prefix(path, prefix) {
             return prefix;
         }
-    }
-    if matches_route_prefix(path, "/seerr-proxy")
-        || path.starts_with("/_next/")
-        || path.starts_with("/api/v1/")
-        || path.starts_with("/imageproxy/")
-        || path.starts_with("/avatarproxy/")
-        || path.starts_with("/images/")
-    {
-        return "/seerr-proxy";
     }
     "static"
 }
@@ -947,14 +939,21 @@ mod tests {
             classify_http_route("/api/hub/webhooks/seerr"),
             "/api/hub/webhooks"
         );
-        assert_eq!(classify_http_route("/seerr-proxy"), "/seerr-proxy");
-        assert_eq!(classify_http_route("/seerr-proxy/discover"), "/seerr-proxy");
-        assert_eq!(classify_http_route("/seerr-proxy-other"), "static");
-        assert_eq!(classify_http_route("/_next/static/app.js"), "/seerr-proxy");
-        assert_eq!(classify_http_route("/api/v1/status"), "/seerr-proxy");
-        assert_eq!(classify_http_route("/imageproxy/poster"), "/seerr-proxy");
-        assert_eq!(classify_http_route("/avatarproxy/u1"), "/seerr-proxy");
-        assert_eq!(classify_http_route("/images/logo.png"), "/seerr-proxy");
+        assert_eq!(
+            classify_http_route("/api/hub/requests/discover"),
+            "/api/hub/requests"
+        );
+        assert_eq!(
+            classify_http_route("/api/hub/requests/title/movie/693134"),
+            "/api/hub/requests"
+        );
+        assert_eq!(classify_http_route("/seerr-proxy"), "static");
+        assert_eq!(classify_http_route("/seerr-proxy/discover"), "static");
+        assert_eq!(classify_http_route("/_next/static/app.js"), "static");
+        assert_eq!(classify_http_route("/api/v1/status"), "static");
+        assert_eq!(classify_http_route("/imageproxy/poster"), "static");
+        assert_eq!(classify_http_route("/avatarproxy/u1"), "static");
+        assert_eq!(classify_http_route("/images/logo.png"), "static");
         assert_eq!(classify_http_route("/metrics"), "/metrics");
         assert_eq!(classify_http_route("/metrics-public"), "static");
         assert_eq!(classify_http_route("/assets/app.wasm"), "static");

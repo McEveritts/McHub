@@ -13,6 +13,8 @@ where
 
 pub mod player;
 pub use player::*;
+pub mod requests;
+pub use requests::*;
 
 pub const MAX_CHAT_BODY_CHARS: usize = 4_000;
 pub const MAX_THREAD_TITLE_CHARS: usize = 120;
@@ -304,7 +306,12 @@ pub struct SeerrStatus {
     pub username: Option<String>,
     pub email: Option<String>,
     pub demo_mode: bool,
+    /// Legacy compatibility field retained for one release (defaults to `"/requests"`).
+    #[serde(default)]
     pub proxy_url: String,
+    /// Optional external browser-facing Seerr URL (`JELLYSEERR_PUBLIC_URL`) for admin escape-hatch links.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_url: Option<String>,
     pub last_error: Option<String>,
 }
 
@@ -502,6 +509,8 @@ pub struct UpcomingDrop {
     pub source: String,
     pub monitored: bool,
     pub available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tmdb_id: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -552,6 +561,8 @@ pub struct MediaRef {
     pub kind: MediaKind,
     pub subtitle: Option<String>,
     pub year: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tmdb_id: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -1431,6 +1442,14 @@ pub enum WsServerEvent {
     },
     SeerrStatusUpdated {
         seerr: SeerrStatus,
+    },
+    RequestsUpdated {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        media_type: Option<RequestMediaKind>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tmdb_id: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<u64>,
     },
     SyncSnapshot {
         snapshot: SyncSnapshotResponse,
@@ -4116,9 +4135,15 @@ mod tests {
                     username: Some("alex".to_string()),
                     email: Some("alex@example.com".to_string()),
                     demo_mode: false,
-                    proxy_url: "/seerr".to_string(),
+                    proxy_url: "/requests".to_string(),
+                    public_url: Some("https://seerr.example.com".to_string()),
                     last_error: None,
                 },
+            },
+            WsServerEvent::RequestsUpdated {
+                media_type: Some(RequestMediaKind::Movie),
+                tmdb_id: Some(693134),
+                request_id: Some(42),
             },
             WsServerEvent::SyncSnapshot {
                 snapshot: snapshot.clone(),

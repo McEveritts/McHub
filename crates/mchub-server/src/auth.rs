@@ -113,6 +113,7 @@ pub fn load_auth_user(state: &AppState, headers: &HeaderMap) -> ApiResult<AuthUs
         let _ = state.db.delete_session(&token_hash);
         state.session_validation_cache.invalidate(&token_hash);
         state.session_last_seen_throttle.invalidate(&token_hash);
+        state.requests.invalidate_session(&token_hash);
         state.chat.disconnect_user_sessions(&session.user.id);
         let mut drained = state.player.drain_user(&session.user.id);
         drained.extend(state.player.drain_session(&token_hash));
@@ -134,6 +135,7 @@ pub fn load_auth_user(state: &AppState, headers: &HeaderMap) -> ApiResult<AuthUs
         Err(err) => {
             tracing::warn!(error = %err, "Failed to decrypt Jellyfin session token; revoking session");
             let _ = state.db.delete_session(&token_hash);
+            state.requests.invalidate_session(&token_hash);
             let drained = state.player.drain_session(&token_hash);
             crate::player::spawn_teardown(state, drained);
             return Err(ApiError::Unauthorized("Session invalid".into()));
@@ -406,7 +408,8 @@ pub fn build_seerr_status(config: &Config, session: &SessionRecord) -> SeerrStat
         username: session.seerr_username.clone(),
         email: session.seerr_email.clone(),
         demo_mode: demo_seerr,
-        proxy_url: "/seerr-proxy/".to_string(),
+        proxy_url: "/requests".to_string(),
+        public_url: config.jellyseerr_public_url.clone(),
         last_error: session.seerr_last_error.clone(),
     }
 }
@@ -476,7 +479,7 @@ async fn login_handler(
         )));
     }
 
-    let (seerr_cookies_enc, seerr_username, seerr_email, seerr_last_error) =
+    let (seerr_cookies_enc, seerr_username, seerr_email, seerr_last_error, seerr_sso_cookies) =
         if state.config.jellyseerr_url.is_some() {
             match crate::seerr::authenticate_with_jellyfin(&state, username, &req.password).await {
                 Ok(outcome) => {
@@ -484,9 +487,15 @@ async fn login_handler(
                         .crypto
                         .encrypt_str(&outcome.cookie_header)
                         .map_err(|e| ApiError::Internal(format!("Encrypt seerr cookie: {e}")))?;
-                    (Some(enc), outcome.username, outcome.email, None)
+                    (
+                        Some(enc),
+                        outcome.username,
+                        outcome.email,
+                        None,
+                        Some(outcome.cookie_header),
+                    )
                 }
-                Err(err_msg) => (None, None, None, Some(err_msg)),
+                Err(err_msg) => (None, None, None, Some(err_msg), None),
             }
         } else if state.config.demo_mode {
             let demo_cookie = format!(
@@ -505,9 +514,10 @@ async fn login_handler(
                     jf.username.to_ascii_lowercase()
                 )),
                 None,
+                None,
             )
         } else {
-            (None, None, None, None)
+            (None, None, None, None, None)
         };
 
     let jf_token_enc = state
@@ -562,6 +572,15 @@ async fn login_handler(
         .session_last_seen_throttle
         .mark_touched(&session_record.token_hash);
 
+    if let Some(cookies) = seerr_sso_cookies {
+        let state_clone = Arc::clone(&state);
+        let uid = session_record.user.id.clone();
+        tokio::spawn(async move {
+            crate::requests::client::sync_seerr_user_link_after_auth(&state_clone, &uid, &cookies)
+                .await;
+        });
+    }
+
     let seerr = build_seerr_status(&state.config, &session_record);
     let payload = SessionResponse {
         user,
@@ -606,6 +625,7 @@ async fn logout_handler(
         let token_hash = Crypto::hash_token(&raw_token);
         state.session_validation_cache.invalidate(&token_hash);
         state.session_last_seen_throttle.invalidate(&token_hash);
+        state.requests.invalidate_session(&token_hash);
         let db = state.db.clone();
         let hash_for_db = token_hash.clone();
         let session = tokio::task::spawn_blocking(move || {
@@ -616,6 +636,19 @@ async fn logout_handler(
         .await
         .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))?;
         if let Some(session) = session {
+            if state.config.jellyseerr_url.is_some() {
+                if let Some(cookies) = session
+                    .seerr_cookies_enc
+                    .as_deref()
+                    .and_then(|enc| state.crypto.decrypt_str(enc).ok())
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    let state_clone = Arc::clone(&state);
+                    tokio::spawn(async move {
+                        crate::requests::client::logout_best_effort(&state_clone, &cookies).await;
+                    });
+                }
+            }
             state.chat.disconnect_session(&session.user.id, &token_hash);
             let handles = state.player.drain_session(&token_hash);
             let logouts = match state.crypto.decrypt_str(&session.jf_token_enc) {
@@ -753,6 +786,20 @@ async fn revoke_session_handler(
     state
         .session_last_seen_throttle
         .invalidate(&target.token_hash);
+    state.requests.invalidate_session(&target.token_hash);
+    if state.config.jellyseerr_url.is_some() {
+        if let Some(cookies) = target
+            .seerr_cookies_enc
+            .as_deref()
+            .and_then(|enc| state.crypto.decrypt_str(enc).ok())
+            .filter(|s| !s.trim().is_empty())
+        {
+            let state_clone = Arc::clone(&state);
+            tokio::spawn(async move {
+                crate::requests::client::logout_best_effort(&state_clone, &cookies).await;
+            });
+        }
+    }
     state
         .chat
         .disconnect_session(&auth.session.user.id, &target.token_hash);
@@ -818,9 +865,21 @@ async fn revoke_other_sessions_handler(
     let revoked_count = removed.len();
     let mut handles = Vec::new();
     let mut logouts = Vec::new();
+    let mut seerr_logouts = Vec::new();
     for row in removed {
         state.session_validation_cache.invalidate(&row.token_hash);
         state.session_last_seen_throttle.invalidate(&row.token_hash);
+        state.requests.invalidate_session(&row.token_hash);
+        if state.config.jellyseerr_url.is_some() {
+            if let Some(cookies) = row
+                .seerr_cookies_enc
+                .as_deref()
+                .and_then(|enc| state.crypto.decrypt_str(enc).ok())
+                .filter(|s| !s.trim().is_empty())
+            {
+                seerr_logouts.push(cookies);
+            }
+        }
         state
             .chat
             .disconnect_session(&auth.session.user.id, &row.token_hash);
@@ -831,6 +890,14 @@ async fn revoke_other_sessions_handler(
                 device_id: row.jf_device_id,
             });
         }
+    }
+    if !seerr_logouts.is_empty() {
+        let state_clone = Arc::clone(&state);
+        tokio::spawn(async move {
+            for cookies in seerr_logouts {
+                crate::requests::client::logout_best_effort(&state_clone, &cookies).await;
+            }
+        });
     }
     state
         .chat

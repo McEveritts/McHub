@@ -91,6 +91,7 @@ pub struct UserSessionRow {
     pub token_hash: String,
     pub jf_token_enc: Vec<u8>,
     pub jf_device_id: String,
+    pub seerr_cookies_enc: Option<Vec<u8>>,
     pub created_at: String,
     pub last_seen_at: String,
     pub expires_at: String,
@@ -104,6 +105,10 @@ impl std::fmt::Debug for UserSessionRow {
             .field("token_hash", &"[REDACTED]")
             .field("jf_token_enc", &"[REDACTED]")
             .field("jf_device_id", &self.jf_device_id)
+            .field(
+                "seerr_cookies_enc",
+                &self.seerr_cookies_enc.as_ref().map(|_| "[REDACTED]"),
+            )
             .field("created_at", &self.created_at)
             .field("last_seen_at", &self.last_seen_at)
             .field("expires_at", &self.expires_at)
@@ -175,13 +180,15 @@ pub struct DeletedUserData {
     pub former_member: UserSummary,
 }
 
-pub const LATEST_SCHEMA_VERSION: i64 = 12;
+pub const LATEST_SCHEMA_VERSION: i64 = 13;
 /// Minimum binary schema version permitted to read a database written by this version.
 /// Shipped `<= v0.1.7` (schema v9) binaries do not inspect `schema_meta` and refuse any
 /// `user_version > 9`. Schema v11 is additive: bundled SQLite 3.54.1 compiles FTS5, so
 /// v10 binaries inserting, updating, or deleting `chat_messages` or `issues` continue
 /// executing the sync triggers transparently. Schema v12 is also additive: it adds the
-/// optional `web_push_subscriptions` table without altering existing tables.
+/// optional `web_push_subscriptions` table without altering existing tables. Schema v13 is
+/// likewise additive: it adds the optional `seerr_user_links` table without altering existing
+/// tables.
 pub const MIN_READER_SCHEMA_VERSION: i64 = 10;
 pub const MAX_WEB_PUSH_SUBSCRIPTIONS_PER_USER: usize = 10;
 pub const PRE_MIGRATION_RETAIN_COUNT: usize = 5;
@@ -688,6 +695,11 @@ impl Db {
                 tx.execute_batch("PRAGMA user_version = 12;")
                     .context("Failed to set PRAGMA user_version = 12")?;
             }
+            if current_version < 13 {
+                apply_migration_seerr_user_links(&tx)?;
+                tx.execute_batch("PRAGMA user_version = 13;")
+                    .context("Failed to set PRAGMA user_version = 13")?;
+            }
 
             upsert_schema_meta(&tx)?;
             tx.commit()
@@ -772,6 +784,7 @@ impl Db {
                 kind: MediaKind::Series,
                 subtitle: Some("Season 2".to_string()),
                 year: Some(2022),
+                tmdb_id: Some(95396),
             })?;
             let silo_ref = serde_json::to_string(&MediaRef {
                 item_id: Some("demo-show-silo".to_string()),
@@ -779,6 +792,7 @@ impl Db {
                 kind: MediaKind::Series,
                 subtitle: Some("Season 2".to_string()),
                 year: Some(2023),
+                tmdb_id: Some(125988),
             })?;
             let dune_ref = serde_json::to_string(&MediaRef {
                 item_id: Some("demo-movie-dune2".to_string()),
@@ -786,6 +800,7 @@ impl Db {
                 kind: MediaKind::Movie,
                 subtitle: Some("4K HDR10".to_string()),
                 year: Some(2024),
+                tmdb_id: Some(693134),
             })?;
             let live_ref = serde_json::to_string(&MediaRef {
                 item_id: Some("demo-live-espn".to_string()),
@@ -793,6 +808,7 @@ impl Db {
                 kind: MediaKind::LiveTv,
                 subtitle: Some("Ch 206".to_string()),
                 year: None,
+                tmdb_id: None,
             })?;
 
             tx.execute(
@@ -1348,6 +1364,38 @@ impl Db {
         .map_err(ApiError::from)
     }
 
+    pub fn get_users_by_ids(&self, ids: &[String]) -> ApiResult<HashMap<String, UserSummary>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let conn = self.conn()?;
+        let mut users = HashMap::with_capacity(ids.len());
+        for chunk in ids.chunks(64) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = format!(
+                "SELECT id, username, display_name, is_admin, primary_image_tag
+                 FROM users
+                 WHERE id IN ({placeholders})"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows =
+                stmt.query_map(params_from_iter(chunk.iter().map(String::as_str)), |row| {
+                    Ok(build_user_summary(
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get::<_, i64>(3)? != 0,
+                        row.get(4)?,
+                    ))
+                })?;
+            for row in rows {
+                let user = row?;
+                users.insert(user.id.clone(), user);
+            }
+        }
+        Ok(users)
+    }
+
     pub fn list_users(&self) -> ApiResult<Vec<UserSummary>> {
         let conn = self.conn()?;
         let mut stmt = conn.prepare(
@@ -1400,6 +1448,139 @@ impl Db {
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    pub fn find_user_by_username(&self, username: &str) -> ApiResult<Option<UserSummary>> {
+        let trimmed = username.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let conn = self.conn()?;
+        conn.query_row(
+            "SELECT id, username, display_name, is_admin, primary_image_tag
+             FROM users
+             WHERE id NOT IN ('system-mchub-bot', 'system-former-member')
+               AND LOWER(username) = LOWER(?1)
+             LIMIT 1",
+            params![trimmed],
+            |row| {
+                Ok(build_user_summary(
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get::<_, i64>(3)? != 0,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(ApiError::from)
+    }
+
+    pub fn upsert_seerr_user_link(
+        &self,
+        mchub_user_id: &str,
+        seerr_user_id: Option<i64>,
+        seerr_username: Option<&str>,
+        seerr_email: Option<&str>,
+        jellyfin_user_id: Option<&str>,
+    ) -> ApiResult<()> {
+        let clean_username = seerr_username.map(str::trim).filter(|s| !s.is_empty());
+        let clean_email = seerr_email.map(str::trim).filter(|s| !s.is_empty());
+        let clean_jf_id = jellyfin_user_id.map(str::trim).filter(|s| !s.is_empty());
+        let conn = self.conn()?;
+        let now = now_iso();
+        conn.execute(
+            "INSERT INTO seerr_user_links (
+                 mchub_user_id, seerr_user_id, seerr_username, seerr_email, jellyfin_user_id, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(mchub_user_id) DO UPDATE SET
+                 seerr_user_id = excluded.seerr_user_id,
+                 seerr_username = excluded.seerr_username,
+                 seerr_email = excluded.seerr_email,
+                 jellyfin_user_id = excluded.jellyfin_user_id,
+                 updated_at = excluded.updated_at",
+            params![
+                mchub_user_id,
+                seerr_user_id,
+                clean_username,
+                clean_email,
+                clean_jf_id,
+                now,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn find_user_id_by_seerr_link(
+        &self,
+        seerr_user_id: Option<i64>,
+        username: Option<&str>,
+        email: Option<&str>,
+    ) -> ApiResult<Option<String>> {
+        let conn = self.conn()?;
+
+        if let Some(sid) = seerr_user_id {
+            if let Some(uid) = conn
+                .query_row(
+                    "SELECT mchub_user_id
+                     FROM seerr_user_links
+                     WHERE seerr_user_id = ?1
+                     ORDER BY updated_at DESC
+                     LIMIT 1",
+                    params![sid],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+            {
+                return Ok(Some(uid));
+            }
+        }
+
+        if let Some(clean_email) = email.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(uid) = conn
+                .query_row(
+                    "SELECT mchub_user_id
+                     FROM seerr_user_links
+                     WHERE LOWER(seerr_email) = LOWER(?1)
+                     ORDER BY updated_at DESC
+                     LIMIT 1",
+                    params![clean_email],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+            {
+                return Ok(Some(uid));
+            }
+        }
+
+        if let Some(clean_user) = username.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(uid) = conn
+                .query_row(
+                    "SELECT mchub_user_id
+                     FROM seerr_user_links
+                     WHERE LOWER(seerr_username) = LOWER(?1)
+                     ORDER BY updated_at DESC
+                     LIMIT 1",
+                    params![clean_user],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+            {
+                return Ok(Some(uid));
+            }
+        }
+
+        Ok(None)
+    }
+
+    pub fn delete_seerr_user_link(&self, mchub_user_id: &str) -> ApiResult<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "DELETE FROM seerr_user_links WHERE mchub_user_id = ?1",
+            params![mchub_user_id],
+        )?;
+        Ok(())
     }
 
     pub fn find_user_by_name_or_display(&self, name: &str) -> ApiResult<Option<UserSummary>> {
@@ -1608,6 +1789,7 @@ impl Db {
                 token_hash,
                 jf_token_enc,
                 jf_device_id,
+                seerr_cookies_enc,
                 created_at,
                 COALESCE(last_seen_at, created_at) AS last_seen_at,
                 expires_at,
@@ -1623,11 +1805,12 @@ impl Db {
                     token_hash: row.get(0)?,
                     jf_token_enc: row.get(1)?,
                     jf_device_id: row.get(2)?,
-                    created_at: row.get(3)?,
-                    last_seen_at: row.get(4)?,
-                    expires_at: row.get(5)?,
-                    user_agent: row.get(6)?,
-                    ip_prefix: row.get(7)?,
+                    seerr_cookies_enc: row.get(3)?,
+                    created_at: row.get(4)?,
+                    last_seen_at: row.get(5)?,
+                    expires_at: row.get(6)?,
+                    user_agent: row.get(7)?,
+                    ip_prefix: row.get(8)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1671,6 +1854,7 @@ impl Db {
                     token_hash,
                     jf_token_enc,
                     jf_device_id,
+                    seerr_cookies_enc,
                     created_at,
                     COALESCE(last_seen_at, created_at) AS last_seen_at,
                     expires_at,
@@ -1685,11 +1869,12 @@ impl Db {
                         token_hash: row.get(0)?,
                         jf_token_enc: row.get(1)?,
                         jf_device_id: row.get(2)?,
-                        created_at: row.get(3)?,
-                        last_seen_at: row.get(4)?,
-                        expires_at: row.get(5)?,
-                        user_agent: row.get(6)?,
-                        ip_prefix: row.get(7)?,
+                        seerr_cookies_enc: row.get(3)?,
+                        created_at: row.get(4)?,
+                        last_seen_at: row.get(5)?,
+                        expires_at: row.get(6)?,
+                        user_agent: row.get(7)?,
+                        ip_prefix: row.get(8)?,
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -1714,6 +1899,7 @@ impl Db {
                     token_hash,
                     jf_token_enc,
                     jf_device_id,
+                    seerr_cookies_enc,
                     created_at,
                     COALESCE(last_seen_at, created_at) AS last_seen_at,
                     expires_at,
@@ -1728,11 +1914,12 @@ impl Db {
                         token_hash: row.get(0)?,
                         jf_token_enc: row.get(1)?,
                         jf_device_id: row.get(2)?,
-                        created_at: row.get(3)?,
-                        last_seen_at: row.get(4)?,
-                        expires_at: row.get(5)?,
-                        user_agent: row.get(6)?,
-                        ip_prefix: row.get(7)?,
+                        seerr_cookies_enc: row.get(3)?,
+                        created_at: row.get(4)?,
+                        last_seen_at: row.get(5)?,
+                        expires_at: row.get(6)?,
+                        user_agent: row.get(7)?,
+                        ip_prefix: row.get(8)?,
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -5037,7 +5224,7 @@ impl Db {
         // Capture sessions so caller can invalidate caches, close WS sockets, and notify Jellyfin.
         let sessions = {
             let mut stmt = tx.prepare(
-                "SELECT token_hash, jf_token_enc, jf_device_id, created_at,
+                "SELECT token_hash, jf_token_enc, jf_device_id, seerr_cookies_enc, created_at,
                         COALESCE(last_seen_at, created_at) AS last_seen_at,
                         expires_at, user_agent, ip_prefix
                  FROM sessions
@@ -5049,11 +5236,12 @@ impl Db {
                         token_hash: row.get(0)?,
                         jf_token_enc: row.get(1)?,
                         jf_device_id: row.get(2)?,
-                        created_at: row.get(3)?,
-                        last_seen_at: row.get(4)?,
-                        expires_at: row.get(5)?,
-                        user_agent: row.get(6)?,
-                        ip_prefix: row.get(7)?,
+                        seerr_cookies_enc: row.get(3)?,
+                        created_at: row.get(4)?,
+                        last_seen_at: row.get(5)?,
+                        expires_at: row.get(6)?,
+                        user_agent: row.get(7)?,
+                        ip_prefix: row.get(8)?,
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -5158,6 +5346,10 @@ impl Db {
         )?;
         tx.execute(
             "DELETE FROM web_push_subscriptions WHERE user_id = ?1",
+            params![user_id],
+        )?;
+        tx.execute(
+            "DELETE FROM seerr_user_links WHERE mchub_user_id = ?1",
             params![user_id],
         )?;
         tx.execute(
@@ -5808,6 +6000,10 @@ impl Db {
         )?;
         tx.execute(
             "DELETE FROM web_push_subscriptions WHERE user_id = ?1",
+            params![user_id],
+        )?;
+        tx.execute(
+            "DELETE FROM seerr_user_links WHERE mchub_user_id = ?1",
             params![user_id],
         )?;
         tx.commit()?;
@@ -7986,6 +8182,29 @@ fn apply_migration_web_push(conn: &Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn apply_migration_seerr_user_links(conn: &Connection) -> anyhow::Result<()> {
+    if table_exists(conn, "users")? {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS seerr_user_links (
+                 mchub_user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+                 seerr_user_id INTEGER,
+                 seerr_username TEXT,
+                 seerr_email TEXT,
+                 jellyfin_user_id TEXT,
+                 updated_at TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_seerr_user_links_seerr_id
+                 ON seerr_user_links(seerr_user_id);
+             CREATE INDEX IF NOT EXISTS idx_seerr_user_links_username
+                 ON seerr_user_links(LOWER(seerr_username));
+             CREATE INDEX IF NOT EXISTS idx_seerr_user_links_email
+                 ON seerr_user_links(LOWER(seerr_email));",
+        )
+        .context("Failed to create seerr_user_links table in migration v13")?;
+    }
+    Ok(())
+}
+
 fn upsert_schema_meta(conn: &Connection) -> anyhow::Result<()> {
     let now = now_iso();
     conn.execute(
@@ -9027,5 +9246,102 @@ mod tests {
             after_del.last_activity_summary,
             "Help & Fixes · Viewing report"
         );
+    }
+
+    #[test]
+    fn seerr_user_links_upsert_lookup_priority_and_delete() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Db::open(&dir.path().join("seerr-links.sqlite")).expect("open db");
+        assert_eq!(db.schema_version().expect("schema version"), 13);
+
+        let alice = db
+            .upsert_user("u-alice", "alice", "Alice", false, None)
+            .expect("alice");
+        let bob = db
+            .upsert_user("u-bob", "bob", "Bob", false, None)
+            .expect("bob");
+
+        db.upsert_seerr_user_link(
+            &alice.id,
+            Some(42),
+            Some("alice_seerr"),
+            Some("Alice@Example.COM"),
+            Some("jf-alice"),
+        )
+        .expect("upsert alice link");
+        db.upsert_seerr_user_link(
+            &bob.id,
+            Some(99),
+            Some("bob_seerr"),
+            Some("bob@example.com"),
+            Some("jf-bob"),
+        )
+        .expect("upsert bob link");
+
+        // seerr_user_id wins over conflicting email/username.
+        assert_eq!(
+            db.find_user_id_by_seerr_link(Some(42), Some("bob_seerr"), Some("bob@example.com"))
+                .expect("lookup by id"),
+            Some(alice.id.clone())
+        );
+        // Case-insensitive email wins over username when id is absent.
+        assert_eq!(
+            db.find_user_id_by_seerr_link(None, Some("bob_seerr"), Some("alice@example.com"))
+                .expect("lookup by email"),
+            Some(alice.id.clone())
+        );
+        // Case-insensitive username lookup.
+        assert_eq!(
+            db.find_user_id_by_seerr_link(None, Some("BOB_SEERR"), None)
+                .expect("lookup by username"),
+            Some(bob.id.clone())
+        );
+
+        db.delete_seerr_user_link(&alice.id)
+            .expect("delete alice link");
+        assert_eq!(
+            db.find_user_id_by_seerr_link(Some(42), Some("alice_seerr"), Some("alice@example.com"))
+                .expect("lookup after delete"),
+            None
+        );
+    }
+
+    #[test]
+    fn get_users_by_ids_batches_empty_subset_and_chunks_over_64() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Db::open(&dir.path().join("batch-users.sqlite")).expect("open db");
+
+        assert!(db
+            .get_users_by_ids(&[])
+            .expect("empty ids lookup")
+            .is_empty());
+
+        let mut query_ids = Vec::with_capacity(71);
+        for i in 0..70 {
+            let id = format!("u-batch-{i}");
+            let uname = format!("batch_{i}");
+            let display = format!("Batch User {i}");
+            db.upsert_user(&id, &uname, &display, i == 0, None)
+                .expect("upsert batch user");
+            query_ids.push(id);
+        }
+
+        // Lookup spanning two 64-ID chunks plus a missing ID.
+        query_ids.push("u-does-not-exist".to_string());
+        let found = db.get_users_by_ids(&query_ids).expect("batch lookup");
+        assert_eq!(found.len(), 70);
+        assert_eq!(
+            found
+                .get("u-batch-0")
+                .map(|u| (u.display_name.as_str(), u.is_admin)),
+            Some(("Batch User 0", true))
+        );
+        assert_eq!(
+            found
+                .get("u-batch-69")
+                .map(|u| (u.display_name.as_str(), u.is_admin)),
+            Some(("Batch User 69", false))
+        );
+        assert!(!found.contains_key("u-does-not-exist"));
     }
 }

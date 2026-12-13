@@ -184,6 +184,7 @@ pub struct Config {
     pub jellyfin_api_key: Option<String>,
     pub jellyseerr_url: Option<String>,
     pub jellyseerr_public_url: Option<String>,
+    pub requests_image_via_seerr: bool,
     pub seerr_webhook_secret: Option<String>,
     pub sonarr_url: Option<String>,
     pub sonarr_api_key: Option<String>,
@@ -264,6 +265,7 @@ impl fmt::Debug for Config {
             .field("jellyfin_api_key", &redacted_opt(&self.jellyfin_api_key))
             .field("jellyseerr_url", &self.jellyseerr_url)
             .field("jellyseerr_public_url", &self.jellyseerr_public_url)
+            .field("requests_image_via_seerr", &self.requests_image_via_seerr)
             .field(
                 "seerr_webhook_secret",
                 &redacted_opt(&self.seerr_webhook_secret),
@@ -422,6 +424,7 @@ impl Config {
             jellyfin_api_key: None,
             jellyseerr_url: None,
             jellyseerr_public_url: None,
+            requests_image_via_seerr: false,
             seerr_webhook_secret: None,
             sonarr_url: None,
             sonarr_api_key: None,
@@ -600,6 +603,8 @@ impl Config {
             Some(raw) => Some(validate_http_url("JELLYSEERR_PUBLIC_URL", &raw)?),
             None => None,
         };
+        let requests_image_via_seerr = env_non_empty("MCHUB_REQUESTS_IMAGE_UPSTREAM")
+            .is_some_and(|v| v.eq_ignore_ascii_case("seerr"));
         let seerr_webhook_secret = env_non_empty("MCHUB_SEERR_WEBHOOK_SECRET");
         let sonarr_url = match env_non_empty("SONARR_URL") {
             Some(raw) => Some(validate_http_url("SONARR_URL", &raw)?),
@@ -796,6 +801,7 @@ impl Config {
             jellyfin_api_key,
             jellyseerr_url,
             jellyseerr_public_url,
+            requests_image_via_seerr,
             seerr_webhook_secret,
             sonarr_url,
             sonarr_api_key,

@@ -90,12 +90,22 @@ pub(crate) fn should_notify_unauthorized_with_code(
     ) {
         return code != "step_up_failed";
     }
-    // Wrong Jellyseerr or account-delete passwords also return 401; only expire the McHub
+    // Wrong Seerr or account-delete passwords also return 401; only expire the McHub
     // session when the error comes from McHub's session extractor or Jellyfin revocation.
     if matches!(
         path_only,
         "/api/hub/seerr/connect" | "/api/hub/account/delete"
     ) {
+        if matches!(
+            code,
+            "seerr_auth_failed"
+                | "seerr_invalid_credentials"
+                | "seerr_not_connected"
+                | "seerr_session_expired"
+                | "invalid_credentials"
+        ) {
+            return false;
+        }
         return matches!(
             message,
             "Authentication required"
@@ -1075,6 +1085,30 @@ mod tests {
             "/api/hub/issues",
             500,
             "Internal error"
+        ));
+        assert!(!should_notify_unauthorized_with_code(
+            "/api/hub/requests/bootstrap",
+            428,
+            "seerr_not_connected",
+            "Connect your Requests account to browse and request titles."
+        ));
+        assert!(!should_notify_unauthorized_with_code(
+            "/api/hub/requests/discover",
+            428,
+            "seerr_session_expired",
+            "Your Requests session expired. Please sign in again."
+        ));
+        assert!(!should_notify_unauthorized_with_code(
+            "/api/hub/seerr/connect",
+            401,
+            "seerr_invalid_credentials",
+            "Invalid credentials"
+        ));
+        assert!(should_notify_unauthorized_with_code(
+            "/api/hub/requests/bootstrap",
+            401,
+            "unauthorized",
+            "Session expired or invalid"
         ));
     }
 }

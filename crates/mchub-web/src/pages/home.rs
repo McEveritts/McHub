@@ -483,6 +483,7 @@ fn LiveChannelCard(item: MediaItem) -> impl IntoView {
 
 #[component]
 fn UpcomingDropCard(drop_item: UpcomingDrop) -> impl IntoView {
+    let ctx = crate::app();
     let icon = match drop_item.kind {
         MediaKind::Movie => IconName::Film,
         _ => IconName::Tv,
@@ -503,19 +504,50 @@ fn UpcomingDropCard(drop_item: UpcomingDrop) -> impl IntoView {
     } else {
         ("idle", "Scheduled")
     };
+    let detail = drop_item.detail;
 
-    view! {
-        <article class="af-v2-card mh-upcoming-card">
-            <div class="mh-upcoming-head">
-                <span class=when_cls>
-                    <Icon name=icon class="af-icon--sm" />
-                    <span>{when_label}</span>
-                </span>
-                <Chip tone=status_chip.0 xs=true>{status_chip.1}</Chip>
-            </div>
-            <h3 class="mh-upcoming-title" title=title_attr>{title}</h3>
-            {drop_item.detail.map(|d| view! { <p class="mh-upcoming-detail">{d}</p> })}
-        </article>
+    match drop_item.tmdb_id {
+        Some(tmdb_id) => {
+            let kind_slug = match drop_item.kind {
+                MediaKind::Movie => "movie",
+                _ => "tv",
+            };
+            let target = format!("/requests/{kind_slug}/{tmdb_id}");
+            let aria_label = format!("View {title} in Requests");
+            view! {
+                <button
+                    type="button"
+                    class="af-v2-card mh-upcoming-card mh-upcoming-card--link"
+                    aria-label=aria_label
+                    on:click=move |_| ctx.navigate(&target)
+                >
+                    <span class="mh-upcoming-head">
+                        <span class=when_cls>
+                            <Icon name=icon class="af-icon--sm" />
+                            <span>{when_label}</span>
+                        </span>
+                        <Chip tone=status_chip.0 xs=true>{status_chip.1}</Chip>
+                    </span>
+                    <span class="mh-upcoming-title" title=title_attr>{title}</span>
+                    {detail.map(|d| view! { <span class="mh-upcoming-detail">{d}</span> })}
+                </button>
+            }
+            .into_any()
+        }
+        None => view! {
+            <article class="af-v2-card mh-upcoming-card">
+                <div class="mh-upcoming-head">
+                    <span class=when_cls>
+                        <Icon name=icon class="af-icon--sm" />
+                        <span>{when_label}</span>
+                    </span>
+                    <Chip tone=status_chip.0 xs=true>{status_chip.1}</Chip>
+                </div>
+                <h3 class="mh-upcoming-title" title=title_attr>{title}</h3>
+                {detail.map(|d| view! { <p class="mh-upcoming-detail">{d}</p> })}
+            </article>
+        }
+        .into_any(),
     }
 }
 
@@ -1056,7 +1088,7 @@ pub fn HomePage() -> impl IntoView {
         (MediaKind::LiveTv.as_str(), "Live TV"),
     ];
 
-    let go_seerr = Callback::new(move |_| ctx.navigate("/seerr"));
+    let go_seerr = Callback::new(move |_| ctx.navigate("/requests"));
     let go_discuss = Callback::new(move |_| ctx.navigate("/discuss"));
     let go_issues = Callback::new(move |_| ctx.navigate("/issues"));
     let go_live = Callback::new(move |_| ctx.navigate("/discuss?channel=live-tv"));
@@ -1146,7 +1178,7 @@ pub fn HomePage() -> impl IntoView {
                     <button
                         type="button"
                         class="af-v2-btn-primary"
-                        on:click=move |_| ctx.navigate("/seerr")
+                        on:click=move |_| ctx.navigate("/requests")
                     >
                         <Icon name=IconName::Compass class="af-icon--sm" />
                         <span>"Request a title"</span>
@@ -1254,7 +1286,7 @@ pub fn HomePage() -> impl IntoView {
                                     <button
                                         type="button"
                                         class="mh-onboarding-step mh-onboarding-step--btn"
-                                        on:click=move |_| ctx.navigate("/seerr")
+                                        on:click=move |_| ctx.navigate("/requests")
                                     >
                                         <Dot tone=if seerr_ready { "ok" } else { "warn" } />
                                         <span class="mh-onboarding-step-copy">
@@ -1296,7 +1328,7 @@ pub fn HomePage() -> impl IntoView {
                                     <button
                                         type="button"
                                         class="mh-onboarding-step mh-onboarding-step--btn"
-                                        on:click=move |_| ctx.navigate("/seerr")
+                                        on:click=move |_| ctx.navigate("/requests")
                                     >
                                         <Icon name=IconName::Compass class="af-icon--sm" />
                                         <span class="mh-onboarding-step-copy">
@@ -1446,6 +1478,7 @@ pub fn HomePage() -> impl IntoView {
                     } else {
                         let items = search_results.get();
                         if items.is_empty() {
+                            let q_for_requests = q.trim().to_string();
                             view! {
                                 <EmptyState
                                     icon=IconName::Search
@@ -1463,21 +1496,49 @@ pub fn HomePage() -> impl IntoView {
                                         type="button"
                                         class="af-v2-btn af-v2-btn--sm"
                                         data-tone="accent"
-                                        on:click=move |_| ctx.navigate("/seerr")
+                                        on:click=move |_| {
+                                            ctx.navigate(&format!(
+                                                "/requests/search?q={}",
+                                                encode_uri_component(&q_for_requests)
+                                            ));
+                                        }
                                     >
-                                        "Request a title"
+                                        <Icon name=IconName::Compass class="af-icon--sm" />
+                                        <span>"Search in Requests"</span>
                                     </button>
                                 </EmptyState>
                             }
                             .into_any()
                         } else {
+                            let q_trimmed = q.trim().to_string();
+                            let q_label = format!("Search Requests for \"{q_trimmed}\"");
+                            let q_nav = q_trimmed;
                             view! {
-                                <div class="mh-media-grid">
-                                    {items
-                                        .into_iter()
-                                        .map(|item| view! { <MediaCard item=item /> })
-                                        .collect_view()}
-                                </div>
+                                <>
+                                    <div class="mh-media-grid">
+                                        {items
+                                            .into_iter()
+                                            .map(|item| view! { <MediaCard item=item /> })
+                                            .collect_view()}
+                                    </div>
+                                    <div class="mh-search-requests-foot">
+                                        <span class="mh-search-requests-hint">"Not finding it?"</span>
+                                        <button
+                                            type="button"
+                                            class="af-v2-btn af-v2-btn--sm"
+                                            data-variant="ghost"
+                                            on:click=move |_| {
+                                                ctx.navigate(&format!(
+                                                    "/requests/search?q={}",
+                                                    encode_uri_component(&q_nav)
+                                                ));
+                                            }
+                                        >
+                                            <Icon name=IconName::Compass class="af-icon--sm" />
+                                            <span>{q_label}</span>
+                                        </button>
+                                    </div>
+                                </>
                             }
                             .into_any()
                         }

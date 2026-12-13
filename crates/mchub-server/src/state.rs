@@ -824,12 +824,12 @@ pub struct AppState {
     pub db: Db,
     pub crypto: Crypto,
     pub http: reqwest::Client,
-    pub proxy_http: reqwest::Client,
     pub s3_http: reqwest::Client,
     pub media_http: reqwest::Client,
     pub web_push: Option<Arc<crate::webpush::WebPushService>>,
     pub chat: ChatHub,
     pub player: Arc<crate::player::PlayerRegistry>,
+    pub requests: Arc<crate::requests::RequestsState>,
     pub media_concurrency: crate::player::MediaConcurrencyGuard,
     pub player_item_limiter: LoginRateLimiter,
     pub player_playback_limiter: LoginRateLimiter,
@@ -945,14 +945,6 @@ impl AppState {
             .build()
             .context("Failed to build HTTP client")?;
 
-        let proxy_http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(15))
-            .read_timeout(Duration::from_secs(30))
-            .redirect(reqwest::redirect::Policy::none())
-            .user_agent(concat!("McHub/", env!("MCHUB_EFFECTIVE_VERSION")))
-            .build()
-            .context("Failed to build proxy HTTP client")?;
-
         let s3_http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(15))
             .read_timeout(Duration::from_secs(120))
@@ -996,12 +988,12 @@ impl AppState {
             db,
             crypto,
             http,
-            proxy_http,
             s3_http,
             media_http,
             web_push,
             chat: ChatHub::new(),
             player: Arc::new(crate::player::PlayerRegistry::new()),
+            requests: Arc::new(crate::requests::RequestsState::new()),
             media_concurrency: crate::player::MediaConcurrencyGuard::default(),
             player_item_limiter: LoginRateLimiter::new(60, Duration::from_secs(60)),
             player_playback_limiter: LoginRateLimiter::new(30, Duration::from_secs(60)),
@@ -1290,6 +1282,7 @@ mod tests {
             source: "Sonarr".to_string(),
             monitored: true,
             available: false,
+            tmdb_id: None,
         }]);
         match cache.get_fresh_state(ttl) {
             CacheLookup::Hit(items) => {

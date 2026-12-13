@@ -1632,19 +1632,17 @@ async fn static_compression_caching_ready_health_auth_logout_me_and_issue_delete
             .expect("write manifest");
         std::fs::write(dist_dir.join("pwa-register.js"), "// register")
             .expect("write pwa-register");
-        std::fs::write(dist_dir.join("seerr-bridge.js"), "// bridge").expect("write seerr-bridge");
     })
     .await;
 
     let raw = raw_http_client();
 
-    // 1. P-09: no-cache on entry/SW/manifest/bridge files; immutable on trunk-hashed assets.
+    // 1. P-09: no-cache on entry/SW/manifest files; immutable on trunk-hashed assets.
     for path in [
         "/index.html",
         "/sw.js",
         "/manifest.webmanifest",
         "/pwa-register.js",
-        "/seerr-bridge.js",
     ] {
         let resp = raw.get(srv.url(path)).send().await.expect("fetch no-cache");
         assert_eq!(resp.status(), StatusCode::OK, "path {path}");

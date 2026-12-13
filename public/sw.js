@@ -247,15 +247,7 @@ self.addEventListener("fetch", (event) => {
   }
 
   const p = url.pathname;
-  if (
-    p.startsWith("/api/") ||
-    p === "/seerr-proxy" ||
-    p.startsWith("/seerr-proxy/") ||
-    p.startsWith("/_next/") ||
-    p.startsWith("/imageproxy/") ||
-    p.startsWith("/avatarproxy/") ||
-    p.startsWith("/images/")
-  ) {
+  if (p.startsWith("/api/")) {
     return;
   }
 

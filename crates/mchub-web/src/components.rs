@@ -239,14 +239,39 @@ pub fn MediaTagChip(
         .into_any(),
         None => {
             let ctx = crate::app();
-            let aria_label = format!("Find {title_text} in library");
+            let requests_target = if media.item_id.is_none() {
+                media.tmdb_id.map(|tmdb_id| {
+                    let kind_slug = match media.kind {
+                        MediaKind::Movie => "movie",
+                        _ => "tv",
+                    };
+                    format!("/requests/{kind_slug}/{tmdb_id}")
+                })
+            } else {
+                None
+            };
+            let (aria_label, btn_title) = if requests_target.is_some() {
+                (
+                    format!("View {title_text} in Requests"),
+                    format!("View {} in Requests", search_title),
+                )
+            } else {
+                (
+                    format!("Find {title_text} in library"),
+                    format!("Search library for {}", search_title),
+                )
+            };
             view! {
                 <button
                     type="button"
                     class="mh-media-tag mh-media-tag--link"
                     aria-label=aria_label
-                    title=format!("Search library for {}", search_title)
+                    title=btn_title
                     on:click=move |_| {
+                        if let Some(target) = requests_target.as_deref() {
+                            ctx.navigate(target);
+                            return;
+                        }
                         let q = search_title.clone();
                         ctx.workspace_state.update(|ws| {
                             ws.home_search_query = q.clone();

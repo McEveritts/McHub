@@ -4,6 +4,27 @@ All notable changes to **McHub** are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Native Requests (`/requests`, with permanent `/seerr` alias)**: Movies and TV discovery, search, rich title details, requesting (including **4K** and per-season TV pickers), personal request tracking, and admin approval queues now run natively inside McHub's Leptos UI against **Seerr v3+** instead of embedding Seerr inside an iframe reverse proxy.
+- **Typed Requests API (`/api/hub/requests/*`)**:
+  - New `/bootstrap`, `/discover`, `/search`, `/title/{movie|tv}/{tmdb_id}`, `/mine`, `/queue`, `/`, `/{id}/approve`, `/{id}/decline`, `/{id}` (`DELETE`), and `/image/{kind}/{size}/{file}` endpoints powered by a single allowlisted `SeerrClient` choke point.
+  - Per-user encrypted Seerr cookie jars remain the sole identity for user actions (zero shared-API-key privilege creep), with serialized per-session cookie rotation, Seerr `X-XSRF-TOKEN` double-submit support, `403` permission vs. expiry disambiguation via `/api/v1/auth/me`, and `428 seerr_session_expired` / `seerr_not_connected` responses (never `401`, preserving McHub login sessions).
+  - Hardened server-side TMDB image proxy (`image.tmdb.org` host-pinned, allowlisted sizes and filenames, redirects disabled, raster-only JPEG/PNG/WebP magic-byte verification, 4 MiB cap, optional `MCHUB_REQUESTS_IMAGE_UPSTREAM=seerr` fallback for air-gapped hosts).
+  - Bounded split caching (shared public TMDB metadata/feature/image caches + per-session bootstrap cache with generation guard and full invalidation on mutations, disconnect, logout, and revocation).
+  - Stateful **Demo Mode** requests store (`19` curated titles overlapping playable demo Jellyfin IDs, per-user quotas, 4K tiers, per-season pickers, admin approve/decline/delete, and geometric demo SVG art).
+- **Integrations & real-time updates**:
+  - **Watch now** handoff directly into `/watch/{id}` (per-user Jellyfin item access check), **Discuss in Chat** and **Report a problem** pre-fills with `tmdb_id` context, Home search empty-state handoff to `/requests/search?q=`, clickable Upcoming Drops linking to native title detail, and `/` keyboard focus shortcut.
+  - SQLite migration **v13** (`seerr_user_links`, `MIN_READER_SCHEMA_VERSION = 10` preserved) mapping McHub accounts to Seerr user IDs/emails for accurate webhook notification routing, `/requests/{movie|tv}/{tmdb_id}` deep links, cache invalidation, and scoped `WsServerEvent::RequestsUpdated` live updates.
+- **Docs**: [`docs/NATIVE_REQUESTS.md`](docs/NATIVE_REQUESTS.md) covers the architecture, Seerr v3+ contract, security model, typed API surface, UI structure, and verification invariants.
+
+### Changed
+- **Strict CSP & zero-iframe architecture**: Tightened the global Content-Security-Policy from `frame-src 'self'` to `frame-src 'none'` and enforced unconditional `X-Frame-Options: DENY` across all routes. Added permanent design-contract tests forbidding `<iframe>` and `inner_html` in `crates/mchub-web/src`.
+- **Upcoming Drops & session teardown**: `upcoming.rs` now reads Seerr through the typed `SeerrClient` and includes `tmdb_id` links; McHub logout, session revocation, suspension, and account deletion now clear Requests caches and best-effort log out the upstream Seerr session.
+- **External Seerr admin link**: `JELLYSEERR_PUBLIC_URL` powers an explicit external **"Open in Seerr"** link for out-of-scope Seerr administration (users, *arr servers, global quotas/settings).
+
+### Removed
+- **Legacy Seerr reverse proxy & iframe bridge**: Deleted `/seerr-proxy/*`, the 5 root passthrough routes (`/_next/*`, `/api/v1/*`, `/imageproxy/*`, `/avatarproxy/*`, `/images/*`), `public/seerr-bridge.js`, the HTML/CSS/JS rewriter, `is_seerr_route` CSP/frame exemptions, the `proxy_http` client, the embedded demo proxy HTML/JS/CSS, and the legacy `pages/seerr.rs` iframe shell.
+
 ## [0.1.8] - 2026-12-12
 
 Release `0.1.8` brings the native HTML5/HLS player (first previewed in `0.1.8-nightly.20261212`), the internal Stable/Nightly updater, FTS5 search, observability, Web Push, S3 backups, and reliability/security hardening. SQLite upgrades automatically from schema v9 (`0.1.7`) to v12 (migrations v10–v12, `MIN_READER_SCHEMA_VERSION = 10`) after writing a `pre-migration-v9-to-v12-*` backup.

@@ -279,6 +279,7 @@ fn format_batch(payload: BatchPayload) -> (Option<String>, String, MediaRef) {
                 kind: MediaKind::Movie,
                 subtitle: year.map(|y| y.to_string()),
                 year,
+                tmdb_id: None,
             };
             (Some(title), body, mr)
         }
@@ -306,6 +307,7 @@ fn format_batch(payload: BatchPayload) -> (Option<String>, String, MediaRef) {
                     kind: MediaKind::Series,
                     subtitle: Some(format!("{code}{title_suffix}")),
                     year,
+                    tmdb_id: None,
                 };
                 return (Some(format!("{series_title} · Season {season}")), body, mr);
             }
@@ -322,6 +324,7 @@ fn format_batch(payload: BatchPayload) -> (Option<String>, String, MediaRef) {
                 kind: MediaKind::Series,
                 subtitle: Some(format!("Season {season} · {count} episodes")),
                 year,
+                tmdb_id: None,
             };
             (Some(format!("{series_title} · Season {season}")), body, mr)
         }

@@ -1209,6 +1209,7 @@ fn validate_media_ref(media: MediaRef) -> ApiResult<MediaRef> {
         kind: media.kind,
         subtitle,
         year: media.year,
+        tmdb_id: media.tmdb_id.filter(|id| *id > 0),
     })
 }
 
