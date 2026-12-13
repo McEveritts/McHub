@@ -754,6 +754,177 @@ pub struct PlaybackServerStats {
     pub transcoding: Option<PlayerTranscodingInfo>,
 }
 
+// ---------------------------------------------------------------------------------------------
+// Portable cross-device player preferences (synced via `user_workspace_state`).
+// Device-local / hardware-scoped settings (volume, muted, quality bitrate cap, aspect mode)
+// intentionally stay out of this contract and live strictly in browser `localStorage`.
+// ---------------------------------------------------------------------------------------------
+
+pub const DEFAULT_PLAYER_SKIP_BACK_SECS: u32 = 10;
+pub const DEFAULT_PLAYER_SKIP_FORWARD_SECS: u32 = 30;
+pub const MIN_PLAYER_SKIP_SECS: u32 = 1;
+pub const MAX_PLAYER_SKIP_SECS: u32 = 300;
+/// Maximum serialized byte size allowed for `player_prefs_json` in storage.
+pub const MAX_SYNCED_PLAYER_PREFS_BYTES: usize = 2048;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SegmentAction {
+    /// Show a "Skip" button while the segment plays.
+    #[default]
+    Ask,
+    /// Seek past the segment automatically (once per segment).
+    Skip,
+    /// Do nothing.
+    Ignore,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SegmentActions {
+    pub intro: SegmentAction,
+    pub outro: SegmentAction,
+    pub recap: SegmentAction,
+    pub preview: SegmentAction,
+    pub commercial: SegmentAction,
+}
+
+impl Default for SegmentActions {
+    fn default() -> Self {
+        Self {
+            intro: SegmentAction::Ask,
+            outro: SegmentAction::Ask,
+            recap: SegmentAction::Ask,
+            preview: SegmentAction::Ask,
+            commercial: SegmentAction::Ask,
+        }
+    }
+}
+
+impl SegmentActions {
+    pub fn for_kind(&self, kind: MediaSegmentKind) -> SegmentAction {
+        match kind {
+            MediaSegmentKind::Intro => self.intro,
+            MediaSegmentKind::Outro => self.outro,
+            MediaSegmentKind::Recap => self.recap,
+            MediaSegmentKind::Preview => self.preview,
+            MediaSegmentKind::Commercial => self.commercial,
+            MediaSegmentKind::Unknown => SegmentAction::Ignore,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubtitleSize {
+    Small,
+    #[default]
+    Normal,
+    Large,
+    ExtraLarge,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubtitleColor {
+    #[default]
+    White,
+    Yellow,
+    Cyan,
+    Green,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubtitleBackground {
+    None,
+    #[default]
+    Translucent,
+    Opaque,
+}
+
+/// Text edge treatment. AetherFlow forbids `text-shadow`, so outlines use
+/// `-webkit-text-stroke` + `paint-order`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubtitleEdge {
+    #[default]
+    None,
+    Outline,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubtitlePosition {
+    #[default]
+    Bottom,
+    Raised,
+    Top,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubtitleFont {
+    #[default]
+    Sans,
+    Serif,
+    Mono,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SubtitleAppearance {
+    pub size: SubtitleSize,
+    pub color: SubtitleColor,
+    pub background: SubtitleBackground,
+    pub edge: SubtitleEdge,
+    pub position: SubtitlePosition,
+    pub font: SubtitleFont,
+}
+
+/// Portable, non-hardware player preferences synced across a user's devices via
+/// `UserWorkspaceState::player_prefs`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SyncedPlayerPrefs {
+    pub skip_back_secs: u32,
+    pub skip_forward_secs: u32,
+    pub segment_actions: SegmentActions,
+    pub subtitle_appearance: SubtitleAppearance,
+    /// `None` = follow the Jellyfin `EnableNextEpisodeAutoPlay` user setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autoplay_next: Option<bool>,
+}
+
+impl Default for SyncedPlayerPrefs {
+    fn default() -> Self {
+        Self {
+            skip_back_secs: DEFAULT_PLAYER_SKIP_BACK_SECS,
+            skip_forward_secs: DEFAULT_PLAYER_SKIP_FORWARD_SECS,
+            segment_actions: SegmentActions::default(),
+            subtitle_appearance: SubtitleAppearance::default(),
+            autoplay_next: None,
+        }
+    }
+}
+
+impl SyncedPlayerPrefs {
+    /// Clamp numeric skip bounds and replace invalid zero values with defaults.
+    pub fn sanitized(mut self) -> Self {
+        self.skip_back_secs = if self.skip_back_secs < MIN_PLAYER_SKIP_SECS {
+            DEFAULT_PLAYER_SKIP_BACK_SECS
+        } else {
+            self.skip_back_secs.min(MAX_PLAYER_SKIP_SECS)
+        };
+        self.skip_forward_secs = if self.skip_forward_secs < MIN_PLAYER_SKIP_SECS {
+            DEFAULT_PLAYER_SKIP_FORWARD_SECS
+        } else {
+            self.skip_forward_secs.min(MAX_PLAYER_SKIP_SECS)
+        };
+        self
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -826,5 +997,76 @@ mod tests {
         assert!(per_codec.effective_av1_hdr().hdr10);
         assert!(per_codec.effective_av1_hdr().hdr10_plus);
         assert!(!per_codec.effective_av1_hdr().hlg);
+    }
+
+    #[test]
+    fn synced_player_prefs_defaults_sanitizes_and_ignores_hardware_fields() {
+        let empty: SyncedPlayerPrefs = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty, SyncedPlayerPrefs::default());
+        assert_eq!(empty.skip_back_secs, DEFAULT_PLAYER_SKIP_BACK_SECS);
+        assert_eq!(empty.skip_forward_secs, DEFAULT_PLAYER_SKIP_FORWARD_SECS);
+        assert_eq!(empty.autoplay_next, None);
+
+        // Out-of-bounds values clamp cleanly; device-local fields are ignored on wire.
+        let raw: SyncedPlayerPrefs = serde_json::from_str(
+            r#"{
+                "volume": 0.25,
+                "muted": true,
+                "quality": {"max_bitrate": 8000000},
+                "aspect": "cover",
+                "skip_back_secs": 0,
+                "skip_forward_secs": 9999,
+                "segment_actions": {"intro": "skip", "commercial": "ignore"},
+                "subtitle_appearance": {"size": "large", "color": "yellow", "edge": "outline"},
+                "autoplay_next": false
+            }"#,
+        )
+        .unwrap();
+        let clamped = raw.sanitized();
+        assert_eq!(clamped.skip_back_secs, DEFAULT_PLAYER_SKIP_BACK_SECS);
+        assert_eq!(clamped.skip_forward_secs, MAX_PLAYER_SKIP_SECS);
+        assert_eq!(
+            clamped.segment_actions.for_kind(MediaSegmentKind::Intro),
+            SegmentAction::Skip
+        );
+        assert_eq!(
+            clamped
+                .segment_actions
+                .for_kind(MediaSegmentKind::Commercial),
+            SegmentAction::Ignore
+        );
+        assert_eq!(
+            clamped.segment_actions.for_kind(MediaSegmentKind::Recap),
+            SegmentAction::Ask
+        );
+        assert_eq!(
+            clamped.segment_actions.for_kind(MediaSegmentKind::Unknown),
+            SegmentAction::Ignore
+        );
+        assert_eq!(clamped.subtitle_appearance.size, SubtitleSize::Large);
+        assert_eq!(clamped.subtitle_appearance.color, SubtitleColor::Yellow);
+        assert_eq!(clamped.subtitle_appearance.edge, SubtitleEdge::Outline);
+        assert_eq!(
+            clamped.subtitle_appearance.background,
+            SubtitleBackground::Translucent
+        );
+        assert_eq!(clamped.autoplay_next, Some(false));
+
+        let serialized = serde_json::to_string(&clamped).unwrap();
+        assert!(!serialized.contains("volume"));
+        assert!(!serialized.contains("muted"));
+        assert!(!serialized.contains("quality"));
+        assert!(!serialized.contains("aspect"));
+        assert!(serialized.len() <= MAX_SYNCED_PLAYER_PREFS_BYTES);
+
+        // Invalid enum variants are rejected strictly by serde.
+        assert!(serde_json::from_str::<SyncedPlayerPrefs>(
+            r#"{"subtitle_appearance":{"size":"gigantic"}}"#
+        )
+        .is_err());
+        assert!(serde_json::from_str::<SyncedPlayerPrefs>(
+            r#"{"segment_actions":{"intro":"teleport"}}"#
+        )
+        .is_err());
     }
 }

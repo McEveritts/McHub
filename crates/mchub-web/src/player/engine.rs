@@ -25,7 +25,7 @@ use mchub_models::{
 use mchub_models::{
     secs_to_ticks, ticks_to_secs, ClientMediaCapabilities, MediaSegmentKind, PlayMethodKind,
     PlaybackStartReason, PlaybackStartRequest, PlayerAudioTrack, PlayerMediaSegment,
-    PlayerQueueEntry,
+    PlayerQueueEntry, SyncedPlayerPrefs,
 };
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::closure::Closure;
@@ -4246,6 +4246,7 @@ pub(super) fn cancel_up_next(ctrl: PlayerController) {
 
 #[cfg(target_arch = "wasm32")]
 pub(super) fn update_prefs(ctrl: PlayerController, next: PlayerLocalPrefs) {
+    let prev = ctrl.prefs.try_get_untracked().unwrap_or_default();
     let sanitized = prefs::sanitize_prefs(next);
     if is_preview_active(ctrl) {
         preview::update_prefs(ctrl, sanitized);
@@ -4258,6 +4259,12 @@ pub(super) fn update_prefs(ctrl: PlayerController, next: PlayerLocalPrefs) {
 
     let _ = ctrl.prefs.try_set(sanitized.clone());
     prefs::schedule_save_prefs(sanitized.clone());
+
+    if prefs::portable_prefs_changed(&prev, &sanitized) {
+        if let Some(ctx) = ctrl.app_ctx() {
+            prefs::schedule_sync_player_prefs(ctx, prefs::extract_synced_prefs(&sanitized));
+        }
+    }
 
     if (sanitized.volume - prev_volume).abs() > 0.001 {
         set_volume(ctrl, sanitized.volume);
@@ -4272,6 +4279,20 @@ pub(super) fn update_prefs(ctrl: PlayerController, next: PlayerLocalPrefs) {
         set_quality(ctrl, sanitized.quality);
     }
     refresh_overlays_now(ctrl.instance_id(), ctrl);
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(super) fn apply_synced_prefs(ctrl: PlayerController, synced: SyncedPlayerPrefs) {
+    let current = ctrl.prefs.try_get_untracked().unwrap_or_default();
+    let merged = prefs::merge_synced_prefs(&current, &synced);
+    if merged == current {
+        return;
+    }
+    let _ = ctrl.prefs.try_set(merged.clone());
+    prefs::apply_synced_prefs_to_storage(&synced);
+    if !is_preview_active(ctrl) {
+        refresh_overlays_now(ctrl.instance_id(), ctrl);
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -5810,6 +5831,12 @@ pub(super) fn play_previous(_ctrl: super::controller::PlayerController) {}
 pub(super) fn cancel_up_next(_ctrl: super::controller::PlayerController) {}
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn update_prefs(_ctrl: super::controller::PlayerController, _next: PlayerLocalPrefs) {}
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn apply_synced_prefs(
+    _ctrl: super::controller::PlayerController,
+    _synced: SyncedPlayerPrefs,
+) {
+}
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn set_stats_open(ctrl: super::controller::PlayerController, open: bool) {
     use leptos::prelude::Set;

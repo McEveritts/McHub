@@ -808,6 +808,8 @@ pub struct UserWorkspaceState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issues_detail_id: Option<String>,
     pub follow_live_devices: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub player_prefs: Option<SyncedPlayerPrefs>,
     pub updated_at: String,
 }
 
@@ -833,6 +835,7 @@ impl Default for UserWorkspaceState {
             issues_search_query: String::new(),
             issues_detail_id: None,
             follow_live_devices: false,
+            player_prefs: None,
             updated_at: String::new(),
         }
     }
@@ -884,6 +887,8 @@ pub struct UpdateWorkspaceStateRequest {
     pub issues_detail_id: Option<Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub follow_live_devices: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub player_prefs: Option<SyncedPlayerPrefs>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -3894,6 +3899,12 @@ mod tests {
                 issues_search_query: "subtitles".to_string(),
                 issues_detail_id: Some("iss-7".to_string()),
                 follow_live_devices: true,
+                player_prefs: Some(SyncedPlayerPrefs {
+                    skip_back_secs: 15,
+                    skip_forward_secs: 45,
+                    autoplay_next: Some(false),
+                    ..SyncedPlayerPrefs::default()
+                }),
                 updated_at: "2026-01-02T03:04:05Z".to_string(),
             },
             drafts: vec![SyncedDraft {
@@ -3977,6 +3988,7 @@ mod tests {
         let state_json = test_json::to_string(&default_state).expect("serialize default state");
         assert!(!state_json.contains("discuss_thread_id"));
         assert!(!state_json.contains("issues_detail_id"));
+        assert!(!state_json.contains("player_prefs"));
         let decoded_state: UserWorkspaceState =
             test_json::from_str(&state_json).expect("deserialize default state");
         assert_eq!(decoded_state, default_state);
@@ -4263,5 +4275,60 @@ mod tests {
         .expect("deserialize populated double options");
         assert_eq!(set.discuss_thread_id, Some(Some("t-99".to_string())));
         assert_eq!(set.issues_detail_id, Some(Some("t-99".to_string())));
+    }
+
+    #[test]
+    fn workspace_state_player_prefs_backward_compatible_deserialization() {
+        // Legacy workspace state payload without `player_prefs` deserializes with `None`.
+        let legacy_state: UserWorkspaceState = test_json::from_str(
+            r#"{
+                "revision": 3,
+                "last_path": "/watch/movie-1",
+                "last_activity_summary": "Watching · Dune",
+                "last_device_id": "dev-1",
+                "last_device_label": "Desktop",
+                "theme": "dark",
+                "text_size": "normal",
+                "home_search_query": "",
+                "home_search_kind": "",
+                "discuss_channel": "tv",
+                "issues_status_filter": "",
+                "issues_media_filter": "",
+                "issues_platform_filter": "",
+                "issues_sort": "newest",
+                "issues_mine_only": false,
+                "issues_search_query": "",
+                "follow_live_devices": true,
+                "updated_at": "2026-12-12T00:00:00Z"
+            }"#,
+        )
+        .expect("deserialize legacy UserWorkspaceState");
+        assert_eq!(legacy_state.player_prefs, None);
+        assert_eq!(legacy_state.last_activity_summary, "Watching · Dune");
+
+        // Partial `player_prefs` in patch fills missing fields with defaults.
+        let partial_req: UpdateWorkspaceStateRequest = test_json::from_str(
+            r#"{
+                "device_id": "dev-1",
+                "device_label": "Desktop",
+                "player_prefs": {
+                    "skip_back_secs": 15,
+                    "subtitle_appearance": {"color": "cyan"}
+                }
+            }"#,
+        )
+        .expect("deserialize partial player_prefs patch");
+        let prefs = partial_req.player_prefs.expect("player_prefs present");
+        assert_eq!(prefs.skip_back_secs, 15);
+        assert_eq!(prefs.skip_forward_secs, DEFAULT_PLAYER_SKIP_FORWARD_SECS);
+        assert_eq!(prefs.subtitle_appearance.color, SubtitleColor::Cyan);
+        assert_eq!(prefs.subtitle_appearance.size, SubtitleSize::Normal);
+        assert_eq!(prefs.autoplay_next, None);
+
+        // Absent `player_prefs` in patch deserializes as `None`.
+        let absent_req: UpdateWorkspaceStateRequest =
+            test_json::from_str(r#"{"device_id":"dev-1","device_label":"Desktop"}"#)
+                .expect("deserialize absent player_prefs patch");
+        assert_eq!(absent_req.player_prefs, None);
     }
 }

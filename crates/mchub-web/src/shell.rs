@@ -9,7 +9,7 @@ use gloo_timers::future::TimeoutFuture;
 use leptos::prelude::*;
 use mchub_models::{
     ChannelsResponse, ConnectedDevice, DeviceFormFactor, NotificationKind, SessionResponse,
-    WsClientEvent, WsServerEvent,
+    UserWorkspaceState, WsClientEvent, WsServerEvent,
 };
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
@@ -62,15 +62,128 @@ fn is_text_input_focused() -> bool {
         .is_some_and(|v| v != "false")
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RemoteNavDecision {
+    Ignore,
+    AutoNavigate(String),
+    OfferContinuity {
+        path: String,
+        summary: String,
+        device_label: String,
+    },
+}
+
+pub(crate) fn is_watch_path(path: &str) -> bool {
+    let pathname = path.split(['?', '#']).next().unwrap_or("/");
+    let trimmed = pathname.trim_end_matches('/');
+    trimmed == "/watch" || trimmed.starts_with("/watch/")
+}
+
+fn is_login_path(path: &str) -> bool {
+    let pathname = path.split(['?', '#']).next().unwrap_or("/");
+    let trimmed = pathname.trim_end_matches('/');
+    trimmed == "/login" || trimmed.starts_with("/login/")
+}
+
+fn is_safe_internal_sync_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.starts_with('/')
+        && !path.starts_with("//")
+        && !path.starts_with("/\\")
+        && !path.chars().any(char::is_control)
+}
+
+/// Decide how this device should react to a remote `WorkspaceStateSynced` update.
+///
+/// Hardening invariants:
+/// - Active `/watch/*` playback on this device is ALWAYS exempt from remote auto-navigation
+///   so browsing on another device never kicks a viewer out of playback.
+/// - Starting `/watch/*` on another device NEVER hijacks mirrored devices into auto-navigating
+///   to `/watch/{id}` and spawning duplicate streams; it offers a non-disruptive Continue banner.
+/// - Non-navigation preference updates (`route_activity_changed == false`, e.g. synced player
+///   prefs or theme changes) never trigger navigation or re-open a dismissed continuity offer.
+pub(crate) fn decide_remote_navigation(
+    current_path: &str,
+    remote_path: &str,
+    remote_summary: &str,
+    origin_device_label: &str,
+    follow_live_devices: bool,
+    editing_form_or_modal: bool,
+    route_activity_changed: bool,
+) -> RemoteNavDecision {
+    if !route_activity_changed
+        || !is_safe_internal_sync_path(remote_path)
+        || remote_path == current_path
+        || is_login_path(remote_path)
+    {
+        return RemoteNavDecision::Ignore;
+    }
+
+    if let (Some(cur_id), Some(rem_id)) = (
+        pages::watch::watch_item_id(current_path),
+        pages::watch::watch_item_id(remote_path),
+    ) {
+        if cur_id == rem_id {
+            return RemoteNavDecision::Ignore;
+        }
+    }
+
+    let involves_watch = is_watch_path(current_path) || is_watch_path(remote_path);
+    if follow_live_devices && !editing_form_or_modal && !involves_watch {
+        return RemoteNavDecision::AutoNavigate(remote_path.to_string());
+    }
+
+    let summary = if remote_summary.trim().is_empty() {
+        Route::from_path(remote_path).title().to_string()
+    } else {
+        remote_summary.trim().to_string()
+    };
+    let device_label = if origin_device_label.trim().is_empty() {
+        "another device".to_string()
+    } else {
+        origin_device_label.trim().to_string()
+    };
+    RemoteNavDecision::OfferContinuity {
+        path: remote_path.to_string(),
+        summary,
+        device_label,
+    }
+}
+
+/// Resolve the active summary sent on WebSocket `DeviceHello` so reconnects during `/watch/{id}`
+/// preserve the rich `Watching · <Title>` summary instead of regressing to generic `"Watching"`.
+pub(crate) fn current_device_activity_summary(
+    active_path: &str,
+    route: Route,
+    ws: &UserWorkspaceState,
+) -> String {
+    if route == Route::Watch {
+        let active_id = pages::watch::watch_item_id(active_path);
+        let synced_id = pages::watch::watch_item_id(&ws.last_path);
+        let summary = ws.last_activity_summary.trim();
+        if active_id.is_some()
+            && active_id == synced_id
+            && !summary.is_empty()
+            && summary != Route::Watch.title()
+        {
+            return summary.to_string();
+        }
+    }
+    route.title().to_string()
+}
+
 fn is_editing_form_or_modal(ctx: AppContext) -> bool {
+    if ctx.route.get_untracked() == Route::Watch {
+        return true;
+    }
+    let path = ctx.path.get_untracked();
+    if is_watch_path(&path) || path.contains("new=1") {
+        return true;
+    }
     if is_text_input_focused() {
         return true;
     }
     if ctx.quick_connect_open.get_untracked() || ctx.announcement_modal_open.get_untracked() {
-        return true;
-    }
-    let path = ctx.path.get_untracked();
-    if path.contains("new=1") {
         return true;
     }
     web_sys::window()
@@ -498,12 +611,17 @@ fn connect_ws(state: Rc<RefCell<WsManagerState>>, ctx: AppContext, gen: u64, att
         };
         ctx.ws_connected.set(true);
 
+        let raw_path = ctx.path.get_untracked();
+        let route = ctx.route.get_untracked();
+        let active_path = crate::canonical_sync_path(&raw_path, route);
+        let active_summary =
+            current_device_activity_summary(&raw_path, route, &ctx.workspace_state.get_untracked());
         let hello = WsClientEvent::DeviceHello {
             device_id: ctx.local_device_id(),
             device_label: ctx.device_label.get_untracked(),
             form_factor: ctx.device_form_factor.get_untracked(),
-            active_path: ctx.path.get_untracked(),
-            active_summary: ctx.route.get_untracked().title().to_string(),
+            active_path,
+            active_summary,
         };
         if open_ws.ready_state() == WebSocket::OPEN {
             if let Ok(payload) = serde_json::to_string(&hello) {
@@ -569,6 +687,7 @@ fn connect_ws(state: Rc<RefCell<WsManagerState>>, ctx: AppContext, gen: u64, att
                 origin_device_id,
                 origin_device_label,
             } => {
+                let prev_state = ctx.workspace_state.get_untracked();
                 ctx.ack_workspace_synced(state, origin_device_id);
                 ctx.workspace_state.set(state.clone());
                 ctx.follow_live_devices.set(state.follow_live_devices);
@@ -579,34 +698,39 @@ fn connect_ws(state: Rc<RefCell<WsManagerState>>, ctx: AppContext, gen: u64, att
                             .set(Some(origin_device_label.clone()));
                     }
                     ctx.apply_synced_preferences(&state.theme, &state.text_size);
-
-                    let current_path = ctx.path.get_untracked();
-                    let remote_path = state.last_path.as_str();
-                    if !remote_path.is_empty()
-                        && remote_path != current_path
-                        && remote_path != "/login"
-                        && !remote_path.starts_with("/login?")
-                    {
-                        if ctx.follow_live_devices.get_untracked() && !is_editing_form_or_modal(ctx)
+                    if let Some(prefs) = state.player_prefs {
+                        if !ctx.has_pending_player_prefs()
+                            && !crate::player::has_pending_player_prefs_sync()
                         {
+                            crate::player::apply_synced_player_prefs_to_local_storage(&prefs);
+                        }
+                    }
+
+                    let route_activity_changed = prev_state.revision == 0
+                        || prev_state.last_path != state.last_path
+                        || prev_state.last_activity_summary != state.last_activity_summary;
+                    let current_path = ctx.path.get_untracked();
+                    match decide_remote_navigation(
+                        &current_path,
+                        state.last_path.as_str(),
+                        state.last_activity_summary.as_str(),
+                        origin_device_label.as_str(),
+                        ctx.follow_live_devices.get_untracked(),
+                        is_editing_form_or_modal(ctx),
+                        route_activity_changed,
+                    ) {
+                        RemoteNavDecision::Ignore => {}
+                        RemoteNavDecision::AutoNavigate(target) => {
                             ctx.continuity_resume.set(None);
-                            ctx.navigate_without_sync(remote_path);
-                        } else {
-                            let summary = if state.last_activity_summary.trim().is_empty() {
-                                Route::from_path(remote_path).title().to_string()
-                            } else {
-                                state.last_activity_summary.clone()
-                            };
-                            let label = if origin_device_label.trim().is_empty() {
-                                "another device".to_string()
-                            } else {
-                                origin_device_label.clone()
-                            };
-                            ctx.continuity_resume.set(Some((
-                                remote_path.to_string(),
-                                summary,
-                                label,
-                            )));
+                            ctx.navigate_without_sync(&target);
+                        }
+                        RemoteNavDecision::OfferContinuity {
+                            path,
+                            summary,
+                            device_label,
+                        } => {
+                            ctx.continuity_resume
+                                .set(Some((path, summary, device_label)));
                         }
                     }
                 }
@@ -1110,6 +1234,7 @@ fn AuthenticatedShell() -> impl IntoView {
         Memo::new(move |_| ctx.session.with(|s| s.as_ref().map(|x| x.user.id.clone())));
     Effect::new(move |_| {
         let user_id = active_user_id.get();
+        crate::player::clear_pending_player_prefs_sync();
         ws_state.with_value(|st| {
             if user_id.is_some() {
                 close_active_socket(st, true);
@@ -1122,6 +1247,17 @@ fn AuthenticatedShell() -> impl IntoView {
         });
         if user_id.is_some() {
             ctx.hydrate_hub_chrome();
+        }
+    });
+
+    // Keep localStorage player-prefs cache hydrated from server snapshots/updates without
+    // overriding pending local edits or device-local hardware settings.
+    Effect::new(move |_| {
+        let synced = ctx.workspace_state.with(|ws| ws.player_prefs);
+        if let Some(prefs) = synced {
+            if !ctx.has_pending_player_prefs() && !crate::player::has_pending_player_prefs_sync() {
+                crate::player::apply_synced_player_prefs_to_local_storage(&prefs);
+            }
         }
     });
 
@@ -2606,7 +2742,12 @@ pub fn AppShell() -> impl IntoView {
 
 #[cfg(test)]
 mod tests {
-    use super::{pong_deadline_exceeded, WS_PING_INTERVAL_MS, WS_PONG_TIMEOUT_MS};
+    use super::{
+        current_device_activity_summary, decide_remote_navigation, is_watch_path,
+        pong_deadline_exceeded, RemoteNavDecision, WS_PING_INTERVAL_MS, WS_PONG_TIMEOUT_MS,
+    };
+    use crate::Route;
+    use mchub_models::UserWorkspaceState;
 
     #[test]
     fn pong_deadline_triggers_at_two_ping_intervals() {
@@ -2621,5 +2762,168 @@ mod tests {
             t0,
             t0 + WS_PONG_TIMEOUT_MS + 5_000.0
         ));
+    }
+
+    #[test]
+    fn is_watch_path_recognizes_watch_routes_and_queries() {
+        assert!(is_watch_path("/watch"));
+        assert!(is_watch_path("/watch/"));
+        assert!(is_watch_path("/watch/movie-1"));
+        assert!(is_watch_path("/watch/movie-1?t=120"));
+        assert!(is_watch_path("/watch/movie-1?start=resume#top"));
+        assert!(!is_watch_path("/"));
+        assert!(!is_watch_path("/watcher"));
+        assert!(!is_watch_path("/discuss?channel=tv"));
+    }
+
+    #[test]
+    fn remote_navigation_exempts_active_watch_and_remote_watch_both_ways() {
+        // 1. Active `/watch/{id}` viewer is NEVER kicked out when another device browses,
+        //    even when Live Device Mirror (`follow_live_devices`) is enabled.
+        assert_eq!(
+            decide_remote_navigation(
+                "/watch/movie-42",
+                "/discuss?channel=movies",
+                "Chat · Movies",
+                "Phone",
+                true,
+                false,
+                true,
+            ),
+            RemoteNavDecision::OfferContinuity {
+                path: "/discuss?channel=movies".to_string(),
+                summary: "Chat · Movies".to_string(),
+                device_label: "Phone".to_string(),
+            }
+        );
+
+        // 2. Starting `/watch/{id}` on one device NEVER hijacks another mirrored device into
+        //    auto-navigating to `/watch/{id}` and spawning duplicate streams; preserves Continue offer.
+        assert_eq!(
+            decide_remote_navigation(
+                "/",
+                "/watch/movie-42",
+                "Watching · Dune: Part Two",
+                "Living Room TV",
+                true,
+                false,
+                true,
+            ),
+            RemoteNavDecision::OfferContinuity {
+                path: "/watch/movie-42".to_string(),
+                summary: "Watching · Dune: Part Two".to_string(),
+                device_label: "Living Room TV".to_string(),
+            }
+        );
+
+        // 3. Same watch item with different `?t=` / `?start=resume` query is ignored cleanly.
+        assert_eq!(
+            decide_remote_navigation(
+                "/watch/movie-42?start=resume",
+                "/watch/movie-42",
+                "Watching · Dune: Part Two",
+                "Living Room TV",
+                true,
+                false,
+                true,
+            ),
+            RemoteNavDecision::Ignore
+        );
+
+        // 4. Switching to a different watch item on another device still offers Continue without hijacking.
+        assert_eq!(
+            decide_remote_navigation(
+                "/watch/ep-1",
+                "/watch/ep-2",
+                "Watching · Severance · S02E02",
+                "Tablet",
+                true,
+                false,
+                true,
+            ),
+            RemoteNavDecision::OfferContinuity {
+                path: "/watch/ep-2".to_string(),
+                summary: "Watching · Severance · S02E02".to_string(),
+                device_label: "Tablet".to_string(),
+            }
+        );
+
+        // 5. Normal non-watch browsing still mirrors automatically when enabled and not editing.
+        assert_eq!(
+            decide_remote_navigation(
+                "/",
+                "/issues?status=open",
+                "Help & Fixes",
+                "Laptop",
+                true,
+                false,
+                true,
+            ),
+            RemoteNavDecision::AutoNavigate("/issues?status=open".to_string())
+        );
+
+        // 6. Editing form/modal blocks auto-navigation and offers Continue instead.
+        assert_eq!(
+            decide_remote_navigation(
+                "/issues?new=1",
+                "/discuss?channel=tv",
+                "Chat · TV",
+                "Laptop",
+                true,
+                true,
+                true,
+            ),
+            RemoteNavDecision::OfferContinuity {
+                path: "/discuss?channel=tv".to_string(),
+                summary: "Chat · TV".to_string(),
+                device_label: "Laptop".to_string(),
+            }
+        );
+
+        // 7. Prefs-only updates (`route_activity_changed == false`) never navigate or re-pop banner.
+        assert_eq!(
+            decide_remote_navigation("/", "/issues", "Help & Fixes", "Laptop", true, false, false,),
+            RemoteNavDecision::Ignore
+        );
+
+        // 8. Login and unsafe open-redirect paths are always ignored.
+        for bad in [
+            "",
+            "/login",
+            "/login?returnTo=/",
+            "//evil.example/watch/1",
+            "/\\evil.example",
+            "https://evil.example",
+            "/issues\r\nInject",
+        ] {
+            assert_eq!(
+                decide_remote_navigation("/", bad, "Evil", "Other", true, false, true),
+                RemoteNavDecision::Ignore,
+                "path {bad:?} must be ignored"
+            );
+        }
+    }
+
+    #[test]
+    fn device_hello_preserves_rich_watch_summary_for_same_item() {
+        let ws = UserWorkspaceState {
+            last_path: "/watch/movie-42".to_string(),
+            last_activity_summary: "Watching · Dune: Part Two".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            current_device_activity_summary("/watch/movie-42?t=120", Route::Watch, &ws),
+            "Watching · Dune: Part Two"
+        );
+        // Different item falls back to generic "Watching" until new title loads.
+        assert_eq!(
+            current_device_activity_summary("/watch/other-item", Route::Watch, &ws),
+            "Watching"
+        );
+        // Non-watch routes use their own route title.
+        assert_eq!(
+            current_device_activity_summary("/discuss", Route::Discuss, &ws),
+            "Chat"
+        );
     }
 }
