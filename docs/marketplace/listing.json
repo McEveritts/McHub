@@ -4,20 +4,20 @@
   "name": "McHub",
   "slug": "mchub",
   "tagline": "Self-hosted Jellyfin community hub with pre-authenticated Requests, live chat, and guided playback issue tracking.",
-  "description": "McHub is a lightweight Rust and WebAssembly companion hub built around Jellyfin accounts. Members sign in once with their Jellyfin credentials to browse Continue Watching and Recently Added shelves, request movies and shows through a same-origin Jellyseerr/Seerr proxy, chat in real time with multi-device draft and workspace continuity, report playback problems with live diagnostics and EXIF-stripped screenshots, and pair TVs with Jellyfin Quick Connect.",
+  "description": "McHub is a lightweight Rust and WebAssembly companion hub built around Jellyfin accounts. Members sign in once with their Jellyfin credentials to browse Continue Watching and Recently Added shelves, discover and request movies and shows (including 4K) through native Seerr v3+ Requests, chat in real time with multi-device draft and workspace continuity, report playback problems with live diagnostics and EXIF-stripped screenshots, and pair TVs with Jellyfin Quick Connect.",
   "categories": [
     "media",
     "community",
     "jellyfin",
     "self-hosted"
   ],
-  "version": "0.1.8",
+  "version": "0.2.0",
   "license": "MIT",
   "repository": "https://github.com/McEveritts/McHub",
   "documentation_url": "https://github.com/McEveritts/McHub#readme",
   "icon": "assets/icon.svg",
   "container": {
-    "image": "ghcr.io/mceveritts/mchub:0.1.8",
+    "image": "ghcr.io/mceveritts/mchub:0.2.0",
     "architectures": [
       "linux/amd64",
       "linux/arm64"
@@ -90,7 +90,7 @@
       "required": false,
       "secret": false,
       "default": "",
-      "description": "Server-reachable Jellyseerr / Seerr base URL for the embedded same-origin Requests tab."
+      "description": "Server-reachable Seerr v3+ (Jellyseerr) base URL for native Requests: discovery, requesting, and approvals."
     },
     {
       "name": "JELLYSEERR_PUBLIC_URL",
