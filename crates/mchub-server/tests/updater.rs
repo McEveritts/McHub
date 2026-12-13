@@ -5,15 +5,20 @@ use std::sync::Arc;
 
 use axum::{
     extract::State,
-    http::{header, StatusCode},
+    http::{header, HeaderMap, StatusCode},
     routing::{get, post},
     Json, Router,
 };
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine as _;
+use blake2::{Blake2b512, Digest as _};
 use chrono::{Duration as ChronoDuration, SecondsFormat, Utc};
 use mchub_models::{
     ApplyUpdateRequest, LoginRequest, PublicConfig, RollbackUpdateRequest, SetUpdateChannelRequest,
-    UpdateChannel, UpdateMode, UpdateOperationAccepted, UpdateOperationAction,
-    UpdateOperationState, UpdateOperationSummary, UpdateSchemaChange, UpdateStatusResponse,
+    UpdateChannel, UpdateContainerHookKind, UpdateMode, UpdateOperationAccepted,
+    UpdateOperationAction, UpdateOperationState, UpdateOperationSummary, UpdateReadinessResponse,
+    UpdateReadinessStatus, UpdateSchemaChange, UpdateSignaturePolicy, UpdateSignatureStatus,
+    UpdateStatusResponse,
 };
 use mchub_server::{
     backup::{list_backups, rotate_pre_migration_backups, run_backup},
@@ -23,14 +28,69 @@ use mchub_server::{
     db::{Db, LATEST_SCHEMA_VERSION, MIN_READER_SCHEMA_VERSION},
     state::AppState,
     updater::{
+        container_hook::{
+            compute_generic_hook_signature, dispatch_container_hook, validate_hook_ip,
+            ContainerHookConfig, ContainerHookDispatchRequest, GenericHookPayload,
+            MAX_HOOK_RESPONSE_BYTES,
+        },
         manager::{atomic_swap_symlink, atomic_write_file, AgentMetadata, RecoveryJournal},
-        reconcile_receipts_on_startup,
-        version::current_build_info,
+        parse_utc_maintenance_window, read_pending_container_hook_op,
+        reconcile_container_hook_with_version, reconcile_receipts_on_startup,
+        signing::{verify_sha256sums_signature, PRODUCTION_PUBLIC_KEYS, PRODUCTION_SLOT1_KEY_ID},
+        version::{current_build_info, parse_release_tag, DEFAULT_UPDATE_REPO},
     },
 };
+use ring::signature::{Ed25519KeyPair, KeyPair};
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
+use tokio::sync::Mutex as AsyncMutex;
+
+struct TestMinisignKey {
+    kp: Ed25519KeyPair,
+    key_id: [u8; 8],
+    pub_base64: String,
+    key_id_hex: String,
+}
+
+impl TestMinisignKey {
+    fn new(seed: [u8; 32], key_id: [u8; 8]) -> Self {
+        let kp = Ed25519KeyPair::from_seed_unchecked(&seed).expect("test ed25519 keypair");
+        let mut pub_bin = Vec::with_capacity(42);
+        pub_bin.extend_from_slice(b"Ed");
+        pub_bin.extend_from_slice(&key_id);
+        pub_bin.extend_from_slice(kp.public_key().as_ref());
+        let pub_base64 = BASE64_STANDARD.encode(&pub_bin);
+        let key_id_hex = format!("{:016X}", u64::from_le_bytes(key_id));
+        Self {
+            kp,
+            key_id,
+            pub_base64,
+            key_id_hex,
+        }
+    }
+
+    fn sign(&self, data: &[u8], trusted_comment: &str) -> String {
+        let prehash = Blake2b512::digest(data);
+        let sig = self.kp.sign(prehash.as_slice());
+        let mut line1_bin = Vec::with_capacity(74);
+        line1_bin.extend_from_slice(b"ED");
+        line1_bin.extend_from_slice(&self.key_id);
+        line1_bin.extend_from_slice(sig.as_ref());
+
+        let mut global_msg = Vec::with_capacity(64 + trusted_comment.len());
+        global_msg.extend_from_slice(sig.as_ref());
+        global_msg.extend_from_slice(trusted_comment.as_bytes());
+        let global_sig = self.kp.sign(&global_msg);
+
+        format!(
+            "untrusted comment: test minisign signature\n{}\ntrusted comment: {}\n{}\n",
+            BASE64_STANDARD.encode(&line1_bin),
+            trusted_comment,
+            BASE64_STANDARD.encode(global_sig.as_ref())
+        )
+    }
+}
 
 struct TestServer {
     origin: String,
@@ -50,9 +110,12 @@ impl TestServer {
 struct MockUpstream {
     origin: String,
     gh_hits: Arc<AtomicUsize>,
+    pub_key: String,
+    key_id_hex: String,
 }
 
 async fn spawn_mock_upstream() -> MockUpstream {
+    let signing_key = TestMinisignKey::new([0x42; 32], [0xAA, 0xBB, 0xCC, 0xDD, 1, 2, 3, 4]);
     let arch = std::env::consts::ARCH.to_string();
     let stable_tag = "v9.0.0".to_string();
     let nightly_tag = "v9.1.0-nightly.12.1".to_string();
@@ -86,6 +149,10 @@ async fn spawn_mock_upstream() -> MockUpstream {
     let stable_manifest_sha = hex::encode(Sha256::digest(stable_manifest.as_bytes()));
     let stable_sums =
         format!("{fake_sha}  {stable_asset}\n{stable_manifest_sha}  release-manifest.json\n");
+    let stable_sig = signing_key.sign(
+        stable_sums.as_bytes(),
+        "mchub release tag=v9.0.0 channel=stable",
+    );
 
     let nightly_manifest = serde_json::json!({
         "manifest": 1,
@@ -111,6 +178,10 @@ async fn spawn_mock_upstream() -> MockUpstream {
     let nightly_manifest_sha = hex::encode(Sha256::digest(nightly_manifest.as_bytes()));
     let nightly_sums =
         format!("{fake_sha}  {nightly_asset}\n{nightly_manifest_sha}  release-manifest.json\n");
+    let nightly_sig = signing_key.sign(
+        nightly_sums.as_bytes(),
+        "mchub release tag=v9.1.0-nightly.12.1 channel=nightly",
+    );
 
     let gh_hits = Arc::new(AtomicUsize::new(0));
     let stable_rel = serde_json::json!({
@@ -125,6 +196,7 @@ async fn spawn_mock_upstream() -> MockUpstream {
         "assets": [
             { "name": stable_asset, "size": 1024 },
             { "name": "sha256sums.txt", "size": 128 },
+            { "name": "sha256sums.txt.minisig", "size": stable_sig.len() },
             { "name": "release-manifest.json", "size": stable_manifest.len() }
         ]
     });
@@ -169,6 +241,7 @@ async fn spawn_mock_upstream() -> MockUpstream {
             "assets": [
                 { "name": nightly_asset, "size": 2048 },
                 { "name": "sha256sums.txt", "size": 128 },
+                { "name": "sha256sums.txt.minisig", "size": nightly_sig.len() },
                 { "name": "release-manifest.json", "size": nightly_manifest.len() }
             ]
         }
@@ -207,12 +280,25 @@ async fn spawn_mock_upstream() -> MockUpstream {
         )
         .route(
             "/Users/Me",
-            get(|| async {
-                Json(serde_json::json!({
-                    "Id": "admin-1",
-                    "Name": "admin",
-                    "Policy": { "IsAdministrator": true, "IsDisabled": false }
-                }))
+            get(|headers: HeaderMap| async move {
+                let auth = headers
+                    .get("x-emby-authorization")
+                    .or_else(|| headers.get(header::AUTHORIZATION))
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default();
+                if auth.contains("jf-member-tok") {
+                    Json(serde_json::json!({
+                        "Id": "member-1",
+                        "Name": "alex",
+                        "Policy": { "IsAdministrator": false, "IsDisabled": false }
+                    }))
+                } else {
+                    Json(serde_json::json!({
+                        "Id": "admin-1",
+                        "Name": "admin",
+                        "Policy": { "IsAdministrator": true, "IsDisabled": false }
+                    }))
+                }
             }),
         )
         .route(
@@ -243,6 +329,13 @@ async fn spawn_mock_upstream() -> MockUpstream {
             }),
         )
         .route(
+            "/McEveritts/McHub/releases/download/v9.0.0/sha256sums.txt.minisig",
+            get(move || {
+                let s = stable_sig.clone();
+                async move { s }
+            }),
+        )
+        .route(
             "/McEveritts/McHub/releases/download/v9.0.0/release-manifest.json",
             get(move || {
                 let s = stable_manifest.clone();
@@ -253,6 +346,13 @@ async fn spawn_mock_upstream() -> MockUpstream {
             "/McEveritts/McHub/releases/download/v9.1.0-nightly.12.1/sha256sums.txt",
             get(move || {
                 let s = nightly_sums.clone();
+                async move { s }
+            }),
+        )
+        .route(
+            "/McEveritts/McHub/releases/download/v9.1.0-nightly.12.1/sha256sums.txt.minisig",
+            get(move || {
+                let s = nightly_sig.clone();
                 async move { s }
             }),
         )
@@ -274,6 +374,8 @@ async fn spawn_mock_upstream() -> MockUpstream {
     MockUpstream {
         origin: format!("http://{addr}"),
         gh_hits,
+        pub_key: signing_key.pub_base64,
+        key_id_hex: signing_key.key_id_hex,
     }
 }
 
@@ -418,6 +520,7 @@ async fn container_mode_checks_channels_and_sanitizes_urls() {
         cfg.update_api_base = mock.origin.clone();
         cfg.update_download_base = mock.origin.clone();
         cfg.update_allow_insecure_loopback = true;
+        cfg.update_trusted_keys = vec![mock.pub_key.clone()];
     })
     .await;
     let cookie = seed_admin_cookie(&srv.state);
@@ -561,6 +664,7 @@ async fn systemd_mode_queues_exclusive_request_and_reconciles_receipts() {
         cfg.update_api_base = mock.origin.clone();
         cfg.update_download_base = mock.origin.clone();
         cfg.update_allow_insecure_loopback = true;
+        cfg.update_trusted_keys = vec![mock.pub_key.clone()];
     })
     .await;
     let cookie = seed_admin_cookie(&srv.state);
@@ -678,6 +782,8 @@ async fn systemd_mode_queues_exclusive_request_and_reconciles_receipts() {
         snapshot_path: None,
         snapshot_schema_version: Some(LATEST_SCHEMA_VERSION),
         has_log: true,
+        signature_status: Some(UpdateSignatureStatus::Verified),
+        signature_key_id: Some(mock.key_id_hex.clone()),
     };
     std::fs::create_dir_all(srv.state_dir.join("receipts")).expect("receipts dir");
     std::fs::create_dir_all(srv.state_dir.join("logs")).expect("logs dir");
@@ -784,6 +890,8 @@ async fn orphaned_swapping_journal_sets_recovery_required_and_allows_rollback() 
             snapshot_path: None,
             snapshot_schema_version: None,
             has_log: false,
+            signature_status: None,
+            signature_key_id: None,
         };
         atomic_write_file(
             &state_dir.join("receipts").join(format!("{orphan_id}.json")),
@@ -797,6 +905,7 @@ async fn orphaned_swapping_journal_sets_recovery_required_and_allows_rollback() 
         cfg.update_api_base = mock.origin.clone();
         cfg.update_download_base = mock.origin.clone();
         cfg.update_allow_insecure_loopback = true;
+        cfg.update_trusted_keys = vec![mock.pub_key.clone()];
     })
     .await;
     let cookie = seed_admin_cookie(&srv.state);
@@ -980,6 +1089,7 @@ async fn step_up_password_gates_apply_and_never_persists_secret() {
         cfg.update_api_base = mock.origin.clone();
         cfg.update_download_base = mock.origin.clone();
         cfg.update_allow_insecure_loopback = true;
+        cfg.update_trusted_keys = vec![mock.pub_key.clone()];
     })
     .await;
     let cookie = seed_admin_cookie(&srv.state);
@@ -1209,4 +1319,809 @@ async fn create_mute_succeeds_past_200_users_and_demoted_admin_cannot_announce()
     );
     assert_eq!(custom.status_code(), StatusCode::CONFLICT);
     assert_eq!(custom.code(), "custom_conflict_code");
+}
+
+fn seed_member_cookie(state: &AppState) -> String {
+    state
+        .db
+        .upsert_user("member-1", "alex", "Alex", false, None)
+        .expect("upsert member");
+    let raw = Crypto::generate_session_token();
+    let hash = Crypto::hash_token(&raw);
+    let enc = state.crypto.encrypt_str("jf-member-tok").expect("encrypt");
+    let exp = (Utc::now() + ChronoDuration::hours(24)).to_rfc3339_opts(SecondsFormat::Millis, true);
+    state
+        .db
+        .create_session(
+            &hash, "member-1", &enc, "dev-m1", None, None, None, None, &exp, None, None,
+        )
+        .expect("create member session");
+    format!("mchub_session={raw}")
+}
+
+#[test]
+fn production_minisign_slot1_key_parses_and_policies_behave_as_specified() {
+    let slot1 = PRODUCTION_PUBLIC_KEYS[0].expect("slot 1 populated");
+    assert!(PRODUCTION_PUBLIC_KEYS[1].is_none());
+    minisign_verify::PublicKey::from_base64(slot1).expect("production slot 1 key parses");
+    let parsed = mchub_server::updater::signing::parse_public_key_with_id(slot1)
+        .expect("parse slot 1 with key id");
+    assert_eq!(parsed.key_id, PRODUCTION_SLOT1_KEY_ID);
+
+    let key = TestMinisignKey::new([0x11; 32], [1, 2, 3, 4, 5, 6, 7, 8]);
+    let sums = b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  mchub-v0.1.9-linux-x86_64.tar.gz\n";
+    let valid_sig = key.sign(sums, "mchub release tag=v0.1.9 channel=stable");
+    let v019 = parse_release_tag("v0.1.9").unwrap();
+    let v019_nightly = parse_release_tag("v0.1.9-nightly.1.1").unwrap();
+    let v018 = parse_release_tag("v0.1.8").unwrap();
+    let keys = vec![key.pub_base64.clone()];
+
+    // Valid signature passes.
+    let ok = verify_sha256sums_signature(
+        UpdateSignaturePolicy::Auto,
+        DEFAULT_UPDATE_REPO,
+        &keys,
+        &v019,
+        "v0.1.9",
+        UpdateChannel::Stable,
+        sums,
+        Some(valid_sig.as_bytes()),
+    );
+    assert_eq!(ok.status, UpdateSignatureStatus::Verified);
+    assert_eq!(ok.key_id.as_deref(), Some(key.key_id_hex.as_str()));
+
+    // Tampered sha256sums.txt rejected.
+    let tampered = verify_sha256sums_signature(
+        UpdateSignaturePolicy::Auto,
+        DEFAULT_UPDATE_REPO,
+        &keys,
+        &v019,
+        "v0.1.9",
+        UpdateChannel::Stable,
+        b"tampered",
+        Some(valid_sig.as_bytes()),
+    );
+    assert_eq!(tampered.status, UpdateSignatureStatus::Invalid);
+    assert!(!tampered.is_allowed());
+
+    // Stripped .minisig on >= 0.1.9-0 (both stable and nightly) blocked in auto AND required.
+    for (ver, tag, chan) in [
+        (&v019, "v0.1.9", UpdateChannel::Stable),
+        (&v019_nightly, "v0.1.9-nightly.1.1", UpdateChannel::Nightly),
+    ] {
+        for policy in [UpdateSignaturePolicy::Auto, UpdateSignaturePolicy::Required] {
+            let stripped = verify_sha256sums_signature(
+                policy,
+                DEFAULT_UPDATE_REPO,
+                &keys,
+                ver,
+                tag,
+                chan,
+                sums,
+                None,
+            );
+            assert_eq!(stripped.status, UpdateSignatureStatus::Missing);
+            assert!(!stripped.is_allowed());
+        }
+    }
+
+    // Trusted-comment tag & channel mismatch rejected.
+    let wrong_chan = verify_sha256sums_signature(
+        UpdateSignaturePolicy::Auto,
+        DEFAULT_UPDATE_REPO,
+        &keys,
+        &v019,
+        "v0.1.9",
+        UpdateChannel::Nightly,
+        sums,
+        Some(valid_sig.as_bytes()),
+    );
+    assert_eq!(wrong_chan.status, UpdateSignatureStatus::Invalid);
+
+    let wrong_tag = verify_sha256sums_signature(
+        UpdateSignaturePolicy::Auto,
+        DEFAULT_UPDATE_REPO,
+        &keys,
+        &v019_nightly,
+        "v0.1.9-nightly.1.1",
+        UpdateChannel::Stable,
+        sums,
+        Some(valid_sig.as_bytes()),
+    );
+    assert_eq!(wrong_tag.status, UpdateSignatureStatus::Invalid);
+
+    // Legacy < 0.1.9-0 unsigned fallback allowed in auto, rejected in required.
+    let legacy_auto = verify_sha256sums_signature(
+        UpdateSignaturePolicy::Auto,
+        DEFAULT_UPDATE_REPO,
+        &[],
+        &v018,
+        "v0.1.8",
+        UpdateChannel::Stable,
+        sums,
+        None,
+    );
+    assert_eq!(legacy_auto.status, UpdateSignatureStatus::LegacyUnsigned);
+    assert!(legacy_auto.is_allowed());
+
+    let legacy_req = verify_sha256sums_signature(
+        UpdateSignaturePolicy::Required,
+        DEFAULT_UPDATE_REPO,
+        &[],
+        &v018,
+        "v0.1.8",
+        UpdateChannel::Stable,
+        sums,
+        None,
+    );
+    assert_eq!(legacy_req.status, UpdateSignatureStatus::Missing);
+    assert!(!legacy_req.is_allowed());
+}
+
+#[tokio::test]
+async fn stripped_or_tampered_minisig_surfaces_badge_and_blocks_apply() {
+    let arch = std::env::consts::ARCH.to_string();
+    let tag = "v9.2.0";
+    let asset = format!("mchub-{tag}-linux-{arch}.tar.gz");
+    let fake_sha = "b".repeat(64);
+    let manifest = serde_json::json!({
+        "manifest": 1,
+        "name": "mchub",
+        "tag": tag,
+        "version": "9.2.0",
+        "channel": "stable",
+        "git_sha": "3333333333333333333333333333333333333333",
+        "source_ref": "refs/tags/v9.2.0",
+        "built_at": "2026-12-12T00:00:00Z",
+        "updater_protocol": 1,
+        "db_schema_version": LATEST_SCHEMA_VERSION,
+        "db_min_reader_version": MIN_READER_SCHEMA_VERSION,
+        "artifacts": [{
+            "name": asset,
+            "arch": arch,
+            "sha256": fake_sha,
+            "size": 1024,
+            "glibc_max": "2.36"
+        }]
+    })
+    .to_string();
+    let manifest_sha = hex::encode(Sha256::digest(manifest.as_bytes()));
+    let sums = format!("{fake_sha}  {asset}\n{manifest_sha}  release-manifest.json\n");
+    let release_json = serde_json::json!({
+        "tag_name": tag,
+        "target_commitish": "main",
+        "draft": false,
+        "prerelease": false,
+        "published_at": "2026-12-12T00:00:00Z",
+        "html_url": format!("https://github.com/McEveritts/McHub/releases/tag/{tag}"),
+        "body": "Stripped signature release",
+        "author": { "login": "github-actions[bot]" },
+        "assets": [
+            { "name": asset, "size": 1024 },
+            { "name": "sha256sums.txt", "size": sums.len() },
+            { "name": "release-manifest.json", "size": manifest.len() }
+        ]
+    });
+
+    let app = Router::new()
+        .route(
+            "/Users/Me",
+            get(|headers: HeaderMap| async move {
+                let auth = headers
+                    .get("x-emby-authorization")
+                    .or_else(|| headers.get(header::AUTHORIZATION))
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default();
+                if auth.contains("jf-member-tok") {
+                    Json(serde_json::json!({
+                        "Id": "member-1",
+                        "Name": "alex",
+                        "Policy": { "IsAdministrator": false, "IsDisabled": false }
+                    }))
+                } else {
+                    Json(serde_json::json!({
+                        "Id": "admin-1",
+                        "Name": "admin",
+                        "Policy": { "IsAdministrator": true, "IsDisabled": false }
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/repos/McEveritts/McHub/releases/latest",
+            get(move || {
+                let rel = release_json.clone();
+                async move { Json(rel) }
+            }),
+        )
+        .route(
+            "/McEveritts/McHub/releases/download/v9.2.0/sha256sums.txt",
+            get(move || {
+                let s = sums.clone();
+                async move { s }
+            }),
+        )
+        .route(
+            "/McEveritts/McHub/releases/download/v9.2.0/release-manifest.json",
+            get(move || {
+                let m = manifest.clone();
+                async move { m }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let origin = format!("http://{}", listener.local_addr().expect("addr"));
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+
+    let cur = current_build_info(None);
+    let srv = spawn_server(false, |cfg, data_dir, root_dir, state_dir| {
+        let cur_slot = root_dir.join("releases").join(&cur.tag);
+        std::fs::create_dir_all(&cur_slot).expect("cur_slot");
+        atomic_swap_symlink(&root_dir.join("current"), &cur_slot).expect("current link");
+        let agent = AgentMetadata {
+            protocol: 1,
+            root_dir: root_dir.to_path_buf(),
+            data_dir: data_dir.to_path_buf(),
+            state_dir: state_dir.to_path_buf(),
+            service_name: "mchub".to_string(),
+            service_user: "mchub".to_string(),
+            updated_at: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+        };
+        atomic_write_file(
+            &state_dir.join("agent.json"),
+            &serde_json::to_vec(&agent).expect("agent json"),
+            0o640,
+        )
+        .expect("write agent.json");
+        cfg.jellyfin_url = Some(origin.clone());
+        cfg.update_mode_override = Some(UpdateMode::Systemd);
+        cfg.update_api_base = origin.clone();
+        cfg.update_download_base = origin.clone();
+        cfg.update_allow_insecure_loopback = true;
+        cfg.update_signature_policy = UpdateSignaturePolicy::Auto;
+    })
+    .await;
+
+    let cookie = seed_admin_cookie(&srv.state);
+    let client = reqwest::Client::new();
+
+    let status: UpdateStatusResponse = client
+        .post(srv.url("/api/hub/admin/updates/check"))
+        .header(header::COOKIE, &cookie)
+        .header(header::ORIGIN, &srv.origin)
+        .send()
+        .await
+        .expect("check")
+        .json()
+        .await
+        .expect("parse");
+    let avail = status.available.expect("available");
+    assert_eq!(avail.signature_status, UpdateSignatureStatus::Missing);
+
+    // Apply is blocked with 422 Unprocessable Entity.
+    let apply = client
+        .post(srv.url("/api/hub/admin/updates/apply"))
+        .header(header::COOKIE, &cookie)
+        .header(header::ORIGIN, &srv.origin)
+        .json(&ApplyUpdateRequest {
+            target_tag: tag.into(),
+            expected_current_version: cur.version,
+            allow_schema_restore: false,
+            acknowledge_data_loss_since: None,
+            password: None,
+        })
+        .send()
+        .await
+        .expect("apply");
+    assert_eq!(apply.status(), StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn container_hook_security_hmac_step_up_managed_block_and_reconciliation() {
+    // 1. SSRF / IMDS & private IP checks.
+    assert!(validate_hook_ip("169.254.169.254".parse().unwrap()).is_err());
+    assert!(validate_hook_ip("fe80::1".parse().unwrap()).is_err());
+    assert!(validate_hook_ip("fd00:ec2::254".parse().unwrap()).is_err());
+    assert!(validate_hook_ip("::ffff:169.254.169.254".parse().unwrap()).is_err());
+    assert!(validate_hook_ip("0.0.0.0".parse().unwrap()).is_err());
+    assert!(validate_hook_ip("172.18.0.5".parse().unwrap()).is_ok());
+    assert!(validate_hook_ip("192.168.1.20".parse().unwrap()).is_ok());
+    assert!(validate_hook_ip("10.0.0.5".parse().unwrap()).is_ok());
+    assert!(validate_hook_ip("127.0.0.1".parse().unwrap()).is_ok());
+
+    // 2. Spawn mock container hook receiver (generic HMAC + oversized response + error leak test).
+    #[derive(Clone, Default)]
+    struct CapturedHook {
+        timestamp: String,
+        signature: String,
+        body: Vec<u8>,
+        hits: usize,
+    }
+    let captured = Arc::new(AsyncMutex::new(CapturedHook::default()));
+    let cap_ok = Arc::clone(&captured);
+    let hook_secret = "super-secret-container-hook-token";
+
+    let hook_app = Router::new()
+        .route(
+            "/hooks/mchub-secret-path",
+            post(move |headers: HeaderMap, body: axum::body::Bytes| {
+                let cap = Arc::clone(&cap_ok);
+                async move {
+                    let mut lock = cap.lock().await;
+                    lock.timestamp = headers
+                        .get("x-mchub-timestamp")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or_default()
+                        .to_string();
+                    lock.signature = headers
+                        .get("x-mchub-signature-256")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or_default()
+                        .to_string();
+                    lock.body = body.to_vec();
+                    lock.hits += 1;
+                    // Return 16 KiB body to verify 4 KiB read cap + discard.
+                    (StatusCode::OK, "X".repeat(16 * 1024))
+                }
+            }),
+        )
+        .route(
+            "/hooks/fail-leaky",
+            post(|| async {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "SENSITIVE-UPSTREAM-STACKTRACE-DO-NOT-LEAK",
+                )
+            }),
+        )
+        .route(
+            "/hooks/redirect",
+            post(|| async {
+                (
+                    StatusCode::FOUND,
+                    [(header::LOCATION, "http://169.254.169.254/latest/meta-data/")],
+                )
+            }),
+        )
+        .route(
+            "/hooks/watchtower",
+            post(|headers: HeaderMap| async move {
+                let auth = headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default();
+                if auth == "Bearer watchtower-tok-123" {
+                    StatusCode::OK
+                } else {
+                    StatusCode::UNAUTHORIZED
+                }
+            }),
+        )
+        .route(
+            "/hooks/portainer",
+            post(|headers: HeaderMap| async move {
+                let key = headers
+                    .get("x-api-key")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default();
+                if key == "portainer-key-456" {
+                    StatusCode::NO_CONTENT
+                } else {
+                    StatusCode::UNAUTHORIZED
+                }
+            }),
+        );
+
+    let hook_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind hook");
+    let hook_addr = hook_listener.local_addr().expect("hook addr");
+    tokio::spawn(async move {
+        axum::serve(hook_listener, hook_app)
+            .await
+            .expect("serve hook");
+    });
+
+    // Verify response body cap (<= 4 KiB) and Debug redaction directly.
+    let hook_url = format!("http://{hook_addr}/hooks/mchub-secret-path");
+    let direct_cfg = ContainerHookConfig::parse_and_validate(
+        &hook_url,
+        Some(hook_secret.to_string()),
+        UpdateContainerHookKind::Generic,
+    )
+    .expect("valid hook");
+    let dbg = format!("{direct_cfg:?}");
+    assert!(!dbg.contains("mchub-secret-path"));
+    assert!(!dbg.contains(hook_secret));
+    assert!(dbg.contains("[REDACTED]"));
+
+    let outcome = dispatch_container_hook(
+        &direct_cfg,
+        &ContainerHookDispatchRequest {
+            target_tag: "v9.0.0".into(),
+            target_version: "9.0.0".into(),
+            current_version: "0.1.8".into(),
+            channel: UpdateChannel::Stable,
+        },
+    )
+    .await
+    .expect("dispatch ok");
+    assert_eq!(outcome.status_code, 200);
+    assert!(outcome.bytes_discarded <= MAX_HOOK_RESPONSE_BYTES);
+
+    // Verify redirect is rejected (never followed) and upstream error body is never leaked.
+    let redir_cfg = ContainerHookConfig::parse_and_validate(
+        &format!("http://{hook_addr}/hooks/redirect"),
+        None,
+        UpdateContainerHookKind::Generic,
+    )
+    .expect("redir cfg");
+    let redir_err = dispatch_container_hook(
+        &redir_cfg,
+        &ContainerHookDispatchRequest {
+            target_tag: "v9.0.0".into(),
+            target_version: "9.0.0".into(),
+            current_version: "0.1.8".into(),
+            channel: UpdateChannel::Stable,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(redir_err.to_string().contains("redirect"));
+
+    let leaky_cfg = ContainerHookConfig::parse_and_validate(
+        &format!("http://{hook_addr}/hooks/fail-leaky"),
+        None,
+        UpdateContainerHookKind::Generic,
+    )
+    .expect("leaky cfg");
+    let leaky_err = dispatch_container_hook(
+        &leaky_cfg,
+        &ContainerHookDispatchRequest {
+            target_tag: "v9.0.0".into(),
+            target_version: "9.0.0".into(),
+            current_version: "0.1.8".into(),
+            channel: UpdateChannel::Stable,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(!leaky_err
+        .to_string()
+        .contains("SENSITIVE-UPSTREAM-STACKTRACE"));
+
+    // Verify watchtower Bearer and portainer X-API-Key request formats.
+    let wt_cfg = ContainerHookConfig::parse_and_validate(
+        &format!("http://{hook_addr}/hooks/watchtower"),
+        Some("watchtower-tok-123".into()),
+        UpdateContainerHookKind::Watchtower,
+    )
+    .expect("wt cfg");
+    let wt_res = dispatch_container_hook(
+        &wt_cfg,
+        &ContainerHookDispatchRequest {
+            target_tag: "v9.0.0".into(),
+            target_version: "9.0.0".into(),
+            current_version: "0.1.8".into(),
+            channel: UpdateChannel::Stable,
+        },
+    )
+    .await
+    .expect("watchtower dispatch");
+    assert_eq!(wt_res.status_code, 200);
+
+    let pt_cfg = ContainerHookConfig::parse_and_validate(
+        &format!("http://{hook_addr}/hooks/portainer"),
+        Some("portainer-key-456".into()),
+        UpdateContainerHookKind::Portainer,
+    )
+    .expect("pt cfg");
+    let pt_res = dispatch_container_hook(
+        &pt_cfg,
+        &ContainerHookDispatchRequest {
+            target_tag: "v9.0.0".into(),
+            target_version: "9.0.0".into(),
+            current_version: "0.1.8".into(),
+            channel: UpdateChannel::Stable,
+        },
+    )
+    .await
+    .expect("portainer dispatch");
+    assert_eq!(pt_res.status_code, 204);
+
+    // Reset capture hits before full API integration check.
+    captured.lock().await.hits = 0;
+
+    // 3. Full API integration in Container mode with step-up password + auto-window.
+    let mock = spawn_mock_upstream().await;
+    let cur = current_build_info(None);
+    let srv = spawn_server(false, |cfg, _, _, _| {
+        cfg.jellyfin_url = Some(mock.origin.clone());
+        cfg.update_mode_override = Some(UpdateMode::Container);
+        cfg.update_api_base = mock.origin.clone();
+        cfg.update_download_base = mock.origin.clone();
+        cfg.update_allow_insecure_loopback = true;
+        cfg.update_trusted_keys = vec![mock.pub_key.clone()];
+        cfg.update_require_password = true;
+        cfg.update_auto_window = Some(parse_utc_maintenance_window("03:00-05:00").unwrap());
+        cfg.update_container_hook = Some(direct_cfg.clone());
+    })
+    .await;
+    let cookie = seed_admin_cookie(&srv.state);
+    let client = reqwest::Client::new();
+
+    srv.state
+        .updater
+        .refresh_channel_cache(&srv.state.config, UpdateChannel::Stable, true, false)
+        .await;
+
+    let status_text = client
+        .get(srv.url("/api/hub/admin/updates"))
+        .header(header::COOKIE, &cookie)
+        .send()
+        .await
+        .expect("get status")
+        .text()
+        .await
+        .expect("text");
+    assert!(!status_text.contains("mchub-secret-path"));
+    assert!(!status_text.contains(hook_secret));
+
+    let status: UpdateStatusResponse = serde_json::from_str(&status_text).expect("parse status");
+    assert_eq!(status.mode, UpdateMode::Container);
+    assert!(status.capabilities.can_apply);
+    assert_eq!(
+        status
+            .container_hook
+            .as_ref()
+            .map(|h| h.target_host.as_str()),
+        Some(hook_addr.to_string().as_str())
+    );
+    assert!(status.rollback_pull_command.is_some());
+    assert_eq!(
+        status.auto_window.as_ref().map(|w| w.window.as_str()),
+        Some("03:00-05:00")
+    );
+    assert!(status
+        .auto_window
+        .as_ref()
+        .is_some_and(|w| !w.next_start_at.is_empty()));
+    let avail = status.available.expect("available");
+    assert_eq!(avail.signature_status, UpdateSignatureStatus::Verified);
+
+    // Step-up password is required before triggering container hook.
+    let no_pw = client
+        .post(srv.url("/api/hub/admin/updates/apply"))
+        .header(header::COOKIE, &cookie)
+        .header(header::ORIGIN, &srv.origin)
+        .json(&ApplyUpdateRequest {
+            target_tag: "v9.0.0".into(),
+            expected_current_version: cur.version.clone(),
+            allow_schema_restore: false,
+            acknowledge_data_loss_since: None,
+            password: None,
+        })
+        .send()
+        .await
+        .expect("apply no pw");
+    assert_eq!(no_pw.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(captured.lock().await.hits, 0);
+
+    // Valid step-up password dispatches container hook with valid HMAC-SHA256.
+    let ok_apply = client
+        .post(srv.url("/api/hub/admin/updates/apply"))
+        .header(header::COOKIE, &cookie)
+        .header(header::ORIGIN, &srv.origin)
+        .json(&ApplyUpdateRequest {
+            target_tag: "v9.0.0".into(),
+            expected_current_version: cur.version.clone(),
+            allow_schema_restore: false,
+            acknowledge_data_loss_since: None,
+            password: Some("correct-step-up-secret".into()),
+        })
+        .send()
+        .await
+        .expect("apply ok");
+    assert_eq!(ok_apply.status(), StatusCode::ACCEPTED);
+    let accepted: UpdateOperationAccepted = ok_apply.json().await.expect("parse accepted");
+    assert_eq!(accepted.state, UpdateOperationState::Starting);
+
+    {
+        let cap = captured.lock().await;
+        assert_eq!(cap.hits, 1);
+        let expected_sig = compute_generic_hook_signature(hook_secret, &cap.timestamp, &cap.body);
+        assert_eq!(cap.signature, expected_sig);
+        let payload: GenericHookPayload =
+            serde_json::from_slice(&cap.body).expect("parse generic payload");
+        assert_eq!(payload.event, "update_requested");
+        assert_eq!(payload.target_tag, "v9.0.0");
+        assert_eq!(payload.target_version, "9.0.0");
+        assert_eq!(payload.current_version, cur.version);
+        assert_eq!(payload.channel, UpdateChannel::Stable);
+        assert_eq!(payload.timestamp, cap.timestamp);
+    }
+
+    assert!(srv
+        .state
+        .db
+        .audit_exists(
+            "update_container_hook_requested",
+            "update",
+            &accepted.operation_id
+        )
+        .expect("audit exists"));
+    assert!(read_pending_container_hook_op(&srv.state.db).is_some());
+
+    // Single in-flight guard blocks second concurrent apply with 409 Conflict.
+    let dup = client
+        .post(srv.url("/api/hub/admin/updates/apply"))
+        .header(header::COOKIE, &cookie)
+        .header(header::ORIGIN, &srv.origin)
+        .json(&ApplyUpdateRequest {
+            target_tag: "v9.0.0".into(),
+            expected_current_version: cur.version.clone(),
+            allow_schema_restore: false,
+            acknowledge_data_loss_since: None,
+            password: Some("correct-step-up-secret".into()),
+        })
+        .send()
+        .await
+        .expect("dup apply");
+    assert_eq!(dup.status(), StatusCode::CONFLICT);
+
+    // 4. Startup reconciliation: stays pending under 15m, marks Failed after 15m, marks Succeeded on version match.
+    assert!(reconcile_container_hook_with_version(
+        &srv.state.db,
+        &cur.version,
+        Utc::now() + ChronoDuration::minutes(5),
+    )
+    .is_none());
+    let succeeded = reconcile_container_hook_with_version(&srv.state.db, "9.0.0", Utc::now())
+        .expect("reconciled succeeded");
+    assert_eq!(succeeded.state, UpdateOperationState::Succeeded);
+    assert!(read_pending_container_hook_op(&srv.state.db).is_none());
+    assert!(srv
+        .state
+        .db
+        .audit_exists("update_succeeded", "update", &accepted.operation_id)
+        .expect("audit succeeded"));
+
+    // Seed another pending op and verify 15-minute timeout marks Failed.
+    let timeout_op = mchub_server::updater::PendingContainerHookOp {
+        id: uuid::Uuid::new_v4().to_string(),
+        channel: UpdateChannel::Stable,
+        from_version: cur.version.clone(),
+        target_tag: "v9.0.0".into(),
+        target_version: "9.0.0".into(),
+        target_host: hook_addr.to_string(),
+        kind: UpdateContainerHookKind::Generic,
+        signature_status: UpdateSignatureStatus::Verified,
+        signature_key_id: Some(mock.key_id_hex.clone()),
+        started_at: (Utc::now() - ChronoDuration::minutes(16))
+            .to_rfc3339_opts(SecondsFormat::Millis, true),
+        updated_at: (Utc::now() - ChronoDuration::minutes(16))
+            .to_rfc3339_opts(SecondsFormat::Millis, true),
+    };
+    mchub_server::updater::write_pending_container_hook_op(&srv.state.db, Some(&timeout_op), None)
+        .expect("write pending");
+    let failed = reconcile_container_hook_with_version(&srv.state.db, &cur.version, Utc::now())
+        .expect("reconciled failed");
+    assert_eq!(failed.state, UpdateOperationState::Failed);
+    assert!(read_pending_container_hook_op(&srv.state.db).is_none());
+    assert!(srv
+        .state
+        .db
+        .audit_exists("update_failed", "update", &timeout_op.id)
+        .expect("audit failed"));
+
+    // 5. Managed mode strictly ignores container hook.
+    let managed_srv = spawn_server(false, |cfg, _, _, _| {
+        cfg.jellyfin_url = Some(mock.origin.clone());
+        cfg.update_mode_override = Some(UpdateMode::Managed);
+        cfg.update_api_base = mock.origin.clone();
+        cfg.update_download_base = mock.origin.clone();
+        cfg.update_allow_insecure_loopback = true;
+        cfg.update_trusted_keys = vec![mock.pub_key.clone()];
+        cfg.update_container_hook = Some(direct_cfg);
+    })
+    .await;
+    let managed_cookie = seed_admin_cookie(&managed_srv.state);
+    let managed_status: UpdateStatusResponse = client
+        .get(managed_srv.url("/api/hub/admin/updates"))
+        .header(header::COOKIE, &managed_cookie)
+        .send()
+        .await
+        .expect("managed status")
+        .json()
+        .await
+        .expect("parse managed");
+    assert_eq!(managed_status.mode, UpdateMode::Managed);
+    assert!(!managed_status.capabilities.can_apply);
+    assert!(managed_status.container_hook.is_none());
+    let managed_apply = client
+        .post(managed_srv.url("/api/hub/admin/updates/apply"))
+        .header(header::COOKIE, &managed_cookie)
+        .header(header::ORIGIN, &managed_srv.origin)
+        .json(&ApplyUpdateRequest {
+            target_tag: "v9.0.0".into(),
+            expected_current_version: cur.version,
+            allow_schema_restore: false,
+            acknowledge_data_loss_since: None,
+            password: None,
+        })
+        .send()
+        .await
+        .expect("managed apply");
+    assert_eq!(managed_apply.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn readiness_endpoint_requires_admin_and_returns_structured_checks() {
+    let mock = spawn_mock_upstream().await;
+    let hook_cfg = ContainerHookConfig::parse_and_validate(
+        "http://watchtower:8080/v1/update",
+        Some("watchtower-secret".into()),
+        UpdateContainerHookKind::Watchtower,
+    )
+    .expect("valid hook");
+    let srv = spawn_server(false, |cfg, _, _, _| {
+        cfg.jellyfin_url = Some(mock.origin.clone());
+        cfg.update_mode_override = Some(UpdateMode::Container);
+        cfg.update_api_base = mock.origin.clone();
+        cfg.update_download_base = mock.origin.clone();
+        cfg.update_allow_insecure_loopback = true;
+        cfg.update_trusted_keys = vec![mock.pub_key.clone()];
+        cfg.update_container_hook = Some(hook_cfg);
+    })
+    .await;
+    let client = reqwest::Client::new();
+
+    // Unauthenticated -> 401.
+    let unauth = client
+        .get(srv.url("/api/hub/admin/updates/readiness"))
+        .send()
+        .await
+        .expect("unauth readiness");
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // Non-admin member -> 403.
+    let member_cookie = seed_member_cookie(&srv.state);
+    let non_admin = client
+        .get(srv.url("/api/hub/admin/updates/readiness"))
+        .header(header::COOKIE, &member_cookie)
+        .send()
+        .await
+        .expect("member readiness");
+    assert_eq!(non_admin.status(), StatusCode::FORBIDDEN);
+
+    // Admin -> 200 with structured checks and no secret leak.
+    let admin_cookie = seed_admin_cookie(&srv.state);
+    let resp = client
+        .get(srv.url("/api/hub/admin/updates/readiness"))
+        .header(header::COOKIE, &admin_cookie)
+        .send()
+        .await
+        .expect("admin readiness");
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let body_text = resp.text().await.expect("body text");
+    assert!(!body_text.contains("watchtower-secret"));
+    assert!(!body_text.contains("/v1/update"));
+
+    let readiness: UpdateReadinessResponse =
+        serde_json::from_str(&body_text).expect("parse readiness");
+    assert_eq!(readiness.mode, UpdateMode::Container);
+    let ids: Vec<&str> = readiness.checks.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec!["disk_space", "deployment", "signing", "github_api"]
+    );
+    assert_eq!(readiness.checks[1].status, UpdateReadinessStatus::Pass);
+    assert_eq!(readiness.checks[2].status, UpdateReadinessStatus::Pass);
+    assert_eq!(readiness.checks[3].status, UpdateReadinessStatus::Pass);
 }

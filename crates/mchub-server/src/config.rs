@@ -228,6 +228,9 @@ pub struct Config {
     pub update_allow_ui_downgrade: bool,
     pub update_require_provenance: bool,
     pub update_require_password: bool,
+    pub update_signature_policy: mchub_models::UpdateSignaturePolicy,
+    pub update_trusted_keys: Vec<String>,
+    pub update_container_hook: Option<crate::updater::container_hook::ContainerHookConfig>,
     pub update_api_base: String,
     pub update_download_base: String,
     pub update_allow_insecure_loopback: bool,
@@ -344,6 +347,9 @@ impl fmt::Debug for Config {
             .field("update_allow_ui_downgrade", &self.update_allow_ui_downgrade)
             .field("update_require_provenance", &self.update_require_provenance)
             .field("update_require_password", &self.update_require_password)
+            .field("update_signature_policy", &self.update_signature_policy)
+            .field("update_trusted_keys_count", &self.update_trusted_keys.len())
+            .field("update_container_hook", &self.update_container_hook)
             .field("update_api_base", &self.update_api_base)
             .field("update_download_base", &self.update_download_base)
             .field(
@@ -469,6 +475,9 @@ impl Config {
             update_allow_ui_downgrade: false,
             update_require_provenance: false,
             update_require_password: false,
+            update_signature_policy: mchub_models::UpdateSignaturePolicy::Auto,
+            update_trusted_keys: Vec::new(),
+            update_container_hook: None,
             update_api_base: "https://api.github.com".to_string(),
             update_download_base: "https://github.com".to_string(),
             update_allow_insecure_loopback: false,
@@ -727,6 +736,50 @@ impl Config {
         let update_allow_ui_downgrade = parse_bool_env("MCHUB_UPDATE_ALLOW_UI_DOWNGRADE", false);
         let update_require_provenance = parse_bool_env("MCHUB_UPDATE_REQUIRE_PROVENANCE", false);
         let update_require_password = parse_bool_env("MCHUB_UPDATE_REQUIRE_PASSWORD", false);
+        let update_signature_policy = match env_non_empty("MCHUB_UPDATE_SIGNATURE") {
+            Some(raw) => mchub_models::UpdateSignaturePolicy::parse(&raw).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "MCHUB_UPDATE_SIGNATURE must be one of: auto, required, off (got '{raw}')"
+                )
+            })?,
+            None => mchub_models::UpdateSignaturePolicy::Auto,
+        };
+        let update_trusted_keys = match env_non_empty("MCHUB_UPDATE_TRUSTED_KEYS") {
+            Some(raw) => {
+                crate::updater::signing::parse_trusted_keys_env(&raw).map_err(anyhow::Error::msg)?
+            }
+            None => Vec::new(),
+        };
+        if update_signature_policy == mchub_models::UpdateSignaturePolicy::Required {
+            let resolved =
+                crate::updater::signing::resolve_trusted_keys(&update_repo, &update_trusted_keys)
+                    .map_err(anyhow::Error::msg)?;
+            if resolved.is_empty() {
+                anyhow::bail!(
+                    "MCHUB_UPDATE_SIGNATURE=required requires MCHUB_UPDATE_TRUSTED_KEYS for custom repository '{update_repo}'"
+                );
+            }
+        }
+        let update_container_hook_kind = match env_non_empty("MCHUB_UPDATE_CONTAINER_HOOK_KIND") {
+            Some(raw) => mchub_models::UpdateContainerHookKind::parse(&raw).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "MCHUB_UPDATE_CONTAINER_HOOK_KIND must be one of: watchtower, portainer, generic (got '{raw}')"
+                )
+            })?,
+            None => mchub_models::UpdateContainerHookKind::Generic,
+        };
+        let update_container_hook_token = env_non_empty("MCHUB_UPDATE_CONTAINER_HOOK_TOKEN");
+        let update_container_hook = match env_non_empty("MCHUB_UPDATE_CONTAINER_HOOK_URL") {
+            Some(raw_url) => Some(
+                crate::updater::container_hook::ContainerHookConfig::parse_and_validate(
+                    &raw_url,
+                    update_container_hook_token,
+                    update_container_hook_kind,
+                )
+                .map_err(anyhow::Error::msg)?,
+            ),
+            None => None,
+        };
         let update_api_base = match env_non_empty("MCHUB_UPDATE_API_BASE") {
             Some(raw) => crate::updater::github::validate_github_base_url(
                 "MCHUB_UPDATE_API_BASE",
@@ -840,6 +893,9 @@ impl Config {
             update_allow_ui_downgrade,
             update_require_provenance,
             update_require_password,
+            update_signature_policy,
+            update_trusted_keys,
+            update_container_hook,
             update_api_base,
             update_download_base,
             update_allow_insecure_loopback: false,
@@ -1118,6 +1174,14 @@ mod tests {
             Some("https://discord.com/api/webhooks/1/secret-token".to_string());
         cfg.ingest_webhook_secret = Some("ingest-secret-xyz".to_string());
         cfg.update_webhook_secret = Some("gh-release-webhook-secret".to_string());
+        cfg.update_container_hook = Some(
+            crate::updater::container_hook::ContainerHookConfig::parse_and_validate(
+                "http://watchtower:8080/v1/update?tok=hook-url-secret",
+                Some("container-hook-bearer-secret".to_string()),
+                mchub_models::UpdateContainerHookKind::Watchtower,
+            )
+            .expect("valid hook config"),
+        );
         cfg.metrics_token = Some("prom-metrics-bearer-token".to_string());
         cfg.backup_s3 = Some(S3BackupConfig {
             endpoint: "https://s3.example.com".to_string(),
@@ -1137,6 +1201,8 @@ mod tests {
         assert!(!dbg.contains("secret-token"));
         assert!(!dbg.contains("ingest-secret-xyz"));
         assert!(!dbg.contains("gh-release-webhook-secret"));
+        assert!(!dbg.contains("hook-url-secret"));
+        assert!(!dbg.contains("container-hook-bearer-secret"));
         assert!(!dbg.contains("prom-metrics-bearer-token"));
         assert!(!dbg.contains("AKIAEXAMPLEACCESSKEY"));
         assert!(!dbg.contains("super-secret-s3-key-value"));

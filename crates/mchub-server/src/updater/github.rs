@@ -530,11 +530,12 @@ impl GitHubClient {
         }
     }
 
-    pub async fn fetch_text_asset(
+    pub async fn fetch_bytes_asset_bounded(
         &self,
         tag: &str,
         asset_name: &str,
-    ) -> Result<String, GitHubError> {
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, GitHubError> {
         if parse_release_tag(tag).is_none() {
             return Err(GitHubError::Policy(format!("Invalid release tag '{tag}'")));
         }
@@ -550,8 +551,17 @@ impl GitHubClient {
         if resp.status() != StatusCode::OK {
             return Err(error_for_status(&resp));
         }
-        let bytes =
-            read_response_bounded(resp, MAX_TEXT_ASSET_BYTES, self.cfg.token.as_deref()).await?;
+        read_response_bounded(resp, max_bytes, self.cfg.token.as_deref()).await
+    }
+
+    pub async fn fetch_text_asset(
+        &self,
+        tag: &str,
+        asset_name: &str,
+    ) -> Result<String, GitHubError> {
+        let bytes = self
+            .fetch_bytes_asset_bounded(tag, asset_name, MAX_TEXT_ASSET_BYTES)
+            .await?;
         String::from_utf8(bytes).map_err(|err| {
             GitHubError::Parse(format!(
                 "Release asset '{asset_name}' is not valid UTF-8: {err}"

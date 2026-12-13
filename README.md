@@ -116,7 +116,12 @@ McHub loads environment variables from the process environment and an optional `
 | `MCHUB_LOG_FORMAT` | Server log renderer format: `compact`, `pretty`, or `json`. Every HTTP request attaches and echoes `x-request-id` (honoring sanitized inbound headers only from peers matching `MCHUB_TRUSTED_PROXIES` when `MCHUB_TRUST_PROXY=true`, else generating UUID v4). | `compact` | No |
 | `MCHUB_METRICS_ENABLED` | Enable the Prometheus text-format scrape endpoint at `GET /metrics` (returns `404` when `false`). Without `MCHUB_METRICS_TOKEN`, only direct loopback scrapes carrying no forwarding headers (`Forwarded`, `X-Forwarded-*`, `X-Real-IP`, `Via`) are allowed (`403` otherwise, regardless of `MCHUB_TRUST_PROXY`). | `false` | No |
 | `MCHUB_METRICS_TOKEN` | Optional bearer token (minimum **32 characters**) required (`Authorization: Bearer <token>`, constant-time SHA-256 comparison) to scrape `GET /metrics` when `MCHUB_METRICS_ENABLED=true`. | — (loopback only) | **Yes** |
-| `MCHUB_UPDATE_AUTO_WINDOW` | Optional daily UTC maintenance window (`HH:MM-HH:MM`, overnight wrap supported e.g. `23:00-02:00`) for automatic upgrade-only applies on the active channel in `systemd` mode. Schedules the checker wake shortly after window start, bypasses stale release cache, and skips downgrades, channel switches, non-additive schema changes, and tags whose previous `Apply` failed or rolled back. | — (manual) | No |
+| `MCHUB_UPDATE_AUTO_WINDOW` | Optional daily UTC maintenance window (`HH:MM-HH:MM`, overnight wrap supported e.g. `23:00-02:00`) for automatic upgrade-only applies on the active channel in `systemd` mode. Schedules the checker wake shortly after window start, bypasses stale release cache, and skips downgrades, channel switches, non-additive schema changes, and tags whose previous `Apply` failed or rolled back. Displayed read-only with next UTC start in Admin Operations → Updates. | — (manual) | No |
+| `MCHUB_UPDATE_SIGNATURE` | Native Minisign signature verification policy over `sha256sums.txt` (`auto`, `required`, or `off`). In `auto`, official-repo releases at semver `>= 0.1.9-0` (including `0.1.9-nightly.*` and `0.1.9+`) must carry a valid `sha256sums.txt.minisig` signature matching a trusted key and `mchub release tag=... channel=...` trusted comment, while legacy `< 0.1.9-0` releases remain SHA-256 checksum-verified. | `auto` | No |
+| `MCHUB_UPDATE_TRUSTED_KEYS` | Optional comma- or newline-separated Minisign public keys (base64) for forks or custom `MCHUB_UPDATE_REPO` deployments. When unset, the official repository uses the compiled-in production key (`9CFA27F557C005AA`). | Built-in Slot 1 | No |
+| `MCHUB_UPDATE_CONTAINER_HOOK_URL` | Optional env-only HTTP(S) webhook URL enabling one-click updates in `container` mode (ignored in `managed` mode; never editable from or exposed to the UI beyond `host[:port]`). Allows private Docker/LAN IPs; blocks cloud IMDS (`169.254.0.0/16`, `fd00:ec2::254`), link-local (`fe80::/10`), multicast, and redirects. | — (disabled) | **Yes** |
+| `MCHUB_UPDATE_CONTAINER_HOOK_TOKEN` | Optional secret token for `MCHUB_UPDATE_CONTAINER_HOOK_URL`: sent as `Authorization: Bearer` (`watchtower`), `X-API-Key` (`portainer`), or used to sign `X-McHub-Signature-256: sha256=<hex>` HMAC-SHA256 over `"{timestamp}.{body}"` with `X-McHub-Timestamp` (`generic`). | — | **Yes** |
+| `MCHUB_UPDATE_CONTAINER_HOOK_KIND` | Container update hook format when `MCHUB_UPDATE_CONTAINER_HOOK_URL` is configured: `watchtower`, `portainer`, or `generic`. | `generic` | No |
 
 ### Upstream Media Services
 
@@ -271,9 +276,17 @@ Upgrade steps:
 1. Review [`CHANGELOG.md`](CHANGELOG.md) for any breaking configuration or deployment changes.
 2. (Optional) Trigger an on-demand SQLite backup from the **Admin Operations** drawer before upgrading — McHub will also create an automatic `pre-migration-*.sqlite` backup if a schema migration runs.
 3. Update **both** `mchub-server` and `./dist/` together so the frontend bundle matches the server API contract:
+   - **Admin Operations → Updates (in-app)**: Review the **Update readiness** checklist (`GET /api/hub/admin/updates/readiness`) and release **Minisign signature** status badge. On `systemd` release-slot installs or `container` installs with `MCHUB_UPDATE_CONTAINER_HOOK_URL` configured, trigger one-click apply directly (with optional step-up password confirmation). Container installs retain a copyable rollback `docker pull` command for the previous tag.
    - **Docker Compose**: pull or rebuild the image and recreate the container (`docker compose pull && docker compose up -d`, or `docker compose up -d --build`). Your `/data` named volume is preserved automatically.
    - **systemd / tarball**: stop `mchub`, replace `/opt/mchub/mchub-server` and `/opt/mchub/dist`, and start `mchub`.
 4. Verify `GET /api/hub/ready` returns `200` and check logs (`journalctl -u mchub -n 50` or `docker compose logs --tail 50 mchub`).
+
+### Release Signature Verification (Minisign)
+
+Official McHub releases from `v0.1.9-0` onward ship a detached classic Minisign v1 signature (`sha256sums.txt.minisig`, capped at 4 KiB) over the exact raw bytes of `sha256sums.txt`, signed in GitHub Actions with `minisign 0.12` and a trusted comment binding the target `tag` and `channel` (`mchub release tag=... channel=...`).
+
+- **Production Public Key (Slot 1):** `RWSqBcBX9Sf6nFKNRkWKNes3zZc0W15Lk48DEgkgoy+1lNo6x639EIjt` (Key ID `9CFA27F557C005AA`). Slot 2 is reserved for future key rotation.
+- **Upgrade transition:** `v0.1.8` binaries ignore `.minisig` assets (preserving `UPDATER_PROTOCOL_VERSION = 1` compatibility); cryptographic Minisign enforcement begins automatically on updates from `0.1.9+` onward (`MCHUB_UPDATE_SIGNATURE=auto`). Optional GitHub build provenance attestation verification (`MCHUB_UPDATE_REQUIRE_PROVENANCE=true`) remains available as an additional layer.
 
 ## Verification & Development
 

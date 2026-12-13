@@ -2357,6 +2357,182 @@ impl UpdateSchemaChange {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateSignaturePolicy {
+    #[default]
+    Auto,
+    Required,
+    Off,
+}
+
+impl UpdateSignaturePolicy {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Required => "required",
+            Self::Off => "off",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "required" => Some(Self::Required),
+            "off" => Some(Self::Off),
+            _ => None,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (v0.1.9+ required)",
+            Self::Required => "Required",
+            Self::Off => "Off",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateSignatureStatus {
+    Verified,
+    LegacyUnsigned,
+    CustomRepoUnsigned,
+    Missing,
+    Invalid,
+    Disabled,
+    #[default]
+    Unknown,
+}
+
+impl UpdateSignatureStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Verified => "verified",
+            Self::LegacyUnsigned => "legacy_unsigned",
+            Self::CustomRepoUnsigned => "custom_repo_unsigned",
+            Self::Missing => "missing",
+            Self::Invalid => "invalid",
+            Self::Disabled => "disabled",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Verified => "Signed",
+            Self::LegacyUnsigned => "Legacy checksum-only",
+            Self::CustomRepoUnsigned => "Checksum-only (custom repo)",
+            Self::Missing => "Signature required / missing",
+            Self::Invalid => "Signature invalid",
+            Self::Disabled => "Verification off",
+            Self::Unknown => "Unchecked",
+        }
+    }
+
+    pub const fn blocks_apply(self) -> bool {
+        matches!(self, Self::Missing | Self::Invalid)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateContainerHookKind {
+    Watchtower,
+    Portainer,
+    #[default]
+    Generic,
+}
+
+impl UpdateContainerHookKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Watchtower => "watchtower",
+            Self::Portainer => "portainer",
+            Self::Generic => "generic",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "watchtower" => Some(Self::Watchtower),
+            "portainer" => Some(Self::Portainer),
+            "generic" => Some(Self::Generic),
+            _ => None,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Watchtower => "Watchtower",
+            Self::Portainer => "Portainer",
+            Self::Generic => "Generic webhook",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpdateContainerHookSummary {
+    pub kind: UpdateContainerHookKind,
+    pub target_host: String,
+    #[serde(default)]
+    pub token_configured: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpdateAutoWindowSummary {
+    pub window: String,
+    pub next_start_at: String,
+    #[serde(default)]
+    pub active_now: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateReadinessStatus {
+    Pass,
+    #[default]
+    Warn,
+    Fail,
+}
+
+impl UpdateReadinessStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Warn => "warn",
+            Self::Fail => "fail",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Pass => "Pass",
+            Self::Warn => "Warn",
+            Self::Fail => "Fail",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpdateReadinessCheck {
+    pub id: String,
+    pub title: String,
+    pub status: UpdateReadinessStatus,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpdateReadinessResponse {
+    pub mode: UpdateMode,
+    pub overall: UpdateReadinessStatus,
+    pub checked_at: String,
+    pub checks: Vec<UpdateReadinessCheck>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UpdateReleaseInfo {
     pub tag: String,
@@ -2396,6 +2572,12 @@ pub struct UpdateReleaseInfo {
     pub recommended_snapshot_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pull_command: Option<String>,
+    #[serde(default)]
+    pub signature_status: UpdateSignatureStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_key_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_detail: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -2581,6 +2763,10 @@ pub struct UpdateOperationSummary {
     pub snapshot_schema_version: Option<i64>,
     #[serde(default)]
     pub has_log: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_status: Option<UpdateSignatureStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_key_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -2592,11 +2778,19 @@ pub struct UpdateStatusResponse {
     pub disabled_reason: Option<UpdateDisabledReason>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pull_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollback_pull_command: Option<String>,
     pub layout_ok: bool,
     pub recovery_required: bool,
     pub allow_ui_downgrade: bool,
     #[serde(default)]
     pub require_password: bool,
+    #[serde(default)]
+    pub signature_policy: UpdateSignaturePolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_hook: Option<UpdateContainerHookSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_window: Option<UpdateAutoWindowSummary>,
     pub current: UpdateBuildInfo,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous: Option<UpdateSlotInfo>,

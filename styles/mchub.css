@@ -14729,5 +14729,81 @@ html[data-theme="light"] .mh-player {
 
 
 /* === BEGIN: Updater additions === */
+.mh-upd-fact-sub {
+  display: block;
+  margin-top: 2px;
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--af-muted);
+}
+
+.mh-upd-readiness {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.mh-upd-ready-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.mh-upd-ready-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.mh-upd-ready-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border: 1px solid var(--af-border);
+  border-radius: var(--af-radius-md);
+  background: var(--af-surface-2);
+}
+
+.mh-upd-ready-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.mh-upd-ready-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.mh-upd-ready-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--af-text);
+}
+
+.mh-upd-ready-summary {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--af-muted);
+}
+
+.mh-upd-ready-detail {
+  font-family: var(--af-font-mono);
+  font-size: 12px;
+  color: var(--af-muted);
+  word-break: break-word;
+}
+
+.mh-upd-container-rb {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
 /* === END: Updater additions === */
 
