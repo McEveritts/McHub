@@ -10,7 +10,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use chrono::{Duration, SecondsFormat, Utc};
+use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use mchub_models::{
     AuthSessionInfo, AuthSessionsResponse, LoginRequest, RevokeOtherSessionsResponse,
     RevokeSessionResponse, SeerrStatus, SessionResponse,
@@ -51,11 +51,48 @@ impl FromRequestParts<Arc<AppState>> for AuthUser {
         parts: &mut Parts,
         state: &Arc<AppState>,
     ) -> Result<Self, Self::Rejection> {
+        let raw_token = extract_session_token_ref(&parts.headers)
+            .ok_or_else(|| ApiError::Unauthorized("Authentication required".into()))?;
+        let token_hash = Crypto::hash_token(raw_token);
+
+        if let Some(cached) = state.auth_session_cache.get(&token_hash) {
+            if state
+                .session_last_seen_throttle
+                .should_touch(&token_hash, SESSION_LAST_SEEN_INTERVAL)
+            {
+                let db = state.db.clone();
+                let hash = token_hash;
+                tokio::task::spawn_blocking(move || {
+                    let _ = db.touch_session_last_seen(&hash);
+                });
+            }
+            return Ok(cached);
+        }
+
         let state = Arc::clone(state);
-        let headers = parts.headers.clone();
-        tokio::task::spawn_blocking(move || load_auth_user(&state, &headers))
+        tokio::task::spawn_blocking(move || load_auth_user_by_hash(&state, &token_hash))
             .await
             .map_err(|e| ApiError::Internal(format!("Auth lookup task failed: {e}")))?
+    }
+}
+
+/// Marker extension inserted by [`csrf_origin_middleware`] once a mutating request passes
+/// same-origin CSRF validation so downstream handlers can skip redundant origin parsing while
+/// keeping defense-in-depth when invoked outside the middleware.
+#[derive(Clone, Copy, Debug)]
+pub struct CsrfVerified;
+
+#[derive(Clone, Copy, Debug)]
+pub struct MaybeCsrfVerified(pub bool);
+
+impl<S> FromRequestParts<S> for MaybeCsrfVerified
+where
+    S: Send + Sync,
+{
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        Ok(Self(parts.extensions.get::<CsrfVerified>().is_some()))
     }
 }
 
@@ -79,7 +116,7 @@ where
     }
 }
 
-pub fn extract_session_token(headers: &HeaderMap) -> Option<String> {
+pub fn extract_session_token_ref(headers: &HeaderMap) -> Option<&str> {
     for val in headers.get_all(header::COOKIE) {
         let Ok(raw) = val.to_str() else {
             continue;
@@ -90,7 +127,7 @@ pub fn extract_session_token(headers: &HeaderMap) -> Option<String> {
                 if name.trim() == SESSION_COOKIE_NAME {
                     let tok = value.trim();
                     if !tok.is_empty() {
-                        return Some(tok.to_string());
+                        return Some(tok);
                     }
                 }
             }
@@ -99,42 +136,64 @@ pub fn extract_session_token(headers: &HeaderMap) -> Option<String> {
     None
 }
 
-pub fn load_auth_user(state: &AppState, headers: &HeaderMap) -> ApiResult<AuthUser> {
-    let raw_token = extract_session_token(headers)
-        .ok_or_else(|| ApiError::Unauthorized("Authentication required".into()))?;
-    let token_hash = Crypto::hash_token(&raw_token);
+pub fn extract_session_token(headers: &HeaderMap) -> Option<String> {
+    extract_session_token_ref(headers).map(str::to_string)
+}
 
-    let session = state
+pub fn load_auth_user(state: &AppState, headers: &HeaderMap) -> ApiResult<AuthUser> {
+    let raw_token = extract_session_token_ref(headers)
+        .ok_or_else(|| ApiError::Unauthorized("Authentication required".into()))?;
+    let token_hash = Crypto::hash_token(raw_token);
+
+    if let Some(cached) = state.auth_session_cache.get(&token_hash) {
+        if state
+            .session_last_seen_throttle
+            .should_touch(&token_hash, SESSION_LAST_SEEN_INTERVAL)
+        {
+            let _ = state.db.touch_session_last_seen(&token_hash);
+        }
+        return Ok(cached);
+    }
+
+    load_auth_user_by_hash(state, &token_hash)
+}
+
+fn load_auth_user_by_hash(state: &AppState, token_hash: &str) -> ApiResult<AuthUser> {
+    let cache_gen = state.auth_session_cache.generation();
+
+    let (session, active_ban) = state
         .db
-        .get_session(&token_hash)?
+        .get_session_with_ban(token_hash)?
         .ok_or_else(|| ApiError::Unauthorized("Session expired or invalid".into()))?;
 
-    if let Some(ban) = state.db.get_active_ban(&session.user.id)? {
-        let _ = state.db.delete_session(&token_hash);
-        state.session_validation_cache.invalidate(&token_hash);
-        state.session_last_seen_throttle.invalidate(&token_hash);
+    if let Some(ban) = active_ban {
+        let _ = state.db.delete_session(token_hash);
+        state.session_validation_cache.invalidate(token_hash);
+        state.session_last_seen_throttle.invalidate(token_hash);
         state.chat.disconnect_user_sessions(&session.user.id);
         let mut drained = state.player.drain_user(&session.user.id);
-        drained.extend(state.player.drain_session(&token_hash));
+        drained.extend(state.player.drain_session(token_hash));
         crate::player::spawn_teardown(state, drained);
         return Err(ApiError::Forbidden(crate::moderation::format_ban_message(
             &ban,
         )));
     }
 
+    let mut migrated = false;
     let jf_access_token = match state.crypto.decrypt_str_checked(&session.jf_token_enc) {
         Ok((tok, used_legacy)) => {
             if used_legacy {
+                migrated = true;
                 if let Ok(reencrypted) = state.crypto.encrypt_str(&tok) {
-                    let _ = state.db.update_session_jf_token(&token_hash, &reencrypted);
+                    let _ = state.db.update_session_jf_token(token_hash, &reencrypted);
                 }
             }
             tok
         }
         Err(err) => {
             tracing::warn!(error = %err, "Failed to decrypt Jellyfin session token; revoking session");
-            let _ = state.db.delete_session(&token_hash);
-            let drained = state.player.drain_session(&token_hash);
+            let _ = state.db.delete_session(token_hash);
+            let drained = state.player.drain_session(token_hash);
             crate::player::spawn_teardown(state, drained);
             return Err(ApiError::Unauthorized("Session invalid".into()));
         }
@@ -144,9 +203,10 @@ pub fn load_auth_user(state: &AppState, headers: &HeaderMap) -> ApiResult<AuthUs
         Some(enc) => match state.crypto.decrypt_str_checked(enc) {
             Ok((cookies, used_legacy)) if !cookies.trim().is_empty() => {
                 if used_legacy {
+                    migrated = true;
                     if let Ok(reencrypted) = state.crypto.encrypt_str(&cookies) {
                         let _ = state.db.compare_and_swap_session_seerr_cookies(
-                            &token_hash,
+                            token_hash,
                             enc,
                             &reencrypted,
                         );
@@ -165,16 +225,29 @@ pub fn load_auth_user(state: &AppState, headers: &HeaderMap) -> ApiResult<AuthUs
 
     if state
         .session_last_seen_throttle
-        .should_touch(&token_hash, SESSION_LAST_SEEN_INTERVAL)
+        .should_touch(token_hash, SESSION_LAST_SEEN_INTERVAL)
     {
-        let _ = state.db.touch_session_last_seen(&token_hash);
+        let _ = state.db.touch_session_last_seen(token_hash);
     }
 
-    Ok(AuthUser {
+    let auth_user = AuthUser {
         session,
         jf_access_token,
         seerr_cookies,
-    })
+    };
+
+    if !migrated {
+        if let Ok(expires_at_utc) = DateTime::parse_from_rfc3339(&auth_user.session.expires_at) {
+            state.auth_session_cache.insert_if_generation(
+                token_hash.to_string(),
+                auth_user.clone(),
+                expires_at_utc.with_timezone(&Utc),
+                cache_gen,
+            );
+        }
+    }
+
+    Ok(auth_user)
 }
 
 pub fn request_is_secure(config: &Config, headers: &HeaderMap) -> bool {
@@ -250,7 +323,7 @@ pub fn request_is_secure_for_peer(
 /// its explicit upgrade check in `chat::ws_handler`.
 pub async fn csrf_origin_middleware(
     State(state): State<Arc<AppState>>,
-    req: Request,
+    mut req: Request,
     next: Next,
 ) -> Response {
     if matches!(
@@ -276,6 +349,7 @@ pub async fn csrf_origin_middleware(
             if let Err(err) = verify_csrf_origin_for_peer(&state.config, req.headers(), peer) {
                 return err.into_response();
             }
+            req.extensions_mut().insert(CsrfVerified);
         }
     }
     next.run(req).await
@@ -312,6 +386,13 @@ pub fn verify_csrf_origin_for_peer(
 
     if candidate_raw.eq_ignore_ascii_case("null") {
         return Err(ApiError::Forbidden("Cross-origin request rejected".into()));
+    }
+
+    // Zero-alloc exact-match fast path against canonicalized `public_origin`.
+    if let Some(ref pub_origin) = config.public_origin {
+        if candidate_raw == pub_origin {
+            return Ok(());
+        }
     }
 
     let Some(candidate_origin) = extract_origin(candidate_raw) else {
@@ -428,10 +509,13 @@ async fn login_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     remote: OptionalConnectInfo,
+    csrf: MaybeCsrfVerified,
     Json(req): Json<LoginRequest>,
 ) -> ApiResult<Response> {
     let peer = remote.0;
-    verify_csrf_origin_for_peer(&state.config, &headers, peer)?;
+    if !csrf.0 {
+        verify_csrf_origin_for_peer(&state.config, &headers, peer)?;
+    }
 
     let username = req.username.trim();
     if username.is_empty() || username.chars().count() > 128 {
@@ -598,12 +682,15 @@ async fn logout_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     remote: OptionalConnectInfo,
+    csrf: MaybeCsrfVerified,
 ) -> ApiResult<Response> {
     let peer = remote.0;
-    verify_csrf_origin_for_peer(&state.config, &headers, peer)?;
+    if !csrf.0 {
+        verify_csrf_origin_for_peer(&state.config, &headers, peer)?;
+    }
 
-    if let Some(raw_token) = extract_session_token(&headers) {
-        let token_hash = Crypto::hash_token(&raw_token);
+    if let Some(raw_token) = extract_session_token_ref(&headers) {
+        let token_hash = Crypto::hash_token(raw_token);
         state.session_validation_cache.invalidate(&token_hash);
         state.session_last_seen_throttle.invalidate(&token_hash);
         let db = state.db.clone();
@@ -617,6 +704,7 @@ async fn logout_handler(
         .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))?;
         if let Some(session) = session {
             state.chat.disconnect_session(&session.user.id, &token_hash);
+            state.player.invalidate_user_caches(&session.user.id);
             let handles = state.player.drain_session(&token_hash);
             let logouts = match state.crypto.decrypt_str(&session.jf_token_enc) {
                 Ok(jf_token) => vec![crate::player::DeferredJfLogout {
@@ -719,10 +807,13 @@ async fn revoke_session_handler(
     mut auth: AuthUser,
     headers: HeaderMap,
     remote: OptionalConnectInfo,
+    csrf: MaybeCsrfVerified,
     Path(session_id): Path<String>,
 ) -> ApiResult<Response> {
     let peer = remote.0;
-    verify_csrf_origin_for_peer(&state.config, &headers, peer)?;
+    if !csrf.0 {
+        verify_csrf_origin_for_peer(&state.config, &headers, peer)?;
+    }
     crate::jellyfin::revalidate_session(&state, &mut auth, false).await?;
 
     let target_id = session_id.trim().to_string();
@@ -796,9 +887,12 @@ async fn revoke_other_sessions_handler(
     mut auth: AuthUser,
     headers: HeaderMap,
     remote: OptionalConnectInfo,
+    csrf: MaybeCsrfVerified,
 ) -> ApiResult<Response> {
     let peer = remote.0;
-    verify_csrf_origin_for_peer(&state.config, &headers, peer)?;
+    if !csrf.0 {
+        verify_csrf_origin_for_peer(&state.config, &headers, peer)?;
+    }
     crate::jellyfin::revalidate_session(&state, &mut auth, false).await?;
 
     let db = state.db.clone();

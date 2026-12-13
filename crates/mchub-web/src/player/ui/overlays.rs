@@ -1,7 +1,7 @@
 //! Full-stage and floating overlays: resume prompt, skip segment, Up Next, end card,
 //! error recovery (with offline detection & auto-retry), playback stats, and keyboard shortcuts.
 
-use gloo_timers::callback::Timeout;
+use gloo_timers::callback::{Interval, Timeout};
 use leptos::prelude::*;
 use mchub_models::{ticks_to_secs, MediaSegmentKind, PlayerQueueEntry};
 use web_sys::{FocusEvent, KeyboardEvent, MouseEvent, PointerEvent};
@@ -12,10 +12,14 @@ use crate::player::{PlayerController, PlayerStatus, StartAt, UpNextReason};
 
 use super::controls::{on_osd_focusin, on_osd_focusout};
 use super::format::{
-    episode_code, episode_short_badge, format_bitrate, format_bitrate_f64, format_duration_short,
-    format_remaining, format_time, progress_ratio, segment_kind_label, segment_skip_label, MINUS,
+    episode_short_badge, format_bitrate, format_bitrate_f64, format_duration_short,
+    format_end_clock, format_episode_code_padded, format_item_subtitle, format_remaining,
+    format_time, progress_ratio, segment_kind_label, segment_skip_label, MINUS,
 };
-use super::state::{exit_watch, focus_initial_in, trap_tab_focus, FeedbackSide, UiState};
+use super::state::{
+    active_element_is_focus_visible, bool_attr, exit_watch, focus_initial_in, set_if_changed,
+    trap_tab_focus, FeedbackSide, UiState,
+};
 
 fn is_navigator_offline() -> bool {
     web_sys::window()
@@ -23,27 +27,68 @@ fn is_navigator_offline() -> bool {
         .unwrap_or(false)
 }
 
+#[derive(Clone, PartialEq)]
+struct ResumeCardData {
+    title: String,
+    subtitle: Option<String>,
+    official_rating: Option<String>,
+    overview: Option<String>,
+    runtime_short: Option<String>,
+    backdrop: Option<String>,
+    resume_secs: f64,
+    runtime_secs: Option<f64>,
+    has_resume: bool,
+}
+
 #[component]
 pub fn ResumeOverlay(controller: PlayerController) -> impl IntoView {
     let primary_btn = NodeRef::<leptos::html::Button>::new();
+    let card_ref = NodeRef::<leptos::html::Div>::new();
     let backdrop_failed = RwSignal::new(false);
     let focus_timer = StoredValue::new_local(Option::<Timeout>::None);
+    let resume_clock_tick = RwSignal::new(0u64);
+    let resume_clock_timer = StoredValue::new_local(Option::<Interval>::None);
 
     on_cleanup(move || {
         let _ = focus_timer.try_update_value(|slot| slot.take());
+        let _ = resume_clock_timer.try_update_value(|slot| slot.take());
+    });
+
+    let awaiting_start = Memo::new(move |_| controller.status.get() == PlayerStatus::AwaitingStart);
+
+    // 15s live end-time updater strictly while the Resume card is open.
+    Effect::new(move |_| {
+        let _ = resume_clock_timer.try_update_value(|slot| slot.take());
+        if awaiting_start.get() {
+            let interval = Interval::new(15_000, move || {
+                let _ = resume_clock_tick.try_update(|n| *n = n.wrapping_add(1));
+            });
+            let _ = resume_clock_timer.try_set_value(Some(interval));
+        }
     });
 
     Effect::new(move |_| {
         let _ = controller
             .item
             .with(|i| i.as_ref().map(|x| x.item.id.clone()));
-        backdrop_failed.set(false);
+        set_if_changed(backdrop_failed, false);
     });
 
+    // Focus the primary CTA when opened via keyboard; on pointer open focus the card container
+    // so Chromium never paints an unsolicited `:focus-visible` ring over the Resume CTA.
     Effect::new(move |_| {
-        if controller.status.get() == PlayerStatus::AwaitingStart {
+        if awaiting_start.get() {
+            let kb_nav = active_element_is_focus_visible();
             let timer = Timeout::new(0, move || {
-                if let Some(btn) = primary_btn.try_get_untracked().flatten() {
+                if kb_nav {
+                    if let Some(btn) = primary_btn.try_get_untracked().flatten() {
+                        let _ = btn.focus();
+                        return;
+                    }
+                }
+                if let Some(card) = card_ref.try_get_untracked().flatten() {
+                    let _ = card.focus();
+                } else if let Some(btn) = primary_btn.try_get_untracked().flatten() {
                     let _ = btn.focus();
                 }
             });
@@ -53,28 +98,45 @@ pub fn ResumeOverlay(controller: PlayerController) -> impl IntoView {
         }
     });
 
-    view! {
-        {move || {
-            if controller.status.get() != PlayerStatus::AwaitingStart {
-                return None;
-            }
-            let item = controller.item.get()?.item;
+    // Extract only the Resume card fields via `.with(...)` (zero full `PlayerItemResponse` clone).
+    let card_data = Memo::new(move |_| -> Option<ResumeCardData> {
+        if !awaiting_start.get() {
+            return None;
+        }
+        let autoplay_blocked = controller.autoplay_blocked.get();
+        controller.item.with(|opt| {
+            let item = &opt.as_ref()?.item;
             let resume_secs = ticks_to_secs(item.resume_position_ticks);
-            // When the browser blocked autoplay the media is already attached at its start
-            // position, so offer a single Play card instead of the resume choice.
-            let has_resume = !controller.autoplay_blocked.get()
-                && item.resume_position_ticks > 0
-                && resume_secs >= 1.0;
+            let has_resume =
+                !autoplay_blocked && item.resume_position_ticks > 0 && resume_secs >= 1.0;
             let runtime_secs = item.runtime_ticks.map(ticks_to_secs);
-            let progress_pct = runtime_secs
-                .and_then(|dur| progress_ratio(0.0, dur, resume_secs))
-                .map(|r| (r * 100.0).clamp(0.0, 100.0));
             let runtime_short = item
                 .runtime_ticks
                 .map(format_duration_short)
                 .filter(|s| !s.is_empty());
-            let backdrop = item.backdrop_url.clone().or_else(|| item.image_url.clone());
-            let title = item.title.clone();
+            Some(ResumeCardData {
+                title: item.title.clone(),
+                subtitle: format_item_subtitle(item),
+                official_rating: item.official_rating.clone(),
+                overview: item.overview.clone(),
+                runtime_short,
+                backdrop: item.backdrop_url.clone().or_else(|| item.image_url.clone()),
+                resume_secs,
+                runtime_secs,
+                has_resume,
+            })
+        })
+    });
+
+    view! {
+        {move || {
+            let data = card_data.get()?;
+            let resume_secs = data.resume_secs;
+            let runtime_secs = data.runtime_secs;
+            let progress_ratio_val = runtime_secs
+                .and_then(|dur| progress_ratio(0.0, dur, resume_secs));
+            let backdrop = data.backdrop;
+            let title = data.title;
             let play_aria = format!("Play {title}");
 
             Some(view! {
@@ -85,7 +147,8 @@ pub fn ResumeOverlay(controller: PlayerController) -> impl IntoView {
                                 class="mh-player-backdrop-img"
                                 src=url.clone()
                                 alt=""
-                                on:error=move |_| backdrop_failed.set(true)
+                                decoding="async"
+                                on:error=move |_| set_if_changed(backdrop_failed, true)
                             />
                         }),
                         _ => None,
@@ -96,7 +159,7 @@ pub fn ResumeOverlay(controller: PlayerController) -> impl IntoView {
                         <button
                             id="mhp-overlay-back"
                             type="button"
-                            class="mh-player-bar-btn"
+                            class="mh-player-bar-btn mh-player-overlay-back"
                             aria-label="Back"
                             on:click=move |_| exit_watch(controller)
                         >
@@ -106,32 +169,51 @@ pub fn ResumeOverlay(controller: PlayerController) -> impl IntoView {
                     </div>
 
                     <div class="mh-player-stage-scroll af-v2-scroll">
-                        {if has_resume {
+                        {if data.has_resume {
                             view! {
-                                <div class="mh-player-card mh-player-card--resume">
+                                <div
+                                    class="mh-player-card mh-player-card--resume"
+                                    node_ref=card_ref
+                                    tabindex="-1"
+                                >
                                     <div class="mh-player-card-meta">
-                                        {item.subtitle.map(|sub| view! { <span>{sub}</span> })}
-                                        {item.official_rating.map(|r| view! { <span class="mh-player-card-badge">{r}</span> })}
-                                        {runtime_short.map(|rt| view! { <span class="mh-player-card-badge">{rt}</span> })}
+                                        {data.subtitle.map(|sub| view! { <span>{sub}</span> })}
+                                        {data.official_rating.map(|r| view! { <span class="mh-player-card-badge">{r}</span> })}
+                                        {data.runtime_short.map(|rt| view! { <span class="mh-player-card-badge">{rt}</span> })}
                                     </div>
                                     <h1 class="mh-player-card-title">{title}</h1>
-                                    {item.overview.map(|ov| view! { <p class="mh-player-card-detail">{ov}</p> })}
+                                    {data.overview.map(|ov| view! { <p class="mh-player-card-detail">{ov}</p> })}
 
-                                    {progress_pct.map(|pct| {
-                                        let left_label = runtime_secs.map(|dur| {
-                                            format!("{} left", format_remaining(resume_secs, dur).trim_start_matches('\u{2212}'))
-                                        });
+                                    {progress_ratio_val.map(|ratio| {
+                                        let right_label = move || -> Option<String> {
+                                            let _ = resume_clock_tick.get();
+                                            let dur = runtime_secs?;
+                                            let left = format!(
+                                                "{} left",
+                                                format_remaining(resume_secs, dur)
+                                                    .trim_start_matches(MINUS)
+                                            );
+                                            Some(match format_end_clock(
+                                                resume_secs,
+                                                dur,
+                                                controller.playback_rate.get(),
+                                                js_sys::Date::now(),
+                                            ) {
+                                                Some(clock) => format!("{left} · Ends at {clock}"),
+                                                None => left,
+                                            })
+                                        };
                                         view! {
                                             <div class="mh-player-resume-progress">
                                                 <div class="mh-player-resume-track" aria-hidden="true">
                                                     <span
                                                         class="mh-player-resume-fill"
-                                                        style:width=format!("{pct:.1}%")
+                                                        style:transform=format!("scaleX({ratio:.4})")
                                                     ></span>
                                                 </div>
                                                 <div class="mh-player-resume-times">
                                                     <span>{format!("{} watched", format_time(resume_secs))}</span>
-                                                    {left_label.map(|l| view! { <span>{l}</span> })}
+                                                    {move || right_label().map(|l| view! { <span>{l}</span> })}
                                                 </div>
                                             </div>
                                         }
@@ -163,11 +245,15 @@ pub fn ResumeOverlay(controller: PlayerController) -> impl IntoView {
                             .into_any()
                         } else {
                             view! {
-                                <div class="mh-player-card mh-player-card--autoplay">
+                                <div
+                                    class="mh-player-card mh-player-card--autoplay"
+                                    node_ref=card_ref
+                                    tabindex="-1"
+                                >
                                     <div class="mh-player-card-meta">
-                                        {item.subtitle.map(|sub| view! { <span>{sub}</span> })}
-                                        {item.official_rating.map(|r| view! { <span class="mh-player-card-badge">{r}</span> })}
-                                        {runtime_short.map(|rt| view! { <span class="mh-player-card-badge">{rt}</span> })}
+                                        {data.subtitle.map(|sub| view! { <span>{sub}</span> })}
+                                        {data.official_rating.map(|r| view! { <span class="mh-player-card-badge">{r}</span> })}
+                                        {data.runtime_short.map(|rt| view! { <span class="mh-player-card-badge">{rt}</span> })}
                                     </div>
                                     <h1 class="mh-player-card-title">{title}</h1>
                                     <p class="mh-player-card-detail">
@@ -209,7 +295,8 @@ fn UpNextThumb(entry: PlayerQueueEntry) -> impl IntoView {
                         class="mh-player-upnext-thumb-img"
                         src=url.clone()
                         alt=""
-                        on:error=move |_| failed.set(true)
+                        decoding="async"
+                        on:error=move |_| set_if_changed(failed, true)
                     />
                 }
                 .into_any(),
@@ -226,7 +313,7 @@ fn UpNextThumb(entry: PlayerQueueEntry) -> impl IntoView {
 }
 
 fn up_next_eyebrow(entry: &PlayerQueueEntry) -> String {
-    match episode_code(entry.season_number, entry.episode_number, false) {
+    match format_episode_code_padded(entry.season_number, entry.episode_number) {
         Some(code) => format!("Up next · {code}"),
         None => "Up next".to_string(),
     }
@@ -240,7 +327,7 @@ const SKIP_AFTER_CANCEL_GUARD_MS: f64 = 500.0;
 pub fn CornerActionStack(
     controller: PlayerController,
     ui: UiState,
-    osd_visible: Signal<bool>,
+    osd_visible: Memo<bool>,
 ) -> impl IntoView {
     let countdown_peak = RwSignal::new(Option::<(String, u32)>::None);
     // Whether the latest press on the stack began while the controls were hidden.
@@ -257,8 +344,7 @@ pub fn CornerActionStack(
     };
 
     Effect::new(move |_| {
-        let up = controller.up_next.get();
-        match up {
+        controller.up_next.with(|up| match up.as_ref() {
             Some(state) => {
                 if let Some(secs) = state.countdown_secs {
                     countdown_peak.update(|slot| match slot {
@@ -271,25 +357,69 @@ pub fn CornerActionStack(
                     });
                 }
             }
-            None => countdown_peak.set(None),
-        }
+            None => {
+                if countdown_peak.with_untracked(Option::is_some) {
+                    countdown_peak.set(None);
+                }
+            }
+        });
     });
 
-    let up_next_showing = Memo::new(move |_| {
-        !ui.repeat_one.get()
-            && controller.status.get() != PlayerStatus::Ended
-            && controller.up_next.with(|u| {
-                u.as_ref()
-                    .is_some_and(|st| st.reason != UpNextReason::Ended)
-            })
+    // Gate Up Next card mount strictly on `PlayerQueueEntry` (ignoring `countdown_secs` & `status`!)
+    // so countdown ticks update only the text and GPU `scaleX` bar in place without dropping clicks.
+    let up_next_entry = Memo::new(move |_| -> Option<PlayerQueueEntry> {
+        if ui.repeat_one.get() || controller.status.get() == PlayerStatus::Ended {
+            return None;
+        }
+        controller.up_next.with(|u| {
+            let st = u.as_ref()?;
+            (st.reason != UpNextReason::Ended).then(|| st.entry.clone())
+        })
+    });
+
+    let up_next_showing = Memo::new(move |_| up_next_entry.with(Option::is_some));
+
+    let active_skip_kind = Memo::new(move |_| -> Option<MediaSegmentKind> {
+        let status = controller.status.get();
+        if !matches!(
+            status,
+            PlayerStatus::Playing | PlayerStatus::Paused | PlayerStatus::Buffering
+        ) {
+            return None;
+        }
+        let kind = controller
+            .active_segment
+            .with(|s| s.as_ref().map(|x| x.kind))?;
+        // When the Up Next card is showing, "Play now" supersedes "Skip credits".
+        if kind == MediaSegmentKind::Outro && up_next_showing.get() {
+            return None;
+        }
+        Some(kind)
+    });
+
+    let countdown_secs = Memo::new(move |_| {
+        controller
+            .up_next
+            .with(|u| u.as_ref().and_then(|st| st.countdown_secs))
+    });
+    let is_paused = Memo::new(move |_| controller.status.get() == PlayerStatus::Paused);
+    let countdown_ratio = Memo::new(move |_| -> Option<f64> {
+        let secs = countdown_secs.get()?;
+        let entry_id = up_next_entry.with(|e| e.as_ref().map(|x| x.id.clone()))?;
+        let peak = countdown_peak.with(|slot| {
+            slot.as_ref()
+                .filter(|(id, _)| *id == entry_id)
+                .map_or(secs.max(1), |(_, p)| (*p).max(1))
+        });
+        Some((f64::from(secs) / f64::from(peak)).clamp(0.0, 1.0))
     });
 
     view! {
         <div
             class="mh-player-corner-stack"
-            data-osd-visible=move || osd_visible.get().to_string()
-            data-has-panel=move || ui.active_panel.get().is_some().to_string()
-            data-menu-open=move || ui.active_menu.get().is_some().to_string()
+            data-osd-visible=move || bool_attr(osd_visible.get())
+            data-has-panel=move || bool_attr(ui.active_panel.get().is_some())
+            data-menu-open=move || bool_attr(ui.active_menu.get().is_some())
             on:pointerdown=move |_ev: PointerEvent| {
                 // Revealing the controls raises this stack above the dock and brings the dock
                 // over the spot being pressed, so a tap on Skip or Up Next while they're hidden
@@ -300,7 +430,7 @@ pub fn CornerActionStack(
                 if hidden {
                     return;
                 }
-                ui.pointer_down_in_chrome.set(true);
+                set_if_changed(ui.pointer_down_in_chrome, true);
                 ui.bump_osd(controller);
             }
             on:click=move |ev: MouseEvent| {
@@ -313,97 +443,80 @@ pub fn CornerActionStack(
             on:focusin=move |ev: FocusEvent| on_osd_focusin(&ev, ui, controller)
             on:focusout=move |ev: FocusEvent| on_osd_focusout(&ev, ui, controller)
         >
-            {move || {
-                let status = controller.status.get();
-                if !matches!(status, PlayerStatus::Playing | PlayerStatus::Paused | PlayerStatus::Buffering) {
-                    return None;
-                }
-                let seg = controller.active_segment.get()?;
-                // When the Up Next card is showing, "Play now" supersedes "Skip credits".
-                if seg.kind == MediaSegmentKind::Outro && up_next_showing.get() {
-                    return None;
-                }
-                let label = segment_skip_label(seg.kind);
-                let kind_name = segment_kind_label(seg.kind);
-                Some(view! {
-                    <button
-                        id="mhp-btn-skip-segment"
-                        type="button"
-                        class="mh-player-skip-btn"
-                        aria-label=label
-                        on:click=move |ev: MouseEvent| {
-                            if ev.detail() > 0 && js_sys::Date::now() < skip_ignored_until.get_value() {
-                                return;
-                            }
-                            controller.skip_segment();
-                            ui.show_feedback(FeedbackSide::Right, format!("Skipped {kind_name}"), false);
-                            ui.announce(format!("Skipped {kind_name}"));
-                            // The button goes away with the segment, so focus moves to the stage
-                            // for keyboard and pointer alike (as Esc does).
-                            ui.focus_in_osd.set(false);
-                            ui.focus_stage();
-                            reveal_after(&ev);
+            <Show when=move || active_skip_kind.get().is_some()>
+                <button
+                    id="mhp-btn-skip-segment"
+                    type="button"
+                    class="mh-player-skip-btn"
+                    aria-label=move || {
+                        active_skip_kind
+                            .get()
+                            .map_or("Skip segment", segment_skip_label)
+                    }
+                    on:click=move |ev: MouseEvent| {
+                        if ev.detail() > 0 && js_sys::Date::now() < skip_ignored_until.get_value() {
+                            return;
                         }
-                    >
-                        <span>{label}</span>
-                        <Icon name=IconName::SkipForward class="af-icon--sm" />
-                        <kbd class="mh-player-skip-kbd" aria-hidden="true">"S"</kbd>
-                    </button>
-                })
-            }}
+                        let kind_name = active_skip_kind
+                            .get_untracked()
+                            .map_or("Segment", segment_kind_label);
+                        controller.skip_segment();
+                        ui.show_feedback(FeedbackSide::Right, format!("Skipped {kind_name}"), false);
+                        ui.announce(format!("Skipped {kind_name}"));
+                        // The button goes away with the segment, so focus moves to the stage
+                        // for keyboard and pointer alike (as Esc does).
+                        set_if_changed(ui.focus_in_osd, false);
+                        ui.focus_stage();
+                        reveal_after(&ev);
+                    }
+                >
+                    <span>
+                        {move || {
+                            active_skip_kind
+                                .get()
+                                .map_or("Skip segment", segment_skip_label)
+                        }}
+                    </span>
+                    <Icon name=IconName::SkipForward class="af-icon--sm" />
+                    <kbd class="mh-player-skip-kbd" aria-hidden="true">"S"</kbd>
+                </button>
+            </Show>
 
             {move || {
-                if ui.repeat_one.get() {
-                    return None;
-                }
-                let up = controller.up_next.get()?;
-                if up.reason == UpNextReason::Ended
-                    || controller.status.get() == PlayerStatus::Ended
-                {
-                    return None;
-                }
-                let eyebrow = up_next_eyebrow(&up.entry);
-                let title = up.entry.title.clone();
-                let entry_for_thumb = up.entry.clone();
-                let countdown = up.countdown_secs;
-                let bar_pct = countdown.map(|secs| {
-                    let peak = countdown_peak
-                        .get()
-                        .filter(|(id, _)| *id == up.entry.id)
-                        .map_or(secs.max(1), |(_, p)| p.max(1));
-                    (f64::from(secs) / f64::from(peak) * 100.0).clamp(0.0, 100.0)
-                });
+                let entry = up_next_entry.get()?;
+                let eyebrow = up_next_eyebrow(&entry);
+                let title = entry.title.clone();
                 Some(view! {
                     <aside class="mh-player-upnext" aria-label="Up next">
                         <div class="mh-player-upnext-top">
-                            <UpNextThumb entry=entry_for_thumb />
+                            <UpNextThumb entry=entry />
                             <div class="mh-player-upnext-copy">
                                 <span class="mh-player-upnext-eyebrow">{eyebrow}</span>
                                 <h2 class="mh-player-upnext-title">{title}</h2>
-                                {countdown.map(|secs| {
-                                    let is_paused = controller.status.get() == PlayerStatus::Paused;
-                                    view! {
-                                        <span class="mh-player-upnext-count">
-                                            {if is_paused {
+                                <Show when=move || countdown_secs.get().is_some()>
+                                    <span class="mh-player-upnext-count">
+                                        {move || {
+                                            let secs = countdown_secs.get().unwrap_or(0);
+                                            if is_paused.get() {
                                                 format!("Paused · {secs} s left")
                                             } else {
                                                 format!("Starting in {secs} s")
-                                            }}
-                                        </span>
-                                    }
-                                })}
+                                            }
+                                        }}
+                                    </span>
+                                </Show>
                             </div>
                         </div>
-                        {bar_pct.map(|pct| {
-                            view! {
-                                <div class="mh-player-upnext-track" aria-hidden="true">
-                                    <span
-                                        class="mh-player-upnext-fill"
-                                        style:width=format!("{pct:.1}%")
-                                    ></span>
-                                </div>
-                            }
-                        })}
+                        <Show when=move || countdown_ratio.get().is_some()>
+                            <div class="mh-player-upnext-track" aria-hidden="true">
+                                <span
+                                    class="mh-player-upnext-fill"
+                                    style:transform=move || {
+                                        format!("scaleX({:.4})", countdown_ratio.get().unwrap_or(0.0))
+                                    }
+                                ></span>
+                            </div>
+                        </Show>
                         <div class="mh-player-upnext-actions">
                             <button
                                 id="mhp-btn-upnext-play"
@@ -423,7 +536,7 @@ pub fn CornerActionStack(
                                     skip_ignored_until
                                         .set_value(js_sys::Date::now() + SKIP_AFTER_CANCEL_GUARD_MS);
                                     // The card goes away, so focus moves to the stage.
-                                    ui.focus_in_osd.set(false);
+                                    set_if_changed(ui.focus_in_osd, false);
                                     ui.focus_stage();
                                     reveal_after(&ev);
                                 }
@@ -447,11 +560,28 @@ pub fn EndCardOverlay(controller: PlayerController) -> impl IntoView {
         let _ = focus_timer.try_update_value(|slot| slot.take());
     });
 
+    let ended = Memo::new(move |_| controller.status.get() == PlayerStatus::Ended);
+    // Gate EndCard's Up Next card strictly on `PlayerQueueEntry` (ignoring `countdown_secs` ticks!)
+    let end_up_next_entry = Memo::new(move |_| -> Option<PlayerQueueEntry> {
+        if !ended.get() {
+            return None;
+        }
+        controller
+            .up_next
+            .with(|u| u.as_ref().map(|st| st.entry.clone()))
+    });
+    let current_meta = Memo::new(move |_| -> (String, Option<String>) {
+        controller.item.with(|opt| match opt.as_ref() {
+            Some(resp) => (resp.item.title.clone(), format_item_subtitle(&resp.item)),
+            None => (String::new(), None),
+        })
+    });
+
     // Move focus to primary CTA on entering Ended and also when cancelling Up Next swaps the card.
     Effect::new(move |_| {
-        let ended = controller.status.get() == PlayerStatus::Ended;
-        let _has_up_next = controller.up_next.with(Option::is_some);
-        if ended {
+        let is_ended = ended.get();
+        let _has_up_next = end_up_next_entry.with(Option::is_some);
+        if is_ended {
             let timer = Timeout::new(0, move || {
                 if let Some(btn) = primary_btn.try_get_untracked().flatten() {
                     let _ = btn.focus();
@@ -464,43 +594,31 @@ pub fn EndCardOverlay(controller: PlayerController) -> impl IntoView {
     });
 
     view! {
-        {move || {
-            if controller.status.get() != PlayerStatus::Ended {
-                return None;
-            }
-            let up = controller.up_next.get();
-            let current = controller.item.get().map(|i| i.item);
-            let title = current.as_ref().map(|i| i.title.clone()).unwrap_or_default();
-            let subtitle = current
-                .and_then(|i| i.subtitle)
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
-            let show_top_back = up.is_some();
+        <Show when=move || ended.get()>
+            <section class="mh-player-stage-overlay" aria-label="Playback ended">
+                <div class="mh-player-backdrop-scrim" aria-hidden="true"></div>
+                <Show when=move || end_up_next_entry.with(Option::is_some)>
+                    <div class="mh-player-overlay-top">
+                        <button
+                            type="button"
+                            class="mh-player-bar-btn mh-player-overlay-back"
+                            aria-label="Back"
+                            on:click=move |_| exit_watch(controller)
+                        >
+                            <Icon name=IconName::ArrowLeft />
+                            <span>"Back"</span>
+                        </button>
+                    </div>
+                </Show>
 
-            Some(view! {
-                <section class="mh-player-stage-overlay" aria-label="Playback ended">
-                    <div class="mh-player-backdrop-scrim" aria-hidden="true"></div>
-                    {show_top_back.then(|| view! {
-                        <div class="mh-player-overlay-top">
-                            <button
-                                type="button"
-                                class="mh-player-bar-btn"
-                                aria-label="Back"
-                                on:click=move |_| exit_watch(controller)
-                            >
-                                <Icon name=IconName::ArrowLeft />
-                                <span>"Back"</span>
-                            </button>
-                        </div>
-                    })}
-
-                    <div class="mh-player-stage-scroll af-v2-scroll">
-                        {match up {
-                            Some(next_state) => {
-                                let eyebrow = up_next_eyebrow(&next_state.entry);
-                                let next_title = next_state.entry.title.clone();
-                                let runtime = next_state
-                                    .entry
+                <div class="mh-player-stage-scroll af-v2-scroll">
+                    {move || {
+                        let (title, subtitle) = current_meta.get();
+                        match end_up_next_entry.get() {
+                            Some(entry) => {
+                                let eyebrow = up_next_eyebrow(&entry);
+                                let next_title = entry.title.clone();
+                                let runtime = entry
                                     .runtime_ticks
                                     .map(format_duration_short)
                                     .filter(|s| !s.is_empty());
@@ -581,11 +699,11 @@ pub fn EndCardOverlay(controller: PlayerController) -> impl IntoView {
                                 }
                                 .into_any()
                             }
-                        }}
-                    </div>
-                </section>
-            })
-        }}
+                        }
+                    }}
+                </div>
+            </section>
+        </Show>
     }
 }
 
@@ -596,10 +714,10 @@ pub fn ErrorOverlay(controller: PlayerController, ui: UiState) -> impl IntoView 
     let is_offline = RwSignal::new(is_navigator_offline());
 
     let offline_handle = window_event_listener(leptos::ev::offline, move |_| {
-        let _ = is_offline.try_set(true);
+        set_if_changed(is_offline, true);
     });
     let online_handle = window_event_listener(leptos::ev::online, move |_| {
-        let _ = is_offline.try_set(false);
+        set_if_changed(is_offline, false);
         // Only errors that offer "Try again" retry on their own; a codec or permission error
         // would just fail the same way again.
         let recoverable = controller
@@ -622,10 +740,7 @@ pub fn ErrorOverlay(controller: PlayerController, ui: UiState) -> impl IntoView 
         let _err = controller.error.get();
         let _off = is_offline.get();
         if is_err {
-            let now_offline = is_navigator_offline();
-            if is_offline.get_untracked() != now_offline {
-                is_offline.set(now_offline);
-            }
+            set_if_changed(is_offline, is_navigator_offline());
             let timer = Timeout::new(0, move || {
                 if let Some(section) = section_ref.try_get_untracked().flatten() {
                     focus_initial_in(
@@ -657,12 +772,7 @@ pub fn ErrorOverlay(controller: PlayerController, ui: UiState) -> impl IntoView 
                 if t.is_empty() {
                     return None;
                 }
-                let sub = item
-                    .subtitle
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty() && *s != t)
-                    .map(str::to_string);
+                let sub = format_item_subtitle(item).filter(|s| s != t);
                 Some((t.to_string(), sub))
             });
             let title = if offline_retry {
@@ -775,245 +885,354 @@ pub fn ErrorOverlay(controller: PlayerController, ui: UiState) -> impl IntoView 
 pub fn StatsPanel(
     controller: PlayerController,
     ui: UiState,
-    osd_visible: Signal<bool>,
+    osd_visible: Memo<bool>,
 ) -> impl IntoView {
-    view! {
-        {move || {
-            if !ui.stats_open.get()
-                || matches!(
-                    controller.status.get(),
-                    PlayerStatus::AwaitingStart | PlayerStatus::Ended | PlayerStatus::Error
-                )
-            {
-                return None;
-            }
-            let stats = controller.stats.get();
-            let session = controller.session.get();
-            let selected_audio = controller.selected_audio.get();
-            let transcoding = stats.server.as_ref().and_then(|s| s.transcoding.as_ref());
+    let stats_visible = Memo::new(move |_| {
+        ui.stats_open.get()
+            && !matches!(
+                controller.status.get(),
+                PlayerStatus::AwaitingStart | PlayerStatus::Ended | PlayerStatus::Error
+            )
+    });
 
-            let play_method = stats
-                .server
-                .as_ref()
-                .map(|s| s.play_method)
-                .or_else(|| session.as_ref().map(|s| s.play_method))
-                .unwrap_or_default();
-            let engine = if stats.engine.trim().is_empty() {
-                "—".to_string()
-            } else {
-                stats.engine.clone()
-            };
-            let playback_val = format!("{engine} · {}", play_method.label());
+    // Fine-grained Memos reading via `.with(...)` (zero full struct clones, zero 4 Hz teardowns).
+    let playback_val = Memo::new(move |_| {
+        let (engine, server_method) = controller.stats.with(|st| {
+            (
+                st.engine.trim().to_string(),
+                st.server.as_ref().map(|s| s.play_method),
+            )
+        });
+        let play_method = server_method
+            .or_else(|| {
+                controller
+                    .session
+                    .with(|s| s.as_ref().map(|x| x.play_method))
+            })
+            .unwrap_or_default();
+        let method_label = play_method.label();
+        if engine.is_empty() {
+            method_label.to_string()
+        } else if engine.eq_ignore_ascii_case("direct")
+            && method_label.to_ascii_lowercase().starts_with("direct")
+        {
+            // Deduplicate "Direct · Direct Play" -> "Direct Play".
+            method_label.to_string()
+        } else {
+            format!("{engine} · {method_label}")
+        }
+    });
 
-            let container_val = transcoding
-                .and_then(|t| t.container.as_deref())
-                .or_else(|| session.as_ref().and_then(|s| s.container.as_deref()))
-                .map(str::to_ascii_uppercase)
-                .unwrap_or_else(|| "—".to_string());
-
-            let source_video = session.as_ref().and_then(|s| s.video.as_ref());
-            let video_val = {
-                let src_codec = source_video
-                    .and_then(|v| v.codec.as_deref())
-                    .map(str::to_ascii_uppercase);
-                let src_profile = source_video.and_then(|v| v.profile.as_deref());
-                let src_range = source_video
-                    .and_then(|v| v.video_range_type.as_deref().or(v.video_range.as_deref()))
-                    .filter(|r| !r.eq_ignore_ascii_case("SDR"));
-                let mut parts = Vec::new();
-                if let Some(c) = src_codec {
-                    if let Some(p) = src_profile {
-                        parts.push(format!("{c} {p}"));
-                    } else {
-                        parts.push(c);
-                    }
-                }
-                if let Some(r) = src_range {
-                    parts.push(r.to_string());
-                }
-                let mut text = parts.join(" · ");
-                if let Some(tc) = transcoding {
-                    if let Some(tc_codec) = tc.video_codec.as_deref() {
-                        let upper = tc_codec.to_ascii_uppercase();
-                        if tc.is_video_direct {
-                            if text.is_empty() {
-                                text = format!("{upper} (direct)");
-                            } else {
-                                text.push_str(" (direct)");
-                            }
-                        } else if text.is_empty() {
-                            text = upper;
-                        } else {
-                            text.push_str(&format!(" → {upper}"));
-                        }
-                    }
-                }
-                if text.is_empty() {
-                    "—".to_string()
-                } else {
-                    text
-                }
-            };
-
-            let audio_val = {
-                let track = session.as_ref().and_then(|s| {
-                    selected_audio
-                        .and_then(|idx| s.audio_tracks.iter().find(|t| t.index == idx))
-                        .or_else(|| s.audio_tracks.first())
-                });
-                let mut base = Vec::new();
-                if let Some(tr) = track {
-                    if let Some(c) = tr.codec.as_deref() {
-                        base.push(c.to_ascii_uppercase());
-                    }
-                    if let Some(layout) = tr.channel_layout.as_deref() {
-                        base.push(layout.to_string());
-                    } else if let Some(ch) = tr.channels {
-                        base.push(format!("{ch}ch"));
-                    }
-                }
-                let mut text = base.join(" · ");
-                if let Some(tc) = transcoding {
-                    if let Some(tc_audio) = tc.audio_codec.as_deref() {
-                        let upper = tc_audio.to_ascii_uppercase();
-                        let ch = tc
-                            .audio_channels
-                            .map(|n| format!(" {n}ch"))
-                            .unwrap_or_default();
-                        if !tc.is_audio_direct {
-                            if text.is_empty() {
-                                text = format!("{upper}{ch}");
-                            } else {
-                                text.push_str(&format!(" → {upper}{ch}"));
-                            }
-                        }
-                    }
-                }
-                if text.is_empty() {
-                    "—".to_string()
-                } else {
-                    text
-                }
-            };
-
-            let resolution_val = {
-                let dims = transcoding
-                    .and_then(|t| t.width.zip(t.height))
-                    .or_else(|| source_video.and_then(|v| v.width.zip(v.height)));
-                let fps = transcoding
-                    .and_then(|t| t.framerate)
-                    .or_else(|| source_video.and_then(|v| v.frame_rate));
-                match (dims, fps) {
-                    (Some((w, h)), Some(f)) if f.is_finite() && f > 0.0 => {
-                        format!("{w}×{h} @ {f:.2} fps")
-                    }
-                    (Some((w, h)), _) => format!("{w}×{h}"),
-                    _ => "—".to_string(),
-                }
-            };
-
-            let decoded_val = stats
-                .video_resolution
-                .or_else(|| controller.video_size.get())
-                .map(|(w, h)| format!("{w}×{h}"))
-                .unwrap_or_else(|| "—".to_string());
-
-            let bitrate_val = transcoding
-                .and_then(|t| t.bitrate)
-                .or_else(|| session.as_ref().and_then(|s| s.bitrate))
-                .map(format_bitrate)
-                .unwrap_or_else(|| "—".to_string());
-
-            let raw_reasons = transcoding
-                .map(|t| t.transcode_reasons.as_slice())
-                .filter(|r| !r.is_empty())
-                .or_else(|| {
-                    session
-                        .as_ref()
-                        .map(|s| s.transcode_reasons.as_slice())
-                        .filter(|r| !r.is_empty())
+    let container_val = Memo::new(move |_| {
+        controller
+            .stats
+            .with(|st| {
+                st.server
+                    .as_ref()
+                    .and_then(|s| s.transcoding.as_ref())
+                    .and_then(|t| t.container.as_deref())
+                    .map(str::to_ascii_uppercase)
+            })
+            .or_else(|| {
+                controller.session.with(|s| {
+                    s.as_ref()
+                        .and_then(|x| x.container.as_deref())
+                        .map(str::to_ascii_uppercase)
                 })
-                .unwrap_or(&[]);
-            let reasons: Vec<String> = raw_reasons
-                .iter()
-                .map(|r| crate::api::humanize_transcode_reason(r))
-                .filter(|r| !r.is_empty())
-                .collect();
+            })
+            .unwrap_or_else(|| "—".to_string())
+    });
 
-            let hw_accel = transcoding
+    let video_val = Memo::new(move |_| {
+        let mut text = controller.session.with(|s| {
+            let Some(v) = s.as_ref().and_then(|x| x.video.as_ref()) else {
+                return String::new();
+            };
+            let src_codec = v.codec.as_deref().map(str::to_ascii_uppercase);
+            let src_profile = v.profile.as_deref();
+            let src_range = v
+                .video_range_type
+                .as_deref()
+                .or(v.video_range.as_deref())
+                .filter(|r| !r.eq_ignore_ascii_case("SDR"));
+            let mut parts = Vec::new();
+            if let Some(c) = src_codec {
+                if let Some(p) = src_profile {
+                    parts.push(format!("{c} {p}"));
+                } else {
+                    parts.push(c);
+                }
+            }
+            if let Some(r) = src_range {
+                parts.push(r.to_string());
+            }
+            parts.join(" · ")
+        });
+        controller.stats.with(|st| {
+            if let Some(tc) = st.server.as_ref().and_then(|s| s.transcoding.as_ref()) {
+                if let Some(tc_codec) = tc.video_codec.as_deref() {
+                    let upper = tc_codec.to_ascii_uppercase();
+                    if tc.is_video_direct {
+                        if text.is_empty() {
+                            text = format!("{upper} (direct)");
+                        } else {
+                            text.push_str(" (direct)");
+                        }
+                    } else if text.is_empty() {
+                        text = upper;
+                    } else {
+                        text.push_str(&format!(" → {upper}"));
+                    }
+                }
+            }
+        });
+        if text.is_empty() {
+            "—".to_string()
+        } else {
+            text
+        }
+    });
+
+    let audio_val = Memo::new(move |_| {
+        let selected_audio = controller.selected_audio.get();
+        let mut text = controller.session.with(|s| {
+            let track = s.as_ref().and_then(|x| {
+                selected_audio
+                    .and_then(|idx| x.audio_tracks.iter().find(|t| t.index == idx))
+                    .or_else(|| x.audio_tracks.first())
+            });
+            let mut base = Vec::new();
+            if let Some(tr) = track {
+                if let Some(c) = tr.codec.as_deref() {
+                    base.push(c.to_ascii_uppercase());
+                }
+                if let Some(layout) = tr.channel_layout.as_deref() {
+                    base.push(layout.to_string());
+                } else if let Some(ch) = tr.channels {
+                    base.push(format!("{ch}ch"));
+                }
+            }
+            base.join(" · ")
+        });
+        controller.stats.with(|st| {
+            if let Some(tc) = st.server.as_ref().and_then(|s| s.transcoding.as_ref()) {
+                if let Some(tc_audio) = tc.audio_codec.as_deref() {
+                    let upper = tc_audio.to_ascii_uppercase();
+                    let ch = tc
+                        .audio_channels
+                        .map(|n| format!(" {n}ch"))
+                        .unwrap_or_default();
+                    if !tc.is_audio_direct {
+                        if text.is_empty() {
+                            text = format!("{upper}{ch}");
+                        } else {
+                            text.push_str(&format!(" → {upper}{ch}"));
+                        }
+                    }
+                }
+            }
+        });
+        if text.is_empty() {
+            "—".to_string()
+        } else {
+            text
+        }
+    });
+
+    let resolution_val = Memo::new(move |_| {
+        let (tc_dims, tc_fps) = controller.stats.with(|st| {
+            let tc = st.server.as_ref().and_then(|s| s.transcoding.as_ref());
+            (
+                tc.and_then(|t| t.width.zip(t.height)),
+                tc.and_then(|t| t.framerate),
+            )
+        });
+        let (src_dims, src_fps) = controller.session.with(|s| {
+            let v = s.as_ref().and_then(|x| x.video.as_ref());
+            (
+                v.and_then(|v| v.width.zip(v.height)),
+                v.and_then(|v| v.frame_rate),
+            )
+        });
+        let dims = tc_dims.or(src_dims);
+        let fps = tc_fps.or(src_fps);
+        match (dims, fps) {
+            (Some((w, h)), Some(f)) if f.is_finite() && f > 0.0 => {
+                format!("{w}×{h} @ {f:.2} fps")
+            }
+            (Some((w, h)), _) => format!("{w}×{h}"),
+            _ => "—".to_string(),
+        }
+    });
+
+    let decoded_val = Memo::new(move |_| {
+        controller
+            .stats
+            .with(|st| st.video_resolution)
+            .or_else(|| controller.video_size.get())
+            .map(|(w, h)| format!("{w}×{h}"))
+            .unwrap_or_else(|| "—".to_string())
+    });
+
+    let current_level = Memo::new(move |_| controller.stats.with(|st| st.current_level.clone()));
+
+    let bitrate_val = Memo::new(move |_| {
+        controller
+            .stats
+            .with(|st| {
+                st.server
+                    .as_ref()
+                    .and_then(|s| s.transcoding.as_ref())
+                    .and_then(|t| t.bitrate)
+            })
+            .or_else(|| {
+                controller
+                    .session
+                    .with(|s| s.as_ref().and_then(|x| x.bitrate))
+            })
+            .map(format_bitrate)
+            .unwrap_or_else(|| "—".to_string())
+    });
+
+    let reasons_text = Memo::new(move |_| -> Option<String> {
+        let list = controller
+            .stats
+            .with(|st| {
+                st.server
+                    .as_ref()
+                    .and_then(|s| s.transcoding.as_ref())
+                    .map(|t| t.transcode_reasons.as_slice())
+                    .filter(|r| !r.is_empty())
+                    .map(|r| {
+                        r.iter()
+                            .map(|item| crate::api::humanize_transcode_reason(item))
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                    })
+            })
+            .or_else(|| {
+                controller.session.with(|s| {
+                    s.as_ref()
+                        .map(|x| x.transcode_reasons.as_slice())
+                        .filter(|r| !r.is_empty())
+                        .map(|r| {
+                            r.iter()
+                                .map(|item| crate::api::humanize_transcode_reason(item))
+                                .filter(|s| !s.is_empty())
+                                .collect::<Vec<_>>()
+                        })
+                })
+            })
+            .unwrap_or_default();
+        (!list.is_empty()).then(|| list.join("; "))
+    });
+
+    let hw_accel = Memo::new(move |_| {
+        controller.stats.with(|st| {
+            st.server
+                .as_ref()
+                .and_then(|s| s.transcoding.as_ref())
                 .and_then(|t| t.hardware_acceleration.as_deref())
                 .filter(|s| !s.trim().is_empty())
-                .map(str::to_ascii_uppercase);
-            let transcode_pct = transcoding
+                .map(str::to_ascii_uppercase)
+        })
+    });
+
+    let transcode_pct = Memo::new(move |_| {
+        controller.stats.with(|st| {
+            st.server
+                .as_ref()
+                .and_then(|s| s.transcoding.as_ref())
                 .and_then(|t| t.completion_percentage)
                 .filter(|p| p.is_finite())
-                .map(|p| format!("{:.0}%", p.clamp(0.0, 100.0)));
+                .map(|p| format!("{:.0}%", p.clamp(0.0, 100.0)))
+        })
+    });
 
-            let frames_val = format!("{} / {}", stats.dropped_frames, stats.total_frames);
-            let buffer_val = format!("{:.1} s", stats.buffer_ahead_secs.max(0.0));
-            let bandwidth_val = stats
-                .bandwidth_estimate_bps
+    let frames_val = Memo::new(move |_| {
+        controller
+            .stats
+            .with(|st| format!("{} / {}", st.dropped_frames, st.total_frames))
+    });
+
+    let buffer_val = Memo::new(move |_| {
+        controller
+            .stats
+            .with(|st| format!("{:.1} s", st.buffer_ahead_secs.max(0.0)))
+    });
+
+    // Omit Bandwidth row entirely when no estimate is available (e.g. direct progressive play).
+    let bandwidth_val = Memo::new(move |_| {
+        controller.stats.with(|st| {
+            st.bandwidth_estimate_bps
+                .filter(|b| b.is_finite() && *b > 0.0)
                 .map(format_bitrate_f64)
-                .unwrap_or_else(|| "—".to_string());
+        })
+    });
 
-            Some(view! {
-                <section
-                    id="mhp-stats-panel"
-                    class="mh-player-stats"
-                    role="region"
-                    aria-label="Playback info"
-                    data-osd-visible=move || osd_visible.get().to_string()
-                    on:pointerdown=move |_ev: PointerEvent| {
-                        ui.pointer_down_in_chrome.set(true);
-                        ui.bump_osd(controller);
-                    }
-                    on:focusin=move |ev: FocusEvent| on_osd_focusin(&ev, ui, controller)
-                    on:focusout=move |ev: FocusEvent| on_osd_focusout(&ev, ui, controller)
-                >
-                    <div class="mh-player-stats-head">
-                        <h2 class="mh-player-stats-title">"Playback info"</h2>
-                        <button
-                            type="button"
-                            class="mh-player-stats-close"
-                            aria-label="Close playback info"
-                            on:click=move |_| {
-                                ui.stats_open.set(false);
-                                ui.announce("Playback info closed");
-                                // The panel goes away, so focus moves to the stage.
-                                ui.focus_in_osd.set(false);
-                                ui.focus_stage();
-                            }
-                        >
-                            <Icon name=IconName::X class="af-icon--sm" />
-                        </button>
-                    </div>
-                    <dl class="mh-player-stats-grid af-v2-scroll">
-                        <dt>"Playback"</dt><dd>{playback_val}</dd>
-                        <dt>"Container"</dt><dd>{container_val}</dd>
-                        <dt>"Video"</dt><dd>{video_val}</dd>
-                        <dt>"Audio"</dt><dd>{audio_val}</dd>
-                        <dt>"Stream"</dt><dd>{resolution_val}</dd>
-                        <dt>"Decoded"</dt><dd>{decoded_val}</dd>
-                        {stats.current_level.map(|lvl| view! {
-                            <dt>"Rendition"</dt><dd>{lvl}</dd>
-                        })}
-                        <dt>"Bitrate"</dt><dd>{bitrate_val}</dd>
-                        {(!reasons.is_empty()).then(|| view! {
-                            <dt>"Reason"</dt><dd class="mh-player-stats-prose">{reasons.join("; ")}</dd>
-                        })}
-                        {hw_accel.map(|hw| view! {
-                            <dt>"Hardware"</dt><dd>{hw}</dd>
-                        })}
-                        {transcode_pct.map(|pct| view! {
-                            <dt>"Transcode"</dt><dd>{pct}</dd>
-                        })}
-                        <dt>"Dropped"</dt><dd>{frames_val}</dd>
-                        <dt>"Buffer"</dt><dd>{buffer_val}</dd>
-                        <dt>"Bandwidth"</dt><dd>{bandwidth_val}</dd>
-                    </dl>
-                </section>
-            })
-        }}
+    view! {
+        <Show when=move || stats_visible.get()>
+            <section
+                id="mhp-stats-panel"
+                class="mh-player-stats"
+                role="region"
+                aria-label="Playback info"
+                data-osd-visible=move || bool_attr(osd_visible.get())
+                on:pointerdown=move |_ev: PointerEvent| {
+                    set_if_changed(ui.pointer_down_in_chrome, true);
+                    ui.bump_osd(controller);
+                }
+                on:focusin=move |ev: FocusEvent| on_osd_focusin(&ev, ui, controller)
+                on:focusout=move |ev: FocusEvent| on_osd_focusout(&ev, ui, controller)
+            >
+                <div class="mh-player-stats-head">
+                    <h2 class="mh-player-stats-title">"Playback info"</h2>
+                    <button
+                        type="button"
+                        class="mh-player-stats-close"
+                        aria-label="Close playback info"
+                        on:click=move |_| {
+                            ui.stats_open.set(false);
+                            ui.announce("Playback info closed");
+                            // The panel goes away, so focus moves to the stage.
+                            set_if_changed(ui.focus_in_osd, false);
+                            ui.focus_stage();
+                        }
+                    >
+                        <Icon name=IconName::X class="af-icon--sm" />
+                    </button>
+                </div>
+                <dl class="mh-player-stats-grid af-v2-scroll">
+                    <dt>"Playback"</dt><dd>{move || playback_val.get()}</dd>
+                    <dt>"Container"</dt><dd>{move || container_val.get()}</dd>
+                    <dt>"Video"</dt><dd>{move || video_val.get()}</dd>
+                    <dt>"Audio"</dt><dd>{move || audio_val.get()}</dd>
+                    <dt>"Stream"</dt><dd>{move || resolution_val.get()}</dd>
+                    <dt>"Decoded"</dt><dd>{move || decoded_val.get()}</dd>
+                    <Show when=move || current_level.with(Option::is_some)>
+                        <dt>"Rendition"</dt><dd>{move || current_level.get().unwrap_or_default()}</dd>
+                    </Show>
+                    <dt>"Bitrate"</dt><dd>{move || bitrate_val.get()}</dd>
+                    <Show when=move || reasons_text.with(Option::is_some)>
+                        <dt>"Reason"</dt>
+                        <dd class="mh-player-stats-prose">
+                            {move || reasons_text.get().unwrap_or_default()}
+                        </dd>
+                    </Show>
+                    <Show when=move || hw_accel.with(Option::is_some)>
+                        <dt>"Hardware"</dt><dd>{move || hw_accel.get().unwrap_or_default()}</dd>
+                    </Show>
+                    <Show when=move || transcode_pct.with(Option::is_some)>
+                        <dt>"Transcode"</dt><dd>{move || transcode_pct.get().unwrap_or_default()}</dd>
+                    </Show>
+                    <dt>"Dropped"</dt><dd>{move || frames_val.get()}</dd>
+                    <dt>"Buffer"</dt><dd>{move || buffer_val.get()}</dd>
+                    <Show when=move || bandwidth_val.with(Option::is_some)>
+                        <dt>"Bandwidth"</dt><dd>{move || bandwidth_val.get().unwrap_or_default()}</dd>
+                    </Show>
+                </dl>
+            </section>
+        </Show>
     }
 }
 
@@ -1048,109 +1267,133 @@ pub fn ShortcutsModal(controller: PlayerController, ui: UiState) -> impl IntoVie
         }
     };
 
+    // Fine-grained Memos so unrelated pref updates (like dragging volume) never rebuild the modal.
+    let skip_back_secs = Memo::new(move |_| controller.prefs.with(|p| p.skip_back_secs));
+    let skip_forward_secs = Memo::new(move |_| controller.prefs.with(|p| p.skip_forward_secs));
+    let is_live = Memo::new(move |_| controller.is_live.get());
+
+    let static_row = |keys: &'static [&'static str], desc: &'static str| {
+        view! {
+            <div class="mh-player-shortcut-row">
+                <span class="mh-player-shortcut-desc">{desc}</span>
+                <span class="mh-player-shortcut-keys">
+                    {keys
+                        .iter()
+                        .enumerate()
+                        .map(|(i, k)| {
+                            view! {
+                                {(i > 0).then(|| view! { <span class="mh-player-shortcut-or">"/"</span> })}
+                                <kbd class="mh-player-kbd">{*k}</kbd>
+                            }
+                        })
+                        .collect_view()}
+                </span>
+            </div>
+        }
+    };
+
     view! {
-        {move || {
-            if !ui.shortcuts_open.get() {
-                return None;
-            }
-            let prefs = controller.prefs.get();
-            let skip_back_desc = format!("Back {} s (Shift: larger)", prefs.skip_back_secs);
-            let skip_fwd_desc = format!("Forward {} s (Shift: larger)", prefs.skip_forward_secs);
-            let is_live = controller.is_live.get();
-
-            let row = |keys: &'static [&'static str], desc: String| {
-                view! {
-                    <div class="mh-player-shortcut-row">
-                        <span class="mh-player-shortcut-desc">{desc}</span>
-                        <span class="mh-player-shortcut-keys">
-                            {keys
-                                .iter()
-                                .enumerate()
-                                .map(|(i, k)| {
-                                    view! {
-                                        {(i > 0).then(|| view! { <span class="mh-player-shortcut-or">"/"</span> })}
-                                        <kbd class="mh-player-kbd">{*k}</kbd>
-                                    }
-                                })
-                                .collect_view()}
-                        </span>
+        <Show when=move || ui.shortcuts_open.get()>
+            <div class="mh-player-modal-layer">
+                <div
+                    class="mh-player-scrim"
+                    aria-hidden="true"
+                    on:click=move |_| ui.close_shortcuts_for(false, Some(controller))
+                ></div>
+                <div
+                    id="mhp-shortcuts-dialog"
+                    node_ref=dialog_ref
+                    class="mh-player-shortcuts"
+                    role="dialog"
+                    aria-modal="true"
+                    aria-labelledby="mhp-shortcuts-title"
+                    on:keydown=on_key_down
+                >
+                    <div class="mh-player-sheet-head">
+                        <h2 id="mhp-shortcuts-title" class="mh-player-sheet-title">
+                            "Keyboard shortcuts"
+                        </h2>
+                        <button
+                            type="button"
+                            class="mh-player-menu-close"
+                            aria-label="Close keyboard shortcuts"
+                            on:click=move |ev: MouseEvent| {
+                                ui.close_shortcuts_for(ev.detail() == 0, Some(controller));
+                            }
+                        >
+                            <Icon name=IconName::X />
+                        </button>
                     </div>
-                }
-            };
 
-            Some(view! {
-                <div class="mh-player-modal-layer">
-                    <div
-                        class="mh-player-scrim"
-                        aria-hidden="true"
-                        on:click=move |_| ui.close_shortcuts_for(false, Some(controller))
-                    ></div>
-                    <div
-                        id="mhp-shortcuts-dialog"
-                        node_ref=dialog_ref
-                        class="mh-player-shortcuts"
-                        role="dialog"
-                        aria-modal="true"
-                        aria-labelledby="mhp-shortcuts-title"
-                        on:keydown=on_key_down
-                    >
-                        <div class="mh-player-sheet-head">
-                            <h2 id="mhp-shortcuts-title" class="mh-player-sheet-title">
-                                "Keyboard shortcuts"
-                            </h2>
-                            <button
-                                type="button"
-                                class="mh-player-menu-close"
-                                aria-label="Close keyboard shortcuts"
-                                on:click=move |ev: MouseEvent| {
-                                    ui.close_shortcuts_for(ev.detail() == 0, Some(controller));
+                    <div class="mh-player-shortcuts-grid af-v2-scroll">
+                        <div class="mh-player-shortcut-col">
+                            <h3 class="mh-player-shortcut-group">"Playback"</h3>
+                            {static_row(&["Space", "K"], "Play or pause")}
+                            <div class="mh-player-shortcut-row">
+                                <span class="mh-player-shortcut-desc">
+                                    {move || format!("Back {} s (Shift: larger)", skip_back_secs.get())}
+                                </span>
+                                <span class="mh-player-shortcut-keys">
+                                    <kbd class="mh-player-kbd">"←"</kbd>
+                                    <span class="mh-player-shortcut-or">"/"</span>
+                                    <kbd class="mh-player-kbd">"J"</kbd>
+                                </span>
+                            </div>
+                            <div class="mh-player-shortcut-row">
+                                <span class="mh-player-shortcut-desc">
+                                    {move || format!("Forward {} s (Shift: larger)", skip_forward_secs.get())}
+                                </span>
+                                <span class="mh-player-shortcut-keys">
+                                    <kbd class="mh-player-kbd">"→"</kbd>
+                                    <span class="mh-player-shortcut-or">"/"</span>
+                                    <kbd class="mh-player-kbd">"L"</kbd>
+                                </span>
+                            </div>
+                            {static_row(&["PgDn", "PgUp"], "Previous / next chapter (slider: ±60 s)")}
+                            {static_row(&[",", "."], "Step frame while paused")}
+                            {static_row(&["<", ">"], "Slower or faster")}
+                            {static_row(&["0–9"], "Jump to 0–90%")}
+                            {move || {
+                                if is_live.get() {
+                                    static_row(&["End"], "Jump to live when behind").into_any()
+                                } else {
+                                    static_row(&["Home", "End"], "Start or end").into_any()
                                 }
-                            >
-                                <Icon name=IconName::X />
-                            </button>
+                            }}
+                            {static_row(&["N"], "Next episode or channel")}
+                            {static_row(&["Shift+P"], "Previous episode or channel")}
+                            {static_row(&["S"], "Skip active segment")}
                         </div>
 
-                        <div class="mh-player-shortcuts-grid af-v2-scroll">
-                            <div class="mh-player-shortcut-col">
-                                <h3 class="mh-player-shortcut-group">"Playback"</h3>
-                                {row(&["Space", "K"], "Play or pause".into())}
-                                {row(&["←", "J"], skip_back_desc)}
-                                {row(&["→", "L"], skip_fwd_desc)}
-                                {row(&["PgDn", "PgUp"], "Previous / next chapter (slider: ±60 s)".into())}
-                                {row(&[",", "."], "Step frame while paused".into())}
-                                {row(&["<", ">"], "Slower or faster".into())}
-                                {row(&["0–9"], "Jump to 0–90%".into())}
-                                {if is_live {
-                                    row(&["End"], "Jump to live when behind".into())
-                                } else {
-                                    row(&["Home", "End"], "Start or end".into())
-                                }}
-                                {row(&["N"], "Next episode or channel".into())}
-                                {row(&["Shift+P"], "Previous episode or channel".into())}
-                                {row(&["S"], "Skip active segment".into())}
+                        <div class="mh-player-shortcut-col">
+                            <h3 class="mh-player-shortcut-group">"Audio & subtitles"</h3>
+                            {static_row(&["↑", "↓"], "Volume up or down 5%")}
+                            {static_row(&["M"], "Mute or unmute")}
+                            {static_row(&["C"], "Cycle subtitles")}
+                            <div class="mh-player-shortcut-row">
+                                <span class="mh-player-shortcut-desc">
+                                    {format!("Subtitle offset {MINUS}0.1 s / +0.1 s")}
+                                </span>
+                                <span class="mh-player-shortcut-keys">
+                                    <kbd class="mh-player-kbd">"G"</kbd>
+                                    <span class="mh-player-shortcut-or">"/"</span>
+                                    <kbd class="mh-player-kbd">"H"</kbd>
+                                </span>
                             </div>
+                            {static_row(&["A"], "Cycle audio track")}
 
-                            <div class="mh-player-shortcut-col">
-                                <h3 class="mh-player-shortcut-group">"Audio & subtitles"</h3>
-                                {row(&["↑", "↓"], "Volume up or down 5%".into())}
-                                {row(&["M"], "Mute or unmute".into())}
-                                {row(&["C"], "Cycle subtitles".into())}
-                                {row(&["G", "H"], format!("Subtitle offset {MINUS}0.1 s / +0.1 s"))}
-                                {row(&["A"], "Cycle audio track".into())}
-
-                                <h3 class="mh-player-shortcut-group mh-player-shortcut-group--spaced">
-                                    "View & tools"
-                                </h3>
-                                {row(&["F"], "Fullscreen".into())}
-                                {row(&["P"], "Picture in Picture".into())}
-                                {row(&["I"], "Playback info".into())}
-                                {row(&["?"], "Keyboard shortcuts".into())}
-                                {row(&["Esc"], "Close menu or exit fullscreen".into())}
-                            </div>
+                            <h3 class="mh-player-shortcut-group mh-player-shortcut-group--spaced">
+                                "View & tools"
+                            </h3>
+                            {static_row(&["F"], "Fullscreen")}
+                            {static_row(&["P"], "Picture in Picture")}
+                            {static_row(&["I"], "Playback info")}
+                            {static_row(&["?"], "Keyboard shortcuts")}
+                            {static_row(&["Esc"], "Close menu or exit fullscreen")}
                         </div>
                     </div>
                 </div>
-            })
-        }}
+            </div>
+        </Show>
     }
 }

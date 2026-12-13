@@ -82,16 +82,31 @@ pub(crate) fn compute_auto_bitrate_bps(measured_bytes: u64, elapsed_ms: f64) -> 
     Some(clamped as u64)
 }
 
-pub(crate) fn parse_cached_auto_bitrate(raw: Option<&str>, now_ms: f64) -> Option<u64> {
+pub(crate) fn is_auto_bitrate_fresh(measured_at_ms: f64, now_ms: f64) -> bool {
+    if !measured_at_ms.is_finite() || !now_ms.is_finite() {
+        return false;
+    }
+    let age = now_ms - measured_at_ms;
+    (0.0..AUTO_BITRATE_TTL_MS).contains(&age)
+}
+
+pub(crate) fn parse_cached_auto_bitrate_entry(
+    raw: Option<&str>,
+    now_ms: f64,
+) -> Option<(u64, f64)> {
     let entry = serde_json::from_str::<CachedAutoBitrate>(raw?).ok()?;
-    if !entry.measured_at_ms.is_finite() || !now_ms.is_finite() {
+    if !is_auto_bitrate_fresh(entry.measured_at_ms, now_ms) {
         return None;
     }
-    let age = now_ms - entry.measured_at_ms;
-    if !(0.0..AUTO_BITRATE_TTL_MS).contains(&age) {
-        return None;
-    }
-    Some(entry.bps.clamp(MIN_AUTO_BITRATE_BPS, MAX_AUTO_BITRATE_BPS))
+    Some((
+        entry.bps.clamp(MIN_AUTO_BITRATE_BPS, MAX_AUTO_BITRATE_BPS),
+        entry.measured_at_ms,
+    ))
+}
+
+#[cfg(test)]
+pub(crate) fn parse_cached_auto_bitrate(raw: Option<&str>, now_ms: f64) -> Option<u64> {
+    parse_cached_auto_bitrate_entry(raw, now_ms).map(|(bps, _)| bps)
 }
 
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
@@ -154,16 +169,16 @@ pub(crate) fn flush_pending_prefs() {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn load_cached_auto_bitrate() -> Option<u64> {
+pub(crate) fn load_cached_auto_bitrate_entry(now_ms: f64) -> Option<(u64, f64)> {
     let raw = web_sys::window()
         .and_then(|w| w.session_storage().ok().flatten())
         .and_then(|s| s.get_item(AUTO_BITRATE_STORAGE_KEY).ok().flatten());
-    parse_cached_auto_bitrate(raw.as_deref(), js_sys::Date::now())
+    parse_cached_auto_bitrate_entry(raw.as_deref(), now_ms)
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn save_cached_auto_bitrate(bps: u64) {
-    let Some(json) = format_cached_auto_bitrate(bps, js_sys::Date::now()) else {
+pub(crate) fn save_cached_auto_bitrate_at(bps: u64, now_ms: f64) {
+    let Some(json) = format_cached_auto_bitrate(bps, now_ms) else {
         return;
     };
     if let Some(storage) = web_sys::window().and_then(|w| w.session_storage().ok().flatten()) {

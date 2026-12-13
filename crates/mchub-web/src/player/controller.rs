@@ -496,15 +496,10 @@ impl PlayerController {
         let pos = self.position_secs.get();
         self.item.with(|item| {
             let chapters = &item.as_ref()?.chapters;
-            let mut found = None;
-            for (idx, ch) in chapters.iter().enumerate() {
-                if mchub_models::ticks_to_secs(ch.start_ticks) <= pos + 0.25 {
-                    found = Some(idx);
-                } else {
-                    break;
-                }
-            }
-            found
+            let cutoff = pos + 0.25;
+            let idx = chapters
+                .partition_point(|ch| mchub_models::ticks_to_secs(ch.start_ticks) <= cutoff);
+            idx.checked_sub(1)
         })
     }
 
@@ -662,6 +657,13 @@ impl PlayerController {
     /// Persist new device-local preferences and apply them (volume, subtitle appearance, ...).
     pub fn update_prefs(&self, update: impl FnOnce(&mut PlayerLocalPrefs)) {
         let mut next = self.prefs.try_get_untracked().unwrap_or_default();
+        // Sync live volume/muted in case a debounced volume drag has not flushed into `prefs` yet.
+        if let Some(vol) = self.volume.try_get_untracked() {
+            next.volume = vol;
+        }
+        if let Some(muted) = self.muted.try_get_untracked() {
+            next.muted = muted;
+        }
         update(&mut next);
         super::engine::update_prefs(*self, next);
     }

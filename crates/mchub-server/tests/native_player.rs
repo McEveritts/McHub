@@ -3299,3 +3299,396 @@ async fn auth_csrf_session_isolation_eviction_and_revocation_paths() {
     .await;
     assert_eq!(hub.state.player.active_count(), 0);
 }
+
+#[tokio::test]
+async fn perf_caches_conditional_304_series_reuse_and_auth_invalidation() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let users_me_hits = Arc::new(AtomicUsize::new(0));
+    let live_guide_hits = Arc::new(AtomicUsize::new(0));
+    let series_episodes_hits = Arc::new(AtomicUsize::new(0));
+    let range_leaks = Arc::new(AtomicUsize::new(0));
+
+    let me_hits_c = Arc::clone(&users_me_hits);
+    let guide_hits_c = Arc::clone(&live_guide_hits);
+    let ep_hits_c = Arc::clone(&series_episodes_hits);
+    let range_leaks_tp = Arc::clone(&range_leaks);
+    let range_leaks_img = Arc::clone(&range_leaks);
+
+    let mock_jf = Router::new()
+        .route(
+            "/Users/AuthenticateByName",
+            post(|Json(body): Json<serde_json::Value>| async move {
+                let uname = body["Username"].as_str().unwrap_or("alice");
+                let (uid, token, is_admin) = if uname == "admin" {
+                    (
+                        "88888888888888888888888888888888",
+                        MOCK_ADMIN_JF_TOKEN,
+                        true,
+                    )
+                } else {
+                    ("667d0952f48841058982a6d122c5f108", MOCK_JF_TOKEN, false)
+                };
+                Json(serde_json::json!({
+                    "AccessToken": token,
+                    "User": {
+                        "Id": uid,
+                        "Name": uname,
+                        "Policy": { "IsAdministrator": is_admin, "IsDisabled": false }
+                    }
+                }))
+            }),
+        )
+        .route(
+            "/Users/Me",
+            get(move |h: HeaderMap| {
+                let me_hits = Arc::clone(&me_hits_c);
+                async move {
+                    me_hits.fetch_add(1, Ordering::SeqCst);
+                    let is_admin = h
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .is_some_and(|v| v.contains(MOCK_ADMIN_JF_TOKEN));
+                    if is_admin {
+                        return Json(serde_json::json!({
+                            "Id": "88888888888888888888888888888888",
+                            "Name": "admin",
+                            "Policy": { "IsAdministrator": true, "IsDisabled": false }
+                        }))
+                        .into_response();
+                    }
+                    (
+                        [(header::CONTENT_TYPE, "application/json")],
+                        read_fixture("users/me.json"),
+                    )
+                        .into_response()
+                }
+            }),
+        )
+        .route(
+            "/Items/{id}",
+            get(|Path(id): Path<String>| async move {
+                let body = match id.as_str() {
+                    ID_DIRECT => read_fixture("items/direct-play-2024.json"),
+                    ID_LIVE101 => read_fixture("items/livetv-ch101.json"),
+                    ID_SERIES => read_fixture("items/test-show-2020.json"),
+                    ID_EP1 => read_fixture("items/test-show-s01e01-pilot.json"),
+                    _ => return StatusCode::NOT_FOUND.into_response(),
+                };
+                ([(header::CONTENT_TYPE, "application/json")], body).into_response()
+            }),
+        )
+        .route(
+            "/MediaSegments/{id}",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "application/json")],
+                    r#"{"Items":[]}"#,
+                )
+            }),
+        )
+        .route(
+            "/Shows/NextUp",
+            get(|| async {
+                // Empty NextUp forces Series fallback to /Shows/{id}/Episodes.
+                Json(serde_json::json!({ "Items": [] }))
+            }),
+        )
+        .route(
+            "/Shows/{id}/Episodes",
+            get(move || {
+                let ep_hits = Arc::clone(&ep_hits_c);
+                async move {
+                    ep_hits.fetch_add(1, Ordering::SeqCst);
+                    (
+                        [(header::CONTENT_TYPE, "application/json")],
+                        read_fixture("shows/episodes.json"),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/LiveTv/Channels/{id}",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "application/json")],
+                    read_fixture("items/livetv-ch101.json"),
+                )
+            }),
+        )
+        .route(
+            "/LiveTv/Programs",
+            get(|| async { Json(serde_json::json!({ "Items": [] })) }),
+        )
+        .route(
+            "/LiveTv/Channels",
+            get(move || {
+                let guide_hits = Arc::clone(&guide_hits_c);
+                async move {
+                    guide_hits.fetch_add(1, Ordering::SeqCst);
+                    (
+                        [(header::CONTENT_TYPE, "application/json")],
+                        read_fixture("livetv/channels.json"),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/Videos/{id}/Trickplay/{w}/{file}",
+            get(move |h: HeaderMap| {
+                let range_leaks = Arc::clone(&range_leaks_tp);
+                async move {
+                    if h.contains_key(header::RANGE) {
+                        range_leaks.fetch_add(1, Ordering::SeqCst);
+                    }
+                    if h.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok())
+                        == Some("\"tp-etag-1\"")
+                    {
+                        return Response::builder()
+                            .status(StatusCode::NOT_MODIFIED)
+                            .header(header::ETAG, "\"tp-etag-1\"")
+                            .header(header::LAST_MODIFIED, "Wed, 21 Oct 2026 07:28:00 GMT")
+                            .body(axum::body::Body::empty())
+                            .unwrap();
+                    }
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "image/jpeg")
+                        .header(header::ETAG, "\"tp-etag-1\"")
+                        .header(header::LAST_MODIFIED, "Wed, 21 Oct 2026 07:28:00 GMT")
+                        .body(axum::body::Body::from(vec![0xff, 0xd8, 0xff, 0xd9]))
+                        .unwrap()
+                }
+            }),
+        )
+        .route(
+            "/Items/{id}/Images/{*rest}",
+            get(move |h: HeaderMap| {
+                let range_leaks = Arc::clone(&range_leaks_img);
+                async move {
+                    if h.contains_key(header::RANGE) {
+                        range_leaks.fetch_add(1, Ordering::SeqCst);
+                    }
+                    if h.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok())
+                        == Some("\"img-etag-1\"")
+                    {
+                        return Response::builder()
+                            .status(StatusCode::NOT_MODIFIED)
+                            .header(header::ETAG, "\"img-etag-1\"")
+                            .header(header::LAST_MODIFIED, "Wed, 21 Oct 2026 07:28:00 GMT")
+                            .body(axum::body::Body::empty())
+                            .unwrap();
+                    }
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "image/jpeg")
+                        .header(header::ETAG, "\"img-etag-1\"")
+                        .header(header::LAST_MODIFIED, "Wed, 21 Oct 2026 07:28:00 GMT")
+                        .body(axum::body::Body::from(vec![0xff, 0xd8, 0xff, 0xd9]))
+                        .unwrap()
+                }
+            }),
+        )
+        .route(
+            "/Sessions/Logout",
+            post(|| async { StatusCode::NO_CONTENT }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let jf_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_jf).await;
+    });
+
+    let hub = spawn_hub(false, Some(jf_url)).await;
+    let client = reqwest::Client::new();
+    let cookie = login_cookie(&hub, &client, "alice", "pw").await;
+
+    // 1. user_prefs cache: first /player fetches /Users/Me once; second /player hits cache (0 new calls).
+    let r1 = client
+        .get(hub.url(&player_paths::player_item(ID_DIRECT)))
+        .header(header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    assert_eq!(users_me_hits.load(Ordering::SeqCst), 1);
+
+    let r2 = client
+        .get(hub.url(&player_paths::player_item(ID_DIRECT)))
+        .header(header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
+    assert_eq!(
+        users_me_hits.load(Ordering::SeqCst),
+        1,
+        "second /player call must hit user_prefs cache"
+    );
+
+    // 2. live_guide cache: second Live TV /player call reuses cached sorted guide.
+    let live1 = client
+        .get(hub.url(&player_paths::player_item(ID_LIVE101)))
+        .header(header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(live1.status(), StatusCode::OK);
+    assert_eq!(live_guide_hits.load(Ordering::SeqCst), 1);
+
+    let live2 = client
+        .get(hub.url(&player_paths::player_item(ID_LIVE101)))
+        .header(header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(live2.status(), StatusCode::OK);
+    assert_eq!(
+        live_guide_hits.load(Ordering::SeqCst),
+        1,
+        "second live TV /player call must hit live_guide cache"
+    );
+
+    // 3. Series with empty NextUp reuses fetched episodes (hits /Shows/{id}/Episodes only ONCE).
+    let series_resp: PlayerItemResponse = client
+        .get(hub.url(&player_paths::player_item(ID_SERIES)))
+        .header(header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(series_resp.item.id, ID_EP1);
+    assert_eq!(
+        series_episodes_hits.load(Ordering::SeqCst),
+        1,
+        "Series fallback must reuse fetched episodes without a duplicate /Shows/{{id}}/Episodes fetch"
+    );
+
+    // 4. Conditional 304 Not Modified + ETag/Last-Modified passthrough (and no Range forwarding)
+    // on trickplay, chapter images, and /api/hub/media/image/{id}.
+    for (url, expected_etag) in [
+        (
+            hub.url(&player_paths::trickplay_sheet(ID_DIRECT, 320, 0)),
+            "\"tp-etag-1\"",
+        ),
+        (
+            hub.url(&player_paths::chapter_image(ID_DIRECT, 0)),
+            "\"img-etag-1\"",
+        ),
+        (
+            hub.url(&player_paths::image(ID_DIRECT, "primary")),
+            "\"img-etag-1\"",
+        ),
+    ] {
+        let first = client
+            .get(&url)
+            .header(header::COOKIE, &cookie)
+            .header(header::RANGE, "bytes=0-1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::OK, "url={url}");
+        assert_eq!(
+            first
+                .headers()
+                .get(header::ETAG)
+                .and_then(|v| v.to_str().ok()),
+            Some(expected_etag),
+            "url={url}"
+        );
+        assert!(
+            first.headers().contains_key(header::LAST_MODIFIED),
+            "url={url}"
+        );
+
+        let revalidated = client
+            .get(&url)
+            .header(header::COOKIE, &cookie)
+            .header(header::IF_NONE_MATCH, expected_etag)
+            .header(header::RANGE, "bytes=0-1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(revalidated.status(), StatusCode::NOT_MODIFIED, "url={url}");
+        assert_eq!(
+            revalidated
+                .headers()
+                .get(header::ETAG)
+                .and_then(|v| v.to_str().ok()),
+            Some(expected_etag),
+            "url={url}"
+        );
+        assert!(revalidated.bytes().await.unwrap().is_empty(), "url={url}");
+    }
+    assert_eq!(
+        range_leaks.load(Ordering::SeqCst),
+        0,
+        "Range header must never be forwarded to trickplay, chapter, or item image endpoints"
+    );
+
+    // 5. Logout immediately invalidates AuthSessionCache AND per-user player caches (zero lag).
+    let logout = client
+        .post(hub.url("/api/hub/auth/logout"))
+        .header(header::ORIGIN, &hub.origin)
+        .header(header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(logout.status(), StatusCode::OK);
+
+    // Reusing the logged-out cookie must fail immediately with 401 (no stale cache window).
+    let after_logout = client
+        .get(hub.url(&player_paths::player_item(ID_DIRECT)))
+        .header(header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_logout.status(), StatusCode::UNAUTHORIZED);
+
+    // Logging in again refreshes user_prefs cache because logout invalidated it.
+    let cookie2 = login_cookie(&hub, &client, "alice", "pw").await;
+    let after_relogin = client
+        .get(hub.url(&player_paths::player_item(ID_DIRECT)))
+        .header(header::COOKIE, &cookie2)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_relogin.status(), StatusCode::OK);
+    assert_eq!(
+        users_me_hits.load(Ordering::SeqCst),
+        2,
+        "logout must invalidate cached user_prefs"
+    );
+
+    // Admin ban immediately invalidates AuthSessionCache with zero lag.
+    let admin_cookie = login_cookie(&hub, &client, "admin", "pw").await;
+    let ban_resp = client
+        .post(hub.url("/api/hub/admin/bans"))
+        .header(header::ORIGIN, &hub.origin)
+        .header(header::COOKIE, &admin_cookie)
+        .json(&serde_json::json!({
+            "user_id": "667d0952f48841058982a6d122c5f108",
+            "reason": "immediate cache invalidation check"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ban_resp.status(), StatusCode::OK);
+    let after_ban = client
+        .get(hub.url(&player_paths::player_item(ID_DIRECT)))
+        .header(header::COOKIE, &cookie2)
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            after_ban.status(),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        ),
+        "banned user must be rejected immediately, got {}",
+        after_ban.status()
+    );
+}

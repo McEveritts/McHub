@@ -5,12 +5,16 @@ use crate::db::Db;
 use anyhow::Context;
 use std::collections::{HashMap, VecDeque};
 use std::fs;
-use std::sync::{Arc, Mutex};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 const MAX_KEYS: usize = 4096;
 const DEFAULT_MAX_ACCOUNTS_PER_IP: usize = 32;
 const MAX_SESSION_VALIDATION_CACHE: usize = 8192;
+const MAX_AUTH_SESSION_CACHE: usize = 8192;
+const AUTH_SESSION_CACHE_TTL: Duration = Duration::from_secs(10);
 
 struct SlidingWindowBucket {
     max_attempts: usize,
@@ -53,6 +57,36 @@ impl SlidingWindowBucket {
         remaining.as_secs().max(1)
     }
 
+    fn ensure_capacity_for_new_key(&mut self, now: Instant) -> Result<(), u64> {
+        if self.entries.len() < self.max_keys {
+            return Ok(());
+        }
+        let window = self.window;
+        let max_attempts = self.max_attempts;
+        self.prune_all_expired(now);
+        if self.entries.len() >= self.max_keys {
+            // Only evict non-blocking entries; NEVER evict an entry currently blocking.
+            let evictable = self
+                .entries
+                .iter()
+                .filter(|(_, q)| q.len() < max_attempts)
+                .min_by_key(|(_, q)| q.back().copied().unwrap_or(now))
+                .map(|(k, _)| k.clone());
+            if let Some(victim) = evictable {
+                self.entries.remove(&victim);
+            } else {
+                let wait = self
+                    .entries
+                    .values()
+                    .map(|q| Self::retry_after_for_queue(window, q, now))
+                    .min()
+                    .unwrap_or_else(|| window.as_secs().max(1));
+                return Err(wait);
+            }
+        }
+        Ok(())
+    }
+
     /// Checks whether `key` is currently allowed (or can be inserted without evicting
     /// any currently-blocking entry). Does not record an attempt.
     fn check_only(&mut self, key: &str, now: Instant) -> Result<(), u64> {
@@ -66,43 +100,38 @@ impl SlidingWindowBucket {
             return Ok(());
         }
 
-        if self.entries.len() >= self.max_keys {
-            self.prune_all_expired(now);
-            if self.entries.len() >= self.max_keys {
-                // Only evict non-blocking entries; NEVER evict an entry currently blocking.
-                let evictable = self
-                    .entries
-                    .iter()
-                    .filter(|(_, q)| q.len() < max_attempts)
-                    .min_by_key(|(_, q)| q.back().copied().unwrap_or(now))
-                    .map(|(k, _)| k.clone());
-                if let Some(victim) = evictable {
-                    self.entries.remove(&victim);
-                } else {
-                    let wait = self
-                        .entries
-                        .values()
-                        .map(|q| Self::retry_after_for_queue(window, q, now))
-                        .min()
-                        .unwrap_or_else(|| window.as_secs().max(1));
-                    return Err(wait);
-                }
-            }
-        }
-
-        Ok(())
+        self.ensure_capacity_for_new_key(now)
     }
 
     fn record(&mut self, key: &str, now: Instant) {
         let window = self.window;
-        let queue = self.entries.entry(key.to_string()).or_default();
-        Self::prune_queue(window, queue, now);
+        if let Some(queue) = self.entries.get_mut(key) {
+            Self::prune_queue(window, queue, now);
+            queue.push_back(now);
+            return;
+        }
+        let mut queue = VecDeque::with_capacity(4);
         queue.push_back(now);
+        self.entries.insert(key.to_string(), queue);
     }
 
+    /// Single-lookup, zero-allocation hot path for existing keys.
     fn check_and_record(&mut self, key: &str, now: Instant) -> Result<(), u64> {
-        self.check_only(key, now)?;
-        self.record(key, now);
+        let window = self.window;
+        let max_attempts = self.max_attempts;
+        if let Some(queue) = self.entries.get_mut(key) {
+            Self::prune_queue(window, queue, now);
+            if queue.len() >= max_attempts {
+                return Err(Self::retry_after_for_queue(window, queue, now));
+            }
+            queue.push_back(now);
+            return Ok(());
+        }
+
+        self.ensure_capacity_for_new_key(now)?;
+        let mut queue = VecDeque::with_capacity(4);
+        queue.push_back(now);
+        self.entries.insert(key.to_string(), queue);
         Ok(())
     }
 }
@@ -258,6 +287,108 @@ impl AuthRateLimiter {
             .insert(norm_account, now);
 
         Ok(())
+    }
+}
+
+struct CachedAuthEntry {
+    auth_user: crate::auth::AuthUser,
+    expires_at: chrono::DateTime<chrono::Utc>,
+    cached_at: Instant,
+}
+
+/// Bounded short-TTL in-memory cache of authenticated sessions (decrypted tokens + user record).
+/// Shared with [`Db`] so every SQLite write that mutates sessions, users, or bans immediately
+/// invalidates affected entries and bumps `generation` (preventing stale cache fills from racing
+/// with concurrent revocations or bans).
+#[derive(Default)]
+pub struct AuthSessionCache {
+    entries: RwLock<HashMap<String, CachedAuthEntry>>,
+    generation: AtomicU64,
+}
+
+impl AuthSessionCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    pub fn get(&self, token_hash: &str) -> Option<crate::auth::AuthUser> {
+        let guard = self.entries.read().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.get(token_hash)?;
+        if entry.cached_at.elapsed() < AUTH_SESSION_CACHE_TTL
+            && chrono::Utc::now() < entry.expires_at
+        {
+            Some(entry.auth_user.clone())
+        } else {
+            None
+        }
+    }
+
+    pub fn insert_if_generation(
+        &self,
+        token_hash: String,
+        auth_user: crate::auth::AuthUser,
+        expires_at: chrono::DateTime<chrono::Utc>,
+        expected_gen: u64,
+    ) {
+        let now = Instant::now();
+        let utc_now = chrono::Utc::now();
+        if utc_now >= expires_at {
+            return;
+        }
+        let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
+        if self.generation.load(Ordering::Acquire) != expected_gen {
+            return;
+        }
+        if guard.len() >= MAX_AUTH_SESSION_CACHE && !guard.contains_key(&token_hash) {
+            guard.retain(|_, v| {
+                now.duration_since(v.cached_at) < AUTH_SESSION_CACHE_TTL && utc_now < v.expires_at
+            });
+            if guard.len() >= MAX_AUTH_SESSION_CACHE {
+                if let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, v)| v.cached_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&oldest_key);
+                }
+            }
+        }
+        guard.insert(
+            token_hash,
+            CachedAuthEntry {
+                auth_user,
+                expires_at,
+                cached_at: now,
+            },
+        );
+    }
+
+    pub fn invalidate_token(&self, token_hash: &str) {
+        let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        guard.remove(token_hash);
+    }
+
+    pub fn invalidate_user(&self, user_id: &str) {
+        let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        guard.retain(|_, v| v.auth_user.session.user.id != user_id);
+    }
+
+    pub fn invalidate_other_user_sessions(&self, user_id: &str, keep_token_hash: &str) {
+        let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        guard.retain(|tok, v| v.auth_user.session.user.id != user_id || tok == keep_token_hash);
+    }
+
+    pub fn clear(&self) {
+        let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        guard.clear();
     }
 }
 
@@ -821,7 +952,9 @@ impl KeyedAsyncLocks {
 
 pub struct AppState {
     pub config: Config,
+    pub canonical_dist_dir: Option<PathBuf>,
     pub db: Db,
+    pub auth_session_cache: Arc<AuthSessionCache>,
     pub crypto: Crypto,
     pub http: reqwest::Client,
     pub proxy_http: reqwest::Client,
@@ -874,9 +1007,13 @@ impl AppState {
 
         // Pin `dist_dir` to its canonical release slot directory once at startup so a
         // mid-flight symlink swap cannot mix an old backend process with a new WASM bundle.
-        if let Ok(canonical_dist) = fs::canonicalize(&config.dist_dir) {
-            config.dist_dir = canonical_dist;
-        }
+        let canonical_dist_dir = match fs::canonicalize(&config.dist_dir) {
+            Ok(canonical_dist) => {
+                config.dist_dir = canonical_dist.clone();
+                Some(canonical_dist)
+            }
+            Err(_) => None,
+        };
 
         fs::create_dir_all(&config.data_dir).with_context(|| {
             format!(
@@ -940,6 +1077,10 @@ impl AppState {
 
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
+            .tcp_nodelay(true)
+            .tcp_keepalive(Some(Duration::from_secs(30)))
+            .pool_idle_timeout(Some(Duration::from_secs(90)))
+            .pool_max_idle_per_host(64)
             .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("McHub/", env!("MCHUB_EFFECTIVE_VERSION")))
             .build()
@@ -964,6 +1105,10 @@ impl AppState {
         let media_http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .read_timeout(Duration::from_secs(120))
+            .tcp_nodelay(true)
+            .tcp_keepalive(Some(Duration::from_secs(30)))
+            .pool_idle_timeout(Some(Duration::from_secs(90)))
+            .pool_max_idle_per_host(64)
             .redirect(reqwest::redirect::Policy::none())
             .no_gzip()
             .no_brotli()
@@ -991,9 +1136,13 @@ impl AppState {
         let media_home_cache =
             MediaHomeCache::with_linked_caches(vec![jf_public_info_cache.clone()]);
 
+        let auth_session_cache = db.auth_session_cache();
+
         Ok(Arc::new(Self {
             config,
+            canonical_dist_dir,
             db,
+            auth_session_cache,
             crypto,
             http,
             proxy_http,
@@ -1351,5 +1500,77 @@ mod tests {
         assert!(matches!(cache.get_fresh_state("user-a"), CacheLookup::Miss));
         assert!(matches!(cache.get_fresh_state("user-b"), CacheLookup::Miss));
         assert!(matches!(linked.get_fresh(), CacheLookup::Miss));
+    }
+
+    #[test]
+    fn auth_session_cache_generation_guard_and_immediate_invalidation() {
+        let cache = AuthSessionCache::new();
+        let make_user = |uid: &str, tok: &str| crate::auth::AuthUser {
+            session: crate::db::SessionRecord {
+                token_hash: tok.to_string(),
+                user: mchub_models::UserSummary {
+                    id: uid.to_string(),
+                    username: uid.to_string(),
+                    display_name: uid.to_string(),
+                    is_admin: false,
+                    has_avatar: false,
+                    avatar_url: None,
+                },
+                jf_token_enc: vec![1, 2, 3],
+                jf_device_id: "dev-1".to_string(),
+                seerr_cookies_enc: None,
+                seerr_username: None,
+                seerr_email: None,
+                seerr_last_error: None,
+                expires_at: "2099-01-01T00:00:00Z".to_string(),
+            },
+            jf_access_token: "tok".to_string(),
+            seerr_cookies: None,
+        };
+        let future = chrono::Utc::now() + chrono::Duration::hours(1);
+
+        let gen0 = cache.generation();
+        cache.insert_if_generation(
+            "hash-1".to_string(),
+            make_user("u1", "hash-1"),
+            future,
+            gen0,
+        );
+        assert!(cache.get("hash-1").is_some());
+
+        // Simulated concurrent read captured gen1, then an invalidation ran before insert.
+        let gen1 = cache.generation();
+        cache.invalidate_user("u1");
+        assert!(cache.get("hash-1").is_none());
+        cache.insert_if_generation(
+            "hash-1".to_string(),
+            make_user("u1", "hash-1"),
+            future,
+            gen1,
+        );
+        assert!(
+            cache.get("hash-1").is_none(),
+            "stale read must not repopulate cache after concurrent invalidation"
+        );
+
+        // Fresh generation inserts succeed; invalidate_other_user_sessions preserves keep_hash.
+        let gen2 = cache.generation();
+        cache.insert_if_generation(
+            "h-keep".to_string(),
+            make_user("u1", "h-keep"),
+            future,
+            gen2,
+        );
+        cache.insert_if_generation(
+            "h-drop".to_string(),
+            make_user("u1", "h-drop"),
+            future,
+            gen2,
+        );
+        cache.insert_if_generation("h-u2".to_string(), make_user("u2", "h-u2"), future, gen2);
+        cache.invalidate_other_user_sessions("u1", "h-keep");
+        assert!(cache.get("h-keep").is_some());
+        assert!(cache.get("h-drop").is_none());
+        assert!(cache.get("h-u2").is_some());
     }
 }

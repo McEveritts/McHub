@@ -7,7 +7,6 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use gloo_timers::callback::Timeout;
-use gloo_timers::future::TimeoutFuture;
 use leptos::prelude::*;
 use mchub_models::{
     is_valid_channel_slug, parse_message_segments, reaction_meta, ticks_to_secs,
@@ -17,10 +16,12 @@ use mchub_models::{
     ToggleReactionRequest, WsClientEvent, WsServerEvent, MAX_CHAT_BODY_CHARS,
     MAX_MEDIA_DETAIL_CHARS, MAX_MEDIA_TITLE_CHARS, REACTION_CHOICES,
 };
+use wasm_bindgen::closure::Closure;
+use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::api::{
-    api_get, api_post, clean_display_name, fmt_date_time, fmt_short_time,
+    api_get, api_post, clean_display_name, fmt_date_time, fmt_relative_time,
     humanize_transcode_reason, iso_to_ms,
 };
 use crate::components::{Avatar, EmptyState};
@@ -70,14 +71,19 @@ impl TitleMatch {
 
 #[derive(Clone, Debug)]
 struct StoredMessage {
+    id: Arc<str>,
+    version: u32,
     msg: Arc<ChatMessage>,
     created_ms: Option<f64>,
 }
 
 impl StoredMessage {
     fn from_msg(msg: ChatMessage) -> Self {
+        let id = Arc::<str>::from(msg.id.as_str());
         let created_ms = iso_to_ms(&msg.created_at);
         Self {
+            id,
+            version: 0,
             msg: Arc::new(msg),
             created_ms,
         }
@@ -86,22 +92,20 @@ impl StoredMessage {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PanelRow {
+    id: Arc<str>,
+    version: u32,
     msg: Arc<ChatMessage>,
     compact: bool,
     title_match: TitleMatch,
 }
 
 impl PanelRow {
-    fn key(&self) -> String {
-        format!(
-            "{}:{}:{}:{}:{}:{}:{}",
-            self.msg.id,
-            self.msg.edited_at.as_deref().unwrap_or(""),
-            self.msg.pinned,
-            self.msg.reply_count,
+    fn key(&self) -> (Arc<str>, u32, bool, u8) {
+        (
+            Arc::clone(&self.id),
+            self.version,
             self.compact,
             self.title_match.tag(),
-            reactions_fingerprint(&self.msg.reactions),
         )
     }
 }
@@ -147,14 +151,6 @@ fn media_kind_icon(kind: MediaKind) -> IconName {
         MediaKind::LiveTv => IconName::Radio,
         MediaKind::General => IconName::Tag,
     }
-}
-
-fn reactions_fingerprint(reactions: &[ReactionSummary]) -> String {
-    reactions
-        .iter()
-        .map(|r| format!("{}:{}:{}", r.reaction, r.count, r.viewer_reacted))
-        .collect::<Vec<_>>()
-        .join(",")
 }
 
 fn apply_reaction_update(
@@ -755,9 +751,25 @@ pub fn WatchPartyPanel(
     let stream_ref = NodeRef::<leptos::html::Div>::new();
     let close_btn_ref = NodeRef::<leptos::html::Button>::new();
     let standalone_focus_timer = StoredValue::new_local(Option::<Timeout>::None);
+    let scroll_raf_id = StoredValue::new_local(Option::<i32>::None);
+    let scroll_raf_cb = StoredValue::new_local(Closure::<dyn FnMut()>::new(move || {
+        let _ = scroll_raf_id.try_set_value(None);
+        if let Some(el) = stream_ref.try_get_untracked().flatten() {
+            el.set_scroll_top(el.scroll_height());
+        }
+        if has_new_messages.try_get_untracked() == Some(true) {
+            let _ = has_new_messages.try_set(false);
+        }
+    }));
 
     on_cleanup(move || {
         let _ = standalone_focus_timer.try_update_value(|slot| slot.take());
+        let pending_raf = scroll_raf_id.try_update_value(|slot| slot.take()).flatten();
+        if let Some(id) = pending_raf {
+            if let Some(win) = web_sys::window() {
+                let _ = win.cancel_animation_frame(id);
+            }
+        }
         if let Some(sub_sig) = channel_subtitle {
             let _ = sub_sig.try_set(None);
         }
@@ -846,14 +858,21 @@ pub fn WatchPartyPanel(
     };
 
     let scroll_stream_bottom = move || {
-        following_bottom.set(true);
-        spawn_local(async move {
-            TimeoutFuture::new(20).await;
-            if let Some(el) = stream_ref.try_get_untracked().flatten() {
-                el.set_scroll_top(el.scroll_height());
+        if following_bottom.try_get_untracked() != Some(true) {
+            let _ = following_bottom.try_set(true);
+        }
+        if scroll_raf_id.try_get_value().flatten().is_some() {
+            return;
+        }
+        if let Some(win) = web_sys::window() {
+            let id = scroll_raf_cb.try_with_value(|cb| {
+                win.request_animation_frame(cb.as_ref().unchecked_ref())
+                    .ok()
+            });
+            if let Some(Some(raf_id)) = id {
+                let _ = scroll_raf_id.try_set_value(Some(raf_id));
             }
-            let _ = has_new_messages.try_set(false);
-        });
+        }
     };
 
     // Keep the newest message pinned when the host sheet resizes (e.g. phone rotation).
@@ -1049,6 +1068,7 @@ pub fn WatchPartyPanel(
                             let inner = Arc::make_mut(&mut root.msg);
                             inner.reply_count += 1;
                             inner.last_reply_at = Some(reply_ts);
+                            root.version = root.version.wrapping_add(1);
                         }
                     });
                 }
@@ -1065,6 +1085,7 @@ pub fn WatchPartyPanel(
                         updated.reactions = reactions;
                         existing.msg = Arc::new(updated);
                         existing.created_ms = created_ms;
+                        existing.version = existing.version.wrapping_add(1);
                     }
                 });
             }
@@ -1080,6 +1101,7 @@ pub fn WatchPartyPanel(
                         if let Some(root) = list.iter_mut().find(|m| m.msg.id == pid) {
                             let inner = Arc::make_mut(&mut root.msg);
                             inner.reply_count = (inner.reply_count - 1).max(0);
+                            root.version = root.version.wrapping_add(1);
                         }
                     });
                 }
@@ -1105,6 +1127,7 @@ pub fn WatchPartyPanel(
                             &viewer_id,
                             added,
                         );
+                        entry.version = entry.version.wrapping_add(1);
                     }
                 });
             }
@@ -1137,6 +1160,7 @@ pub fn WatchPartyPanel(
                     let _ = messages.try_update(|list| {
                         if let Some(entry) = list.iter_mut().find(|m| m.msg.id == resp.message_id) {
                             Arc::make_mut(&mut entry.msg).reactions = resp.reactions;
+                            entry.version = entry.version.wrapping_add(1);
                         }
                     });
                 }
@@ -1254,6 +1278,8 @@ pub fn WatchPartyPanel(
                 };
                 prev = Some((msg.author.id.as_str(), ts, title_match, msg.pinned));
                 out.push(PanelRow {
+                    id: Arc::clone(&entry.id),
+                    version: entry.version,
                     msg: Arc::clone(msg),
                     compact,
                     title_match,
@@ -1276,7 +1302,7 @@ pub fn WatchPartyPanel(
         }
     });
 
-    let header_title = Signal::derive(move || {
+    let header_title = Memo::new(move |_| {
         let slug = channel_slug.get().unwrap_or_else(|| "tv".to_string());
         let name = channel_info
             .with(|opt| opt.as_ref().map(|c| c.name.clone()))
@@ -1296,7 +1322,7 @@ pub fn WatchPartyPanel(
             })
     };
 
-    let current_title_label = Signal::derive(move || {
+    let current_title_label = Memo::new(move |_| {
         controller.item.with(|opt| {
             opt.as_ref()
                 .map(|r| r.item.title.trim().to_string())
@@ -1399,7 +1425,9 @@ pub fn WatchPartyPanel(
                     tabindex="0"
                     on:scroll=move |_| {
                         let at_bottom = stream_near_bottom();
-                        following_bottom.set(at_bottom);
+                        if following_bottom.get_untracked() != at_bottom {
+                            following_bottom.set(at_bottom);
+                        }
                         if at_bottom {
                             let need_trim = messages.with_untracked(|list| list.len() > MAX_PANEL_MESSAGES);
                             if need_trim {
@@ -1483,8 +1511,8 @@ pub fn WatchPartyPanel(
                                     each=move || rows.get()
                                     key=PanelRow::key
                                     children=move |row| {
-                                        let msg = row.msg.as_ref().clone();
-                                        let msg_id = msg.id.clone();
+                                        let msg = row.msg.as_ref();
+                                        let msg_id = msg.id.as_str();
                                         let compact = row.compact;
                                         let title_match = row.title_match;
                                         let item_kind = current_match_ctx
@@ -1515,7 +1543,7 @@ pub fn WatchPartyPanel(
                                             msg.author.display_name.as_str()
                                         };
                                         let author_name = clean_display_name(raw_author);
-                                        let short_time = fmt_short_time(&msg.created_at);
+                                        let short_time = fmt_relative_time(&msg.created_at);
                                         let full_time = fmt_date_time(&msg.created_at);
                                         let edited = msg.edited_at.is_some();
                                         let viewer_user = viewer_username_untracked();
@@ -1535,7 +1563,7 @@ pub fn WatchPartyPanel(
                                                 let display_rest =
                                                     rest.strip_prefix(' ').unwrap_or(&rest);
                                                 let rest_view = render_rich_segments(
-                                                    &msg_id,
+                                                    msg_id,
                                                     display_rest,
                                                     revealed_spoilers,
                                                     viewer_user.as_deref(),
@@ -1587,7 +1615,7 @@ pub fn WatchPartyPanel(
                                             }
                                             None => {
                                                 let seg_view = render_rich_segments(
-                                                    &msg_id,
+                                                    msg_id,
                                                     &msg.body,
                                                     revealed_spoilers,
                                                     viewer_user.as_deref(),
@@ -1604,9 +1632,17 @@ pub fn WatchPartyPanel(
                                             }
                                         };
 
-                                        let show_media_tag = match title_match {
+                                        let media_tag_view = match title_match {
                                             TitleMatch::Exact => None,
-                                            TitleMatch::Series | TitleMatch::None => msg.media_ref,
+                                            TitleMatch::Series | TitleMatch::None => {
+                                                msg.media_ref.as_ref().map(|mref| {
+                                                    view! {
+                                                        <div class="mh-msg-media">
+                                                            {render_static_media_tag(mref)}
+                                                        </div>
+                                                    }
+                                                })
+                                            }
                                         };
                                         let reply_label = (msg.reply_count > 0).then(|| {
                                             if msg.reply_count == 1 {
@@ -1615,8 +1651,50 @@ pub fn WatchPartyPanel(
                                                 format!("{} replies in Chat", msg.reply_count)
                                             }
                                         });
-                                        let reactions = msg.reactions;
-                                        let msg_id_for_rx = msg.id;
+                                        let thread_title = msg
+                                            .thread_title
+                                            .as_deref()
+                                            .filter(|t| !t.trim().is_empty())
+                                            .map(str::to_string);
+                                        let reactions_view = (!msg.reactions.is_empty()).then(|| {
+                                            view! {
+                                                <div class="mh-reactions-bar mh-wp-reactions">
+                                                    {msg.reactions
+                                                        .iter()
+                                                        .filter_map(|rx| {
+                                                            let (emoji, label) = reaction_meta(&rx.reaction)?;
+                                                            let key_click = rx.reaction.clone();
+                                                            let mid = msg.id.clone();
+                                                            let cls = if rx.viewer_reacted {
+                                                                "mh-reaction-chip mh-reaction-chip--active mh-wp-reaction-chip"
+                                                            } else {
+                                                                "mh-reaction-chip mh-wp-reaction-chip"
+                                                            };
+                                                            let aria = format!(
+                                                                "{label}, {} reaction{}",
+                                                                rx.count,
+                                                                if rx.count == 1 { "" } else { "s" }
+                                                            );
+                                                            let pressed = rx.viewer_reacted.to_string();
+                                                            let count = rx.count;
+                                                            Some(view! {
+                                                                <button
+                                                                    type="button"
+                                                                    class=cls
+                                                                    aria-label=aria
+                                                                    aria-pressed=pressed
+                                                                    disabled=move || is_archived.get()
+                                                                    on:click=move |_| toggle_reaction(mid.clone(), key_click.clone())
+                                                                >
+                                                                    <span class="mh-reaction-emoji" aria-hidden="true">{emoji}</span>
+                                                                    <span class="mh-reaction-count">{count}</span>
+                                                                </button>
+                                                            })
+                                                        })
+                                                        .collect_view()}
+                                                </div>
+                                            }
+                                        });
 
                                         view! {
                                             <article
@@ -1636,7 +1714,7 @@ pub fn WatchPartyPanel(
                                                         }
                                                         .into_any()
                                                     } else {
-                                                        view! { <Avatar user=msg.author size="sm" /> }.into_any()
+                                                        view! { <Avatar user=msg.author.clone() size="sm" /> }.into_any()
                                                     }}
                                                 </div>
                                                 <div class="mh-msg-main mh-wp-msg-main">
@@ -1649,52 +1727,12 @@ pub fn WatchPartyPanel(
                                                             })}
                                                         </div>
                                                     })}
-                                                    {msg.thread_title.filter(|t| !t.trim().is_empty()).map(|tt| {
+                                                    {thread_title.map(|tt| {
                                                         view! { <div class="mh-msg-thread-title mh-wp-thread-title">{tt}</div> }
                                                     })}
                                                     {body_view}
-                                                    {show_media_tag.map(|mref| view! {
-                                                        <div class="mh-msg-media">
-                                                            {render_static_media_tag(&mref)}
-                                                        </div>
-                                                    })}
-                                                    {(!reactions.is_empty()).then(|| {
-                                                        view! {
-                                                            <div class="mh-reactions-bar mh-wp-reactions">
-                                                                {reactions
-                                                                    .into_iter()
-                                                                    .filter_map(|rx| {
-                                                                        let (emoji, label) = reaction_meta(&rx.reaction)?;
-                                                                        let key_click = rx.reaction.clone();
-                                                                        let mid = msg_id_for_rx.clone();
-                                                                        let cls = if rx.viewer_reacted {
-                                                                            "mh-reaction-chip mh-reaction-chip--active mh-wp-reaction-chip"
-                                                                        } else {
-                                                                            "mh-reaction-chip mh-wp-reaction-chip"
-                                                                        };
-                                                                        let aria = format!(
-                                                                            "{label}, {} reaction{}",
-                                                                            rx.count,
-                                                                            if rx.count == 1 { "" } else { "s" }
-                                                                        );
-                                                                        Some(view! {
-                                                                            <button
-                                                                                type="button"
-                                                                                class=cls
-                                                                                aria-label=aria
-                                                                                aria-pressed=rx.viewer_reacted.to_string()
-                                                                                disabled=move || is_archived.get()
-                                                                                on:click=move |_| toggle_reaction(mid.clone(), key_click.clone())
-                                                                            >
-                                                                                <span class="mh-reaction-emoji" aria-hidden="true">{emoji}</span>
-                                                                                <span class="mh-reaction-count">{rx.count}</span>
-                                                                            </button>
-                                                                        })
-                                                                    })
-                                                                    .collect_view()}
-                                                            </div>
-                                                        }
-                                                    })}
+                                                    {media_tag_view}
+                                                    {reactions_view}
                                                     {reply_label.map(|label| view! {
                                                         <span class="mh-wp-reply-meta">{label}</span>
                                                     })}
@@ -1868,7 +1906,7 @@ pub fn report_problem(controller: PlayerController) {
         return;
     };
     let session = controller.session.get_untracked();
-    let stats = controller.stats.get_untracked();
+    let stats = super::engine::snapshot_stats(controller);
     let selected_audio = controller.selected_audio.get_untracked();
     let error = controller.error.get_untracked();
     let diagnostics =

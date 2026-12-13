@@ -96,6 +96,7 @@ impl MediaSessionGuard {
         position: f64,
         is_live: bool,
         force: bool,
+        now_ms: f64,
     ) {
         if is_live {
             return;
@@ -103,11 +104,10 @@ impl MediaSessionGuard {
         let Some(duration) = duration.filter(|d| d.is_finite() && *d > 0.0) else {
             return;
         };
-        let now = js_sys::Date::now();
-        if !force && now - self.last_position_update_ms < POSITION_THROTTLE_MS {
+        if !force && now_ms - self.last_position_update_ms < POSITION_THROTTLE_MS {
             return;
         }
-        self.last_position_update_ms = now;
+        self.last_position_update_ms = now_ms;
         bridge::set_media_session_position_state(duration, rate, position);
     }
 }

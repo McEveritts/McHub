@@ -11,12 +11,11 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use mchub_models::AlertOutboxHealth;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 use tracing::Instrument;
@@ -69,9 +68,88 @@ const ROUTE_PREFIXES: [&str; 16] = [
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RequestId(pub String);
 
-/// Validates an incoming `x-request-id` header value. Accepts trimmed strings
-/// of 1..=64 ASCII bytes restricted to alphanumerics, `.`, `_`, and `-`.
-pub fn sanitize_request_id(raw: &str) -> Option<String> {
+const METRIC_METHODS: [&str; 8] = [
+    "DELETE", "GET", "HEAD", "OPTIONS", "OTHER", "PATCH", "POST", "PUT",
+];
+
+const METRIC_ROUTES: [&str; 18] = [
+    "/api/hub/account",
+    "/api/hub/admin",
+    "/api/hub/announcements",
+    "/api/hub/auth",
+    "/api/hub/chat",
+    "/api/hub/config",
+    "/api/hub/health",
+    "/api/hub/issues",
+    "/api/hub/media",
+    "/api/hub/notifications",
+    "/api/hub/ready",
+    "/api/hub/seerr",
+    "/api/hub/sync",
+    "/api/hub/webhooks",
+    "/api/hub/ws",
+    "/metrics",
+    "/seerr-proxy",
+    "static",
+];
+
+const METRIC_STATUS_CLASSES: [&str; 5] = ["2xx", "3xx", "4xx", "5xx", "other"];
+const REQUEST_COUNTER_SLOTS: usize =
+    METRIC_METHODS.len() * METRIC_ROUTES.len() * METRIC_STATUS_CLASSES.len();
+
+fn method_to_idx(method: &Method) -> usize {
+    match *method {
+        Method::DELETE => 0,
+        Method::GET => 1,
+        Method::HEAD => 2,
+        Method::OPTIONS => 3,
+        Method::PATCH => 5,
+        Method::POST => 6,
+        Method::PUT => 7,
+        _ => 4, // OTHER
+    }
+}
+
+fn route_to_idx(route: &str) -> usize {
+    match route {
+        "/api/hub/account" => 0,
+        "/api/hub/admin" => 1,
+        "/api/hub/announcements" => 2,
+        "/api/hub/auth" => 3,
+        "/api/hub/chat" => 4,
+        "/api/hub/config" => 5,
+        "/api/hub/health" => 6,
+        "/api/hub/issues" => 7,
+        "/api/hub/media" => 8,
+        "/api/hub/notifications" => 9,
+        "/api/hub/ready" => 10,
+        "/api/hub/seerr" => 11,
+        "/api/hub/sync" => 12,
+        "/api/hub/webhooks" => 13,
+        "/api/hub/ws" => 14,
+        "/metrics" => 15,
+        "/seerr-proxy" => 16,
+        _ => 17, // static
+    }
+}
+
+fn status_class_to_idx(status: StatusCode) -> usize {
+    match status.as_u16() {
+        200..=299 => 0,
+        300..=399 => 1,
+        400..=499 => 2,
+        500..=599 => 3,
+        _ => 4,
+    }
+}
+
+#[inline]
+fn request_counter_slot(method_idx: usize, route_idx: usize, status_idx: usize) -> usize {
+    (method_idx * METRIC_ROUTES.len() + route_idx) * METRIC_STATUS_CLASSES.len() + status_idx
+}
+
+/// Validates an incoming `x-request-id` header value without allocating.
+fn sanitize_request_id_ref(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_REQUEST_ID_LEN {
         return None;
@@ -80,10 +158,16 @@ pub fn sanitize_request_id(raw: &str) -> Option<String> {
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
     {
-        Some(trimmed.to_string())
+        Some(trimmed)
     } else {
         None
     }
+}
+
+/// Validates an incoming `x-request-id` header value. Accepts trimmed strings
+/// of 1..=64 ASCII bytes restricted to alphanumerics, `.`, `_`, and `-`.
+pub fn sanitize_request_id(raw: &str) -> Option<String> {
+    sanitize_request_id_ref(raw).map(str::to_string)
 }
 
 fn matches_route_prefix(path: &str, prefix: &str) -> bool {
@@ -151,13 +235,19 @@ pub fn escape_label_value(raw: &str) -> String {
     out
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Metrics {
     in_flight: AtomicU64,
-    requests: Mutex<BTreeMap<(&'static str, &'static str, &'static str), u64>>,
+    requests: Box<[AtomicU64]>,
     duration_buckets: [AtomicU64; 11],
     duration_count: AtomicU64,
     duration_sum_micros: AtomicU64,
+}
+
+impl Default for Metrics {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 #[derive(Debug)]
@@ -184,7 +274,16 @@ impl Drop for InFlightGuard {
 
 impl Metrics {
     pub fn new() -> Self {
-        Self::default()
+        let requests: Vec<AtomicU64> = (0..REQUEST_COUNTER_SLOTS)
+            .map(|_| AtomicU64::new(0))
+            .collect();
+        Self {
+            in_flight: AtomicU64::new(0),
+            requests: requests.into_boxed_slice(),
+            duration_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
+            duration_count: AtomicU64::new(0),
+            duration_sum_micros: AtomicU64::new(0),
+        }
     }
 
     pub fn track_in_flight(self: &Arc<Self>) -> InFlightGuard {
@@ -201,16 +300,12 @@ impl Metrics {
         status: StatusCode,
         duration: Duration,
     ) {
-        let key = (
-            classify_http_method(method),
-            route,
-            classify_status_class(status),
+        let slot = request_counter_slot(
+            method_to_idx(method),
+            route_to_idx(route),
+            status_class_to_idx(status),
         );
-        {
-            let mut guard = self.requests.lock().unwrap_or_else(|e| e.into_inner());
-            let entry = guard.entry(key).or_insert(0);
-            *entry = entry.saturating_add(1);
-        }
+        self.requests[slot].fetch_add(1, Ordering::Relaxed);
 
         let nanos = duration.as_nanos();
         for (idx, &(upper_nanos, _)) in DURATION_BUCKET_BOUNDS.iter().enumerate() {
@@ -254,20 +349,24 @@ impl Metrics {
         let _ = writeln!(out, "# TYPE mchub_http_requests_in_flight gauge");
         let _ = writeln!(out, "mchub_http_requests_in_flight {in_flight}");
 
-        let request_snapshot: Vec<((&'static str, &'static str, &'static str), u64)> = {
-            let guard = self.requests.lock().unwrap_or_else(|e| e.into_inner());
-            guard.iter().map(|(&k, &v)| (k, v)).collect()
-        };
         let _ = writeln!(
             out,
             "# HELP mchub_http_requests_total Total HTTP requests handled, labeled by method, route, and status class."
         );
         let _ = writeln!(out, "# TYPE mchub_http_requests_total counter");
-        for ((method, route, status_class), count) in request_snapshot {
-            let _ = writeln!(
-                out,
-                "mchub_http_requests_total{{method=\"{method}\",route=\"{route}\",status_class=\"{status_class}\"}} {count}"
-            );
+        for (m_idx, &method) in METRIC_METHODS.iter().enumerate() {
+            for (r_idx, &route) in METRIC_ROUTES.iter().enumerate() {
+                for (s_idx, &status_class) in METRIC_STATUS_CLASSES.iter().enumerate() {
+                    let count = self.requests[request_counter_slot(m_idx, r_idx, s_idx)]
+                        .load(Ordering::Relaxed);
+                    if count > 0 {
+                        let _ = writeln!(
+                            out,
+                            "mchub_http_requests_total{{method=\"{method}\",route=\"{route}\",status_class=\"{status_class}\"}} {count}"
+                        );
+                    }
+                }
+            }
         }
 
         let _ = writeln!(
@@ -356,22 +455,24 @@ pub async fn request_id_and_metrics_middleware(
         .get::<ConnectInfo<SocketAddr>>()
         .map(|c| c.0);
     let header_name = HeaderName::from_static(REQUEST_ID_HEADER);
-    let req_id = if state.config.is_trusted_proxy(peer) {
+    let mut uuid_buf = [0u8; uuid::fmt::Hyphenated::LENGTH];
+    let trusted_id = if state.config.is_trusted_proxy(peer) {
         req.headers()
             .get(&header_name)
             .and_then(|v| v.to_str().ok())
-            .and_then(sanitize_request_id)
-            .unwrap_or_else(|| Uuid::new_v4().to_string())
+            .and_then(sanitize_request_id_ref)
+            .map(str::to_string)
     } else {
-        Uuid::new_v4().to_string()
+        None
     };
+    let uuid_str: &str = if trusted_id.is_none() {
+        Uuid::new_v4().hyphenated().encode_lower(&mut uuid_buf)
+    } else {
+        ""
+    };
+    let req_id_str: &str = trusted_id.as_deref().unwrap_or(uuid_str);
 
-    let header_val = HeaderValue::from_str(&req_id).ok();
-    req.extensions_mut().insert(RequestId(req_id.clone()));
-    if let Some(ref val) = header_val {
-        req.headers_mut().insert(header_name.clone(), val.clone());
-    }
-
+    let header_val = HeaderValue::from_bytes(req_id_str.as_bytes()).ok();
     let method = req.method().clone();
     let path = req
         .extensions()
@@ -379,15 +480,20 @@ pub async fn request_id_and_metrics_middleware(
         .map(|u| u.0.path())
         .unwrap_or_else(|| req.uri().path());
     let route = classify_http_route(path);
-    let started = Instant::now();
-    let _in_flight = state.metrics.track_in_flight();
-
     let span = tracing::info_span!(
         "http_request",
-        request_id = %req_id,
+        request_id = req_id_str,
         method = %method,
         route = route,
     );
+    let req_id_owned = trusted_id.unwrap_or_else(|| uuid_str.to_string());
+    req.extensions_mut().insert(RequestId(req_id_owned));
+    if let Some(ref val) = header_val {
+        req.headers_mut().insert(header_name.clone(), val.clone());
+    }
+
+    let started = Instant::now();
+    let _in_flight = state.metrics.track_in_flight();
     let mut resp = next.run(req).instrument(span).await;
 
     state
