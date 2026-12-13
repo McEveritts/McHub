@@ -73,9 +73,9 @@ impl PaletteCategory {
     pub fn label(self) -> &'static str {
         match self {
             PaletteCategory::All => "All",
-            PaletteCategory::Media => "Media",
+            PaletteCategory::Media => "Movies & shows",
             PaletteCategory::Chat => "Chat",
-            PaletteCategory::Issues => "Issues",
+            PaletteCategory::Issues => "Problems",
             PaletteCategory::LiveTv => "Live TV",
         }
     }
@@ -90,10 +90,10 @@ impl PaletteCategory {
 
     fn search_placeholder(self) -> &'static str {
         match self {
-            PaletteCategory::All => "Search movies, shows, live TV, chat, or issues…",
+            PaletteCategory::All => "Search movies, shows, live TV, chat, or problems…",
             PaletteCategory::Media => "Search movies, TV shows, and episodes…",
             PaletteCategory::Chat => "Search household chat messages…",
-            PaletteCategory::Issues => "Search playback issues and fixes…",
+            PaletteCategory::Issues => "Search playback problems and fixes…",
             PaletteCategory::LiveTv => "Filter live channels by number, name, or show…",
         }
     }
@@ -108,8 +108,8 @@ pub enum GroupError {
 impl GroupError {
     fn badge_label(&self) -> &'static str {
         match self {
-            GroupError::RateLimited(_) => "Rate limited",
-            GroupError::Unavailable(_) => "Unavailable",
+            GroupError::RateLimited(_) => "Too many searches",
+            GroupError::Unavailable(_) => "Couldn't load",
         }
     }
 
@@ -373,21 +373,13 @@ pub fn filter_live_channels(channels: &[MediaItem], query: &str, limit: usize) -
 
 pub fn classify_api_error(err: &ApiErr) -> GroupError {
     if err.status == 429 {
-        let detail = if err.message.trim().is_empty() {
-            "Too many searches. Wait a moment and try again.".to_string()
-        } else {
-            err.message.clone()
-        };
-        GroupError::RateLimited(detail)
+        GroupError::RateLimited("Too many searches. Wait a moment and try again.".to_string())
     } else if err.status == 0 {
-        GroupError::Unavailable("Couldn't reach the server. Check your connection.".to_string())
+        GroupError::Unavailable("Couldn't connect. Check your internet and try again.".to_string())
     } else {
-        let detail = if err.message.trim().is_empty() {
-            "Couldn't load results right now.".to_string()
-        } else {
-            err.message.clone()
-        };
-        GroupError::Unavailable(detail)
+        GroupError::Unavailable(
+            "Couldn't load results right now. Try again in a moment.".to_string(),
+        )
     }
 }
 
@@ -518,20 +510,30 @@ fn format_chat_subtitle(msg: &ChatMessage) -> String {
 
 fn format_issue_subtitle(issue: &IssueSummary) -> String {
     let mut parts: Vec<String> = Vec::new();
+    let summary_lower = issue.summary.trim().to_ascii_lowercase();
     let media = issue.media_title.trim();
-    if !media.is_empty() && media != issue.summary.trim() {
+    if !media.is_empty() && !summary_lower.contains(&media.to_ascii_lowercase()) {
         parts.push(truncate_chars(media, 42));
     }
-    parts.push(issue.platform.label().to_string());
+    let platform = issue.platform.label();
+    if !summary_lower.contains(&platform.to_ascii_lowercase()) {
+        parts.push(platform.to_string());
+    }
     if let Some(symptom) = issue
         .symptom
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        parts.push(truncate_chars(symptom, 32));
+        if !summary_lower.contains(&symptom.to_ascii_lowercase()) {
+            parts.push(truncate_chars(symptom, 32));
+        }
     }
-    parts.join(" · ")
+    if parts.is_empty() {
+        platform.to_string()
+    } else {
+        parts.join(" · ")
+    }
 }
 
 fn safe_relative_time(iso: &str) -> Option<String> {
@@ -727,73 +729,73 @@ fn quick_actions_list() -> Vec<(String, String, IconName, PaletteAction)> {
     vec![
         (
             "Home".to_string(),
-            "Continue watching, library, and live TV".to_string(),
+            "Continue watching and library".to_string(),
             IconName::Home,
             PaletteAction::Navigate {
                 path: "/".to_string(),
                 label: "Home".to_string(),
-                subtitle: Some("Continue watching, library, and live TV".to_string()),
+                subtitle: Some("Continue watching and library".to_string()),
                 category: "action".to_string(),
             },
         ),
         (
             "TV Guide".to_string(),
-            "Live TV schedule and upcoming shows".to_string(),
+            "Live TV schedule".to_string(),
             IconName::Calendar,
             PaletteAction::Navigate {
                 path: "/epg".to_string(),
                 label: "TV Guide".to_string(),
-                subtitle: Some("Live TV schedule and upcoming shows".to_string()),
+                subtitle: Some("Live TV schedule".to_string()),
                 category: "action".to_string(),
             },
         ),
         (
             "Requests".to_string(),
-            "Ask for new movies and TV shows".to_string(),
+            "Ask for movies and shows".to_string(),
             IconName::Sparkles,
             PaletteAction::Navigate {
                 path: "/seerr".to_string(),
                 label: "Requests".to_string(),
-                subtitle: Some("Ask for new movies and TV shows".to_string()),
+                subtitle: Some("Ask for movies and shows".to_string()),
                 category: "action".to_string(),
             },
         ),
         (
             "Chat".to_string(),
-            "Show talk and household channels".to_string(),
+            "Household channels".to_string(),
             IconName::MessageSquare,
             PaletteAction::Navigate {
                 path: "/discuss".to_string(),
                 label: "Chat".to_string(),
-                subtitle: Some("Show talk and household channels".to_string()),
+                subtitle: Some("Household channels".to_string()),
                 category: "action".to_string(),
             },
         ),
         (
             "Help & Fixes".to_string(),
-            "Report playback problems and track fixes".to_string(),
+            "Report problems and check fixes".to_string(),
             IconName::CircleAlert,
             PaletteAction::Navigate {
                 path: "/issues".to_string(),
                 label: "Help & Fixes".to_string(),
-                subtitle: Some("Report playback problems and track fixes".to_string()),
+                subtitle: Some("Report problems and check fixes".to_string()),
                 category: "action".to_string(),
             },
         ),
         (
             "TV & App Setup".to_string(),
-            "Connect your TV, phone, or computer".to_string(),
+            "Set up your TV or phone".to_string(),
             IconName::BookOpen,
             PaletteAction::Navigate {
                 path: "/guide".to_string(),
                 label: "TV & App Setup".to_string(),
-                subtitle: Some("Connect your TV, phone, or computer".to_string()),
+                subtitle: Some("Set up your TV or phone".to_string()),
                 category: "action".to_string(),
             },
         ),
         (
             "Connect a TV".to_string(),
-            "Sign in on a TV with a 6-digit code".to_string(),
+            "Sign in with a 6-digit code".to_string(),
             IconName::Tv,
             PaletteAction::OpenQuickConnect,
         ),
@@ -1133,7 +1135,7 @@ pub fn build_palette_groups(
                         flat_index,
                         title: item.title.clone(),
                         subtitle: subtitle.clone(),
-                        badge: Some((item.kind.label().to_string(), "idle".to_string())),
+                        badge: None,
                         trailing: None,
                         icon: media_kind_icon(item.kind),
                         thumb_url: item.image_url.clone().filter(|u| !u.trim().is_empty()),
@@ -1155,7 +1157,7 @@ pub fn build_palette_groups(
         if loading || error.is_some() || !options.is_empty() {
             groups.push(PaletteGroupView {
                 id: "media",
-                label: "Media",
+                label: "Movies & shows",
                 retry_category: Some(PaletteCategory::Media),
                 is_recent: false,
                 loading,
@@ -1273,7 +1275,7 @@ pub fn build_palette_groups(
         if loading || error.is_some() || !options.is_empty() {
             groups.push(PaletteGroupView {
                 id: "issues",
-                label: "Issues",
+                label: "Problems",
                 retry_category: Some(PaletteCategory::Issues),
                 is_recent: false,
                 loading,
@@ -1354,6 +1356,7 @@ fn count_media_results(
 
 fn category_result_count(
     tab: PaletteCategory,
+    active_category: PaletteCategory,
     norm_q: &str,
     media_state: &GroupLoadState<MediaItem>,
     chat_state: &GroupLoadState<ChatMessage>,
@@ -1363,8 +1366,11 @@ fn category_result_count(
     if norm_q.is_empty() {
         return None;
     }
+    let dedup_media_live = active_category == PaletteCategory::All;
     match tab {
-        PaletteCategory::Media => count_media_results(media_state, live_state, norm_q, false),
+        PaletteCategory::Media => {
+            count_media_results(media_state, live_state, norm_q, dedup_media_live)
+        }
         PaletteCategory::Chat => match chat_state {
             GroupLoadState::Ready(v) => Some(v.len().min(SEARCH_RESULT_LIMIT)),
             _ => None,
@@ -1463,7 +1469,7 @@ pub fn CommandPaletteTrigger(open: RwSignal<bool>) -> impl IntoView {
     let ctx = crate::app();
     let shortcut = detect_shortcut_hint();
     let aria_label = format!("Search McHub ({shortcut})");
-    let title = format!("Search movies, live TV, chat, and issues ({shortcut})");
+    let title = format!("Search movies, live TV, chat, and problems ({shortcut})");
 
     view! {
         <button
@@ -1524,6 +1530,7 @@ pub fn CommandPalette(open: RwSignal<bool>) -> impl IntoView {
     let backdrop_pressed = StoredValue::new(false);
     let previous_focus = StoredValue::new_local(None::<web_sys::HtmlElement>);
     let suppress_focus_restore = StoredValue::new(false);
+    let last_pointer_pos = StoredValue::new(None::<(i32, i32)>);
 
     let abort_query_requests = move || {
         media_canceler.with_value(RequestCanceler::abort);
@@ -1558,13 +1565,13 @@ pub fn CommandPalette(open: RwSignal<bool>) -> impl IntoView {
             match outcome {
                 Ok(resp) => {
                     let jf_err = resp.jellyfin_error.filter(|msg| !msg.trim().is_empty());
-                    if resp.items.is_empty() {
-                        if let Some(err_msg) = jf_err {
-                            let _ = media_state
-                                .try_set(GroupLoadState::Error(GroupError::Unavailable(err_msg)));
-                            let _ = media_fetched_q.try_set(None);
-                            return;
-                        }
+                    if resp.items.is_empty() && jf_err.is_some() {
+                        let _ =
+                            media_state.try_set(GroupLoadState::Error(GroupError::Unavailable(
+                                "Couldn't reach your media library right now.".to_string(),
+                            )));
+                        let _ = media_fetched_q.try_set(None);
+                        return;
                     }
                     let _ = media_state.try_set(GroupLoadState::Ready(resp.items));
                     let _ = media_fetched_q.try_set(Some(q));
@@ -1981,12 +1988,21 @@ pub fn CommandPalette(open: RwSignal<bool>) -> impl IntoView {
             }
             return;
         }
-        if !ev.ctrl_key()
+        let target_is_input = ev
+            .target()
+            .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+            .is_some_and(|el| el.id() == PALETTE_INPUT_ID);
+        let is_arrow = matches!(key.as_str(), "ArrowDown" | "ArrowUp")
+            && !ev.ctrl_key()
+            && !ev.meta_key()
+            && !ev.alt_key()
+            && !ev.shift_key();
+        let is_home_end = matches!(key.as_str(), "Home" | "End")
             && !ev.meta_key()
             && !ev.alt_key()
             && !ev.shift_key()
-            && matches!(key.as_str(), "ArrowDown" | "ArrowUp" | "Home" | "End")
-        {
+            && (ev.ctrl_key() || !target_is_input || query.with_untracked(String::is_empty));
+        if is_arrow || is_home_end {
             let count = total_options.get_untracked();
             if count > 0 {
                 ev.prevent_default();
@@ -1998,34 +2014,42 @@ pub fn CommandPalette(open: RwSignal<bool>) -> impl IntoView {
             }
             return;
         }
-        if key == "Enter" && !ev.ctrl_key() && !ev.meta_key() && !ev.alt_key() {
-            let target_is_input = ev
-                .target()
-                .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
-                .is_some_and(|el| el.id() == PALETTE_INPUT_ID);
-            if target_is_input {
-                ev.prevent_default();
-                activate_current_option();
-            }
+        if key == "Enter" && !ev.ctrl_key() && !ev.meta_key() && !ev.alt_key() && target_is_input {
+            ev.prevent_default();
+            activate_current_option();
         }
     };
 
     let live_status_announcement = Memo::new(move |_| {
         let q = normalized_query.get();
+        let error_notes: Vec<String> = groups_memo.with(|gs| {
+            gs.iter()
+                .filter_map(|g| {
+                    g.error
+                        .as_ref()
+                        .map(|e| format!("{}: {}", g.label, e.message()))
+                })
+                .collect()
+        });
         if q.is_empty() {
-            return String::new();
+            return error_notes.join(" ");
         }
         if any_loading.get() {
             return format!("Searching for {q}…");
         }
         let count = total_options.get();
-        if count == 0 {
+        let mut msg = if count == 0 {
             format!("No results for {q}.")
         } else if count == 1 {
             format!("1 result for {q}.")
         } else {
             format!("{count} results for {q}.")
+        };
+        if !error_notes.is_empty() {
+            msg.push(' ');
+            msg.push_str(&error_notes.join(" "));
         }
+        msg
     });
 
     view! {
@@ -2069,7 +2093,7 @@ pub fn CommandPalette(open: RwSignal<bool>) -> impl IntoView {
                             aria-controls=PALETTE_LISTBOX_ID
                             aria-autocomplete="list"
                             aria-activedescendant=move || active_option_id.get()
-                            aria-label="Search movies, shows, live TV, chat, and issues"
+                            aria-label="Search movies, shows, live TV, chat, and problems"
                             autocomplete="off"
                             autocapitalize="off"
                             spellcheck="false"
@@ -2085,10 +2109,9 @@ pub fn CommandPalette(open: RwSignal<bool>) -> impl IntoView {
                         <Show when=move || !query.with(String::is_empty)>
                             <button
                                 type="button"
-                                class="af-v2-icon-btn af-v2-icon-btn--sm mh-palette-clear-btn"
+                                class="af-v2-btn af-v2-btn--xs mh-palette-clear-btn"
                                 data-variant="ghost"
                                 aria-label="Clear search"
-                                title="Clear search"
                                 on:click=move |_| {
                                     query.set(String::new());
                                     schedule_search(String::new());
@@ -2097,7 +2120,7 @@ pub fn CommandPalette(open: RwSignal<bool>) -> impl IntoView {
                                     }
                                 }
                             >
-                                <Icon name=IconName::X class="af-icon--sm" />
+                                "Clear"
                             </button>
                         </Show>
                         <button
@@ -2123,11 +2146,14 @@ pub fn CommandPalette(open: RwSignal<bool>) -> impl IntoView {
                                 let is_active = move || category.get() == tab;
                                 let count_memo = Memo::new(move |_| {
                                     let q = normalized_query.get();
+                                    let active_cat = category.get();
                                     media_state.with(|m| {
                                         chat_state.with(|c| {
                                             issues_state.with(|i| {
                                                 live_state.with(|l| {
-                                                    category_result_count(tab, &q, m, c, i, l)
+                                                    category_result_count(
+                                                        tab, active_cat, &q, m, c, i, l,
+                                                    )
                                                 })
                                             })
                                         })
@@ -2156,7 +2182,7 @@ pub fn CommandPalette(open: RwSignal<bool>) -> impl IntoView {
                                     >
                                         <span>{tab.label()}</span>
                                         {move || {
-                                            count_memo.get().map(|n| {
+                                            count_memo.get().filter(|&n| n > 0).map(|n| {
                                                 view! { <span class="mh-palette-chip-count">{n}</span> }
                                             })
                                         }}
@@ -2170,6 +2196,69 @@ pub fn CommandPalette(open: RwSignal<bool>) -> impl IntoView {
                         {move || live_status_announcement.get()}
                     </div>
 
+                    {move || {
+                        let groups = groups_memo.get();
+                        let errors: Vec<(&'static str, GroupError, Option<PaletteCategory>)> = groups
+                            .iter()
+                            .filter_map(|g| {
+                                g.error
+                                    .as_ref()
+                                    .map(|e| (g.label, e.clone(), g.retry_category))
+                            })
+                            .collect();
+                        let has_recent = groups.iter().any(|g| g.is_recent && !g.options.is_empty());
+                        if errors.is_empty() && !has_recent {
+                            return None;
+                        }
+                        Some(view! {
+                            <div class="mh-palette-aux">
+                                {errors
+                                    .into_iter()
+                                    .map(|(label, err, retry_cat)| {
+                                        let tone = err.badge_tone();
+                                        let badge = err.badge_label();
+                                        let msg = err.message().to_string();
+                                        view! {
+                                            <div class="mh-palette-err-row">
+                                                <div class="mh-palette-err-copy">
+                                                    <span class="mh-palette-err-source">{label}</span>
+                                                    <Chip tone=tone xs=true>{badge}</Chip>
+                                                    <span class="mh-palette-err-msg">{msg}</span>
+                                                </div>
+                                                {retry_cat.map(|rc| view! {
+                                                    <button
+                                                        type="button"
+                                                        class="mh-palette-group-action"
+                                                        on:click=move |_| retry_group(rc)
+                                                    >
+                                                        <Icon name=IconName::RefreshCw class="af-icon--sm" />
+                                                        <span>"Retry"</span>
+                                                    </button>
+                                                })}
+                                            </div>
+                                        }
+                                    })
+                                    .collect_view()}
+                                {has_recent.then(|| view! {
+                                    <div class="mh-palette-recent-bar">
+                                        <span class="mh-palette-recent-hint">"Recent activity"</span>
+                                        <button
+                                            type="button"
+                                            class="mh-palette-group-action"
+                                            aria-label="Clear recent searches and actions"
+                                            on:click=move |_| {
+                                                clear_recents_storage();
+                                                recents.set(Vec::new());
+                                            }
+                                        >
+                                            "Clear recent"
+                                        </button>
+                                    </div>
+                                })}
+                            </div>
+                        })
+                    }}
+
                     <div
                         id=PALETTE_LISTBOX_ID
                         class="mh-palette-results"
@@ -2179,15 +2268,19 @@ pub fn CommandPalette(open: RwSignal<bool>) -> impl IntoView {
                         {move || {
                             let q = normalized_query.get();
                             let groups = groups_memo.get();
-                            if !q.is_empty() && groups.is_empty() {
+                            let visible_groups: Vec<PaletteGroupView> = groups
+                                .into_iter()
+                                .filter(|g| g.loading || !g.options.is_empty())
+                                .collect();
+                            if !q.is_empty() && visible_groups.is_empty() {
                                 let cat_label = category.get().label();
                                 let hint = if category.get() == PaletteCategory::All {
                                     format!("Nothing matched “{q}”. Try a shorter word or another category.")
                                 } else {
-                                    format!("Nothing matched “{q}” in {cat_label}. Try All categories or another word.")
+                                    format!("Nothing matched “{q}” in {cat_label}. Try All or another word.")
                                 };
                                 return view! {
-                                    <div class="mh-palette-empty">
+                                    <div class="mh-palette-empty" role="presentation">
                                         <span class="mh-palette-empty-icon" aria-hidden="true">
                                             <Icon name=IconName::Search class="af-icon--lg" />
                                         </span>
@@ -2198,15 +2291,12 @@ pub fn CommandPalette(open: RwSignal<bool>) -> impl IntoView {
                                 .into_any();
                             }
 
-                            groups
+                            visible_groups
                                 .into_iter()
                                 .map(|group| {
                                     let heading_id = format!("mh-palette-group-{}", group.id);
                                     let heading_id_attr = heading_id.clone();
-                                    let retry_cat = group.retry_category;
-                                    let is_recent = group.is_recent;
                                     let group_loading = group.loading;
-                                    let group_error = group.error;
                                     let options = group.options;
                                     view! {
                                         <div
@@ -2218,57 +2308,12 @@ pub fn CommandPalette(open: RwSignal<bool>) -> impl IntoView {
                                                 <span id=heading_id class="mh-palette-group-label">
                                                     {group.label}
                                                 </span>
-                                                <div class="mh-palette-group-meta">
-                                                    {group_loading.then(|| view! {
-                                                        <span class="mh-palette-group-status">
-                                                            "Searching…"
-                                                        </span>
-                                                    })}
-                                                    {group_error.as_ref().map(|err| {
-                                                        let tone = err.badge_tone();
-                                                        let label = err.badge_label();
-                                                        let title = err.message().to_string();
-                                                        view! {
-                                                            <span title=title>
-                                                                <Chip tone=tone xs=true>{label}</Chip>
-                                                            </span>
-                                                        }
-                                                    })}
-                                                    {group_error.as_ref().and(retry_cat).map(|rc| {
-                                                        view! {
-                                                            <button
-                                                                type="button"
-                                                                class="mh-palette-group-action"
-                                                                on:click=move |_| retry_group(rc)
-                                                            >
-                                                                <Icon name=IconName::RefreshCw class="af-icon--sm" />
-                                                                <span>"Retry"</span>
-                                                            </button>
-                                                        }
-                                                    })}
-                                                    {is_recent.then(|| view! {
-                                                        <button
-                                                            type="button"
-                                                            class="mh-palette-group-action"
-                                                            aria-label="Clear recent searches and actions"
-                                                            on:click=move |_| {
-                                                                clear_recents_storage();
-                                                                recents.set(Vec::new());
-                                                            }
-                                                        >
-                                                            "Clear"
-                                                        </button>
-                                                    })}
-                                                </div>
+                                                {group_loading.then(|| view! {
+                                                    <span class="mh-palette-group-status">
+                                                        "Searching…"
+                                                    </span>
+                                                })}
                                             </div>
-
-                                            {group_error.as_ref().map(|err| {
-                                                view! {
-                                                    <p class="mh-palette-group-err" role="status">
-                                                        {err.message().to_string()}
-                                                    </p>
-                                                }
-                                            })}
 
                                             {options
                                                 .into_iter()
@@ -2291,7 +2336,15 @@ pub fn CommandPalette(open: RwSignal<bool>) -> impl IntoView {
                                                                     "mh-palette-option"
                                                                 }
                                                             }
-                                                            on:mouseenter=move |_| active_index.set(Some(idx))
+                                                            on:pointermove=move |ev| {
+                                                                let pos = (ev.client_x(), ev.client_y());
+                                                                if last_pointer_pos.get_value() != Some(pos) {
+                                                                    last_pointer_pos.set_value(Some(pos));
+                                                                    if active_index.get_untracked() != Some(idx) {
+                                                                        active_index.set(Some(idx));
+                                                                    }
+                                                                }
+                                                            }
                                                             on:mousedown=|ev| ev.prevent_default()
                                                             on:click=move |_| activate_option(opt_for_click.clone())
                                                         >

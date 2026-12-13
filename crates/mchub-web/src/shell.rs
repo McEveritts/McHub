@@ -1063,6 +1063,19 @@ fn AuthenticatedShell() -> impl IntoView {
             && key.eq_ignore_ascii_case("k")
             && !ctx.route.get_untracked().is_immersive()
         {
+            let palette_already_open = command_palette_open.try_get_untracked().unwrap_or(false);
+            let other_modal_open = !palette_already_open
+                && web_sys::window()
+                    .and_then(|w| w.document())
+                    .and_then(|d| {
+                        d.query_selector(r#"[aria-modal="true"]:not(.mh-palette-dialog)"#)
+                            .ok()
+                    })
+                    .flatten()
+                    .is_some();
+            if other_modal_open {
+                return;
+            }
             ev.prevent_default();
             devices_open.set(false);
             account_open.set(false);
@@ -2175,6 +2188,19 @@ fn AuthenticatedShell() -> impl IntoView {
                                                     role="menuitem"
                                                     on:click=move |_| {
                                                         account_open.set(false);
+                                                        ctx.navigate("/epg");
+                                                    }
+                                                >
+                                                    <Icon name=IconName::Calendar class="af-icon--sm" />
+                                                    <span>"TV Guide"</span>
+                                                </button>
+
+                                                <button
+                                                    type="button"
+                                                    class="mh-menu-item"
+                                                    role="menuitem"
+                                                    on:click=move |_| {
+                                                        account_open.set(false);
                                                         ctx.navigate("/guide");
                                                     }
                                                 >
@@ -2385,9 +2411,7 @@ fn AuthenticatedShell() -> impl IntoView {
                             "af-mobile-nav-btn"
                         }
                     }
-                    aria-current=move || {
-                        matches!(ctx.route.get(), Route::Home | Route::Epg).then_some("page")
-                    }
+                    aria-current=move || (ctx.route.get() == Route::Home).then_some("page")
                     on:click=move |_| ctx.navigate("/")
                 >
                     <Icon name=IconName::Home />

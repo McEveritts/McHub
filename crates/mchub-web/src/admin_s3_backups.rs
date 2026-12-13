@@ -1,14 +1,27 @@
 //! Admin Operations → Backups off-site S3 management panel (Phase 2).
 
+use gloo_timers::future::TimeoutFuture;
 use leptos::prelude::*;
 use mchub_models::{S3BackupObject, S3BackupsListResponse, S3ProbeResponse, S3PruneResponse};
 use wasm_bindgen_futures::spawn_local;
 
 use crate::api::{
-    api_post_empty, encode_uri_component, fmt_date_time, get_json_cancellable, RequestCanceler,
+    api_post_empty, encode_uri_component, fmt_date_time, focus_by_id, get_json_cancellable,
+    RequestCanceler,
 };
 use crate::components::{Callout, Chip};
 use crate::icons::{Icon, IconName};
+
+const S3_PRUNE_BTN_ID: &str = "mh-s3-prune-btn";
+const S3_PRUNE_CONFIRM_ID: &str = "mh-s3-prune-confirm";
+
+fn plural_word(count: usize, singular: &str, plural: &str) -> String {
+    if count == 1 {
+        format!("1 {singular}")
+    } else {
+        format!("{count} {plural}")
+    }
+}
 
 fn format_backup_size(bytes: u64) -> String {
     if bytes >= 1_048_576 {
@@ -111,12 +124,6 @@ pub fn AdminS3BackupsPanel() -> impl IntoView {
             let _ = testing.try_set(false);
             match res {
                 Ok(report) => {
-                    if report.ok {
-                        ctx.show_toast(
-                            "ok",
-                            format!("S3 connection verified ({} ms).", report.latency_ms),
-                        );
-                    }
                     let _ = probe_result.try_set(Some(report));
                 }
                 Err(err) => {
@@ -135,6 +142,10 @@ pub fn AdminS3BackupsPanel() -> impl IntoView {
         action_error.set(None);
         prune_result.set(None);
         spawn_local(async move {
+            TimeoutFuture::new(0).await;
+            focus_by_id(S3_PRUNE_BTN_ID);
+        });
+        spawn_local(async move {
             let res = api_post_empty::<S3PruneResponse>("/api/hub/admin/s3-backups/prune").await;
             let _ = pruning.try_set(false);
             match res {
@@ -147,8 +158,13 @@ pub fn AdminS3BackupsPanel() -> impl IntoView {
                             )
                         } else {
                             format!(
-                                "Pruned {} old off-site backup(s); kept {}.",
+                                "Pruned {} old off-site {}; kept {}.",
                                 report.deleted.len(),
+                                if report.deleted.len() == 1 {
+                                    "backup"
+                                } else {
+                                    "backups"
+                                },
                                 report.kept_count
                             )
                         };
@@ -187,9 +203,18 @@ pub fn AdminS3BackupsPanel() -> impl IntoView {
                             type="button"
                             class="af-v2-btn af-v2-btn--sm"
                             aria-label="Refresh off-site S3 backups"
-                            title="Refresh remote list"
-                            disabled=move || loading.get() || testing.get() || pruning.get()
-                            on:click=move |_| load_list()
+                            title="Refresh off-site list"
+                            aria-disabled=move || {
+                                (loading.get() || testing.get() || pruning.get()).to_string()
+                            }
+                            on:click=move |_| {
+                                if !loading.get_untracked()
+                                    && !testing.get_untracked()
+                                    && !pruning.get_untracked()
+                                {
+                                    load_list();
+                                }
+                            }
                         >
                             <Icon name=IconName::RefreshCw class="af-icon--sm" />
                             <span>"Refresh"</span>
@@ -197,25 +222,29 @@ pub fn AdminS3BackupsPanel() -> impl IntoView {
                         <button
                             type="button"
                             class="af-v2-btn af-v2-btn--sm"
-                            disabled=move || testing.get() || pruning.get()
+                            aria-disabled=move || (testing.get() || pruning.get()).to_string()
                             on:click=run_probe
                         >
                             <Icon name=IconName::ShieldCheck class="af-icon--sm" />
-                            <span>{move || if testing.get() { "Testing..." } else { "Test S3 connection" }}</span>
+                            <span>{move || if testing.get() { "Testing…" } else { "Test S3 connection" }}</span>
                         </button>
                         <button
+                            id=S3_PRUNE_BTN_ID
                             type="button"
                             class="af-v2-btn af-v2-btn--sm"
-                            data-tone="warn"
                             aria-expanded=move || confirm_prune.get().to_string()
-                            disabled=move || pruning.get() || testing.get()
+                            aria-controls=move || confirm_prune.get().then_some(S3_PRUNE_CONFIRM_ID)
+                            aria-disabled=move || (pruning.get() || testing.get()).to_string()
                             on:click=move |_| {
+                                if pruning.get_untracked() || testing.get_untracked() {
+                                    return;
+                                }
                                 action_error.set(None);
                                 confirm_prune.update(|v| *v = !*v);
                             }
                         >
                             <Icon name=IconName::Trash2 class="af-icon--sm" />
-                            <span>{move || if pruning.get() { "Pruning..." } else { "Prune old off-site backups" }}</span>
+                            <span>{move || if pruning.get() { "Pruning…" } else { "Prune old backups" }}</span>
                         </button>
                     </div>
                 </Show>
@@ -238,9 +267,10 @@ pub fn AdminS3BackupsPanel() -> impl IntoView {
             {move || {
                 let Some(resp) = s3_data.get() else {
                     return loading.get().then(|| view! {
-                        <div class="mh-ops-list" aria-busy="true" aria-label="Loading off-site S3 backups">
-                            <div class="af-v2-skeleton mh-skeleton--row" />
-                            <div class="af-v2-skeleton mh-skeleton--row" />
+                        <div class="mh-ops-list" role="status" aria-busy="true">
+                            <span class="af-sr-only">"Loading off-site S3 backups…"</span>
+                            <div class="af-v2-skeleton mh-skeleton--row" aria-hidden="true" />
+                            <div class="af-v2-skeleton mh-skeleton--row" aria-hidden="true" />
                         </div>
                     }).into_any();
                 };
@@ -263,11 +293,13 @@ pub fn AdminS3BackupsPanel() -> impl IntoView {
                 }
 
                 let bucket = resp.bucket.clone().unwrap_or_else(|| "—".to_string());
+                let bucket_title = bucket.clone();
                 let region = resp.region.clone().unwrap_or_else(|| "—".to_string());
                 let prefix_display = match resp.prefix.as_deref() {
                     Some(p) if !p.is_empty() => p.to_string(),
                     _ => "Bucket root (/)".to_string(),
                 };
+                let prefix_title = prefix_display.clone();
                 let retain_count = resp.retain_count;
                 let regular_count = resp.backups.len();
                 let excess_count = regular_count.saturating_sub(retain_count);
@@ -280,7 +312,7 @@ pub fn AdminS3BackupsPanel() -> impl IntoView {
                         <dl class="af-v2-facts mh-ops-facts">
                             <div class="af-v2-fact">
                                 <dt class="af-v2-fact-label">"Bucket"</dt>
-                                <dd class="af-v2-fact-value">{bucket}</dd>
+                                <dd class="af-v2-fact-value" title=bucket_title>{bucket}</dd>
                             </div>
                             <div class="af-v2-fact">
                                 <dt class="af-v2-fact-label">"Region"</dt>
@@ -288,10 +320,10 @@ pub fn AdminS3BackupsPanel() -> impl IntoView {
                             </div>
                             <div class="af-v2-fact">
                                 <dt class="af-v2-fact-label">"Prefix"</dt>
-                                <dd class="af-v2-fact-value">{prefix_display}</dd>
+                                <dd class="af-v2-fact-value" title=prefix_title>{prefix_display}</dd>
                             </div>
                             <div class="af-v2-fact">
-                                <dt class="af-v2-fact-label">"Remote retention"</dt>
+                                <dt class="af-v2-fact-label">"Retention"</dt>
                                 <dd class="af-v2-fact-value">{format!("Keep newest {retain_count}")}</dd>
                             </div>
                         </dl>
@@ -299,15 +331,22 @@ pub fn AdminS3BackupsPanel() -> impl IntoView {
                         {move || confirm_prune.get().then(|| {
                             let prompt = if excess_count > 0 {
                                 format!(
-                                    "Permanently delete {excess_count} older off-site backup(s) and keep the newest {retain_count}? Pre-migration snapshots are never deleted."
+                                    "Permanently delete {} and keep the newest {retain_count}? Pre-migration snapshots are never deleted.",
+                                    plural_word(excess_count, "older off-site backup", "older off-site backups")
                                 )
                             } else {
                                 format!(
-                                    "Currently within the {retain_count}-snapshot retention limit ({regular_count} stored). Confirm to re-check remote storage and prune any older snapshots. Pre-migration snapshots are never deleted."
+                                    "Currently within the {retain_count}-backup retention limit ({} stored). Confirm to re-check off-site storage and prune any older backups. Pre-migration snapshots are never deleted.",
+                                    plural_word(regular_count, "backup", "backups")
                                 )
                             };
                             view! {
-                                <div class="mh-s3-confirm" role="region" aria-label="Confirm off-site backup prune">
+                                <div
+                                    id=S3_PRUNE_CONFIRM_ID
+                                    class="mh-s3-confirm"
+                                    role="region"
+                                    aria-label="Confirm off-site backup prune"
+                                >
                                     <p class="mh-s3-confirm-copy">{prompt}</p>
                                     <div class="mh-s3-confirm-actions">
                                         <button
@@ -315,7 +354,13 @@ pub fn AdminS3BackupsPanel() -> impl IntoView {
                                             class="af-v2-btn af-v2-btn--sm"
                                             data-variant="ghost"
                                             disabled=move || pruning.get()
-                                            on:click=move |_| confirm_prune.set(false)
+                                            on:click=move |_| {
+                                                confirm_prune.set(false);
+                                                spawn_local(async move {
+                                                    TimeoutFuture::new(0).await;
+                                                    focus_by_id(S3_PRUNE_BTN_ID);
+                                                });
+                                            }
                                         >
                                             "Cancel"
                                         </button>
@@ -365,8 +410,8 @@ pub fn AdminS3BackupsPanel() -> impl IntoView {
                                         tone="warn"
                                         title="Off-site prune completed with errors"
                                         body=format!(
-                                            "Removed {} snapshot(s), kept {}, and failed to delete {}.",
-                                            res.deleted.len(),
+                                            "Removed {}, kept {}, and failed to delete {}.",
+                                            plural_word(res.deleted.len(), "backup", "backups"),
                                             res.kept_count,
                                             res.failed_count
                                         )
@@ -378,8 +423,8 @@ pub fn AdminS3BackupsPanel() -> impl IntoView {
                                         tone="ok"
                                         title="Off-site backups already within retention limit"
                                         body=format!(
-                                            "Kept {} regular snapshot(s) (limit {}). No remote files were deleted.",
-                                            res.kept_count,
+                                            "Kept {} (limit {}). No off-site files were deleted.",
+                                            plural_word(res.kept_count, "off-site backup", "off-site backups"),
                                             res.retain_count
                                         )
                                     />
@@ -388,10 +433,13 @@ pub fn AdminS3BackupsPanel() -> impl IntoView {
                                 view! {
                                     <Callout
                                         tone="ok"
-                                        title=format!("Pruned {} old off-site backup(s)", res.deleted.len())
+                                        title=format!(
+                                            "Pruned {}",
+                                            plural_word(res.deleted.len(), "old off-site backup", "old off-site backups")
+                                        )
                                         body=format!(
-                                            "Kept the newest {} snapshot(s) (limit {}). Pre-migration snapshots were untouched.",
-                                            res.kept_count,
+                                            "Kept the newest {} (limit {}). Pre-migration snapshots were untouched.",
+                                            plural_word(res.kept_count, "backup", "backups"),
                                             res.retain_count
                                         )
                                     />
@@ -402,7 +450,7 @@ pub fn AdminS3BackupsPanel() -> impl IntoView {
                         {is_truncated.then(|| view! {
                             <Callout
                                 tone="warn"
-                                title="Remote listing truncated"
+                                title="Off-site listing truncated"
                                 body="More objects exist under this prefix than can be listed in one pass. Automatic pruning is paused until fewer objects remain under the prefix."
                             />
                         })}
@@ -410,15 +458,15 @@ pub fn AdminS3BackupsPanel() -> impl IntoView {
                         {if backups.is_empty() {
                             view! {
                                 <p class="af-v2-hint">
-                                    "No off-site backups found under this prefix yet. Click Run backup now above to upload a snapshot."
+                                    "No off-site backups found under this prefix yet. Use Run backup now to upload a snapshot."
                                 </p>
                             }.into_any()
                         } else {
                             view! {
                                 <>
-                                    <div class="mh-s3-section-head">
-                                        <span>{format!("Remote snapshots ({regular_count})")}</span>
-                                    </div>
+                                    <h4 class="mh-s3-section-head">
+                                        {format!("Off-site backups ({regular_count})")}
+                                    </h4>
                                     <div class="mh-ops-list">
                                         {backups
                                             .into_iter()

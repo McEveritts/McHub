@@ -142,12 +142,28 @@ fn active_html_element() -> Option<web_sys::HtmlElement> {
         .and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok())
 }
 
+fn focus_visible_by_id(id: &str) -> bool {
+    let Some(el) = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.get_element_by_id(id))
+        .and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok())
+    else {
+        return false;
+    };
+    let rect = el.get_bounding_client_rect();
+    if rect.width() <= 0.0 && rect.height() <= 0.0 {
+        return false;
+    }
+    el.focus().is_ok()
+}
+
 fn restore_focus(
     trigger: StoredValue<Option<web_sys::HtmlElement>, LocalStorage>,
-    fallback_id: Option<String>,
+    fallback_ids: &[String],
 ) {
     let restored = if let Some(Some(el)) = trigger.try_get_value() {
-        if el.is_connected() {
+        let rect = el.get_bounding_client_rect();
+        if el.is_connected() && (rect.width() > 0.0 || rect.height() > 0.0) {
             let _ = el.focus();
             true
         } else {
@@ -158,10 +174,62 @@ fn restore_focus(
     };
     let _ = trigger.try_set_value(None);
     if !restored {
-        if let Some(id) = fallback_id {
-            focus_by_id(&id);
+        for id in fallback_ids {
+            if focus_visible_by_id(id) {
+                return;
+            }
+        }
+        if let Some(first) = fallback_ids.first() {
+            focus_by_id(first);
         }
     }
+}
+
+fn friendly_epg_error(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("401")
+        || lower.contains("expired")
+        || lower.contains("unauthorized")
+        || lower.contains("sign in")
+    {
+        "Your sign-in has expired. Sign out and back in to see the guide.".to_string()
+    } else if lower.contains("network") || lower.contains("fetch") || lower.contains("connect") {
+        "Couldn't reach the server. Check your connection and try again.".to_string()
+    } else {
+        "We couldn't refresh the TV guide just now. Try again in a moment.".to_string()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_program_aria_label(
+    title: &str,
+    episode: Option<&str>,
+    channel_name: &str,
+    time_span: &str,
+    is_live: bool,
+    is_new: bool,
+    now_ms: f64,
+    start_ms: f64,
+    end_ms: f64,
+) -> String {
+    let mut parts = Vec::new();
+    match episode.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(ep) => parts.push(format!("{title}, {ep}")),
+        None => parts.push(title.to_string()),
+    }
+    parts.push(format!("on {channel_name}"));
+    parts.push(time_span.to_string());
+    if now_ms >= start_ms && now_ms < end_ms {
+        parts.push("On now".to_string());
+    } else if now_ms >= end_ms {
+        parts.push("Ended".to_string());
+    }
+    if is_live {
+        parts.push("Live".to_string());
+    } else if is_new {
+        parts.push("New".to_string());
+    }
+    parts.join(", ")
 }
 
 fn program_matches_query(prog: &EpgProgram, needle: &str) -> bool {
@@ -329,7 +397,11 @@ fn scroll_grid_to_now(window_start_ms: f64, window_end_ms: f64, now_ms: f64) {
     };
     let clamped_now = now_ms.clamp(window_start_ms, window_end_ms);
     let now_px = ((clamped_now - window_start_ms) / 60_000.0) * PX_PER_MINUTE;
-    let target = (now_px - 80.0).max(0.0).round() as i32;
+    let target = if now_px <= SLOT_PX * 1.5 {
+        0
+    } else {
+        (now_px - SLOT_PX).max(0.0).round() as i32
+    };
     el.set_scroll_left(target);
 }
 
@@ -390,11 +462,12 @@ fn ProgramDetailModal(
                 }
             });
         } else if !is_open && prev == Some(true) {
-            let fallback = last_prog_id
+            let fallbacks = last_prog_id
                 .try_get_value()
                 .flatten()
-                .map(|pid| format!("epg-prog-{pid}"));
-            restore_focus(trigger_el, fallback);
+                .map(|pid| vec![format!("epg-prog-{pid}"), format!("epg-m-prog-{pid}")])
+                .unwrap_or_default();
+            restore_focus(trigger_el, &fallbacks);
         }
         is_open
     });
@@ -443,16 +516,11 @@ fn ProgramDetailModal(
                 >
                     {move || {
                         selected.get().map(|sel| {
-                            let now = now_ms.get();
                             let ch = sel.channel;
                             let prog = sel.program;
 
                             let start_ms = iso_to_ms(&prog.start_at);
                             let end_ms = iso_to_ms(&prog.end_at);
-                            let progress = match (start_ms, end_ms) {
-                                (Some(s), Some(e)) => compute_airing_progress(now, s, e),
-                                _ => None,
-                            };
                             let duration_label = match (start_ms, end_ms) {
                                 (Some(s), Some(e)) => {
                                     let mins = compute_duration_mins(s, e);
@@ -476,17 +544,24 @@ fn ProgramDetailModal(
                             } else {
                                 format!("{day_label} · {time_range}")
                             };
-                            let status_label = match (start_ms, end_ms) {
-                                (Some(s), Some(e)) if now >= s && now < e => {
-                                    match fmt_remaining_time(&prog.end_at) {
-                                        Some(rem) => format!("On air · {rem}"),
-                                        None => "On air now".to_string(),
-                                    }
-                                }
-                                (Some(s), _) if now < s => format_time_until(now, s),
-                                (Some(_), Some(e)) if now >= e => "Ended".to_string(),
-                                _ => "Scheduled".to_string(),
-                            };
+                            let end_at_for_status = prog.end_at.clone();
+                            let end_at_for_bar = prog.end_at.clone();
+
+                            let meta_text = [
+                                prog.category
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty()),
+                                prog.official_rating
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty()),
+                            ]
+                            .into_iter()
+                            .flatten()
+                            .collect::<Vec<_>>()
+                            .join(" · ");
+                            let has_meta_bar = prog.is_live || prog.is_new || !meta_text.is_empty();
 
                             let ch_eyebrow = match ch.number.as_deref() {
                                 Some(num) => format!("CH {num} · {}", ch.name),
@@ -495,7 +570,7 @@ fn ProgramDetailModal(
                             let playable = is_safe_media_id(&ch.id);
                             let watch_href = format!("/watch/{}", ch.id);
                             let watch_ch_id = ch.id.clone();
-                            let watch_aria = format!("Watch {}", ch.name);
+                            let watch_aria = format!("Watch channel {}", ch.name);
 
                             view! {
                                 <>
@@ -529,62 +604,84 @@ fn ProgramDetailModal(
                                     </div>
 
                                     <div class="mh-dialog-body mh-epg-detail-body">
-                                        <div class="mh-epg-detail-badges">
-                                            {progress.is_some().then(|| view! {
-                                                <Chip tone="ok" small=true>
-                                                    <Dot tone="ok" />
-                                                    "On now"
-                                                </Chip>
-                                            })}
-                                            {prog.is_live.then(|| view! {
-                                                <Chip tone="bad" small=true>
-                                                    <Dot tone="bad" />
-                                                    "Live"
-                                                </Chip>
-                                            })}
-                                            {prog.is_new.then(|| view! {
-                                                <Chip tone="accent" small=true>"New"</Chip>
-                                            })}
-                                            {prog.category.clone().map(|cat| view! {
-                                                <Chip small=true>{cat}</Chip>
-                                            })}
-                                            {prog.official_rating.clone().map(|rating| view! {
-                                                <Chip tone="idle" small=true>{rating}</Chip>
-                                            })}
-                                        </div>
+                                        {has_meta_bar.then(|| view! {
+                                            <div class="mh-epg-detail-badges">
+                                                {prog.is_live.then(|| view! {
+                                                    <Chip tone="bad" small=true>
+                                                        <Dot tone="bad" />
+                                                        "Live"
+                                                    </Chip>
+                                                })}
+                                                {(!prog.is_live && prog.is_new).then(|| view! {
+                                                    <Chip tone="accent" small=true>"New"</Chip>
+                                                })}
+                                                {(!meta_text.is_empty()).then(|| view! {
+                                                    <span class="mh-epg-detail-meta-text">{meta_text}</span>
+                                                })}
+                                            </div>
+                                        })}
 
                                         <dl class="af-v2-facts mh-epg-detail-facts">
-                                            <div class="mh-epg-fact">
-                                                <dt class="mh-epg-fact-label">"Air time"</dt>
-                                                <dd class="mh-epg-fact-val">{air_time_full}</dd>
+                                            <div class="af-v2-fact">
+                                                <dt class="af-v2-fact-label">"When"</dt>
+                                                <dd class="af-v2-fact-value">{air_time_full}</dd>
                                             </div>
-                                            <div class="mh-epg-fact">
-                                                <dt class="mh-epg-fact-label">"Duration"</dt>
-                                                <dd class="mh-epg-fact-val">{duration_label}</dd>
+                                            <div class="af-v2-fact">
+                                                <dt class="af-v2-fact-label">"Length"</dt>
+                                                <dd class="af-v2-fact-value">{duration_label}</dd>
                                             </div>
-                                            <div class="mh-epg-fact">
-                                                <dt class="mh-epg-fact-label">"Status"</dt>
-                                                <dd class="mh-epg-fact-val">{status_label}</dd>
+                                            <div class="af-v2-fact">
+                                                <dt class="af-v2-fact-label">"Status"</dt>
+                                                <dd class="af-v2-fact-value">
+                                                    {move || {
+                                                        let now = now_ms.get();
+                                                        match (start_ms, end_ms) {
+                                                            (Some(s), Some(e)) if now >= s && now < e => {
+                                                                match fmt_remaining_time(&end_at_for_status) {
+                                                                    Some(rem) => format!("On now · {rem}"),
+                                                                    None => "On now".to_string(),
+                                                                }
+                                                            }
+                                                            (Some(s), _) if now < s => format_time_until(now, s),
+                                                            (Some(_), Some(e)) if now >= e => "Ended".to_string(),
+                                                            _ => "Scheduled".to_string(),
+                                                        }
+                                                    }}
+                                                </dd>
                                             </div>
                                         </dl>
 
-                                        {progress.map(|pct| view! {
-                                            <div class="mh-epg-detail-progress">
-                                                <div
-                                                    class="af-v2-meter"
-                                                    role="progressbar"
-                                                    aria-label="Broadcast progress"
-                                                    aria-valuemin="0"
-                                                    aria-valuemax="100"
-                                                    aria-valuenow=format!("{pct:.0}")
-                                                >
-                                                    <div
-                                                        class="af-v2-meter-fill"
-                                                        style:width=format!("{pct:.1}%")
-                                                    ></div>
-                                                </div>
-                                            </div>
-                                        })}
+                                        {move || {
+                                            let now = now_ms.get();
+                                            let progress = match (start_ms, end_ms) {
+                                                (Some(s), Some(e)) => compute_airing_progress(now, s, e),
+                                                _ => None,
+                                            };
+                                            progress.map(|pct| {
+                                                let value_text = match fmt_remaining_time(&end_at_for_bar) {
+                                                    Some(rem) => format!("{pct:.0}% complete, {rem}"),
+                                                    None => format!("{pct:.0}% complete"),
+                                                };
+                                                view! {
+                                                    <div class="mh-epg-detail-progress">
+                                                        <div
+                                                            class="af-v2-meter"
+                                                            role="progressbar"
+                                                            aria-label="Broadcast progress"
+                                                            aria-valuemin="0"
+                                                            aria-valuemax="100"
+                                                            aria-valuenow=format!("{pct:.0}")
+                                                            aria-valuetext=value_text
+                                                        >
+                                                            <div
+                                                                class="af-v2-meter-fill"
+                                                                style:width=format!("{pct:.1}%")
+                                                            ></div>
+                                                        </div>
+                                                    </div>
+                                                }
+                                            })
+                                        }}
 
                                         <div class="mh-epg-detail-overview">
                                             {match prog.overview.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -593,7 +690,7 @@ fn ProgramDetailModal(
                                                 }.into_any(),
                                                 None => view! {
                                                     <p class="mh-epg-detail-synopsis mh-epg-detail-synopsis--empty">
-                                                        "No program description provided by the broadcast guide."
+                                                        "No description for this one."
                                                     </p>
                                                 }.into_any(),
                                             }}
@@ -644,8 +741,9 @@ fn ProgramDetailModal(
 #[component]
 fn EpgSkeleton() -> impl IntoView {
     view! {
-        <div class="af-v2-panel mh-epg-skeleton" aria-hidden="true">
-            <div class="mh-epg-skeleton-ruler">
+        <div class="af-v2-panel mh-epg-skeleton" role="status" aria-busy="true">
+            <span class="af-sr-only">"Loading TV guide…"</span>
+            <div class="mh-epg-skeleton-ruler" aria-hidden="true">
                 <span class="af-v2-skeleton mh-epg-skel-ch"></span>
                 <span class="af-v2-skeleton mh-epg-skel-slot"></span>
                 <span class="af-v2-skeleton mh-epg-skel-slot"></span>
@@ -654,7 +752,7 @@ fn EpgSkeleton() -> impl IntoView {
             {(0..6)
                 .map(|_| {
                     view! {
-                        <div class="mh-epg-skeleton-row">
+                        <div class="mh-epg-skeleton-row" aria-hidden="true">
                             <span class="af-v2-skeleton mh-epg-skel-ch"></span>
                             <span class="af-v2-skeleton mh-epg-skel-prog mh-epg-skel-prog--wide"></span>
                             <span class="af-v2-skeleton mh-epg-skel-prog"></span>
@@ -680,6 +778,7 @@ pub fn EpgPage() -> impl IntoView {
     let search_query = RwSignal::new(String::new());
     let category = RwSignal::new(EpgCategory::All);
     let now_ms = RwSignal::new(js_sys::Date::now());
+    let agenda_epoch = RwSignal::new(0u64);
     let selected = RwSignal::new(None::<SelectedProgram>);
     let has_auto_scrolled = StoredValue::new(false);
 
@@ -752,6 +851,7 @@ pub fn EpgPage() -> impl IntoView {
     let jump_to_now = move |_| {
         let now = js_sys::Date::now();
         now_ms.set(now);
+        agenda_epoch.update(|n| *n = n.wrapping_add(1));
         if let Some(ref g) = guide.get_untracked() {
             if let (Some(ws), Some(we)) = (iso_to_ms(&g.window_start), iso_to_ms(&g.window_end)) {
                 scroll_grid_to_now(ws, we, now);
@@ -790,7 +890,7 @@ pub fn EpgPage() -> impl IntoView {
                 <div class="af-v2-page-head-copy">
                     <h1 class="af-v2-page-title">"TV Guide"</h1>
                     <p class="af-v2-lede">
-                        "Browse live broadcasts, explore upcoming slots, and tune straight into any channel."
+                        "See what's on now and what's coming up, then jump straight in."
                     </p>
                     {move || {
                         guide.with(|opt| {
@@ -827,9 +927,12 @@ pub fn EpgPage() -> impl IntoView {
                                         })}
                                         {move || {
                                             last_refreshed.get().map(|stamp| view! {
-                                                <span class="mh-epg-meta-updated" aria-live="polite">
-                                                    {format!("· {stamp}")}
-                                                </span>
+                                                <>
+                                                    <span class="mh-epg-meta-sep mh-epg-meta-sep--updated" aria-hidden="true">"·"</span>
+                                                    <span class="mh-epg-meta-updated" aria-live="polite">
+                                                        {stamp}
+                                                    </span>
+                                                </>
                                             })
                                         }}
                                     </div>
@@ -847,11 +950,11 @@ pub fn EpgPage() -> impl IntoView {
                         on:click=jump_to_now
                     >
                         <Icon name=IconName::Clock class="af-icon--sm" />
-                        <span>"Jump to Now"</span>
+                        <span>"Jump to now"</span>
                     </button>
                     <button
                         type="button"
-                        class="af-v2-btn"
+                        class="af-v2-btn mh-epg-refresh-btn"
                         data-variant="ghost"
                         disabled=move || refreshing.get()
                         on:click=move |_| fetch_guide(hours.get_untracked(), true)
@@ -905,8 +1008,8 @@ pub fn EpgPage() -> impl IntoView {
                             id="epg-search-input"
                             type="search"
                             class="af-v2-input af-v2-input--affix"
-                            placeholder="Search channels or programs…"
-                            aria-label="Search channels or programs"
+                            placeholder="Search the guide…"
+                            aria-label="Search the TV guide"
                             prop:value=move || search_query.get()
                             on:input=move |ev| search_query.set(event_target_value(&ev))
                         />
@@ -962,8 +1065,9 @@ pub fn EpgPage() -> impl IntoView {
 
             {move || {
                 load_error.get().map(|err| {
+                    let msg = friendly_epg_error(&err);
                     view! {
-                        <Callout tone="bad" title="Could not load TV Guide" body=err>
+                        <Callout tone="bad" title="The guide isn't loading" body=msg>
                             <button
                                 type="button"
                                 class="af-v2-btn af-v2-btn--sm"
@@ -980,8 +1084,9 @@ pub fn EpgPage() -> impl IntoView {
             {move || {
                 guide.with(|opt| {
                     opt.as_ref().and_then(|g| g.jellyfin_error.clone()).map(|err| {
+                        let msg = friendly_epg_error(&err);
                         view! {
-                            <Callout tone="warn" title="Live TV guide issue" body=err>
+                            <Callout tone="warn" title="The guide is having trouble" body=msg>
                                 <button
                                     type="button"
                                     class="af-v2-btn af-v2-btn--sm"
@@ -1005,8 +1110,8 @@ pub fn EpgPage() -> impl IntoView {
                     return view! {
                         <EmptyState
                             icon=IconName::Tv
-                            title="TV Guide unavailable"
-                            hint="Unable to reach the Live TV guide right now. Try refreshing in a moment."
+                            title="The guide isn't loading"
+                            hint="We couldn't reach your TV guide right now. Try refreshing in a moment."
                         >
                             <button
                                 type="button"
@@ -1024,8 +1129,8 @@ pub fn EpgPage() -> impl IntoView {
                     return view! {
                         <EmptyState
                             icon=IconName::Radio
-                            title="No Live TV channels found"
-                            hint="Configure a Live TV tuner and guide provider in Jellyfin to see your household channel timetable here."
+                            title="Live TV isn't set up yet"
+                            hint="Once your household admin adds Live TV channels, the guide will show up here."
                         >
                             <button
                                 type="button"
@@ -1044,8 +1149,8 @@ pub fn EpgPage() -> impl IntoView {
                     return view! {
                         <EmptyState
                             icon=IconName::Filter
-                            title="No matching broadcasts"
-                            hint="No channels or programs in this time window match your current search and category filters."
+                            title="Nothing matches"
+                            hint="No channels or shows in these hours match your search or category."
                         >
                             <button
                                 type="button"
@@ -1060,7 +1165,8 @@ pub fn EpgPage() -> impl IntoView {
                     .into_any();
                 }
 
-                let window_start_ms = iso_to_ms(&g.window_start).unwrap_or_else(|| now_ms.get());
+                let window_start_ms =
+                    iso_to_ms(&g.window_start).unwrap_or_else(|| now_ms.get_untracked());
                 let window_end_ms = iso_to_ms(&g.window_end)
                     .unwrap_or(window_start_ms + f64::from(g.hours) * 3_600_000.0);
                 let total_minutes = ((window_end_ms - window_start_ms) / 60_000.0).max(SLOT_MINUTES);
@@ -1079,7 +1185,7 @@ pub fn EpgPage() -> impl IntoView {
                             .as_string()
                             .unwrap_or_default();
                         let day_k = local_day_key(&iso);
-                        let day_badge = if i == 0 || (day_k.is_some() && day_k != prev_day) {
+                        let day_badge = if i > 0 && day_k.is_some() && day_k != prev_day {
                             Some(format_local_day_label_ms(tick_ms))
                         } else {
                             None
@@ -1095,11 +1201,11 @@ pub fn EpgPage() -> impl IntoView {
 
                 view! {
                     <>
-                        <div class="af-v2-panel mh-epg-desktop" role="region" aria-label="TV timetable grid">
+                        <div class="af-v2-panel mh-epg-desktop" role="region" aria-label="TV timetable">
                             <div id=GRID_SCROLL_ID class="mh-epg-grid-scroll af-v2-scroll">
                                 <div class="mh-epg-grid-inner">
-                                    <div class="mh-epg-ruler-row" role="row">
-                                        <div class="mh-epg-corner" role="columnheader">
+                                    <div class="mh-epg-ruler-row">
+                                        <div class="mh-epg-corner">
                                             <span class="mh-epg-corner-label">"Channels"</span>
                                             <span class="mh-epg-corner-count">{rows_desktop.len()}</span>
                                         </div>
@@ -1127,7 +1233,7 @@ pub fn EpgPage() -> impl IntoView {
                                             {move || {
                                                 let now = now_ms.get();
                                                 if now >= window_start_ms && now <= window_end_ms {
-                                                    let left_px = ((now - window_start_ms) / 60_000.0) * PX_PER_MINUTE;
+                                                    let left_px = (((now - window_start_ms) / 60_000.0) * PX_PER_MINUTE).max(22.0);
                                                     Some(view! {
                                                         <div
                                                             class="mh-epg-now-pill"
@@ -1152,7 +1258,11 @@ pub fn EpgPage() -> impl IntoView {
                                             let playable = is_safe_media_id(&ch.id);
                                             let watch_href = format!("/watch/{}", ch.id);
                                             let watch_id = ch.id.clone();
-                                            let watch_aria = format!("Watch {}", ch.name);
+                                            let watch_aria = format!("Watch channel {}", ch.name);
+                                            let row_aria = match ch.number.as_deref() {
+                                                Some(num) => format!("Channel {num}, {}", ch.name),
+                                                None => ch.name.clone(),
+                                            };
                                             let ch_title_attr = ch.name.clone();
                                             let filter_active = row.filter_active;
                                             let matched_ids = row.matched_program_ids;
@@ -1160,8 +1270,8 @@ pub fn EpgPage() -> impl IntoView {
                                             let no_programs = programs.is_empty();
 
                                             view! {
-                                                <div class="mh-epg-row" role="row">
-                                                    <div class="mh-epg-ch-cell" role="rowheader">
+                                                <div class="mh-epg-row" role="group" aria-label=row_aria>
+                                                    <div class="mh-epg-ch-cell">
                                                         <ChannelLogo
                                                             image_url=ch.image_url.clone()
                                                             name=ch.name.clone()
@@ -1204,7 +1314,7 @@ pub fn EpgPage() -> impl IntoView {
                                                     >
                                                         {no_programs.then(|| view! {
                                                             <div class="mh-epg-track-empty">
-                                                                "No guide listings in this window"
+                                                                "Nothing listed for these hours."
                                                             </div>
                                                         })}
 
@@ -1243,12 +1353,14 @@ pub fn EpgPage() -> impl IntoView {
                                                                             _ => time_span.clone(),
                                                                         }
                                                                     });
-                                                                let show_badges = geom.width_px >= 112.0;
+                                                                let show_badge = geom.width_px >= 200.0 && (prog.is_live || prog.is_new);
                                                                 let show_sub = geom.width_px >= 90.0;
-                                                                let aria_label = format!(
-                                                                    "{} on {}, {}",
-                                                                    prog.title, ch_meta.name, time_span
-                                                                );
+                                                                let aria_title = prog.title.clone();
+                                                                let aria_ep = prog.episode_title.clone();
+                                                                let aria_ch = ch_meta.name.clone();
+                                                                let aria_time = time_span.clone();
+                                                                let is_live = prog.is_live;
+                                                                let is_new = prog.is_new;
 
                                                                 Some(view! {
                                                                     <button
@@ -1279,7 +1391,19 @@ pub fn EpgPage() -> impl IntoView {
                                                                         }
                                                                         style:left=format!("{:.1}px", geom.left_px)
                                                                         style:width=format!("{:.1}px", geom.width_px)
-                                                                        aria-label=aria_label
+                                                                        aria-label=move || {
+                                                                            build_program_aria_label(
+                                                                                &aria_title,
+                                                                                aria_ep.as_deref(),
+                                                                                &aria_ch,
+                                                                                &aria_time,
+                                                                                is_live,
+                                                                                is_new,
+                                                                                now_ms.get(),
+                                                                                p_start,
+                                                                                p_end,
+                                                                            )
+                                                                        }
                                                                         on:click=move |_| {
                                                                             selected.set(Some(SelectedProgram {
                                                                                 channel: meta_for_click.clone(),
@@ -1287,29 +1411,34 @@ pub fn EpgPage() -> impl IntoView {
                                                                             }));
                                                                         }
                                                                     >
-                                                                        <span class="mh-epg-prog-top">
-                                                                            <span class="mh-epg-prog-title">
-                                                                                {prog.title.clone()}
-                                                                            </span>
-                                                                            {show_badges.then(|| view! {
-                                                                                <span class="mh-epg-prog-badges">
-                                                                                    {prog.is_live.then(|| view! {
-                                                                                        <span class="mh-epg-badge mh-epg-badge--live">
-                                                                                            <Dot tone="bad" />
-                                                                                            "LIVE"
-                                                                                        </span>
-                                                                                    })}
-                                                                                    {prog.is_new.then(|| view! {
-                                                                                        <span class="mh-epg-badge mh-epg-badge--new">
-                                                                                            "NEW"
-                                                                                        </span>
-                                                                                    })}
+                                                                        <span class="mh-epg-prog-content">
+                                                                            <span class="mh-epg-prog-top">
+                                                                                <span class="mh-epg-prog-title">
+                                                                                    {prog.title.clone()}
                                                                                 </span>
+                                                                                {show_badge.then(|| view! {
+                                                                                    <span class="mh-epg-prog-badges">
+                                                                                        {if is_live {
+                                                                                            view! {
+                                                                                                <span class="mh-epg-badge mh-epg-badge--live">
+                                                                                                    <Dot tone="bad" />
+                                                                                                    "LIVE"
+                                                                                                </span>
+                                                                                            }.into_any()
+                                                                                        } else {
+                                                                                            view! {
+                                                                                                <span class="mh-epg-badge mh-epg-badge--new">
+                                                                                                    "NEW"
+                                                                                                </span>
+                                                                                            }.into_any()
+                                                                                        }}
+                                                                                    </span>
+                                                                                })}
+                                                                            </span>
+                                                                            {show_sub.then(|| view! {
+                                                                                <span class="mh-epg-prog-sub">{sub_copy}</span>
                                                                             })}
                                                                         </span>
-                                                                        {show_sub.then(|| view! {
-                                                                            <span class="mh-epg-prog-sub">{sub_copy}</span>
-                                                                        })}
                                                                         {move || {
                                                                             compute_airing_progress(now_ms.get(), p_start, p_end)
                                                                                 .map(|pct| view! {
@@ -1359,261 +1488,293 @@ pub fn EpgPage() -> impl IntoView {
                             role="region"
                             aria-label="Channel schedule cards"
                         >
-                            {rows_mobile
-                                .into_iter()
-                                .map(|row| {
-                                    let ch = row.channel;
-                                    let ch_meta = ChannelMeta::from_channel(&ch);
-                                    let playable = is_safe_media_id(&ch.id);
-                                    let watch_href = format!("/watch/{}", ch.id);
-                                    let watch_id = ch.id.clone();
-                                    let watch_aria = format!("Watch {}", ch.name);
+                            {move || {
+                                let _ = agenda_epoch.get();
+                                let now = now_ms.get_untracked();
+                                rows_mobile
+                                    .clone()
+                                    .into_iter()
+                                    .map(|row| {
+                                        let ch = row.channel;
+                                        let ch_meta = ChannelMeta::from_channel(&ch);
+                                        let playable = is_safe_media_id(&ch.id);
+                                        let watch_href = format!("/watch/{}", ch.id);
+                                        let watch_id = ch.id.clone();
+                                        let watch_aria = format!("Watch {}", ch.name);
 
-                                    let visible_programs: Vec<EpgProgram> = if row.filter_active {
-                                        ch.programs
-                                            .into_iter()
-                                            .filter(|p| row.matched_program_ids.iter().any(|id| id == &p.id))
-                                            .collect()
-                                    } else {
-                                        ch.programs
-                                    };
+                                        let visible_programs: Vec<EpgProgram> = if row.filter_active {
+                                            ch.programs
+                                                .into_iter()
+                                                .filter(|p| row.matched_program_ids.iter().any(|id| id == &p.id))
+                                                .collect()
+                                        } else {
+                                            ch.programs
+                                        };
 
-                                    let now = now_ms.get();
-                                    let mut on_now: Option<EpgProgram> = None;
-                                    let mut upcoming: Vec<EpgProgram> = Vec::new();
-                                    let mut fallback_past: Vec<EpgProgram> = Vec::new();
+                                        let mut on_now: Option<EpgProgram> = None;
+                                        let mut upcoming: Vec<EpgProgram> = Vec::new();
+                                        let mut fallback_past: Vec<EpgProgram> = Vec::new();
 
-                                    for prog in visible_programs {
-                                        match (iso_to_ms(&prog.start_at), iso_to_ms(&prog.end_at)) {
-                                            (Some(s), Some(e)) if now >= s && now < e && on_now.is_none() => {
-                                                on_now = Some(prog);
+                                        for prog in visible_programs {
+                                            match (iso_to_ms(&prog.start_at), iso_to_ms(&prog.end_at)) {
+                                                (Some(s), Some(e)) if now >= s && now < e && on_now.is_none() => {
+                                                    on_now = Some(prog);
+                                                }
+                                                (Some(s), _) if s >= now => upcoming.push(prog),
+                                                _ => fallback_past.push(prog),
                                             }
-                                            (Some(s), _) if s >= now => upcoming.push(prog),
-                                            _ => fallback_past.push(prog),
                                         }
-                                    }
 
-                                    let up_next = if !upcoming.is_empty() {
-                                        Some(upcoming.remove(0))
-                                    } else if on_now.is_none() && !fallback_past.is_empty() {
-                                        Some(fallback_past.remove(0))
-                                    } else {
-                                        None
-                                    };
-                                    let later = upcoming;
-                                    let has_any = on_now.is_some() || up_next.is_some() || !later.is_empty();
+                                        let up_next = if !upcoming.is_empty() {
+                                            Some(upcoming.remove(0))
+                                        } else if on_now.is_none() && !fallback_past.is_empty() {
+                                            Some(fallback_past.remove(0))
+                                        } else {
+                                            None
+                                        };
+                                        let later = upcoming;
+                                        let has_any = on_now.is_some() || up_next.is_some() || !later.is_empty();
 
-                                    view! {
-                                        <article class="af-v2-card mh-epg-card">
-                                            <header class="mh-epg-card-head">
-                                                <div class="mh-epg-card-ch">
-                                                    <ChannelLogo
-                                                        image_url=ch.image_url.clone()
-                                                        name=ch.name.clone()
-                                                        number=ch.number.clone()
-                                                    />
-                                                    <div class="mh-epg-card-ch-copy">
-                                                        {ch.number.clone().map(|num| view! {
-                                                            <span class="mh-epg-ch-num">{format!("CH {num}")}</span>
-                                                        })}
-                                                        <h2 class="mh-epg-card-ch-name">{ch.name.clone()}</h2>
+                                        view! {
+                                            <article class="af-v2-card mh-epg-card">
+                                                <header class="mh-epg-card-head">
+                                                    <div class="mh-epg-card-ch">
+                                                        <ChannelLogo
+                                                            image_url=ch.image_url.clone()
+                                                            name=ch.name.clone()
+                                                            number=ch.number.clone()
+                                                        />
+                                                        <div class="mh-epg-card-ch-copy">
+                                                            {ch.number.clone().map(|num| view! {
+                                                                <span class="mh-epg-ch-num">{format!("CH {num}")}</span>
+                                                            })}
+                                                            <h2 class="mh-epg-card-ch-name">{ch.name.clone()}</h2>
+                                                        </div>
                                                     </div>
-                                                </div>
-                                                {playable.then(|| {
-                                                    let nav_href = watch_href.clone();
-                                                    view! {
-                                                        <a
-                                                            class="af-v2-btn-primary af-v2-btn-primary--sm mh-epg-card-watch"
-                                                            href=watch_href
-                                                            aria-label=watch_aria
-                                                            on:click=move |ev| {
-                                                                if is_plain_primary_click(&ev) {
-                                                                    ev.prevent_default();
-                                                                    if is_safe_media_id(&watch_id) {
-                                                                        ctx.navigate(&nav_href);
+                                                    {playable.then(|| {
+                                                        let nav_href = watch_href.clone();
+                                                        view! {
+                                                            <a
+                                                                class="af-v2-btn-primary af-v2-btn-primary--sm mh-epg-card-watch"
+                                                                href=watch_href
+                                                                aria-label=watch_aria
+                                                                on:click=move |ev| {
+                                                                    if is_plain_primary_click(&ev) {
+                                                                        ev.prevent_default();
+                                                                        if is_safe_media_id(&watch_id) {
+                                                                            ctx.navigate(&nav_href);
+                                                                        }
                                                                     }
                                                                 }
+                                                            >
+                                                                <Icon name=IconName::Play class="af-icon--sm" />
+                                                                <span>"Watch"</span>
+                                                            </a>
+                                                        }
+                                                    })}
+                                                </header>
+
+                                                {(!has_any).then(|| view! {
+                                                    <p class="mh-epg-card-empty">
+                                                        "Nothing listed for these hours."
+                                                    </p>
+                                                })}
+
+                                                {on_now.map(|prog| {
+                                                    let meta_click = ch_meta.clone();
+                                                    let prog_click = prog.clone();
+                                                    let btn_id = format!("epg-m-prog-{}", prog.id);
+                                                    let p_start = iso_to_ms(&prog.start_at).unwrap_or(0.0);
+                                                    let p_end = iso_to_ms(&prog.end_at).unwrap_or(0.0);
+                                                    let time_range = format!(
+                                                        "{} – {}",
+                                                        fmt_short_time(&prog.start_at),
+                                                        fmt_short_time(&prog.end_at)
+                                                    );
+                                                    let end_iso = prog.end_at.clone();
+                                                    let end_iso_bar = prog.end_at.clone();
+                                                    let card_sub = [
+                                                        prog.episode_title
+                                                            .as_deref()
+                                                            .map(str::trim)
+                                                            .filter(|s| !s.is_empty()),
+                                                        prog.category
+                                                            .as_deref()
+                                                            .map(str::trim)
+                                                            .filter(|s| !s.is_empty()),
+                                                    ]
+                                                    .into_iter()
+                                                    .flatten()
+                                                    .collect::<Vec<_>>()
+                                                    .join(" · ");
+
+                                                    view! {
+                                                        <button
+                                                            id=btn_id
+                                                            type="button"
+                                                            class="mh-epg-card-now"
+                                                            on:click=move |_| {
+                                                                selected.set(Some(SelectedProgram {
+                                                                    channel: meta_click.clone(),
+                                                                    program: prog_click.clone(),
+                                                                }));
                                                             }
                                                         >
-                                                            <Icon name=IconName::Play class="af-icon--sm" />
-                                                            <span>"Watch"</span>
-                                                        </a>
+                                                            <span class="mh-epg-card-slot-head">
+                                                                <span class="mh-epg-card-kicker">
+                                                                    <Dot tone="ok" />
+                                                                    "On now"
+                                                                </span>
+                                                                {(prog.is_live || prog.is_new).then(|| view! {
+                                                                    <span class="mh-epg-card-slot-badges">
+                                                                        {if prog.is_live {
+                                                                            view! { <Chip tone="bad" xs=true>"LIVE"</Chip> }.into_any()
+                                                                        } else {
+                                                                            view! { <Chip tone="accent" xs=true>"NEW"</Chip> }.into_any()
+                                                                        }}
+                                                                    </span>
+                                                                })}
+                                                            </span>
+                                                            <span class="mh-epg-card-title">{prog.title.clone()}</span>
+                                                            {(!card_sub.is_empty()).then(|| view! {
+                                                                <span class="mh-epg-card-sub">{card_sub}</span>
+                                                            })}
+                                                            <span class="mh-epg-card-time-row">
+                                                                <span>{time_range}</span>
+                                                                {move || {
+                                                                    let _ = now_ms.get();
+                                                                    fmt_remaining_time(&end_iso).map(|rem| view! {
+                                                                        <span class="mh-epg-card-rem">{rem}</span>
+                                                                    })
+                                                                }}
+                                                            </span>
+                                                            {move || {
+                                                                compute_airing_progress(now_ms.get(), p_start, p_end)
+                                                                    .map(|pct| {
+                                                                        let vtext = match fmt_remaining_time(&end_iso_bar) {
+                                                                            Some(rem) => format!("{pct:.0}% complete, {rem}"),
+                                                                            None => format!("{pct:.0}% complete"),
+                                                                        };
+                                                                        view! {
+                                                                            <span
+                                                                                class="af-v2-meter mh-epg-card-meter"
+                                                                                role="progressbar"
+                                                                                aria-label="Broadcast progress"
+                                                                                aria-valuemin="0"
+                                                                                aria-valuemax="100"
+                                                                                aria-valuenow=format!("{pct:.0}")
+                                                                                aria-valuetext=vtext
+                                                                            >
+                                                                                <span
+                                                                                    class="af-v2-meter-fill"
+                                                                                    style:width=format!("{pct:.1}%")
+                                                                                ></span>
+                                                                            </span>
+                                                                        }
+                                                                    })
+                                                            }}
+                                                        </button>
                                                     }
                                                 })}
-                                            </header>
 
-                                            {(!has_any).then(|| view! {
-                                                <p class="mh-epg-card-empty">
-                                                    "No listings available in this time window."
-                                                </p>
-                                            })}
-
-                                            {on_now.map(|prog| {
-                                                let meta_click = ch_meta.clone();
-                                                let prog_click = prog.clone();
-                                                let p_start = iso_to_ms(&prog.start_at).unwrap_or(0.0);
-                                                let p_end = iso_to_ms(&prog.end_at).unwrap_or(0.0);
-                                                let time_range = format!(
-                                                    "{} – {}",
-                                                    fmt_short_time(&prog.start_at),
-                                                    fmt_short_time(&prog.end_at)
-                                                );
-                                                let end_iso = prog.end_at.clone();
-
-                                                view! {
-                                                    <button
-                                                        type="button"
-                                                        class="mh-epg-card-now"
-                                                        on:click=move |_| {
-                                                            selected.set(Some(SelectedProgram {
-                                                                channel: meta_click.clone(),
-                                                                program: prog_click.clone(),
-                                                            }));
-                                                        }
-                                                    >
-                                                        <span class="mh-epg-card-slot-head">
-                                                            <span class="mh-epg-card-kicker">
-                                                                <Dot tone="ok" />
-                                                                "On now"
+                                                {up_next.map(|prog| {
+                                                    let meta_click = ch_meta.clone();
+                                                    let prog_click = prog.clone();
+                                                    let btn_id = format!("epg-m-prog-{}", prog.id);
+                                                    let start_t = fmt_short_time(&prog.start_at);
+                                                    view! {
+                                                        <button
+                                                            id=btn_id
+                                                            type="button"
+                                                            class="mh-epg-card-row"
+                                                            on:click=move |_| {
+                                                                selected.set(Some(SelectedProgram {
+                                                                    channel: meta_click.clone(),
+                                                                    program: prog_click.clone(),
+                                                                }));
+                                                            }
+                                                        >
+                                                            <span class="mh-epg-card-row-time">
+                                                                <span class="mh-epg-card-row-tag">"Up next"</span>
+                                                                <span>{start_t}</span>
                                                             </span>
-                                                            <span class="mh-epg-card-slot-badges">
-                                                                {prog.is_live.then(|| view! {
-                                                                    <Chip tone="bad" xs=true>"LIVE"</Chip>
-                                                                })}
-                                                                {prog.is_new.then(|| view! {
-                                                                    <Chip tone="accent" xs=true>"NEW"</Chip>
-                                                                })}
-                                                                {prog.category.clone().map(|cat| view! {
-                                                                    <Chip xs=true>{cat}</Chip>
+                                                            <span class="mh-epg-card-row-copy">
+                                                                <span class="mh-epg-card-row-title">{prog.title.clone()}</span>
+                                                                {prog.episode_title.clone().map(|ep| view! {
+                                                                    <span class="mh-epg-card-row-sub">{ep}</span>
                                                                 })}
                                                             </span>
-                                                        </span>
-                                                        <span class="mh-epg-card-title">{prog.title.clone()}</span>
-                                                        {prog.episode_title.clone().map(|ep| view! {
-                                                            <span class="mh-epg-card-sub">{ep}</span>
-                                                        })}
-                                                        <span class="mh-epg-card-time-row">
-                                                            <span>{time_range}</span>
-                                                            {move || {
-                                                                let _ = now_ms.get();
-                                                                fmt_remaining_time(&end_iso).map(|rem| view! {
-                                                                    <span class="mh-epg-card-rem">{rem}</span>
-                                                                })
-                                                            }}
-                                                        </span>
-                                                        {move || {
-                                                            compute_airing_progress(now_ms.get(), p_start, p_end)
-                                                                .map(|pct| view! {
-                                                                    <span
-                                                                        class="af-v2-meter mh-epg-card-meter"
-                                                                        role="progressbar"
-                                                                        aria-label="Broadcast progress"
-                                                                        aria-valuemin="0"
-                                                                        aria-valuemax="100"
-                                                                        aria-valuenow=format!("{pct:.0}")
-                                                                    >
-                                                                        <span
-                                                                            class="af-v2-meter-fill"
-                                                                            style:width=format!("{pct:.1}%")
-                                                                        ></span>
-                                                                    </span>
-                                                                })
-                                                        }}
-                                                    </button>
-                                                }
-                                            })}
+                                                            <span class="mh-epg-card-row-tail">
+                                                                {if prog.is_live {
+                                                                    Some(view! { <Chip tone="bad" xs=true>"LIVE"</Chip> }.into_any())
+                                                                } else if prog.is_new {
+                                                                    Some(view! { <Chip tone="accent" xs=true>"NEW"</Chip> }.into_any())
+                                                                } else {
+                                                                    None
+                                                                }}
+                                                                <Icon name=IconName::ChevronRight class="af-icon--sm" />
+                                                            </span>
+                                                        </button>
+                                                    }
+                                                })}
 
-                                            {up_next.map(|prog| {
-                                                let meta_click = ch_meta.clone();
-                                                let prog_click = prog.clone();
-                                                let start_t = fmt_short_time(&prog.start_at);
-                                                view! {
-                                                    <button
-                                                        type="button"
-                                                        class="mh-epg-card-row"
-                                                        on:click=move |_| {
-                                                            selected.set(Some(SelectedProgram {
-                                                                channel: meta_click.clone(),
-                                                                program: prog_click.clone(),
-                                                            }));
-                                                        }
-                                                    >
-                                                        <span class="mh-epg-card-row-time">
-                                                            <span class="mh-epg-card-row-tag">"Up next"</span>
-                                                            <span>{start_t}</span>
-                                                        </span>
-                                                        <span class="mh-epg-card-row-copy">
-                                                            <span class="mh-epg-card-row-title">{prog.title.clone()}</span>
-                                                            {prog.episode_title.clone().map(|ep| view! {
-                                                                <span class="mh-epg-card-row-sub">{ep}</span>
-                                                            })}
-                                                        </span>
-                                                        <span class="mh-epg-card-row-tail">
-                                                            {prog.is_live.then(|| view! {
-                                                                <Chip tone="bad" xs=true>"LIVE"</Chip>
-                                                            })}
-                                                            {prog.is_new.then(|| view! {
-                                                                <Chip tone="accent" xs=true>"NEW"</Chip>
-                                                            })}
-                                                            <Icon name=IconName::ChevronRight class="af-icon--sm" />
-                                                        </span>
-                                                    </button>
-                                                }
-                                            })}
-
-                                            {(!later.is_empty()).then(|| {
-                                                let later_count = later.len();
-                                                view! {
-                                                    <details class="mh-epg-card-later">
-                                                        <summary class="mh-epg-card-later-summary">
-                                                            <span>{format!("Later ({later_count})")}</span>
-                                                            <Icon name=IconName::ChevronDown class="af-icon--sm" />
-                                                        </summary>
-                                                        <div class="mh-epg-card-later-list">
-                                                            {later
-                                                                .into_iter()
-                                                                .map(|prog| {
-                                                                    let meta_click = ch_meta.clone();
-                                                                    let prog_click = prog.clone();
-                                                                    let start_t = fmt_short_time(&prog.start_at);
-                                                                    view! {
-                                                                        <button
-                                                                            type="button"
-                                                                            class="mh-epg-card-row mh-epg-card-row--later"
-                                                                            on:click=move |_| {
-                                                                                selected.set(Some(SelectedProgram {
-                                                                                    channel: meta_click.clone(),
-                                                                                    program: prog_click.clone(),
-                                                                                }));
-                                                                            }
-                                                                        >
-                                                                            <span class="mh-epg-card-row-time">{start_t}</span>
-                                                                            <span class="mh-epg-card-row-copy">
-                                                                                <span class="mh-epg-card-row-title">
-                                                                                    {prog.title.clone()}
+                                                {(!later.is_empty()).then(|| {
+                                                    let later_count = later.len();
+                                                    view! {
+                                                        <details class="mh-epg-card-later">
+                                                            <summary class="mh-epg-card-later-summary">
+                                                                <span>{format!("Later ({later_count})")}</span>
+                                                                <Icon name=IconName::ChevronDown class="af-icon--sm" />
+                                                            </summary>
+                                                            <div class="mh-epg-card-later-list">
+                                                                {later
+                                                                    .into_iter()
+                                                                    .map(|prog| {
+                                                                        let meta_click = ch_meta.clone();
+                                                                        let prog_click = prog.clone();
+                                                                        let btn_id = format!("epg-m-prog-{}", prog.id);
+                                                                        let start_t = fmt_short_time(&prog.start_at);
+                                                                        view! {
+                                                                            <button
+                                                                                id=btn_id
+                                                                                type="button"
+                                                                                class="mh-epg-card-row mh-epg-card-row--later"
+                                                                                on:click=move |_| {
+                                                                                    selected.set(Some(SelectedProgram {
+                                                                                        channel: meta_click.clone(),
+                                                                                        program: prog_click.clone(),
+                                                                                    }));
+                                                                                }
+                                                                            >
+                                                                                <span class="mh-epg-card-row-time">{start_t}</span>
+                                                                                <span class="mh-epg-card-row-copy">
+                                                                                    <span class="mh-epg-card-row-title">
+                                                                                        {prog.title.clone()}
+                                                                                    </span>
                                                                                 </span>
-                                                                            </span>
-                                                                            <span class="mh-epg-card-row-tail">
-                                                                                {prog.is_live.then(|| view! {
-                                                                                    <Chip tone="bad" xs=true>"LIVE"</Chip>
-                                                                                })}
-                                                                                {prog.is_new.then(|| view! {
-                                                                                    <Chip tone="accent" xs=true>"NEW"</Chip>
-                                                                                })}
-                                                                                <Icon name=IconName::ChevronRight class="af-icon--sm" />
-                                                                            </span>
-                                                                        </button>
-                                                                    }
-                                                                })
-                                                                .collect_view()}
-                                                        </div>
-                                                    </details>
-                                                }
-                                            })}
-                                        </article>
-                                    }
-                                })
-                                .collect_view()}
+                                                                                <span class="mh-epg-card-row-tail">
+                                                                                    {if prog.is_live {
+                                                                                        Some(view! { <Chip tone="bad" xs=true>"LIVE"</Chip> }.into_any())
+                                                                                    } else if prog.is_new {
+                                                                                        Some(view! { <Chip tone="accent" xs=true>"NEW"</Chip> }.into_any())
+                                                                                    } else {
+                                                                                        None
+                                                                                    }}
+                                                                                    <Icon name=IconName::ChevronRight class="af-icon--sm" />
+                                                                                </span>
+                                                                            </button>
+                                                                        }
+                                                                    })
+                                                                    .collect_view()}
+                                                            </div>
+                                                        </details>
+                                                    }
+                                                })}
+                                            </article>
+                                        }
+                                    })
+                                    .collect_view()
+                            }}
                         </div>
                     </>
                 }

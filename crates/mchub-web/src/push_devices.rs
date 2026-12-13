@@ -14,14 +14,17 @@ use wasm_bindgen_futures::{spawn_local, JsFuture};
 use web_sys::{Headers, Request, RequestCache, RequestCredentials, RequestInit, Response};
 
 use crate::api::{
-    api_delete, encode_uri_component, fmt_date_time, fmt_relative_time, get_json_cancellable,
-    ApiErr, RequestCanceler,
+    api_delete, encode_uri_component, fmt_date_time, fmt_relative_time, focus_by_id,
+    get_json_cancellable, ApiErr, RequestCanceler,
 };
 use crate::components::{Callout, Chip};
 use crate::icons::{Icon, IconName};
 
 const CURRENT_PUSH_ENDPOINT_HASH_HEADER: &str = "X-McHub-Push-Endpoint-Hash";
 const PUSH_INSPECT_TIMEOUT_MS: u32 = 1_500;
+const PUSH_DEVICES_REFRESH_BTN_ID: &str = "push-devices-refresh-btn";
+const FRIENDLY_LOAD_ERR: &str =
+    "We couldn't load your devices. Check your connection and try again.";
 
 fn push_device_icon(device_label: &str) -> IconName {
     let lower = device_label.to_ascii_lowercase();
@@ -214,7 +217,7 @@ async fn fetch_push_devices_with_current_hash(
         return Err(ApiErr {
             status: 0,
             code: "network_error".to_string(),
-            message: "Browser window unavailable.".to_string(),
+            message: FRIENDLY_LOAD_ERR.to_string(),
         });
     };
 
@@ -226,7 +229,7 @@ async fn fetch_push_devices_with_current_hash(
     let headers = Headers::new().map_err(|_| ApiErr {
         status: 0,
         code: "network_error".to_string(),
-        message: "Could not prepare request headers.".to_string(),
+        message: FRIENDLY_LOAD_ERR.to_string(),
     })?;
     let _ = headers.set("Accept", "application/json");
     let _ = headers.set(CURRENT_PUSH_ENDPOINT_HASH_HEADER, current_hash);
@@ -236,7 +239,7 @@ async fn fetch_push_devices_with_current_hash(
         Request::new_with_str_and_init("/api/hub/push-devices", &init).map_err(|_| ApiErr {
             status: 0,
             code: "network_error".to_string(),
-            message: "Could not create push devices request.".to_string(),
+            message: FRIENDLY_LOAD_ERR.to_string(),
         })?;
 
     let resp_val = JsFuture::from(window.fetch_with_request(&request))
@@ -244,19 +247,19 @@ async fn fetch_push_devices_with_current_hash(
         .map_err(|_| ApiErr {
             status: 0,
             code: "network_error".to_string(),
-            message: "Network request failed. Check your connection.".to_string(),
+            message: FRIENDLY_LOAD_ERR.to_string(),
         })?;
     let resp: Response = resp_val.dyn_into().map_err(|_| ApiErr {
         status: 0,
         code: "network_error".to_string(),
-        message: "Invalid server response.".to_string(),
+        message: FRIENDLY_LOAD_ERR.to_string(),
     })?;
 
     let status = resp.status();
     let text_promise = resp.text().map_err(|_| ApiErr {
         status,
         code: "network_error".to_string(),
-        message: "Could not read server response.".to_string(),
+        message: FRIENDLY_LOAD_ERR.to_string(),
     })?;
     let text = JsFuture::from(text_promise)
         .await
@@ -275,16 +278,16 @@ async fn fetch_push_devices_with_current_hash(
             ApiErr {
                 status,
                 code: format!("http_{status}"),
-                message: format!("Something went wrong ({status}). Try again."),
+                message: FRIENDLY_LOAD_ERR.to_string(),
             }
         };
         return Err(err);
     }
 
-    serde_json::from_str::<PushDevicesResponse>(&text).map_err(|err| ApiErr {
+    serde_json::from_str::<PushDevicesResponse>(&text).map_err(|_| ApiErr {
         status,
         code: "decode_error".to_string(),
-        message: format!("Could not read push device list: {err}"),
+        message: FRIENDLY_LOAD_ERR.to_string(),
     })
 }
 
@@ -353,8 +356,8 @@ pub fn PushDevicesPanel(open: RwSignal<bool>, push_subscribed: RwSignal<bool>) -
                         let _ = loaded_once.try_set(true);
                         let _ = error_msg.try_set(None);
                     }
-                    Err(err) => {
-                        let _ = error_msg.try_set(Some(err.message));
+                    Err(_) => {
+                        let _ = error_msg.try_set(Some(FRIENDLY_LOAD_ERR.to_string()));
                     }
                 }
             }
@@ -397,13 +400,28 @@ pub fn PushDevicesPanel(open: RwSignal<bool>, push_subscribed: RwSignal<bool>) -
         let _ = removing_id.try_set(Some(id.clone()));
         let _ = error_msg.try_set(None);
 
+        let next_focus_id = devices
+            .try_with_untracked(|list| {
+                let idx = list.iter().position(|d| d.id == id);
+                let remaining: Vec<&PushDeviceSummary> =
+                    list.iter().filter(|d| d.id != id).collect();
+                if remaining.is_empty() {
+                    PUSH_DEVICES_REFRESH_BTN_ID.to_string()
+                } else {
+                    let target_idx = idx.unwrap_or(0).min(remaining.len() - 1);
+                    format!("push-dev-remove-{}", remaining[target_idx].id)
+                }
+            })
+            .unwrap_or_else(|| PUSH_DEVICES_REFRESH_BTN_ID.to_string());
+
         spawn_local(async move {
             let url = format!("/api/hub/push-devices/{}", encode_uri_component(&id));
+            let mut should_restore_focus = false;
             match api_delete::<RevokePushDeviceResponse>(&url).await {
                 Ok(res) => {
                     let _ = devices.try_update(|list| list.retain(|d| d.id != id));
                     let _ = confirm_remove_id.try_set(None);
-                    ctx.show_toast("ok", format!("Removed {label} from push alerts."));
+                    ctx.show_toast("ok", format!("{label} won't get alerts anymore."));
 
                     let was_subscribed = push_subscribed.try_get_untracked().unwrap_or(false);
                     let removed_this_browser =
@@ -417,6 +435,7 @@ pub fn PushDevicesPanel(open: RwSignal<bool>, push_subscribed: RwSignal<bool>) -
                     {
                         load_devices();
                     }
+                    should_restore_focus = true;
                 }
                 Err(err) => {
                     let _ = confirm_remove_id.try_set(None);
@@ -426,16 +445,27 @@ pub fn PushDevicesPanel(open: RwSignal<bool>, push_subscribed: RwSignal<bool>) -
                         if open.try_get_untracked().unwrap_or(false) {
                             load_devices();
                         }
+                        should_restore_focus = true;
                     } else {
-                        let _ = error_msg.try_set(Some(err.message));
+                        let _ = error_msg.try_set(Some(
+                            "We couldn't remove that device just now. Try again in a moment."
+                                .to_string(),
+                        ));
                     }
                 }
             }
             let _ = removing_id.try_set(None);
+            if should_restore_focus {
+                TimeoutFuture::new(0).await;
+                if open.try_get_untracked().unwrap_or(false) {
+                    focus_by_id(&next_focus_id);
+                }
+            }
         });
     };
 
     let device_count = Memo::new(move |_| devices.with(Vec::len));
+    let has_devices = Memo::new(move |_| device_count.get() > 0);
 
     view! {
         <section class="mh-push-devices" aria-labelledby="push-devices-heading">
@@ -443,29 +473,30 @@ pub fn PushDevicesPanel(open: RwSignal<bool>, push_subscribed: RwSignal<bool>) -
                 <div class="mh-push-devices-head-copy">
                     <div class="mh-push-devices-title-row">
                         <h3 id="push-devices-heading" class="mh-push-devices-title">
-                            "Push alert devices"
+                            "Devices that get alerts"
                         </h3>
                         {move || {
                             let count = device_count.get();
                             (loaded_once.get() && count > 0).then(|| {
                                 view! {
-                                    <Chip tone="accent" xs=true>
-                                        {device_count_label(count)}
-                                    </Chip>
+                                    <span class="mh-push-devices-count">
+                                        {format!("· {}", device_count_label(count))}
+                                    </span>
                                 }
                             })
                         }}
                     </div>
                     <p class="mh-push-devices-sub">
-                        "Browsers and devices set up to receive background alerts for your account."
+                        "Phones and browsers that can alert you when McHub is closed."
                     </p>
                 </div>
                 <button
+                    id=PUSH_DEVICES_REFRESH_BTN_ID
                     type="button"
                     class="af-v2-icon-btn af-v2-icon-btn--sm mh-push-devices-refresh"
                     data-variant="ghost"
-                    aria-label="Refresh push alert devices"
-                    title="Refresh push alert devices"
+                    aria-label="Refresh devices"
+                    title="Refresh devices"
                     disabled=move || loading.get() || removing_id.get().is_some()
                     on:click=move |_| {
                         let _ = confirm_remove_id.try_set(None);
@@ -481,242 +512,249 @@ pub fn PushDevicesPanel(open: RwSignal<bool>, push_subscribed: RwSignal<bool>) -
                     view! {
                         <Callout
                             tone="bad"
-                            title="Could not update push alert devices"
+                            title="Couldn't load your devices"
                             body=err
                         />
                     }
                 })
             }}
 
-            {move || {
-                let list = devices.get();
-                let is_loading = loading.get();
-                let has_loaded = loaded_once.get();
-                let enabled = server_enabled.get();
+            <Show when=move || loading.get() && !has_devices.get()>
+                <div
+                    class="mh-push-devices-list"
+                    role="status"
+                    aria-busy="true"
+                >
+                    <span class="af-sr-only">"Loading your devices…"</span>
+                    <div class="af-v2-skeleton mh-skeleton--row" aria-hidden="true" />
+                    <div class="af-v2-skeleton mh-skeleton--row" aria-hidden="true" />
+                </div>
+            </Show>
 
-                if is_loading && list.is_empty() {
-                    return view! {
-                        <div
-                            class="mh-push-devices-list"
-                            aria-busy="true"
-                            aria-label="Loading push alert devices"
-                        >
-                            <div class="af-v2-skeleton mh-skeleton--row" />
-                            <div class="af-v2-skeleton mh-skeleton--row" />
-                        </div>
-                    }
-                    .into_any();
-                }
-
-                if !has_loaded && list.is_empty() {
-                    return ().into_any();
-                }
-
-                if !enabled && list.is_empty() {
-                    return view! {
-                        <div class="mh-push-devices-state" role="status">
-                            <span class="mh-push-devices-state-icon" aria-hidden="true">
-                                <Icon name=IconName::Bell class="af-icon--sm" />
-                            </span>
-                            <div class="mh-push-devices-state-copy">
-                                <div class="mh-push-devices-state-title">
-                                    "Background push alerts aren't turned on for this server"
+            <Show when=move || !has_devices.get() && loaded_once.get() && !loading.get()>
+                {move || {
+                    if !server_enabled.get() {
+                        view! {
+                            <div class="mh-push-devices-state" role="status">
+                                <span class="mh-push-devices-state-icon" aria-hidden="true">
+                                    <Icon name=IconName::Bell class="af-icon--sm" />
+                                </span>
+                                <div class="mh-push-devices-state-copy">
+                                    <div class="mh-push-devices-state-title">
+                                        "Alerts on your devices aren't available yet"
+                                    </div>
+                                    <p class="mh-push-devices-state-hint">
+                                        "You'll still see alerts while McHub is open. Ask your household admin to turn on device alerts."
+                                    </p>
                                 </div>
-                                <p class="mh-push-devices-state-hint">
-                                    "You'll still see alerts while McHub is open. Ask your server admin if you'd like background alerts on your devices."
-                                </p>
                             </div>
-                        </div>
-                    }
-                    .into_any();
-                }
-
-                if list.is_empty() {
-                    return view! {
-                        <div class="mh-push-devices-state" role="status">
-                            <span class="mh-push-devices-state-icon" aria-hidden="true">
-                                <Icon name=IconName::BellRing class="af-icon--sm" />
-                            </span>
-                            <div class="mh-push-devices-state-copy">
-                                <div class="mh-push-devices-state-title">
-                                    "No devices registered for push alerts yet"
+                        }
+                        .into_any()
+                    } else {
+                        view! {
+                            <div class="mh-push-devices-state" role="status">
+                                <span class="mh-push-devices-state-icon" aria-hidden="true">
+                                    <Icon name=IconName::BellRing class="af-icon--sm" />
+                                </span>
+                                <div class="mh-push-devices-state-copy">
+                                    <div class="mh-push-devices-state-title">
+                                        "No devices set up yet"
+                                    </div>
+                                    <p class="mh-push-devices-state-hint">
+                                        "Turn on Browser push alerts above to get alerts on this device even when McHub is closed."
+                                    </p>
                                 </div>
-                                <p class="mh-push-devices-state-hint">
-                                    "Turn on Browser push alerts above to get notified on this device even when McHub is closed."
-                                </p>
                             </div>
-                        </div>
+                        }
+                        .into_any()
                     }
-                    .into_any();
-                }
+                }}
+            </Show>
 
-                view! {
-                    <div class="mh-push-devices-body">
-                        {(!enabled).then(|| {
-                            view! {
-                                <p class="mh-push-devices-note" role="status">
-                                    "Background push alerts are currently turned off on this server. You can still remove old devices below."
-                                </p>
-                            }
-                        })}
-                        <div
-                            class="mh-push-devices-list"
-                            role="list"
-                            aria-label="Registered push alert devices"
-                        >
-                            {list
-                                .into_iter()
-                                .map(|dev| {
-                                    let row_cls = if dev.is_current {
-                                        "mh-push-device-row mh-push-device-row--current"
-                                    } else {
-                                        "mh-push-device-row"
-                                    };
-                                    let icon = push_device_icon(&dev.device_label);
-                                    let (meta_line, meta_title) = format_device_timestamps(
-                                        &dev.created_at,
-                                        dev.last_used_at.as_deref(),
-                                    );
-                                    let dev_id_for_check = dev.id.clone();
-                                    let dev_id_for_arm = dev.id.clone();
-                                    let dev_id_for_confirm = dev.id.clone();
-                                    let dev_id_for_busy = dev.id.clone();
-                                    let dev_label_for_confirm = dev.device_label.clone();
-                                    let dev_is_current = dev.is_current;
-                                    let remove_aria = format!("Remove {}", dev.device_label);
-                                    let confirm_aria =
-                                        format!("Confirm removing {}", dev.device_label);
+            <Show when=move || has_devices.get()>
+                <div class="mh-push-devices-body">
+                    <Show when=move || !server_enabled.get()>
+                        <p class="mh-push-devices-note" role="status">
+                            "Device alerts are switched off for now. You can still remove devices you no longer use."
+                        </p>
+                    </Show>
+                    <div
+                        class="mh-push-devices-list"
+                        role="list"
+                        aria-label="Devices that get alerts"
+                    >
+                        <For
+                            each=move || devices.get()
+                            key=|dev| dev.id.clone()
+                            children=move |dev| {
+                                let row_cls = if dev.is_current {
+                                    "mh-push-device-row mh-push-device-row--current"
+                                } else {
+                                    "mh-push-device-row"
+                                };
+                                let icon = push_device_icon(&dev.device_label);
+                                let (meta_line, meta_title) = format_device_timestamps(
+                                    &dev.created_at,
+                                    dev.last_used_at.as_deref(),
+                                );
+                                let dev_id_for_check = dev.id.clone();
+                                let dev_id_for_arm = dev.id.clone();
+                                let dev_id_for_confirm = dev.id.clone();
+                                let dev_id_for_busy = dev.id.clone();
+                                let dev_label_for_confirm = dev.device_label.clone();
+                                let dev_is_current = dev.is_current;
+                                let remove_btn_id = format!("push-dev-remove-{}", dev.id);
+                                let cancel_btn_id = format!("push-dev-cancel-{}", dev.id);
+                                let remove_aria = format!("Remove {}", dev.device_label);
+                                let confirm_group_aria =
+                                    format!("Confirm removing {}", dev.device_label);
+                                let confirm_btn_aria = format!("Remove {}", dev.device_label);
 
-                                    view! {
-                                        <div class=row_cls role="listitem">
-                                            <div class="mh-push-device-main">
-                                                <span class="mh-push-device-icon" aria-hidden="true">
-                                                    <Icon name=icon class="af-icon--sm" />
-                                                </span>
-                                                <div class="mh-push-device-copy">
-                                                    <div class="mh-push-device-title-row">
-                                                        <span class="mh-push-device-label">
-                                                            {dev.device_label}
-                                                        </span>
-                                                        {dev.is_current.then(|| {
-                                                            view! {
-                                                                <Chip tone="accent" xs=true>
-                                                                    "This device"
-                                                                </Chip>
-                                                            }
-                                                        })}
-                                                    </div>
-                                                    <div
-                                                        class="mh-push-device-meta"
-                                                        title=meta_title
-                                                    >
-                                                        {meta_line}
-                                                    </div>
+                                view! {
+                                    <div class=row_cls role="listitem">
+                                        <div class="mh-push-device-main">
+                                            <span class="mh-push-device-icon" aria-hidden="true">
+                                                <Icon name=icon class="af-icon--sm" />
+                                            </span>
+                                            <div class="mh-push-device-copy">
+                                                <div class="mh-push-device-title-row">
+                                                    <span class="mh-push-device-label">
+                                                        {dev.device_label}
+                                                    </span>
+                                                    {dev.is_current.then(|| {
+                                                        view! {
+                                                            <Chip tone="accent" xs=true>
+                                                                "This device"
+                                                            </Chip>
+                                                        }
+                                                    })}
+                                                </div>
+                                                <div
+                                                    class="mh-push-device-meta"
+                                                    title=meta_title
+                                                >
+                                                    {meta_line}
                                                 </div>
                                             </div>
-                                            <div class="mh-push-device-actions">
-                                                {move || {
-                                                    let is_armed = confirm_remove_id
-                                                        .get()
-                                                        .as_deref()
-                                                        == Some(dev_id_for_check.as_str());
-                                                    if is_armed {
-                                                        let id_confirm = dev_id_for_confirm.clone();
-                                                        let id_busy = dev_id_for_busy.clone();
-                                                        let label_confirm =
-                                                            dev_label_for_confirm.clone();
-                                                        let confirm_label = confirm_aria.clone();
-                                                        view! {
-                                                            <div
-                                                                class="mh-push-device-confirm"
-                                                                role="group"
-                                                                aria-label=confirm_label
-                                                            >
-                                                                <button
-                                                                    type="button"
-                                                                    class="af-v2-btn af-v2-btn--sm mh-push-device-action-btn"
-                                                                    data-variant="ghost"
-                                                                    disabled=move || {
-                                                                        removing_id.get().is_some()
-                                                                    }
-                                                                    on:click=move |_| {
-                                                                        let _ = confirm_remove_id
-                                                                            .try_set(None);
-                                                                    }
-                                                                >
-                                                                    "Cancel"
-                                                                </button>
-                                                                <button
-                                                                    type="button"
-                                                                    class="af-v2-btn af-v2-btn--sm mh-push-device-action-btn"
-                                                                    data-tone="bad"
-                                                                    disabled=move || {
-                                                                        removing_id.get().is_some()
-                                                                    }
-                                                                    on:click=move |_| {
-                                                                        revoke_device(
-                                                                            id_confirm.clone(),
-                                                                            label_confirm.clone(),
-                                                                            dev_is_current,
-                                                                        );
-                                                                    }
-                                                                >
-                                                                    {move || {
-                                                                        if removing_id
-                                                                            .get()
-                                                                            .as_deref()
-                                                                            == Some(id_busy.as_str())
-                                                                        {
-                                                                            "Removing…"
-                                                                        } else {
-                                                                            "Confirm"
-                                                                        }
-                                                                    }}
-                                                                </button>
-                                                            </div>
-                                                        }
-                                                        .into_any()
-                                                    } else {
-                                                        let id_arm = dev_id_for_arm.clone();
-                                                        let aria = remove_aria.clone();
-                                                        view! {
+                                        </div>
+                                        <div class="mh-push-device-actions">
+                                            {move || {
+                                                let is_armed = confirm_remove_id
+                                                    .get()
+                                                    .as_deref()
+                                                    == Some(dev_id_for_check.as_str());
+                                                if is_armed {
+                                                    let id_confirm = dev_id_for_confirm.clone();
+                                                    let id_busy = dev_id_for_busy.clone();
+                                                    let label_confirm =
+                                                        dev_label_for_confirm.clone();
+                                                    let group_label = confirm_group_aria.clone();
+                                                    let btn_aria = confirm_btn_aria.clone();
+                                                    let cancel_id = cancel_btn_id.clone();
+                                                    let restore_remove_id = remove_btn_id.clone();
+                                                    view! {
+                                                        <div
+                                                            class="mh-push-device-confirm"
+                                                            role="group"
+                                                            aria-label=group_label
+                                                        >
                                                             <button
+                                                                id=cancel_id
                                                                 type="button"
                                                                 class="af-v2-btn af-v2-btn--sm mh-push-device-action-btn"
                                                                 data-variant="ghost"
-                                                                data-tone="bad"
-                                                                aria-label=aria
                                                                 disabled=move || {
                                                                     removing_id.get().is_some()
                                                                 }
                                                                 on:click=move |_| {
-                                                                    let _ = error_msg.try_set(None);
                                                                     let _ = confirm_remove_id
-                                                                        .try_set(Some(
-                                                                            id_arm.clone(),
-                                                                        ));
+                                                                        .try_set(None);
+                                                                    let target_id = restore_remove_id.clone();
+                                                                    spawn_local(async move {
+                                                                        TimeoutFuture::new(0).await;
+                                                                        focus_by_id(&target_id);
+                                                                    });
                                                                 }
                                                             >
-                                                                <Icon
-                                                                    name=IconName::Trash2
-                                                                    class="af-icon--sm"
-                                                                />
-                                                                <span>"Remove"</span>
+                                                                "Cancel"
                                                             </button>
-                                                        }
-                                                        .into_any()
+                                                            <button
+                                                                type="button"
+                                                                class="af-v2-btn af-v2-btn--sm mh-push-device-action-btn"
+                                                                data-tone="bad"
+                                                                aria-label=btn_aria
+                                                                disabled=move || {
+                                                                    removing_id.get().is_some()
+                                                                }
+                                                                on:click=move |_| {
+                                                                    revoke_device(
+                                                                        id_confirm.clone(),
+                                                                        label_confirm.clone(),
+                                                                        dev_is_current,
+                                                                    );
+                                                                }
+                                                            >
+                                                                {move || {
+                                                                    if removing_id
+                                                                        .get()
+                                                                        .as_deref()
+                                                                        == Some(id_busy.as_str())
+                                                                    {
+                                                                        "Removing…"
+                                                                    } else {
+                                                                        "Remove"
+                                                                    }
+                                                                }}
+                                                            </button>
+                                                        </div>
                                                     }
-                                                }}
-                                            </div>
+                                                    .into_any()
+                                                } else {
+                                                    let id_arm = dev_id_for_arm.clone();
+                                                    let aria = remove_aria.clone();
+                                                    let rm_id = remove_btn_id.clone();
+                                                    let target_cancel_id = cancel_btn_id.clone();
+                                                    view! {
+                                                        <button
+                                                            id=rm_id
+                                                            type="button"
+                                                            class="af-v2-btn af-v2-btn--sm mh-push-device-action-btn mh-push-device-remove-btn"
+                                                            data-variant="ghost"
+                                                            aria-label=aria
+                                                            disabled=move || {
+                                                                removing_id.get().is_some()
+                                                            }
+                                                            on:click=move |_| {
+                                                                let _ = error_msg.try_set(None);
+                                                                let _ = confirm_remove_id
+                                                                    .try_set(Some(
+                                                                        id_arm.clone(),
+                                                                    ));
+                                                                let target_id = target_cancel_id.clone();
+                                                                spawn_local(async move {
+                                                                    TimeoutFuture::new(0).await;
+                                                                    focus_by_id(&target_id);
+                                                                });
+                                                            }
+                                                        >
+                                                            <Icon
+                                                                name=IconName::Trash2
+                                                                class="af-icon--sm"
+                                                            />
+                                                            <span>"Remove"</span>
+                                                        </button>
+                                                    }
+                                                    .into_any()
+                                                }
+                                            }}
                                         </div>
-                                    }
-                                })
-                                .collect_view()}
-                        </div>
+                                    </div>
+                                }
+                            }
+                        />
                     </div>
-                }
-                .into_any()
-            }}
+                </div>
+            </Show>
         </section>
     }
 }

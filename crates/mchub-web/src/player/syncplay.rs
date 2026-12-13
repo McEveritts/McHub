@@ -298,27 +298,78 @@ pub(crate) fn projected_remote_secs(
     ticks_to_secs(ticks)
 }
 
-fn format_clock_secs(secs: f64) -> String {
-    let total = secs.max(0.0).floor() as u64;
-    let hours = total / 3600;
-    let mins = (total % 3600) / 60;
-    let rem = total % 60;
-    if hours > 0 {
-        format!("{hours}:{mins:02}:{rem:02}")
-    } else {
-        format!("{mins}:{rem:02}")
-    }
-}
-
 fn format_rate_short(rate: f64) -> String {
     let r = clamp_syncplay_rate(rate);
     let rounded = (r * 100.0).round() / 100.0;
     if rounded.fract().abs() < 0.005 {
-        format!("{rounded:.0}x")
+        format!("{rounded:.0}×")
     } else if (rounded * 10.0).fract().abs() < 0.05 {
-        format!("{rounded:.1}x")
+        format!("{rounded:.1}×")
     } else {
-        format!("{rounded:.2}x")
+        format!("{rounded:.2}×")
+    }
+}
+
+fn format_room_status_line(room: &SyncPlayRoomState) -> String {
+    let base = if room.is_paused { "Paused" } else { "Playing" };
+    if (room.playback_rate - 1.0).abs() > 0.01 {
+        format!("{base} · {}", format_rate_short(room.playback_rate))
+    } else {
+        base.to_string()
+    }
+}
+
+fn friendly_syncplay_error(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return "Something went wrong with Watch Together. Try again in a moment.".to_string();
+    }
+    if lower.contains("websocket") || lower.contains("endpoint") {
+        "We couldn't connect to Watch Together. Refresh the page and try again.".to_string()
+    } else if lower.contains("rate limit")
+        || lower.contains("too fast")
+        || lower.contains("too many commands")
+        || lower.contains("slow down")
+    {
+        "You're skipping around a lot. Give it a second.".to_string()
+    } else if lower.contains("too many")
+        && (lower.contains("tab") || lower.contains("connection") || lower.contains("socket"))
+    {
+        "This room is already open in several of your tabs. Close one and try again.".to_string()
+    } else if lower.contains("full") || lower.contains("max participants") {
+        "This room is full right now.".to_string()
+    } else if lower.contains("max rooms")
+        || lower.contains("too many rooms")
+        || lower.contains("room limit")
+    {
+        "Too many rooms are open right now. Join an active room or try again in a bit.".to_string()
+    } else if lower.contains("invalid") && (lower.contains("media") || lower.contains("item")) {
+        "This video can't be shared in a room.".to_string()
+    } else if lower.contains("not found")
+        || lower.contains("does not exist")
+        || lower.contains("no longer")
+        || lower.contains("expired")
+    {
+        "We couldn't find that room. Check the code or start a new one.".to_string()
+    } else if lower.contains("only the host") || lower.contains("host only") {
+        "Only the host can control playback right now.".to_string()
+    } else if lower.contains("payload")
+        || lower.contains("frame")
+        || lower.contains("too large")
+        || lower.contains("json")
+        || lower.contains("decode")
+        || lower.contains("malformed")
+        || lower.contains("parse")
+    {
+        "Something went wrong keeping this room in sync. Leave and rejoin to fix it.".to_string()
+    } else if lower.contains("401") || lower.contains("unauthorized") || lower.contains("session") {
+        "Your sign-in has expired. Refresh the page to sign back in.".to_string()
+    } else if lower.contains("network") || lower.contains("fetch") || lower.contains("connect") {
+        "Couldn't reach the server. Check your connection and try again.".to_string()
+    } else if lower.contains("closed") || lower.contains("ended") || lower.contains("idle") {
+        "This room has ended.".to_string()
+    } else {
+        "Something went wrong with Watch Together. Try again in a moment.".to_string()
     }
 }
 
@@ -551,8 +602,7 @@ fn schedule_reconnect(
         ws_state.borrow_mut().disconnect_all();
         clear_room_signals(signals, &engine);
         let _ = signals.error.try_set(Some(
-            "Disconnected from Watch Together room. Rejoin when your connection returns."
-                .to_string(),
+            "You lost connection to the room. Rejoin when you're back online.".to_string(),
         ));
         return;
     }
@@ -639,9 +689,9 @@ fn connect_room_ws_inner(
     let Some(url) = ws_endpoint(&format!("/api/hub/syncplay/rooms/{code}/ws")) else {
         ws_state.borrow_mut().disconnect_all();
         clear_room_signals(signals, &engine);
-        let _ = signals
-            .error
-            .try_set(Some("Unable to resolve WebSocket endpoint.".to_string()));
+        let _ = signals.error.try_set(Some(
+            "We couldn't connect to Watch Together. Refresh the page and try again.".to_string(),
+        ));
         return;
     };
 
@@ -726,12 +776,16 @@ fn connect_room_ws_inner(
                     .record_pong(client_ms, server_ms, js_sys::Date::now());
             }
             SyncPlayServerMessage::Error { message } => {
-                let _ = signals.error.try_set(Some(message));
+                let _ = signals
+                    .error
+                    .try_set(Some(friendly_syncplay_error(&message)));
             }
             SyncPlayServerMessage::RoomClosed { reason, .. } => {
                 ws_msg.borrow_mut().disconnect_all_deferred();
                 clear_room_signals(signals, &eng_msg);
-                let _ = signals.error.try_set(Some(reason));
+                let _ = signals
+                    .error
+                    .try_set(Some(friendly_syncplay_error(&reason)));
             }
         }
     });
@@ -783,7 +837,7 @@ fn connect_room_ws_inner(
             {
                 let _ = signals
                     .error
-                    .try_set(Some("Watch Together room closed.".to_string()));
+                    .try_set(Some("This room has ended.".to_string()));
             }
             if from_auto {
                 let _ = signals.handle.panel_open.try_set(true);
@@ -857,12 +911,12 @@ pub fn SyncPlayTopButton() -> impl IntoView {
         Some(code) => {
             let n = count();
             if n > 0 {
-                format!("Watch together room {code}, {n} watching")
+                format!("Watch Together, room {code}, {n} watching")
             } else {
-                format!("Watch together room {code}")
+                format!("Watch Together, room {code}")
             }
         }
-        None => "Watch together".to_string(),
+        None => "Watch Together".to_string(),
     };
 
     Some(view! {
@@ -887,21 +941,12 @@ pub fn SyncPlayTopButton() -> impl IntoView {
             }
         >
             <Icon name=IconName::Users />
-            {move || match room_code() {
-                Some(code) => {
-                    let n = count();
-                    view! {
-                        <span class="mh-player-btn-text mh-syncplay-btn-code">{code}</span>
-                        {(n > 0).then(|| view! {
-                            <span class="mh-syncplay-btn-badge" aria-hidden="true">{n}</span>
-                        })}
-                    }
-                    .into_any()
-                }
-                None => view! {
-                    <span class="mh-player-btn-text">"Watch together"</span>
-                }
-                .into_any(),
+            <span class="mh-player-btn-text">"Watch Together"</span>
+            {move || {
+                let n = count();
+                (room_code().is_some() && n > 0).then(|| view! {
+                    <span class="mh-syncplay-btn-badge" aria-hidden="true">{n}</span>
+                })
             }}
         </button>
     })
@@ -968,7 +1013,7 @@ pub fn SyncPlayBar(controller: PlayerController) -> impl IntoView {
                         let _ = active_rooms.try_set(resp.rooms);
                     }
                     Err(err) => {
-                        let _ = error.try_set(Some(err.message));
+                        let _ = error.try_set(Some(friendly_syncplay_error(&err.message)));
                     }
                 }
             }
@@ -1314,7 +1359,9 @@ pub fn SyncPlayBar(controller: PlayerController) -> impl IntoView {
                     .flatten()
             });
         let Some(item_id) = item_id.filter(|id| is_safe_media_id(id)) else {
-            let _ = error.try_set(Some("Load a video first to start a room.".to_string()));
+            let _ = error.try_set(Some(
+                "Start playing something first, then invite people.".to_string(),
+            ));
             return;
         };
         let item_title = resolve_item_title(controller, &item_id);
@@ -1348,7 +1395,7 @@ pub fn SyncPlayBar(controller: PlayerController) -> impl IntoView {
                     ctx.show_toast("ok", format!("Watch Together room {code} started."));
                 }
                 Err(err) => {
-                    let _ = error.try_set(Some(err.message));
+                    let _ = error.try_set(Some(friendly_syncplay_error(&err.message)));
                 }
             }
         });
@@ -1359,7 +1406,8 @@ pub fn SyncPlayBar(controller: PlayerController) -> impl IntoView {
         let raw = join_code_input.try_get_untracked().unwrap_or_default();
         let Some(code) = normalize_syncplay_code(&raw) else {
             let _ = error.try_set(Some(
-                "Enter a valid 6-character room code (letters and digits 2–9).".to_string(),
+                "That code doesn't look right. Room codes are 6 letters and numbers, like K7M2XP."
+                    .to_string(),
             ));
             return;
         };
@@ -1405,7 +1453,7 @@ pub fn SyncPlayBar(controller: PlayerController) -> impl IntoView {
         if let Some(eng_rc) = engine.try_with_value(Rc::clone) {
             apply_remote_room_state(controller, &eng_rc, &current_room, true);
         }
-        ctx.show_toast("ok", "Synced with room.");
+        ctx.show_toast("ok", "You're caught up.");
     };
 
     let on_toggle_shared = move |_| {
@@ -1457,401 +1505,488 @@ pub fn SyncPlayBar(controller: PlayerController) -> impl IntoView {
         }
     };
 
-    view! {
-        {move || {
-            if !handle.panel_open.get() {
-                return None;
-            }
-            let current_room = room.get();
-            let conn_phase = phase.get();
-            let err_banner = error.get();
-            let my_id = ctx
-                .session
-                .with(|s| s.as_ref().map(|sess| sess.user.id.clone()));
-            let loaded_title = controller.item.with(|opt| {
-                opt.as_ref()
-                    .map(|i| i.item.title.clone())
-                    .unwrap_or_else(|| "Current video".to_string())
-            });
-            let has_loaded_item = controller.requested_item_id.with(Option::is_some)
-                || controller.item.with(Option::is_some);
+    // Window-level Escape fallback so Escape always closes the panel even if focus moves outside.
+    let escape_handle = window_event_listener(leptos::ev::keydown, move |ev: KeyboardEvent| {
+        if ev.key() == "Escape"
+            && !ev.is_composing()
+            && handle.panel_open.try_get_untracked().unwrap_or(false)
+        {
+            ev.prevent_default();
+            ev.stop_propagation();
+            close_panel_restore_focus();
+        }
+    });
+    on_cleanup(move || escape_handle.remove());
 
-            Some(view! {
+    let in_room = Memo::new(move |_| room.with(Option::is_some));
+    let my_id_memo = Memo::new(move |_| {
+        ctx.session
+            .with(|s| s.as_ref().map(|sess| sess.user.id.clone()))
+    });
+    let is_host_memo = Memo::new(move |_| {
+        let my_id = my_id_memo.get();
+        room.with(|opt| {
+            opt.as_ref()
+                .is_some_and(|r| my_id.as_deref() == Some(r.host_user_id.as_str()))
+        })
+    });
+    let shared_enabled_memo =
+        Memo::new(move |_| room.with(|opt| opt.as_ref().is_some_and(|r| r.shared_controls)));
+    let loaded_title_memo = Memo::new(move |_| {
+        controller.item.with(|opt| {
+            opt.as_ref()
+                .map(|i| i.item.title.clone())
+                .unwrap_or_else(|| "Current video".to_string())
+        })
+    });
+    let has_loaded_item_memo = Memo::new(move |_| {
+        controller.requested_item_id.with(Option::is_some) || controller.item.with(Option::is_some)
+    });
+    let is_connecting_memo = Memo::new(move |_| phase.get() == ConnectionPhase::Connecting);
+
+    view! {
+        <Show when=move || handle.panel_open.get()>
+            <div
+                class="mh-syncplay-layer"
+                on:pointerdown=move |ev: PointerEvent| ev.stop_propagation()
+                on:click=move |ev: MouseEvent| ev.stop_propagation()
+                on:keydown=move |ev: KeyboardEvent| ev.stop_propagation()
+            >
                 <div
-                    class="mh-syncplay-layer"
-                    on:pointerdown=move |ev: PointerEvent| ev.stop_propagation()
-                    on:click=move |ev: MouseEvent| ev.stop_propagation()
-                    on:keydown=move |ev: KeyboardEvent| ev.stop_propagation()
+                    class="mh-syncplay-backdrop"
+                    aria-hidden="true"
+                    on:click=move |_| close_panel_restore_focus()
+                ></div>
+                <div
+                    id="mh-syncplay-panel"
+                    node_ref=panel_ref
+                    class="mh-syncplay-panel"
+                    role="dialog"
+                    aria-modal="true"
+                    aria-labelledby="mh-syncplay-title"
+                    tabindex="-1"
+                    on:keydown=on_panel_keydown
                 >
-                    <div
-                        class="mh-syncplay-backdrop"
-                        aria-hidden="true"
-                        on:click=move |_| close_panel_restore_focus()
-                    ></div>
-                    <div
-                        id="mh-syncplay-panel"
-                        node_ref=panel_ref
-                        class="mh-syncplay-panel"
-                        role="dialog"
-                        aria-modal="true"
-                        aria-labelledby="mh-syncplay-title"
-                        tabindex="-1"
-                        on:keydown=on_panel_keydown
-                    >
-                        <div class="mh-syncplay-head">
-                            <div class="mh-syncplay-head-title">
-                                <Icon name=IconName::Users class="af-icon--sm" />
-                                <h2 id="mh-syncplay-title" class="mh-syncplay-title">
-                                    "Watch together"
-                                </h2>
-                                {current_room.as_ref().map(|_| {
-                                    let (label, tone) = match conn_phase {
-                                        ConnectionPhase::Connected => ("Live", "ok"),
+                    <div class="mh-syncplay-head">
+                        <div class="mh-syncplay-head-title">
+                            <Icon name=IconName::Users class="af-icon--sm" />
+                            <h2 id="mh-syncplay-title" class="mh-syncplay-title">
+                                "Watch Together"
+                            </h2>
+                            <Show when=move || in_room.get()>
+                                {move || {
+                                    let (label, tone) = match phase.get() {
+                                        ConnectionPhase::Connected => ("Connected", "ok"),
                                         ConnectionPhase::Connecting => ("Joining…", "warn"),
                                         ConnectionPhase::Reconnecting => ("Reconnecting…", "warn"),
-                                        ConnectionPhase::Disconnected => ("Offline", "bad"),
+                                        ConnectionPhase::Disconnected => ("Disconnected", "bad"),
                                     };
                                     view! {
                                         <span class="mh-syncplay-pill" data-tone=tone>
                                             {label}
                                         </span>
                                     }
-                                })}
-                            </div>
-                            <div class="mh-syncplay-head-actions">
-                                {current_room.is_none().then(|| view! {
-                                    <button
-                                        type="button"
-                                        class="mh-syncplay-icon-btn"
-                                        aria-label="Refresh active rooms"
-                                        title="Refresh active rooms"
-                                        disabled=move || rooms_loading.get()
-                                        on:click=move |_| fetch_rooms()
-                                    >
-                                        <Icon name=IconName::RefreshCw class="af-icon--sm" />
-                                    </button>
-                                })}
+                                }}
+                            </Show>
+                        </div>
+                        <div class="mh-syncplay-head-actions">
+                            <Show when=move || !in_room.get()>
                                 <button
                                     type="button"
                                     class="mh-syncplay-icon-btn"
-                                    aria-label="Close Watch Together"
-                                    title="Close"
-                                    on:click=move |_| close_panel_restore_focus()
+                                    aria-label="Refresh rooms"
+                                    title="Refresh rooms"
+                                    disabled=move || rooms_loading.get()
+                                    on:click=move |_| fetch_rooms()
                                 >
-                                    <Icon name=IconName::X class="af-icon--sm" />
+                                    <Icon name=IconName::RefreshCw class="af-icon--sm" />
                                 </button>
-                            </div>
-                        </div>
-
-                        {err_banner.map(|msg| view! {
-                            <div class="mh-syncplay-alert" role="alert">
-                                <Icon name=IconName::TriangleAlert class="af-icon--sm" />
-                                <span>{msg}</span>
-                            </div>
-                        })}
-
-                        <div class="mh-syncplay-body af-v2-scroll">
-                            {match current_room {
-                                Some(r) => {
-                                    let is_host = my_id.as_deref() == Some(r.host_user_id.as_str());
-                                    let code_display = r.code.clone();
-                                    let item_title = r.item_title.clone();
-                                    let pos_label = format_clock_secs(ticks_to_secs(r.position_ticks));
-                                    let rate_note = ((r.playback_rate - 1.0).abs() > 0.01)
-                                        .then(|| format!(" · {}", format_rate_short(r.playback_rate)));
-                                    let status_line = format!(
-                                        "{} · {}{}",
-                                        if r.is_paused { "Paused" } else { "Playing" },
-                                        pos_label,
-                                        rate_note.unwrap_or_default()
-                                    );
-                                    let shared_enabled = r.shared_controls;
-                                    let participants = r.participants.clone();
-                                    let participant_count = participants.len();
-                                    let my_id_inner = my_id.clone();
-
-                                    view! {
-                                        <div class="mh-syncplay-room-card">
-                                            <div class="mh-syncplay-code-row">
-                                                <div class="mh-syncplay-code-block">
-                                                    <span class="mh-syncplay-label">"Room code"</span>
-                                                    <span class="mh-syncplay-code">{code_display}</span>
-                                                </div>
-                                                <button
-                                                    type="button"
-                                                    class="mh-syncplay-btn mh-syncplay-btn--secondary"
-                                                    on:click=on_copy_invite
-                                                >
-                                                    {move || if copied.get() {
-                                                        view! {
-                                                            <Icon name=IconName::Check class="af-icon--sm" />
-                                                            <span>"Copied"</span>
-                                                        }.into_any()
-                                                    } else {
-                                                        view! {
-                                                            <Icon name=IconName::Copy class="af-icon--sm" />
-                                                            <span>"Copy invite"</span>
-                                                        }.into_any()
-                                                    }}
-                                                </button>
-                                            </div>
-
-                                            <div class="mh-syncplay-now-meta" role="status" aria-live="polite">
-                                                <span class="mh-syncplay-now-title">{item_title}</span>
-                                                <span class="mh-syncplay-now-state">{status_line}</span>
-                                                {move || activity.get().map(|act| view! {
-                                                    <span class="mh-syncplay-activity">{act}</span>
-                                                })}
-                                            </div>
-                                        </div>
-
-                                        <div class="mh-syncplay-section">
-                                            {if is_host {
-                                                view! {
-                                                    <div class="mh-syncplay-switch-row">
-                                                        <div class="mh-syncplay-switch-copy">
-                                                            <span id="mh-syncplay-shared-label" class="mh-syncplay-switch-title">
-                                                                "Shared controls"
-                                                            </span>
-                                                            <span class="mh-syncplay-switch-hint">
-                                                                "Let everyone play, pause, seek, and switch videos"
-                                                            </span>
-                                                        </div>
-                                                        <button
-                                                            type="button"
-                                                            role="switch"
-                                                            aria-labelledby="mh-syncplay-shared-label"
-                                                            aria-checked=shared_enabled.to_string()
-                                                            class=if shared_enabled {
-                                                                "mh-syncplay-switch mh-syncplay-switch--on"
-                                                            } else {
-                                                                "mh-syncplay-switch"
-                                                            }
-                                                            on:click=on_toggle_shared
-                                                        >
-                                                            <span class="mh-syncplay-switch-track" aria-hidden="true">
-                                                                <span class="mh-syncplay-switch-thumb"></span>
-                                                            </span>
-                                                        </button>
-                                                    </div>
-                                                }
-                                                .into_any()
-                                            } else {
-                                                view! {
-                                                    <div class="mh-syncplay-control-note">
-                                                        <Icon name=IconName::Info class="af-icon--sm" />
-                                                        <span>
-                                                            {if shared_enabled {
-                                                                "Shared controls are on — anyone can control playback."
-                                                            } else {
-                                                                "Only the host can control playback right now."
-                                                            }}
-                                                        </span>
-                                                    </div>
-                                                }
-                                                .into_any()
-                                            }}
-                                        </div>
-
-                                        <div class="mh-syncplay-section">
-                                            <h3 class="mh-syncplay-section-title">
-                                                {format!("Watching ({participant_count})")}
-                                            </h3>
-                                            <ul class="mh-syncplay-members">
-                                                {participants
-                                                    .into_iter()
-                                                    .map(|p| {
-                                                        let name = clean_display_name(&p.display_name);
-                                                        let abbr = initials(&name);
-                                                        let is_me = my_id_inner.as_deref() == Some(p.user_id.as_str());
-                                                        let avatar = p.avatar_url.clone();
-                                                        view! {
-                                                            <li class="mh-syncplay-member">
-                                                                <span class="mh-syncplay-avatar" aria-hidden="true">
-                                                                    {match avatar {
-                                                                        Some(src) => view! {
-                                                                            <img class="mh-syncplay-avatar-img" src=src alt="" />
-                                                                        }.into_any(),
-                                                                        None => view! { <span>{abbr}</span> }.into_any(),
-                                                                    }}
-                                                                </span>
-                                                                <span class="mh-syncplay-member-name">{name}</span>
-                                                                <span class="mh-syncplay-badges">
-                                                                    {p.is_host.then(|| view! {
-                                                                        <span class="mh-syncplay-badge" data-tone="accent">"Host"</span>
-                                                                    })}
-                                                                    {is_me.then(|| view! {
-                                                                        <span class="mh-syncplay-badge" data-tone="muted">"You"</span>
-                                                                    })}
-                                                                    {p.is_buffering.then(|| view! {
-                                                                        <span class="mh-syncplay-badge" data-tone="warn">"Buffering"</span>
-                                                                    })}
-                                                                </span>
-                                                            </li>
-                                                        }
-                                                    })
-                                                    .collect_view()}
-                                            </ul>
-                                        </div>
-
-                                        <div class="mh-syncplay-footer">
-                                            <button
-                                                type="button"
-                                                class="mh-syncplay-btn mh-syncplay-btn--secondary"
-                                                on:click=on_sync_now
-                                            >
-                                                <Icon name=IconName::RefreshCw class="af-icon--sm" />
-                                                <span>"Sync now"</span>
-                                            </button>
-                                            <button
-                                                type="button"
-                                                class="mh-syncplay-btn mh-syncplay-btn--danger"
-                                                disabled=move || leaving.get()
-                                                on:click=on_leave_room
-                                            >
-                                                <Icon name=IconName::LogOut class="af-icon--sm" />
-                                                <span>"Leave room"</span>
-                                            </button>
-                                        </div>
-                                    }
-                                    .into_any()
-                                }
-                                None => {
-                                    let is_connecting = conn_phase == ConnectionPhase::Connecting;
-                                    let rooms_list = active_rooms.get();
-                                    let loading_list = rooms_loading.get();
-
-                                    view! {
-                                        <div class="mh-syncplay-section">
-                                            <h3 class="mh-syncplay-section-title">"Start a room"</h3>
-                                            <p class="mh-syncplay-hint">
-                                                {format!("Invite your household to watch \"{loaded_title}\" in sync.")}
-                                            </p>
-                                            <label class="mh-syncplay-check-row">
-                                                <input
-                                                    type="checkbox"
-                                                    prop:checked=move || create_shared.get()
-                                                    on:change=move |ev| {
-                                                        create_shared.set(event_target_checked(&ev));
-                                                    }
-                                                />
-                                                <span>"Allow everyone to control playback"</span>
-                                            </label>
-                                            <button
-                                                type="button"
-                                                class="mh-syncplay-btn mh-syncplay-btn--primary mh-syncplay-btn--full"
-                                                disabled=move || creating.get() || !has_loaded_item || is_connecting
-                                                on:click=on_create_room
-                                            >
-                                                <Icon name=IconName::Plus class="af-icon--sm" />
-                                                <span>
-                                                    {move || if creating.get() {
-                                                        "Creating room…"
-                                                    } else {
-                                                        "Create room"
-                                                    }}
-                                                </span>
-                                            </button>
-                                        </div>
-
-                                        <div class="mh-syncplay-section">
-                                            <h3 class="mh-syncplay-section-title">"Join by code"</h3>
-                                            <form class="mh-syncplay-join-form" on:submit=on_join_submit>
-                                                <label class="af-sr-only" for="mh-syncplay-code-input">
-                                                    "6-character room code"
-                                                </label>
-                                                <input
-                                                    id="mh-syncplay-code-input"
-                                                    type="text"
-                                                    class="mh-syncplay-input"
-                                                    maxlength=SYNCPLAY_CODE_LEN as i64
-                                                    autocomplete="off"
-                                                    spellcheck="false"
-                                                    placeholder="Room code (e.g. K7M2XP)"
-                                                    prop:value=move || join_code_input.get()
-                                                    on:input=move |ev| {
-                                                        let val = event_target_value(&ev)
-                                                            .chars()
-                                                            .filter(|c| c.is_ascii_alphanumeric())
-                                                            .take(SYNCPLAY_CODE_LEN)
-                                                            .collect::<String>()
-                                                            .to_ascii_uppercase();
-                                                        join_code_input.set(val);
-                                                    }
-                                                />
-                                                <button
-                                                    type="submit"
-                                                    class="mh-syncplay-btn mh-syncplay-btn--secondary"
-                                                    disabled=move || {
-                                                        is_connecting
-                                                            || normalize_syncplay_code(&join_code_input.get()).is_none()
-                                                    }
-                                                >
-                                                    {if is_connecting { "Joining…" } else { "Join" }}
-                                                </button>
-                                            </form>
-                                        </div>
-
-                                        <div class="mh-syncplay-section">
-                                            <h3 class="mh-syncplay-section-title">"Active household rooms"</h3>
-                                            {if loading_list && rooms_list.is_empty() {
-                                                view! {
-                                                    <p class="mh-syncplay-empty">"Checking active rooms…"</p>
-                                                }.into_any()
-                                            } else if rooms_list.is_empty() {
-                                                view! {
-                                                    <p class="mh-syncplay-empty">
-                                                        "No active rooms right now. Create one above to invite others."
-                                                    </p>
-                                                }.into_any()
-                                            } else {
-                                                view! {
-                                                    <ul class="mh-syncplay-room-list">
-                                                        {rooms_list
-                                                            .into_iter()
-                                                            .map(|summary| {
-                                                                let join_code = summary.code.clone();
-                                                                let host = clean_display_name(&summary.host_name);
-                                                                let state_word = if summary.is_paused { "Paused" } else { "Playing" };
-                                                                let meta = format!(
-                                                                    "Host: {host} · {} watching · {state_word}",
-                                                                    summary.participant_count
-                                                                );
-                                                                view! {
-                                                                    <li class="mh-syncplay-room-item">
-                                                                        <div class="mh-syncplay-room-item-copy">
-                                                                            <span class="mh-syncplay-room-item-title">
-                                                                                {summary.item_title}
-                                                                            </span>
-                                                                            <span class="mh-syncplay-room-item-meta">
-                                                                                {meta}
-                                                                            </span>
-                                                                        </div>
-                                                                        <button
-                                                                            type="button"
-                                                                            class="mh-syncplay-btn mh-syncplay-btn--secondary mh-syncplay-btn--sm"
-                                                                            disabled=is_connecting
-                                                                            on:click=move |_| start_join(join_code.clone(), false)
-                                                                        >
-                                                                            "Join"
-                                                                        </button>
-                                                                    </li>
-                                                                }
-                                                            })
-                                                            .collect_view()}
-                                                    </ul>
-                                                }.into_any()
-                                            }}
-                                        </div>
-                                    }
-                                    .into_any()
-                                }
-                            }}
+                            </Show>
+                            <button
+                                type="button"
+                                class="mh-syncplay-icon-btn"
+                                aria-label="Close Watch Together"
+                                title="Close"
+                                on:click=move |_| close_panel_restore_focus()
+                            >
+                                <Icon name=IconName::X class="af-icon--sm" />
+                            </button>
                         </div>
                     </div>
+
+                    <div class="af-sr-only" role="status" aria-live="polite" aria-atomic="true">
+                        {move || activity.get().unwrap_or_default()}
+                    </div>
+
+                    {move || error.get().map(|msg| view! {
+                        <div class="mh-syncplay-alert" role="alert">
+                            <Icon name=IconName::TriangleAlert class="af-icon--sm" />
+                            <span>{msg}</span>
+                        </div>
+                    })}
+
+                    <div class="mh-syncplay-body af-v2-scroll">
+                        <Show
+                            when=move || in_room.get()
+                            fallback=move || {
+                                view! {
+                                    <div class="mh-syncplay-section">
+                                        <h3 class="mh-syncplay-section-title">"Start a room"</h3>
+                                        <p class="mh-syncplay-hint">
+                                            {move || format!(
+                                                "Invite your household to watch \"{}\" in sync.",
+                                                loaded_title_memo.get()
+                                            )}
+                                        </p>
+                                        <button
+                                            type="button"
+                                            role="switch"
+                                            aria-labelledby="mh-syncplay-create-shared-label"
+                                            aria-checked=move || create_shared.get().to_string()
+                                            class=move || {
+                                                if create_shared.get() {
+                                                    "mh-syncplay-switch-row mh-syncplay-switch-row--on"
+                                                } else {
+                                                    "mh-syncplay-switch-row"
+                                                }
+                                            }
+                                            on:click=move |_| create_shared.update(|v| *v = !*v)
+                                        >
+                                            <span class="mh-syncplay-switch-copy">
+                                                <span id="mh-syncplay-create-shared-label" class="mh-syncplay-switch-title">
+                                                    "Everyone can control playback"
+                                                </span>
+                                                <span class="mh-syncplay-switch-hint">
+                                                    "Anyone in the room can play, pause, skip around, or pick what's next."
+                                                </span>
+                                            </span>
+                                            <span class="mh-syncplay-switch-track" aria-hidden="true">
+                                                <span class="mh-syncplay-switch-thumb"></span>
+                                            </span>
+                                        </button>
+                                        <button
+                                            type="button"
+                                            class="mh-syncplay-btn mh-syncplay-btn--primary mh-syncplay-btn--full"
+                                            disabled=move || {
+                                                creating.get()
+                                                    || !has_loaded_item_memo.get()
+                                                    || is_connecting_memo.get()
+                                            }
+                                            on:click=on_create_room
+                                        >
+                                            <Icon name=IconName::Plus class="af-icon--sm" />
+                                            <span>
+                                                {move || if creating.get() {
+                                                    "Starting…"
+                                                } else {
+                                                    "Start room"
+                                                }}
+                                            </span>
+                                        </button>
+                                    </div>
+
+                                    <div class="mh-syncplay-section">
+                                        <h3 class="mh-syncplay-section-title">"Join by code"</h3>
+                                        <form class="mh-syncplay-join-form" on:submit=on_join_submit>
+                                            <label class="af-sr-only" for="mh-syncplay-code-input">
+                                                "6-character room code"
+                                            </label>
+                                            <input
+                                                id="mh-syncplay-code-input"
+                                                type="text"
+                                                class="mh-syncplay-input"
+                                                maxlength=SYNCPLAY_CODE_LEN as i64
+                                                autocomplete="off"
+                                                spellcheck="false"
+                                                placeholder="Room code (e.g. K7M2XP)"
+                                                prop:value=move || join_code_input.get()
+                                                on:input=move |ev| {
+                                                    let val = event_target_value(&ev)
+                                                        .chars()
+                                                        .filter(|c| c.is_ascii_alphanumeric())
+                                                        .take(SYNCPLAY_CODE_LEN)
+                                                        .collect::<String>()
+                                                        .to_ascii_uppercase();
+                                                    join_code_input.set(val);
+                                                }
+                                            />
+                                            <button
+                                                type="submit"
+                                                class="mh-syncplay-btn mh-syncplay-btn--secondary"
+                                                disabled=move || {
+                                                    is_connecting_memo.get()
+                                                        || normalize_syncplay_code(&join_code_input.get()).is_none()
+                                                }
+                                            >
+                                                {move || if is_connecting_memo.get() { "Joining…" } else { "Join" }}
+                                            </button>
+                                        </form>
+                                    </div>
+
+                                    <div class="mh-syncplay-section">
+                                        <h3 class="mh-syncplay-section-title">"Rooms you can join"</h3>
+                                        <Show
+                                            when=move || !active_rooms.with(Vec::is_empty)
+                                            fallback=move || view! {
+                                                <p class="mh-syncplay-empty">
+                                                    {move || if rooms_loading.get() {
+                                                        "Checking rooms…"
+                                                    } else {
+                                                        "Nobody's watching together right now. Start a room and invite the family."
+                                                    }}
+                                                </p>
+                                            }
+                                        >
+                                            <ul class="mh-syncplay-room-list">
+                                                <For
+                                                    each=move || active_rooms.get()
+                                                    key=|summary| summary.code.clone()
+                                                    children=move |summary| {
+                                                        let code_for_meta = summary.code.clone();
+                                                        let join_code = summary.code.clone();
+                                                        let host = clean_display_name(&summary.host_name);
+                                                        let initial_title = summary.item_title.clone();
+                                                        let join_aria = format!("Join {initial_title} hosted by {host}");
+                                                        view! {
+                                                            <li class="mh-syncplay-room-item">
+                                                                <div class="mh-syncplay-room-item-copy">
+                                                                    <span class="mh-syncplay-room-item-title">
+                                                                        {move || active_rooms.with(|list| {
+                                                                            list.iter()
+                                                                                .find(|x| x.code == code_for_meta)
+                                                                                .map(|x| x.item_title.clone())
+                                                                                .unwrap_or_else(|| initial_title.clone())
+                                                                        })}
+                                                                    </span>
+                                                                    <span class="mh-syncplay-room-item-meta">
+                                                                        {move || active_rooms.with(|list| {
+                                                                            let cur = list
+                                                                                .iter()
+                                                                                .find(|x| x.code == summary.code)
+                                                                                .unwrap_or(&summary);
+                                                                            let h = clean_display_name(&cur.host_name);
+                                                                            let state_word = if cur.is_paused { "Paused" } else { "Playing" };
+                                                                            format!(
+                                                                                "Host: {h} · {} watching · {state_word}",
+                                                                                cur.participant_count
+                                                                            )
+                                                                        })}
+                                                                    </span>
+                                                                </div>
+                                                                <button
+                                                                    type="button"
+                                                                    class="mh-syncplay-btn mh-syncplay-btn--secondary mh-syncplay-btn--sm"
+                                                                    aria-label=join_aria
+                                                                    disabled=move || is_connecting_memo.get()
+                                                                    on:click=move |_| start_join(join_code.clone(), false)
+                                                                >
+                                                                    "Join"
+                                                                </button>
+                                                            </li>
+                                                        }
+                                                    }
+                                                />
+                                            </ul>
+                                        </Show>
+                                    </div>
+                                }
+                            }
+                        >
+                            <div class="mh-syncplay-room-card">
+                                <div class="mh-syncplay-code-row">
+                                    <div class="mh-syncplay-code-block">
+                                        <span class="mh-syncplay-label">"Room code"</span>
+                                        <span class="mh-syncplay-code">
+                                            {move || room.with(|opt| opt.as_ref().map(|r| r.code.clone()).unwrap_or_default())}
+                                        </span>
+                                    </div>
+                                    <button
+                                        type="button"
+                                        class="mh-syncplay-btn mh-syncplay-btn--secondary"
+                                        on:click=on_copy_invite
+                                    >
+                                        {move || if copied.get() {
+                                            view! {
+                                                <Icon name=IconName::Check class="af-icon--sm" />
+                                                <span>"Copied"</span>
+                                            }.into_any()
+                                        } else {
+                                            view! {
+                                                <Icon name=IconName::Copy class="af-icon--sm" />
+                                                <span>"Copy invite"</span>
+                                            }.into_any()
+                                        }}
+                                    </button>
+                                </div>
+
+                                <div class="mh-syncplay-now-meta">
+                                    <span class="mh-syncplay-now-title">
+                                        {move || room.with(|opt| opt.as_ref().map(|r| r.item_title.clone()).unwrap_or_default())}
+                                    </span>
+                                    <span class="mh-syncplay-now-state">
+                                        {move || room.with(|opt| opt.as_ref().map(format_room_status_line).unwrap_or_default())}
+                                    </span>
+                                    {move || activity.get().map(|act| view! {
+                                        <span class="mh-syncplay-activity" aria-hidden="true">{act}</span>
+                                    })}
+                                </div>
+                            </div>
+
+                            <div class="mh-syncplay-section">
+                                <Show
+                                    when=move || is_host_memo.get()
+                                    fallback=move || view! {
+                                        <div class="mh-syncplay-control-note">
+                                            <Icon name=IconName::Info class="af-icon--sm" />
+                                            <span>
+                                                {move || if shared_enabled_memo.get() {
+                                                    "Everyone can control playback right now."
+                                                } else {
+                                                    "Only the host can control playback right now."
+                                                }}
+                                            </span>
+                                        </div>
+                                    }
+                                >
+                                    <button
+                                        type="button"
+                                        role="switch"
+                                        aria-labelledby="mh-syncplay-shared-label"
+                                        aria-checked=move || shared_enabled_memo.get().to_string()
+                                        class=move || {
+                                            if shared_enabled_memo.get() {
+                                                "mh-syncplay-switch-row mh-syncplay-switch-row--on"
+                                            } else {
+                                                "mh-syncplay-switch-row"
+                                            }
+                                        }
+                                        on:click=on_toggle_shared
+                                    >
+                                        <span class="mh-syncplay-switch-copy">
+                                            <span id="mh-syncplay-shared-label" class="mh-syncplay-switch-title">
+                                                "Everyone can control playback"
+                                            </span>
+                                            <span class="mh-syncplay-switch-hint">
+                                                "Anyone in the room can play, pause, skip around, or pick what's next."
+                                            </span>
+                                        </span>
+                                        <span class="mh-syncplay-switch-track" aria-hidden="true">
+                                            <span class="mh-syncplay-switch-thumb"></span>
+                                        </span>
+                                    </button>
+                                </Show>
+                            </div>
+
+                            <div class="mh-syncplay-section">
+                                <h3 class="mh-syncplay-section-title">
+                                    {move || {
+                                        let count = room.with(|opt| opt.as_ref().map_or(0, |r| r.participants.len()));
+                                        format!("Watching ({count})")
+                                    }}
+                                </h3>
+                                <ul class="mh-syncplay-members">
+                                    <For
+                                        each=move || {
+                                            room.with(|opt| {
+                                                opt.as_ref()
+                                                    .map(|r| r.participants.clone())
+                                                    .unwrap_or_default()
+                                            })
+                                        }
+                                        key=|p| p.user_id.clone()
+                                        children=move |p| {
+                                            let uid = p.user_id.clone();
+                                            let uid_host = uid.clone();
+                                            let uid_buf = uid.clone();
+                                            let uid_name = uid.clone();
+                                            let initial_name = clean_display_name(&p.display_name);
+                                            let abbr = initials(&initial_name);
+                                            let avatar = p.avatar_url.clone();
+                                            view! {
+                                                <li class="mh-syncplay-member">
+                                                    <span class="mh-syncplay-avatar" aria-hidden="true">
+                                                        {match avatar {
+                                                            Some(src) => view! {
+                                                                <img class="mh-syncplay-avatar-img" src=src alt="" />
+                                                            }.into_any(),
+                                                            None => view! { <span>{abbr}</span> }.into_any(),
+                                                        }}
+                                                    </span>
+                                                    <span class="mh-syncplay-member-name">
+                                                        {move || {
+                                                            let is_me = my_id_memo.get().as_deref() == Some(uid_name.as_str());
+                                                            let display = room.with(|opt| {
+                                                                opt.as_ref()
+                                                                    .and_then(|r| r.participants.iter().find(|x| x.user_id == uid_name))
+                                                                    .map(|x| clean_display_name(&x.display_name))
+                                                                    .unwrap_or_else(|| initial_name.clone())
+                                                            });
+                                                            if is_me {
+                                                                format!("{display} (you)")
+                                                            } else {
+                                                                display
+                                                            }
+                                                        }}
+                                                    </span>
+                                                    <span class="mh-syncplay-badges">
+                                                        {move || {
+                                                            let is_h = room.with(|opt| {
+                                                                opt.as_ref().is_some_and(|r| {
+                                                                    r.participants
+                                                                        .iter()
+                                                                        .find(|x| x.user_id == uid_host)
+                                                                        .is_some_and(|x| x.is_host)
+                                                                })
+                                                            });
+                                                            is_h.then(|| view! {
+                                                                <span class="mh-syncplay-badge" data-tone="accent">"Host"</span>
+                                                            })
+                                                        }}
+                                                        {move || {
+                                                            let is_b = room.with(|opt| {
+                                                                opt.as_ref().is_some_and(|r| {
+                                                                    r.participants
+                                                                        .iter()
+                                                                        .find(|x| x.user_id == uid_buf)
+                                                                        .is_some_and(|x| x.is_buffering)
+                                                                })
+                                                            });
+                                                            is_b.then(|| view! {
+                                                                <span class="mh-syncplay-badge" data-tone="warn">"Buffering"</span>
+                                                            })
+                                                        }}
+                                                    </span>
+                                                </li>
+                                            }
+                                        }
+                                    />
+                                </ul>
+                            </div>
+
+                            <div class="mh-syncplay-footer">
+                                <button
+                                    type="button"
+                                    class="mh-syncplay-btn mh-syncplay-btn--secondary"
+                                    on:click=on_sync_now
+                                >
+                                    <Icon name=IconName::RefreshCw class="af-icon--sm" />
+                                    <span>"Catch up"</span>
+                                </button>
+                                <button
+                                    type="button"
+                                    class="mh-syncplay-btn mh-syncplay-btn--danger"
+                                    disabled=move || leaving.get()
+                                    on:click=on_leave_room
+                                >
+                                    <Icon name=IconName::LogOut class="af-icon--sm" />
+                                    <span>"Leave room"</span>
+                                </button>
+                            </div>
+                        </Show>
+                    </div>
                 </div>
-            })
-        }}
+            </div>
+        </Show>
     }
 }
 
