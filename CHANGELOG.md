@@ -4,6 +4,10 @@ All notable changes to **McHub** are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.0-nightly] - 2026-12-13
+
+Nightly pre-release of 0.2.0, published from the `nightly` branch as `v0.2.0-nightly.<run>.<attempt>`. The marketplace listing and the `latest` container image stay on 0.1.8. SQLite upgrades automatically from schema v12 (`0.1.8`) to v14 (migrations v13–v14) after writing a `pre-migration-v12-to-v14-*` backup. Both migrations are additive and `MIN_READER_SCHEMA_VERSION` stays `10`, so 0.1.8 can still open the database if you go back.
+
 ### Added
 - **Native Requests (`/requests`, with permanent `/seerr` alias)**: Movies and TV discovery, search, rich title details, requesting (including **4K** and per-season TV pickers), personal request tracking, and admin approval queues now run natively inside McHub's Leptos UI against **Seerr v3+** instead of embedding Seerr inside an iframe reverse proxy.
 - **Typed Requests API (`/api/hub/requests/*`)**:

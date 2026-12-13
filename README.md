@@ -267,10 +267,10 @@ Use this same procedure to restore either a scheduled backup (`mchub-backup-*.sq
 
 ## Upgrading
 
-SQLite schema changes are versioned with `PRAGMA user_version` (current latest: **`13`**) and run automatically on startup inside a transaction:
+SQLite schema changes are versioned with `PRAGMA user_version` (current latest: **`14`**) and run automatically on startup inside a transaction:
 
 - **Automatic pre-migration backup**: Before migrating an existing database, McHub automatically writes a consistent `VACUUM INTO` snapshot to `$MCHUB_DATA_DIR/backups/pre-migration-v<from>-to-v<to>-<YYYYMMDD-HHMMSS>-<id>.sqlite` (`0600`).
-- **Downgrades are refused**: If `mchub.sqlite` has a `PRAGMA user_version` newer than the binary supports, `mchub-server` refuses to start rather than corrupting data. To roll back to an older McHub release, restore the corresponding `pre-migration-*.sqlite` snapshot using the [Restoring a SQLite backup](#restoring-a-sqlite-backup) steps above before starting the older binary/image.
+- **Downgrades are refused unless the newer schema is additive**: If `mchub.sqlite` has a `PRAGMA user_version` newer than the binary supports, `mchub-server` refuses to start rather than corrupting data. Since `0.1.8`, a binary still opens a newer database whose recorded minimum reader version it meets (additive migrations such as v13 and v14 keep it at `10`). To roll back to an older McHub release, restore the corresponding `pre-migration-*.sqlite` snapshot using the [Restoring a SQLite backup](#restoring-a-sqlite-backup) steps above before starting the older binary/image.
 
 Upgrade steps:
 
