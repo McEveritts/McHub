@@ -4,6 +4,7 @@
 
 use crate::auth::OptionalConnectInfo;
 use crate::config::Config;
+use crate::player::registry::PlayerActiveMetricsSnapshot;
 use crate::state::AppState;
 use axum::extract::{ConnectInfo, OriginalUri, Request, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
@@ -24,6 +25,19 @@ use url::{Host, Url};
 use uuid::Uuid;
 
 pub const REQUEST_ID_HEADER: &str = "x-request-id";
+pub const ROUTE_MEDIA_STREAM: &str = "/api/hub/media/:id/stream";
+
+pub const S3_BACKUP_OUTCOME_UPLOADED: &str = "uploaded";
+pub const S3_BACKUP_OUTCOME_FAILED: &str = "failed";
+
+pub const WEBPUSH_OUTCOME_SENT: &str = "sent";
+pub const WEBPUSH_OUTCOME_GONE: &str = "gone";
+pub const WEBPUSH_OUTCOME_FAILED: &str = "failed";
+pub const WEBPUSH_OUTCOME_SKIPPED: &str = "skipped";
+
+const PLAYER_PLAY_METHOD_LABELS: [&str; 4] =
+    ["direct_play", "direct_stream", "transcode", "unknown"];
+const PLAYER_MEDIA_KIND_LABELS: [&str; 2] = ["live", "vod"];
 
 const MAX_REQUEST_ID_LEN: usize = 64;
 const DEFAULT_HEALTHCHECK_URL: &str = "http://127.0.0.1:8080/api/hub/ready";
@@ -93,8 +107,29 @@ fn matches_route_prefix(path: &str, prefix: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
+fn is_media_stream_proxy_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/hub/media/") else {
+        return false;
+    };
+    let Some((item_id, after_id)) = rest.split_once('/') else {
+        return false;
+    };
+    !item_id.is_empty() && (after_id == "stream" || after_id.starts_with("stream/"))
+}
+
+/// Returns `true` for long-lived media stream proxy route labels that must be excluded
+/// from the short-request HTTP latency histogram.
+pub fn is_long_lived_stream_route(route: &str) -> bool {
+    route == ROUTE_MEDIA_STREAM
+}
+
 /// Maps a raw HTTP URI path onto a fixed, low-cardinality route label.
+/// Long-lived media stream proxy paths (`/api/hub/media/{id}/stream/...`) are separated
+/// from fast `/api/hub/media` JSON API routes under [`ROUTE_MEDIA_STREAM`].
 pub fn classify_http_route(path: &str) -> &'static str {
+    if is_media_stream_proxy_path(path) {
+        return ROUTE_MEDIA_STREAM;
+    }
     for prefix in ROUTE_PREFIXES {
         if matches_route_prefix(path, prefix) {
             return prefix;
@@ -110,6 +145,43 @@ pub fn classify_http_route(path: &str) -> &'static str {
         return "/seerr-proxy";
     }
     "static"
+}
+
+/// Normalizes a native-player error stage onto a fixed low-cardinality Prometheus label.
+pub fn classify_player_stage(raw: &str) -> &'static str {
+    match raw {
+        "negotiate" => "negotiate",
+        "direct_stream" => "direct_stream",
+        "hls_stream" => "hls_stream",
+        "events" => "events",
+        "stats" => "stats",
+        "subtitles" => "subtitles",
+        "attachments" => "attachments",
+        _ => "other",
+    }
+}
+
+/// Normalizes a native-player error reason onto a fixed low-cardinality Prometheus label.
+/// Guarantees arbitrary user IDs, item IDs, handle IDs, or free-form errors never enter labels.
+pub fn classify_player_error_reason(raw: &str) -> &'static str {
+    match raw {
+        "bad_request" => "bad_request",
+        "payload_too_large" => "payload_too_large",
+        "unauthorized" => "unauthorized",
+        "not_allowed" | "forbidden" => "not_allowed",
+        "not_playable" => "not_playable",
+        "no_compatible_stream" => "no_compatible_stream",
+        "handle_expired" => "handle_expired",
+        "not_found" => "not_found",
+        "rate_limited" | "too_many_requests" => "rate_limited",
+        "bad_gateway" => "bad_gateway",
+        "service_unavailable" => "service_unavailable",
+        "upstream_interrupted" => "upstream_interrupted",
+        "downstream_timeout" => "downstream_timeout",
+        "size_limit" => "size_limit",
+        "internal" | "internal_error" => "internal",
+        _ => "other",
+    }
 }
 
 /// Maps an HTTP method onto a bounded Prometheus label string.
@@ -158,6 +230,15 @@ pub struct Metrics {
     duration_buckets: [AtomicU64; 11],
     duration_count: AtomicU64,
     duration_sum_micros: AtomicU64,
+    player_negotiations_ok: AtomicU64,
+    player_negotiations_error: AtomicU64,
+    player_errors: Mutex<BTreeMap<(&'static str, &'static str), u64>>,
+    s3_backup_uploaded: AtomicU64,
+    s3_backup_failed: AtomicU64,
+    webpush_sent: AtomicU64,
+    webpush_gone: AtomicU64,
+    webpush_failed: AtomicU64,
+    webpush_skipped: AtomicU64,
 }
 
 #[derive(Debug)]
@@ -212,6 +293,10 @@ impl Metrics {
             *entry = entry.saturating_add(1);
         }
 
+        if is_long_lived_stream_route(route) {
+            return;
+        }
+
         let nanos = duration.as_nanos();
         for (idx, &(upper_nanos, _)) in DURATION_BUCKET_BOUNDS.iter().enumerate() {
             if nanos <= upper_nanos {
@@ -225,10 +310,66 @@ impl Metrics {
         self.duration_count.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Records a native-player playback negotiation attempt outcome (`ok` vs `error`).
+    pub fn record_player_negotiation(&self, ok: bool) {
+        if ok {
+            self.player_negotiations_ok.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.player_negotiations_error
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Records a native-player negotiation or stream error under strictly bounded
+    /// low-cardinality `(stage, reason)` labels.
+    pub fn record_player_error(&self, stage: &str, reason: &str) {
+        let key = (
+            classify_player_stage(stage),
+            classify_player_error_reason(reason),
+        );
+        let mut guard = self.player_errors.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.entry(key).or_insert(0);
+        *entry = entry.saturating_add(1);
+    }
+
+    /// Records an off-site S3 SQLite backup upload outcome (`"uploaded"` or `"failed"`).
+    /// Any unrecognized value maps to `"failed"` to preserve strict low cardinality.
+    pub fn record_s3_backup_outcome(&self, outcome: &str) {
+        match outcome {
+            S3_BACKUP_OUTCOME_UPLOADED => {
+                self.s3_backup_uploaded.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {
+                self.s3_backup_failed.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Records a Web Push delivery outcome with a strictly bounded low-cardinality label.
+    /// Accepted `outcome` values: `"sent"`, `"gone"`, `"failed"`, `"skipped"`.
+    /// Any unrecognized value maps to `"failed"` to preserve strict low cardinality.
+    pub fn record_webpush_delivery(&self, outcome: &str) {
+        match outcome {
+            WEBPUSH_OUTCOME_SENT => {
+                self.webpush_sent.fetch_add(1, Ordering::Relaxed);
+            }
+            WEBPUSH_OUTCOME_GONE => {
+                self.webpush_gone.fetch_add(1, Ordering::Relaxed);
+            }
+            WEBPUSH_OUTCOME_SKIPPED => {
+                self.webpush_skipped.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {
+                self.webpush_failed.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
     pub fn render_prometheus(
         &self,
         ws_active: usize,
         outbox: Option<&AlertOutboxHealth>,
+        player: Option<&PlayerActiveMetricsSnapshot>,
     ) -> String {
         let mut out = String::with_capacity(1024);
 
@@ -272,7 +413,7 @@ impl Metrics {
 
         let _ = writeln!(
             out,
-            "# HELP mchub_http_request_duration_seconds HTTP request duration histogram in seconds."
+            "# HELP mchub_http_request_duration_seconds HTTP request duration histogram in seconds (excludes long-lived media stream proxy routes)."
         );
         let _ = writeln!(out, "# TYPE mchub_http_request_duration_seconds histogram");
         // Buckets hold disjoint counts and are summed monotonically here so
@@ -324,6 +465,112 @@ impl Metrics {
                 health.failed_last_24h.max(0)
             );
         }
+
+        if let Some(snap) = player {
+            let _ = writeln!(
+                out,
+                "# HELP mchub_player_active_handles Number of currently active native-player stream handles."
+            );
+            let _ = writeln!(out, "# TYPE mchub_player_active_handles gauge");
+            let _ = writeln!(
+                out,
+                "mchub_player_active_handles {}",
+                snap.active_handles_total
+            );
+
+            let _ = writeln!(
+                out,
+                "# HELP mchub_player_active_handles_by_method Active native-player stream handles by play_method and media_kind."
+            );
+            let _ = writeln!(out, "# TYPE mchub_player_active_handles_by_method gauge");
+            for play_method in PLAYER_PLAY_METHOD_LABELS {
+                for media_kind in PLAYER_MEDIA_KIND_LABELS {
+                    let count = snap
+                        .by_method_and_kind
+                        .get(&(play_method, media_kind))
+                        .copied()
+                        .unwrap_or(0);
+                    let _ = writeln!(
+                        out,
+                        "mchub_player_active_handles_by_method{{play_method=\"{play_method}\",media_kind=\"{media_kind}\"}} {count}"
+                    );
+                }
+            }
+        }
+
+        let _ = writeln!(
+            out,
+            "# HELP mchub_player_negotiations_total Total native-player playback negotiation attempts by outcome."
+        );
+        let _ = writeln!(out, "# TYPE mchub_player_negotiations_total counter");
+        let _ = writeln!(
+            out,
+            "mchub_player_negotiations_total{{outcome=\"ok\"}} {}",
+            self.player_negotiations_ok.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "mchub_player_negotiations_total{{outcome=\"error\"}} {}",
+            self.player_negotiations_error.load(Ordering::Relaxed)
+        );
+
+        let player_err_snapshot: Vec<((&'static str, &'static str), u64)> = {
+            let guard = self.player_errors.lock().unwrap_or_else(|e| e.into_inner());
+            guard.iter().map(|(&k, &v)| (k, v)).collect()
+        };
+        let _ = writeln!(
+            out,
+            "# HELP mchub_player_errors_total Total native-player negotiation and stream proxy errors by stage and reason."
+        );
+        let _ = writeln!(out, "# TYPE mchub_player_errors_total counter");
+        for ((stage, reason), count) in player_err_snapshot {
+            let _ = writeln!(
+                out,
+                "mchub_player_errors_total{{stage=\"{stage}\",reason=\"{reason}\"}} {count}"
+            );
+        }
+
+        let _ = writeln!(
+            out,
+            "# HELP mchub_backup_s3_uploads_total Total off-site S3 SQLite backup upload outcomes."
+        );
+        let _ = writeln!(out, "# TYPE mchub_backup_s3_uploads_total counter");
+        let _ = writeln!(
+            out,
+            "mchub_backup_s3_uploads_total{{outcome=\"{S3_BACKUP_OUTCOME_UPLOADED}\"}} {}",
+            self.s3_backup_uploaded.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "mchub_backup_s3_uploads_total{{outcome=\"{S3_BACKUP_OUTCOME_FAILED}\"}} {}",
+            self.s3_backup_failed.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP mchub_webpush_deliveries_total Total Web Push delivery attempts by outcome."
+        );
+        let _ = writeln!(out, "# TYPE mchub_webpush_deliveries_total counter");
+        let _ = writeln!(
+            out,
+            "mchub_webpush_deliveries_total{{outcome=\"{WEBPUSH_OUTCOME_SENT}\"}} {}",
+            self.webpush_sent.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "mchub_webpush_deliveries_total{{outcome=\"{WEBPUSH_OUTCOME_GONE}\"}} {}",
+            self.webpush_gone.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "mchub_webpush_deliveries_total{{outcome=\"{WEBPUSH_OUTCOME_FAILED}\"}} {}",
+            self.webpush_failed.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "mchub_webpush_deliveries_total{{outcome=\"{WEBPUSH_OUTCOME_SKIPPED}\"}} {}",
+            self.webpush_skipped.load(Ordering::Relaxed)
+        );
 
         out
     }
@@ -486,13 +733,16 @@ pub async fn metrics_handler(
     }
 
     let ws_active = state.chat.active_connection_count();
+    let player_snapshot = state.player.active_metrics_snapshot();
     let db = state.db.clone();
     let outbox = tokio::task::spawn_blocking(move || db.alert_outbox_health())
         .await
         .ok()
         .and_then(Result::ok);
 
-    let body = state.metrics.render_prometheus(ws_active, outbox.as_ref());
+    let body = state
+        .metrics
+        .render_prometheus(ws_active, outbox.as_ref(), Some(&player_snapshot));
     (
         StatusCode::OK,
         [
@@ -915,6 +1165,46 @@ mod tests {
         assert_eq!(classify_http_route("/api/hub/auth/login"), "/api/hub/auth");
         assert_eq!(classify_http_route("/api/hub/media/home"), "/api/hub/media");
         assert_eq!(
+            classify_http_route("/api/hub/media/item123/player"),
+            "/api/hub/media"
+        );
+        assert_eq!(
+            classify_http_route("/api/hub/media/item123/playback"),
+            "/api/hub/media"
+        );
+        assert_eq!(
+            classify_http_route("/api/hub/media/item123/playback/deadbeef/events"),
+            "/api/hub/media"
+        );
+        assert_eq!(
+            classify_http_route("/api/hub/media/stream"),
+            "/api/hub/media"
+        );
+        assert_eq!(
+            classify_http_route("/api/hub/media//stream/deadbeef/direct"),
+            "/api/hub/media"
+        );
+        assert_eq!(
+            classify_http_route("/api/hub/media/item123/streamsomething"),
+            "/api/hub/media"
+        );
+        assert_eq!(
+            classify_http_route("/api/hub/media/item123/stream"),
+            ROUTE_MEDIA_STREAM
+        );
+        assert_eq!(
+            classify_http_route("/api/hub/media/item123/stream/deadbeef/direct"),
+            ROUTE_MEDIA_STREAM
+        );
+        assert_eq!(
+            classify_http_route("/api/hub/media/item123/stream/deadbeef/hls/master.m3u8"),
+            ROUTE_MEDIA_STREAM
+        );
+        assert_eq!(
+            classify_http_route("/api/hub/media/item123/stream/deadbeef/hls/seg0001.m4s"),
+            ROUTE_MEDIA_STREAM
+        );
+        assert_eq!(
             classify_http_route("/api/hub/seerr/status"),
             "/api/hub/seerr"
         );
@@ -999,7 +1289,7 @@ mod tests {
             last_error: None,
             last_error_at: None,
         };
-        let text = metrics.render_prometheus(7, Some(&outbox));
+        let text = metrics.render_prometheus(7, Some(&outbox), None);
 
         assert!(text.contains("# TYPE mchub_build_info gauge\nmchub_build_info{version=\""));
         assert!(text.contains("mchub_http_requests_in_flight 1\n"));
@@ -1023,7 +1313,7 @@ mod tests {
         drop(guard);
         // Simulate a concurrent finite-bucket increment observed before duration_count updates.
         metrics.duration_buckets[0].fetch_add(5, Ordering::Relaxed);
-        let skewed = metrics.render_prometheus(0, None);
+        let skewed = metrics.render_prometheus(0, None, None);
         assert!(skewed.contains("mchub_http_requests_in_flight 0\n"));
         assert!(!skewed.contains("mchub_alert_outbox_rows"));
         let bucket_values: Vec<u64> = skewed
@@ -1041,6 +1331,109 @@ mod tests {
         assert!(bucket_values.windows(2).all(|pair| pair[0] <= pair[1]));
         assert_eq!(bucket_values.last().copied(), Some(7));
         assert!(skewed.contains("mchub_http_request_duration_seconds_count 7\n"));
+    }
+
+    #[test]
+    fn stream_proxy_routes_are_excluded_from_short_http_duration_histogram() {
+        let metrics = Metrics::new();
+
+        // Fast JSON media route IS included in duration histogram.
+        metrics.record_request(
+            &Method::GET,
+            classify_http_route("/api/hub/media/movie-123/player"),
+            StatusCode::OK,
+            Duration::from_millis(20),
+        );
+
+        // Long-lived direct and HLS stream proxy responses MUST NOT pollute the duration histogram.
+        metrics.record_request(
+            &Method::GET,
+            classify_http_route("/api/hub/media/movie-123/stream/abcdef0123456789/direct"),
+            StatusCode::PARTIAL_CONTENT,
+            Duration::from_secs(7200),
+        );
+        metrics.record_request(
+            &Method::GET,
+            classify_http_route("/api/hub/media/movie-123/stream/abcdef0123456789/hls/master.m3u8"),
+            StatusCode::OK,
+            Duration::from_secs(120),
+        );
+
+        let text = metrics.render_prometheus(0, None, None);
+        assert!(text.contains(
+            "mchub_http_requests_total{method=\"GET\",route=\"/api/hub/media\",status_class=\"2xx\"} 1\n"
+        ));
+        assert!(text.contains(
+            "mchub_http_requests_total{method=\"GET\",route=\"/api/hub/media/:id/stream\",status_class=\"2xx\"} 2\n"
+        ));
+        assert!(text.contains("mchub_http_request_duration_seconds_count 1\n"));
+        assert!(text.contains("mchub_http_request_duration_seconds_sum 0.020000\n"));
+        assert!(text.contains("mchub_http_request_duration_seconds_bucket{le=\"0.025\"} 1\n"));
+        assert!(!text.contains("movie-123"));
+        assert!(!text.contains("abcdef0123456789"));
+    }
+
+    #[test]
+    fn player_s3_and_webpush_metrics_render_with_strict_low_cardinality() {
+        let metrics = Metrics::new();
+        metrics.record_player_negotiation(true);
+        metrics.record_player_negotiation(true);
+        metrics.record_player_negotiation(false);
+        metrics.record_player_error("negotiate", "no_compatible_stream");
+        metrics.record_player_error("direct_stream", "upstream_interrupted");
+        // Unrecognized high-cardinality values MUST collapse to "other".
+        metrics.record_player_error("user-secret-999", "item-id-deadbeef");
+
+        metrics.record_s3_backup_outcome(S3_BACKUP_OUTCOME_UPLOADED);
+        metrics.record_s3_backup_outcome(S3_BACKUP_OUTCOME_UPLOADED);
+        metrics.record_s3_backup_outcome(S3_BACKUP_OUTCOME_FAILED);
+        metrics.record_s3_backup_outcome("arbitrary-untrusted-label");
+
+        metrics.record_webpush_delivery(WEBPUSH_OUTCOME_SENT);
+        metrics.record_webpush_delivery(WEBPUSH_OUTCOME_GONE);
+        metrics.record_webpush_delivery(WEBPUSH_OUTCOME_FAILED);
+        metrics.record_webpush_delivery(WEBPUSH_OUTCOME_SKIPPED);
+        metrics.record_webpush_delivery("unexpected-outcome");
+
+        let mut by_method_and_kind = BTreeMap::new();
+        by_method_and_kind.insert(("direct_play", "vod"), 2);
+        by_method_and_kind.insert(("transcode", "live"), 1);
+        let player_snap = PlayerActiveMetricsSnapshot {
+            active_handles_total: 3,
+            by_method_and_kind,
+        };
+
+        let text = metrics.render_prometheus(0, None, Some(&player_snap));
+        assert!(text.contains("mchub_player_active_handles 3\n"));
+        assert!(text.contains(
+            "mchub_player_active_handles_by_method{play_method=\"direct_play\",media_kind=\"vod\"} 2\n"
+        ));
+        assert!(text.contains(
+            "mchub_player_active_handles_by_method{play_method=\"transcode\",media_kind=\"live\"} 1\n"
+        ));
+        assert!(text.contains(
+            "mchub_player_active_handles_by_method{play_method=\"direct_stream\",media_kind=\"vod\"} 0\n"
+        ));
+        assert!(text.contains("mchub_player_negotiations_total{outcome=\"ok\"} 2\n"));
+        assert!(text.contains("mchub_player_negotiations_total{outcome=\"error\"} 1\n"));
+        assert!(text.contains(
+            "mchub_player_errors_total{stage=\"negotiate\",reason=\"no_compatible_stream\"} 1\n"
+        ));
+        assert!(text.contains(
+            "mchub_player_errors_total{stage=\"direct_stream\",reason=\"upstream_interrupted\"} 1\n"
+        ));
+        assert!(text.contains("mchub_player_errors_total{stage=\"other\",reason=\"other\"} 1\n"));
+        assert!(text.contains("mchub_backup_s3_uploads_total{outcome=\"uploaded\"} 2\n"));
+        assert!(text.contains("mchub_backup_s3_uploads_total{outcome=\"failed\"} 2\n"));
+        assert!(text.contains("mchub_webpush_deliveries_total{outcome=\"sent\"} 1\n"));
+        assert!(text.contains("mchub_webpush_deliveries_total{outcome=\"gone\"} 1\n"));
+        assert!(text.contains("mchub_webpush_deliveries_total{outcome=\"failed\"} 2\n"));
+        assert!(text.contains("mchub_webpush_deliveries_total{outcome=\"skipped\"} 1\n"));
+
+        assert!(!text.contains("user-secret-999"));
+        assert!(!text.contains("item-id-deadbeef"));
+        assert!(!text.contains("arbitrary-untrusted-label"));
+        assert!(!text.contains("unexpected-outcome"));
     }
 
     #[test]

@@ -4,7 +4,10 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, SecondsFormat, Utc};
-use mchub_models::{BackupFileInfo, BackupStatusResponse, UserSummary};
+use mchub_models::{
+    AdminAuditEntry, BackupFileInfo, BackupStatusResponse, S3BackupStatus, S3BackupUploadOutcome,
+    UserSummary,
+};
 use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 use url::{Host, Url};
@@ -13,11 +16,13 @@ use zeroize::Zeroizing;
 use crate::{
     config::{Config, S3BackupConfig},
     crypto::hmac_sha256,
+    db::Db,
     error::{ApiError, ApiResult},
-    state::AppState,
+    state::{AppState, S3BackupStatusTracker},
 };
 
 const MAX_S3_BACKUP_UPLOAD_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_S3_ERROR_SUMMARY_CHARS: usize = 240;
 const S3_BACKUP_CONTENT_TYPE: &str = "application/vnd.sqlite3";
 const S3_SIGNED_HEADERS: &str = "content-type;host;x-amz-content-sha256;x-amz-date";
 
@@ -88,6 +93,125 @@ pub fn run_backup(state: &AppState, actor: Option<&UserSummary>) -> ApiResult<Ba
     })
 }
 
+/// Builds a safe, secret-free S3 backup error summary, scrubbing any accidentally echoed
+/// credentials, SigV4 auth headers, presigned query tokens, or control characters.
+pub fn sanitize_s3_error_summary(raw: &str, cfg: &S3BackupConfig) -> String {
+    let mut cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    for secret in [cfg.access_key_id.as_str(), cfg.secret_access_key.as_str()] {
+        if !secret.is_empty() {
+            cleaned = cleaned.replace(secret, "[REDACTED]");
+        }
+    }
+    let lower = cleaned.to_ascii_lowercase();
+    for marker in [
+        "aws4-hmac-sha256",
+        "authorization:",
+        "x-amz-signature=",
+        "x-amz-credential=",
+        "x-amz-security-token=",
+        "credential=",
+        "signature=",
+    ] {
+        if let Some(pos) = lower.find(marker) {
+            cleaned.truncate(pos);
+            cleaned.push_str("[REDACTED]");
+            break;
+        }
+    }
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out: String = collapsed.chars().take(MAX_S3_ERROR_SUMMARY_CHARS).collect();
+    if collapsed.chars().count() > MAX_S3_ERROR_SUMMARY_CHARS {
+        out.push_str("...");
+    }
+    if out.is_empty() {
+        "Off-site S3 upload failed".to_string()
+    } else {
+        out
+    }
+}
+
+/// Returns safe, secret-free S3 backup configuration metadata without querying last upload state.
+pub fn s3_backup_status_from_config(config: &Config) -> S3BackupStatus {
+    match config.backup_s3.as_ref() {
+        Some(cfg) => S3BackupStatus {
+            enabled: true,
+            bucket: Some(cfg.bucket.clone()),
+            prefix: (!cfg.prefix.is_empty()).then(|| cfg.prefix.clone()),
+            last_outcome: None,
+            last_upload_at: None,
+            last_filename: None,
+            last_error: None,
+        },
+        None => S3BackupStatus::default(),
+    }
+}
+
+fn extract_audit_s3_error(entry: &AdminAuditEntry, cfg: &S3BackupConfig) -> String {
+    if let Some(ref raw_meta) = entry.metadata_json {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_meta) {
+            if let Some(err) = val.get("error").and_then(|v| v.as_str()) {
+                return sanitize_s3_error_summary(err, cfg);
+            }
+        }
+    }
+    sanitize_s3_error_summary(&entry.summary, cfg)
+}
+
+/// Returns safe, secret-free S3 backup metadata enriched with the most recent upload outcome
+/// from the in-memory tracker, falling back to the SQLite admin audit log after server restarts.
+/// Must be called from a blocking context when `db` is `Some`.
+pub fn s3_backup_status(
+    config: &Config,
+    tracker: &S3BackupStatusTracker,
+    db: Option<&Db>,
+) -> S3BackupStatus {
+    let Some(cfg) = config.backup_s3.as_ref() else {
+        return S3BackupStatus::default();
+    };
+    let mut status = s3_backup_status_from_config(config);
+    let snap = tracker.snapshot();
+    if snap.outcome.is_some() {
+        status.last_outcome = snap.outcome;
+        status.last_upload_at = snap.uploaded_at;
+        status.last_filename = snap.filename;
+        status.last_error = snap
+            .error
+            .as_deref()
+            .map(|e| sanitize_s3_error_summary(e, cfg));
+        return status;
+    }
+
+    if let Some(db) = db {
+        if let Ok(entries) = db.list_audit_entries(100) {
+            if let Some(entry) = entries
+                .into_iter()
+                .find(|e| e.action == "backup_s3_uploaded" || e.action == "backup_s3_failed")
+            {
+                let error = if entry.action == "backup_s3_failed" {
+                    Some(extract_audit_s3_error(&entry, cfg))
+                } else {
+                    None
+                };
+                let is_uploaded = entry.action == "backup_s3_uploaded";
+                let filename = (!entry.target_id.trim().is_empty()).then_some(entry.target_id);
+                status.last_upload_at = Some(entry.created_at);
+                status.last_filename = filename;
+                if is_uploaded {
+                    status.last_outcome = Some(S3BackupUploadOutcome::Uploaded);
+                    status.last_error = None;
+                } else {
+                    status.last_outcome = Some(S3BackupUploadOutcome::Failed);
+                    status.last_error = error;
+                }
+            }
+        }
+    }
+    status
+}
+
 pub fn list_backups(config: &Config) -> ApiResult<BackupStatusResponse> {
     let dir = config.backup_dir();
     let backups = scan_backup_files(&dir, "mchub-backup-");
@@ -100,7 +224,18 @@ pub fn list_backups(config: &Config) -> ApiResult<BackupStatusResponse> {
         backups,
         pre_migration_backups,
         pre_migration_retain_count: crate::db::PRE_MIGRATION_RETAIN_COUNT,
+        s3: s3_backup_status_from_config(config),
     })
+}
+
+pub fn list_backups_with_status(
+    config: &Config,
+    tracker: &S3BackupStatusTracker,
+    db: &Db,
+) -> ApiResult<BackupStatusResponse> {
+    let mut resp = list_backups(config)?;
+    resp.s3 = s3_backup_status(config, tracker, Some(db));
+    Ok(resp)
 }
 
 /// Strictly resolves a backup filename against `list_backups` (scheduled/manual backups and
@@ -515,6 +650,13 @@ pub async fn upload_backup_to_s3_if_configured(state: &AppState, filename: &str)
     };
     match upload_backup_to_s3(state, &cfg, filename).await {
         Ok(object_key) => {
+            let uploaded_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+            state
+                .metrics
+                .record_s3_backup_outcome(crate::metrics::S3_BACKUP_OUTCOME_UPLOADED);
+            state
+                .s3_backup_status
+                .record_uploaded(filename.to_string(), uploaded_at);
             info!(
                 bucket = %cfg.bucket,
                 key = %object_key,
@@ -538,19 +680,27 @@ pub async fn upload_backup_to_s3_if_configured(state: &AppState, filename: &str)
             .await;
         }
         Err(err) => {
+            let safe_err = sanitize_s3_error_summary(&err, &cfg);
+            let failed_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+            state
+                .metrics
+                .record_s3_backup_outcome(crate::metrics::S3_BACKUP_OUTCOME_FAILED);
+            state
+                .s3_backup_status
+                .record_failed(filename.to_string(), failed_at, safe_err.clone());
             warn!(
                 bucket = %cfg.bucket,
                 filename = %filename,
-                error = %err,
+                error = %safe_err,
                 "Off-site S3 SQLite backup upload failed; local snapshot preserved"
             );
             let summary = format!(
-                "Off-site S3 upload failed for SQLite backup {filename} (bucket {}): {err}",
+                "Off-site S3 upload failed for SQLite backup {filename} (bucket {}): {safe_err}",
                 cfg.bucket
             );
             let metadata = serde_json::json!({
                 "bucket": cfg.bucket,
-                "error": err,
+                "error": safe_err,
             });
             record_backup_s3_audit(
                 state.db.clone(),
@@ -946,6 +1096,115 @@ mod tests {
         assert_eq!(
             fs::read(&backup_path).expect("re-read preserved backup"),
             expected_bytes
+        );
+    }
+
+    #[test]
+    fn sanitize_s3_error_summary_redacts_credentials_and_sigv4_headers() {
+        let cfg = sample_s3_config("https://s3.example.com", true);
+        let raw = format!(
+            "Failed with key {} and secret {}\nAuthorization: AWS4-HMAC-SHA256 Credential=AKIA/sig",
+            cfg.access_key_id, cfg.secret_access_key
+        );
+        let safe = sanitize_s3_error_summary(&raw, &cfg);
+        assert!(!safe.contains(&cfg.access_key_id));
+        assert!(!safe.contains(&cfg.secret_access_key));
+        assert!(!safe.contains("AWS4-HMAC-SHA256"));
+        assert!(!safe.contains('\n'));
+        assert!(safe.contains("[REDACTED]"));
+
+        let presigned =
+            "Upload failed for https://s3.example.com/b/k?X-Amz-Signature=deadbeef&X-Amz-Credential=abc";
+        let safe_presigned = sanitize_s3_error_summary(presigned, &cfg);
+        assert!(!safe_presigned.contains("deadbeef"));
+        assert!(!safe_presigned.contains("X-Amz-Signature"));
+    }
+
+    #[tokio::test]
+    async fn upload_backup_to_s3_if_configured_updates_metrics_status_and_audit_hydration() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (ok_addr, ok_server) = spawn_mock_s3_server("200 OK", b"").await;
+        let mut cfg = Config::default_for_tests(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            temp.path().to_path_buf(),
+            temp.path().join("dist"),
+        );
+        cfg.backup_s3 = Some(sample_s3_config(&format!("http://{ok_addr}"), true));
+        let state = AppState::new(cfg).expect("app state");
+
+        let info = run_backup(&state, None).expect("create sqlite backup");
+        upload_backup_to_s3_if_configured(&state, &info.filename).await;
+        let _ = ok_server.await.expect("ok mock server");
+
+        let prom = state.metrics.render_prometheus(0, None, None);
+        assert!(prom.contains("mchub_backup_s3_uploads_total{outcome=\"uploaded\"} 1\n"));
+        assert!(prom.contains("mchub_backup_s3_uploads_total{outcome=\"failed\"} 0\n"));
+
+        let status = s3_backup_status(&state.config, &state.s3_backup_status, Some(&state.db));
+        assert!(status.enabled);
+        assert_eq!(status.bucket.as_deref(), Some("mchub-backups"));
+        assert_eq!(status.prefix.as_deref(), Some("mchub-backups/"));
+        assert_eq!(status.last_outcome, Some(S3BackupUploadOutcome::Uploaded));
+        assert_eq!(
+            status.last_filename.as_deref(),
+            Some(info.filename.as_str())
+        );
+        assert!(status.last_upload_at.is_some());
+        assert!(status.last_error.is_none());
+
+        // Fresh empty tracker hydrates last outcome cleanly from SQLite audit log (restart simulation).
+        let fresh_tracker = S3BackupStatusTracker::new();
+        let hydrated = s3_backup_status(&state.config, &fresh_tracker, Some(&state.db));
+        assert_eq!(hydrated.last_outcome, Some(S3BackupUploadOutcome::Uploaded));
+        assert_eq!(
+            hydrated.last_filename.as_deref(),
+            Some(info.filename.as_str())
+        );
+        let serialized = serde_json::to_string(&hydrated).expect("serialize s3 status");
+        assert!(!serialized.contains("AKIAIOSFODNN7EXAMPLE"));
+        assert!(!serialized.contains("wJalrXUtnFEMI"));
+        assert!(!serialized.contains("Authorization"));
+
+        // Failure case: point at a mock 503 server, verify failed counter, status, and audit hydration.
+        let (fail_addr, fail_server) =
+            spawn_mock_s3_server("503 Service Unavailable", b"secret-internal-msg").await;
+        let mut fail_cfg = state.config.clone();
+        fail_cfg.backup_s3.as_mut().unwrap().endpoint = format!("http://{fail_addr}");
+        let fail_state = AppState::new(fail_cfg).expect("fail app state");
+        let fail_info = run_backup(&fail_state, None).expect("create backup for failure");
+        upload_backup_to_s3_if_configured(&fail_state, &fail_info.filename).await;
+        let _ = fail_server.await.expect("fail mock server");
+
+        let fail_prom = fail_state.metrics.render_prometheus(0, None, None);
+        assert!(fail_prom.contains("mchub_backup_s3_uploads_total{outcome=\"uploaded\"} 0\n"));
+        assert!(fail_prom.contains("mchub_backup_s3_uploads_total{outcome=\"failed\"} 1\n"));
+
+        let fail_status = s3_backup_status(
+            &fail_state.config,
+            &fail_state.s3_backup_status,
+            Some(&fail_state.db),
+        );
+        assert_eq!(
+            fail_status.last_outcome,
+            Some(S3BackupUploadOutcome::Failed)
+        );
+        assert_eq!(
+            fail_status.last_error.as_deref(),
+            Some("S3 backup upload returned HTTP 503")
+        );
+
+        let hydrated_fail = s3_backup_status(
+            &fail_state.config,
+            &S3BackupStatusTracker::new(),
+            Some(&fail_state.db),
+        );
+        assert_eq!(
+            hydrated_fail.last_outcome,
+            Some(S3BackupUploadOutcome::Failed)
+        );
+        assert_eq!(
+            hydrated_fail.last_error.as_deref(),
+            Some("S3 backup upload returned HTTP 503")
         );
     }
 }

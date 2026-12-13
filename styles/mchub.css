@@ -15132,3 +15132,47 @@ html[data-theme="light"] .mh-player {
 }
 
 /* === /v0.1.8 Global Chat Search === */
+
+/* === v0.1.8 Ops & Live Pulse === */
+.mh-pulse-native-head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.mh-pulse-native-row {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--af-radius-sm);
+  background: var(--af-v2-surface-1);
+  border: 1px solid var(--af-v2-border-subtle);
+}
+
+.mh-pulse-native-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+}
+
+.mh-pulse-stop-btn {
+  flex-shrink: 0;
+  margin-left: auto;
+}
+
+@media (forced-colors: active) {
+  .mh-pulse-native-row {
+    border: 1px solid CanvasText;
+  }
+}
+
+@media (pointer: coarse), (max-width: 1023px) and (any-pointer: coarse) {
+  .mh-pulse-stop-btn {
+    min-height: 48px;
+  }
+}
+/* === /v0.1.8 Ops & Live Pulse === */

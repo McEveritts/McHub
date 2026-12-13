@@ -1881,6 +1881,61 @@ pub struct ActiveStreamSummary {
     pub is_live: bool,
 }
 
+/// Safe, secret-free metadata for an active McHub native-player stream handle surfaced
+/// in Admin Live Pulse. Never contains Jellyfin access tokens, session hashes, upstream
+/// URLs, or raw stream capability handles.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AdminNativePlayerHandle {
+    /// Opaque admin-scoped identifier used only for admin inspection and stop-handle actions.
+    pub handle_id: String,
+    pub user_id: String,
+    pub username: String,
+    pub browser: String,
+    pub media_title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_detail: Option<String>,
+    pub media_kind: MediaKind,
+    pub play_method: PlayMethodKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_codec: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_codec: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bitrate_kbps: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_label: Option<String>,
+    #[serde(default)]
+    pub subtitle_burn_in: bool,
+    pub is_paused: bool,
+    pub is_live: bool,
+    #[serde(default)]
+    pub is_demo: bool,
+    /// Seconds since this handle was negotiated.
+    pub age_secs: u64,
+    /// Seconds since the most recent playback event or stream/segment request on this handle.
+    pub idle_secs: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct NativePlayerPulseSummary {
+    pub active_handles: usize,
+    pub direct_play_count: usize,
+    pub direct_stream_count: usize,
+    pub transcode_count: usize,
+    pub live_count: usize,
+    pub paused_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handles: Vec<AdminNativePlayerHandle>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StopNativePlayerHandleResponse {
+    pub stopped: bool,
+    pub handle_id: String,
+    pub media_title: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AdminLivePulseResponse {
     pub active_streams: usize,
@@ -1897,6 +1952,8 @@ pub struct AdminLivePulseResponse {
     pub demo_mode: bool,
     #[serde(default)]
     pub jellyfin_reachable: bool,
+    #[serde(default)]
+    pub native_player: NativePlayerPulseSummary,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -2164,6 +2221,49 @@ pub struct BackupFileInfo {
     pub created_at: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum S3BackupUploadOutcome {
+    Uploaded,
+    Failed,
+}
+
+impl S3BackupUploadOutcome {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Uploaded => "uploaded",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Uploaded => "Uploaded",
+            Self::Failed => "Failed",
+        }
+    }
+}
+
+/// Safe, secret-free off-site S3 backup metadata and last upload outcome.
+/// Never includes access keys, secret keys, Authorization headers, credentials, or presigned URLs.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct S3BackupStatus {
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bucket: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_outcome: Option<S3BackupUploadOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_upload_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_filename: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BackupStatusResponse {
     pub enabled: bool,
@@ -2175,6 +2275,8 @@ pub struct BackupStatusResponse {
     pub pre_migration_backups: Vec<BackupFileInfo>,
     #[serde(default)]
     pub pre_migration_retain_count: usize,
+    #[serde(default)]
+    pub s3: S3BackupStatus,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -2700,6 +2802,8 @@ pub struct OpsStatusResponse {
     pub last_backup_at: Option<String>,
     #[serde(default)]
     pub alert_outbox: AlertOutboxHealth,
+    #[serde(default)]
+    pub backup_s3: S3BackupStatus,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

@@ -2885,6 +2885,7 @@ pub async fn fetch_admin_pulse(
             fetched_at: now,
             demo_mode: true,
             jellyfin_reachable: true,
+            native_player: Default::default(),
         });
     }
 
@@ -2901,6 +2902,7 @@ pub async fn fetch_admin_pulse(
             fetched_at: now,
             demo_mode: false,
             jellyfin_reachable: false,
+            native_player: Default::default(),
         });
     };
 
@@ -2935,6 +2937,7 @@ pub async fn fetch_admin_pulse(
             fetched_at: now,
             demo_mode: false,
             jellyfin_reachable: false,
+            native_player: Default::default(),
         });
     };
 
@@ -3019,6 +3022,7 @@ pub async fn fetch_admin_pulse(
         fetched_at: now,
         demo_mode: false,
         jellyfin_reachable: true,
+        native_player: Default::default(),
     })
 }
 

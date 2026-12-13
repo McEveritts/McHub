@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::{
@@ -12,11 +13,12 @@ use bytes::Bytes;
 use chrono::{Duration, SecondsFormat, Utc};
 use mchub_models::{
     is_valid_channel_icon, is_valid_channel_slug, AdminAuditEntry, AdminChannelsResponse,
-    AdminLivePulseResponse, AlertTestResponse, BackupFileInfo, BackupStatusResponse,
-    ChannelSummary, CreateChannelRequest, CreateMuteRequest, OpsStatusResponse,
-    ReorderChannelsRequest, UpdateChannelRequest, UsageInsightsResponse, UserMute, UserSummary,
-    WsServerEvent, MAX_ACTIVE_CHANNELS, MAX_CHANNEL_DESC_CHARS, MAX_CHANNEL_NAME_CHARS,
-    MAX_MUTE_REASON_CHARS,
+    AdminLivePulseResponse, AdminNativePlayerHandle, AlertTestResponse, BackupFileInfo,
+    BackupStatusResponse, ChannelSummary, ClientBrowserFamily, CreateChannelRequest,
+    CreateMuteRequest, NativePlayerPulseSummary, OpsStatusResponse, PlayMethodKind,
+    ReorderChannelsRequest, StopNativePlayerHandleResponse, UpdateChannelRequest,
+    UsageInsightsResponse, UserMute, UserSummary, WsServerEvent, MAX_ACTIVE_CHANNELS,
+    MAX_CHANNEL_DESC_CHARS, MAX_CHANNEL_NAME_CHARS, MAX_MUTE_REASON_CHARS,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -43,6 +45,10 @@ struct AuditQuery {
 pub fn api_router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/pulse", get(get_live_pulse))
+        .route(
+            "/pulse/handles/{handle_id}/stop",
+            post(stop_native_player_handle),
+        )
         .route("/insights", get(get_usage_insights))
         .route("/audit", get(get_audit_log))
         .route("/users", get(list_admin_users))
@@ -87,13 +93,174 @@ pub(crate) async fn require_admin_revalidated(
     Ok(())
 }
 
+fn browser_label(browser: ClientBrowserFamily) -> &'static str {
+    match browser {
+        ClientBrowserFamily::Chromium => "Chromium",
+        ClientBrowserFamily::Firefox => "Firefox",
+        ClientBrowserFamily::Safari => "Safari",
+        ClientBrowserFamily::Other => "Browser",
+    }
+}
+
+fn build_native_player_pulse_summary(
+    raw_handles: Vec<crate::player::registry::AdminHandleRecord>,
+    user_names: &HashMap<String, String>,
+) -> NativePlayerPulseSummary {
+    let mut direct_play_count = 0usize;
+    let mut direct_stream_count = 0usize;
+    let mut transcode_count = 0usize;
+    let mut live_count = 0usize;
+    let mut paused_count = 0usize;
+
+    let handles: Vec<AdminNativePlayerHandle> = raw_handles
+        .into_iter()
+        .map(|rec| {
+            match rec.play_method {
+                PlayMethodKind::DirectPlay => direct_play_count += 1,
+                PlayMethodKind::DirectStream => direct_stream_count += 1,
+                PlayMethodKind::Transcode => transcode_count += 1,
+                PlayMethodKind::Unknown => {}
+            }
+            if rec.is_live {
+                live_count += 1;
+            }
+            if rec.is_paused {
+                paused_count += 1;
+            }
+            let username = user_names
+                .get(&rec.user_id)
+                .cloned()
+                .unwrap_or_else(|| "Viewer".to_string());
+            AdminNativePlayerHandle {
+                handle_id: rec.admin_id,
+                user_id: rec.user_id,
+                username,
+                browser: browser_label(rec.browser).to_string(),
+                media_title: rec.media_title,
+                media_detail: rec.media_detail,
+                media_kind: rec.media_kind,
+                play_method: rec.play_method,
+                video_codec: rec.video_codec,
+                audio_codec: rec.audio_codec,
+                bitrate_kbps: rec.bitrate_kbps,
+                position_label: rec.position_label,
+                subtitle_burn_in: rec.subtitle_burn_in,
+                is_paused: rec.is_paused,
+                is_live: rec.is_live,
+                is_demo: rec.is_demo,
+                age_secs: rec.age_secs,
+                idle_secs: rec.idle_secs,
+            }
+        })
+        .collect();
+
+    NativePlayerPulseSummary {
+        active_handles: handles.len(),
+        direct_play_count,
+        direct_stream_count,
+        transcode_count,
+        live_count,
+        paused_count,
+        handles,
+    }
+}
+
 async fn get_live_pulse(
     State(state): State<Arc<AppState>>,
     mut auth: AuthUser,
 ) -> ApiResult<Json<AdminLivePulseResponse>> {
     require_admin_revalidated(&state, &mut auth).await?;
-    let pulse = jellyfin::fetch_admin_pulse(&state, &auth).await?;
+    let mut pulse = jellyfin::fetch_admin_pulse(&state, &auth).await?;
+    let raw_handles = state.player.list_admin_handles();
+    let user_names: HashMap<String, String> = if raw_handles.is_empty() {
+        HashMap::new()
+    } else {
+        let db = state.db.clone();
+        tokio::task::spawn_blocking(move || db.list_users())
+            .await
+            .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??
+            .into_iter()
+            .map(|u| {
+                let label = if !u.display_name.trim().is_empty() {
+                    u.display_name
+                } else {
+                    u.username
+                };
+                (u.id, label)
+            })
+            .collect()
+    };
+    pulse.native_player = build_native_player_pulse_summary(raw_handles, &user_names);
     Ok(Json(pulse))
+}
+
+async fn stop_native_player_handle(
+    State(state): State<Arc<AppState>>,
+    mut auth: AuthUser,
+    headers: HeaderMap,
+    remote: auth::OptionalConnectInfo,
+    Path(handle_id): Path<String>,
+) -> ApiResult<Json<StopNativePlayerHandleResponse>> {
+    auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
+    require_admin_revalidated(&state, &mut auth).await?;
+
+    let handle_id = handle_id.trim().to_string();
+    if !crate::player::registry::is_valid_admin_handle_id(&handle_id) {
+        return Err(ApiError::NotFound(
+            "Native player handle not found or already stopped".into(),
+        ));
+    }
+
+    let stopped = crate::player::admin_stop_handle(&state, &handle_id)
+        .await
+        .ok_or_else(|| {
+            ApiError::NotFound("Native player handle not found or already stopped".into())
+        })?;
+
+    let db = state.db.clone();
+    let actor = auth.session.user.clone();
+    let audit_handle_id = handle_id.clone();
+    let audit_title = stopped.media_title.clone();
+    let audit_user_id = stopped.user_id.clone();
+    let audit_item_id = stopped.item_id.clone();
+    let audit_method = crate::player::registry::play_method_metric_label(stopped.play_method);
+    let audit_is_live = stopped.is_live;
+    let _ = tokio::task::spawn_blocking(move || {
+        let target_label = db
+            .get_user(&audit_user_id)
+            .ok()
+            .flatten()
+            .map(|u| {
+                if !u.display_name.trim().is_empty() {
+                    format!("{} (@{})", u.display_name, u.username)
+                } else {
+                    format!("@{}", u.username)
+                }
+            })
+            .unwrap_or_else(|| audit_user_id.clone());
+        let summary = format!("Stopped native player stream for {target_label} ({audit_title})");
+        let _ = db.record_audit(
+            Some(&actor),
+            "player_handle_stopped",
+            "player_handle",
+            &audit_handle_id,
+            &summary,
+            Some(&json!({
+                "user_id": audit_user_id,
+                "item_id": audit_item_id,
+                "media_title": audit_title,
+                "play_method": audit_method,
+                "is_live": audit_is_live,
+            })),
+        );
+    })
+    .await;
+
+    Ok(Json(StopNativePlayerHandleResponse {
+        stopped: true,
+        handle_id,
+        media_title: stopped.media_title,
+    }))
 }
 
 async fn get_usage_insights(
@@ -262,9 +429,13 @@ async fn get_backups(
 ) -> ApiResult<Json<BackupStatusResponse>> {
     require_admin_revalidated(&state, &mut auth).await?;
     let cfg = state.config.clone();
-    let backups = tokio::task::spawn_blocking(move || backup::list_backups(&cfg))
-        .await
-        .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
+    let s3_tracker = state.s3_backup_status.clone();
+    let db = state.db.clone();
+    let backups = tokio::task::spawn_blocking(move || {
+        backup::list_backups_with_status(&cfg, &s3_tracker, &db)
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
     Ok(Json(backups))
 }
 
@@ -367,10 +538,11 @@ async fn get_ops_status(
 ) -> ApiResult<Json<OpsStatusResponse>> {
     require_admin_revalidated(&state, &mut auth).await?;
     let cfg = state.config.clone();
+    let s3_tracker = state.s3_backup_status.clone();
     let db = state.db.clone();
     let (backups, recent_ingest_posts, alert_outbox) =
         tokio::task::spawn_blocking(move || -> ApiResult<_> {
-            let backups = backup::list_backups(&cfg)?;
+            let backups = backup::list_backups_with_status(&cfg, &s3_tracker, &db)?;
             let recent_ingest_posts = db.count_recent_ingest_posts(7).unwrap_or(0);
             let alert_outbox = db.alert_outbox_health()?;
             Ok((backups, recent_ingest_posts, alert_outbox))
@@ -389,6 +561,7 @@ async fn get_ops_status(
         backup_count: backups.backups.len(),
         last_backup_at: backups.backups.first().map(|b| b.created_at.clone()),
         alert_outbox,
+        backup_s3: backups.s3,
     }))
 }
 
