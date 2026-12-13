@@ -515,6 +515,7 @@ async fn account_export_contains_expected_sections_and_no_secrets() {
                 kind: MediaKind::Series,
                 subtitle: None,
                 year: Some(2022),
+                tmdb_id: None,
             }),
         })
         .send()
@@ -902,6 +903,7 @@ async fn account_delete_removes_data_anonymizes_content_closes_sockets_and_allow
                 kind: MediaKind::Series,
                 subtitle: None,
                 year: Some(2022),
+                tmdb_id: None,
             }),
         })
         .send()

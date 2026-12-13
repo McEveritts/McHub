@@ -15,7 +15,7 @@ use mchub_server::seerr::SeerrAuthOutcome;
 use mchub_server::state::AppState;
 use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
@@ -367,9 +367,13 @@ async fn s04_legacy_sha256_session_decrypts_and_reencrypts_with_hkdf() {
 }
 
 #[tokio::test]
-async fn s02_s05_s18_s21_seerr_proxy_canonicalization_redirects_cache_and_errors() {
-    // Mock Jellyseerr returning active HTML on imageproxy, a traversal redirect,
-    // an API JSON response, and an immutable /_next/static asset.
+async fn s02_s05_s18_s21_seerr_proxy_removed_strict_csp_and_no_url_leak() {
+    let proxy_hits = Arc::new(AtomicUsize::new(0));
+    let hits_root = Arc::clone(&proxy_hits);
+    let hits_any = Arc::clone(&proxy_hits);
+
+    // Mock Seerr only expects /api/v1/auth/jellyfin during SSO; any hit to other routes
+    // means a legacy proxy route accidentally forwarded upstream.
     let mock_seerr = Router::new()
         .route(
             "/api/v1/auth/jellyfin",
@@ -377,6 +381,7 @@ async fn s02_s05_s18_s21_seerr_proxy_canonicalization_redirects_cache_and_errors
                 let mut resp = (
                     StatusCode::OK,
                     Json(serde_json::json!({
+                        "id": 1,
                         "username": "alex",
                         "email": "alex@example.com"
                     })),
@@ -390,45 +395,36 @@ async fn s02_s05_s18_s21_seerr_proxy_canonicalization_redirects_cache_and_errors
             }),
         )
         .route(
-            "/{*path}",
-            get(|req: axum::extract::Request| async move {
-                let path = req.uri().path().to_string();
-                if path.to_ascii_lowercase().starts_with("/imageproxy/") {
-                    return (
-                        StatusCode::OK,
-                        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-                        "<html><head></head><body><script>alert(1)</script></body></html>",
-                    )
-                        .into_response();
-                }
-                if path == "/redirect-escape" {
-                    return (
-                        StatusCode::FOUND,
-                        [(header::LOCATION, "/../api/hub/auth/logout")],
-                        "",
-                    )
-                        .into_response();
-                }
-                if path.starts_with("/_next/static/") {
-                    return (
-                        StatusCode::OK,
-                        [
-                            (header::CONTENT_TYPE, "application/javascript"),
-                            (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
-                        ],
-                        "console.log('ok');",
-                    )
-                        .into_response();
-                }
+            "/api/v1/auth/me",
+            get(|| async {
                 (
                     StatusCode::OK,
-                    [
-                        (header::CONTENT_TYPE, "application/json"),
-                        (header::CACHE_CONTROL, "public, max-age=60"),
-                    ],
-                    r#"{"user":"alex"}"#,
+                    Json(serde_json::json!({
+                        "id": 1,
+                        "username": "alex",
+                        "email": "alex@example.com"
+                    })),
                 )
-                    .into_response()
+            }),
+        )
+        .route(
+            "/",
+            get(move || {
+                let hits = Arc::clone(&hits_root);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    (StatusCode::OK, "unexpected proxy root hit")
+                }
+            }),
+        )
+        .route(
+            "/{*path}",
+            get(move || {
+                let hits = Arc::clone(&hits_any);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    (StatusCode::OK, "unexpected proxy subpath hit")
+                }
             }),
         );
 
@@ -445,8 +441,8 @@ async fn s02_s05_s18_s21_seerr_proxy_canonicalization_redirects_cache_and_errors
     let client = http_client();
     let (cookie, _) = login_cookie(&client, &srv, "alex", "demo").await;
 
-    // 1. Single-dot segment bypass attempts (raw TCP `/./` and `/%2e/`, plus double-encoded `/%252e/`)
-    //    must be rejected with 400 Bad Request.
+    // 1. Raw TCP dot-segment traversal paths are rejected cleanly by McHub's SPA path sanitizer
+    //    and never forwarded to Seerr.
     for raw_path in [
         "/seerr-proxy/./imageproxy/test",
         "/seerr-proxy/%2e/imageproxy/test",
@@ -471,19 +467,16 @@ async fn s02_s05_s18_s21_seerr_proxy_canonicalization_redirects_cache_and_errors
         );
     }
 
-    let dot_double_encoded_resp = client
-        .get(srv.url("/seerr-proxy/%252e/imageproxy/test"))
-        .header(header::COOKIE, &cookie)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(dot_double_encoded_resp.status(), StatusCode::BAD_REQUEST);
-
-    // 2. Mixed-case ImageProxy and percent-encoded %69mageproxy must keep sandbox CSP
-    //    and MUST NOT inject /seerr-bridge.js.
+    // 2. Legacy /seerr-proxy/* paths and /seerr-bridge.js are gone: zero upstream Seerr hits,
+    //    uniform X-Frame-Options: DENY, and strict CSP with frame-src 'none' (no 'unsafe-inline').
     for path in [
+        "/seerr-proxy/",
+        "/seerr-proxy/discover",
         "/seerr-proxy/ImageProxy/test",
         "/seerr-proxy/%69mageproxy/test",
+        "/seerr-proxy/redirect-escape",
+        "/seerr-proxy/api/v1/user",
+        "/seerr-bridge.js",
     ] {
         let resp = client
             .get(srv.url(path))
@@ -491,83 +484,46 @@ async fn s02_s05_s18_s21_seerr_proxy_canonicalization_redirects_cache_and_errors
             .send()
             .await
             .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK, "path {path}");
+        if path == "/seerr-bridge.js" {
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "path {path}");
+        }
+        assert_eq!(
+            resp.headers()
+                .get(header::X_FRAME_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("DENY"),
+            "path {path} must emit X-Frame-Options: DENY"
+        );
         let csp = resp
             .headers()
             .get(header::CONTENT_SECURITY_POLICY)
-            .unwrap()
-            .to_str()
-            .unwrap();
-        assert_eq!(
-            csp, "default-src 'none'; sandbox; frame-ancestors 'self'",
-            "path {path} must keep sandbox CSP"
+            .and_then(|v| v.to_str().ok())
+            .expect("CSP header present");
+        assert!(
+            csp.contains("frame-src 'none'"),
+            "path {path} must enforce frame-src 'none', got: {csp}"
         );
-        assert_eq!(
-            resp.headers()
-                .get(header::CACHE_CONTROL)
-                .unwrap()
-                .to_str()
-                .unwrap(),
-            "private, no-store"
+        assert!(
+            csp.contains("frame-ancestors 'none'"),
+            "path {path} must enforce frame-ancestors 'none', got: {csp}"
+        );
+        assert!(
+            !csp.contains("'unsafe-inline'"),
+            "path {path} must not allow 'unsafe-inline', got: {csp}"
         );
         let body = resp.text().await.unwrap();
         assert!(
-            !body.contains("/seerr-bridge.js"),
-            "media proxy path {path} must not inject seerr-bridge.js"
+            !body.contains("unexpected proxy") && !body.contains("/seerr-bridge.js"),
+            "path {path} must never serve proxied Seerr content"
         );
     }
-
-    // 3. Upstream redirect escaping /seerr-proxy/ onto /api/hub/* must be blocked (502).
-    let redir = client
-        .get(srv.url("/seerr-proxy/redirect-escape"))
-        .header(header::COOKIE, &cookie)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(redir.status(), StatusCode::BAD_GATEWAY);
-
-    // 4. Authenticated /api/v1/* gets private, no-store and tightened CSP.
-    let api_resp = client
-        .get(srv.url("/seerr-proxy/api/v1/user"))
-        .header(header::COOKIE, &cookie)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(api_resp.status(), StatusCode::OK);
     assert_eq!(
-        api_resp
-            .headers()
-            .get(header::CACHE_CONTROL)
-            .unwrap()
-            .to_str()
-            .unwrap(),
-        "private, no-store"
+        proxy_hits.load(Ordering::SeqCst),
+        0,
+        "mock Seerr must receive zero reverse-proxy hits"
     );
-    let api_csp = api_resp
-        .headers()
-        .get(header::CONTENT_SECURITY_POLICY)
-        .unwrap()
-        .to_str()
-        .unwrap();
-    assert!(api_csp.contains("connect-src 'self'"));
 
-    // 5. Immutable /_next/static/* preserves upstream immutable cache header.
-    let static_resp = client
-        .get(srv.url("/_next/static/app.js"))
-        .header(header::COOKIE, &cookie)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(static_resp.status(), StatusCode::OK);
-    assert!(static_resp
-        .headers()
-        .get(header::CACHE_CONTROL)
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .contains("immutable"));
-
-    // 6. S-18: Internal Jellyseerr URL is not leaked in connect error responses.
+    // 3. S-18: Internal Jellyseerr URL is not leaked in connect error responses.
     let srv_down = spawn_server(true, |c| {
         c.jellyseerr_url = Some("http://127.0.0.1:1/internal-seerr-path".to_string());
     })
@@ -593,9 +549,9 @@ async fn s02_s05_s18_s21_seerr_proxy_canonicalization_redirects_cache_and_errors
 }
 
 #[tokio::test]
-async fn seerr_proxy_keeps_turbopack_next_chunks_unprefixed_and_serves_root_passthrough() {
-    let chunk_path = "/_next/static/chunks/turbopack-2c3mg3r-05n1w.js";
-    let chunk_body = "globalThis.TURBOPACK = globalThis.TURBOPACK || [];";
+async fn seerr_root_passthrough_routes_are_removed_and_emit_strict_csp() {
+    let passthrough_hits = Arc::new(AtomicUsize::new(0));
+    let hits_any = Arc::clone(&passthrough_hits);
 
     let mock_seerr = Router::new()
         .route(
@@ -604,6 +560,7 @@ async fn seerr_proxy_keeps_turbopack_next_chunks_unprefixed_and_serves_root_pass
                 let mut resp = (
                     StatusCode::OK,
                     Json(serde_json::json!({
+                        "id": 1,
                         "username": "alex",
                         "email": "alex@example.com"
                     })),
@@ -617,44 +574,26 @@ async fn seerr_proxy_keeps_turbopack_next_chunks_unprefixed_and_serves_root_pass
             }),
         )
         .route(
-            "/",
-            get(move || async move {
-                let html = format!(
-                    concat!(
-                        r#"<!doctype html><html><head>"#,
-                        r#"<link rel="preload" href="/_next/static/chunks/app.css" as="style"/>"#,
-                        r#"<link rel="stylesheet" href="/_next/static/chunks/app.css" data-n-g=""/>"#,
-                        r#"<script src="{chunk_path}" defer=""></script>"#,
-                        r#"</head><body><a href="/discover">Discover</a></body></html>"#
-                    ),
-                    chunk_path = chunk_path,
-                );
+            "/api/v1/auth/me",
+            get(|| async {
                 (
                     StatusCode::OK,
-                    [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-                    html,
+                    Json(serde_json::json!({
+                        "id": 1,
+                        "username": "alex",
+                        "email": "alex@example.com"
+                    })),
                 )
-                    .into_response()
             }),
         )
         .route(
-            "/_next/static/chunks/{*rest}",
-            get(move |req: axum::extract::Request| async move {
-                if req.uri().path() != chunk_path {
-                    return StatusCode::NOT_FOUND.into_response();
+            "/{*path}",
+            get(move || {
+                let hits = Arc::clone(&hits_any);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    (StatusCode::OK, "unexpected root passthrough hit")
                 }
-                (
-                    StatusCode::OK,
-                    [
-                        (
-                            header::CONTENT_TYPE,
-                            "application/javascript; charset=utf-8",
-                        ),
-                        (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
-                    ],
-                    chunk_body,
-                )
-                    .into_response()
             }),
         );
 
@@ -671,43 +610,58 @@ async fn seerr_proxy_keeps_turbopack_next_chunks_unprefixed_and_serves_root_pass
     let client = http_client();
     let (cookie, _) = login_cookie(&client, &srv, "alex", "demo").await;
 
-    let html_resp = client
-        .get(srv.url("/seerr-proxy/"))
-        .header(header::COOKIE, &cookie)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(html_resp.status(), StatusCode::OK);
-    let html = html_resp.text().await.unwrap();
-    assert!(
-        html.contains(&format!(r#"<script src="{chunk_path}" defer=""></script>"#)),
-        "expected unprefixed Turbopack chunk script tag in proxied HTML, got: {html}"
-    );
-    assert!(
-        html.contains(r#"<link rel="preload" href="/_next/static/chunks/app.css" as="style"/>"#),
-        "expected unprefixed /_next/ preload link in proxied HTML, got: {html}"
-    );
-    assert!(
-        !html.contains("/seerr-proxy/_next/"),
-        "proxied HTML must not prefix /_next/ asset URLs: {html}"
-    );
-    assert!(
-        html.contains(r#"href="/seerr-proxy/discover""#),
-        "non-/_next/ links must still be prefixed: {html}"
-    );
-    assert!(
-        html.contains(r#"<script src="/seerr-bridge.js"></script>"#),
-        "seerr-bridge.js must still be injected: {html}"
-    );
+    for (path, expect_404) in [
+        ("/_next/static/chunks/turbopack-2c3mg3r-05n1w.js", true),
+        ("/api/v1/settings/main", true),
+        ("/imageproxy/foo", false),
+        ("/avatarproxy/bar", false),
+        ("/images/x.png", true),
+    ] {
+        let resp = client
+            .get(srv.url(path))
+            .header(header::COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap();
+        if expect_404 {
+            assert_eq!(
+                resp.status(),
+                StatusCode::NOT_FOUND,
+                "removed passthrough {path} must return 404"
+            );
+        }
+        assert_eq!(
+            resp.headers()
+                .get(header::X_FRAME_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("DENY"),
+            "path {path} must emit X-Frame-Options: DENY"
+        );
+        let csp = resp
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .and_then(|v| v.to_str().ok())
+            .expect("CSP header present");
+        assert!(
+            csp.contains("frame-src 'none'"),
+            "path {path} must enforce frame-src 'none', got: {csp}"
+        );
+        assert!(
+            !csp.contains("'unsafe-inline'"),
+            "path {path} must not allow 'unsafe-inline', got: {csp}"
+        );
+        let body = resp.text().await.unwrap();
+        assert!(
+            !body.contains("unexpected root passthrough hit"),
+            "path {path} must never be proxied upstream"
+        );
+    }
 
-    let chunk_resp = client
-        .get(srv.url(chunk_path))
-        .header(header::COOKIE, &cookie)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(chunk_resp.status(), StatusCode::OK);
-    assert_eq!(chunk_resp.text().await.unwrap(), chunk_body);
+    assert_eq!(
+        passthrough_hits.load(Ordering::SeqCst),
+        0,
+        "mock Seerr must receive zero hits on removed root passthrough routes"
+    );
 }
 
 #[tokio::test]
@@ -1119,6 +1073,18 @@ async fn s17_csp_removes_bare_ws_and_wss_wildcards() {
     assert!(
         csp.contains("connect-src 'self' wss://hub.example.com"),
         "expected scoped wss origin in CSP, got: {csp}"
+    );
+    assert!(
+        csp.contains("frame-src 'none'"),
+        "strict CSP must forbid frames via frame-src 'none', got: {csp}"
+    );
+    assert!(
+        csp.contains("frame-ancestors 'none'"),
+        "strict CSP must enforce frame-ancestors 'none', got: {csp}"
+    );
+    assert!(
+        !csp.contains("frame-src 'self'"),
+        "strict CSP must no longer allow frame-src 'self', got: {csp}"
     );
     let connect_src = csp
         .split(';')

@@ -17,6 +17,7 @@ pub mod metrics;
 pub mod moderation;
 pub mod notifications;
 pub mod player;
+pub mod requests;
 pub mod seerr;
 pub mod state;
 pub mod sync;
@@ -32,7 +33,7 @@ use axum::extract::{ConnectInfo, DefaultBodyLimit, Request, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, get, post};
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use bytes::{Bytes, BytesMut};
 use mchub_models::PublicConfig;
@@ -46,7 +47,6 @@ use tokio::io::AsyncReadExt;
 use tower_http::compression::CompressionLayer;
 
 const HUB_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
-const SEERR_PROXY_MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 const STATIC_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
 pub fn build_strict_csp(public_origin: Option<&str>) -> String {
@@ -64,7 +64,7 @@ pub fn build_strict_csp(public_origin: Option<&str>) -> String {
         None => "'self'".to_string(),
     };
     format!(
-        "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; connect-src {connect_src}; frame-src 'self'; frame-ancestors 'none'; manifest-src 'self'; worker-src 'self'; base-uri 'self'; object-src 'none'; form-action 'self'"
+        "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; connect-src {connect_src}; frame-src 'none'; frame-ancestors 'none'; manifest-src 'self'; worker-src 'self'; base-uri 'self'; object-src 'none'; form-action 'self'"
     )
 }
 
@@ -76,6 +76,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .merge(auth::router())
         .merge(media::router())
         .nest("/seerr", seerr::api_router())
+        .nest("/requests", requests::api_router())
         .nest("/chat", chat::api_router())
         .route("/ws", get(chat::ws_handler))
         .nest("/sync", sync::api_router())
@@ -117,21 +118,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             mchub_models::MAX_SCREENSHOT_BYTES + 4096,
         ));
 
-    let seerr_proxy = Router::new()
-        .route("/seerr-proxy", any(seerr::proxy_root))
-        .route("/seerr-proxy/", any(seerr::proxy_root))
-        .route("/seerr-proxy/{*path}", any(seerr::proxy_subpath))
-        .route("/_next/{*path}", any(seerr::root_passthrough))
-        .route("/api/v1/{*path}", any(seerr::root_passthrough))
-        .route("/imageproxy/{*path}", any(seerr::root_passthrough))
-        .route("/avatarproxy/{*path}", any(seerr::root_passthrough))
-        .route("/images/{*path}", any(seerr::root_passthrough))
-        .layer(DefaultBodyLimit::max(SEERR_PROXY_MAX_BODY_BYTES));
-
     let strict_csp = HeaderValue::from_str(&build_strict_csp(state.config.public_origin.as_deref()))
         .unwrap_or_else(|_| {
             HeaderValue::from_static(
-                "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; connect-src 'self'; frame-src 'self'; frame-ancestors 'none'; manifest-src 'self'; worker-src 'self'; base-uri 'self'; object-src 'none'; form-action 'self'",
+                "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; connect-src 'self'; frame-src 'none'; frame-ancestors 'none'; manifest-src 'self'; worker-src 'self'; base-uri 'self'; object-src 'none'; form-action 'self'",
             )
         });
 
@@ -144,7 +134,6 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/metrics", get(metrics::metrics_handler))
         .nest("/api/hub", hub_api)
         .merge(screenshot_routes)
-        .merge(seerr_proxy)
         .fallback_service(static_fallback)
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
@@ -227,16 +216,6 @@ async fn config_handler(State(state): State<Arc<AppState>>) -> Json<PublicConfig
     Json(state.config.public_config())
 }
 
-fn is_seerr_route(path: &str) -> bool {
-    path == "/seerr-proxy"
-        || path.starts_with("/seerr-proxy/")
-        || path.starts_with("/_next/")
-        || path.starts_with("/api/v1/")
-        || path.starts_with("/imageproxy/")
-        || path.starts_with("/avatarproxy/")
-        || path.starts_with("/images/")
-}
-
 async fn strip_untrusted_proxy_headers_middleware(
     State(state): State<Arc<AppState>>,
     mut req: Request,
@@ -262,7 +241,6 @@ async fn security_headers_middleware(
     req: Request,
     next: Next,
 ) -> Response {
-    let seerr_route = is_seerr_route(req.uri().path());
     let mut resp = next.run(req).await;
     let headers = resp.headers_mut();
 
@@ -278,12 +256,9 @@ async fn security_headers_middleware(
         HeaderName::from_static("permissions-policy"),
         HeaderValue::from_static("camera=(), microphone=(), geolocation=()"),
     );
-
-    if !seerr_route {
-        headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
-        if !headers.contains_key(header::CONTENT_SECURITY_POLICY) {
-            headers.insert(header::CONTENT_SECURITY_POLICY, strict_csp);
-        }
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    if !headers.contains_key(header::CONTENT_SECURITY_POLICY) {
+        headers.insert(header::CONTENT_SECURITY_POLICY, strict_csp);
     }
 
     resp
@@ -606,11 +581,7 @@ async fn try_serve_contained_file(
                 ) if a == "player" && b == "vendor"
             )
         });
-    let is_no_cache_asset = is_html
-        || is_sw
-        || is_manifest
-        || file_name == "pwa-register.js"
-        || file_name == "seerr-bridge.js";
+    let is_no_cache_asset = is_html || is_sw || is_manifest || file_name == "pwa-register.js";
     let is_compressible = is_compressible_extension(ext.as_deref());
 
     let cache_control = if is_no_cache_asset {

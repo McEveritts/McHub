@@ -443,6 +443,58 @@ fn rust_templates_forbid_inline_style_attributes() {
 }
 
 #[test]
+fn rust_templates_forbid_iframes() {
+    let src_dir = web_manifest_dir().join("src");
+    let mut files = Vec::new();
+    collect_rs_files(&src_dir, &mut files);
+    assert!(
+        !files.is_empty(),
+        "expected Rust files under {}",
+        src_dir.display()
+    );
+
+    for file in files {
+        let content = fs::read_to_string(&file)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", file.display()));
+        for (idx, line) in content.lines().enumerate() {
+            let code_part = line.split("//").next().unwrap_or("");
+            assert!(
+                !code_part.to_ascii_lowercase().contains("<iframe"),
+                "forbidden `<iframe>` element in {}:{} (strict CSP enforces `frame-src 'none'`; render native Leptos UI or external links instead)",
+                file.display(),
+                idx + 1
+            );
+        }
+    }
+}
+
+#[test]
+fn rust_templates_forbid_inner_html() {
+    let src_dir = web_manifest_dir().join("src");
+    let mut files = Vec::new();
+    collect_rs_files(&src_dir, &mut files);
+    assert!(
+        !files.is_empty(),
+        "expected Rust files under {}",
+        src_dir.display()
+    );
+
+    for file in files {
+        let content = fs::read_to_string(&file)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", file.display()));
+        for (idx, line) in content.lines().enumerate() {
+            let code_part = line.split("//").next().unwrap_or("");
+            assert!(
+                !code_part.contains("inner_html"),
+                "forbidden `inner_html` in {}:{} (render untrusted text exclusively via Leptos text nodes)",
+                file.display(),
+                idx + 1
+            );
+        }
+    }
+}
+
+#[test]
 fn self_hosted_fonts_and_licenses_exist() {
     let root = repo_root();
     let required = [
@@ -450,7 +502,6 @@ fn self_hosted_fonts_and_licenses_exist() {
         "public/fonts/Inter-latin-ext.woff2",
         "public/fonts/LICENSE-Inter.txt",
         "public/LICENSE-Lucide.txt",
-        "public/seerr-bridge.js",
     ];
     for rel in required {
         let path = root.join(rel);

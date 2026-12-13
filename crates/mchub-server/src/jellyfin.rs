@@ -455,6 +455,16 @@ pub async fn revalidate_session(
         state
             .session_last_seen_throttle
             .invalidate(&auth.session.token_hash);
+        state.requests.invalidate_session(&auth.session.token_hash);
+        if state.config.jellyseerr_url.is_some() {
+            if let Some(cookies) = auth
+                .seerr_cookies
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                crate::requests::client::logout_best_effort(state, cookies).await;
+            }
+        }
         state
             .chat
             .disconnect_session(&auth.session.user.id, &auth.session.token_hash);
@@ -507,15 +517,28 @@ pub async fn revalidate_session(
         let removed_sessions = tokio::task::spawn_blocking(move || {
             let removed = db.delete_all_user_sessions(&user_id);
             let _ = db.delete_all_web_push_subscriptions_for_user(&user_id);
+            let _ = db.delete_seerr_user_link(&user_id);
             removed
         })
         .await
         .ok()
         .and_then(Result::ok)
         .unwrap_or_default();
+        let mut seerr_logouts: Vec<String> = Vec::new();
         for row in &removed_sessions {
             state.session_validation_cache.invalidate(&row.token_hash);
             state.session_last_seen_throttle.invalidate(&row.token_hash);
+            state.requests.invalidate_session(&row.token_hash);
+            if state.config.jellyseerr_url.is_some() {
+                if let Some(cookies) = row
+                    .seerr_cookies_enc
+                    .as_deref()
+                    .and_then(|enc| state.crypto.decrypt_str(enc).ok())
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    seerr_logouts.push(cookies);
+                }
+            }
         }
         state
             .session_validation_cache
@@ -523,6 +546,24 @@ pub async fn revalidate_session(
         state
             .session_last_seen_throttle
             .invalidate(&auth.session.token_hash);
+        state.requests.invalidate_session(&auth.session.token_hash);
+        if state.config.jellyseerr_url.is_some() && seerr_logouts.is_empty() {
+            if let Some(cookies) = auth
+                .seerr_cookies
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                seerr_logouts.push(cookies.to_string());
+            }
+        }
+        if !seerr_logouts.is_empty() {
+            futures::future::join_all(
+                seerr_logouts
+                    .iter()
+                    .map(|c| crate::requests::client::logout_best_effort(state, c)),
+            )
+            .await;
+        }
         state.chat.disconnect_user_sessions(&auth.session.user.id);
         let mut drained = state.player.drain_user(&auth.session.user.id);
         for row in &removed_sessions {
@@ -602,6 +643,49 @@ async fn verify_caller_before_service_key(
         return Err(ApiError::Forbidden("Admin privileges required".into()));
     }
     Ok(())
+}
+
+/// Verifies that the authenticated viewer can access Jellyfin item `item_id`.
+/// Used by Native Requests to confirm `jellyfinMediaId` before surfacing a direct
+/// `/watch/{item_id}` link.
+pub async fn verify_user_can_access_item(state: &AppState, auth: &AuthUser, item_id: &str) -> bool {
+    if !is_safe_media_id(item_id) {
+        return false;
+    }
+    if state.config.demo_mode && state.config.jellyfin_url.is_none() {
+        return demo_catalog(None).find(item_id).is_some();
+    }
+    let Some(base) = state.config.jellyfin_url.as_deref() else {
+        return false;
+    };
+    if auth.jf_access_token.is_empty() {
+        return false;
+    }
+    let auth_header = build_auth_header(&auth.session.jf_device_id, Some(&auth.jf_access_token));
+    let url = format!(
+        "{}/Items/{item_id}?userId={}",
+        base.trim_end_matches('/'),
+        urlencoding::encode(&auth.session.user.id)
+    );
+    match state
+        .http
+        .get(&url)
+        .timeout(Duration::from_secs(3))
+        .header("X-Emby-Authorization", &auth_header)
+        .header("Authorization", &auth_header)
+        .send()
+        .await
+    {
+        Ok(resp) => resp.status().is_success(),
+        Err(err) => {
+            tracing::debug!(
+                error = %err.without_url(),
+                item_id = %item_id,
+                "Jellyfin item access verification failed"
+            );
+            false
+        }
+    }
 }
 
 pub async fn quick_connect_status(state: &AppState) -> ApiResult<QuickConnectStatus> {

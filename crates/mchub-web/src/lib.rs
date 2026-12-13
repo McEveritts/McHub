@@ -47,7 +47,7 @@ const MAX_QUEUED_TOASTS: usize = 5;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Route {
     Home,
-    Seerr,
+    Requests,
     Discuss,
     Issues,
     Guide,
@@ -61,13 +61,13 @@ impl Route {
         let pathname = raw.split('?').next().unwrap_or("/");
         let trimmed = pathname.trim_end_matches('/');
         match trimmed {
-            "/seerr" => Route::Seerr,
+            "/requests" | "/seerr" => Route::Requests,
             "/discuss" => Route::Discuss,
             "/issues" => Route::Issues,
             "/guide" => Route::Guide,
             "/login" => Route::Login,
             "/watch" => Route::Watch,
-            p if p.starts_with("/seerr/") => Route::Seerr,
+            p if p.starts_with("/requests/") || p.starts_with("/seerr/") => Route::Requests,
             p if p.starts_with("/discuss/") => Route::Discuss,
             p if p.starts_with("/issues/") => Route::Issues,
             p if p.starts_with("/guide/") => Route::Guide,
@@ -80,7 +80,7 @@ impl Route {
     pub fn title(self) -> &'static str {
         match self {
             Route::Home => "Home",
-            Route::Seerr => "Requests",
+            Route::Requests => "Requests",
             Route::Discuss => "Chat",
             Route::Issues => "Help & Fixes",
             Route::Guide => "TV & App Setup",
@@ -92,7 +92,7 @@ impl Route {
     pub fn short_title(self) -> &'static str {
         match self {
             Route::Home => "Home",
-            Route::Seerr => "Requests",
+            Route::Requests => "Requests",
             Route::Discuss => "Chat",
             Route::Issues => "Help",
             Route::Guide => "TV Setup",
@@ -104,7 +104,7 @@ impl Route {
     pub fn subtitle(self) -> &'static str {
         match self {
             Route::Home => "Continue watching, library search, and live TV",
-            Route::Seerr => "Ask for movies and TV shows",
+            Route::Requests => "Ask for movies and TV shows",
             Route::Discuss => "Show talk and community channels",
             Route::Issues => "Report playback problems and track fixes",
             Route::Guide => "Connect your TV, phone, or computer",
@@ -114,7 +114,7 @@ impl Route {
     }
 
     pub fn is_full_bleed(self) -> bool {
-        matches!(self, Route::Seerr | Route::Discuss | Route::Watch)
+        matches!(self, Route::Discuss | Route::Watch)
     }
 
     /// Routes that cover the whole viewport (no sidebar, header, or mobile nav).
@@ -135,7 +135,7 @@ pub(crate) fn page_title_for_route_kind(
     }
     match route {
         Route::Home => "Home — McHub",
-        Route::Seerr => "Requests — McHub",
+        Route::Requests => "Requests — McHub",
         Route::Discuss => "Chat — McHub",
         Route::Issues => "Help & Fixes — McHub",
         Route::Guide => "TV & App Setup — McHub",
@@ -1592,7 +1592,6 @@ impl AppContext {
     }
 
     pub fn open_discuss_with_media(&self, item: &MediaItem) {
-        let channel = item.kind.default_channel().to_string();
         let subtitle = item
             .subtitle
             .clone()
@@ -1604,12 +1603,38 @@ impl AppContext {
             kind: item.kind,
             subtitle,
             year: item.year,
+            tmdb_id: None,
         };
+        self.open_discuss_with_media_ref(media_ref);
+    }
+
+    pub fn open_discuss_with_media_ref(&self, media_ref: MediaRef) {
+        let channel = media_ref.kind.default_channel().to_string();
         self.discuss_draft.set(Some(PendingDiscussDraft {
             channel: channel.clone(),
             media_ref,
         }));
         self.navigate(&format!("/discuss?channel={channel}"));
+    }
+
+    pub fn open_issue_for_title(
+        &self,
+        kind: MediaKind,
+        item_id: Option<String>,
+        title: String,
+        detail: Option<String>,
+    ) {
+        self.issue_draft.set(Some(PendingIssueDraft {
+            media_kind: kind,
+            media_item_id: item_id,
+            media_title: title,
+            media_detail: detail,
+            platform: None,
+            from_native_player: false,
+            diagnostics: None,
+            return_position_secs: None,
+        }));
+        self.navigate("/issues?new=1");
     }
 
     pub fn open_issue_with_media(&self, item: &MediaItem) {
@@ -1621,17 +1646,12 @@ impl AppContext {
                 .map(|ch| format!("Channel {ch}"))
                 .or_else(|| item.subtitle.clone()),
         };
-        self.issue_draft.set(Some(PendingIssueDraft {
-            media_kind: item.kind,
-            media_item_id: Some(item.id.clone()),
-            media_title: item.title.clone(),
+        self.open_issue_for_title(
+            item.kind,
+            Some(item.id.clone()),
+            item.title.clone(),
             media_detail,
-            platform: None,
-            from_native_player: false,
-            diagnostics: None,
-            return_position_secs: None,
-        }));
-        self.navigate("/issues?new=1");
+        );
     }
 
     pub fn check_server_build_skew(&self) {
@@ -2309,9 +2329,22 @@ mod tests {
         assert_eq!(page_title_for_route(None, "/login"), "Sign in — McHub");
         assert_eq!(page_title_for_route(Some(true), "/"), "Home — McHub");
         assert_eq!(
+            page_title_for_route(Some(true), "/requests"),
+            "Requests — McHub"
+        );
+        assert_eq!(
+            page_title_for_route(Some(true), "/requests/movie/42"),
+            "Requests — McHub"
+        );
+        assert_eq!(
+            page_title_for_route(Some(true), "/seerr"),
+            "Requests — McHub"
+        );
+        assert_eq!(
             page_title_for_route(Some(true), "/seerr/movie/42"),
             "Requests — McHub"
         );
+        assert!(!Route::Requests.is_full_bleed());
         assert_eq!(
             page_title_for_route(Some(true), "/discuss?channel=tv"),
             "Chat — McHub"

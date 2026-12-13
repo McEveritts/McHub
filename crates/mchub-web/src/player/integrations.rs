@@ -329,6 +329,7 @@ fn media_ref_for_player_item(resp: &PlayerItemResponse) -> MediaRef {
         kind: item.kind,
         subtitle,
         year: item.year,
+        tmdb_id: None,
     }
 }
 
@@ -1952,6 +1953,7 @@ mod tests {
             kind: MediaKind::Episode,
             subtitle: None,
             year: None,
+            tmdb_id: None,
         };
         assert_eq!(
             match_message_title(

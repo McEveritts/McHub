@@ -222,6 +222,7 @@ fn media_item_to_ref(item: &MediaItem) -> MediaRef {
             .clone()
             .or_else(|| item.current_program.clone()),
         year: item.year,
+        tmdb_id: None,
     }
 }
 

@@ -25,8 +25,8 @@ server {
     ssl_certificate     /etc/letsencrypt/live/hub.example.com/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/hub.example.com/privkey.pem;
 
-    # Matches McHub's 16 MiB Seerr proxy limit and 4 MiB screenshot upload limit.
-    client_max_body_size 16m;
+    # Comfortably covers McHub's 4 MiB screenshot upload limit (and 2 MiB JSON API cap).
+    client_max_body_size 8m;
 
     # Security headers (enable HSTS once HTTPS is verified on your domain).
     add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;

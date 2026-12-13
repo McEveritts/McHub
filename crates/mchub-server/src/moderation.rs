@@ -400,9 +400,21 @@ pub async fn create_ban(
 
     let mut handles = state.player.drain_user(&ban.user.id);
     let mut logouts = Vec::new();
+    let mut seerr_logouts = Vec::new();
     for row in removed_sessions {
         state.session_validation_cache.invalidate(&row.token_hash);
         state.session_last_seen_throttle.invalidate(&row.token_hash);
+        state.requests.invalidate_session(&row.token_hash);
+        if state.config.jellyseerr_url.is_some() {
+            if let Some(cookies) = row
+                .seerr_cookies_enc
+                .as_deref()
+                .and_then(|enc| state.crypto.decrypt_str(enc).ok())
+                .filter(|s| !s.trim().is_empty())
+            {
+                seerr_logouts.push(cookies);
+            }
+        }
         handles.extend(state.player.drain_session(&row.token_hash));
         if let Ok(jf_token) = state.crypto.decrypt_str(&row.jf_token_enc) {
             logouts.push(crate::player::DeferredJfLogout {
@@ -410,6 +422,14 @@ pub async fn create_ban(
                 device_id: row.jf_device_id,
             });
         }
+    }
+    if !seerr_logouts.is_empty() {
+        let state_clone = Arc::clone(&state);
+        tokio::spawn(async move {
+            for cookies in seerr_logouts {
+                crate::requests::client::logout_best_effort(&state_clone, &cookies).await;
+            }
+        });
     }
     state.chat.disconnect_user_sessions(&ban.user.id);
     crate::player::spawn_teardown_then_logout(&state, handles, logouts);
