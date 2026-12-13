@@ -413,6 +413,11 @@ pub async fn api_post_empty<T: DeserializeOwned>(path: &str) -> Result<T, ApiErr
     request_json("POST", path, None).await
 }
 
+/// Send a Web Push self-test notification to the signed-in user's registered devices.
+pub async fn send_test_push() -> Result<mchub_models::WebPushTestResponse, ApiErr> {
+    api_post_empty("/api/hub/notifications/push/test").await
+}
+
 pub async fn api_patch<B: Serialize, T: DeserializeOwned>(
     path: &str,
     body: &B,

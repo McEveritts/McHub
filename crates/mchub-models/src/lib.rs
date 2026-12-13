@@ -2864,6 +2864,22 @@ pub struct WebPushStatusResponse {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WebPushTestResponse {
+    pub ok: bool,
+    pub attempted: usize,
+    pub sent: usize,
+    pub failed: usize,
+    #[serde(default)]
+    pub removed_stale: usize,
+    #[serde(default)]
+    pub skipped: usize,
+    #[serde(default)]
+    pub remaining_subscriptions: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AlertTestResponse {
     pub attempted: usize,
     pub succeeded: usize,

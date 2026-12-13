@@ -105,6 +105,15 @@ async fn create_announcement(
         announcement: created.clone(),
     });
 
+    let push = build_announcement_push_content(&created);
+    crate::webpush::dispatch_announcement(
+        &state,
+        &push.title,
+        &push.body,
+        push.link_path,
+        &push.tag,
+    );
+
     Ok((StatusCode::CREATED, Json(created)))
 }
 
@@ -173,10 +182,171 @@ async fn dismiss_announcement(
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
+const MAX_ANNOUNCEMENT_PUSH_TITLE_CHARS: usize = 160;
+const MAX_ANNOUNCEMENT_PUSH_BODY_CHARS: usize = 240;
+const MAX_ANNOUNCEMENT_PUSH_TAG_CHARS: usize = 64;
+const ANNOUNCEMENT_PUSH_PATH: &str = "/";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AnnouncementPushContent {
+    title: String,
+    body: String,
+    link_path: &'static str,
+    tag: String,
+}
+
+fn sanitize_push_text(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn truncate_push_text(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let prefix: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    format!("{}…", prefix.trim_end())
+}
+
+fn build_announcement_push_content(announcement: &Announcement) -> AnnouncementPushContent {
+    let clean_title = sanitize_push_text(&announcement.title);
+    let title = if clean_title.is_empty() {
+        "Household announcement".to_string()
+    } else if clean_title
+        .get(..13)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("announcement:"))
+    {
+        truncate_push_text(&clean_title, MAX_ANNOUNCEMENT_PUSH_TITLE_CHARS)
+    } else {
+        truncate_push_text(
+            &format!("Announcement: {clean_title}"),
+            MAX_ANNOUNCEMENT_PUSH_TITLE_CHARS,
+        )
+    };
+
+    let clean_body = sanitize_push_text(&announcement.body);
+    let body = if clean_body.is_empty() {
+        "New household announcement in McHub.".to_string()
+    } else {
+        truncate_push_text(&clean_body, MAX_ANNOUNCEMENT_PUSH_BODY_CHARS)
+    };
+
+    let safe_id: String = announcement
+        .id
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+        .take(MAX_ANNOUNCEMENT_PUSH_TAG_CHARS.saturating_sub("announcement:".len()))
+        .collect();
+    let tag = if safe_id.is_empty() {
+        "announcement".to_string()
+    } else {
+        format!("announcement:{safe_id}")
+    };
+
+    AnnouncementPushContent {
+        title,
+        body,
+        link_path: ANNOUNCEMENT_PUSH_PATH,
+        tag,
+    }
+}
+
 fn truncate_chars(text: &str, max_chars: usize) -> String {
     if text.chars().count() <= max_chars {
         return text.to_string();
     }
     let prefix: String = text.chars().take(max_chars).collect();
     format!("{prefix}...")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mchub_models::{AnnouncementTone, UserSummary};
+
+    fn sample_announcement(id: &str, title: &str, body: &str) -> Announcement {
+        Announcement {
+            id: id.to_string(),
+            title: title.to_string(),
+            body: body.to_string(),
+            tone: AnnouncementTone::Info,
+            author: UserSummary {
+                id: "secret-admin-id-42".to_string(),
+                username: "admin.private@example.com".to_string(),
+                display_name: "Private Admin Name".to_string(),
+                is_admin: true,
+                has_avatar: false,
+                avatar_url: None,
+            },
+            active: true,
+            expires_at: None,
+            created_at: "2026-12-12T00:00:00Z".to_string(),
+            dismissed: false,
+        }
+    }
+
+    #[test]
+    fn build_announcement_push_content_sanitizes_truncates_and_omits_author_pii() {
+        let long_body = format!("Line 1\r\nLine 2\t{}", "movie night ".repeat(40));
+        let ann = sample_announcement(
+            "ann-1234-abcd",
+            "Scheduled\nMaintenance\tTonight",
+            &long_body,
+        );
+        let push = build_announcement_push_content(&ann);
+
+        assert_eq!(push.title, "Announcement: Scheduled Maintenance Tonight");
+        assert!(push.title.chars().count() <= MAX_ANNOUNCEMENT_PUSH_TITLE_CHARS);
+        assert!(push.body.chars().count() <= MAX_ANNOUNCEMENT_PUSH_BODY_CHARS);
+        assert!(push.body.ends_with('…'));
+        assert!(!push.body.chars().any(char::is_control));
+        assert!(!push.title.chars().any(char::is_control));
+        assert_eq!(push.link_path, "/");
+        assert_eq!(push.tag, "announcement:ann-1234-abcd");
+
+        let combined = format!(
+            "{} {} {} {}",
+            push.title, push.body, push.link_path, push.tag
+        );
+        assert!(!combined.contains("admin.private@example.com"));
+        assert!(!combined.contains("Private Admin Name"));
+        assert!(!combined.contains("secret-admin-id-42"));
+    }
+
+    #[test]
+    fn build_announcement_push_content_handles_empty_body_existing_prefix_and_dirty_tag() {
+        let ann = sample_announcement(
+            "../evil/id?foo=bar&x=12345678901234567890123456789012345678901234567890",
+            "Announcement: Server upgraded",
+            "   \n\t  ",
+        );
+        let push = build_announcement_push_content(&ann);
+
+        assert_eq!(push.title, "Announcement: Server upgraded");
+        assert_eq!(push.body, "New household announcement in McHub.");
+        assert_eq!(push.link_path, "/");
+        assert!(push.tag.starts_with("announcement:"));
+        assert!(push.tag.len() <= MAX_ANNOUNCEMENT_PUSH_TAG_CHARS);
+        assert!(push
+            .tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'-' | b'_')));
+    }
+
+    #[test]
+    fn build_announcement_push_content_handles_unicode_truncation_cleanly() {
+        let title = "🎬".repeat(160);
+        let body = "🍿".repeat(300);
+        let ann = sample_announcement("", &title, &body);
+        let push = build_announcement_push_content(&ann);
+
+        assert!(push.title.chars().count() <= MAX_ANNOUNCEMENT_PUSH_TITLE_CHARS);
+        assert!(push.title.ends_with('…'));
+        assert!(push.body.chars().count() <= MAX_ANNOUNCEMENT_PUSH_BODY_CHARS);
+        assert!(push.body.ends_with('…'));
+        assert_eq!(push.tag, "announcement");
+    }
 }
