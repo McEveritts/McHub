@@ -14777,6 +14777,7 @@ html[data-theme="light"] .mh-player {
 }
 
 .mh-search-scope {
+  flex-wrap: wrap;
   min-width: 0;
   max-width: 100%;
 }
@@ -14963,6 +14964,7 @@ html[data-theme="light"] .mh-player {
 }
 
 .mh-search-hit-topic {
+  display: block;
   font-size: var(--af-ts-sm);
   font-weight: 600;
   color: var(--af-fg-primary);
@@ -14971,6 +14973,7 @@ html[data-theme="light"] .mh-player {
 }
 
 .mh-search-hit-snippet {
+  display: block;
   font-size: var(--af-ts-sm);
   color: var(--af-v2-fg-body);
   line-height: 1.5;
@@ -15109,6 +15112,22 @@ html[data-theme="light"] .mh-player {
   .mh-search-hit-action,
   .mh-search-load-more {
     min-height: 44px;
+  }
+}
+
+@media (vertical-viewport-segments: 2) and (device-posture: folded) {
+  .mh-chat-col {
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+
+  .mh-chat-col:has(.mh-pinned-panel) {
+    grid-template-rows: auto auto minmax(0, 1fr);
+  }
+
+  .mh-chat-live {
+    display: grid;
+    grid-template-rows: minmax(0, calc(var(--mh-fold-top) - var(--mh-header-h) - 56px)) auto auto minmax(0, 1fr);
+    row-gap: 0;
   }
 }
 

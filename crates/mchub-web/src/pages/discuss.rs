@@ -3038,6 +3038,13 @@ pub fn DiscussPage() -> impl IntoView {
     // media picker -> inline edit / delete confirmation -> search panel -> pinned panel ->
     // thread pane -> mobile channel rail.
     let keydown_handle = window_event_listener(leptos::ev::keydown, move |ev| {
+        let has_open_modal = web_sys::window()
+            .and_then(|w| w.document())
+            .and_then(|d| d.query_selector("[aria-modal='true']").ok().flatten())
+            .is_some();
+        if has_open_modal {
+            return;
+        }
         let key = ev.key();
         if key == "/"
             && !ev.ctrl_key()
@@ -6000,22 +6007,13 @@ pub fn DiscussPage() -> impl IntoView {
                                                     let edited = msg.edited_at.is_some();
                                                     let is_pinned = msg.pinned && msg.parent_id.is_none();
                                                     let media_ref = msg.media_ref.clone();
-                                                    let archived_suffix = if meta.archived {
-                                                        " (archived)"
-                                                    } else {
-                                                        ""
-                                                    };
-                                                    let (kind_cls, kind_icon, kind_label, cue_label, primary_aria) =
+                                                    let (kind_cls, kind_icon, kind_label, cue_label) =
                                                         match &hit_kind {
                                                             SearchHitKind::ThreadReply { .. } => (
                                                                 "mh-search-kind-badge mh-search-kind-badge--reply",
                                                                 IconName::CornerDownRight,
                                                                 "Thread reply".to_string(),
                                                                 "Open reply in thread",
-                                                                format!(
-                                                                    "Open thread reply by {author_name} in {}{archived_suffix}",
-                                                                    meta.label
-                                                                ),
                                                             ),
                                                             SearchHitKind::ChannelMessage {
                                                                 thread_title,
@@ -6036,10 +6034,6 @@ pub fn DiscussPage() -> impl IntoView {
                                                                     IconName::MessageSquare,
                                                                     lbl,
                                                                     "Jump to channel message",
-                                                                    format!(
-                                                                        "Jump to thread starter by {author_name} in {}{archived_suffix}",
-                                                                        meta.label
-                                                                    ),
                                                                 )
                                                             }
                                                             SearchHitKind::ChannelMessage { .. } => (
@@ -6047,10 +6041,6 @@ pub fn DiscussPage() -> impl IntoView {
                                                                 IconName::Hash,
                                                                 "Channel message".to_string(),
                                                                 "Jump to message",
-                                                                format!(
-                                                                    "Jump to message by {author_name} in {}{archived_suffix}",
-                                                                    meta.label
-                                                                ),
                                                             ),
                                                         };
                                                     let topic_title = match &hit_kind {
@@ -6082,7 +6072,6 @@ pub fn DiscussPage() -> impl IntoView {
                                                                 id=hit_dom_id
                                                                 type="button"
                                                                 class="mh-search-hit-main"
-                                                                aria-label=primary_aria
                                                                 on:focus=move |_| {
                                                                     search_active_index.set(Some(idx));
                                                                 }
@@ -6115,7 +6104,7 @@ pub fn DiscussPage() -> impl IntoView {
                                                                     }
                                                                 }
                                                             >
-                                                                <div class="mh-search-hit-context">
+                                                                <span class="mh-search-hit-context">
                                                                     <span class="mh-search-channel-tag">
                                                                         <Icon name=meta.icon class="af-icon--sm" />
                                                                         <span>{meta_label}</span>
@@ -6133,9 +6122,9 @@ pub fn DiscussPage() -> impl IntoView {
                                                                     >
                                                                         {time_rel}
                                                                     </span>
-                                                                </div>
+                                                                </span>
 
-                                                                <div class="mh-search-hit-author-row">
+                                                                <span class="mh-search-hit-author-row">
                                                                     <Avatar user=msg.author.clone() size="sm" />
                                                                     <span class="mh-msg-author">{author_name}</span>
                                                                     {author_is_admin.then(|| {
@@ -6152,19 +6141,19 @@ pub fn DiscussPage() -> impl IntoView {
                                                                             </span>
                                                                         }
                                                                     })}
-                                                                </div>
+                                                                </span>
 
                                                                 {topic_title.map(|t| {
                                                                     view! {
-                                                                        <div class="mh-search-hit-topic">
+                                                                        <span class="mh-search-hit-topic">
                                                                             {render_highlighted_text(&t, &active_q_topic)}
-                                                                        </div>
+                                                                        </span>
                                                                     }
                                                                 })}
 
-                                                                <div class="mh-search-hit-snippet">
+                                                                <span class="mh-search-hit-snippet">
                                                                     {render_highlighted_text(&snippet, &active_q_snip)}
-                                                                </div>
+                                                                </span>
 
                                                                 {media_ref.map(|media| {
                                                                     let m_icon = search_media_icon(media.kind);
@@ -6174,20 +6163,20 @@ pub fn DiscussPage() -> impl IntoView {
                                                                         None => media.title,
                                                                     };
                                                                     view! {
-                                                                        <div class="mh-search-hit-media">
+                                                                        <span class="mh-search-hit-media">
                                                                             <Icon name=m_icon class="af-icon--sm" />
                                                                             <span class="mh-search-hit-media-kind">{m_kind}</span>
                                                                             <span class="mh-search-hit-media-title">
                                                                                 {render_highlighted_text(&m_title, &active_q_media)}
                                                                             </span>
-                                                                        </div>
+                                                                        </span>
                                                                     }
                                                                 })}
 
-                                                                <div class="mh-search-hit-cue">
+                                                                <span class="mh-search-hit-cue">
                                                                     <span>{cue_label}</span>
                                                                     <Icon name=IconName::ChevronRight class="af-icon--sm" />
-                                                                </div>
+                                                                </span>
                                                             </button>
 
                                                             {(secondary_thread_target.is_some()
