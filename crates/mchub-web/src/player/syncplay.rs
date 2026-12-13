@@ -32,6 +32,7 @@ const DRIFT_THRESHOLD_SECS: f64 = 1.5;
 const LOCAL_SEEK_JUMP_SECS: f64 = 1.5;
 const REMOTE_MATCH_TOLERANCE_SECS: f64 = 1.2;
 const REMOTE_APPLY_GUARD_MS: f64 = 900.0;
+const PENDING_REMOTE_SEEK_TTL_MS: f64 = 5_000.0;
 const OUTGOING_SEEK_THROTTLE_MS: f64 = 250.0;
 const PING_INTERVAL_MS: u32 = 10_000;
 const DRIFT_CHECK_INTERVAL_MS: u32 = 2_500;
@@ -78,7 +79,6 @@ struct AppliedRemoteSnapshot {
     revision: u64,
     item_id: String,
     is_paused: bool,
-    position_secs: f64,
     playback_rate: f64,
 }
 
@@ -88,6 +88,7 @@ struct SyncEngineState {
     has_pong_sample: bool,
     remote_guard_until_ms: f64,
     last_applied: Option<AppliedRemoteSnapshot>,
+    pending_remote_seek: Option<(String, f64, f64)>,
     pending_switch_room: Option<SyncPlayRoomState>,
     last_pos_sample: Option<(f64, f64)>,
     last_seek_sent_ms: f64,
@@ -100,6 +101,7 @@ impl SyncEngineState {
         self.has_pong_sample = false;
         self.remote_guard_until_ms = 0.0;
         self.last_applied = None;
+        self.pending_remote_seek = None;
         self.pending_switch_room = None;
         self.last_pos_sample = None;
         self.last_seek_sent_ms = 0.0;
@@ -114,6 +116,29 @@ impl SyncEngineState {
         self.remote_guard_until_ms = now_ms + REMOTE_APPLY_GUARD_MS;
     }
 
+    fn arm_pending_remote_seek(&mut self, item_id: &str, now_ms: f64, target_secs: f64) {
+        self.pending_remote_seek = Some((
+            item_id.to_string(),
+            now_ms + PENDING_REMOTE_SEEK_TTL_MS,
+            target_secs,
+        ));
+    }
+
+    fn consume_pending_remote_seek(&mut self, item_id: &str, now_ms: f64, pos_secs: f64) -> bool {
+        let Some((ref pending_item, expires_at_ms, target_secs)) = self.pending_remote_seek else {
+            return false;
+        };
+        if now_ms > expires_at_ms || pending_item != item_id {
+            self.pending_remote_seek = None;
+            return false;
+        }
+        if (target_secs - pos_secs).abs() <= REMOTE_MATCH_TOLERANCE_SECS {
+            self.pending_remote_seek = None;
+            return true;
+        }
+        false
+    }
+
     fn matches_last_applied_pause(&self, item_id: &str, is_paused: bool) -> bool {
         self.last_applied
             .as_ref()
@@ -123,13 +148,6 @@ impl SyncEngineState {
     fn matches_last_applied_rate(&self, item_id: &str, rate: f64) -> bool {
         self.last_applied.as_ref().is_some_and(|snap| {
             snap.item_id == item_id && (snap.playback_rate - rate).abs() <= 0.01
-        })
-    }
-
-    fn matches_last_applied_position(&self, item_id: &str, pos_secs: f64) -> bool {
-        self.last_applied.as_ref().is_some_and(|snap| {
-            snap.item_id == item_id
-                && (snap.position_secs - pos_secs).abs() <= REMOTE_MATCH_TOLERANCE_SECS
         })
     }
 
@@ -340,6 +358,9 @@ fn friendly_syncplay_error(raw: &str) -> String {
         "This room is full right now.".to_string()
     } else if lower.contains("max rooms")
         || lower.contains("too many rooms")
+        || lower.contains("too many watch together rooms")
+        || lower.contains("maximum number of active")
+        || lower.contains("already host")
         || lower.contains("room limit")
     {
         "Too many rooms are open right now. Join an active room or try again in a bit.".to_string()
@@ -351,7 +372,10 @@ fn friendly_syncplay_error(raw: &str) -> String {
         || lower.contains("expired")
     {
         "We couldn't find that room. Check the code or start a new one.".to_string()
-    } else if lower.contains("only the host") || lower.contains("host only") {
+    } else if lower.contains("only the host")
+        || lower.contains("only the room host")
+        || lower.contains("host only")
+    {
         "Only the host can control playback right now.".to_string()
     } else if lower.contains("payload")
         || lower.contains("frame")
@@ -434,7 +458,6 @@ fn apply_remote_room_state(
             revision: room.revision,
             item_id: room.item_id.clone(),
             is_paused: room.is_paused,
-            position_secs: target,
             playback_rate: room.playback_rate,
         });
         eng.last_pos_sample = Some((now_ms, target));
@@ -471,14 +494,21 @@ fn apply_remote_room_state(
         return;
     }
 
-    engine.borrow_mut().pending_switch_room = None;
-
     if status == PlayerStatus::AwaitingStart {
         if !room.is_paused {
-            controller.start(StartAt::Seconds(target_secs));
+            // Keep `pending_switch_room` armed so playback_rate & final position settle once Playing.
+            engine.borrow_mut().pending_switch_room = Some(room.clone());
+            // Never programmatically restart when the browser blocked autoplay — wait for user click.
+            if controller.autoplay_blocked.try_get_untracked() != Some(true) {
+                controller.start(StartAt::Seconds(target_secs));
+            }
+        } else {
+            engine.borrow_mut().pending_switch_room = None;
         }
         return;
     }
+
+    engine.borrow_mut().pending_switch_room = None;
 
     let desired_rate = clamp_syncplay_rate(room.playback_rate);
     let current_rate = controller.playback_rate.try_get_untracked().unwrap_or(1.0);
@@ -504,8 +534,12 @@ fn apply_remote_room_state(
         let local_pos = controller.position_secs.try_get_untracked().unwrap_or(0.0);
         let drift = (local_pos - target_secs).abs();
         if force_seek || drift > DRIFT_THRESHOLD_SECS {
+            {
+                let mut eng = engine.borrow_mut();
+                eng.arm_pending_remote_seek(&room.item_id, now_ms, target_secs);
+                eng.last_pos_sample = Some((now_ms, target_secs));
+            }
             controller.seek_to(target_secs);
-            engine.borrow_mut().last_pos_sample = Some((now_ms, target_secs));
         }
     }
 }
@@ -569,11 +603,18 @@ fn start_room_timers(
             }
             projected_remote_secs(&room, now_ms, eng.clock_offset_ms)
         };
+        let desired_rate = clamp_syncplay_rate(room.playback_rate);
+        let current_rate = controller.playback_rate.try_get_untracked().unwrap_or(1.0);
+        if (current_rate - desired_rate).abs() > 0.01 {
+            eng_for_drift.0.borrow_mut().arm_remote_guard(now_ms);
+            controller.set_playback_rate(desired_rate);
+        }
         let local_pos = controller.position_secs.try_get_untracked().unwrap_or(0.0);
         if (local_pos - target_secs).abs() > DRIFT_THRESHOLD_SECS {
             {
                 let mut eng = eng_for_drift.0.borrow_mut();
                 eng.arm_remote_guard(now_ms);
+                eng.arm_pending_remote_seek(&room.item_id, now_ms, target_secs);
                 eng.last_pos_sample = Some((now_ms, target_secs));
             }
             controller.seek_to(target_secs);
@@ -1006,8 +1047,8 @@ pub fn SyncPlayBar(controller: PlayerController) -> impl IntoView {
             let outcome =
                 get_json_cancellable::<SyncPlayRoomsResponse>("/api/hub/syncplay/rooms", &canceler)
                     .await;
-            let _ = rooms_loading.try_set(false);
             if let Some(res) = outcome {
+                let _ = rooms_loading.try_set(false);
                 match res {
                     Ok(resp) => {
                         let _ = active_rooms.try_set(resp.rooms);
@@ -1128,13 +1169,16 @@ pub fn SyncPlayBar(controller: PlayerController) -> impl IntoView {
         };
 
         // Finish applying any pending remote state once a switched item becomes ready.
-        if matches!(
+        // Only auto-start from `AwaitingStart` on the initial load transition when autoplay
+        // is not blocked; otherwise keep `pending_switch_room` until playback reaches
+        // Playing/Paused/Buffering so blocked autoplay never loops.
+        let ready_for_pending = matches!(
             status,
-            PlayerStatus::Playing
-                | PlayerStatus::Paused
-                | PlayerStatus::Buffering
-                | PlayerStatus::AwaitingStart
-        ) {
+            PlayerStatus::Playing | PlayerStatus::Paused | PlayerStatus::Buffering
+        ) || (status == PlayerStatus::AwaitingStart
+            && prev_status == Some(PlayerStatus::LoadingItem)
+            && controller.autoplay_blocked.try_get_untracked() != Some(true));
+        if ready_for_pending {
             let pending = eng_rc.borrow_mut().pending_switch_room.take();
             if let Some(pending_room) = pending {
                 apply_remote_room_state(controller, &eng_rc, &pending_room, true);
@@ -1177,13 +1221,12 @@ pub fn SyncPlayBar(controller: PlayerController) -> impl IntoView {
         let pos_ticks = secs_to_ticks(pos_secs);
 
         match (prev_status, status) {
-            (
-                Some(PlayerStatus::Paused | PlayerStatus::AwaitingStart | PlayerStatus::Ended),
-                PlayerStatus::Playing,
-            ) if current_room.is_paused
-                && !eng_rc
-                    .borrow()
-                    .matches_last_applied_pause(&current_room.item_id, false) =>
+            (Some(prev), PlayerStatus::Playing)
+                if prev != PlayerStatus::Playing
+                    && current_room.is_paused
+                    && !eng_rc
+                        .borrow()
+                        .matches_last_applied_pause(&current_room.item_id, false) =>
             {
                 send_ws_msg(SyncPlayClientMessage::Play {
                     position_ticks: pos_ticks,
@@ -1320,7 +1363,7 @@ pub fn SyncPlayBar(controller: PlayerController) -> impl IntoView {
                 let mut eng = eng_rc.borrow_mut();
                 if eng.in_remote_guard(now_ms)
                     || now_ms - eng.last_seek_sent_ms < OUTGOING_SEEK_THROTTLE_MS
-                    || eng.matches_last_applied_position(&current_room.item_id, pos)
+                    || eng.consume_pending_remote_seek(&current_room.item_id, now_ms, pos)
                 {
                     false
                 } else {
@@ -1388,11 +1431,12 @@ pub fn SyncPlayBar(controller: PlayerController) -> impl IntoView {
             match res {
                 Ok(created) => {
                     let code = created.code.clone();
-                    let _ = room.try_set(Some(created.clone()));
-                    let _ = handle.room_code.try_set(Some(code.clone()));
-                    let _ = handle.participant_count.try_set(created.participants.len());
-                    start_join(code.clone(), false);
-                    ctx.show_toast("ok", format!("Watch Together room {code} started."));
+                    if room.try_set(Some(created.clone())).is_none() {
+                        let _ = handle.room_code.try_set(Some(code.clone()));
+                        let _ = handle.participant_count.try_set(created.participants.len());
+                        start_join(code.clone(), false);
+                        ctx.show_toast("ok", format!("Watch Together room {code} started."));
+                    }
                 }
                 Err(err) => {
                     let _ = error.try_set(Some(friendly_syncplay_error(&err.message)));
@@ -1714,7 +1758,8 @@ pub fn SyncPlayBar(controller: PlayerController) -> impl IntoView {
                                                 type="submit"
                                                 class="mh-syncplay-btn mh-syncplay-btn--secondary"
                                                 disabled=move || {
-                                                    is_connecting_memo.get()
+                                                    creating.get()
+                                                        || is_connecting_memo.get()
                                                         || normalize_syncplay_code(&join_code_input.get()).is_none()
                                                 }
                                             >
@@ -1777,7 +1822,7 @@ pub fn SyncPlayBar(controller: PlayerController) -> impl IntoView {
                                                                     type="button"
                                                                     class="mh-syncplay-btn mh-syncplay-btn--secondary mh-syncplay-btn--sm"
                                                                     aria-label=join_aria
-                                                                    disabled=move || is_connecting_memo.get()
+                                                                    disabled=move || creating.get() || is_connecting_memo.get()
                                                                     on:click=move |_| start_join(join_code.clone(), false)
                                                                 >
                                                                     "Join"

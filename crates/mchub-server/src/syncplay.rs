@@ -41,7 +41,9 @@ use crate::{
 
 const SYNCPLAY_IDLE_ROOM_TTL: Duration = Duration::from_secs(5 * 60);
 const ROOM_BROADCAST_CAPACITY: usize = 128;
+const MAX_HOSTED_ROOMS_PER_USER: usize = 4;
 const MAX_CONNS_PER_USER_PER_ROOM: usize = 6;
+const MAX_CONNS_PER_USER_TOTAL: usize = 12;
 const MAX_TOTAL_WS_CONNS: usize = 512;
 const ROOM_CREATE_RATE_LIMIT_MAX: usize = 12;
 const ROOM_CREATE_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
@@ -49,10 +51,12 @@ const WS_CONTROL_MAX_EVENTS: usize = 20;
 const WS_CONTROL_WINDOW: Duration = Duration::from_secs(5);
 const WS_PING_MAX_EVENTS: usize = 30;
 const WS_PING_WINDOW: Duration = Duration::from_secs(10);
+const WS_MAX_THROTTLE_STRIKES: u8 = 5;
 const WS_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 const WS_LIVENESS_TIMEOUT: Duration = Duration::from_secs(75);
 const WS_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 const WS_CLOSE_SEND_TIMEOUT: Duration = Duration::from_secs(2);
+const WS_CLOSE_POLICY_VIOLATION_CODE: u16 = 1008;
 const WS_CLOSE_SERVICE_RESTART_CODE: u16 = 1012;
 const WS_CLOSE_RESYNC_CODE: u16 = 4000;
 const WS_CLOSE_SESSION_REVOKED_CODE: u16 = 4001;
@@ -225,6 +229,7 @@ impl RoomRecord {
 struct SyncPlayInner {
     rooms: HashMap<String, RoomRecord>,
     total_ws_conns: usize,
+    per_user_ws: HashMap<String, usize>,
 }
 
 impl SyncPlayInner {
@@ -284,6 +289,7 @@ impl WsEventThrottle {
 
 struct WsGlobalConnPermit {
     syncplay: Arc<SyncPlayState>,
+    user_id: String,
 }
 
 impl Drop for WsGlobalConnPermit {
@@ -294,6 +300,13 @@ impl Drop for WsGlobalConnPermit {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         inner.total_ws_conns = inner.total_ws_conns.saturating_sub(1);
+        if let Some(count) = inner.per_user_ws.get_mut(&self.user_id) {
+            if *count <= 1 {
+                inner.per_user_ws.remove(&self.user_id);
+            } else {
+                *count -= 1;
+            }
+        }
     }
 }
 
@@ -390,15 +403,46 @@ impl SyncPlayState {
     }
 
     pub fn disconnect_user(&self, user_id: &str) {
+        let now_ms = current_unix_ms();
+        let now_inst = Instant::now();
         let closers: Vec<watch::Sender<Option<CloseReason>>> = {
-            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            inner
-                .rooms
-                .values()
-                .filter_map(|room| room.participants.get(user_id))
-                .flat_map(|p| p.conns.values())
-                .map(|c| c.close_tx.clone())
-                .collect()
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut all_closers = Vec::new();
+            for room in inner.rooms.values_mut() {
+                let has_conns = room
+                    .participants
+                    .get(user_id)
+                    .is_some_and(|p| !p.conns.is_empty());
+                if has_conns {
+                    if let Some(p) = room.participants.get(user_id) {
+                        all_closers.extend(p.conns.values().map(|c| c.close_tx.clone()));
+                    }
+                } else if let Some(removed) = room.participants.remove(user_id) {
+                    // Evict 0-connection participants (e.g. room creator who never attached a WS)
+                    // immediately so banned/deleted accounts cannot stay stuck as ghost host.
+                    if room.total_ws_conns() == 0 {
+                        room.empty_since = Some(now_inst);
+                    }
+                    if !room.participants.is_empty() {
+                        let summary = if room.host_user_id == user_id {
+                            if let Some(new_host) = room.promote_next_host() {
+                                format!(
+                                    "{} disconnected · {new_host} is now host",
+                                    removed.display_name
+                                )
+                            } else {
+                                format!("{} disconnected", removed.display_name)
+                            }
+                        } else {
+                            format!("{} disconnected", removed.display_name)
+                        };
+                        room.sync_position_to(now_ms);
+                        room.revision = room.revision.saturating_add(1);
+                        room.broadcast_state(now_ms, Some(removed.display_name), Some(summary));
+                    }
+                }
+            }
+            all_closers
         };
         for tx in closers {
             let _ = tx.send(Some(CloseReason::SessionRevoked));
@@ -473,6 +517,17 @@ impl SyncPlayState {
 
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.reap_idle_rooms_locked(now_inst, SYNCPLAY_IDLE_ROOM_TTL);
+        if inner
+            .rooms
+            .values()
+            .filter(|r| r.host_user_id == user.id)
+            .count()
+            >= MAX_HOSTED_ROOMS_PER_USER
+        {
+            return Err(ApiError::TooManyRequests(
+                "You already host the maximum number of Watch Together rooms.".into(),
+            ));
+        }
         if inner.rooms.len() >= SYNCPLAY_MAX_ROOMS {
             return Err(ApiError::ServiceUnavailable(
                 "Maximum number of active Watch Together rooms reached. Try again shortly.".into(),
@@ -593,14 +648,22 @@ impl SyncPlayState {
         } else if room.participants.len() >= SYNCPLAY_MAX_PARTICIPANTS_PER_ROOM {
             return Err(ApiError::Conflict("Watch Together room is full.".into()));
         }
+        let user_total_conns = inner.per_user_ws.get(user_id).copied().unwrap_or(0);
+        if user_total_conns >= MAX_CONNS_PER_USER_TOTAL {
+            return Err(ApiError::TooManyRequests(
+                "Too many Watch Together connections open for your account.".into(),
+            ));
+        }
         if inner.total_ws_conns >= MAX_TOTAL_WS_CONNS {
             return Err(ApiError::ServiceUnavailable(
                 "Watch Together connection limit reached. Please try again shortly.".into(),
             ));
         }
         inner.total_ws_conns += 1;
+        *inner.per_user_ws.entry(user_id.to_string()).or_insert(0) += 1;
         Ok(WsGlobalConnPermit {
             syncplay: Arc::clone(self),
+            user_id: user_id.to_string(),
         })
     }
 
@@ -1048,6 +1111,7 @@ async fn handle_ws(state: Arc<AppState>, auth: AuthUser, code: String, mut socke
 
     let mut control_throttle = WsEventThrottle::new(WS_CONTROL_MAX_EVENTS, WS_CONTROL_WINDOW);
     let mut ping_throttle = WsEventThrottle::new(WS_PING_MAX_EVENTS, WS_PING_WINDOW);
+    let mut throttle_strikes: u8 = 0;
     let mut last_inbound = Instant::now();
     let mut keepalive = tokio::time::interval(WS_KEEPALIVE_INTERVAL);
     keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1062,6 +1126,13 @@ async fn handle_ws(state: Arc<AppState>, auth: AuthUser, code: String, mut socke
                 match inbound {
                     Some(Ok(Message::Text(text))) => {
                         if text.len() > SYNCPLAY_MAX_WS_BYTES {
+                            if !control_throttle.allow(Instant::now()) {
+                                throttle_strikes = throttle_strikes.saturating_add(1);
+                                if throttle_strikes >= WS_MAX_THROTTLE_STRIKES {
+                                    send_ws_close(&mut socket, WS_CLOSE_POLICY_VIOLATION_CODE, "rate_limited").await;
+                                    break;
+                                }
+                            }
                             if send_server_msg(
                                 &mut socket,
                                 &SyncPlayServerMessage::Error {
@@ -1079,6 +1150,11 @@ async fn handle_ws(state: Arc<AppState>, auth: AuthUser, code: String, mut socke
                         match serde_json::from_str::<SyncPlayClientMessage>(&text) {
                             Ok(SyncPlayClientMessage::Ping { client_ms }) => {
                                 if !ping_throttle.allow(Instant::now()) {
+                                    throttle_strikes = throttle_strikes.saturating_add(1);
+                                    if throttle_strikes >= WS_MAX_THROTTLE_STRIKES {
+                                        send_ws_close(&mut socket, WS_CLOSE_POLICY_VIOLATION_CODE, "rate_limited").await;
+                                        break;
+                                    }
                                     if send_server_msg(
                                         &mut socket,
                                         &SyncPlayServerMessage::Error {
@@ -1092,6 +1168,7 @@ async fn handle_ws(state: Arc<AppState>, auth: AuthUser, code: String, mut socke
                                     }
                                     continue;
                                 }
+                                throttle_strikes = 0;
                                 let pong = SyncPlayServerMessage::Pong {
                                     client_ms,
                                     server_ms: current_unix_ms(),
@@ -1102,6 +1179,11 @@ async fn handle_ws(state: Arc<AppState>, auth: AuthUser, code: String, mut socke
                             }
                             Ok(msg) => {
                                 if !control_throttle.allow(Instant::now()) {
+                                    throttle_strikes = throttle_strikes.saturating_add(1);
+                                    if throttle_strikes >= WS_MAX_THROTTLE_STRIKES {
+                                        send_ws_close(&mut socket, WS_CLOSE_POLICY_VIOLATION_CODE, "rate_limited").await;
+                                        break;
+                                    }
                                     if send_server_msg(
                                         &mut socket,
                                         &SyncPlayServerMessage::Error {
@@ -1115,6 +1197,7 @@ async fn handle_ws(state: Arc<AppState>, auth: AuthUser, code: String, mut socke
                                     }
                                     continue;
                                 }
+                                throttle_strikes = 0;
                                 if let Err(message) = state
                                     .syncplay
                                     .apply_client_message(&code, &auth.session.user, msg)
@@ -1131,6 +1214,13 @@ async fn handle_ws(state: Arc<AppState>, auth: AuthUser, code: String, mut socke
                                 }
                             }
                             Err(_) => {
+                                if !control_throttle.allow(Instant::now()) {
+                                    throttle_strikes = throttle_strikes.saturating_add(1);
+                                    if throttle_strikes >= WS_MAX_THROTTLE_STRIKES {
+                                        send_ws_close(&mut socket, WS_CLOSE_POLICY_VIOLATION_CODE, "rate_limited").await;
+                                        break;
+                                    }
+                                }
                                 if send_server_msg(
                                     &mut socket,
                                     &SyncPlayServerMessage::Error {
@@ -1155,6 +1245,13 @@ async fn handle_ws(state: Arc<AppState>, auth: AuthUser, code: String, mut socke
                     }
                     Some(Ok(Message::Pong(_))) => {}
                     Some(Ok(Message::Binary(_))) => {
+                        if !control_throttle.allow(Instant::now()) {
+                            throttle_strikes = throttle_strikes.saturating_add(1);
+                            if throttle_strikes >= WS_MAX_THROTTLE_STRIKES {
+                                send_ws_close(&mut socket, WS_CLOSE_POLICY_VIOLATION_CODE, "rate_limited").await;
+                                break;
+                            }
+                        }
                         if send_server_msg(
                             &mut socket,
                             &SyncPlayServerMessage::Error {
@@ -1480,8 +1577,39 @@ mod tests {
     #[test]
     fn enforces_max_rooms_cap() {
         let state = SyncPlayState::new();
-        let host = test_user("u1", "Host");
-        for idx in 0..SYNCPLAY_MAX_ROOMS {
+        // First verify the per-user hosted room cap does not allow one user to fill the global table.
+        let single_host = test_user("u-single", "SingleHost");
+        for idx in 0..MAX_HOSTED_ROOMS_PER_USER {
+            state
+                .create_room(
+                    &single_host,
+                    &CreateSyncPlayRoomRequest {
+                        item_id: format!("single-{idx}"),
+                        item_title: Some(format!("Single {idx}")),
+                        shared_controls: false,
+                        position_ticks: 0,
+                        is_paused: true,
+                    },
+                )
+                .expect("create room within per-user cap");
+        }
+        let per_user_err = state
+            .create_room(
+                &single_host,
+                &CreateSyncPlayRoomRequest {
+                    item_id: "single-overflow".into(),
+                    item_title: Some("Single Overflow".into()),
+                    shared_controls: false,
+                    position_ticks: 0,
+                    is_paused: true,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(per_user_err.status_code(), StatusCode::TOO_MANY_REQUESTS);
+
+        // Fill remaining global slots using distinct hosts.
+        for idx in MAX_HOSTED_ROOMS_PER_USER..SYNCPLAY_MAX_ROOMS {
+            let host = test_user(&format!("u-{idx}"), &format!("Host {idx}"));
             state
                 .create_room(
                     &host,
@@ -1493,11 +1621,12 @@ mod tests {
                         is_paused: true,
                     },
                 )
-                .expect("create room within cap");
+                .expect("create room within global cap");
         }
+        let extra_host = test_user("u-overflow", "OverflowHost");
         let err = state
             .create_room(
-                &host,
+                &extra_host,
                 &CreateSyncPlayRoomRequest {
                     item_id: "movie-overflow".into(),
                     item_title: Some("Overflow".into()),

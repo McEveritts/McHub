@@ -1493,3 +1493,71 @@ async fn prune_reports_partial_delete_failure_without_leaking_upstream_body() {
     assert_eq!(parsed.failed_count, 1);
     assert_eq!(parsed.kept_count, 2);
 }
+
+#[tokio::test]
+async fn prune_refuses_invalid_last_modified_and_enforces_rate_limits() {
+    let mock_state = Arc::new(Mutex::new(MockS3State::new(TEST_BUCKET)));
+    {
+        let mut s = mock_state.lock().unwrap();
+        s.put_object(
+            "mchub-backups/mchub-backup-20260401-000000-good.sqlite",
+            b"good",
+            "2026-04-01T00:00:00.000Z",
+        );
+        s.put_object(
+            "mchub-backups/mchub-backup-20260402-000000-corrupt-ts.sqlite",
+            b"bad-ts",
+            "not-a-timestamp",
+        );
+    }
+
+    let s3_endpoint = spawn_mock_s3(Arc::clone(&mock_state)).await;
+    let srv = spawn_test_server(|cfg| {
+        cfg.backup_s3 = Some(sample_s3_config(&s3_endpoint, true));
+        cfg.backup_s3_retain_count = 1;
+    })
+    .await;
+
+    let client = http_client();
+    let admin_cookie = login_user(&client, &srv, "admin", "admin").await;
+
+    // Refuses to prune when any candidate has an invalid LastModified timestamp (deletes nothing).
+    let resp = client
+        .post(srv.url("/api/hub/admin/s3-backups/prune"))
+        .header("Cookie", &admin_cookie)
+        .header("Origin", &srv.origin)
+        .send()
+        .await
+        .expect("POST prune invalid timestamp");
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    assert_no_store(resp.headers());
+    assert_eq!(mock_state.lock().unwrap().objects.len(), 2);
+
+    // Fix timestamp and verify prune rate limiter caps at 4/min (1st call above + 3 more = 4, 5th -> 429).
+    mock_state
+        .lock()
+        .unwrap()
+        .objects
+        .get_mut("mchub-backups/mchub-backup-20260402-000000-corrupt-ts.sqlite")
+        .unwrap()
+        .last_modified = "2026-04-02T00:00:00.000Z".to_string();
+
+    for _ in 0..3 {
+        let r = client
+            .post(srv.url("/api/hub/admin/s3-backups/prune"))
+            .header("Cookie", &admin_cookie)
+            .header("Origin", &srv.origin)
+            .send()
+            .await
+            .expect("prune within rate limit");
+        assert_eq!(r.status(), StatusCode::OK);
+    }
+    let fifth = client
+        .post(srv.url("/api/hub/admin/s3-backups/prune"))
+        .header("Cookie", &admin_cookie)
+        .header("Origin", &srv.origin)
+        .send()
+        .await
+        .expect("5th prune rate limited");
+    assert_eq!(fifth.status(), StatusCode::TOO_MANY_REQUESTS);
+}

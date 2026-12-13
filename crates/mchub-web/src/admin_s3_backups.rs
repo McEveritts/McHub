@@ -197,7 +197,7 @@ pub fn AdminS3BackupsPanel() -> impl IntoView {
                     })}
                 </div>
 
-                <Show when=move || is_configured.get()>
+                <Show when=move || is_configured.get() || load_error.with(Option::is_some)>
                     <div class="mh-s3-actions">
                         <button
                             type="button"
@@ -228,24 +228,26 @@ pub fn AdminS3BackupsPanel() -> impl IntoView {
                             <Icon name=IconName::ShieldCheck class="af-icon--sm" />
                             <span>{move || if testing.get() { "Testing…" } else { "Test S3 connection" }}</span>
                         </button>
-                        <button
-                            id=S3_PRUNE_BTN_ID
-                            type="button"
-                            class="af-v2-btn af-v2-btn--sm"
-                            aria-expanded=move || confirm_prune.get().to_string()
-                            aria-controls=move || confirm_prune.get().then_some(S3_PRUNE_CONFIRM_ID)
-                            aria-disabled=move || (pruning.get() || testing.get()).to_string()
-                            on:click=move |_| {
-                                if pruning.get_untracked() || testing.get_untracked() {
-                                    return;
+                        <Show when=move || is_configured.get()>
+                            <button
+                                id=S3_PRUNE_BTN_ID
+                                type="button"
+                                class="af-v2-btn af-v2-btn--sm"
+                                aria-expanded=move || confirm_prune.get().to_string()
+                                aria-controls=move || confirm_prune.get().then_some(S3_PRUNE_CONFIRM_ID)
+                                aria-disabled=move || (pruning.get() || testing.get()).to_string()
+                                on:click=move |_| {
+                                    if pruning.get_untracked() || testing.get_untracked() {
+                                        return;
+                                    }
+                                    action_error.set(None);
+                                    confirm_prune.update(|v| *v = !*v);
                                 }
-                                action_error.set(None);
-                                confirm_prune.update(|v| *v = !*v);
-                            }
-                        >
-                            <Icon name=IconName::Trash2 class="af-icon--sm" />
-                            <span>{move || if pruning.get() { "Pruning…" } else { "Prune old backups" }}</span>
-                        </button>
+                            >
+                                <Icon name=IconName::Trash2 class="af-icon--sm" />
+                                <span>{move || if pruning.get() { "Pruning…" } else { "Prune old backups" }}</span>
+                            </button>
+                        </Show>
                     </div>
                 </Show>
             </div>
@@ -262,6 +264,30 @@ pub fn AdminS3BackupsPanel() -> impl IntoView {
                         <span>"Retry"</span>
                     </button>
                 </Callout>
+            })}
+
+            {move || action_error.get().map(|err| view! {
+                <Callout tone="bad" title="S3 operation failed" body=err />
+            })}
+
+            {move || probe_result.get().map(|res| {
+                if res.ok {
+                    view! {
+                        <Callout
+                            tone="ok"
+                            title=format!("S3 connection passed ({} ms)", res.latency_ms)
+                            body=res.message
+                        />
+                    }.into_any()
+                } else {
+                    view! {
+                        <Callout
+                            tone="bad"
+                            title=format!("S3 connection failed ({} ms)", res.latency_ms)
+                            body=res.message
+                        />
+                    }.into_any()
+                }
             })}
 
             {move || {
@@ -376,30 +402,6 @@ pub fn AdminS3BackupsPanel() -> impl IntoView {
                                         </button>
                                     </div>
                                 </div>
-                            }
-                        })}
-
-                        {move || action_error.get().map(|err| view! {
-                            <Callout tone="bad" title="S3 operation failed" body=err />
-                        })}
-
-                        {move || probe_result.get().map(|res| {
-                            if res.ok {
-                                view! {
-                                    <Callout
-                                        tone="ok"
-                                        title=format!("S3 connection passed ({} ms)", res.latency_ms)
-                                        body=res.message
-                                    />
-                                }.into_any()
-                            } else {
-                                view! {
-                                    <Callout
-                                        tone="bad"
-                                        title=format!("S3 connection failed ({} ms)", res.latency_ms)
-                                        body=res.message
-                                    />
-                                }.into_any()
                             }
                         })}
 

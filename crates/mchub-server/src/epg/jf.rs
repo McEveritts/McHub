@@ -311,10 +311,13 @@ pub(crate) async fn fetch_guide(state: &AppState, auth: &AuthUser, hours: u32) -
     let mut seen_ids: HashSet<(String, String)> = HashSet::new();
     let mut seen_slots: HashSet<(String, String, String)> = HashSet::new();
     let mut total_programs: usize = 0;
+    let mut succeeded_batches: usize = 0;
+    let mut failed_batches: usize = 0;
 
     for res in results {
         match res {
             Ok(env) => {
+                succeeded_batches += 1;
                 for dto in env.items {
                     if total_programs >= MAX_EPG_PROGRAMS {
                         break;
@@ -342,6 +345,7 @@ pub(crate) async fn fetch_guide(state: &AppState, auth: &AuthUser, hours: u32) -
                 ));
             }
             Err(JfHttpErr::Other(err)) => {
+                failed_batches += 1;
                 tracing::debug!(error = %err, "EPG LiveTv/Programs batch failed; continuing with remaining data");
             }
         }
@@ -387,6 +391,12 @@ pub(crate) async fn fetch_guide(state: &AppState, auth: &AuthUser, hours: u32) -
         });
     }
 
+    let jellyfin_error = if failed_batches > 0 && succeeded_batches == 0 {
+        Some("Unable to load Live TV program listings from Jellyfin.".to_string())
+    } else {
+        None
+    };
+
     JfGuideOutcome::Ok(EpgGuideResponse {
         window_start: window_start_iso,
         window_end: window_end_iso,
@@ -394,6 +404,6 @@ pub(crate) async fn fetch_guide(state: &AppState, auth: &AuthUser, hours: u32) -
         hours,
         demo_mode: false,
         channels,
-        jellyfin_error: None,
+        jellyfin_error,
     })
 }

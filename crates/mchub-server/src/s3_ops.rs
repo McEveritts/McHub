@@ -51,11 +51,28 @@ const MAX_S3_PROBE_READ_BYTES: usize = 4096;
 const MAX_XML_DEPTH: usize = 32;
 const S3_PROBE_RATE_LIMIT_MAX: usize = 4;
 const S3_PROBE_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
+const S3_PRUNE_RATE_LIMIT_MAX: usize = 4;
+const S3_PRUNE_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
+const S3_DOWNLOAD_RATE_LIMIT_MAX: usize = 10;
+const S3_DOWNLOAD_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 
 fn s3_probe_limiter() -> &'static LoginRateLimiter {
     static LIMITER: OnceLock<LoginRateLimiter> = OnceLock::new();
     LIMITER
         .get_or_init(|| LoginRateLimiter::new(S3_PROBE_RATE_LIMIT_MAX, S3_PROBE_RATE_LIMIT_WINDOW))
+}
+
+fn s3_prune_limiter() -> &'static LoginRateLimiter {
+    static LIMITER: OnceLock<LoginRateLimiter> = OnceLock::new();
+    LIMITER
+        .get_or_init(|| LoginRateLimiter::new(S3_PRUNE_RATE_LIMIT_MAX, S3_PRUNE_RATE_LIMIT_WINDOW))
+}
+
+fn s3_download_limiter() -> &'static LoginRateLimiter {
+    static LIMITER: OnceLock<LoginRateLimiter> = OnceLock::new();
+    LIMITER.get_or_init(|| {
+        LoginRateLimiter::new(S3_DOWNLOAD_RATE_LIMIT_MAX, S3_DOWNLOAD_RATE_LIMIT_WINDOW)
+    })
 }
 
 pub fn router() -> Router<Arc<AppState>> {
@@ -614,7 +631,16 @@ pub fn parse_list_objects_v2_xml(xml: &str) -> Result<S3ListPage, String> {
 
                 match active_field {
                     ActiveField::IsTruncated if stack.len() == 1 => {
-                        is_truncated = field_buf.trim().eq_ignore_ascii_case("true");
+                        let raw_flag = field_buf.trim();
+                        if raw_flag.eq_ignore_ascii_case("true") {
+                            is_truncated = true;
+                        } else if raw_flag.eq_ignore_ascii_case("false") {
+                            is_truncated = false;
+                        } else {
+                            return Err(
+                                "Invalid IsTruncated boolean in S3 XML response".to_string()
+                            );
+                        }
                         field_buf.clear();
                         active_field = ActiveField::None;
                     }
@@ -1022,7 +1048,9 @@ async fn prune_s3_backups_with_cfg(
         );
     }
 
-    // Re-filter strictly to prunable regular backups under `listed.prefix`.
+    // Re-filter strictly to prunable regular backups under `listed.prefix`,
+    // deduplicating keys and refusing to prune if any timestamp is unparseable.
+    let mut seen_keys = HashSet::new();
     let mut regular: Vec<S3BackupObject> = listed
         .backups
         .into_iter()
@@ -1030,8 +1058,18 @@ async fn prune_s3_backups_with_cfg(
             !obj.is_pre_migration
                 && prunable_filename_for_key(&listed.prefix, &obj.key)
                     == Some(obj.filename.as_str())
+                && seen_keys.insert(obj.key.clone())
         })
         .collect();
+    if regular
+        .iter()
+        .any(|obj| DateTime::parse_from_rfc3339(&obj.last_modified).is_err())
+    {
+        return Err(
+            "Refusing to prune off-site backups: remote listing contained an invalid LastModified timestamp."
+                .to_string(),
+        );
+    }
     regular.sort_by(compare_s3_backups_newest_first);
 
     let total_regular = regular.len();
@@ -1393,6 +1431,17 @@ async fn prune_s3_backups(
     crate::admin::require_admin_revalidated(&state, &mut auth).await?;
     auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
 
+    let rate_key = format!(
+        "{}\0{}",
+        state.config.data_dir.display(),
+        auth.session.user.id
+    );
+    if let Err(retry_after) = s3_prune_limiter().check_and_record(&rate_key) {
+        return Err(ApiError::TooManyRequests(format!(
+            "Too many off-site backup prune requests. Try again in {retry_after}s."
+        )));
+    }
+
     let Some(cfg) = state.config.backup_s3.clone() else {
         return Err(ApiError::BadRequest(
             "Off-site S3 backups are not configured.".into(),
@@ -1412,6 +1461,17 @@ async fn download_s3_backup(
     Path(name): Path<String>,
 ) -> ApiResult<Response> {
     crate::admin::require_admin_revalidated(&state, &mut auth).await?;
+
+    let rate_key = format!(
+        "{}\0{}",
+        state.config.data_dir.display(),
+        auth.session.user.id
+    );
+    if let Err(retry_after) = s3_download_limiter().check_and_record(&rate_key) {
+        return Err(ApiError::TooManyRequests(format!(
+            "Too many off-site backup download requests. Try again in {retry_after}s."
+        )));
+    }
 
     if !is_valid_s3_backup_filename(&name) {
         return Err(ApiError::BadRequest("Invalid backup filename".into()));

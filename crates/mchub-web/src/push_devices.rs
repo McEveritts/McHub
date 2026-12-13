@@ -306,7 +306,7 @@ pub fn PushDevicesPanel(open: RwSignal<bool>, push_subscribed: RwSignal<bool>) -
     let load_gen = StoredValue::new(0u64);
     let canceler = StoredValue::new_local(RequestCanceler::new());
 
-    let load_devices = move || {
+    let load_devices_with_delay = move |delay_ms: u32| {
         let req_gen = load_gen.try_get_value().unwrap_or(0).wrapping_add(1);
         let _ = load_gen.try_set_value(req_gen);
         let _ = canceler.try_with_value(RequestCanceler::abort);
@@ -314,6 +314,12 @@ pub fn PushDevicesPanel(open: RwSignal<bool>, push_subscribed: RwSignal<bool>) -
         let _ = error_msg.try_set(None);
 
         spawn_local(async move {
+            if delay_ms > 0 {
+                TimeoutFuture::new(delay_ms).await;
+                if load_gen.try_get_value() != Some(req_gen) {
+                    return;
+                }
+            }
             let current_hash = current_browser_endpoint_hash().await;
             if load_gen.try_get_value() != Some(req_gen) {
                 return;
@@ -365,17 +371,24 @@ pub fn PushDevicesPanel(open: RwSignal<bool>, push_subscribed: RwSignal<bool>) -
         });
     };
 
+    let load_devices = move || load_devices_with_delay(0);
+
     Effect::new(move |prev: Option<(bool, bool)>| {
         let is_open = open.get();
         let is_sub = push_subscribed.get();
         if is_open {
-            let should_load = match prev {
-                None => true,
-                Some((was_open, was_sub)) => !was_open || was_sub != is_sub,
+            let delay_ms = match prev {
+                None => Some(0),
+                Some((false, _)) => Some(0),
+                // When toggling Browser push alerts OFF, account.rs flips `push_subscribed` before
+                // POST /unsubscribe settles on the server; wait briefly so SQLite DELETE commits first.
+                Some((true, true)) if !is_sub => Some(350),
+                Some((true, false)) if is_sub => Some(0),
+                _ => None,
             };
-            if should_load {
+            if let Some(ms) = delay_ms {
                 let _ = confirm_remove_id.try_set(None);
-                load_devices();
+                load_devices_with_delay(ms);
             }
         } else if prev.is_some_and(|(was_open, _)| was_open) {
             let next_gen = load_gen.try_get_value().unwrap_or(0).wrapping_add(1);
@@ -393,10 +406,25 @@ pub fn PushDevicesPanel(open: RwSignal<bool>, push_subscribed: RwSignal<bool>) -
         let _ = canceler.try_with_value(RequestCanceler::abort);
     });
 
-    let revoke_device = move |id: String, label: String, is_current: bool| {
+    let revoke_device = move |id: String| {
         if removing_id.try_get_untracked().flatten().is_some() {
             return;
         }
+        // Cancel any in-flight list refresh so stale results cannot resurrect the revoked device.
+        let next_gen = load_gen.try_get_value().unwrap_or(0).wrapping_add(1);
+        let _ = load_gen.try_set_value(next_gen);
+        let _ = canceler.try_with_value(RequestCanceler::abort);
+        let _ = loading.try_set(false);
+
+        let (label, is_current) = devices
+            .try_with_untracked(|list| {
+                list.iter()
+                    .find(|d| d.id == id)
+                    .map(|d| (d.device_label.clone(), d.is_current))
+            })
+            .flatten()
+            .unwrap_or_else(|| ("This device".to_string(), false));
+
         let _ = removing_id.try_set(Some(id.clone()));
         let _ = error_msg.try_set(None);
 
@@ -587,53 +615,100 @@ pub fn PushDevicesPanel(open: RwSignal<bool>, push_subscribed: RwSignal<bool>) -
                             each=move || devices.get()
                             key=|dev| dev.id.clone()
                             children=move |dev| {
-                                let row_cls = if dev.is_current {
-                                    "mh-push-device-row mh-push-device-row--current"
-                                } else {
-                                    "mh-push-device-row"
+                                let dev_id = dev.id.clone();
+                                let dev_id_cls = dev_id.clone();
+                                let dev_id_icon = dev_id.clone();
+                                let dev_id_label = dev_id.clone();
+                                let dev_id_cur = dev_id.clone();
+                                let dev_id_meta = dev_id.clone();
+                                let dev_id_title = dev_id.clone();
+                                let dev_id_for_check = dev_id.clone();
+                                let dev_id_for_arm = dev_id.clone();
+                                let dev_id_for_confirm = dev_id.clone();
+                                let dev_id_for_busy = dev_id.clone();
+                                let initial_label = dev.device_label.clone();
+                                let initial_created = dev.created_at.clone();
+                                let initial_last_used = dev.last_used_at.clone();
+                                let initial_is_current = dev.is_current;
+                                let remove_btn_id = format!("push-dev-remove-{dev_id}");
+                                let cancel_btn_id = format!("push-dev-cancel-{dev_id}");
+
+                                let live_label = move || {
+                                    devices.with(|list| {
+                                        list.iter()
+                                            .find(|d| d.id == dev_id_label)
+                                            .map(|d| d.device_label.clone())
+                                            .unwrap_or_else(|| initial_label.clone())
+                                    })
                                 };
-                                let icon = push_device_icon(&dev.device_label);
-                                let (meta_line, meta_title) = format_device_timestamps(
-                                    &dev.created_at,
-                                    dev.last_used_at.as_deref(),
-                                );
-                                let dev_id_for_check = dev.id.clone();
-                                let dev_id_for_arm = dev.id.clone();
-                                let dev_id_for_confirm = dev.id.clone();
-                                let dev_id_for_busy = dev.id.clone();
-                                let dev_label_for_confirm = dev.device_label.clone();
-                                let dev_is_current = dev.is_current;
-                                let remove_btn_id = format!("push-dev-remove-{}", dev.id);
-                                let cancel_btn_id = format!("push-dev-cancel-{}", dev.id);
-                                let remove_aria = format!("Remove {}", dev.device_label);
-                                let confirm_group_aria =
-                                    format!("Confirm removing {}", dev.device_label);
-                                let confirm_btn_aria = format!("Remove {}", dev.device_label);
 
                                 view! {
-                                    <div class=row_cls role="listitem">
+                                    <div
+                                        class=move || {
+                                            let is_cur = devices.with(|list| {
+                                                list.iter()
+                                                    .find(|d| d.id == dev_id_cls)
+                                                    .map(|d| d.is_current)
+                                                    .unwrap_or(initial_is_current)
+                                            });
+                                            if is_cur {
+                                                "mh-push-device-row mh-push-device-row--current"
+                                            } else {
+                                                "mh-push-device-row"
+                                            }
+                                        }
+                                        role="listitem"
+                                    >
                                         <div class="mh-push-device-main">
                                             <span class="mh-push-device-icon" aria-hidden="true">
-                                                <Icon name=icon class="af-icon--sm" />
+                                                {move || {
+                                                    let lbl = devices.with(|list| {
+                                                        list.iter()
+                                                            .find(|d| d.id == dev_id_icon)
+                                                            .map(|d| d.device_label.clone())
+                                                            .unwrap_or_else(|| dev.device_label.clone())
+                                                    });
+                                                    view! { <Icon name=push_device_icon(&lbl) class="af-icon--sm" /> }
+                                                }}
                                             </span>
                                             <div class="mh-push-device-copy">
                                                 <div class="mh-push-device-title-row">
                                                     <span class="mh-push-device-label">
-                                                        {dev.device_label}
+                                                        {live_label.clone()}
                                                     </span>
-                                                    {dev.is_current.then(|| {
-                                                        view! {
+                                                    {move || {
+                                                        let is_cur = devices.with(|list| {
+                                                            list.iter()
+                                                                .find(|d| d.id == dev_id_cur)
+                                                                .map(|d| d.is_current)
+                                                                .unwrap_or(initial_is_current)
+                                                        });
+                                                        is_cur.then(|| view! {
                                                             <Chip tone="accent" xs=true>
                                                                 "This device"
                                                             </Chip>
-                                                        }
-                                                    })}
+                                                        })
+                                                    }}
                                                 </div>
                                                 <div
                                                     class="mh-push-device-meta"
-                                                    title=meta_title
+                                                    title=move || {
+                                                        devices.with(|list| {
+                                                            match list.iter().find(|d| d.id == dev_id_title) {
+                                                                Some(d) => format_device_timestamps(&d.created_at, d.last_used_at.as_deref()).1,
+                                                                None => format_device_timestamps(&initial_created, initial_last_used.as_deref()).1,
+                                                            }
+                                                        })
+                                                    }
                                                 >
-                                                    {meta_line}
+                                                    {move || {
+                                                        devices.with(|list| {
+                                                            match list.iter().find(|d| d.id == dev_id_meta) {
+                                                                Some(d) => format_device_timestamps(&d.created_at, d.last_used_at.as_deref()).0,
+                                                                None => format_device_timestamps(&dev.created_at, dev.last_used_at.as_deref()).0,
+                                                            }
+                                                        })
+                                                    }}
                                                 </div>
                                             </div>
                                         </div>
@@ -643,13 +718,12 @@ pub fn PushDevicesPanel(open: RwSignal<bool>, push_subscribed: RwSignal<bool>) -
                                                     .get()
                                                     .as_deref()
                                                     == Some(dev_id_for_check.as_str());
+                                                let cur_label = live_label();
                                                 if is_armed {
                                                     let id_confirm = dev_id_for_confirm.clone();
                                                     let id_busy = dev_id_for_busy.clone();
-                                                    let label_confirm =
-                                                        dev_label_for_confirm.clone();
-                                                    let group_label = confirm_group_aria.clone();
-                                                    let btn_aria = confirm_btn_aria.clone();
+                                                    let group_label = format!("Confirm removing {cur_label}");
+                                                    let btn_aria = format!("Remove {cur_label}");
                                                     let cancel_id = cancel_btn_id.clone();
                                                     let restore_remove_id = remove_btn_id.clone();
                                                     view! {
@@ -687,11 +761,7 @@ pub fn PushDevicesPanel(open: RwSignal<bool>, push_subscribed: RwSignal<bool>) -
                                                                     removing_id.get().is_some()
                                                                 }
                                                                 on:click=move |_| {
-                                                                    revoke_device(
-                                                                        id_confirm.clone(),
-                                                                        label_confirm.clone(),
-                                                                        dev_is_current,
-                                                                    );
+                                                                    revoke_device(id_confirm.clone());
                                                                 }
                                                             >
                                                                 {move || {
@@ -711,7 +781,7 @@ pub fn PushDevicesPanel(open: RwSignal<bool>, push_subscribed: RwSignal<bool>) -
                                                     .into_any()
                                                 } else {
                                                     let id_arm = dev_id_for_arm.clone();
-                                                    let aria = remove_aria.clone();
+                                                    let aria = format!("Remove {cur_label}");
                                                     let rm_id = remove_btn_id.clone();
                                                     let target_cancel_id = cancel_btn_id.clone();
                                                     view! {

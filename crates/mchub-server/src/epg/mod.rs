@@ -193,9 +193,11 @@ async fn fetch_cached_or_live(
 
     match jf::fetch_guide(state, auth, hours).await {
         jf::JfGuideOutcome::Ok(resp) => {
-            state
-                .epg
-                .insert_cache(user_id, hours, CachedEpgValue::Positive(resp.clone()));
+            if resp.jellyfin_error.is_none() {
+                state
+                    .epg
+                    .insert_cache(user_id, hours, CachedEpgValue::Positive(resp.clone()));
+            }
             Ok(resp)
         }
         jf::JfGuideOutcome::Unconfigured(resp) | jf::JfGuideOutcome::Unauthorized(resp) => Ok(resp),
@@ -210,9 +212,10 @@ async fn fetch_cached_or_live(
 
 async fn guide_handler(
     State(state): State<Arc<AppState>>,
-    auth: AuthUser,
+    mut auth: AuthUser,
     Query(params): Query<GuideQuery>,
 ) -> ApiResult<impl IntoResponse> {
+    crate::jellyfin::revalidate_session(&state, &mut auth, false).await?;
     let hours = parse_hours_param(params.hours.as_deref())?;
     let force_refresh = params
         .refresh

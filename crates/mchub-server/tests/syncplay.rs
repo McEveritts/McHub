@@ -691,7 +691,8 @@ async fn host_disconnect_auto_promotion_and_multitab_safety() {
     // Closing only Tab 1 of the host must NOT drop host or promote anyone.
     let _ = host_tab_1.close(None).await;
     drop(host_tab_1);
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    // Allow server drop handler to settle cleanly before verifying Tab 2 remains host.
+    tokio::time::sleep(Duration::from_millis(50)).await;
     // Host Tab 2 can still send host-only Play.
     send_client_msg(
         &mut host_tab_2,
@@ -913,17 +914,21 @@ async fn idle_room_reaper_removes_expired_empty_rooms() {
     let _ = recv_state(&mut ws).await;
     let _ = ws.close(None).await;
     drop(ws);
-    tokio::time::sleep(Duration::from_millis(80)).await;
 
     // Under normal 5-minute TTL, recently emptied room is NOT reaped yet.
     assert_eq!(srv.state.syncplay.reap_idle_rooms(), 0);
     assert_eq!(srv.state.syncplay.room_count(), 1);
 
-    // Once idle duration exceeds TTL, reaper deletes the room.
-    assert_eq!(
-        srv.state.syncplay.reap_idle_rooms_with_ttl(Duration::ZERO),
-        1
-    );
+    // Poll cleanly until server-side WsRoomConnGuard has dropped and Duration::ZERO reaps the room.
+    let mut reaped = 0;
+    for _ in 0..100 {
+        reaped = srv.state.syncplay.reap_idle_rooms_with_ttl(Duration::ZERO);
+        if reaped == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(reaped, 1, "expected idle room to be reaped once WS closed");
     assert_eq!(srv.state.syncplay.room_count(), 0);
 
     // Connecting WS to the reaped room now fails with HTTP 404.
@@ -1017,4 +1022,78 @@ async fn unauthorized_and_bad_origin_ws_rejected() {
         Err(WsError::Http(resp)) => assert_eq!(resp.status(), 404),
         other => panic!("expected 404 for unknown room WS, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn per_user_room_cap_and_zero_conn_host_eviction_work() {
+    let srv = spawn_test_server().await;
+    let client = http_client();
+    let (alex_cookie, alex_sess) = login_demo(&client, &srv, "alex").await;
+    let (sam_cookie, sam_sess) = login_demo(&client, &srv, "sam").await;
+
+    // Alex creates 4 rooms (per-user hosted limit) — 5th is rejected with 429, while Sam can still create.
+    let mut first_code = String::new();
+    for i in 0..4 {
+        let room = create_room_api(
+            &client,
+            &srv,
+            &alex_cookie,
+            &CreateSyncPlayRoomRequest {
+                item_id: format!("movie-cap-{i}"),
+                item_title: Some(format!("Cap {i}")),
+                shared_controls: false,
+                position_ticks: 0,
+                is_paused: true,
+            },
+        )
+        .await;
+        if i == 0 {
+            first_code = room.code;
+        }
+    }
+
+    let fifth = client
+        .post(srv.url("/api/hub/syncplay/rooms"))
+        .header(reqwest::header::COOKIE, &alex_cookie)
+        .header(reqwest::header::ORIGIN, &srv.origin)
+        .json(&CreateSyncPlayRoomRequest {
+            item_id: "movie-cap-5".into(),
+            item_title: Some("Cap 5".into()),
+            shared_controls: false,
+            position_ticks: 0,
+            is_paused: true,
+        })
+        .send()
+        .await
+        .expect("5th create");
+    assert_eq!(fifth.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+
+    // Another user (Sam) is NOT locked out by Alex hitting their per-user hosted cap.
+    let sam_room = create_room_api(
+        &client,
+        &srv,
+        &sam_cookie,
+        &CreateSyncPlayRoomRequest {
+            item_id: "movie-sam".into(),
+            item_title: Some("Sam Room".into()),
+            shared_controls: false,
+            position_ticks: 0,
+            is_paused: true,
+        },
+    )
+    .await;
+    assert_eq!(sam_room.host_user_id, sam_sess.user.id);
+
+    // Sam joins Alex's first room (where Alex has 0 WS connections).
+    let mut sam_ws = connect_syncplay_ws(&srv, &first_code, &sam_cookie).await;
+    let (initial, _, _, _) = recv_state(&mut sam_ws).await;
+    assert_eq!(initial.host_user_id, alex_sess.user.id);
+    assert_eq!(initial.participants.len(), 2);
+
+    // Banning / disconnecting Alex immediately evicts the 0-conn creator and promotes Sam to host.
+    srv.state.syncplay.disconnect_user(&alex_sess.user.id);
+    let (promoted, _, _, summary) = recv_state(&mut sam_ws).await;
+    assert_eq!(promoted.host_user_id, sam_sess.user.id);
+    assert_eq!(promoted.participants.len(), 1);
+    assert!(summary.as_deref().unwrap_or("").contains("now host"));
 }

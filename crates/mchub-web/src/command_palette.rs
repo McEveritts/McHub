@@ -291,6 +291,7 @@ pub fn is_safe_palette_path(raw: &str) -> bool {
         || trimmed.starts_with("/\\")
         || trimmed.contains('\r')
         || trimmed.contains('\n')
+        || trimmed.contains('\t')
         || trimmed.contains('\0')
     {
         return false;
@@ -1512,6 +1513,10 @@ pub fn CommandPalette(open: RwSignal<bool>) -> impl IntoView {
     let media_fetched_q = RwSignal::new(None::<String>);
     let chat_fetched_q = RwSignal::new(None::<String>);
     let issues_fetched_q = RwSignal::new(None::<String>);
+    let media_inflight_q = RwSignal::new(None::<String>);
+    let chat_inflight_q = RwSignal::new(None::<String>);
+    let issues_inflight_q = RwSignal::new(None::<String>);
+    let debouncing = RwSignal::new(false);
 
     let open_seq = RwSignal::new(0u64);
     let debounce_seq = RwSignal::new(0u64);
@@ -1536,16 +1541,33 @@ pub fn CommandPalette(open: RwSignal<bool>) -> impl IntoView {
         media_canceler.with_value(RequestCanceler::abort);
         chat_canceler.with_value(RequestCanceler::abort);
         issues_canceler.with_value(RequestCanceler::abort);
+        let _ = media_inflight_q.try_set(None);
+        let _ = chat_inflight_q.try_set(None);
+        let _ = issues_inflight_q.try_set(None);
+        if media_state.with_untracked(|s| matches!(s, GroupLoadState::Loading)) {
+            let _ = media_state.try_set(GroupLoadState::Idle);
+        }
+        if chat_state.with_untracked(|s| matches!(s, GroupLoadState::Loading)) {
+            let _ = chat_state.try_set(GroupLoadState::Idle);
+        }
+        if issues_state.with_untracked(|s| matches!(s, GroupLoadState::Loading)) {
+            let _ = issues_state.try_set(GroupLoadState::Idle);
+        }
     };
 
     let abort_all_requests = move || {
         abort_query_requests();
         live_canceler.with_value(RequestCanceler::abort);
+        if live_state.with_untracked(|s| matches!(s, GroupLoadState::Loading)) {
+            let _ = live_state.try_set(GroupLoadState::Idle);
+        }
     };
 
     let fetch_media = move |q: String| {
         let seq = media_seq.try_get_untracked().unwrap_or(0).wrapping_add(1);
         let _ = media_seq.try_set(seq);
+        let _ = media_fetched_q.try_set(None);
+        let _ = media_inflight_q.try_set(Some(q.clone()));
         let _ = media_state.try_set(GroupLoadState::Loading);
         let canceler = media_canceler.get_value();
         let url = format!(
@@ -1562,6 +1584,7 @@ pub fn CommandPalette(open: RwSignal<bool>) -> impl IntoView {
             {
                 return;
             }
+            let _ = media_inflight_q.try_set(None);
             match outcome {
                 Ok(resp) => {
                     let jf_err = resp.jellyfin_error.filter(|msg| !msg.trim().is_empty());
@@ -1587,6 +1610,8 @@ pub fn CommandPalette(open: RwSignal<bool>) -> impl IntoView {
     let fetch_chat = move |q: String| {
         let seq = chat_seq.try_get_untracked().unwrap_or(0).wrapping_add(1);
         let _ = chat_seq.try_set(seq);
+        let _ = chat_fetched_q.try_set(None);
+        let _ = chat_inflight_q.try_set(Some(q.clone()));
         let _ = chat_state.try_set(GroupLoadState::Loading);
         let canceler = chat_canceler.get_value();
         let url = format!(
@@ -1603,6 +1628,7 @@ pub fn CommandPalette(open: RwSignal<bool>) -> impl IntoView {
             {
                 return;
             }
+            let _ = chat_inflight_q.try_set(None);
             match outcome {
                 Ok(resp) => {
                     let _ = chat_state.try_set(GroupLoadState::Ready(resp.messages));
@@ -1619,6 +1645,8 @@ pub fn CommandPalette(open: RwSignal<bool>) -> impl IntoView {
     let fetch_issues = move |q: String| {
         let seq = issues_seq.try_get_untracked().unwrap_or(0).wrapping_add(1);
         let _ = issues_seq.try_set(seq);
+        let _ = issues_fetched_q.try_set(None);
+        let _ = issues_inflight_q.try_set(Some(q.clone()));
         let _ = issues_state.try_set(GroupLoadState::Loading);
         let canceler = issues_canceler.get_value();
         let url = format!(
@@ -1635,6 +1663,7 @@ pub fn CommandPalette(open: RwSignal<bool>) -> impl IntoView {
             {
                 return;
             }
+            let _ = issues_inflight_q.try_set(None);
             match outcome {
                 Ok(resp) => {
                     let _ = issues_state.try_set(GroupLoadState::Ready(resp.issues));
@@ -1684,6 +1713,7 @@ pub fn CommandPalette(open: RwSignal<bool>) -> impl IntoView {
     };
 
     let dispatch_selected_sources = move |norm_q: String, cat: PaletteCategory| {
+        let _ = debouncing.try_set(false);
         if norm_q.is_empty() {
             if cat == PaletteCategory::LiveTv {
                 ensure_live_loaded(false);
@@ -1692,27 +1722,60 @@ pub fn CommandPalette(open: RwSignal<bool>) -> impl IntoView {
         }
 
         if cat.includes(PaletteCategory::Media) {
-            if media_fetched_q.try_get_untracked().flatten().as_deref() != Some(norm_q.as_str()) {
+            let ready_for_q = media_state.with_untracked(|s| matches!(s, GroupLoadState::Ready(_)))
+                && media_fetched_q.try_get_untracked().flatten().as_deref()
+                    == Some(norm_q.as_str());
+            let inflight_for_q = media_state
+                .with_untracked(|s| matches!(s, GroupLoadState::Loading))
+                && media_inflight_q.try_get_untracked().flatten().as_deref()
+                    == Some(norm_q.as_str());
+            if !ready_for_q && !inflight_for_q {
                 fetch_media(norm_q.clone());
             }
         } else {
             media_canceler.with_value(RequestCanceler::abort);
+            let _ = media_inflight_q.try_set(None);
+            if media_state.with_untracked(|s| matches!(s, GroupLoadState::Loading)) {
+                let _ = media_state.try_set(GroupLoadState::Idle);
+            }
         }
 
         if cat.includes(PaletteCategory::Chat) {
-            if chat_fetched_q.try_get_untracked().flatten().as_deref() != Some(norm_q.as_str()) {
+            let ready_for_q = chat_state.with_untracked(|s| matches!(s, GroupLoadState::Ready(_)))
+                && chat_fetched_q.try_get_untracked().flatten().as_deref() == Some(norm_q.as_str());
+            let inflight_for_q = chat_state
+                .with_untracked(|s| matches!(s, GroupLoadState::Loading))
+                && chat_inflight_q.try_get_untracked().flatten().as_deref()
+                    == Some(norm_q.as_str());
+            if !ready_for_q && !inflight_for_q {
                 fetch_chat(norm_q.clone());
             }
         } else {
             chat_canceler.with_value(RequestCanceler::abort);
+            let _ = chat_inflight_q.try_set(None);
+            if chat_state.with_untracked(|s| matches!(s, GroupLoadState::Loading)) {
+                let _ = chat_state.try_set(GroupLoadState::Idle);
+            }
         }
 
         if cat.includes(PaletteCategory::Issues) {
-            if issues_fetched_q.try_get_untracked().flatten().as_deref() != Some(norm_q.as_str()) {
+            let ready_for_q = issues_state
+                .with_untracked(|s| matches!(s, GroupLoadState::Ready(_)))
+                && issues_fetched_q.try_get_untracked().flatten().as_deref()
+                    == Some(norm_q.as_str());
+            let inflight_for_q = issues_state
+                .with_untracked(|s| matches!(s, GroupLoadState::Loading))
+                && issues_inflight_q.try_get_untracked().flatten().as_deref()
+                    == Some(norm_q.as_str());
+            if !ready_for_q && !inflight_for_q {
                 fetch_issues(norm_q.clone());
             }
         } else {
             issues_canceler.with_value(RequestCanceler::abort);
+            let _ = issues_inflight_q.try_set(None);
+            if issues_state.with_untracked(|s| matches!(s, GroupLoadState::Loading)) {
+                let _ = issues_state.try_set(GroupLoadState::Idle);
+            }
         }
 
         if cat.includes(PaletteCategory::LiveTv) {
@@ -1721,6 +1784,7 @@ pub fn CommandPalette(open: RwSignal<bool>) -> impl IntoView {
     };
 
     let clear_search_states = move || {
+        let _ = debouncing.try_set(false);
         abort_query_requests();
         let _ = media_seq.try_update(|s| *s = s.wrapping_add(1));
         let _ = chat_seq.try_update(|s| *s = s.wrapping_add(1));
@@ -1750,6 +1814,7 @@ pub fn CommandPalette(open: RwSignal<bool>) -> impl IntoView {
             return;
         }
 
+        let _ = debouncing.try_set(true);
         abort_query_requests();
         spawn_local(async move {
             TimeoutFuture::new(DEBOUNCE_MS).await;
@@ -1758,6 +1823,7 @@ pub fn CommandPalette(open: RwSignal<bool>) -> impl IntoView {
             {
                 return;
             }
+            let _ = debouncing.try_set(false);
             let cat = category.try_get_untracked().unwrap_or(PaletteCategory::All);
             dispatch_selected_sources(norm, cat);
         });
@@ -1766,6 +1832,7 @@ pub fn CommandPalette(open: RwSignal<bool>) -> impl IntoView {
     let run_search_now = move |raw: String, cat: PaletteCategory| {
         let norm = normalize_query(&raw);
         let _ = debounce_seq.try_update(|s| *s = s.wrapping_add(1));
+        let _ = debouncing.try_set(false);
         let _ = active_index.try_set(Some(0));
         if norm.is_empty() {
             clear_search_states();
@@ -1820,6 +1887,7 @@ pub fn CommandPalette(open: RwSignal<bool>) -> impl IntoView {
             });
         } else if !is_open && prev == Some(true) {
             let _ = debounce_seq.try_update(|s| *s = s.wrapping_add(1));
+            let _ = debouncing.try_set(false);
             abort_all_requests();
             let _ = media_seq.try_update(|s| *s = s.wrapping_add(1));
             let _ = chat_seq.try_update(|s| *s = s.wrapping_add(1));
@@ -2034,10 +2102,13 @@ pub fn CommandPalette(open: RwSignal<bool>) -> impl IntoView {
         if q.is_empty() {
             return error_notes.join(" ");
         }
-        if any_loading.get() {
+        if debouncing.get() || any_loading.get() {
             return format!("Searching for {q}…");
         }
         let count = total_options.get();
+        if count == 0 && !error_notes.is_empty() {
+            return error_notes.join(" ");
+        }
         let mut msg = if count == 0 {
             format!("No results for {q}.")
         } else if count == 1 {
@@ -2172,9 +2243,7 @@ pub fn CommandPalette(open: RwSignal<bool>) -> impl IntoView {
                                         aria-pressed=move || is_active().to_string()
                                         on:click=move |_| {
                                             category.set(tab);
-                                            active_index.set(Some(0));
-                                            let norm = normalized_query.get_untracked();
-                                            dispatch_selected_sources(norm, tab);
+                                            run_search_now(query.get_untracked(), tab);
                                             if let Some(input) = input_ref.get_untracked() {
                                                 let _ = input.focus();
                                             }
@@ -2268,11 +2337,23 @@ pub fn CommandPalette(open: RwSignal<bool>) -> impl IntoView {
                         {move || {
                             let q = normalized_query.get();
                             let groups = groups_memo.get();
+                            let has_errors = groups.iter().any(|g| g.error.is_some());
                             let visible_groups: Vec<PaletteGroupView> = groups
                                 .into_iter()
                                 .filter(|g| g.loading || !g.options.is_empty())
                                 .collect();
                             if !q.is_empty() && visible_groups.is_empty() {
+                                if debouncing.get() {
+                                    return view! {
+                                        <div class="mh-palette-empty" role="presentation">
+                                            <p class="mh-palette-empty-hint">"Searching…"</p>
+                                        </div>
+                                    }
+                                    .into_any();
+                                }
+                                if has_errors {
+                                    return ().into_any();
+                                }
                                 let cat_label = category.get().label();
                                 let hint = if category.get() == PaletteCategory::All {
                                     format!("Nothing matched “{q}”. Try a shorter word or another category.")

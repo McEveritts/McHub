@@ -451,7 +451,7 @@ fn ProgramDetailModal(
         let current = selected.get();
         let is_open = current.is_some();
         if let Some(ref item) = current {
-            last_prog_id.set_value(Some(item.program.id.clone()));
+            last_prog_id.set_value(Some(format!("{}-{}", item.channel.id, item.program.id)));
         }
         if is_open && prev != Some(true) {
             trigger_el.set_value(active_html_element());
@@ -465,7 +465,7 @@ fn ProgramDetailModal(
             let fallbacks = last_prog_id
                 .try_get_value()
                 .flatten()
-                .map(|pid| vec![format!("epg-prog-{pid}"), format!("epg-m-prog-{pid}")])
+                .map(|key| vec![format!("epg-prog-{key}"), format!("epg-m-prog-{key}")])
                 .unwrap_or_default();
             restore_focus(trigger_el, &fallbacks);
         }
@@ -877,6 +877,30 @@ pub fn EpgPage() -> impl IntoView {
 
     let has_active_filters = Memo::new(move |_| {
         category.get() != EpgCategory::All || !search_query.get().trim().is_empty()
+    });
+
+    // Derived signature of currently airing program IDs per channel so mobile cards
+    // roll over cleanly when a show starts/ends without rebuilding on every 30s clock tick.
+    let active_airing_key = Memo::new(move |_| {
+        let now = now_ms.get();
+        filtered_channels.with(|rows| {
+            rows.iter()
+                .map(|row| {
+                    let airing_id = row
+                        .channel
+                        .programs
+                        .iter()
+                        .find(|p| {
+                            matches!(
+                                (iso_to_ms(&p.start_at), iso_to_ms(&p.end_at)),
+                                (Some(s), Some(e)) if now >= s && now < e
+                            )
+                        })
+                        .map(|p| p.id.clone());
+                    (row.channel.id.clone(), airing_id)
+                })
+                .collect::<Vec<_>>()
+        })
     });
 
     let clear_filters = move |_| {
@@ -1333,7 +1357,7 @@ pub fn EpgPage() -> impl IntoView {
                                                                     || matched_ids.iter().any(|id| id == &prog.id);
                                                                 let meta_for_click = ch_meta.clone();
                                                                 let prog_for_click = prog.clone();
-                                                                let btn_id = format!("epg-prog-{}", prog.id);
+                                                                let btn_id = format!("epg-prog-{}-{}", ch_meta.id, prog.id);
                                                                 let time_span = format!(
                                                                     "{}–{}",
                                                                     fmt_short_time(&prog.start_at),
@@ -1490,6 +1514,7 @@ pub fn EpgPage() -> impl IntoView {
                         >
                             {move || {
                                 let _ = agenda_epoch.get();
+                                let _ = active_airing_key.get();
                                 let now = now_ms.get_untracked();
                                 rows_mobile
                                     .clone()
@@ -1583,7 +1608,7 @@ pub fn EpgPage() -> impl IntoView {
                                                 {on_now.map(|prog| {
                                                     let meta_click = ch_meta.clone();
                                                     let prog_click = prog.clone();
-                                                    let btn_id = format!("epg-m-prog-{}", prog.id);
+                                                    let btn_id = format!("epg-m-prog-{}-{}", ch_meta.id, prog.id);
                                                     let p_start = iso_to_ms(&prog.start_at).unwrap_or(0.0);
                                                     let p_end = iso_to_ms(&prog.end_at).unwrap_or(0.0);
                                                     let time_range = format!(
@@ -1680,7 +1705,7 @@ pub fn EpgPage() -> impl IntoView {
                                                 {up_next.map(|prog| {
                                                     let meta_click = ch_meta.clone();
                                                     let prog_click = prog.clone();
-                                                    let btn_id = format!("epg-m-prog-{}", prog.id);
+                                                    let btn_id = format!("epg-m-prog-{}-{}", ch_meta.id, prog.id);
                                                     let start_t = fmt_short_time(&prog.start_at);
                                                     view! {
                                                         <button
@@ -1732,7 +1757,7 @@ pub fn EpgPage() -> impl IntoView {
                                                                     .map(|prog| {
                                                                         let meta_click = ch_meta.clone();
                                                                         let prog_click = prog.clone();
-                                                                        let btn_id = format!("epg-m-prog-{}", prog.id);
+                                                                        let btn_id = format!("epg-m-prog-{}-{}", ch_meta.id, prog.id);
                                                                         let start_t = fmt_short_time(&prog.start_at);
                                                                         view! {
                                                                             <button
