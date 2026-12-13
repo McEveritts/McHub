@@ -15257,6 +15257,65 @@ html[data-theme="light"] .mh-player {
 /* === END: Command palette === */
 
 /* === BEGIN: S3 backups phase 2 === */
+.mh-s3-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.mh-s3-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.mh-s3-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--af-radius-sm);
+  background-color: var(--af-v2-surface-1);
+  border: 1px solid var(--af-v2-warn-hairline);
+}
+
+.mh-s3-confirm-copy {
+  margin: 0;
+  font-size: var(--af-ts-sm);
+  color: var(--af-v2-fg-body);
+}
+
+.mh-s3-confirm-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.mh-s3-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--af-ts-xs);
+  font-weight: 600;
+  color: var(--af-fg-muted);
+}
+
+.mh-s3-env-list {
+  white-space: pre-wrap;
+  line-height: 1.55;
+}
+
+@media (max-width: 720px) {
+  .mh-s3-actions .af-v2-btn,
+  .mh-s3-confirm-actions .af-v2-btn {
+    min-height: 44px;
+  }
+}
 /* === END: S3 backups phase 2 === */
 
 /* === BEGIN: Push devices === */
