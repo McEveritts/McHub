@@ -968,6 +968,7 @@ impl AppContext {
             .ws_outbound_queue
             .try_with_value(|q| q.borrow_mut().clear());
         let _ = self.pending_sync.try_with_value(|q| q.borrow_mut().clear());
+        crate::player::clear_pending_player_prefs_sync();
     }
 
     pub fn handle_session_expired(&self) {

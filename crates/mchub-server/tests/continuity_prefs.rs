@@ -635,7 +635,37 @@ async fn websocket_workspace_sync_propagates_clamped_player_prefs_and_rich_watch
     assert!(phone_watch_sync.0.follow_live_devices);
     assert_eq!(phone_watch_sync.1, "Living Room TV");
 
+    // Phone then browses to `/discuss?channel=tv`, advancing global `last_path` / `last_activity_summary`
+    // while TV stays actively watching `/watch/demo-movie-1`.
+    send_ws(
+        &mut ws_phone,
+        &WsClientEvent::SyncWorkspace {
+            patch: UpdateWorkspaceStateRequest {
+                device_id: "dev-phone".to_string(),
+                device_label: "Phone".to_string(),
+                form_factor: DeviceFormFactor::Phone,
+                last_path: Some("/discuss?channel=tv".to_string()),
+                last_activity_summary: Some("Chat · TV".to_string()),
+                ..Default::default()
+            },
+        },
+    )
+    .await;
+    let _ = wait_for_ws_event(&mut ws_tv, |ev| match ev {
+        WsServerEvent::WorkspaceStateSynced {
+            state,
+            origin_device_id,
+            ..
+        } if origin_device_id == "dev-phone" && state.last_path == "/discuss?channel=tv" => {
+            Some(state)
+        }
+        _ => None,
+    })
+    .await;
+
     // TV updates portable player prefs with out-of-range skip bounds (no route fields).
+    // Regression check: `chat.rs` must NOT overwrite TV's live `active_path` / `active_summary`
+    // with Phone's `"/discuss?channel=tv"` / `"Chat · TV"`.
     let mut raw_prefs = SyncedPlayerPrefs {
         skip_back_secs: 0,
         skip_forward_secs: 600,
@@ -678,13 +708,47 @@ async fn websocket_workspace_sync_propagates_clamped_player_prefs_and_rich_watch
     assert_eq!(clamped.subtitle_appearance.size, SubtitleSize::Large);
     assert_eq!(clamped.subtitle_appearance.color, SubtitleColor::Cyan);
     assert_eq!(clamped.autoplay_next, Some(true));
-    assert_eq!(phone_prefs_sync.last_path, "/watch/demo-movie-1");
-    assert_eq!(
-        phone_prefs_sync.last_activity_summary,
-        "Watching · Dune: Part Two"
-    );
+    assert_eq!(phone_prefs_sync.last_path, "/discuss?channel=tv");
+    assert_eq!(phone_prefs_sync.last_activity_summary, "Chat · TV");
 
-    // Newly connecting third device receives both the rich watch summary and clamped player prefs in SyncSnapshot.
+    // Verify `DevicesUpdated` broadcast immediately after prefs-only WS sync preserves TV's `/watch` activity.
+    let updated_devices = wait_for_ws_event(&mut ws_phone, |ev| match ev {
+        WsServerEvent::DevicesUpdated { devices } => Some(devices),
+        _ => None,
+    })
+    .await;
+    let tv_live = updated_devices
+        .iter()
+        .find(|d| d.device_id == "dev-tv")
+        .expect("dev-tv in DevicesUpdated");
+    assert_eq!(tv_live.active_path, "/watch/demo-movie-1");
+    assert_eq!(tv_live.active_summary, "Watching · Dune: Part Two");
+    let phone_live = updated_devices
+        .iter()
+        .find(|d| d.device_id == "dev-phone")
+        .expect("dev-phone in DevicesUpdated");
+    assert_eq!(phone_live.active_path, "/discuss?channel=tv");
+    assert_eq!(phone_live.active_summary, "Chat · TV");
+
+    // Verify REST `GET /api/hub/sync` also reflects TV's preserved `/watch` activity.
+    let rest_snap: SyncSnapshotResponse = client
+        .get(srv.url("/api/hub/sync"))
+        .header(header::COOKIE, &cookie)
+        .send()
+        .await
+        .expect("get sync after ws prefs")
+        .json()
+        .await
+        .expect("parse rest sync");
+    let tv_rest = rest_snap
+        .devices
+        .iter()
+        .find(|d| d.device_id == "dev-tv")
+        .expect("dev-tv in GET /api/hub/sync");
+    assert_eq!(tv_rest.active_path, "/watch/demo-movie-1");
+    assert_eq!(tv_rest.active_summary, "Watching · Dune: Part Two");
+
+    // Newly connecting third device receives clamped player prefs and accurate per-device activity in SyncSnapshot.
     let mut ws_tablet = connect_ws(&srv, &cookie).await;
     send_ws(
         &mut ws_tablet,
@@ -703,9 +767,13 @@ async fn websocket_workspace_sync_propagates_clamped_player_prefs_and_rich_watch
     })
     .await;
     assert_eq!(tablet_snap.state.player_prefs, Some(clamped));
-    assert_eq!(tablet_snap.state.last_path, "/watch/demo-movie-1");
-    assert_eq!(
-        tablet_snap.state.last_activity_summary,
-        "Watching · Dune: Part Two"
-    );
+    assert_eq!(tablet_snap.state.last_path, "/discuss?channel=tv");
+    assert_eq!(tablet_snap.state.last_activity_summary, "Chat · TV");
+    let tv_snap = tablet_snap
+        .devices
+        .iter()
+        .find(|d| d.device_id == "dev-tv")
+        .expect("dev-tv in tablet snapshot");
+    assert_eq!(tv_snap.active_path, "/watch/demo-movie-1");
+    assert_eq!(tv_snap.active_summary, "Watching · Dune: Part Two");
 }

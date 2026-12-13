@@ -311,14 +311,15 @@ impl PlayerController {
         let mut prefs = super::prefs::load_prefs();
         let instance_id = NEXT_CONTROLLER_ID.fetch_add(1, Ordering::Relaxed);
         let app_ctx = use_context::<crate::AppContext>();
-        if let Some(synced) = app_ctx
-            .and_then(|ctx| {
+        if let Some(synced) = app_ctx.and_then(|ctx| {
+            if ctx.has_pending_player_prefs() || super::prefs::has_pending_remote_sync() {
+                None
+            } else {
                 ctx.workspace_state
                     .try_with_untracked(|ws| ws.player_prefs)
                     .flatten()
-            })
-            .filter(|_| !super::prefs::has_pending_remote_sync())
-        {
+            }
+        }) {
             prefs = super::prefs::merge_synced_prefs(&prefs, &synced);
         }
         Self {
