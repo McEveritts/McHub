@@ -4,25 +4,32 @@ use std::cell::Cell;
 
 use gloo_timers::callback::Timeout;
 use leptos::prelude::*;
-use mchub_models::{MediaKind, MediaSegmentKind, SubtitleRenderer, PLAYER_PLAYBACK_RATES};
+use mchub_models::{
+    player_paths, MediaKind, MediaSegmentKind, RemoteSubtitleCandidate,
+    RemoteSubtitleDownloadRequest, RemoteSubtitleDownloadResponse, RemoteSubtitleSearchResponse,
+    SubtitleRenderer, PLAYER_PLAYBACK_RATES,
+};
 use wasm_bindgen::JsCast;
+use wasm_bindgen_futures::spawn_local;
 use web_sys::{Element, HtmlElement, KeyboardEvent, MouseEvent, PointerEvent};
 
+use crate::api::{api_post, get_json_cancellable, RequestCanceler};
 use crate::icons::{Icon, IconName};
 use crate::player::{
     clamp_subtitle_offset, AspectMode, PlayerController, QualityPreference, SegmentAction,
-    SubtitleAppearance, SubtitleBackground, SubtitleColor, SubtitleEdge, SubtitleFont,
-    SubtitlePosition, SubtitleSize,
+    SleepTimerMode, SubtitleAppearance, SubtitleBackground, SubtitleColor, SubtitleEdge,
+    SubtitleFont, SubtitlePosition, SubtitleSize, SLEEP_TIMER_MINUTE_PRESETS,
 };
 
 use super::format::{
     aspect_hint, aspect_label, clean_subtitle_label, compute_anchored_menu_right,
-    contains_whole_word_ci, format_bitrate, format_bitrate_f64, format_offset, format_rate_label,
-    quality_options, quality_summary, segment_action_label, segment_kind_label,
-    subtitle_renderer_badge, MINUS,
+    contains_whole_word_ci, default_subtitle_search_language, format_bitrate, format_bitrate_f64,
+    format_offset, format_rate_label, format_sleep_countdown, quality_options, quality_summary,
+    segment_action_label, segment_kind_label, sleep_timer_summary, subtitle_renderer_badge, MINUS,
+    SUBTITLE_SEARCH_LANGUAGES,
 };
 use super::state::{
-    focus_initial_in, handle_menu_arrow_keys, handle_radiogroup_arrow_keys,
+    focus_initial_in, handle_menu_arrow_keys, handle_radiogroup_arrow_keys, is_editable_target,
     is_portrait_bottom_sheet, trap_tab_focus, PlayerMenu, SettingsView, SubtitlesView, UiState,
 };
 use super::subtitles::{bg_attr, color_attr, edge_attr, effective_edge, font_attr, size_attr};
@@ -38,9 +45,11 @@ fn submenu_key(menu: PlayerMenu) -> Option<&'static str> {
         PlayerMenu::Settings(SettingsView::Version) => "version",
         PlayerMenu::Settings(SettingsView::SkipLengths) => "skip-lengths",
         PlayerMenu::Settings(SettingsView::Segments) => "segments",
+        PlayerMenu::Settings(SettingsView::SleepTimer) => "sleep-timer",
         PlayerMenu::Subtitles(SubtitlesView::Style) => "style",
         PlayerMenu::Subtitles(SubtitlesView::Offset) => "offset",
         PlayerMenu::Subtitles(SubtitlesView::Secondary) => "secondary",
+        PlayerMenu::Subtitles(SubtitlesView::Search) => "search",
         _ => return None,
     })
 }
@@ -51,6 +60,7 @@ fn menu_aria_label(menu: PlayerMenu) -> &'static str {
         PlayerMenu::Subtitles(SubtitlesView::Style) => "Subtitle appearance",
         PlayerMenu::Subtitles(SubtitlesView::Offset) => "Subtitle timing offset",
         PlayerMenu::Subtitles(SubtitlesView::Secondary) => "Secondary subtitle",
+        PlayerMenu::Subtitles(SubtitlesView::Search) => "Find subtitles online",
         PlayerMenu::Audio => "Audio track",
         PlayerMenu::Settings(SettingsView::Root) => "Playback settings",
         PlayerMenu::Settings(SettingsView::Quality) => "Quality settings",
@@ -59,6 +69,7 @@ fn menu_aria_label(menu: PlayerMenu) -> &'static str {
         PlayerMenu::Settings(SettingsView::Version) => "Video version",
         PlayerMenu::Settings(SettingsView::SkipLengths) => "Skip lengths",
         PlayerMenu::Settings(SettingsView::Segments) => "Skip segment behavior",
+        PlayerMenu::Settings(SettingsView::SleepTimer) => "Sleep timer",
     }
 }
 
@@ -147,6 +158,12 @@ fn SubtitlesMenu(controller: PlayerController, ui: UiState) -> impl IntoView {
     };
     let burn_in_only = move || selected_subtitle_is_burn_in_only(controller);
     let offset_label = move || format_offset(controller.subtitle_offset_secs.get());
+    let can_manage_subtitles = move || {
+        !controller.is_live.get()
+            && controller
+                .item
+                .with(|item| item.as_ref().is_some_and(|i| i.prefs.can_manage_subtitles))
+    };
 
     view! {
         <div class="mh-player-menu-head">
@@ -254,7 +271,13 @@ fn SubtitlesMenu(controller: PlayerController, ui: UiState) -> impl IntoView {
                 }
             </For>
 
-            <Show when=move || has_active_subtitle() || has_text_tracks()>
+            <Show when=move || tracks().is_empty()>
+                <p class="mh-player-menu-hint mh-player-menu-hint--padded">
+                    "No subtitle tracks are attached to this video yet."
+                </p>
+            </Show>
+
+            <Show when=move || has_active_subtitle() || has_text_tracks() || can_manage_subtitles()>
                 <div class="mh-player-menu-sep" role="separator"></div>
             </Show>
 
@@ -312,6 +335,31 @@ fn SubtitlesMenu(controller: PlayerController, ui: UiState) -> impl IntoView {
                         <span class="mh-player-menu-val-text">
                             {move || secondary_subtitle_summary(controller)}
                         </span>
+                        <Icon name=IconName::ChevronRight class="af-icon--sm" />
+                    </span>
+                </button>
+            </Show>
+
+            <Show when=can_manage_subtitles>
+                <button
+                    type="button"
+                    class="mh-player-menu-row mh-player-menu-row--nav"
+                    role="menuitem"
+                    data-opens-submenu="true"
+                    data-submenu="search"
+                    on:click=move |_| {
+                        ui.active_menu
+                            .set(Some(PlayerMenu::Subtitles(SubtitlesView::Search)));
+                    }
+                >
+                    <span class="mh-player-menu-leading">
+                        <Icon name=IconName::Search class="af-icon--sm" />
+                        <span class="mh-player-menu-label">"Find subtitles online"</span>
+                    </span>
+                    <span class="mh-player-menu-val">
+                        <Show when=move || controller.subtitles_refreshing.get()>
+                            <span class="mh-player-menu-val-text">"Updating…"</span>
+                        </Show>
                         <Icon name=IconName::ChevronRight class="af-icon--sm" />
                     </span>
                 </button>
@@ -655,6 +703,91 @@ fn SettingsRoot(controller: PlayerController, ui: UiState) -> impl IntoView {
                         }
                     >
                         {move || if ui.repeat_one.get() { "This video" } else { "Off" }}
+                    </span>
+                </button>
+            </Show>
+
+            <button
+                type="button"
+                class="mh-player-menu-row mh-player-menu-row--nav"
+                role="menuitem"
+                data-opens-submenu="true"
+                data-submenu="sleep-timer"
+                on:click=move |_| go(SettingsView::SleepTimer)
+            >
+                <span class="mh-player-menu-leading">
+                    <Icon name=IconName::Timer class="af-icon--sm" />
+                    <span class="mh-player-menu-label">"Sleep timer"</span>
+                </span>
+                <span class="mh-player-menu-val">
+                    <span class="mh-player-menu-val-text">
+                        {move || {
+                            sleep_timer_summary(
+                                controller.sleep_timer_mode.get(),
+                                controller.sleep_timer_remaining_secs.get(),
+                            )
+                        }}
+                    </span>
+                    <Icon name=IconName::ChevronRight class="af-icon--sm" />
+                </span>
+            </button>
+
+            <Show when=move || !is_live()>
+                <div class="mh-player-menu-sep" role="separator"></div>
+
+                <button
+                    type="button"
+                    class="mh-player-menu-row mh-player-menu-row--nav"
+                    role="menuitemcheckbox"
+                    aria-checked=move || controller.is_favorite.get().to_string()
+                    disabled=move || controller.favorite_busy.get()
+                    on:click=move |_| controller.toggle_favorite()
+                >
+                    <span class="mh-player-menu-leading">
+                        {move || {
+                            if controller.is_favorite.get() {
+                                view! { <Icon name=IconName::Heart class="af-icon--sm af-icon--filled mh-player-fav-icon--active" /> }.into_any()
+                            } else {
+                                view! { <Icon name=IconName::Heart class="af-icon--sm" /> }.into_any()
+                            }
+                        }}
+                        <span class="mh-player-menu-label">"Favorite"</span>
+                    </span>
+                    <span
+                        class=move || {
+                            if controller.is_favorite.get() {
+                                "mh-player-state-pill mh-player-state-pill--on"
+                            } else {
+                                "mh-player-state-pill"
+                            }
+                        }
+                    >
+                        {move || if controller.is_favorite.get() { "Saved" } else { "Off" }}
+                    </span>
+                </button>
+
+                <button
+                    type="button"
+                    class="mh-player-menu-row mh-player-menu-row--nav"
+                    role="menuitemcheckbox"
+                    aria-checked=move || controller.is_played.get().to_string()
+                    disabled=move || controller.played_busy.get()
+                    on:click=move |_| controller.toggle_played()
+                >
+                    <span class="mh-player-menu-leading">
+                        <Icon name=IconName::CheckCircle class="af-icon--sm" />
+                        <span class="mh-player-menu-label">"Watched"</span>
+                    </span>
+                    <span
+                        class=move || {
+                            if controller.is_played.get() {
+                                "mh-player-state-pill mh-player-state-pill--on"
+                            } else {
+                                "mh-player-state-pill"
+                            }
+                        }
+                    >
+                        {move || if controller.is_played.get() { "Watched" } else { "Unwatched" }}
                     </span>
                 </button>
             </Show>
@@ -1416,6 +1549,449 @@ fn SecondarySubtitleSubmenu(
 }
 
 #[component]
+fn SubtitleSearchSubmenu(
+    controller: PlayerController,
+    ui: UiState,
+    back: Callback<()>,
+) -> impl IntoView {
+    let default_lang = controller.item.with_untracked(|opt| {
+        default_subtitle_search_language(
+            opt.as_ref()
+                .and_then(|i| i.prefs.subtitle_language.as_deref()),
+        )
+    });
+    let language = RwSignal::new(default_lang.to_string());
+    let results = RwSignal::new(Vec::<RemoteSubtitleCandidate>::new());
+    let searching = RwSignal::new(false);
+    let searched = RwSignal::new(false);
+    let search_error = RwSignal::new(Option::<String>::None);
+    let download_error = RwSignal::new(Option::<String>::None);
+    let downloading_id = RwSignal::new(Option::<String>::None);
+    let downloaded_ids = RwSignal::new(Vec::<String>::new());
+    let search_seq = RwSignal::new(0u64);
+    let canceler = StoredValue::new_local(RequestCanceler::new());
+
+    on_cleanup(move || {
+        let _ = canceler.try_with_value(RequestCanceler::abort);
+    });
+
+    let current_item_id = move || {
+        controller
+            .item
+            .try_with_untracked(|opt| opt.as_ref().map(|i| i.item.id.clone()))
+            .flatten()
+            .filter(|id| !id.trim().is_empty())
+    };
+
+    let run_search = move || {
+        let Some(item_id) = current_item_id() else {
+            return;
+        };
+        let lang = language
+            .try_get_untracked()
+            .unwrap_or_else(|| "eng".to_string());
+        let next_seq = search_seq.try_get_untracked().unwrap_or(0).wrapping_add(1);
+        let _ = search_seq.try_set(next_seq);
+        let _ = searching.try_set(true);
+        let _ = search_error.try_set(None);
+        let _ = download_error.try_set(None);
+
+        let Some(req_canceler) = canceler.try_get_value() else {
+            return;
+        };
+        let url = player_paths::subtitle_search(&item_id, &lang);
+        spawn_local(async move {
+            let Some(outcome) =
+                get_json_cancellable::<RemoteSubtitleSearchResponse>(&url, &req_canceler).await
+            else {
+                return;
+            };
+            if search_seq.try_get_untracked() != Some(next_seq) {
+                return;
+            }
+            match outcome {
+                Ok(resp) => {
+                    let count = resp.results.len();
+                    let _ = results.try_set(resp.results);
+                    let _ = searched.try_set(true);
+                    let _ = search_error.try_set(None);
+                    ui.announce(if count == 0 {
+                        "No subtitles found".to_string()
+                    } else if count == 1 {
+                        "Found 1 subtitle".to_string()
+                    } else {
+                        format!("Found {count} subtitles")
+                    });
+                }
+                Err(err) => {
+                    let _ = search_error.try_set(Some(err.message));
+                }
+            }
+            let _ = searching.try_set(false);
+        });
+    };
+
+    let download_candidate = move |sub_id: String, sub_name: String| {
+        if downloading_id
+            .try_with_untracked(Option::is_some)
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let Some(item_id) = current_item_id() else {
+            return;
+        };
+        let _ = downloading_id.try_set(Some(sub_id.clone()));
+        let _ = download_error.try_set(None);
+        let url = player_paths::subtitle_download(&item_id);
+        let req = RemoteSubtitleDownloadRequest {
+            subtitle_id: sub_id.clone(),
+        };
+        spawn_local(async move {
+            match api_post::<RemoteSubtitleDownloadRequest, RemoteSubtitleDownloadResponse>(
+                &url, &req,
+            )
+            .await
+            {
+                Ok(_) => {
+                    let _ = downloaded_ids.try_update(|ids| {
+                        if !ids.contains(&sub_id) {
+                            ids.push(sub_id.clone());
+                        }
+                    });
+                    ui.announce(format!(
+                        "Downloaded {sub_name}. Checking for new subtitle tracks."
+                    ));
+                    controller.refresh_subtitles();
+                }
+                Err(err) => {
+                    let _ = download_error.try_set(Some(err.message));
+                }
+            }
+            let _ = downloading_id.try_set(None);
+        });
+    };
+
+    view! {
+        <SubmenuHeader
+            title="Find subtitles online"
+            back_label="Back to subtitles"
+            on_back=back
+            controller=controller
+            ui=ui
+        />
+        <div class="mh-player-menu-body mh-player-subsearch af-v2-scroll">
+            <div class="mh-player-subsearch-bar">
+                <label class="af-sr-only" for="mhp-subsearch-lang">"Subtitle language"</label>
+                <select
+                    id="mhp-subsearch-lang"
+                    class="af-v2-select mh-player-subsearch-select"
+                    prop:value=move || language.get()
+                    on:change=move |ev| language.set(event_target_value(&ev))
+                >
+                    {SUBTITLE_SEARCH_LANGUAGES
+                        .iter()
+                        .map(|(code, label)| {
+                            view! { <option value=*code>{*label}</option> }
+                        })
+                        .collect_view()}
+                </select>
+                <button
+                    type="button"
+                    class="af-v2-btn af-v2-btn--primary mh-player-subsearch-go"
+                    disabled=move || searching.get()
+                    on:click=move |_| run_search()
+                >
+                    <Icon name=IconName::Search class="af-icon--sm" />
+                    <span>{move || if searching.get() { "Searching…" } else { "Search" }}</span>
+                </button>
+            </div>
+
+            <Show when=move || controller.subtitles_refreshing.get()>
+                <div class="mh-player-subsearch-status" role="status" aria-live="polite">
+                    <span class="mh-spinner mh-player-spinner--sm" aria-hidden="true"></span>
+                    <span>"Refreshing subtitle tracks…"</span>
+                </div>
+            </Show>
+
+            <Show when=move || !controller.subtitles_refreshing.get() && !downloaded_ids.with(Vec::is_empty)>
+                <div class="mh-player-subsearch-ready">
+                    <span>"Subtitle added to this video."</span>
+                    <button
+                        type="button"
+                        class="mh-player-menu-link"
+                        on:click=move |_| back.run(())
+                    >
+                        "View tracks"
+                    </button>
+                </div>
+            </Show>
+
+            {move || {
+                search_error.get().map(|err| {
+                    view! {
+                        <p class="mh-player-subsearch-error" role="alert">{err}</p>
+                    }
+                })
+            }}
+
+            {move || {
+                download_error.get().map(|err| {
+                    view! {
+                        <p class="mh-player-subsearch-error" role="alert">{err}</p>
+                    }
+                })
+            }}
+
+            <Show when=move || searching.get()>
+                <div class="mh-player-subsearch-status" role="status" aria-live="polite">
+                    <span class="mh-spinner mh-player-spinner--sm" aria-hidden="true"></span>
+                    <span>"Searching subtitle providers…"</span>
+                </div>
+            </Show>
+
+            <Show when=move || !searching.get() && searched.get() && results.with(Vec::is_empty)>
+                <p class="mh-player-menu-hint">
+                    "No subtitles found — ask your server admin if subtitle providers are configured"
+                </p>
+            </Show>
+
+            <Show when=move || !searching.get() && !results.with(Vec::is_empty)>
+                <ul class="mh-player-subsearch-list" aria-label="Subtitle search results">
+                    <For
+                        each=move || results.get()
+                        key=|cand| cand.id.clone()
+                        let:cand
+                    >
+                        {
+                            let id = StoredValue::new(cand.id.clone());
+                            let name_for_dl = StoredValue::new(cand.name.clone());
+                            let is_downloading = move || {
+                                let cur_id = id.get_value();
+                                downloading_id.with(|d| d.as_deref() == Some(cur_id.as_str()))
+                            };
+                            let is_downloaded = move || {
+                                let cur_id = id.get_value();
+                                downloaded_ids.with(|list| list.iter().any(|x| x == &cur_id))
+                            };
+                            let mut meta_parts: Vec<String> = Vec::new();
+                            if let Some(prov) = cand
+                                .provider
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                meta_parts.push(prov.to_string());
+                            }
+                            if let Some(fmt) = cand
+                                .format
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                meta_parts.push(fmt.to_ascii_uppercase());
+                            }
+                            if let Some(dl_count) = cand.download_count.filter(|c| *c > 0) {
+                                meta_parts.push(format!("{dl_count} downloads"));
+                            }
+                            let meta_line = (!meta_parts.is_empty()).then(|| meta_parts.join(" · "));
+                            let has_tags =
+                                cand.is_hash_match || cand.is_forced || cand.is_hearing_impaired;
+                            let aria_dl = format!("Download {}", cand.name);
+
+                            view! {
+                                <li class="mh-player-subsearch-row">
+                                    <div class="mh-player-subsearch-copy">
+                                        <span class="mh-player-subsearch-name">{cand.name}</span>
+                                        {meta_line.map(|m| view! {
+                                            <span class="mh-player-menu-sub">{m}</span>
+                                        })}
+                                        {has_tags.then(|| view! {
+                                            <span class="mh-player-menu-tags">
+                                                {cand.is_hash_match.then(|| view! {
+                                                    <span class="mh-player-tag" data-tone="ok">"Hash match"</span>
+                                                })}
+                                                {cand.is_forced.then(|| view! {
+                                                    <span class="mh-player-tag">"Forced"</span>
+                                                })}
+                                                {cand.is_hearing_impaired.then(|| view! {
+                                                    <span class="mh-player-tag">"SDH"</span>
+                                                })}
+                                            </span>
+                                        })}
+                                    </div>
+                                    <button
+                                        type="button"
+                                        class=move || {
+                                            if is_downloaded() {
+                                                "af-v2-btn af-v2-btn--sm mh-player-subsearch-dl mh-player-subsearch-dl--done"
+                                            } else {
+                                                "af-v2-btn af-v2-btn--sm mh-player-subsearch-dl"
+                                            }
+                                        }
+                                        aria-label=aria_dl
+                                        disabled=move || {
+                                            downloading_id.with(Option::is_some) || is_downloaded()
+                                        }
+                                        on:click=move |_| {
+                                            download_candidate(
+                                                id.get_value(),
+                                                name_for_dl.get_value(),
+                                            );
+                                        }
+                                    >
+                                        {move || {
+                                            if is_downloaded() {
+                                                view! {
+                                                    <Icon name=IconName::Check class="af-icon--sm" />
+                                                    <span>"Added"</span>
+                                                }
+                                                .into_any()
+                                            } else if is_downloading() {
+                                                view! { <span>"Saving…"</span> }.into_any()
+                                            } else {
+                                                view! {
+                                                    <Icon name=IconName::Download class="af-icon--sm" />
+                                                    <span>"Download"</span>
+                                                }
+                                                .into_any()
+                                            }
+                                        }}
+                                    </button>
+                                </li>
+                            }
+                        }
+                    </For>
+                </ul>
+            </Show>
+
+            <Show when=move || !searching.get() && !searched.get() && search_error.with(Option::is_none)>
+                <p class="mh-player-menu-hint">
+                    "Pick a language and select Search to look for downloadable subtitles."
+                </p>
+            </Show>
+        </div>
+    }
+}
+
+#[component]
+fn SleepTimerSubmenu(
+    controller: PlayerController,
+    ui: UiState,
+    back: Callback<()>,
+) -> impl IntoView {
+    let active_mode = move || controller.sleep_timer_mode.get();
+    let is_episode = move || {
+        !controller.is_live.get()
+            && controller.item.with(|item| {
+                item.as_ref()
+                    .is_some_and(|i| i.item.kind == MediaKind::Episode)
+            })
+    };
+
+    view! {
+        <SubmenuHeader
+            title="Sleep timer"
+            back_label="Back to settings"
+            on_back=back
+            controller=controller
+            ui=ui
+        />
+        {move || {
+            let status_text = match active_mode() {
+                SleepTimerMode::Off => None,
+                SleepTimerMode::Minutes(_) => controller
+                    .sleep_timer_remaining_secs
+                    .get()
+                    .map(|rem| format!("Playback will pause in {}", format_sleep_countdown(rem))),
+                SleepTimerMode::EndOfEpisode => {
+                    Some("Playback will pause when this episode finishes.".to_string())
+                }
+            };
+            status_text.map(|msg| {
+                view! {
+                    <p class="mh-player-menu-hint mh-player-menu-hint--padded mh-player-sleep-status">
+                        {msg}
+                    </p>
+                }
+            })
+        }}
+        <div class="mh-player-menu-list af-v2-scroll" role="menu" aria-label="Sleep timer options">
+            <button
+                type="button"
+                class="mh-player-menu-row"
+                role="menuitemradio"
+                aria-checked=move || (active_mode() == SleepTimerMode::Off).to_string()
+                on:click=move |ev: MouseEvent| {
+                    controller.set_sleep_timer(SleepTimerMode::Off);
+                    ui.announce("Sleep timer off");
+                    ui.close_menu_for(ev.detail() == 0, Some(controller));
+                }
+            >
+                <span class="mh-player-menu-check" aria-hidden="true">
+                    <Show when=move || active_mode() == SleepTimerMode::Off>
+                        <Icon name=IconName::Check class="af-icon--sm" />
+                    </Show>
+                </span>
+                <span class="mh-player-menu-label">"Off"</span>
+            </button>
+
+            {SLEEP_TIMER_MINUTE_PRESETS
+                .into_iter()
+                .map(|mins| {
+                    let target = SleepTimerMode::Minutes(mins);
+                    let label = format!("{mins} minutes");
+                    view! {
+                        <button
+                            type="button"
+                            class="mh-player-menu-row"
+                            role="menuitemradio"
+                            aria-checked=move || (active_mode() == target).to_string()
+                            on:click=move |ev: MouseEvent| {
+                                controller.set_sleep_timer(target);
+                                ui.announce(format!("Sleep timer set to {mins} minutes"));
+                                ui.close_menu_for(ev.detail() == 0, Some(controller));
+                            }
+                        >
+                            <span class="mh-player-menu-check" aria-hidden="true">
+                                <Show when=move || active_mode() == target>
+                                    <Icon name=IconName::Check class="af-icon--sm" />
+                                </Show>
+                            </span>
+                            <span class="mh-player-menu-label">{label}</span>
+                        </button>
+                    }
+                })
+                .collect_view()}
+
+            <Show when=is_episode>
+                <button
+                    type="button"
+                    class="mh-player-menu-row"
+                    role="menuitemradio"
+                    aria-checked=move || (active_mode() == SleepTimerMode::EndOfEpisode).to_string()
+                    on:click=move |ev: MouseEvent| {
+                        controller.set_sleep_timer(SleepTimerMode::EndOfEpisode);
+                        ui.announce("Sleep timer set to end of episode");
+                        ui.close_menu_for(ev.detail() == 0, Some(controller));
+                    }
+                >
+                    <span class="mh-player-menu-check" aria-hidden="true">
+                        <Show when=move || active_mode() == SleepTimerMode::EndOfEpisode>
+                            <Icon name=IconName::Check class="af-icon--sm" />
+                        </Show>
+                    </span>
+                    <span class="mh-player-menu-copy">
+                        <span class="mh-player-menu-label">"End of episode"</span>
+                        <span class="mh-player-menu-sub">"Pauses instead of playing the next episode"</span>
+                    </span>
+                </button>
+            </Show>
+        </div>
+    }
+}
+
+#[component]
 fn VersionSubmenu(controller: PlayerController, ui: UiState, back: Callback<()>) -> impl IntoView {
     let versions = move || {
         controller.item.with(|item| {
@@ -1694,7 +2270,7 @@ pub fn PlayerMenuHost(controller: PlayerController, ui: UiState) -> impl IntoVie
         };
         let is_wide_menu = matches!(
             menu,
-            PlayerMenu::Subtitles(SubtitlesView::Style)
+            PlayerMenu::Subtitles(SubtitlesView::Style | SubtitlesView::Search)
                 | PlayerMenu::Settings(SettingsView::Segments)
         );
         let target_w: f64 = if is_wide_menu { 360.0 } else { 336.0 };
@@ -1748,7 +2324,8 @@ pub fn PlayerMenuHost(controller: PlayerController, ui: UiState) -> impl IntoVie
                 SettingsView::Quality
                 | SettingsView::Speed
                 | SettingsView::Aspect
-                | SettingsView::Version,
+                | SettingsView::Version
+                | SettingsView::SleepTimer,
             ) => Some("[role='menuitemradio'][aria-checked='true'], [role='menuitemradio']"),
             PlayerMenu::Settings(SettingsView::Root) => Some("[role='menuitem']"),
             _ => None,
@@ -1792,6 +2369,9 @@ pub fn PlayerMenuHost(controller: PlayerController, ui: UiState) -> impl IntoVie
             return;
         }
         trap_tab_focus(el.as_ref(), &ev);
+        if is_editable_target(&ev) {
+            return;
+        }
         if handle_radiogroup_arrow_keys(&ev) {
             return;
         }
@@ -1873,7 +2453,7 @@ pub fn PlayerMenuHost(controller: PlayerController, ui: UiState) -> impl IntoVie
             let menu = ui.active_menu.get()?;
             let is_wide = matches!(
                 menu,
-                PlayerMenu::Subtitles(SubtitlesView::Style)
+                PlayerMenu::Subtitles(SubtitlesView::Style | SubtitlesView::Search)
                     | PlayerMenu::Settings(SettingsView::Segments)
             );
             Some(view! {
@@ -1924,6 +2504,9 @@ pub fn PlayerMenuHost(controller: PlayerController, ui: UiState) -> impl IntoVie
                             PlayerMenu::Subtitles(SubtitlesView::Secondary) => {
                                 view! { <SecondarySubtitleSubmenu controller=controller ui=ui back=back_to_subtitles /> }.into_any()
                             }
+                            PlayerMenu::Subtitles(SubtitlesView::Search) => {
+                                view! { <SubtitleSearchSubmenu controller=controller ui=ui back=back_to_subtitles /> }.into_any()
+                            }
                             PlayerMenu::Audio => {
                                 view! { <AudioMenu controller=controller ui=ui /> }.into_any()
                             }
@@ -1947,6 +2530,9 @@ pub fn PlayerMenuHost(controller: PlayerController, ui: UiState) -> impl IntoVie
                             }
                             PlayerMenu::Settings(SettingsView::Segments) => {
                                 view! { <SegmentsSubmenu controller=controller ui=ui back=back_to_settings /> }.into_any()
+                            }
+                            PlayerMenu::Settings(SettingsView::SleepTimer) => {
+                                view! { <SleepTimerSubmenu controller=controller ui=ui back=back_to_settings /> }.into_any()
                             }
                         }}
                     </div>

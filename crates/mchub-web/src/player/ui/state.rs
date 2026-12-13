@@ -21,6 +21,7 @@ pub enum SubtitlesView {
     Style,
     Offset,
     Secondary,
+    Search,
 }
 
 /// Active submenu inside the Settings popover.
@@ -34,6 +35,7 @@ pub enum SettingsView {
     Version,
     SkipLengths,
     Segments,
+    SleepTimer,
 }
 
 /// Anchored popover menu above the bottom control bar.
@@ -238,11 +240,12 @@ impl UiState {
                 .is_some_and(|p| p != PlayerPanel::Chat)
     }
 
-    /// True when a modal overlay (menu, shortcuts modal, or compact modal sheet) is open.
+    /// True when a modal overlay (menu, shortcuts modal, remote TV dialog, or compact modal sheet) is open.
     pub fn has_modal_overlay_untracked(&self) -> bool {
         self.active_menu.try_get_untracked().flatten().is_some()
             || self.shortcuts_open.try_get_untracked().unwrap_or(false)
             || self.is_active_panel_modal_untracked()
+            || crate::remote::is_remote_dialog_open()
     }
 
     /// True while the player's chrome bars should stay visible during active media playback.

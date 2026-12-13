@@ -281,7 +281,7 @@ pub fn install_keyboard_shortcuts(controller: PlayerController, ui: UiState) {
 }
 
 fn handle_keydown(controller: PlayerController, ui: UiState, ev: &KeyboardEvent) {
-    if ev.is_composing() {
+    if ev.is_composing() || crate::remote::is_remote_dialog_open() {
         return;
     }
 

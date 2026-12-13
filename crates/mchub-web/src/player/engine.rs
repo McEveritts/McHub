@@ -8,7 +8,6 @@
 
 #[cfg(target_arch = "wasm32")]
 use std::cell::RefCell;
-#[cfg(target_arch = "wasm32")]
 use std::collections::HashSet;
 
 #[cfg(target_arch = "wasm32")]
@@ -16,16 +15,19 @@ use gloo_events::EventListener;
 #[cfg(target_arch = "wasm32")]
 use gloo_timers::callback::{Interval, Timeout};
 #[cfg(target_arch = "wasm32")]
+use gloo_timers::future::TimeoutFuture;
+#[cfg(target_arch = "wasm32")]
 use leptos::prelude::*;
 #[cfg(target_arch = "wasm32")]
 use mchub_models::{
-    is_safe_media_id, player_paths, PlaybackSession, PlaybackStream, PlayerItemResponse,
-    PlayerSubtitleTrack, PublicConfig, SubtitleDelivery, SubtitleRenderer, MAX_BITRATE_TEST_BYTES,
+    is_safe_media_id, library_paths, player_paths, MediaKind, PlaybackSession, PlaybackStream,
+    PlayerItemResponse, PublicConfig, SubtitleDelivery, SubtitleRenderer, UserDataStatus,
+    MAX_BITRATE_TEST_BYTES,
 };
 use mchub_models::{
     secs_to_ticks, ticks_to_secs, ClientMediaCapabilities, MediaSegmentKind, PlayMethodKind,
     PlaybackStartReason, PlaybackStartRequest, PlayerAudioTrack, PlayerMediaSegment,
-    PlayerQueueEntry,
+    PlayerQueueEntry, PlayerSubtitleTrack,
 };
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::closure::Closure;
@@ -49,7 +51,7 @@ use super::bridge;
 use super::capabilities;
 use super::controller::{
     AspectMode, PlayerError, PlayerErrorCode, PlayerLocalPrefs, PlayerStatus, QualityPreference,
-    SegmentAction, UpNextReason, UpNextState,
+    SegmentAction, SleepTimerMode, UpNextReason, UpNextState,
 };
 #[cfg(target_arch = "wasm32")]
 use super::controller::{OpenOptions, PlaybackStats, PlayerController, PlayerDom, StartAt};
@@ -88,6 +90,32 @@ const LIVE_PROGRAM_REFRESH_MS: u32 = 60_000;
 const BITRATE_PROBE_STAGES: [u64; 3] = [512 * 1024, 2 * 1024 * 1024, MAX_BITRATE_TEST_BYTES];
 #[cfg(target_arch = "wasm32")]
 const HEALTHY_RESET_SECS: f64 = 30.0;
+#[cfg(target_arch = "wasm32")]
+const SLEEP_TIMER_TICK_MS: u32 = 1_000;
+#[cfg(target_arch = "wasm32")]
+const SUBTITLE_REFRESH_MAX_ATTEMPTS: usize = 4;
+#[cfg(target_arch = "wasm32")]
+const SUBTITLE_REFRESH_INTERVAL_MS: u32 = 1_500;
+
+/// Step the session-only sleep timer countdown by one second.
+/// Returns `(next_remaining_secs, expired)`.
+pub(crate) fn step_sleep_countdown(remaining: Option<u32>) -> (Option<u32>, bool) {
+    match remaining {
+        Some(secs) if secs > 1 => (Some(secs - 1), false),
+        Some(_) => (None, true),
+        None => (None, false),
+    }
+}
+
+/// True when a refreshed `PlaybackSession` exposes at least one subtitle track that was not
+/// present before downloading a remote subtitle.
+pub(crate) fn has_new_subtitle_track(
+    prev_indices: &HashSet<i32>,
+    prev_count: usize,
+    tracks: &[PlayerSubtitleTrack],
+) -> bool {
+    tracks.len() > prev_count || tracks.iter().any(|t| !prev_indices.contains(&t.index))
+}
 
 // ---------------------------------------------------------------------------------------------
 // Pure engine logic (compiled and unit-tested natively)
@@ -834,6 +862,8 @@ struct EngineState {
     stall_nudge_timer: Option<Timeout>,
     stall_fatal_timer: Option<Timeout>,
     live_refresh_timer: Option<Interval>,
+    sleep_timer: Option<Interval>,
+    subtitle_refresh_gen: u64,
     up_next_dismissed: bool,
     auto_skipped: Vec<i64>,
     from_same_series_nav: bool,
@@ -884,6 +914,8 @@ impl EngineState {
             stall_nudge_timer: None,
             stall_fatal_timer: None,
             live_refresh_timer: None,
+            sleep_timer: None,
+            subtitle_refresh_gen: 0,
             up_next_dismissed: false,
             auto_skipped: Vec::new(),
             from_same_series_nav: false,
@@ -1714,6 +1746,7 @@ fn open_inner(ctrl: PlayerController, item_id: &str, opts: OpenOptions, preserve
         let state = guard.as_mut().expect("engine initialized");
         let gen = state.bump_gen();
         state.live_refresh_timer = None;
+        state.subtitle_refresh_gen = state.subtitle_refresh_gen.wrapping_add(1);
         state.detach_stream(!was_preview, false);
         state.canonical_item_id = None;
         state.pending_open = None;
@@ -1738,6 +1771,11 @@ fn open_inner(ctrl: PlayerController, item_id: &str, opts: OpenOptions, preserve
     reset_timeline_signals(ctrl);
     let _ = ctrl.error.try_set(None);
     let _ = ctrl.item.try_set(None);
+    let _ = ctrl.is_favorite.try_set(false);
+    let _ = ctrl.is_played.try_set(false);
+    let _ = ctrl.favorite_busy.try_set(false);
+    let _ = ctrl.played_busy.try_set(false);
+    let _ = ctrl.subtitles_refreshing.try_set(false);
 
     if !is_safe_media_id(item_id) {
         let _ = ctrl.requested_item_id.try_set(None);
@@ -1880,6 +1918,15 @@ async fn fetch_and_open_real(
         let _ = ctrl.selected_version.try_set(Some(source));
     }
     let _ = ctrl.is_live.try_set(is_live);
+    let _ = ctrl.is_favorite.try_set(item_resp.item.is_favorite);
+    let _ = ctrl.is_played.try_set(item_resp.item.played);
+    let _ = ctrl.favorite_busy.try_set(false);
+    let _ = ctrl.played_busy.try_set(false);
+    if ctrl.sleep_timer_mode.try_get_untracked() == Some(SleepTimerMode::EndOfEpisode)
+        && (is_live || item_resp.item.kind != MediaKind::Episode)
+    {
+        set_sleep_timer(ctrl, SleepTimerMode::Off);
+    }
     let _ = ctrl.item.try_set(Some(item_resp));
 
     match opts.start {
@@ -4353,6 +4400,8 @@ pub(super) fn close(ctrl: PlayerController) {
         }
         state.bump_gen();
         state.live_refresh_timer = None;
+        state.sleep_timer = None;
+        state.subtitle_refresh_gen = state.subtitle_refresh_gen.wrapping_add(1);
         state.detach_stream(state.mode == BackendMode::Real, false);
         if let Some(dom) = state.dom.as_ref() {
             exit_presentation_modes(dom);
@@ -4374,6 +4423,434 @@ pub(super) fn close(ctrl: PlayerController) {
     let _ = ctrl.active_segment.try_set(None);
     let _ = ctrl.up_next.try_set(None);
     let _ = ctrl.requested_item_id.try_set(None);
+    let _ = ctrl.is_favorite.try_set(false);
+    let _ = ctrl.is_played.try_set(false);
+    let _ = ctrl.favorite_busy.try_set(false);
+    let _ = ctrl.played_busy.try_set(false);
+    let _ = ctrl.sleep_timer_mode.try_set(SleepTimerMode::Off);
+    let _ = ctrl.sleep_timer_remaining_secs.try_set(None);
+    let _ = ctrl.subtitles_refreshing.try_set(false);
+}
+
+#[cfg(target_arch = "wasm32")]
+fn current_non_live_item_id(ctrl: PlayerController) -> Option<String> {
+    if ctrl.is_live.try_get_untracked().unwrap_or(false) {
+        return None;
+    }
+    ctrl.item
+        .try_with_untracked(|opt| {
+            let item = &opt.as_ref()?.item;
+            if item.kind == MediaKind::LiveTv || !is_safe_media_id(&item.id) {
+                None
+            } else {
+                Some(item.id.clone())
+            }
+        })
+        .flatten()
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(super) fn toggle_favorite(ctrl: PlayerController) {
+    let Some(item_id) = current_non_live_item_id(ctrl) else {
+        return;
+    };
+    if ctrl.favorite_busy.try_get_untracked().unwrap_or(false) {
+        return;
+    }
+    let prev = ctrl.is_favorite.try_get_untracked().unwrap_or(false);
+    let next = !prev;
+    let _ = ctrl.favorite_busy.try_set(true);
+    let _ = ctrl.is_favorite.try_set(next);
+    let _ = ctrl.item.try_update(|opt| {
+        if let Some(resp) = opt.as_mut() {
+            if resp.item.id == item_id {
+                resp.item.is_favorite = next;
+            }
+        }
+    });
+
+    let path = library_paths::item_favorite(&item_id);
+    spawn_local(async move {
+        let outcome = if next {
+            api::api_put::<serde_json::Value, UserDataStatus>(&path, &serde_json::json!({})).await
+        } else {
+            api::api_delete::<UserDataStatus>(&path).await
+        };
+        if current_non_live_item_id(ctrl).as_deref() != Some(item_id.as_str()) {
+            return;
+        }
+        match outcome {
+            Ok(status) => {
+                let _ = ctrl.is_favorite.try_set(status.is_favorite);
+                let _ = ctrl.is_played.try_set(status.played);
+                let _ = ctrl.item.try_update(|opt| {
+                    if let Some(resp) = opt.as_mut() {
+                        if resp.item.id == item_id {
+                            resp.item.is_favorite = status.is_favorite;
+                            resp.item.played = status.played;
+                        }
+                    }
+                });
+                let _ = ctrl.favorite_busy.try_set(false);
+                ctrl.emit_notice(
+                    if status.is_favorite {
+                        "Added to favorites"
+                    } else {
+                        "Removed from favorites"
+                    },
+                    false,
+                );
+            }
+            Err(_) => {
+                let _ = ctrl.is_favorite.try_set(prev);
+                let _ = ctrl.item.try_update(|opt| {
+                    if let Some(resp) = opt.as_mut() {
+                        if resp.item.id == item_id {
+                            resp.item.is_favorite = prev;
+                        }
+                    }
+                });
+                let _ = ctrl.favorite_busy.try_set(false);
+                ctrl.emit_notice("Couldn't update favorites", true);
+            }
+        }
+    });
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(super) fn toggle_played(ctrl: PlayerController) {
+    let Some(item_id) = current_non_live_item_id(ctrl) else {
+        return;
+    };
+    if ctrl.played_busy.try_get_untracked().unwrap_or(false) {
+        return;
+    }
+    let prev = ctrl.is_played.try_get_untracked().unwrap_or(false);
+    let next = !prev;
+    let _ = ctrl.played_busy.try_set(true);
+    let _ = ctrl.is_played.try_set(next);
+    let _ = ctrl.item.try_update(|opt| {
+        if let Some(resp) = opt.as_mut() {
+            if resp.item.id == item_id {
+                resp.item.played = next;
+            }
+        }
+    });
+
+    let path = library_paths::item_played(&item_id);
+    spawn_local(async move {
+        let outcome = if next {
+            api::api_put::<serde_json::Value, UserDataStatus>(&path, &serde_json::json!({})).await
+        } else {
+            api::api_delete::<UserDataStatus>(&path).await
+        };
+        if current_non_live_item_id(ctrl).as_deref() != Some(item_id.as_str()) {
+            return;
+        }
+        match outcome {
+            Ok(status) => {
+                let _ = ctrl.is_played.try_set(status.played);
+                let _ = ctrl.is_favorite.try_set(status.is_favorite);
+                let _ = ctrl.item.try_update(|opt| {
+                    if let Some(resp) = opt.as_mut() {
+                        if resp.item.id == item_id {
+                            resp.item.played = status.played;
+                            resp.item.is_favorite = status.is_favorite;
+                        }
+                    }
+                });
+                let _ = ctrl.played_busy.try_set(false);
+                ctrl.emit_notice(
+                    if status.played {
+                        "Marked as watched"
+                    } else {
+                        "Marked as unwatched"
+                    },
+                    false,
+                );
+            }
+            Err(_) => {
+                let _ = ctrl.is_played.try_set(prev);
+                let _ = ctrl.item.try_update(|opt| {
+                    if let Some(resp) = opt.as_mut() {
+                        if resp.item.id == item_id {
+                            resp.item.played = prev;
+                        }
+                    }
+                });
+                let _ = ctrl.played_busy.try_set(false);
+                ctrl.emit_notice("Couldn't update watched status", true);
+            }
+        }
+    });
+}
+
+#[cfg(target_arch = "wasm32")]
+fn tick_sleep_timer(instance_id: u64, ctrl: PlayerController) {
+    let mode = ctrl
+        .sleep_timer_mode
+        .try_get_untracked()
+        .unwrap_or(SleepTimerMode::Off);
+    if !matches!(mode, SleepTimerMode::Minutes(_)) {
+        ENGINE.with(|slot| {
+            if let Some(state) = slot.borrow_mut().as_mut() {
+                if state.instance_id == instance_id {
+                    state.sleep_timer = None;
+                }
+            }
+        });
+        return;
+    }
+    let remaining = ctrl
+        .sleep_timer_remaining_secs
+        .try_get_untracked()
+        .flatten();
+    let (next_rem, expired) = step_sleep_countdown(remaining);
+    if expired {
+        ENGINE.with(|slot| {
+            if let Some(state) = slot.borrow_mut().as_mut() {
+                if state.instance_id == instance_id {
+                    state.sleep_timer = None;
+                }
+            }
+        });
+        let _ = ctrl.sleep_timer_mode.try_set(SleepTimerMode::Off);
+        let _ = ctrl.sleep_timer_remaining_secs.try_set(None);
+        pause(ctrl);
+        ctrl.emit_notice("Sleep timer ended — playback paused", false);
+    } else {
+        let _ = ctrl.sleep_timer_remaining_secs.try_set(next_rem);
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(super) fn set_sleep_timer(ctrl: PlayerController, mode: SleepTimerMode) {
+    ensure_engine(ctrl);
+    let instance_id = ctrl.instance_id();
+    let effective_mode = match mode {
+        SleepTimerMode::Minutes(0) => SleepTimerMode::Off,
+        other => other,
+    };
+
+    ENGINE.with(|slot| {
+        if let Some(state) = slot.borrow_mut().as_mut() {
+            if state.instance_id == instance_id {
+                state.sleep_timer = None;
+            }
+        }
+    });
+
+    let _ = ctrl.sleep_timer_mode.try_set(effective_mode);
+    match effective_mode {
+        SleepTimerMode::Off => {
+            let _ = ctrl.sleep_timer_remaining_secs.try_set(None);
+            if !is_preview_active(ctrl) {
+                refresh_overlays_now(instance_id, ctrl);
+            }
+        }
+        SleepTimerMode::Minutes(mins) => {
+            let total_secs = mins.saturating_mul(60);
+            let _ = ctrl.sleep_timer_remaining_secs.try_set(Some(total_secs));
+            ENGINE.with(|slot| {
+                if let Some(state) = slot.borrow_mut().as_mut() {
+                    if state.instance_id == instance_id {
+                        state.sleep_timer = Some(Interval::new(SLEEP_TIMER_TICK_MS, move || {
+                            tick_sleep_timer(instance_id, ctrl);
+                        }));
+                    }
+                }
+            });
+            if !is_preview_active(ctrl) {
+                refresh_overlays_now(instance_id, ctrl);
+            }
+        }
+        SleepTimerMode::EndOfEpisode => {
+            let _ = ctrl.sleep_timer_remaining_secs.try_set(None);
+            let _ = ctrl.up_next.try_set(None);
+            if is_preview_active(ctrl) {
+                preview::cancel_up_next(ctrl);
+            } else {
+                refresh_overlays_now(instance_id, ctrl);
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(super) fn stop_local_for_remote(ctrl: PlayerController) {
+    if is_preview_active(ctrl) {
+        preview::pause(ctrl);
+        return;
+    }
+    if ctrl.status.try_get_untracked() == Some(PlayerStatus::Ended) {
+        return;
+    }
+    retire_session_to_awaiting_start(ctrl.instance_id(), ctrl, true);
+}
+
+#[cfg(target_arch = "wasm32")]
+fn is_subtitle_refresh_current(instance_id: u64, refresh_gen: u64, item_id: &str) -> bool {
+    ENGINE.with(|slot| {
+        slot.borrow().as_ref().is_some_and(|s| {
+            s.instance_id == instance_id
+                && s.mode == BackendMode::Real
+                && s.subtitle_refresh_gen == refresh_gen
+                && s.session
+                    .as_ref()
+                    .is_some_and(|sess| sess.item_id == item_id)
+        })
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(super) fn refresh_subtitles(ctrl: PlayerController) {
+    if is_preview_active(ctrl) || ctrl.is_live.try_get_untracked().unwrap_or(false) {
+        let _ = ctrl.subtitles_refreshing.try_set(false);
+        return;
+    }
+    let instance_id = ctrl.instance_id();
+    let setup = ENGINE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let state = guard.as_mut()?;
+        if state.instance_id != instance_id || state.mode != BackendMode::Real {
+            return None;
+        }
+        let session = state.session.as_ref()?;
+        state.subtitle_refresh_gen = state.subtitle_refresh_gen.wrapping_add(1);
+        let prev_indices: HashSet<i32> = session.subtitle_tracks.iter().map(|t| t.index).collect();
+        let prev_count = session.subtitle_tracks.len();
+        Some((
+            state.subtitle_refresh_gen,
+            session.item_id.clone(),
+            prev_indices,
+            prev_count,
+        ))
+    });
+    let Some((refresh_gen, item_id, prev_indices, prev_count)) = setup else {
+        let _ = ctrl.subtitles_refreshing.try_set(false);
+        return;
+    };
+
+    let _ = ctrl.subtitles_refreshing.try_set(true);
+    spawn_local(async move {
+        let mut found_new = false;
+        let mut had_error = false;
+        let is_demo = ctrl.demo_mode() == Some(true);
+
+        for attempt in 0..SUBTITLE_REFRESH_MAX_ATTEMPTS {
+            TimeoutFuture::new(SUBTITLE_REFRESH_INTERVAL_MS).await;
+            if !is_subtitle_refresh_current(instance_id, refresh_gen, &item_id) {
+                return;
+            }
+            let Some(spec) =
+                build_current_switch_spec(ctrl, PlaybackStartReason::TrackChange, true)
+            else {
+                break;
+            };
+            let prep = ENGINE.with(|slot| {
+                let mut guard = slot.borrow_mut();
+                let state = guard.as_mut()?;
+                if state.instance_id != instance_id || state.subtitle_refresh_gen != refresh_gen {
+                    return None;
+                }
+                let gen = state.bump_gen();
+                state.clear_watchdogs();
+                Some((gen, state.fallback, state.caps.clone()))
+            });
+            let Some((op_gen, fallback, cached_caps)) = prep else {
+                break;
+            };
+
+            let _ = ctrl.switching.try_set(true);
+            let quality = ctrl.quality.try_get_untracked().unwrap_or_default();
+            let caps = match cached_caps {
+                Some(c) => c,
+                None => {
+                    let probed = capabilities::probe_capabilities().await;
+                    ENGINE.with(|slot| {
+                        if let Some(state) = slot.borrow_mut().as_mut() {
+                            if state.instance_id == instance_id {
+                                state.caps = Some(probed.clone());
+                            }
+                        }
+                    });
+                    probed
+                }
+            };
+            if !is_generation_current(instance_id, op_gen) {
+                return;
+            }
+            let max_streaming_bitrate =
+                resolve_max_bitrate(instance_id, op_gen, ctrl, quality).await;
+            if !is_generation_current(instance_id, op_gen) {
+                return;
+            }
+
+            let req = build_playback_start_request(NegotiateParams {
+                capabilities: caps,
+                start_position_ticks: spec.start_position_ticks,
+                media_source_id: spec.media_source_id.clone(),
+                audio_stream_index: spec.audio_stream_index,
+                subtitle_stream_index: spec.subtitle_stream_index,
+                max_streaming_bitrate,
+                fallback,
+                burn_in_subtitles: spec.burn_in_subtitles,
+                replaces_handle: spec.replaces_handle.clone(),
+                reason: PlaybackStartReason::TrackChange,
+            });
+            let url = player_paths::playback_start(&spec.item_id);
+            let session = match api::api_post::<_, PlaybackSession>(&url, &req).await {
+                Ok(s) => s,
+                Err(_) => {
+                    had_error = true;
+                    if is_generation_current(instance_id, op_gen) {
+                        let _ = ctrl.switching.try_set(false);
+                    }
+                    break;
+                }
+            };
+            if !is_generation_current(instance_id, op_gen) {
+                send_orphan_stop(&session.item_id, &session.handle);
+                return;
+            }
+
+            let has_new =
+                has_new_subtitle_track(&prev_indices, prev_count, &session.subtitle_tracks);
+            let burn_in = is_burn_in_session(&session, spec.burn_in_subtitles);
+            ENGINE.with(|slot| {
+                if let Some(state) = slot.borrow_mut().as_mut() {
+                    if state.instance_id == instance_id && state.op_gen == op_gen {
+                        state.current_burn_in = burn_in;
+                    }
+                }
+            });
+            attach_session_to_dom(instance_id, op_gen, ctrl, session, spec.restore);
+
+            if has_new {
+                found_new = true;
+                break;
+            }
+            if is_demo || attempt + 1 >= SUBTITLE_REFRESH_MAX_ATTEMPTS {
+                break;
+            }
+        }
+
+        if is_subtitle_refresh_current(instance_id, refresh_gen, &item_id) {
+            let _ = ctrl.subtitles_refreshing.try_set(false);
+            if found_new {
+                ctrl.emit_notice("New subtitle track ready", false);
+            } else if had_error {
+                ctrl.emit_notice("Couldn't refresh subtitle tracks yet", true);
+            } else if is_demo {
+                ctrl.emit_notice("Subtitle tracks refreshed", false);
+            } else {
+                ctrl.emit_notice(
+                    "Subtitles are still processing on the server — check back shortly",
+                    false,
+                );
+            }
+        }
+    });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -4943,6 +5420,9 @@ fn refresh_overlays_now(instance_id: u64, ctrl: PlayerController) {
     let dur = ctrl.duration_secs.try_get_untracked().flatten();
     let is_live = ctrl.is_live.try_get_untracked().unwrap_or(false);
 
+    let sleep_end_of_ep =
+        ctrl.sleep_timer_mode.try_get_untracked() == Some(SleepTimerMode::EndOfEpisode);
+
     let outcome = ctrl
         .item
         .try_with_untracked(|item| {
@@ -4964,7 +5444,7 @@ fn refresh_overlays_now(instance_id: u64, ctrl: PlayerController) {
                             item.prefs.enable_next_episode_auto_play,
                             local_prefs,
                             &state.auto_skipped,
-                            state.up_next_dismissed,
+                            state.up_next_dismissed || sleep_end_of_ep,
                         );
                         if out.auto_skip_to_secs.is_some() {
                             let ticks = secs_to_ticks(pos);
@@ -5050,6 +5530,13 @@ fn on_video_ended(instance_id: u64, ctrl: PlayerController) {
         .unwrap_or((None, false, false));
     if is_live {
         let _ = ctrl.status.try_set(PlayerStatus::Ended);
+        return;
+    }
+    if ctrl.sleep_timer_mode.try_get_untracked() == Some(SleepTimerMode::EndOfEpisode) {
+        set_sleep_timer(ctrl, SleepTimerMode::Off);
+        let _ = ctrl.up_next.try_set(None);
+        let _ = ctrl.status.try_set(PlayerStatus::Ended);
+        ctrl.emit_notice("Sleep timer ended — playback paused", false);
         return;
     }
     let autoplay = ctrl
@@ -5818,6 +6305,24 @@ pub(super) fn set_stats_open(ctrl: super::controller::PlayerController, open: bo
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn retry(_ctrl: super::controller::PlayerController) {}
 #[cfg(not(target_arch = "wasm32"))]
+pub(super) fn toggle_favorite(_ctrl: super::controller::PlayerController) {}
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn toggle_played(_ctrl: super::controller::PlayerController) {}
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn set_sleep_timer(ctrl: super::controller::PlayerController, mode: SleepTimerMode) {
+    use leptos::prelude::Set;
+    let _ = ctrl.sleep_timer_mode.try_set(mode);
+    let rem = match mode {
+        SleepTimerMode::Minutes(m) if m > 0 => Some(m.saturating_mul(60)),
+        _ => None,
+    };
+    let _ = ctrl.sleep_timer_remaining_secs.try_set(rem);
+}
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn refresh_subtitles(_ctrl: super::controller::PlayerController) {}
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn stop_local_for_remote(_ctrl: super::controller::PlayerController) {}
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn close(_ctrl: super::controller::PlayerController) {}
 
 #[cfg(test)]
@@ -6310,5 +6815,46 @@ mod tests {
             true,
             PlayerStatus::AwaitingStart
         ));
+    }
+
+    #[test]
+    fn sleep_countdown_and_subtitle_refresh_detection_helpers() {
+        assert_eq!(step_sleep_countdown(Some(10)), (Some(9), false));
+        assert_eq!(step_sleep_countdown(Some(2)), (Some(1), false));
+        assert_eq!(step_sleep_countdown(Some(1)), (None, true));
+        assert_eq!(step_sleep_countdown(Some(0)), (None, true));
+        assert_eq!(step_sleep_countdown(None), (None, false));
+
+        let prev: HashSet<i32> = [2, 3].into_iter().collect();
+        let existing = vec![
+            PlayerSubtitleTrack {
+                index: 2,
+                ..Default::default()
+            },
+            PlayerSubtitleTrack {
+                index: 3,
+                ..Default::default()
+            },
+        ];
+        assert!(!has_new_subtitle_track(&prev, 2, &existing));
+
+        let mut added = existing.clone();
+        added.push(PlayerSubtitleTrack {
+            index: 4,
+            ..Default::default()
+        });
+        assert!(has_new_subtitle_track(&prev, 2, &added));
+
+        let replaced_index = vec![
+            PlayerSubtitleTrack {
+                index: 2,
+                ..Default::default()
+            },
+            PlayerSubtitleTrack {
+                index: 5,
+                ..Default::default()
+            },
+        ];
+        assert!(has_new_subtitle_track(&prev, 2, &replaced_index));
     }
 }

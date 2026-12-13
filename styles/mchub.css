@@ -15675,6 +15675,200 @@ html[data-theme="light"] .mh-player {
 
 
 /* === BEGIN: Player additions === */
+.mh-player-fav-btn--active,
+.mh-player-fav-icon--active {
+  color: var(--af-status-bad);
+}
+
+.mh-player-played-btn--active {
+  color: var(--af-status-ok);
+}
+
+.mh-player-end-userdata {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.mh-player-end-toggle {
+  min-height: 44px;
+  padding: 0 14px;
+}
+
+.mh-player-end-toggle--fav {
+  color: var(--af-v2-bad-fg);
+  border-color: var(--af-v2-bad-hairline);
+  background-color: var(--af-v2-bad-soft);
+}
+
+.mh-player-end-toggle--played {
+  color: var(--af-v2-ok-fg);
+  border-color: var(--af-v2-ok-hairline);
+  background-color: var(--af-v2-ok-soft);
+}
+
+.mh-player-sleep-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 30px;
+  padding: 0 8px;
+  margin-right: 4px;
+  border-radius: var(--af-radius-control);
+  border: 1px solid var(--af-v2-accent-hairline);
+  background-color: var(--af-v2-accent-soft);
+  color: var(--af-v2-accent-fg);
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+@media (hover: hover) {
+  .mh-player-sleep-pill:hover {
+    background-color: var(--af-v2-accent-soft-hover);
+  }
+}
+
+.mh-player-sleep-pill--mobile {
+  min-height: 28px;
+  padding: 0 7px;
+  margin-right: 0;
+}
+
+.mh-player-sleep-status {
+  color: var(--af-v2-accent-fg);
+  font-variant-numeric: tabular-nums;
+}
+
+.mh-player-subsearch {
+  gap: 10px;
+}
+
+.mh-player-subsearch-bar {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.mh-player-subsearch-select {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 40px;
+}
+
+.mh-player-subsearch-go {
+  flex-shrink: 0;
+  min-height: 40px;
+  padding: 0 12px;
+}
+
+.mh-player-subsearch-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--af-radius-sm);
+  background-color: var(--af-v2-surface-2);
+  color: var(--af-fg-secondary);
+  font-size: var(--af-ts-xs);
+}
+
+.mh-player-subsearch-ready {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--af-radius-sm);
+  background-color: var(--af-v2-ok-soft);
+  border: 1px solid var(--af-v2-ok-hairline);
+  color: var(--af-v2-ok-fg);
+  font-size: var(--af-ts-xs);
+}
+
+.mh-player-subsearch-error {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: var(--af-radius-sm);
+  background-color: var(--af-v2-bad-soft);
+  border: 1px solid var(--af-v2-bad-hairline);
+  color: var(--af-v2-bad-fg);
+  font-size: var(--af-ts-xs);
+  line-height: 1.4;
+}
+
+.mh-player-subsearch-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.mh-player-subsearch-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px;
+  border-radius: var(--af-radius-md);
+  background-color: var(--af-v2-surface-2);
+  border: 1px solid var(--af-v2-border-subtle);
+}
+
+.mh-player-subsearch-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.mh-player-subsearch-name {
+  font-size: var(--af-ts-xs);
+  font-weight: 500;
+  color: var(--af-fg-primary);
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.mh-player-subsearch-dl {
+  flex-shrink: 0;
+  min-height: 36px;
+}
+
+.mh-player-subsearch-dl--done {
+  background-color: var(--af-v2-ok-soft);
+  border-color: var(--af-v2-ok-hairline);
+  color: var(--af-v2-ok-fg);
+}
+
+@media (max-width: 959px), (max-height: 520px) {
+  .mh-player-top .mh-remote-trigger-label {
+    display: none;
+  }
+}
+
+@media (max-width: 639px) {
+  .mh-player-top-wide-only {
+    display: none;
+  }
+}
+
+@media (pointer: coarse) {
+  .mh-player-sleep-pill,
+  .mh-player-subsearch-select,
+  .mh-player-subsearch-go,
+  .mh-player-subsearch-dl {
+    min-height: 44px;
+  }
+}
 /* === END: Player additions === */
 
 
@@ -15682,6 +15876,286 @@ html[data-theme="light"] .mh-player {
 
 
 /* === BEGIN: Remote control === */
+.mh-remote-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+}
+
+.mh-remote-backdrop {
+  z-index: 95;
+}
+
+.mh-remote-modal {
+  max-width: 520px;
+}
+
+.mh-remote-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.mh-remote-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.mh-remote-icon-btn {
+  min-width: 44px;
+  min-height: 44px;
+}
+
+.mh-remote-body {
+  gap: 14px;
+}
+
+.mh-remote-loading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 28px 12px;
+  color: var(--af-fg-muted);
+  font-size: var(--af-ts-sm);
+}
+
+.mh-remote-content {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.mh-remote-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.mh-remote-target {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: var(--af-radius-md);
+  background-color: var(--af-v2-surface-1);
+  border: 1px solid var(--af-v2-border-subtle);
+}
+
+.mh-remote-target--selected {
+  background-color: var(--af-v2-accent-soft);
+  border-color: var(--af-v2-accent-rule);
+}
+
+.mh-remote-target-info {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+}
+
+.mh-remote-device-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  border-radius: var(--af-radius-sm);
+  background-color: var(--af-v2-surface-2);
+  color: var(--af-fg-secondary);
+  flex-shrink: 0;
+}
+
+.mh-remote-target--selected .mh-remote-device-icon {
+  background-color: var(--af-v2-accent-tint);
+  color: var(--af-v2-accent-fg);
+}
+
+.mh-remote-target-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.mh-remote-device-name {
+  font-size: var(--af-ts-base);
+  font-weight: 600;
+  color: var(--af-fg-primary);
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+}
+
+.mh-remote-client-name {
+  font-size: var(--af-ts-xs);
+  color: var(--af-fg-muted);
+  line-height: 1.35;
+}
+
+.mh-remote-now-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+  font-size: var(--af-ts-xs);
+  color: var(--af-fg-secondary);
+  min-width: 0;
+}
+
+.mh-remote-now-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mh-remote-target-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.mh-remote-touch-btn {
+  min-height: 44px;
+}
+
+.mh-remote-deck {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px;
+  border-radius: var(--af-radius-md);
+  background-color: var(--af-v2-surface-2);
+  border: 1px solid var(--af-v2-border-default);
+}
+
+.mh-remote-deck-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.mh-remote-deck-device {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  color: var(--af-fg-secondary);
+}
+
+.mh-remote-deck-name {
+  font-size: var(--af-ts-sm);
+  font-weight: 600;
+  color: var(--af-fg-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mh-remote-deck-now {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.mh-remote-deck-title {
+  font-size: var(--af-ts-base);
+  font-weight: 600;
+  color: var(--af-fg-primary);
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+}
+
+.mh-remote-deck-sub {
+  font-size: var(--af-ts-xs);
+  color: var(--af-fg-muted);
+}
+
+.mh-remote-deck-idle {
+  margin: 0;
+  font-size: var(--af-ts-sm);
+  color: var(--af-fg-muted);
+}
+
+.mh-remote-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 6px;
+}
+
+.mh-remote-progress-track {
+  position: relative;
+  width: 100%;
+  height: 6px;
+  border-radius: var(--af-radius-control);
+  background-color: var(--af-v2-track);
+  overflow: hidden;
+}
+
+.mh-remote-progress-fill {
+  display: block;
+  height: 100%;
+  background-color: var(--af-v2-accent);
+  border-radius: var(--af-radius-control);
+  transition: width 240ms ease;
+}
+
+.mh-remote-progress-times {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: var(--af-ts-xs);
+  color: var(--af-fg-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.mh-remote-controls {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.mh-remote-ctrl-btn {
+  min-height: 44px;
+  min-width: 44px;
+  padding: 0 8px;
+  justify-content: center;
+  gap: 5px;
+}
+
+.mh-remote-ctrl-btn--stop {
+  color: var(--af-v2-bad-fg);
+  border-color: var(--af-v2-bad-hairline);
+  background-color: var(--af-v2-bad-soft);
+}
+
+@media (hover: hover) {
+  .mh-remote-ctrl-btn--stop:hover:not(:disabled) {
+    background-color: var(--af-v2-bad-tint-hover);
+  }
+}
+
+@media (max-width: 440px) {
+  .mh-remote-controls {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (pointer: coarse) {
+  .mh-remote-trigger {
+    min-height: 44px;
+    min-width: 44px;
+  }
+}
 /* === END: Remote control === */
 
 
