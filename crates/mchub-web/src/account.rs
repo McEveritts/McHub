@@ -1073,6 +1073,7 @@ pub fn NotificationSettingsModal(open: RwSignal<bool>) -> impl IntoView {
                                                         id="notif-push-test-btn"
                                                         type="button"
                                                         class="af-v2-btn mh-push-test-btn"
+                                                        data-tone="accent"
                                                         aria-describedby="notif-push-test-hint"
                                                         aria-busy=move || {
                                                             matches!(

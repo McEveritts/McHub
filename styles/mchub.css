@@ -15184,7 +15184,7 @@ html[data-theme="light"] .mh-player {
   flex-direction: column;
   padding: 12px 14px;
   border-radius: var(--af-radius-md);
-  background-color: var(--af-v2-surface-2);
+  background-color: var(--af-v2-surface-1);
   border: 1px solid var(--af-v2-border-subtle);
 }
 
@@ -15199,6 +15199,7 @@ html[data-theme="light"] .mh-player {
 .mh-push-test-btn {
   min-height: 44px;
   flex-shrink: 0;
+  border: 1px solid var(--af-v2-accent-hairline);
 }
 
 .mh-push-test-feedback:not(:empty) {
