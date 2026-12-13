@@ -187,6 +187,9 @@ impl fmt::Debug for GitHubClient {
     }
 }
 
+const METADATA_REQUEST_TIMEOUT: StdDuration = StdDuration::from_secs(15);
+const DOWNLOAD_REQUEST_TIMEOUT: StdDuration = StdDuration::from_secs(300);
+
 impl GitHubClient {
     pub fn new(mut cfg: GitHubClientConfig) -> Result<Self, GitHubError> {
         if !is_valid_repo_slug(&cfg.repo) {
@@ -259,6 +262,7 @@ impl GitHubClient {
         is_api_request: bool,
         accept: &'static str,
         if_none_match: Option<&str>,
+        request_timeout: StdDuration,
     ) -> Result<reqwest::Response, GitHubError> {
         let mut current_url = Url::parse(initial_url)
             .map_err(|_| GitHubError::Policy("Invalid GitHub request URL".to_string()))?;
@@ -274,7 +278,11 @@ impl GitHubClient {
         let mut send_api_headers = is_api_request && allow_auth;
 
         for hop in 0..=MAX_REDIRECTS {
-            let mut request = self.http.get(current_url.clone()).header(ACCEPT, accept);
+            let mut request = self
+                .http
+                .get(current_url.clone())
+                .timeout(request_timeout)
+                .header(ACCEPT, accept);
             if send_api_headers {
                 request = request.header(
                     HeaderName::from_static(GITHUB_API_VERSION_HEADER),
@@ -360,7 +368,13 @@ impl GitHubClient {
                     self.cfg.api_base, self.cfg.repo
                 );
                 let resp = self
-                    .send_with_safe_redirects(&url, true, GITHUB_API_ACCEPT, etag)
+                    .send_with_safe_redirects(
+                        &url,
+                        true,
+                        GITHUB_API_ACCEPT,
+                        etag,
+                        METADATA_REQUEST_TIMEOUT,
+                    )
                     .await?;
                 match resp.status() {
                     StatusCode::NOT_MODIFIED => Ok(FetchReleasesResult::NotModified {
@@ -399,7 +413,13 @@ impl GitHubClient {
                     self.cfg.api_base, self.cfg.repo
                 );
                 let resp = self
-                    .send_with_safe_redirects(&url, true, GITHUB_API_ACCEPT, etag)
+                    .send_with_safe_redirects(
+                        &url,
+                        true,
+                        GITHUB_API_ACCEPT,
+                        etag,
+                        METADATA_REQUEST_TIMEOUT,
+                    )
                     .await?;
                 match resp.status() {
                     StatusCode::NOT_MODIFIED => Ok(FetchReleasesResult::NotModified {
@@ -441,7 +461,13 @@ impl GitHubClient {
             self.cfg.api_base, self.cfg.repo
         );
         let resp = match self
-            .send_with_safe_redirects(&latest_url, true, GITHUB_API_ACCEPT, None)
+            .send_with_safe_redirects(
+                &latest_url,
+                true,
+                GITHUB_API_ACCEPT,
+                None,
+                METADATA_REQUEST_TIMEOUT,
+            )
             .await
         {
             Ok(resp) => resp,
@@ -513,7 +539,13 @@ impl GitHubClient {
             self.cfg.api_base, self.cfg.repo
         );
         let resp = self
-            .send_with_safe_redirects(&url, true, GITHUB_API_ACCEPT, None)
+            .send_with_safe_redirects(
+                &url,
+                true,
+                GITHUB_API_ACCEPT,
+                None,
+                METADATA_REQUEST_TIMEOUT,
+            )
             .await?;
         match resp.status() {
             StatusCode::OK => {
@@ -546,7 +578,13 @@ impl GitHubClient {
         }
         let url = build_download_url(&self.cfg.download_base, &self.cfg.repo, tag, asset_name);
         let resp = self
-            .send_with_safe_redirects(&url, false, OCTET_STREAM_ACCEPT, None)
+            .send_with_safe_redirects(
+                &url,
+                false,
+                OCTET_STREAM_ACCEPT,
+                None,
+                METADATA_REQUEST_TIMEOUT,
+            )
             .await?;
         if resp.status() != StatusCode::OK {
             return Err(error_for_status(&resp));
@@ -592,7 +630,13 @@ impl GitHubClient {
 
         let url = build_download_url(&self.cfg.download_base, &self.cfg.repo, tag, asset_name);
         let mut resp = self
-            .send_with_safe_redirects(&url, false, OCTET_STREAM_ACCEPT, None)
+            .send_with_safe_redirects(
+                &url,
+                false,
+                OCTET_STREAM_ACCEPT,
+                None,
+                DOWNLOAD_REQUEST_TIMEOUT,
+            )
             .await?;
         if resp.status() != StatusCode::OK {
             return Err(error_for_status(&resp));

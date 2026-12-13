@@ -2014,6 +2014,32 @@ async fn container_hook_security_hmac_step_up_managed_block_and_reconciliation()
         .audit_exists("update_failed", "update", &timeout_op.id)
         .expect("audit failed"));
 
+    // 4c. Floating container tag (:latest / :nightly) landing on a newer version than target_version succeeds.
+    let floating_op = mchub_server::updater::PendingContainerHookOp {
+        id: "container-floating-test".into(),
+        channel: UpdateChannel::Stable,
+        from_version: "0.1.8".into(),
+        target_tag: "v0.1.9".into(),
+        target_version: "0.1.9".into(),
+        target_host: direct_cfg.target_host().to_string(),
+        kind: UpdateContainerHookKind::Watchtower,
+        signature_status: UpdateSignatureStatus::Verified,
+        signature_key_id: Some("9CFA27F557C005AA".into()),
+        started_at: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+        updated_at: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+    };
+    mchub_server::updater::write_pending_container_hook_op(&srv.state.db, Some(&floating_op), None)
+        .expect("write floating pending");
+    let floating_done = reconcile_container_hook_with_version(&srv.state.db, "0.1.11", Utc::now())
+        .expect("reconciled floating upgrade");
+    assert_eq!(floating_done.state, UpdateOperationState::Succeeded);
+    assert_eq!(floating_done.to_version.as_deref(), Some("0.1.11"));
+    assert!(read_pending_container_hook_op(&srv.state.db).is_none());
+    assert_eq!(
+        mchub_server::updater::read_container_previous_tag(&srv.state.db).as_deref(),
+        Some("v0.1.8")
+    );
+
     // 5. Managed mode strictly ignores container hook.
     let managed_srv = spawn_server(false, |cfg, _, _, _| {
         cfg.jellyfin_url = Some(mock.origin.clone());

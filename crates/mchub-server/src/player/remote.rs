@@ -558,7 +558,7 @@ async fn play_handler(
         }));
     }
 
-    let owned = fetch_owned_controllable_sessions(&state, &auth)
+    let mut owned = fetch_owned_controllable_sessions(&state, &auth)
         .await?
         .into_iter()
         .find(|s| s.session_id == session_id)
@@ -574,6 +574,14 @@ async fn play_handler(
     }
 
     dispatch_remote_post(&state, &auth, &url).await?;
+    if owned
+        .now_playing
+        .as_ref()
+        .and_then(|np| np.item_id.as_deref())
+        != Some(req.item_id.as_str())
+    {
+        owned.now_playing = None;
+    }
     Ok(Json(RemoteActionResponse {
         ok: true,
         session: Some(owned),
@@ -644,7 +652,7 @@ async fn command_handler(
         }));
     }
 
-    let owned = fetch_owned_controllable_sessions(&state, &auth)
+    let mut owned = fetch_owned_controllable_sessions(&state, &auth)
         .await?
         .into_iter()
         .find(|s| s.session_id == session_id)
@@ -662,6 +670,28 @@ async fn command_handler(
     };
 
     dispatch_remote_post(&state, &auth, &url).await?;
+    match req {
+        RemoteCommandRequest::Pause => {
+            if let Some(np) = owned.now_playing.as_mut() {
+                np.is_paused = true;
+            }
+        }
+        RemoteCommandRequest::Unpause => {
+            if let Some(np) = owned.now_playing.as_mut() {
+                np.is_paused = false;
+            }
+        }
+        RemoteCommandRequest::Stop => {
+            owned.now_playing = None;
+        }
+        RemoteCommandRequest::Seek { position_ticks } => {
+            if let Some(np) = owned.now_playing.as_mut() {
+                if np.can_seek {
+                    np.position_ticks = position_ticks;
+                }
+            }
+        }
+    }
     Ok(Json(RemoteActionResponse {
         ok: true,
         session: Some(owned),

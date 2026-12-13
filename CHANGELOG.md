@@ -4,6 +4,26 @@ All notable changes to **McHub** are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Media Discovery & Native Library (`/library/*`, `/api/hub/library/*`)**:
+  - Added user-token-scoped Jellyfin library browse endpoints (`GET /api/hub/library/views`, `/items`, `/genres`, `/items/{id}`, `/items/{id}/episodes`, `/items/{id}/children`, `/items/{id}/similar`) plus idempotent `PUT`/`DELETE /api/hub/library/items/{id}/{favorite,played}` endpoints that invalidate `MediaHomeCache` and include full Demo Mode parity via a bounded per-user in-memory overlay (zero SQLite schema changes).
+  - Added `/library/movies`, `/library/shows`, `/library/collections`, `/library/favorites` with URL-query filters (`view`, `genre`, `sort`, `order`, `filter`), poster density toggle, `UnplayedItemCount` badges, watch-progress bars, and incremental pagination.
+  - Added `/library/title/{id}` Title Detail pages with AetherFlow v2 flat backdrop banners, runtime / locale "Ends at" clocks, cast strip, collapsible technical media specs, optimistic Favorite & Watched toggles, Play on TV launcher, local & external `https` trailers, series season chips & episode picker (with per-episode and per-season watched toggles), collection children grids, and "More like this" shelves.
+  - Added desktop/foldable **Library** rail navigation, Home Library quick-chip bar, shelf "See all" links, and poster/title navigation to Title Detail while preserving direct `/watch/{id}` playback from Watch/Resume actions, Continue Watching, and Live TV.
+- **Next-tier Player Capabilities**:
+  - **Play on TV (`/api/hub/media/remote/*`)**: Same-origin server-proxied Jellyfin session remote control (`GET /api/hub/media/remote/sessions`, `POST .../play`, `POST .../command`) enforcing per-user session ownership on every command, excluding McHub web sessions, and exposing a **Play on TV** sheet with mini remote (`-15s`, Play/Pause, `+15s`, Stop) from both Title Detail and the native player.
+  - **In-player Favorite & Watched toggles**: Top-bar and post-play end-card toggles synced with Jellyfin `/api/hub/library/items/{id}/{favorite,played}`.
+  - **Sleep Timer**: Session-only wall-clock sleep timer (`15m`, `30m`, `45m`, `60m`, `90m`, and **End of Episode** for episodic playback) with live countdown badge and automatic pause on expiry.
+  - **Remote Subtitle Search & Download (`/api/hub/media/{item_id}/subtitles/{search,download}`)**: Policy-gated (`EnableSubtitleManagement || IsAdministrator`, verified live via `/Users/Me`) remote subtitle search and download in the player Subtitles menu, with non-disruptive track refresh once the new track appears.
+- **Internal Updater Upgrades**:
+  - **Minisign Ed25519 Release Verification**: Native `minisign-verify` verification of `sha256sums.txt.minisig` with embedded production key (`9CFA27F557C005AA`), `MCHUB_UPDATE_SIGNATURE=auto|required|off` policy (anti-strip floor `>= 0.1.9-0`), GitHub Actions `release` environment signing with pinned `minisign 0.12`, and signature verification badges in Admin Updates.
+  - **Container Update Hook**: Env-only SSRF/IMDS-hardened webhook trigger (`watchtower`, `portainer`, `generic` with optional `X-McHub-Signature-256` HMAC) and startup receipt reconciliation for container deployments.
+  - **Updater Readiness & Window Visibility**: Added `GET /api/hub/admin/updates/readiness` pre-flight check panel, read-only auto-update maintenance window display (local time + UTC), and explicit container-mode signature metadata labeling.
+
+### Security
+- **SSRF / IMDS hardening for Container Update Hook**: Rejects loopback/private/link-local/metadata ranges (including IPv4 embedded in IPv6 NAT64 `64:ff9b::/96` & `64:ff9b:1::/48`, 6to4 `2002::/16`, IPv4-compatible `::/96`, and `100.100.100.200`), pins resolved IPs per request, and disables redirects unless loopback is explicitly opted in for testing.
+- **Per-user token isolation**: Every Native Library, Play on TV, and Remote Subtitle endpoint authenticates upstream Jellyfin calls strictly with the caller's own Jellyfin token (never `JELLYFIN_API_KEY`) and validates all media, session, and subtitle IDs server-side.
+
 ## [0.1.8] - 2026-12-12
 
 Release `0.1.8` brings the native HTML5/HLS player (first previewed in `0.1.8-nightly.20261212`), the internal Stable/Nightly updater, FTS5 search, observability, Web Push, S3 backups, and reliability/security hardening. SQLite upgrades automatically from schema v9 (`0.1.7`) to v12 (migrations v10–v12, `MIN_READER_SCHEMA_VERSION = 10`) after writing a `pre-migration-v9-to-v12-*` backup.

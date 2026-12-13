@@ -39,6 +39,7 @@ pub fn LibraryBrowseView(kind: Signal<LibraryKind>, query: Signal<BrowseQuery>) 
     let items = RwSignal::new(Vec::<LibraryItem>::new());
     let total_count = RwSignal::new(0usize);
     let has_more = RwSignal::new(false);
+    let next_start_index = RwSignal::new(0usize);
     let loading = RwSignal::new(true);
     let loading_more = RwSignal::new(false);
     let load_error = RwSignal::new(None::<String>);
@@ -119,6 +120,7 @@ pub fn LibraryBrowseView(kind: Signal<LibraryKind>, query: Signal<BrowseQuery>) 
         let _ = more_canceler.try_with_value(RequestCanceler::abort);
         let _ = loading.try_set(true);
         let _ = loading_more.try_set(false);
+        let _ = next_start_index.try_set(0);
         let _ = load_error.try_set(None);
         let _ = more_error.try_set(None);
 
@@ -133,8 +135,11 @@ pub fn LibraryBrowseView(kind: Signal<LibraryKind>, query: Signal<BrowseQuery>) 
             }
             match outcome {
                 Some(Ok(resp)) => {
+                    let page_len = resp.items.len();
+                    let next_offset = resp.start_index.saturating_add(page_len.max(resp.limit));
                     let _ = total_count.try_set(resp.total_count);
-                    let _ = has_more.try_set(resp.has_more);
+                    let _ = has_more.try_set(resp.has_more && page_len > 0);
+                    let _ = next_start_index.try_set(next_offset);
                     let _ = items.try_set(resp.items);
                     let _ = load_error.try_set(None);
                     let _ = loading.try_set(false);
@@ -144,6 +149,7 @@ pub fn LibraryBrowseView(kind: Signal<LibraryKind>, query: Signal<BrowseQuery>) 
                     let _ = items.try_set(Vec::new());
                     let _ = total_count.try_set(0);
                     let _ = has_more.try_set(false);
+                    let _ = next_start_index.try_set(0);
                     let _ = loading.try_set(false);
                 }
                 None => {}
@@ -166,7 +172,9 @@ pub fn LibraryBrowseView(kind: Signal<LibraryKind>, query: Signal<BrowseQuery>) 
         };
         let active_kind = kind.get_untracked();
         let active_query = query.get_untracked();
-        let start_index = items.try_with_untracked(Vec::len).unwrap_or(0);
+        let start_index = next_start_index
+            .try_get_untracked()
+            .unwrap_or_else(|| items.try_with_untracked(Vec::len).unwrap_or(0));
         let url =
             active_query.to_items_api_url(active_kind, start_index, DEFAULT_LIBRARY_PAGE_LIMIT);
 
@@ -180,8 +188,11 @@ pub fn LibraryBrowseView(kind: Signal<LibraryKind>, query: Signal<BrowseQuery>) 
             }
             match outcome {
                 Some(Ok(resp)) => {
+                    let page_len = resp.items.len();
+                    let next_offset = resp.start_index.saturating_add(page_len.max(resp.limit));
                     let _ = total_count.try_set(resp.total_count);
-                    let _ = has_more.try_set(resp.has_more);
+                    let _ = has_more.try_set(resp.has_more && page_len > 0);
+                    let _ = next_start_index.try_set(next_offset);
                     let _ = items.try_update(|existing| {
                         let seen: HashSet<String> = existing.iter().map(|i| i.id.clone()).collect();
                         for item in resp.items {

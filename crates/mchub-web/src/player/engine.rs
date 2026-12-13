@@ -97,8 +97,30 @@ const SUBTITLE_REFRESH_MAX_ATTEMPTS: usize = 4;
 #[cfg(target_arch = "wasm32")]
 const SUBTITLE_REFRESH_INTERVAL_MS: u32 = 1_500;
 
+/// Compute remaining seconds until a wall-clock sleep timer deadline (`ms` since epoch).
+/// Immune to background-tab `setInterval` throttling.
+/// Returns `(next_remaining_secs, expired)`.
+pub(crate) fn remaining_secs_until_deadline(
+    deadline_ms: Option<f64>,
+    now_ms: f64,
+) -> (Option<u32>, bool) {
+    let Some(deadline) = deadline_ms else {
+        return (None, false);
+    };
+    let rem_ms = deadline - now_ms;
+    if !rem_ms.is_finite() || rem_ms <= 0.0 {
+        (None, true)
+    } else {
+        (
+            Some(((rem_ms / 1000.0).ceil() as u64).min(u64::from(u32::MAX)) as u32),
+            false,
+        )
+    }
+}
+
 /// Step the session-only sleep timer countdown by one second.
 /// Returns `(next_remaining_secs, expired)`.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn step_sleep_countdown(remaining: Option<u32>) -> (Option<u32>, bool) {
     match remaining {
         Some(secs) if secs > 1 => (Some(secs - 1), false),
@@ -863,6 +885,7 @@ struct EngineState {
     stall_fatal_timer: Option<Timeout>,
     live_refresh_timer: Option<Interval>,
     sleep_timer: Option<Interval>,
+    sleep_deadline_ms: Option<f64>,
     subtitle_refresh_gen: u64,
     up_next_dismissed: bool,
     auto_skipped: Vec<i64>,
@@ -915,6 +938,7 @@ impl EngineState {
             stall_fatal_timer: None,
             live_refresh_timer: None,
             sleep_timer: None,
+            sleep_deadline_ms: None,
             subtitle_refresh_gen: 0,
             up_next_dismissed: false,
             auto_skipped: Vec::new(),
@@ -4401,6 +4425,7 @@ pub(super) fn close(ctrl: PlayerController) {
         state.bump_gen();
         state.live_refresh_timer = None;
         state.sleep_timer = None;
+        state.sleep_deadline_ms = None;
         state.subtitle_refresh_gen = state.subtitle_refresh_gen.wrapping_add(1);
         state.detach_stream(state.mode == BackendMode::Real, false);
         if let Some(dom) = state.dom.as_ref() {
@@ -4482,12 +4507,10 @@ pub(super) fn toggle_favorite(ctrl: PlayerController) {
         match outcome {
             Ok(status) => {
                 let _ = ctrl.is_favorite.try_set(status.is_favorite);
-                let _ = ctrl.is_played.try_set(status.played);
                 let _ = ctrl.item.try_update(|opt| {
                     if let Some(resp) = opt.as_mut() {
                         if resp.item.id == item_id {
                             resp.item.is_favorite = status.is_favorite;
-                            resp.item.played = status.played;
                         }
                     }
                 });
@@ -4550,12 +4573,10 @@ pub(super) fn toggle_played(ctrl: PlayerController) {
         match outcome {
             Ok(status) => {
                 let _ = ctrl.is_played.try_set(status.played);
-                let _ = ctrl.is_favorite.try_set(status.is_favorite);
                 let _ = ctrl.item.try_update(|opt| {
                     if let Some(resp) = opt.as_mut() {
                         if resp.item.id == item_id {
                             resp.item.played = status.played;
-                            resp.item.is_favorite = status.is_favorite;
                         }
                     }
                 });
@@ -4596,21 +4617,25 @@ fn tick_sleep_timer(instance_id: u64, ctrl: PlayerController) {
             if let Some(state) = slot.borrow_mut().as_mut() {
                 if state.instance_id == instance_id {
                     state.sleep_timer = None;
+                    state.sleep_deadline_ms = None;
                 }
             }
         });
         return;
     }
-    let remaining = ctrl
-        .sleep_timer_remaining_secs
-        .try_get_untracked()
-        .flatten();
-    let (next_rem, expired) = step_sleep_countdown(remaining);
+    let deadline_ms = ENGINE.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .filter(|s| s.instance_id == instance_id)
+            .and_then(|s| s.sleep_deadline_ms)
+    });
+    let (next_rem, expired) = remaining_secs_until_deadline(deadline_ms, js_sys::Date::now());
     if expired {
         ENGINE.with(|slot| {
             if let Some(state) = slot.borrow_mut().as_mut() {
                 if state.instance_id == instance_id {
                     state.sleep_timer = None;
+                    state.sleep_deadline_ms = None;
                 }
             }
         });
@@ -4636,6 +4661,7 @@ pub(super) fn set_sleep_timer(ctrl: PlayerController, mode: SleepTimerMode) {
         if let Some(state) = slot.borrow_mut().as_mut() {
             if state.instance_id == instance_id {
                 state.sleep_timer = None;
+                state.sleep_deadline_ms = None;
             }
         }
     });
@@ -4650,10 +4676,12 @@ pub(super) fn set_sleep_timer(ctrl: PlayerController, mode: SleepTimerMode) {
         }
         SleepTimerMode::Minutes(mins) => {
             let total_secs = mins.saturating_mul(60);
+            let deadline = js_sys::Date::now() + f64::from(total_secs) * 1000.0;
             let _ = ctrl.sleep_timer_remaining_secs.try_set(Some(total_secs));
             ENGINE.with(|slot| {
                 if let Some(state) = slot.borrow_mut().as_mut() {
                     if state.instance_id == instance_id {
+                        state.sleep_deadline_ms = Some(deadline);
                         state.sleep_timer = Some(Interval::new(SLEEP_TIMER_TICK_MS, move || {
                             tick_sleep_timer(instance_id, ctrl);
                         }));
@@ -4703,6 +4731,22 @@ fn is_subtitle_refresh_current(instance_id: u64, refresh_gen: u64, item_id: &str
 }
 
 #[cfg(target_arch = "wasm32")]
+fn clear_subtitle_refreshing_if_current(
+    instance_id: u64,
+    refresh_gen: u64,
+    ctrl: PlayerController,
+) {
+    let still_this_refresh = ENGINE.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|s| s.instance_id == instance_id && s.subtitle_refresh_gen == refresh_gen)
+    });
+    if still_this_refresh {
+        let _ = ctrl.subtitles_refreshing.try_set(false);
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
 pub(super) fn refresh_subtitles(ctrl: PlayerController) {
     if is_preview_active(ctrl) || ctrl.is_live.try_get_untracked().unwrap_or(false) {
         let _ = ctrl.subtitles_refreshing.try_set(false);
@@ -4737,31 +4781,31 @@ pub(super) fn refresh_subtitles(ctrl: PlayerController) {
         let mut had_error = false;
         let is_demo = ctrl.demo_mode() == Some(true);
 
+        // Phase 1: probe without tearing down or interrupting live playback until a new
+        // subtitle track actually appears in Jellyfin's PlaybackInfo response.
         for attempt in 0..SUBTITLE_REFRESH_MAX_ATTEMPTS {
             TimeoutFuture::new(SUBTITLE_REFRESH_INTERVAL_MS).await;
             if !is_subtitle_refresh_current(instance_id, refresh_gen, &item_id) {
+                clear_subtitle_refreshing_if_current(instance_id, refresh_gen, ctrl);
                 return;
             }
-            let Some(spec) =
-                build_current_switch_spec(ctrl, PlaybackStartReason::TrackChange, true)
+            let Some(probe_spec) =
+                build_current_switch_spec(ctrl, PlaybackStartReason::TrackChange, false)
             else {
                 break;
             };
-            let prep = ENGINE.with(|slot| {
-                let mut guard = slot.borrow_mut();
-                let state = guard.as_mut()?;
+            let probe_prep = ENGINE.with(|slot| {
+                let guard = slot.borrow();
+                let state = guard.as_ref()?;
                 if state.instance_id != instance_id || state.subtitle_refresh_gen != refresh_gen {
                     return None;
                 }
-                let gen = state.bump_gen();
-                state.clear_watchdogs();
-                Some((gen, state.fallback, state.caps.clone()))
+                Some((state.op_gen, state.fallback, state.caps.clone()))
             });
-            let Some((op_gen, fallback, cached_caps)) = prep else {
+            let Some((probe_op_gen, fallback, cached_caps)) = probe_prep else {
                 break;
             };
 
-            let _ = ctrl.switching.try_set(true);
             let quality = ctrl.quality.try_get_untracked().unwrap_or_default();
             let caps = match cached_caps {
                 Some(c) => c,
@@ -4777,29 +4821,89 @@ pub(super) fn refresh_subtitles(ctrl: PlayerController) {
                     probed
                 }
             };
-            if !is_generation_current(instance_id, op_gen) {
+            if !is_subtitle_refresh_current(instance_id, refresh_gen, &item_id) {
+                clear_subtitle_refreshing_if_current(instance_id, refresh_gen, ctrl);
                 return;
             }
             let max_streaming_bitrate =
-                resolve_max_bitrate(instance_id, op_gen, ctrl, quality).await;
-            if !is_generation_current(instance_id, op_gen) {
+                resolve_max_bitrate(instance_id, probe_op_gen, ctrl, quality).await;
+            if !is_subtitle_refresh_current(instance_id, refresh_gen, &item_id) {
+                clear_subtitle_refreshing_if_current(instance_id, refresh_gen, ctrl);
                 return;
             }
 
-            let req = build_playback_start_request(NegotiateParams {
-                capabilities: caps,
-                start_position_ticks: spec.start_position_ticks,
-                media_source_id: spec.media_source_id.clone(),
-                audio_stream_index: spec.audio_stream_index,
-                subtitle_stream_index: spec.subtitle_stream_index,
+            let probe_req = build_playback_start_request(NegotiateParams {
+                capabilities: caps.clone(),
+                start_position_ticks: probe_spec.start_position_ticks,
+                media_source_id: probe_spec.media_source_id.clone(),
+                audio_stream_index: probe_spec.audio_stream_index,
+                subtitle_stream_index: probe_spec.subtitle_stream_index,
                 max_streaming_bitrate,
                 fallback,
-                burn_in_subtitles: spec.burn_in_subtitles,
-                replaces_handle: spec.replaces_handle.clone(),
+                burn_in_subtitles: probe_spec.burn_in_subtitles,
+                replaces_handle: None,
                 reason: PlaybackStartReason::TrackChange,
             });
-            let url = player_paths::playback_start(&spec.item_id);
-            let session = match api::api_post::<_, PlaybackSession>(&url, &req).await {
+            let url = player_paths::playback_start(&probe_spec.item_id);
+            let probe_session = match api::api_post::<_, PlaybackSession>(&url, &probe_req).await {
+                Ok(s) => s,
+                Err(_) => {
+                    had_error = true;
+                    break;
+                }
+            };
+            let has_new =
+                has_new_subtitle_track(&prev_indices, prev_count, &probe_session.subtitle_tracks);
+            // Always release the temporary probe handle before either continuing or switching.
+            send_orphan_stop(&probe_session.item_id, &probe_session.handle);
+
+            if !is_subtitle_refresh_current(instance_id, refresh_gen, &item_id) {
+                clear_subtitle_refreshing_if_current(instance_id, refresh_gen, ctrl);
+                return;
+            }
+
+            if !has_new {
+                if is_demo || attempt + 1 >= SUBTITLE_REFRESH_MAX_ATTEMPTS {
+                    break;
+                }
+                continue;
+            }
+
+            // Phase 2: new track detected — perform ONE clean live renegotiation at the fresh
+            // playback position so the new subtitle track is immediately selectable.
+            let Some(live_spec) =
+                build_current_switch_spec(ctrl, PlaybackStartReason::TrackChange, true)
+            else {
+                break;
+            };
+            let live_prep = ENGINE.with(|slot| {
+                let mut guard = slot.borrow_mut();
+                let state = guard.as_mut()?;
+                if state.instance_id != instance_id || state.subtitle_refresh_gen != refresh_gen {
+                    return None;
+                }
+                let gen = state.bump_gen();
+                state.clear_watchdogs();
+                Some((gen, state.fallback))
+            });
+            let Some((op_gen, live_fallback)) = live_prep else {
+                break;
+            };
+
+            let _ = ctrl.switching.try_set(true);
+            let live_req = build_playback_start_request(NegotiateParams {
+                capabilities: caps,
+                start_position_ticks: live_spec.start_position_ticks,
+                media_source_id: live_spec.media_source_id.clone(),
+                audio_stream_index: live_spec.audio_stream_index,
+                subtitle_stream_index: live_spec.subtitle_stream_index,
+                max_streaming_bitrate,
+                fallback: live_fallback,
+                burn_in_subtitles: live_spec.burn_in_subtitles,
+                replaces_handle: live_spec.replaces_handle.clone(),
+                reason: PlaybackStartReason::TrackChange,
+            });
+            let live_session = match api::api_post::<_, PlaybackSession>(&url, &live_req).await {
                 Ok(s) => s,
                 Err(_) => {
                     had_error = true;
@@ -4810,13 +4914,12 @@ pub(super) fn refresh_subtitles(ctrl: PlayerController) {
                 }
             };
             if !is_generation_current(instance_id, op_gen) {
-                send_orphan_stop(&session.item_id, &session.handle);
+                send_orphan_stop(&live_session.item_id, &live_session.handle);
+                clear_subtitle_refreshing_if_current(instance_id, refresh_gen, ctrl);
                 return;
             }
 
-            let has_new =
-                has_new_subtitle_track(&prev_indices, prev_count, &session.subtitle_tracks);
-            let burn_in = is_burn_in_session(&session, spec.burn_in_subtitles);
+            let burn_in = is_burn_in_session(&live_session, live_spec.burn_in_subtitles);
             ENGINE.with(|slot| {
                 if let Some(state) = slot.borrow_mut().as_mut() {
                     if state.instance_id == instance_id && state.op_gen == op_gen {
@@ -4824,15 +4927,9 @@ pub(super) fn refresh_subtitles(ctrl: PlayerController) {
                     }
                 }
             });
-            attach_session_to_dom(instance_id, op_gen, ctrl, session, spec.restore);
-
-            if has_new {
-                found_new = true;
-                break;
-            }
-            if is_demo || attempt + 1 >= SUBTITLE_REFRESH_MAX_ATTEMPTS {
-                break;
-            }
+            attach_session_to_dom(instance_id, op_gen, ctrl, live_session, live_spec.restore);
+            found_new = true;
+            break;
         }
 
         if is_subtitle_refresh_current(instance_id, refresh_gen, &item_id) {
@@ -4849,6 +4946,8 @@ pub(super) fn refresh_subtitles(ctrl: PlayerController) {
                     false,
                 );
             }
+        } else {
+            clear_subtitle_refreshing_if_current(instance_id, refresh_gen, ctrl);
         }
     });
 }
@@ -6824,6 +6923,25 @@ mod tests {
         assert_eq!(step_sleep_countdown(Some(1)), (None, true));
         assert_eq!(step_sleep_countdown(Some(0)), (None, true));
         assert_eq!(step_sleep_countdown(None), (None, false));
+
+        // Wall-clock deadline helper stays accurate even when a background tab jumps 15 minutes.
+        assert_eq!(remaining_secs_until_deadline(None, 1_000.0), (None, false));
+        assert_eq!(
+            remaining_secs_until_deadline(Some(901_000.0), 1_000.0),
+            (Some(900), false)
+        );
+        assert_eq!(
+            remaining_secs_until_deadline(Some(901_000.0), 900_250.0),
+            (Some(1), false)
+        );
+        assert_eq!(
+            remaining_secs_until_deadline(Some(901_000.0), 901_000.0),
+            (None, true)
+        );
+        assert_eq!(
+            remaining_secs_until_deadline(Some(901_000.0), 1_500_000.0),
+            (None, true)
+        );
 
         let prev: HashSet<i32> = [2, 3].into_iter().collect();
         let existing = vec![

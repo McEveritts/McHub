@@ -146,15 +146,54 @@ impl ContainerHookConfig {
     }
 }
 
+/// Extract an IPv4 address embedded inside special IPv6 transition prefixes
+/// (NAT64 `64:ff9b::/96`, local NAT64 `64:ff9b:1::/48`, 6to4 `2002::/16`, and
+/// deprecated IPv4-compatible `::/96` excluding `::` and `::1`).
+fn extract_embedded_ipv4(v6: Ipv6Addr) -> Option<std::net::Ipv4Addr> {
+    let segs = v6.segments();
+    let v4_from_pair = |hi: u16, lo: u16| {
+        std::net::Ipv4Addr::new(
+            (hi >> 8) as u8,
+            (hi & 0xff) as u8,
+            (lo >> 8) as u8,
+            (lo & 0xff) as u8,
+        )
+    };
+    // Well-known NAT64 prefix: 64:ff9b::/96
+    if segs[0] == 0x0064
+        && segs[1] == 0xff9b
+        && segs[2] == 0
+        && segs[3] == 0
+        && segs[4] == 0
+        && segs[5] == 0
+    {
+        return Some(v4_from_pair(segs[6], segs[7]));
+    }
+    // Local-use NAT64 prefix: 64:ff9b:1::/48
+    if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001 {
+        return Some(v4_from_pair(segs[6], segs[7]));
+    }
+    // 6to4 prefix: 2002::/16 (embedded IPv4 in bits 16..48)
+    if segs[0] == 0x2002 {
+        return Some(v4_from_pair(segs[1], segs[2]));
+    }
+    // IPv4-compatible IPv6: ::/96 (excluding :: and ::1)
+    if segs[0..6] == [0, 0, 0, 0, 0, 0] && !v6.is_unspecified() && !v6.is_loopback() {
+        return Some(v4_from_pair(segs[6], segs[7]));
+    }
+    None
+}
+
 /// Validates that a container hook IP address is safe to connect to.
 ///
 /// Allows loopback (`127.0.0.1`, `::1`), private Docker/LAN ranges (`10.0.0.0/8`,
 /// `172.16.0.0/12`, `192.168.0.0/16`), and routable addresses, while strictly blocking:
-/// - Cloud IMDS / link-local IPv4: `169.254.0.0/16` (including `169.254.169.254`)
+/// - Cloud IMDS / link-local IPv4: `169.254.0.0/16` (including `169.254.169.254`) and `100.100.100.200`
 /// - IPv6 link-local: `fe80::/10`
 /// - AWS IPv6 IMDS: `fd00:ec2::254` (`fd00:ec2::/32`)
 /// - Unspecified (`0.0.0.0/8`, `::`), multicast (`224.0.0.0/4`, `ff00::/8`), broadcast (`255.255.255.255`)
-/// - IPv4-mapped IPv6 equivalents of all blocked IPv4 ranges (`::ffff:169.254.169.254`, etc.)
+/// - IPv4-mapped (`::ffff:`), NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`), 6to4 (`2002::/16`), and
+///   IPv4-compatible (`::/96`) IPv6 equivalents of all blocked IPv4 ranges
 pub fn validate_hook_ip(ip: IpAddr) -> Result<(), String> {
     let canonical = ip.to_canonical();
     match canonical {
@@ -168,6 +207,12 @@ pub fn validate_hook_ip(ip: IpAddr) -> Result<(), String> {
             if v4.is_link_local() {
                 return Err(
                     "Container hook target IP is in blocked link-local/IMDS range (169.254.0.0/16)"
+                        .to_string(),
+                );
+            }
+            if v4 == std::net::Ipv4Addr::new(100, 100, 100, 200) {
+                return Err(
+                    "Container hook target IP is a blocked cloud metadata address (100.100.100.200)"
                         .to_string(),
                 );
             }
@@ -204,6 +249,9 @@ pub fn validate_hook_ip(ip: IpAddr) -> Result<(), String> {
                     "Container hook target IP is in blocked AWS IPv6 IMDS range (fd00:ec2::/32)"
                         .to_string(),
                 );
+            }
+            if let Some(embedded_v4) = extract_embedded_ipv4(v6) {
+                validate_hook_ip(IpAddr::V4(embedded_v4))?;
             }
             Ok(())
         }
@@ -490,6 +538,12 @@ mod tests {
             "fe80::1",
             "febf::1234",
             "fd00:ec2::254",
+            "100.100.100.200",
+            "64:ff9b::a9fe:a9fe",
+            "64:ff9b:1::a9fe:a9fe",
+            "2002:a9fe:a9fe::1",
+            "::a9fe:a9fe",
+            "64:ff9b::6464:64c8",
             "0.0.0.0",
             "0.1.2.3",
             "::",

@@ -537,6 +537,7 @@ pub fn TitleDetailView(
     // never rebuilds the hero, images, or episode list DOM).
     let is_favorite = RwSignal::new(false);
     let is_played = RwSignal::new(false);
+    let play_item_id_sig = RwSignal::new(None::<String>);
     let play_resume_ticks_sig = RwSignal::new(0i64);
     let play_label_sig = RwSignal::new(String::from("Play"));
     let fav_busy = RwSignal::new(false);
@@ -720,6 +721,9 @@ pub fn TitleDetailView(
         let _ = similar_canceler.try_with_value(RequestCanceler::abort);
 
         let _ = detail.try_set(None);
+        let _ = play_item_id_sig.try_set(None);
+        let _ = play_resume_ticks_sig.try_set(0);
+        let _ = play_label_sig.try_set(String::new());
         let _ = loading.try_set(true);
         let _ = load_error.try_set(None);
         let _ = backdrop_failed.try_set(false);
@@ -771,8 +775,14 @@ pub fn TitleDetailView(
                         });
 
                     let page_title = format!("{} — McHub", resp.title);
+                    let initial_play_item = resp
+                        .play_item_id
+                        .as_deref()
+                        .filter(|id| is_safe_media_id(id))
+                        .map(str::to_string);
                     let _ = is_favorite.try_set(resp.user_data.is_favorite);
                     let _ = is_played.try_set(resp.user_data.played);
+                    let _ = play_item_id_sig.try_set(initial_play_item);
                     let _ = play_resume_ticks_sig.try_set(resp.play_resume_ticks);
                     let _ = play_label_sig.try_set(initial_play_label);
                     let _ = seasons.try_set(sorted_seasons);
@@ -894,20 +904,49 @@ pub fn TitleDetailView(
         });
     };
 
+    let refresh_series_play_cta = move |series_id: String, req_seq: u64| {
+        if !is_safe_media_id(&series_id) {
+            return;
+        }
+        let url = library_paths::item_detail(&series_id);
+        spawn_local(async move {
+            let Ok(resp) = crate::api::api_get::<TitleDetailResponse>(&url).await else {
+                return;
+            };
+            if detail_seq.try_get_untracked() != Some(req_seq) {
+                return;
+            }
+            let next_play_item = resp
+                .play_item_id
+                .as_deref()
+                .filter(|id| is_safe_media_id(id))
+                .map(str::to_string);
+            let next_label = resp
+                .play_label
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    if resp.play_resume_ticks > 0 {
+                        "Resume".to_string()
+                    } else {
+                        "Play".to_string()
+                    }
+                });
+            let _ = is_played.try_set(resp.user_data.played);
+            let _ = play_item_id_sig.try_set(next_play_item);
+            let _ = play_resume_ticks_sig.try_set(resp.play_resume_ticks);
+            let _ = play_label_sig.try_set(next_label);
+        });
+    };
+
     let toggle_played = move |_| {
         if played_busy.try_get_untracked().unwrap_or(true) {
             return;
         }
-        let Some((canonical_id, series_flag, current_season)) = detail
-            .try_with_untracked(|opt| {
-                opt.as_ref().map(|d| {
-                    (
-                        d.id.clone(),
-                        is_series_detail(d),
-                        active_season_id.get_untracked(),
-                    )
-                })
-            })
+        let Some((canonical_id, series_flag)) = detail
+            .try_with_untracked(|opt| opt.as_ref().map(|d| (d.id.clone(), is_series_detail(d))))
             .flatten()
         else {
             return;
@@ -942,7 +981,9 @@ pub fn TitleDetailView(
                             let _ = play_label_sig.try_set("Play".to_string());
                         }
                     } else {
-                        fetch_episodes(canonical_id, current_season);
+                        let current_season = active_season_id.try_get_untracked().flatten();
+                        fetch_episodes(canonical_id.clone(), current_season);
+                        refresh_series_play_cta(canonical_id, req_seq);
                     }
                 }
                 Err(err) => {
@@ -953,6 +994,10 @@ pub fn TitleDetailView(
             let _ = played_busy.try_set(false);
         });
     };
+
+    let active_season_has_playable = Memo::new(move |_| {
+        episodes.with(|ep_list| ep_list.iter().any(|e| !e.is_missing && !e.is_unaired))
+    });
 
     let active_season_is_watched = Memo::new(move |_| {
         let ep_list = episodes.get();
@@ -966,11 +1011,7 @@ pub fn TitleDetailView(
         let Some(sid) = active_season_id.get() else {
             return false;
         };
-        seasons.with(|list| {
-            list.iter()
-                .find(|s| s.id == sid)
-                .is_some_and(|s| s.played || s.unplayed_count == Some(0))
-        })
+        seasons.with(|list| list.iter().find(|s| s.id == sid).is_some_and(|s| s.played))
     });
 
     let toggle_season_played = move |_| {
@@ -1015,7 +1056,9 @@ pub fn TitleDetailView(
                             "Marked season as unwatched."
                         },
                     );
-                    fetch_episodes(series_id, Some(sid));
+                    let cur_season = active_season_id.try_get_untracked().flatten().or(Some(sid));
+                    fetch_episodes(series_id.clone(), cur_season);
+                    refresh_series_play_cta(series_id, req_seq);
                 }
                 Err(err) => {
                     ctx.show_toast("bad", friendly_household_error(&err));
@@ -1039,6 +1082,10 @@ pub fn TitleDetailView(
         let Some(req_seq) = detail_seq.try_get_untracked() else {
             return;
         };
+        let ep_seq_snapshot = episodes_seq.try_get_untracked();
+        let series_id_for_cta = detail
+            .try_with_untracked(|opt| opt.as_ref().map(|d| d.id.clone()))
+            .flatten();
         let prev_user_data = ep.user_data.clone();
         let next_played = !prev_user_data.played;
         let current_sid = active_season_id.get_untracked();
@@ -1070,35 +1117,53 @@ pub fn TitleDetailView(
             }
             match res {
                 Ok(updated) => {
-                    let _ = episodes.try_update(|list| {
-                        if let Some(entry) = list.iter_mut().find(|e| e.id == ep_id) {
-                            entry.user_data = updated;
-                        }
-                    });
-                    if let Some(sid) = current_sid {
-                        let remaining_unplayed = episodes
-                            .try_with_untracked(|list| {
-                                list.iter()
-                                    .filter(|e| {
-                                        !e.is_missing && !e.is_unaired && !e.user_data.played
-                                    })
-                                    .count() as u32
-                            })
-                            .unwrap_or(0);
-                        let _ = seasons.try_update(|list| {
-                            if let Some(season) = list.iter_mut().find(|s| s.id == sid) {
-                                season.unplayed_count = Some(remaining_unplayed);
-                                season.played = remaining_unplayed == 0;
+                    let same_season_loaded = episodes_seq.try_get_untracked() == ep_seq_snapshot
+                        && current_sid.as_deref().is_some_and(|sid| {
+                            active_season_id.try_get_untracked().flatten().as_deref() == Some(sid)
+                        });
+                    if same_season_loaded {
+                        let _ = episodes.try_update(|list| {
+                            if let Some(entry) = list.iter_mut().find(|e| e.id == ep_id) {
+                                entry.user_data = updated;
                             }
                         });
+                        if let Some(sid) = current_sid {
+                            let (playable_count, remaining_unplayed) = episodes
+                                .try_with_untracked(|list| {
+                                    let playable = list
+                                        .iter()
+                                        .filter(|e| !e.is_missing && !e.is_unaired)
+                                        .count();
+                                    let unplayed = list
+                                        .iter()
+                                        .filter(|e| {
+                                            !e.is_missing && !e.is_unaired && !e.user_data.played
+                                        })
+                                        .count()
+                                        as u32;
+                                    (playable, unplayed)
+                                })
+                                .unwrap_or((0, 0));
+                            let _ = seasons.try_update(|list| {
+                                if let Some(season) = list.iter_mut().find(|s| s.id == sid) {
+                                    season.unplayed_count = Some(remaining_unplayed);
+                                    season.played = playable_count > 0 && remaining_unplayed == 0;
+                                }
+                            });
+                        }
+                    }
+                    if let Some(series_id) = series_id_for_cta {
+                        refresh_series_play_cta(series_id, req_seq);
                     }
                 }
                 Err(err) => {
-                    let _ = episodes.try_update(|list| {
-                        if let Some(entry) = list.iter_mut().find(|e| e.id == ep_id) {
-                            entry.user_data = prev_user_data;
-                        }
-                    });
+                    if episodes_seq.try_get_untracked() == ep_seq_snapshot {
+                        let _ = episodes.try_update(|list| {
+                            if let Some(entry) = list.iter_mut().find(|e| e.id == ep_id) {
+                                entry.user_data = prev_user_data;
+                            }
+                        });
+                    }
                     ctx.show_toast("bad", friendly_household_error(&err));
                 }
             }
@@ -1478,31 +1543,33 @@ pub fn TitleDetailView(
                                     })}
 
                                     <div class="mh-title-actions">
-                                        {play_item.as_ref().map(|pid| {
-                                            let pid_href = pid.clone();
-                                            let pid_click = pid.clone();
-                                            view! {
-                                                <a
-                                                    class="af-v2-btn-primary mh-title-play-btn"
-                                                    href=move || {
-                                                        watch_href(&pid_href, play_resume_ticks_sig.get())
-                                                    }
-                                                    on:click=move |ev| {
-                                                        if is_plain_primary_click(&ev) {
-                                                            ev.prevent_default();
-                                                            let target = watch_href(
-                                                                &pid_click,
-                                                                play_resume_ticks_sig.get_untracked(),
-                                                            );
-                                                            ctx.navigate(&target);
+                                        {move || {
+                                            play_item_id_sig.get().map(|pid| {
+                                                let pid_href = pid.clone();
+                                                let pid_click = pid.clone();
+                                                view! {
+                                                    <a
+                                                        class="af-v2-btn-primary mh-title-play-btn"
+                                                        href=move || {
+                                                            watch_href(&pid_href, play_resume_ticks_sig.get())
                                                         }
-                                                    }
-                                                >
-                                                    <Icon name=IconName::Play class="af-icon--sm" />
-                                                    <span>{move || play_label_sig.get()}</span>
-                                                </a>
-                                            }
-                                        })}
+                                                        on:click=move |ev| {
+                                                            if is_plain_primary_click(&ev) {
+                                                                ev.prevent_default();
+                                                                let target = watch_href(
+                                                                    &pid_click,
+                                                                    play_resume_ticks_sig.get_untracked(),
+                                                                );
+                                                                ctx.navigate(&target);
+                                                            }
+                                                        }
+                                                    >
+                                                        <Icon name=IconName::Play class="af-icon--sm" />
+                                                        <span>{move || play_label_sig.get()}</span>
+                                                    </a>
+                                                }
+                                            })
+                                        }}
 
                                         <button
                                             type="button"
@@ -1561,10 +1628,13 @@ pub fn TitleDetailView(
                                             }
                                         })}
 
-                                        {play_item.clone().map(|pid| {
-                                            let pid_tv = pid.clone();
+                                        {play_item.clone().map(|initial_pid| {
                                             let title_tv = title_for_tv.clone();
-                                            let item_id_sig = Signal::derive(move || pid_tv.clone());
+                                            let item_id_sig = Signal::derive(move || {
+                                                play_item_id_sig
+                                                    .get()
+                                                    .unwrap_or_else(|| initial_pid.clone())
+                                            });
                                             let ticks_sig = Signal::derive(move || {
                                                 let t = play_resume_ticks_sig.get();
                                                 (t > 0).then_some(t)
@@ -1699,7 +1769,9 @@ pub fn TitleDetailView(
                                         </h2>
                                         <div class="af-v2-section-actions">
                                             {move || {
-                                                active_season_id.get().is_some().then(|| {
+                                                let show_season_toggle = active_season_id.get().is_some()
+                                                    && (episodes_loading.get() || active_season_has_playable.get());
+                                                show_season_toggle.then(|| {
                                                     let all_watched = active_season_is_watched.get();
                                                     let is_busy = season_played_busy.get();
                                                     view! {

@@ -301,6 +301,7 @@ pub(super) fn RemoteSheet(
         let url = player_paths::remote_play(&sid);
 
         spawn_local(async move {
+            let mut needs_refresh = false;
             match api_post::<RemotePlayRequest, RemoteActionResponse>(&url, &req).await {
                 Ok(resp) => {
                     let has_np = resp
@@ -310,22 +311,25 @@ pub(super) fn RemoteSheet(
                     if let Some(updated) = resp.session {
                         let _ = sessions.try_update(|list| merge_session_update(list, updated));
                     }
-                    let _ = selected_sid.try_set(Some(sid));
+                    if selected_sid.try_set(Some(sid)).is_none() {
+                        return;
+                    }
                     let _ = awaiting_tv_start.try_set(!has_np);
                     let msg = format!("Playing on {device_name}");
                     let _ = sent_notice.try_set(Some(msg));
                     if let Some(after) = on_after_handoff {
-                        after.run(());
+                        let _ = after.try_run(());
                     }
-                    if !has_np {
-                        fetch_sessions(true);
-                    }
+                    needs_refresh = !has_np;
                 }
                 Err(err) => {
                     let _ = action_error.try_set(Some(friendly_household_error(&err)));
                 }
             }
             let _ = sending_play_sid.try_set(None);
+            if needs_refresh && open.try_get_untracked().unwrap_or(false) {
+                fetch_sessions(true);
+            }
         });
     };
 
@@ -340,12 +344,13 @@ pub(super) fn RemoteSheet(
         let url = player_paths::remote_command(&sid);
 
         spawn_local(async move {
+            let mut needs_refresh = false;
             match api_post::<RemoteCommandRequest, RemoteActionResponse>(&url, &command).await {
                 Ok(resp) => {
                     if let Some(updated) = resp.session {
                         let _ = sessions.try_update(|list| merge_session_update(list, updated));
                     } else {
-                        fetch_sessions(true);
+                        needs_refresh = true;
                     }
                     if is_stop {
                         let _ = awaiting_tv_start.try_set(false);
@@ -360,6 +365,9 @@ pub(super) fn RemoteSheet(
                 }
             }
             let _ = cmd_busy.try_set(false);
+            if needs_refresh && open.try_get_untracked().unwrap_or(false) {
+                fetch_sessions(true);
+            }
         });
     };
 

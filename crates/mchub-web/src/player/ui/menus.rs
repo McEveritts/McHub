@@ -1671,15 +1671,17 @@ fn SubtitleSearchSubmenu(
             .await
             {
                 Ok(_) => {
-                    let _ = downloaded_ids.try_update(|ids| {
-                        if !ids.contains(&sub_id) {
-                            ids.push(sub_id.clone());
-                        }
-                    });
-                    ui.announce(format!(
-                        "Downloaded {sub_name}. Checking for new subtitle tracks."
-                    ));
-                    controller.refresh_subtitles();
+                    if current_item_id().as_deref() == Some(item_id.as_str()) {
+                        let _ = downloaded_ids.try_update(|ids| {
+                            if !ids.contains(&sub_id) {
+                                ids.push(sub_id.clone());
+                            }
+                        });
+                        ui.announce(format!(
+                            "Downloaded {sub_name}. Checking for new subtitle tracks."
+                        ));
+                        controller.refresh_subtitles();
+                    }
                 }
                 Err(err) => {
                     let _ = download_error

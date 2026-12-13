@@ -777,6 +777,7 @@ async fn remote_play_and_commands_dispatch_exact_urls_and_enforce_csrf() {
     }
 
     // Valid commands: Pause, Unpause, Seek(0), Seek(950_000_000), Stop.
+    // Assert optimistic session state transitions so the UI updates immediately on live Jellyfin.
     for cmd in [
         RemoteCommandRequest::Pause,
         RemoteCommandRequest::Unpause,
@@ -798,6 +799,24 @@ async fn remote_play_and_commands_dispatch_exact_urls_and_enforce_csrf() {
             .await
             .unwrap();
         assert!(resp.ok);
+        let sess = resp.session.expect("optimistic session");
+        match cmd {
+            RemoteCommandRequest::Pause => {
+                assert!(sess.now_playing.as_ref().is_some_and(|np| np.is_paused));
+            }
+            RemoteCommandRequest::Unpause => {
+                assert!(sess.now_playing.as_ref().is_some_and(|np| !np.is_paused));
+            }
+            RemoteCommandRequest::Seek { position_ticks } => {
+                assert_eq!(
+                    sess.now_playing.as_ref().map(|np| np.position_ticks),
+                    Some(position_ticks)
+                );
+            }
+            RemoteCommandRequest::Stop => {
+                assert!(sess.now_playing.is_none());
+            }
+        }
     }
 
     let post_paths: Vec<String> = {
