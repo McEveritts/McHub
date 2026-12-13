@@ -2232,7 +2232,7 @@ mod tests {
         assert!(
             crate::components::playable_watch_path(series_ref.item_id.as_deref(), series_ref.kind)
                 .is_some(),
-            "outside the player, this series tag opens /watch"
+            "outside the player, series-1 is directly playable"
         );
         let series_match = match_message_title(
             Some(&series_ref),
@@ -2267,13 +2267,21 @@ mod tests {
                 .is_some(),
                 "outside the player, {kind:?} ({other_id}) is directly playable"
             );
-            assert!(
-                matches!(
-                    crate::components::resolve_media_tag_action(&other_ref, false, false),
-                    crate::components::MediaTagAction::Watch { .. }
-                ),
-                "in Chat outside the player, {kind:?} ({other_id}) resolves to direct Watch"
-            );
+            let chat_action = crate::components::resolve_media_tag_action(&other_ref, false, false);
+            if kind == MediaKind::Series {
+                assert!(
+                    matches!(
+                        chat_action,
+                        crate::components::MediaTagAction::LibraryTitle { .. }
+                    ),
+                    "in Chat outside the player, series ({other_id}) opens its Library title"
+                );
+            } else {
+                assert!(
+                    matches!(chat_action, crate::components::MediaTagAction::Watch { .. }),
+                    "in Chat outside the player, {kind:?} ({other_id}) resolves to direct Watch"
+                );
+            }
             let m =
                 match_message_title(Some(&other_ref), "ep-2", Some("series-1"), Some("season-1"));
             assert_eq!(m, TitleMatch::None);

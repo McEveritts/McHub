@@ -247,6 +247,9 @@ pub(crate) enum MediaTagAction {
     CustomCallback,
     /// Direct native player entry point (`/watch/{id}`) for a validated playable item.
     Watch { item_id: String, path: String },
+    /// Library Title Detail page (`/library/title/{id}`) for a validated series, so a chat tag
+    /// opens the show's seasons and episodes instead of starting Next Up playback.
+    LibraryTitle { path: String },
     /// Native Requests title page (`/requests/{movie|tv}/{tmdb_id}`) for TMDB-tagged media
     /// that is not in the library yet (no `item_id`).
     Requests { path: String },
@@ -264,6 +267,17 @@ pub(crate) fn resolve_media_tag_action(
     }
     if has_on_click {
         return MediaTagAction::CustomCallback;
+    }
+    if media.kind == MediaKind::Series {
+        if let Some(id) = media
+            .item_id
+            .as_deref()
+            .filter(|id| mchub_models::is_safe_media_id(id))
+        {
+            return MediaTagAction::LibraryTitle {
+                path: crate::pages::library::title_href(id),
+            };
+        }
     }
     if let Some(path) = playable_watch_path(media.item_id.as_deref(), media.kind) {
         if let Some(item_id) = media.item_id.as_deref() {
@@ -299,6 +313,13 @@ pub(crate) fn media_tag_aria_label(title_text: &str, action: &MediaTagAction) ->
                 format!("Watch {clean} in McHub")
             }
         }
+        MediaTagAction::LibraryTitle { .. } => {
+            if clean.is_empty() {
+                "Open in Library".to_string()
+            } else {
+                format!("Open {clean} in Library")
+            }
+        }
         MediaTagAction::Requests { .. } => {
             if clean.is_empty() {
                 "View in Requests".to_string()
@@ -325,6 +346,13 @@ pub(crate) fn media_tag_tooltip(title_text: &str, action: &MediaTagAction) -> St
                 "Watch in McHub".to_string()
             } else {
                 format!("Watch {clean} in McHub")
+            }
+        }
+        MediaTagAction::LibraryTitle { .. } => {
+            if clean.is_empty() {
+                "Open in Library".to_string()
+            } else {
+                format!("Open {clean} in Library")
             }
         }
         MediaTagAction::Requests { .. } => {
@@ -420,6 +448,30 @@ pub fn MediaTagChip(
                     <span class="mh-media-tag-kind">{kind_label}</span>
                     <span class="mh-media-tag-title">{title_text}</span>
                     <Icon name=IconName::Play class="af-icon--sm" />
+                </a>
+            }
+            .into_any()
+        }
+        MediaTagAction::LibraryTitle { path } => {
+            let ctx = crate::app();
+            let target = path.clone();
+            view! {
+                <a
+                    href=path
+                    class="mh-media-tag mh-media-tag--link"
+                    aria-label=aria_label
+                    title=tooltip
+                    on:click=move |ev: web_sys::MouseEvent| {
+                        if is_plain_primary_click(&ev) {
+                            ev.prevent_default();
+                            crate::pages::library::remember_title_origin(&ctx.path.get_untracked());
+                            ctx.navigate(&target);
+                        }
+                    }
+                >
+                    <Icon name=icon class="af-icon--sm" />
+                    <span class="mh-media-tag-kind">{kind_label}</span>
+                    <span class="mh-media-tag-title">{title_text}</span>
                 </a>
             }
             .into_any()
@@ -686,12 +738,7 @@ mod tests {
 
     #[test]
     fn resolve_media_tag_action_opens_watch_for_safe_playable_items_and_falls_back_to_search() {
-        for kind in [
-            MediaKind::Movie,
-            MediaKind::Series,
-            MediaKind::Episode,
-            MediaKind::LiveTv,
-        ] {
+        for kind in [MediaKind::Movie, MediaKind::Episode, MediaKind::LiveTv] {
             let media = sample_media(kind, Some("demo-item-42"));
             assert_eq!(
                 resolve_media_tag_action(&media, false, false),
@@ -731,6 +778,45 @@ mod tests {
                 query: "Severance".to_string(),
             }
         );
+    }
+
+    #[test]
+    fn resolve_media_tag_action_opens_library_title_for_series() {
+        let series = sample_media(MediaKind::Series, Some("demo-show-severance"));
+        assert_eq!(
+            resolve_media_tag_action(&series, false, false),
+            MediaTagAction::LibraryTitle {
+                path: "/library/title/demo-show-severance".to_string(),
+            }
+        );
+
+        // Unsafe ids never reach the path and fall back to library search.
+        let unsafe_series = sample_media(MediaKind::Series, Some("../secret"));
+        assert_eq!(
+            resolve_media_tag_action(&unsafe_series, false, false),
+            MediaTagAction::LibrarySearch {
+                query: "Severance".to_string(),
+            }
+        );
+
+        // Remove/click callbacks keep precedence.
+        assert_eq!(
+            resolve_media_tag_action(&series, true, false),
+            MediaTagAction::Removable
+        );
+        assert_eq!(
+            resolve_media_tag_action(&series, false, true),
+            MediaTagAction::CustomCallback
+        );
+
+        let action = MediaTagAction::LibraryTitle {
+            path: "/library/title/demo-show-severance".into(),
+        };
+        assert_eq!(
+            media_tag_aria_label("Severance (2022)", &action),
+            "Open Severance (2022) in Library"
+        );
+        assert_eq!(media_tag_tooltip("  ", &action), "Open in Library");
     }
 
     #[test]

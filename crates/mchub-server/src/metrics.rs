@@ -61,12 +61,13 @@ const DURATION_BUCKET_BOUNDS: [(u128, &str); 11] = [
     (10_000_000_000, "10"),
 ];
 
-const ROUTE_PREFIXES: [&str; 20] = [
+const ROUTE_PREFIXES: [&str; 21] = [
     "/api/hub/health",
     "/api/hub/ready",
     "/api/hub/config",
     "/api/hub/auth",
     "/api/hub/media",
+    "/api/hub/library",
     "/api/hub/seerr",
     "/api/hub/requests",
     "/api/hub/chat",
@@ -91,7 +92,7 @@ const METRIC_METHODS: [&str; 8] = [
     "DELETE", "GET", "HEAD", "OPTIONS", "OTHER", "PATCH", "POST", "PUT",
 ];
 
-const METRIC_ROUTES: [&str; 22] = [
+const METRIC_ROUTES: [&str; 23] = [
     "/api/hub/account",
     "/api/hub/admin",
     "/api/hub/announcements",
@@ -101,6 +102,7 @@ const METRIC_ROUTES: [&str; 22] = [
     "/api/hub/epg",
     "/api/hub/health",
     "/api/hub/issues",
+    "/api/hub/library",
     "/api/hub/media",
     "/api/hub/media/:id/stream",
     "/api/hub/notifications",
@@ -144,19 +146,20 @@ fn route_to_idx(route: &str) -> usize {
         "/api/hub/epg" => 6,
         "/api/hub/health" => 7,
         "/api/hub/issues" => 8,
-        "/api/hub/media" => 9,
-        "/api/hub/media/:id/stream" => 10,
-        "/api/hub/notifications" => 11,
-        "/api/hub/push-devices" => 12,
-        "/api/hub/ready" => 13,
-        "/api/hub/requests" => 14,
-        "/api/hub/seerr" => 15,
-        "/api/hub/sync" => 16,
-        "/api/hub/syncplay" => 17,
-        "/api/hub/webhooks" => 18,
-        "/api/hub/ws" => 19,
-        "/metrics" => 20,
-        _ => 21, // static
+        "/api/hub/library" => 9,
+        "/api/hub/media" => 10,
+        "/api/hub/media/:id/stream" => 11,
+        "/api/hub/notifications" => 12,
+        "/api/hub/push-devices" => 13,
+        "/api/hub/ready" => 14,
+        "/api/hub/requests" => 15,
+        "/api/hub/seerr" => 16,
+        "/api/hub/sync" => 17,
+        "/api/hub/syncplay" => 18,
+        "/api/hub/webhooks" => 19,
+        "/api/hub/ws" => 20,
+        "/metrics" => 21,
+        _ => 22, // static
     }
 }
 
@@ -1415,6 +1418,11 @@ mod tests {
         );
         assert_eq!(classify_http_route("/api/hub/sync/state"), "/api/hub/sync");
         assert_eq!(classify_http_route("/api/hub/epg/guide"), "/api/hub/epg");
+        assert_eq!(
+            classify_http_route("/api/hub/library/items/abc123/favorite"),
+            "/api/hub/library"
+        );
+        assert_eq!(classify_http_route("/api/hub/librarian"), "static");
         assert_eq!(
             classify_http_route("/api/hub/push-devices"),
             "/api/hub/push-devices"

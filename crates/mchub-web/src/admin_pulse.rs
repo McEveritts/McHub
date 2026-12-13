@@ -117,6 +117,9 @@ fn audit_action_label(slug: &str) -> String {
         "backup_downloaded" => "Backup downloaded".to_string(),
         "backup_s3_uploaded" => "S3 backup uploaded".to_string(),
         "backup_s3_failed" => "S3 backup failed".to_string(),
+        "backup_s3_pruned" => "Old S3 backups pruned".to_string(),
+        "backup_s3_tested" => "S3 connection tested".to_string(),
+        "backup_s3_downloaded" => "S3 backup downloaded".to_string(),
         "player_handle_stopped" => "Native stream stopped".to_string(),
         "user_muted" => "Member timed out".to_string(),
         "user_unmuted" => "Timeout removed".to_string(),
@@ -141,6 +144,9 @@ fn audit_action_label(slug: &str) -> String {
         "update_rolled_back" => "System update rolled back".to_string(),
         "update_failed" => "System update failed".to_string(),
         "update_recovery_required" => "System update needs recovery".to_string(),
+        "update_auto_apply_queued" => "Queued automatic update".to_string(),
+        "update_auto_apply_skipped" => "Skipped automatic update".to_string(),
+        "update_container_hook_requested" => "Requested container update".to_string(),
         "announcement_created" => "Published announcement".to_string(),
         "announcement_deleted" => "Removed announcement".to_string(),
         other => {
@@ -3661,6 +3667,24 @@ pub fn AdminOpsDrawer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audit_action_label_names_updater_and_s3_slugs() {
+        for (slug, label) in [
+            ("update_auto_apply_queued", "Queued automatic update"),
+            ("update_auto_apply_skipped", "Skipped automatic update"),
+            (
+                "update_container_hook_requested",
+                "Requested container update",
+            ),
+            ("backup_s3_pruned", "Old S3 backups pruned"),
+            ("backup_s3_tested", "S3 connection tested"),
+            ("backup_s3_downloaded", "S3 backup downloaded"),
+        ] {
+            assert_eq!(audit_action_label(slug), label);
+        }
+        assert_eq!(audit_action_label("some_new_action"), "Some new action");
+    }
 
     #[test]
     fn audit_action_label_formats_s3_backup_and_player_stop_events() {
