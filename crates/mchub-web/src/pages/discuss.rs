@@ -6,10 +6,11 @@ use leptos::prelude::*;
 use mchub_models::{
     is_valid_channel_slug, parse_message_segments, reaction_meta, ChannelMessagesResponse,
     ChannelSummary, ChannelsResponse, ChatMessage, EditMessageRequest, MarkChannelReadRequest,
-    MarkChannelReadResponse, MediaItem, MediaRef, MediaSearchResponse, MessageSegment,
+    MarkChannelReadResponse, MediaItem, MediaKind, MediaRef, MediaSearchResponse, MessageSegment,
     PinMessageRequest, ReactionSummary, SendMessageRequest, ThreadResponse, ToggleReactionRequest,
-    UserSummary, WsClientEvent, WsServerEvent, DEFAULT_CHANNELS, MAX_CHAT_BODY_CHARS,
-    MAX_THREAD_TITLE_CHARS, REACTION_CHOICES,
+    UserSummary, WsClientEvent, WsServerEvent, DEFAULT_CHANNELS, DEFAULT_CHAT_PAGE_LIMIT,
+    MAX_CHAT_BODY_CHARS, MAX_CHAT_PAGE_LIMIT, MAX_SEARCH_QUERY_CHARS, MAX_THREAD_TITLE_CHARS,
+    REACTION_CHOICES,
 };
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::JsCast;
@@ -19,6 +20,7 @@ use crate::api::{
     api_delete, api_get, api_patch, api_post, copy_to_clipboard, current_search,
     encode_uri_component, event_within, fmt_date_time, fmt_day_separator, fmt_relative_time,
     fmt_short_time, focus_by_id, iso_to_ms, local_day_key, query_param, replace_url,
+    search_chat_messages, ApiErr, ChatSearchResponse, RequestCanceler, CHAT_SEARCH_MAX_OFFSET,
 };
 use crate::components::{Avatar, Callout, Chip, Dot, EmptyState, MediaTagChip};
 use crate::icons::{Icon, IconName};
@@ -41,6 +43,505 @@ const MAX_THREAD_REPLY_LIMIT: usize = 250;
 const TAG_MEDIA_BTN_ID: &str = "discuss-tag-media-btn";
 const PICKER_SEARCH_ID: &str = "discuss-picker-search";
 const RAIL_TOGGLE_BTN_ID: &str = "discuss-rail-toggle";
+const CHAT_SEARCH_INPUT_ID: &str = "discuss-channel-search";
+const CHAT_SEARCH_PANEL_ID: &str = "discuss-search-panel";
+const CHAT_SEARCH_PAGE_SIZE: usize = 25;
+const CHAT_SEARCH_MAX_RETRY_COUNTDOWN_SECS: u64 = 60;
+const CHAT_SEARCH_SNIPPET_MAX_CHARS: usize = 240;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SearchScope {
+    AllChannels,
+    CurrentChannel,
+}
+
+impl SearchScope {
+    fn channel_param(self, active_channel: &str) -> Option<&str> {
+        match self {
+            Self::AllChannels => None,
+            Self::CurrentChannel => Some(active_channel),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ChatSearchError {
+    RateLimited {
+        message: String,
+        retry_secs: Option<u64>,
+    },
+    TooLong {
+        max_chars: usize,
+    },
+    Failed(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ChatSearchPageUpdate {
+    messages: Vec<ChatMessage>,
+    offset: usize,
+    has_more: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SearchChannelMeta {
+    slug: String,
+    label: String,
+    icon: IconName,
+    archived: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SearchHitKind {
+    ChannelMessage {
+        thread_title: Option<String>,
+        reply_count: i64,
+    },
+    ThreadReply {
+        parent_id: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SearchJumpTarget {
+    ChannelMessage {
+        channel_slug: String,
+        message_id: String,
+        archived: bool,
+    },
+    Thread {
+        channel_slug: String,
+        root_message_id: String,
+        highlight_message_id: Option<String>,
+        archived: bool,
+    },
+    ChannelOnly {
+        channel_slug: String,
+        archived: bool,
+    },
+}
+
+fn extract_retry_seconds(message: &str) -> Option<u64> {
+    let mut prev_lower = String::new();
+    for raw in message.split_whitespace() {
+        let trimmed =
+            raw.trim_matches(|c: char| matches!(c, '.' | ',' | ';' | ':' | '(' | ')' | '!'));
+        if let Some(num) = trimmed
+            .strip_suffix('s')
+            .or_else(|| trimmed.strip_suffix('S'))
+        {
+            if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) {
+                if let Ok(secs) = num.parse::<u64>() {
+                    if secs > 0 {
+                        return Some(secs);
+                    }
+                }
+            }
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if matches!(lower.as_str(), "second" | "seconds" | "sec" | "secs") {
+            if let Ok(secs) = prev_lower.parse::<u64>() {
+                if secs > 0 {
+                    return Some(secs);
+                }
+            }
+        }
+        prev_lower = lower;
+    }
+    None
+}
+
+fn classify_search_error(err: &ApiErr) -> ChatSearchError {
+    if err.status == 429 || err.code == "too_many_requests" {
+        let retry_secs = extract_retry_seconds(&err.message);
+        let trimmed = err.message.trim();
+        let message = if !trimmed.is_empty() {
+            trimmed.to_string()
+        } else if let Some(secs) = retry_secs {
+            format!("Too many search requests. Wait {secs}s and try again.")
+        } else {
+            "Too many search requests. Wait a moment and try again.".to_string()
+        };
+        ChatSearchError::RateLimited {
+            message,
+            retry_secs,
+        }
+    } else {
+        let trimmed = err.message.trim();
+        let message = if trimmed.is_empty() {
+            "Search failed. Try again.".to_string()
+        } else {
+            trimmed.to_string()
+        };
+        ChatSearchError::Failed(message)
+    }
+}
+
+fn apply_search_page(
+    existing: &[ChatMessage],
+    current_offset: usize,
+    resp: ChatSearchResponse,
+    append: bool,
+) -> ChatSearchPageUpdate {
+    let incoming_len = resp.messages.len();
+    let messages = if append {
+        let mut merged = existing.to_vec();
+        let mut seen: HashSet<String> = existing.iter().map(|m| m.id.clone()).collect();
+        for msg in resp.messages {
+            if seen.insert(msg.id.clone()) {
+                merged.push(msg);
+            }
+        }
+        merged
+    } else {
+        let mut deduped = Vec::with_capacity(incoming_len);
+        let mut seen: HashSet<String> = HashSet::with_capacity(incoming_len);
+        for msg in resp.messages {
+            if seen.insert(msg.id.clone()) {
+                deduped.push(msg);
+            }
+        }
+        deduped
+    };
+    let next_offset = if append {
+        current_offset
+            .saturating_add(incoming_len)
+            .min(CHAT_SEARCH_MAX_OFFSET)
+    } else {
+        incoming_len.min(CHAT_SEARCH_MAX_OFFSET)
+    };
+    let has_more = resp.has_more && incoming_len > 0 && next_offset < CHAT_SEARCH_MAX_OFFSET;
+    ChatSearchPageUpdate {
+        messages,
+        offset: next_offset,
+        has_more,
+    }
+}
+
+fn resolve_search_channel_meta(
+    slug: &str,
+    active_channels: &[ChannelSummary],
+    loaded_channel: Option<&ChannelSummary>,
+    channels_loaded: bool,
+) -> SearchChannelMeta {
+    if let Some(ch) = active_channels.iter().find(|c| c.slug == slug) {
+        return SearchChannelMeta {
+            slug: ch.slug.clone(),
+            label: channel_label(&ch.slug, &ch.name),
+            icon: channel_icon(&ch.icon),
+            archived: ch.is_archived(),
+        };
+    }
+    if let Some(ch) = loaded_channel.filter(|c| c.slug == slug) {
+        return SearchChannelMeta {
+            slug: ch.slug.clone(),
+            label: channel_label(&ch.slug, &ch.name),
+            icon: channel_icon(&ch.icon),
+            archived: ch.is_archived(),
+        };
+    }
+    SearchChannelMeta {
+        slug: slug.to_string(),
+        label: channel_label(slug, ""),
+        icon: IconName::Hash,
+        archived: channels_loaded,
+    }
+}
+
+fn classify_search_hit(msg: &ChatMessage) -> SearchHitKind {
+    if let Some(pid) = msg
+        .parent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        SearchHitKind::ThreadReply {
+            parent_id: pid.to_string(),
+        }
+    } else {
+        SearchHitKind::ChannelMessage {
+            thread_title: msg
+                .thread_title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            reply_count: msg.reply_count,
+        }
+    }
+}
+
+fn primary_jump_target(msg: &ChatMessage, archived: bool) -> Option<SearchJumpTarget> {
+    if !is_valid_channel_slug(&msg.channel_slug) || msg.id.trim().is_empty() {
+        return None;
+    }
+    match classify_search_hit(msg) {
+        SearchHitKind::ThreadReply { parent_id } => Some(SearchJumpTarget::Thread {
+            channel_slug: msg.channel_slug.clone(),
+            root_message_id: parent_id,
+            highlight_message_id: Some(msg.id.clone()),
+            archived,
+        }),
+        SearchHitKind::ChannelMessage { .. } => Some(SearchJumpTarget::ChannelMessage {
+            channel_slug: msg.channel_slug.clone(),
+            message_id: msg.id.clone(),
+            archived,
+        }),
+    }
+}
+
+fn thread_jump_target(msg: &ChatMessage, archived: bool) -> Option<SearchJumpTarget> {
+    if !is_valid_channel_slug(&msg.channel_slug) || msg.id.trim().is_empty() {
+        return None;
+    }
+    match classify_search_hit(msg) {
+        SearchHitKind::ThreadReply { parent_id } => Some(SearchJumpTarget::Thread {
+            channel_slug: msg.channel_slug.clone(),
+            root_message_id: parent_id,
+            highlight_message_id: Some(msg.id.clone()),
+            archived,
+        }),
+        SearchHitKind::ChannelMessage { .. } => Some(SearchJumpTarget::Thread {
+            channel_slug: msg.channel_slug.clone(),
+            root_message_id: msg.id.clone(),
+            highlight_message_id: None,
+            archived,
+        }),
+    }
+}
+
+fn channel_jump_target(msg: &ChatMessage, archived: bool) -> Option<SearchJumpTarget> {
+    if !is_valid_channel_slug(&msg.channel_slug) {
+        return None;
+    }
+    Some(SearchJumpTarget::ChannelOnly {
+        channel_slug: msg.channel_slug.clone(),
+        archived,
+    })
+}
+
+/// Roving keyboard navigation step for search results.
+/// Returns `Some(Some(next_idx))` to focus result `next_idx`, `Some(None)` to return focus
+/// to the search input, or `None` when the key is not handled.
+fn search_result_step(current: Option<usize>, len: usize, key: &str) -> Option<Option<usize>> {
+    if len == 0 {
+        return None;
+    }
+    match key {
+        "ArrowDown" => match current {
+            None => Some(Some(0)),
+            Some(i) => Some(Some((i + 1) % len)),
+        },
+        "ArrowUp" => match current {
+            None => Some(Some(len - 1)),
+            Some(0) => Some(None),
+            Some(i) => Some(Some(i - 1)),
+        },
+        "Home" => Some(Some(0)),
+        "End" => Some(Some(len - 1)),
+        _ => None,
+    }
+}
+
+fn search_media_icon(kind: MediaKind) -> IconName {
+    match kind {
+        MediaKind::Movie => IconName::Film,
+        MediaKind::Series | MediaKind::Episode => IconName::Tv,
+        MediaKind::LiveTv => IconName::Radio,
+        MediaKind::General => IconName::Tag,
+    }
+}
+
+fn mask_spoilers_for_snippet(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    for seg in parse_message_segments(body) {
+        match seg {
+            MessageSegment::Text(txt) => out.push_str(&txt),
+            MessageSegment::Mention(name) => {
+                out.push('@');
+                out.push_str(&name);
+            }
+            MessageSegment::Spoiler(_) => out.push_str("[spoiler]"),
+        }
+    }
+    out
+}
+
+fn extract_highlight_tokens(query: &str) -> Vec<String> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let mut tokens: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for ch in trimmed.chars() {
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                cur.push(lc);
+            }
+        } else if !cur.is_empty() {
+            if !tokens.contains(&cur) {
+                tokens.push(std::mem::take(&mut cur));
+            } else {
+                cur.clear();
+            }
+            if tokens.len() >= 12 {
+                break;
+            }
+        }
+    }
+    if !cur.is_empty() && tokens.len() < 12 && !tokens.contains(&cur) {
+        tokens.push(cur);
+    }
+    if tokens.is_empty() {
+        tokens.push(trimmed.to_lowercase());
+    } else {
+        tokens.sort_by(|a, b| {
+            b.chars()
+                .count()
+                .cmp(&a.chars().count())
+                .then_with(|| a.cmp(b))
+        });
+    }
+    tokens
+}
+
+fn match_token_at_chars(chars: &[char], start: usize, token_lower: &str) -> Option<usize> {
+    let mut token_iter = token_lower.chars().peekable();
+    token_iter.peek()?;
+    let mut idx = start;
+    while token_iter.peek().is_some() {
+        let ch = *chars.get(idx)?;
+        for lc in ch.to_lowercase() {
+            if token_iter.next() != Some(lc) {
+                return None;
+            }
+        }
+        idx += 1;
+    }
+    Some(idx - start)
+}
+
+fn excerpt_around_match(text: &str, query: &str, max_chars: usize) -> String {
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let chars: Vec<char> = normalized.chars().collect();
+    if chars.len() <= max_chars || max_chars < 16 {
+        return normalized;
+    }
+    let tokens = extract_highlight_tokens(query);
+    let first_hit = (0..chars.len()).find(|&idx| {
+        tokens
+            .iter()
+            .any(|tok| match_token_at_chars(&chars, idx, tok).is_some())
+    });
+    let mut start = match first_hit {
+        Some(pos) => pos.saturating_sub(max_chars / 3),
+        None => 0,
+    };
+    let mut end = (start + max_chars).min(chars.len());
+    start = end.saturating_sub(max_chars);
+
+    if start > 0 {
+        let limit = first_hit.unwrap_or(end).min(start + 20);
+        if let Some(rel_ws) = (start..limit).find(|&i| chars[i].is_whitespace()) {
+            if rel_ws + 1 < end {
+                start = rel_ws + 1;
+            }
+        }
+    }
+    if end < chars.len() {
+        let floor = end.saturating_sub(20).max(start);
+        if let Some(rel_ws) = (floor..end).rev().find(|&i| chars[i].is_whitespace()) {
+            if rel_ws > start {
+                end = rel_ws;
+            }
+        }
+    }
+
+    let mut out = String::new();
+    if start > 0 {
+        out.push('…');
+    }
+    out.extend(chars[start..end].iter());
+    if end < chars.len() {
+        out.push('…');
+    }
+    out
+}
+
+fn split_highlight_spans(text: &str, query: &str) -> Vec<(String, bool)> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let tokens = extract_highlight_tokens(query);
+    if tokens.is_empty() {
+        return vec![(text.to_string(), false)];
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut out: Vec<(String, bool)> = Vec::new();
+    let mut plain_buf = String::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let mut matched_len = None;
+        for token in &tokens {
+            if let Some(len) = match_token_at_chars(&chars, i, token) {
+                matched_len = Some(len);
+                break;
+            }
+        }
+        if let Some(len) = matched_len {
+            if !plain_buf.is_empty() {
+                out.push((std::mem::take(&mut plain_buf), false));
+            }
+            let matched: String = chars[i..i + len].iter().collect();
+            out.push((matched, true));
+            i += len;
+        } else {
+            plain_buf.push(chars[i]);
+            i += 1;
+        }
+    }
+    if !plain_buf.is_empty() {
+        out.push((plain_buf, false));
+    }
+    out
+}
+
+fn render_highlighted_text(text: &str, query: &str) -> AnyView {
+    let nodes = split_highlight_spans(text, query)
+        .into_iter()
+        .map(|(chunk, matched)| {
+            if matched {
+                view! { <mark class="mh-search-mark">{chunk}</mark> }.into_any()
+            } else {
+                view! { <span>{chunk}</span> }.into_any()
+            }
+        })
+        .collect_view();
+    view! { <>{nodes}</> }.into_any()
+}
+
+fn format_search_count_summary(
+    count: usize,
+    has_more: bool,
+    scope: SearchScope,
+    channel_label: &str,
+) -> String {
+    let noun = if count == 1 && !has_more {
+        "match"
+    } else {
+        "matches"
+    };
+    let count_str = if has_more {
+        format!("{count}+ {noun}")
+    } else {
+        format!("{count} {noun}")
+    };
+    match scope {
+        SearchScope::AllChannels => format!("{count_str} across all channels & threads"),
+        SearchScope::CurrentChannel => format!("{count_str} in {channel_label}"),
+    }
+}
 
 fn next_thread_limit(current: usize) -> usize {
     current
@@ -576,6 +1077,7 @@ pub fn DiscussPage() -> impl IntoView {
         });
 
     let channels = RwSignal::new(default_channel_list());
+    let channels_loaded = RwSignal::new(false);
     let loaded_channel = RwSignal::new(None::<ChannelSummary>);
     let active_channel = RwSignal::new(initial_slug);
     let opened_via_url_channel = RwSignal::new(url_channel.is_some());
@@ -604,9 +1106,33 @@ pub fn DiscussPage() -> impl IntoView {
     let has_new_messages = RwSignal::new(false);
     let highlight_msg_id = RwSignal::new(None::<String>);
     let highlight_seq = RwSignal::new(0u64);
-    let pending_jump_id = RwSignal::new(None::<String>);
+    let pending_jump_target = RwSignal::new(None::<(String, String)>);
+    let pending_reply_highlight = RwSignal::new(None::<String>);
 
+    // Global FTS5 Chat Search state
+    let search_open = RwSignal::new(false);
+    let search_scope = RwSignal::new(SearchScope::AllChannels);
     let search_query = RwSignal::new(String::new());
+    let search_committed_query = RwSignal::new(String::new());
+    let search_committed_scope = RwSignal::new(SearchScope::AllChannels);
+    let search_committed_channel = RwSignal::new(None::<String>);
+    let search_results = RwSignal::new(Vec::<ChatMessage>::new());
+    let search_offset = RwSignal::new(0usize);
+    let search_has_more = RwSignal::new(false);
+    let search_has_run = RwSignal::new(false);
+    let search_loading = RwSignal::new(false);
+    let search_loading_more = RwSignal::new(false);
+    let search_error = RwSignal::new(None::<ChatSearchError>);
+    let search_load_more_error = RwSignal::new(None::<ChatSearchError>);
+    let search_retry_countdown = RwSignal::new(0u64);
+    let search_retry_gen = RwSignal::new(0u64);
+    let search_active_index = RwSignal::new(None::<usize>);
+    let suppress_search_focus_open = RwSignal::new(false);
+    let search_canceler = StoredValue::new_local(RequestCanceler::new());
+    on_cleanup(move || {
+        let _ = search_canceler.try_with_value(RequestCanceler::abort);
+    });
+
     let search_seq = RwSignal::new(0u64);
     let channels_load_gen = RwSignal::new(0u64);
     let load_seq = RwSignal::new(0u64);
@@ -759,13 +1285,16 @@ pub fn DiscussPage() -> impl IntoView {
             if highlight_seq.try_get_untracked() != Some(seq) {
                 return;
             }
-            if let Some(el) = web_sys::window()
-                .and_then(|w| w.document())
-                .and_then(|d| d.get_element_by_id(&format!("chat-msg-{msg_id}")))
-            {
+            if let Some(el) = web_sys::window().and_then(|w| w.document()).and_then(|d| {
+                d.get_element_by_id(&format!("chat-msg-{msg_id}"))
+                    .or_else(|| d.get_element_by_id(&format!("chat-reply-{msg_id}")))
+            }) {
                 let opts = web_sys::ScrollIntoViewOptions::new();
                 opts.set_block(web_sys::ScrollLogicalPosition::Center);
                 el.scroll_into_view_with_scroll_into_view_options(&opts);
+                if let Ok(html) = el.dyn_into::<web_sys::HtmlElement>() {
+                    let _ = html.focus();
+                }
             }
             let _ = highlight_msg_id.try_set(Some(msg_id));
             TimeoutFuture::new(1_800).await;
@@ -786,6 +1315,7 @@ pub fn DiscussPage() -> impl IntoView {
                 if channels_load_gen.try_get_untracked() != Some(token) {
                     return;
                 }
+                let _ = channels_loaded.try_set(true);
                 if !resp.channels.is_empty() {
                     let Some(cur) = active_channel.try_get_untracked() else {
                         return;
@@ -820,7 +1350,7 @@ pub fn DiscussPage() -> impl IntoView {
         });
     };
 
-    let fetch_messages = move |slug: String, q: String, scroll_to_end: bool| {
+    let fetch_messages = move |slug: String, limit: i64, scroll_to_end: bool| {
         let Some(prev_seq) = load_seq.try_get_untracked() else {
             return;
         };
@@ -830,14 +1360,10 @@ pub fn DiscussPage() -> impl IntoView {
         let _ = loading_messages.try_set(true);
         let _ = loading_more.try_set(false);
         let _ = chat_error.try_set(None);
-        let is_unfiltered = q.trim().is_empty();
+        let eff_limit = limit.clamp(1, MAX_CHAT_PAGE_LIMIT);
 
         spawn_local(async move {
-            let mut url = format!("/api/hub/chat/channels/{slug}/messages?limit=60");
-            if !q.trim().is_empty() {
-                url.push_str("&q=");
-                url.push_str(&encode_uri_component(q.trim()));
-            }
+            let url = format!("/api/hub/chat/channels/{slug}/messages?limit={eff_limit}");
             let res = api_get::<ChannelMessagesResponse>(&url).await;
             if load_seq.try_get_untracked() != Some(seq)
                 || active_channel.try_get_untracked().as_deref() != Some(slug.as_str())
@@ -866,12 +1392,12 @@ pub fn DiscussPage() -> impl IntoView {
                         .flatten()
                         .unwrap_or(resp.channel.unread_count);
                     let had_unread = resp.channel.unread_count > 0 || prev_unread > 0;
-                    if is_unfiltered && had_unread && !resp.messages.is_empty() {
+                    if had_unread && !resp.messages.is_empty() {
                         let _ = unread_divider.try_set(Some((
                             resp.channel.last_read_message_id.clone(),
                             resp.last_read_at.clone(),
                         )));
-                    } else if is_unfiltered {
+                    } else {
                         let _ = unread_divider.try_set(None);
                     }
                     let newest_id = resp.messages.last().map(|m| m.id.clone());
@@ -885,18 +1411,38 @@ pub fn DiscussPage() -> impl IntoView {
                         }
                     });
                     sync_unread_chat_count();
+
+                    let jump_id_for_slug = pending_jump_target
+                        .try_get_untracked()
+                        .flatten()
+                        .filter(|(target_slug, _)| target_slug == &slug)
+                        .map(|(_, mid)| mid);
+                    let jump_in_window = jump_id_for_slug
+                        .as_deref()
+                        .is_some_and(|jid| resp.messages.iter().any(|m| m.id == jid));
+                    if let Some(ref jump_id) = jump_id_for_slug {
+                        let _ = pending_jump_target.try_set(None);
+                        if !jump_in_window {
+                            // Message predates the fetched window; open it in the thread pane
+                            // once loading_messages clears so the user lands directly on it.
+                            let _ = pending_thread_open
+                                .try_set(Some((jump_id.clone(), ThreadOpenSource::User)));
+                            ctx.show_toast("accent", "Opened older message in thread view.");
+                        }
+                    }
+
                     let _ = messages.try_set(resp.messages);
                     let _ = pinned.try_set(resp.pinned);
                     let _ = has_more.try_set(resp.has_more);
                     let _ = next_before.try_set(resp.next_before);
                     let _ = has_newer_truncated.try_set(false);
                     let _ = loading_messages.try_set(false);
-                    if let Some(jump_id) = pending_jump_id.try_get_untracked().flatten() {
-                        let _ = pending_jump_id.try_set(None);
+                    if let Some(jump_id) = jump_id_for_slug.filter(|_| jump_in_window) {
                         scroll_and_highlight(jump_id);
                     } else if scroll_to_end {
                         scroll_stream_bottom();
-                        if is_unfiltered && !channel_is_archived {
+                        if !channel_is_archived && !search_open.try_get_untracked().unwrap_or(false)
+                        {
                             mark_channel_read(slug, newest_id);
                         }
                     } else {
@@ -916,6 +1462,7 @@ pub fn DiscussPage() -> impl IntoView {
                     }
                 }
                 Err(err) => {
+                    let _ = pending_jump_target.try_set(None);
                     let _ = chat_error.try_set(Some(err.message));
                     let _ = loading_messages.try_set(false);
                 }
@@ -934,28 +1481,22 @@ pub fn DiscussPage() -> impl IntoView {
             return;
         };
         let slug = active_channel.get_untracked();
-        let q = search_query.get_untracked();
         let expected_seq = load_seq.get_untracked();
         let older_token = older_load_gen.get_untracked().wrapping_add(1);
         older_load_gen.set(older_token);
         loading_more.set(true);
 
         spawn_local(async move {
-            let mut url = format!(
-                "/api/hub/chat/channels/{slug}/messages?limit=60&before={}",
+            let url = format!(
+                "/api/hub/chat/channels/{slug}/messages?limit={DEFAULT_CHAT_PAGE_LIMIT}&before={}",
                 encode_uri_component(&cursor)
             );
-            if !q.trim().is_empty() {
-                url.push_str("&q=");
-                url.push_str(&encode_uri_component(q.trim()));
-            }
             let res = api_get::<ChannelMessagesResponse>(&url).await;
             if older_load_gen.try_get_untracked() != Some(older_token) {
                 return;
             }
             if load_seq.try_get_untracked() != Some(expected_seq)
                 || active_channel.try_get_untracked().as_deref() != Some(slug.as_str())
-                || search_query.try_get_untracked().as_deref() != Some(q.as_str())
             {
                 let _ = loading_more.try_set(false);
                 return;
@@ -1242,7 +1783,29 @@ pub fn DiscussPage() -> impl IntoView {
                     let _ = thread_loading.try_set(false);
                     let _ = thread_loading_more.try_set(false);
                     match mode {
-                        ThreadFetchMode::Initial => scroll_thread_bottom(),
+                        ThreadFetchMode::Initial => {
+                            if let Some(target_reply_id) =
+                                pending_reply_highlight.try_get_untracked().flatten()
+                            {
+                                let _ = pending_reply_highlight.try_set(None);
+                                let found = thread_replies
+                                    .try_with_untracked(|list| {
+                                        list.iter().any(|r| r.id == target_reply_id)
+                                    })
+                                    .unwrap_or(false);
+                                if found {
+                                    scroll_and_highlight(target_reply_id);
+                                } else {
+                                    scroll_thread_bottom();
+                                    ctx.show_toast(
+                                        "accent",
+                                        "That reply is earlier than the latest 250 replies in this thread.",
+                                    );
+                                }
+                            } else {
+                                scroll_thread_bottom();
+                            }
+                        }
                         ThreadFetchMode::LoadEarlier => {
                             request_animation_frame(move || {
                                 if let Some(el) = thread_replies_ref.try_get_untracked().flatten() {
@@ -1268,6 +1831,7 @@ pub fn DiscussPage() -> impl IntoView {
                     }
                 }
                 Err(err) => {
+                    let _ = pending_reply_highlight.try_set(None);
                     let _ = thread_loading.try_set(false);
                     let _ = thread_loading_more.try_set(false);
                     if should_clear_stale_thread(err.status, true) {
@@ -1300,10 +1864,15 @@ pub fn DiscussPage() -> impl IntoView {
     let open_thread_inner = move |message_id: String, sync_ws: bool, source: ThreadOpenSource| {
         rail_open.set(false);
         menu_open_id.set(None);
+        let initial_limit = if pending_reply_highlight.get_untracked().is_some() {
+            MAX_THREAD_REPLY_LIMIT
+        } else {
+            INITIAL_THREAD_REPLY_LIMIT
+        };
         active_thread_id.set(Some(message_id.clone()));
         thread_replies.set(Vec::new());
         thread_has_more.set(false);
-        thread_limit.set(INITIAL_THREAD_REPLY_LIMIT);
+        thread_limit.set(initial_limit);
         hydrate_reply_draft(&message_id);
         if sync_ws {
             sync_discuss_workspace(active_channel.get_untracked(), Some(message_id.clone()));
@@ -1320,12 +1889,7 @@ pub fn DiscussPage() -> impl IntoView {
             });
         thread_root.set(local);
 
-        fetch_thread(
-            message_id,
-            INITIAL_THREAD_REPLY_LIMIT,
-            ThreadFetchMode::Initial,
-            source,
-        );
+        fetch_thread(message_id, initial_limit, ThreadFetchMode::Initial, source);
     };
 
     let open_thread =
@@ -1349,6 +1913,320 @@ pub fn DiscussPage() -> impl IntoView {
             ThreadFetchMode::LoadEarlier,
             ThreadOpenSource::User,
         );
+    };
+
+    // ---- Global Chat FTS5 Search actions ----
+
+    let clear_retry_countdown = move || {
+        let _ = search_retry_gen.try_update(|g| *g = g.wrapping_add(1));
+        let _ = search_retry_countdown.try_set(0);
+    };
+
+    let start_retry_countdown = move |secs: u64| {
+        let capped = secs.clamp(1, CHAT_SEARCH_MAX_RETRY_COUNTDOWN_SECS);
+        let Some(prev_gen) = search_retry_gen.try_get_untracked() else {
+            return;
+        };
+        let token = prev_gen.wrapping_add(1);
+        let _ = search_retry_gen.try_set(token);
+        let _ = search_retry_countdown.try_set(capped);
+        spawn_local(async move {
+            let mut rem = capped;
+            while rem > 0 {
+                TimeoutFuture::new(1_000).await;
+                if search_retry_gen.try_get_untracked() != Some(token) {
+                    return;
+                }
+                rem -= 1;
+                let _ = search_retry_countdown.try_set(rem);
+            }
+        });
+    };
+
+    let reset_search_results_state = move || {
+        let _ = search_canceler.try_with_value(RequestCanceler::abort);
+        clear_retry_countdown();
+        let _ = search_results.try_set(Vec::new());
+        let _ = search_offset.try_set(0);
+        let _ = search_has_more.try_set(false);
+        let _ = search_has_run.try_set(false);
+        let _ = search_loading.try_set(false);
+        let _ = search_loading_more.try_set(false);
+        let _ = search_error.try_set(None);
+        let _ = search_load_more_error.try_set(None);
+        let _ = search_active_index.try_set(None);
+        let _ = search_committed_query.try_set(String::new());
+        let _ = search_committed_channel.try_set(None);
+    };
+
+    let run_chat_search = move |raw_query: String, scope: SearchScope, append: bool| {
+        let Some(prev_seq) = search_seq.try_get_untracked() else {
+            return;
+        };
+        let trimmed = raw_query.trim().to_string();
+        if trimmed.is_empty() {
+            let _ = search_seq.try_set(prev_seq.wrapping_add(1));
+            reset_search_results_state();
+            return;
+        }
+        if trimmed.chars().count() > MAX_SEARCH_QUERY_CHARS {
+            let _ = search_seq.try_set(prev_seq.wrapping_add(1));
+            let _ = search_canceler.try_with_value(RequestCanceler::abort);
+            clear_retry_countdown();
+            let _ = search_loading.try_set(false);
+            let _ = search_loading_more.try_set(false);
+            let _ = search_error.try_set(Some(ChatSearchError::TooLong {
+                max_chars: MAX_SEARCH_QUERY_CHARS,
+            }));
+            return;
+        }
+        if append
+            && (search_loading_more.get_untracked()
+                || search_loading.get_untracked()
+                || !search_has_more.get_untracked())
+        {
+            return;
+        }
+
+        let seq = prev_seq.wrapping_add(1);
+        let _ = search_seq.try_set(seq);
+
+        let cur_channel = active_channel.get_untracked();
+        let channel_opt: Option<String> = scope.channel_param(&cur_channel).map(str::to_string);
+        let offset = if append {
+            search_offset.get_untracked()
+        } else {
+            0
+        };
+
+        clear_retry_countdown();
+        if append {
+            let _ = search_loading_more.try_set(true);
+            let _ = search_load_more_error.try_set(None);
+        } else {
+            let scope_or_channel_changed = search_committed_scope.get_untracked() != scope
+                || search_committed_channel.get_untracked() != channel_opt;
+            if scope_or_channel_changed {
+                let _ = search_results.try_set(Vec::new());
+                let _ = search_offset.try_set(0);
+                let _ = search_has_more.try_set(false);
+                let _ = search_has_run.try_set(false);
+            }
+            let _ = search_loading.try_set(true);
+            let _ = search_loading_more.try_set(false);
+            let _ = search_error.try_set(None);
+            let _ = search_load_more_error.try_set(None);
+            let _ = search_active_index.try_set(None);
+        }
+
+        let canceler = search_canceler.with_value(Clone::clone);
+        spawn_local(async move {
+            let outcome = search_chat_messages(
+                &trimmed,
+                channel_opt.as_deref(),
+                CHAT_SEARCH_PAGE_SIZE,
+                offset,
+                &canceler,
+            )
+            .await;
+            let Some(res) = outcome else {
+                return;
+            };
+            if search_seq.try_get_untracked() != Some(seq) {
+                return;
+            }
+            match res {
+                Ok(resp) => {
+                    let existing = search_results.try_get_untracked().unwrap_or_default();
+                    let base_offset = if append { offset } else { 0 };
+                    let page = apply_search_page(&existing, base_offset, resp, append);
+                    let _ = search_results.try_set(page.messages);
+                    let _ = search_offset.try_set(page.offset);
+                    let _ = search_has_more.try_set(page.has_more);
+                    let _ = search_has_run.try_set(true);
+                    let _ = search_committed_query.try_set(trimmed);
+                    let _ = search_committed_scope.try_set(scope);
+                    let _ = search_committed_channel.try_set(channel_opt);
+                    let _ = search_error.try_set(None);
+                    let _ = search_load_more_error.try_set(None);
+                    let _ = search_loading.try_set(false);
+                    let _ = search_loading_more.try_set(false);
+                }
+                Err(err) => {
+                    let classified = classify_search_error(&err);
+                    if let ChatSearchError::RateLimited {
+                        retry_secs: Some(secs),
+                        ..
+                    } = &classified
+                    {
+                        start_retry_countdown(*secs);
+                    }
+                    if append {
+                        let _ = search_load_more_error.try_set(Some(classified));
+                        let _ = search_loading_more.try_set(false);
+                    } else {
+                        let _ = search_error.try_set(Some(classified));
+                        let _ = search_loading.try_set(false);
+                    }
+                }
+            }
+        });
+    };
+
+    let clear_chat_search = move || {
+        let _ = search_seq.try_update(|s| *s = s.wrapping_add(1));
+        search_query.set(String::new());
+        reset_search_results_state();
+    };
+
+    let open_search_panel = move || {
+        search_open.set(true);
+        pinned_open.set(false);
+        menu_open_id.set(None);
+        reaction_picker_id.set(None);
+        picker_open.set(false);
+        let q = search_query.get_untracked();
+        let trimmed = q.trim();
+        if !trimmed.is_empty() {
+            let scope = search_scope.get_untracked();
+            let cur_ch = active_channel.get_untracked();
+            let needs_refresh = !search_has_run.get_untracked()
+                || search_committed_query.get_untracked() != trimmed
+                || search_committed_scope.get_untracked() != scope
+                || (scope == SearchScope::CurrentChannel
+                    && search_committed_channel.get_untracked().as_deref()
+                        != Some(cur_ch.as_str()));
+            if needs_refresh && !search_loading.get_untracked() {
+                run_chat_search(q, scope, false);
+            }
+        }
+    };
+
+    let close_search_panel = move |restore_input_focus: bool| {
+        if !search_open.try_get_untracked().unwrap_or(false) {
+            return;
+        }
+        let _ = search_seq.try_update(|s| *s = s.wrapping_add(1));
+        let _ = search_canceler.try_with_value(RequestCanceler::abort);
+        let _ = search_loading.try_set(false);
+        let _ = search_loading_more.try_set(false);
+        let _ = search_active_index.try_set(None);
+        search_open.set(false);
+        if restore_input_focus {
+            suppress_search_focus_open.set(true);
+            focus_by_id(CHAT_SEARCH_INPUT_ID);
+            spawn_local(async move {
+                TimeoutFuture::new(0).await;
+                let _ = suppress_search_focus_open.try_set(false);
+            });
+        }
+    };
+
+    let switch_search_scope = move |next_scope: SearchScope| {
+        if search_scope.get_untracked() == next_scope {
+            return;
+        }
+        search_scope.set(next_scope);
+        let q = search_query.get_untracked();
+        if !q.trim().is_empty() {
+            run_chat_search(q, next_scope, false);
+        } else {
+            reset_search_results_state();
+        }
+    };
+
+    let load_more_search = move || {
+        let q = search_committed_query.get_untracked();
+        let effective_q = if q.trim().is_empty() {
+            search_query.get_untracked()
+        } else {
+            q
+        };
+        let scope = search_scope.get_untracked();
+        run_chat_search(effective_q, scope, true);
+    };
+
+    let execute_search_jump = move |target: SearchJumpTarget| {
+        close_search_panel(false);
+        pinned_open.set(false);
+        rail_open.set(false);
+        menu_open_id.set(None);
+        reaction_picker_id.set(None);
+
+        match target {
+            SearchJumpTarget::ChannelMessage {
+                channel_slug,
+                message_id,
+                archived,
+            } => {
+                if !is_valid_channel_slug(&channel_slug) {
+                    return;
+                }
+                if active_channel.get_untracked() == channel_slug {
+                    if active_thread_id.get_untracked().as_deref() != Some(message_id.as_str()) {
+                        close_thread_inner(true);
+                    }
+                    let in_stream =
+                        messages.with_untracked(|list| list.iter().any(|m| m.id == message_id));
+                    if in_stream {
+                        scroll_and_highlight(message_id);
+                    } else {
+                        pending_jump_target.set(Some((channel_slug.clone(), message_id)));
+                        fetch_messages(channel_slug, MAX_CHAT_PAGE_LIMIT, false);
+                    }
+                } else {
+                    opened_via_url_channel.set(archived);
+                    pending_thread_open.set(None);
+                    pending_reply_highlight.set(None);
+                    pending_jump_target.set(Some((channel_slug.clone(), message_id)));
+                    active_channel.set(channel_slug.clone());
+                    sync_discuss_workspace(channel_slug, None);
+                }
+            }
+            SearchJumpTarget::Thread {
+                channel_slug,
+                root_message_id,
+                highlight_message_id,
+                archived,
+            } => {
+                if !is_valid_channel_slug(&channel_slug) {
+                    return;
+                }
+                pending_reply_highlight.set(highlight_message_id);
+                if active_channel.get_untracked() == channel_slug {
+                    if loading_messages.get_untracked() {
+                        pending_thread_open
+                            .set(Some((root_message_id.clone(), ThreadOpenSource::User)));
+                    } else {
+                        pending_thread_open.set(None);
+                        open_thread_inner(root_message_id.clone(), true, ThreadOpenSource::User);
+                    }
+                } else {
+                    opened_via_url_channel.set(archived);
+                    pending_jump_target.set(None);
+                    pending_thread_open
+                        .set(Some((root_message_id.clone(), ThreadOpenSource::User)));
+                    active_channel.set(channel_slug.clone());
+                    sync_discuss_workspace(channel_slug, Some(root_message_id));
+                }
+            }
+            SearchJumpTarget::ChannelOnly {
+                channel_slug,
+                archived,
+            } => {
+                if !is_valid_channel_slug(&channel_slug) {
+                    return;
+                }
+                if active_channel.get_untracked() != channel_slug {
+                    opened_via_url_channel.set(archived);
+                    pending_thread_open.set(None);
+                    pending_reply_highlight.set(None);
+                    pending_jump_target.set(None);
+                    active_channel.set(channel_slug.clone());
+                    sync_discuss_workspace(channel_slug, None);
+                }
+            }
+        }
     };
 
     fetch_channels();
@@ -1384,12 +2262,12 @@ pub fn DiscussPage() -> impl IntoView {
         }
     });
 
-    // Finish pending deep-linked or workspace-synced thread open once the channel finishes loading
+    // Finish pending deep-linked, search-jumped, or workspace-synced thread open once the channel finishes loading
     Effect::new(move |_| {
         if !loading_messages.get() {
             if let Some((tid, source)) = pending_thread_open.get_untracked() {
                 pending_thread_open.set(None);
-                open_thread_inner(tid, false, source);
+                open_thread_inner(tid, source == ThreadOpenSource::User, source);
             }
         }
     });
@@ -1423,7 +2301,6 @@ pub fn DiscussPage() -> impl IntoView {
     // Reload messages, hydrate channel draft & subscribe via WebSocket whenever active_channel changes
     Effect::new(move |_| {
         let slug = active_channel.get();
-        let _ = search_seq.try_update(|s| *s = s.wrapping_add(1));
         let _ = older_load_gen.try_update(|g| *g = g.wrapping_add(1));
         let _ = thread_seq.try_update(|s| *s = s.wrapping_add(1));
         let _ = highlight_seq.try_update(|s| *s = s.wrapping_add(1));
@@ -1431,7 +2308,6 @@ pub fn DiscussPage() -> impl IntoView {
         thread_loading.set(false);
         unread_divider.set(None);
         reaction_picker_id.set(None);
-        search_query.set(String::new());
         pinned_open.set(false);
         if pending_thread_open.get_untracked().is_none() {
             active_thread_id.set(None);
@@ -1441,6 +2317,7 @@ pub fn DiscussPage() -> impl IntoView {
             thread_limit.set(INITIAL_THREAD_REPLY_LIMIT);
             thread_loading_more.set(false);
             reply_draft_notice.set(None);
+            pending_reply_highlight.set(None);
         }
         editing_id.set(None);
         confirm_delete_id.set(None);
@@ -1449,7 +2326,13 @@ pub fn DiscussPage() -> impl IntoView {
         has_new_messages.set(false);
         next_before.set(None);
         has_newer_truncated.set(false);
-        pending_jump_id.set(None);
+        let keep_jump = pending_jump_target
+            .get_untracked()
+            .as_ref()
+            .is_some_and(|(target_slug, _)| target_slug == &slug);
+        if !keep_jump {
+            pending_jump_target.set(None);
+        }
         highlight_msg_id.set(None);
         rail_open.set(false);
         ts_cache.update_value(|cache| {
@@ -1465,7 +2348,12 @@ pub fn DiscussPage() -> impl IntoView {
         ctx.send_ws(WsClientEvent::Subscribe {
             channel: slug.clone(),
         });
-        fetch_messages(slug, String::new(), true);
+        let limit = if keep_jump {
+            MAX_CHAT_PAGE_LIMIT
+        } else {
+            DEFAULT_CHAT_PAGE_LIMIT
+        };
+        fetch_messages(slug, limit, !keep_jump);
     });
 
     // Re-fetch current channel, unread counts, and any open thread on WS reconnect / 4000 resync.
@@ -1478,13 +2366,12 @@ pub fn DiscussPage() -> impl IntoView {
         }
         last_resync_epoch.set(epoch);
         let slug = active_channel.get_untracked();
-        let q = search_query.get_untracked();
         let follow = stream_near_bottom();
         fetch_channels();
         ctx.send_ws(WsClientEvent::Subscribe {
             channel: slug.clone(),
         });
-        fetch_messages(slug, q, follow);
+        fetch_messages(slug, DEFAULT_CHAT_PAGE_LIMIT, follow);
         if let Some(tid) = active_thread_id.get_untracked() {
             let limit = thread_limit.get_untracked();
             fetch_thread(
@@ -1533,11 +2420,12 @@ pub fn DiscussPage() -> impl IntoView {
                     if !is_active && !from_self {
                         sync_unread_chat_count();
                     }
-                    if is_active && search_query.get_untracked().trim().is_empty() {
+                    if is_active {
                         if has_newer_truncated.get_untracked() {
                             has_new_messages.set(true);
                         } else {
-                            let follow = stream_near_bottom() || from_self;
+                            let follow =
+                                !search_open.get_untracked() && (stream_near_bottom() || from_self);
                             let mut inserted = false;
                             let mut trimmed_oldest = false;
                             messages.update(|list| {
@@ -1656,8 +2544,15 @@ pub fn DiscussPage() -> impl IntoView {
                 thread_replies.update(|list| {
                     if let Some(r) = list.iter_mut().find(|r| r.id == message.id) {
                         let reactions = r.reactions.clone();
-                        *r = message;
+                        *r = message.clone();
                         r.reactions = reactions;
+                    }
+                });
+                search_results.update(|list| {
+                    if let Some(s) = list.iter_mut().find(|s| s.id == message.id) {
+                        let reactions = s.reactions.clone();
+                        *s = message;
+                        s.reactions = reactions;
                     }
                 });
             }
@@ -1801,6 +2696,9 @@ pub fn DiscussPage() -> impl IntoView {
                 messages.update(|list| list.retain(|m| m.id != id));
                 pinned.update(|list| list.retain(|m| m.id != id));
                 thread_replies.update(|list| list.retain(|r| r.id != id));
+                search_results.update(|list| {
+                    list.retain(|m| m.id != id && m.parent_id.as_deref() != Some(id.as_str()));
+                });
 
                 if parent_id.is_none() {
                     channels.update(|list| {
@@ -1859,6 +2757,15 @@ pub fn DiscussPage() -> impl IntoView {
                 messages.update(|list| list.retain(|m| !purged_ids.contains(m.id.as_str())));
                 pinned.update(|list| list.retain(|m| !purged_ids.contains(m.id.as_str())));
                 thread_replies.update(|list| list.retain(|r| !purged_ids.contains(r.id.as_str())));
+                search_results.update(|list| {
+                    list.retain(|m| {
+                        !purged_ids.contains(m.id.as_str())
+                            && !m
+                                .parent_id
+                                .as_deref()
+                                .is_some_and(|pid| purged_ids.contains(pid))
+                    });
+                });
 
                 let mut channel_decrements: HashMap<&str, i64> = HashMap::new();
                 let mut reply_decrements: HashMap<&str, i64> = HashMap::new();
@@ -1976,6 +2883,11 @@ pub fn DiscussPage() -> impl IntoView {
                 thread_replies.update(|list| {
                     for r in list.iter_mut() {
                         anonymize(r);
+                    }
+                });
+                search_results.update(|list| {
+                    for s in list.iter_mut() {
+                        anonymize(s);
                     }
                 });
                 typing_entries.update(|list| list.retain(|(_, _, u, _)| u.id != user_id));
@@ -2121,10 +3033,40 @@ pub fn DiscussPage() -> impl IntoView {
         }
     });
 
+    // Keyboard shortcuts: `/` opens & focuses global search when not editing text.
     // Escape precedence: reaction picker -> message menu -> mention autocomplete ->
-    // media picker -> inline edit / delete confirmation -> thread pane -> mobile channel rail.
+    // media picker -> inline edit / delete confirmation -> search panel -> pinned panel ->
+    // thread pane -> mobile channel rail.
     let keydown_handle = window_event_listener(leptos::ev::keydown, move |ev| {
-        if ev.key() != "Escape" {
+        let key = ev.key();
+        if key == "/"
+            && !ev.ctrl_key()
+            && !ev.meta_key()
+            && !ev.alt_key()
+            && !ev.is_composing()
+            && ctx.route.try_get_untracked() == Some(Route::Discuss)
+            && report_modal_target.try_get_untracked().flatten().is_none()
+        {
+            let in_editable = web_sys::window()
+                .and_then(|w| w.document())
+                .and_then(|d| d.active_element())
+                .is_some_and(|el| {
+                    let tag = el.tag_name();
+                    tag.eq_ignore_ascii_case("input")
+                        || tag.eq_ignore_ascii_case("textarea")
+                        || tag.eq_ignore_ascii_case("select")
+                        || el
+                            .dyn_ref::<web_sys::HtmlElement>()
+                            .is_some_and(web_sys::HtmlElement::is_content_editable)
+                });
+            if !in_editable {
+                ev.prevent_default();
+                open_search_panel();
+                focus_by_id(CHAT_SEARCH_INPUT_ID);
+            }
+            return;
+        }
+        if key != "Escape" {
             return;
         }
         if let Some(id) = reaction_picker_id.try_get_untracked().flatten() {
@@ -2151,6 +3093,10 @@ pub fn DiscussPage() -> impl IntoView {
         } else if let Some(id) = editing_id.try_get_untracked().flatten() {
             editing_id.set(None);
             focus_by_id(&format!("msg-more-{id}"));
+        } else if search_open.try_get_untracked().unwrap_or(false) {
+            close_search_panel(true);
+        } else if pinned_open.try_get_untracked().unwrap_or(false) {
+            pinned_open.set(false);
         } else if active_thread_id.try_get_untracked().flatten().is_some() {
             close_thread();
         } else if rail_open.try_get_untracked().unwrap_or(false) {
@@ -2256,11 +3202,7 @@ pub fn DiscussPage() -> impl IntoView {
                     let _ = composer_media.try_set(None);
                     let _ = picker_open.try_set(false);
                     let _ = mention_dismissed.try_set(false);
-                    if active_channel.try_get_untracked().as_deref() == Some(slug.as_str())
-                        && search_query
-                            .try_get_untracked()
-                            .is_some_and(|q| q.trim().is_empty())
-                    {
+                    if active_channel.try_get_untracked().as_deref() == Some(slug.as_str()) {
                         let _ = messages.try_update(|list| {
                             if !list.iter().any(|m| m.id == msg.id) {
                                 list.push(msg);
@@ -2413,8 +3355,13 @@ pub fn DiscussPage() -> impl IntoView {
                     let _ = thread_root.try_update(|opt| {
                         if let Some(root) = opt {
                             if root.id == updated.id {
-                                *root = updated;
+                                *root = updated.clone();
                             }
+                        }
+                    });
+                    let _ = search_results.try_update(|list| {
+                        if let Some(s) = list.iter_mut().find(|s| s.id == updated.id) {
+                            *s = updated;
                         }
                     });
                     let _ = editing_id.try_set(None);
@@ -2463,6 +3410,9 @@ pub fn DiscussPage() -> impl IntoView {
                     let _ = messages.try_update(|list| list.retain(|m| m.id != id));
                     let _ = pinned.try_update(|list| list.retain(|m| m.id != id));
                     let _ = thread_replies.try_update(|list| list.retain(|r| r.id != id));
+                    let _ = search_results.try_update(|list| {
+                        list.retain(|m| m.id != id && m.parent_id.as_deref() != Some(id.as_str()));
+                    });
                     if active_thread_id.try_get_untracked().flatten().as_deref()
                         == Some(id.as_str())
                     {
@@ -2842,14 +3792,12 @@ pub fn DiscussPage() -> impl IntoView {
 
     let jump_to_message = move |msg_id: String| {
         pinned_open.set(false);
-        let was_searching = !search_query.get_untracked().trim().is_empty();
+        close_search_panel(false);
+        let slug = active_channel.get_untracked();
         let in_stream = messages.with_untracked(|list| list.iter().any(|m| m.id == msg_id));
-        if was_searching || !in_stream {
-            if was_searching {
-                search_query.set(String::new());
-            }
-            pending_jump_id.set(Some(msg_id));
-            fetch_messages(active_channel.get_untracked(), String::new(), false);
+        if !in_stream {
+            pending_jump_target.set(Some((slug.clone(), msg_id)));
+            fetch_messages(slug, MAX_CHAT_PAGE_LIMIT, false);
         } else {
             scroll_and_highlight(msg_id);
         }
@@ -3403,7 +4351,7 @@ pub fn DiscussPage() -> impl IntoView {
             {
                 c.push_str(" mh-msg--active");
             }
-            if !in_thread && highlight_msg_id.get().as_deref() == Some(cls_id.as_str()) {
+            if highlight_msg_id.get().as_deref() == Some(cls_id.as_str()) {
                 c.push_str(" mh-msg--highlight");
             }
             c
@@ -3417,12 +4365,11 @@ pub fn DiscussPage() -> impl IntoView {
         let edited = msg.edited_at.is_some();
         let avatar_size = if in_thread { "sm" } else { "" };
         let foot_id = id.clone();
-        let jump_ctx_id = id.clone();
         let reply_count = msg.reply_count;
         let last_reply = msg.last_reply_at.clone();
 
         view! {
-            <article id=article_id class=cls>
+            <article id=article_id class=cls tabindex="-1">
                 <div class="mh-msg-avatar">
                     {if compact {
                         view! {
@@ -3511,49 +4458,24 @@ pub fn DiscussPage() -> impl IntoView {
                         }
                     })}
 
-                    {(!in_thread).then(|| {
-                        let foot_id = foot_id.clone();
-                        let jump_ctx_id = jump_ctx_id.clone();
-                        let last_reply = last_reply.clone();
-                        move || {
-                            let is_searching = !search_query.get().trim().is_empty();
-                            (reply_count > 0 || is_searching).then(|| {
-                                let count_label = reply_count_label(reply_count);
-                                let full_label = match last_reply.as_deref() {
-                                    Some(ts) => format!("{count_label} · last {}", fmt_relative_time(ts)),
-                                    None => count_label,
-                                };
-                                let foot_open = foot_id.clone();
-                                let jump_id = jump_ctx_id.clone();
-                                view! {
-                                    <div class="mh-msg-foot">
-                                        {(reply_count > 0).then(|| {
-                                            view! {
-                                                <button
-                                                    type="button"
-                                                    class="mh-msg-thread-btn"
-                                                    on:click=move |_| open_thread(foot_open.clone())
-                                                >
-                                                    <Icon name=IconName::MessageSquare class="af-icon--sm" />
-                                                    <span>{full_label}</span>
-                                                </button>
-                                            }
-                                        })}
-                                        {is_searching.then(|| {
-                                            view! {
-                                                <button
-                                                    type="button"
-                                                    class="af-v2-btn af-v2-btn--xs"
-                                                    data-variant="ghost"
-                                                    on:click=move |_| jump_to_message(jump_id.clone())
-                                                >
-                                                    "Jump to context"
-                                                </button>
-                                            }
-                                        })}
-                                    </div>
-                                }
-                            })
+                    {(!in_thread && reply_count > 0).then(|| {
+                        let count_label = reply_count_label(reply_count);
+                        let full_label = match last_reply.as_deref() {
+                            Some(ts) => format!("{count_label} · last {}", fmt_relative_time(ts)),
+                            None => count_label,
+                        };
+                        let foot_open = foot_id.clone();
+                        view! {
+                            <div class="mh-msg-foot">
+                                <button
+                                    type="button"
+                                    class="mh-msg-thread-btn"
+                                    on:click=move |_| open_thread(foot_open.clone())
+                                >
+                                    <Icon name=IconName::MessageSquare class="af-icon--sm" />
+                                    <span>{full_label}</span>
+                                </button>
+                            </div>
                         }
                     })}
                 </div>
@@ -3570,6 +4492,88 @@ pub fn DiscussPage() -> impl IntoView {
             </article>
         }
         .into_any()
+    };
+
+    let render_search_error_callout = move |err: ChatSearchError, is_load_more: bool| match err {
+        ChatSearchError::TooLong { max_chars } => view! {
+            <Callout
+                tone="warn"
+                title="Search query is too long"
+                body=format!("Keep your search under {max_chars} characters.")
+            />
+        }
+        .into_any(),
+        ChatSearchError::RateLimited { message, .. } => view! {
+            <Callout tone="warn" title="Search rate limit reached" body=message>
+                <button
+                    type="button"
+                    class="af-v2-btn af-v2-btn--sm"
+                    data-variant="ghost"
+                    disabled=move || {
+                        search_retry_countdown.get() > 0
+                            || search_loading.get()
+                            || search_loading_more.get()
+                    }
+                    on:click=move |_| {
+                        if is_load_more {
+                            load_more_search();
+                        } else {
+                            run_chat_search(
+                                search_query.get_untracked(),
+                                search_scope.get_untracked(),
+                                false,
+                            );
+                        }
+                    }
+                >
+                    <Icon name=IconName::RefreshCw class="af-icon--sm" />
+                    <span>
+                        {move || {
+                            let rem = search_retry_countdown.get();
+                            if rem > 0 {
+                                format!("Try again in {rem}s")
+                            } else {
+                                "Try again".to_string()
+                            }
+                        }}
+                    </span>
+                </button>
+            </Callout>
+        }
+        .into_any(),
+        ChatSearchError::Failed(msg) => view! {
+            <Callout
+                tone="bad"
+                title=if is_load_more {
+                    "Couldn't load more results"
+                } else {
+                    "Couldn't search messages"
+                }
+                body=msg
+            >
+                <button
+                    type="button"
+                    class="af-v2-btn af-v2-btn--sm"
+                    data-variant="ghost"
+                    disabled=move || search_loading.get() || search_loading_more.get()
+                    on:click=move |_| {
+                        if is_load_more {
+                            load_more_search();
+                        } else {
+                            run_chat_search(
+                                search_query.get_untracked(),
+                                search_scope.get_untracked(),
+                                false,
+                            );
+                        }
+                    }
+                >
+                    <Icon name=IconName::RefreshCw class="af-icon--sm" />
+                    <span>"Retry"</span>
+                </button>
+            </Callout>
+        }
+        .into_any(),
     };
 
     view! {
@@ -3633,6 +4637,7 @@ pub fn DiscussPage() -> impl IntoView {
                                     title=ch.description.clone()
                                     on:click=move |_| {
                                         rail_open.set(false);
+                                        close_search_panel(false);
                                         opened_via_url_channel.set(false);
                                         pending_thread_open.set(None);
                                         if active_channel.get_untracked() != slug_click {
@@ -3781,35 +4786,134 @@ pub fn DiscussPage() -> impl IntoView {
                     </div>
 
                     <div class="mh-chat-head-actions">
-                        <div class="af-v2-search">
+                        <div class="af-v2-search mh-chat-search-box">
                             <Icon name=IconName::Search class="af-icon af-v2-search-icon" />
                             <input
-                                id="discuss-channel-search"
+                                id=CHAT_SEARCH_INPUT_ID
                                 type="search"
-                                class="af-v2-input"
-                                placeholder="Search messages"
-                                aria-label="Search channel messages"
+                                class="af-v2-input mh-chat-search-input"
+                                maxlength=MAX_SEARCH_QUERY_CHARS as i64
+                                placeholder=move || match search_scope.get() {
+                                    SearchScope::AllChannels => {
+                                        "Search all channels & threads".to_string()
+                                    }
+                                    SearchScope::CurrentChannel => {
+                                        format!("Search {}", current_channel_label())
+                                    }
+                                }
+                                aria-label=move || match search_scope.get() {
+                                    SearchScope::AllChannels => {
+                                        "Search all channels and threads".to_string()
+                                    }
+                                    SearchScope::CurrentChannel => {
+                                        format!("Search messages in {}", current_channel_label())
+                                    }
+                                }
+                                aria-expanded=move || search_open.get().to_string()
+                                aria-controls=CHAT_SEARCH_PANEL_ID
                                 prop:value=move || search_query.get()
+                                on:focus=move |_| {
+                                    if !suppress_search_focus_open.get_untracked() {
+                                        open_search_panel();
+                                    }
+                                }
+                                on:click=move |_| {
+                                    open_search_panel();
+                                }
                                 on:input=move |ev| {
                                     let val = event_target_value(&ev);
                                     search_query.set(val.clone());
+                                    if !search_open.get_untracked() {
+                                        search_open.set(true);
+                                        pinned_open.set(false);
+                                    }
+                                    if val.trim().is_empty() {
+                                        run_chat_search(
+                                            String::new(),
+                                            search_scope.get_untracked(),
+                                            false,
+                                        );
+                                        return;
+                                    }
                                     let seq = search_seq.get_untracked().wrapping_add(1);
                                     search_seq.set(seq);
+                                    let scope = search_scope.get_untracked();
                                     let slug = active_channel.get_untracked();
                                     spawn_local(async move {
-                                        TimeoutFuture::new(250).await;
+                                        TimeoutFuture::new(260).await;
                                         if search_seq.try_get_untracked() != Some(seq)
-                                            || active_channel.try_get_untracked().as_deref()
-                                                != Some(slug.as_str())
+                                            || search_scope.try_get_untracked() != Some(scope)
                                             || search_query.try_get_untracked().as_deref()
                                                 != Some(val.as_str())
+                                            || (scope == SearchScope::CurrentChannel
+                                                && active_channel.try_get_untracked().as_deref()
+                                                    != Some(slug.as_str()))
                                         {
                                             return;
                                         }
-                                        fetch_messages(slug, val, false);
+                                        run_chat_search(val, scope, false);
                                     });
                                 }
+                                on:keydown=move |ev: leptos::ev::KeyboardEvent| {
+                                    if ev.is_composing() {
+                                        return;
+                                    }
+                                    let key = ev.key();
+                                    match key.as_str() {
+                                        "Enter" => {
+                                            ev.prevent_default();
+                                            if !search_open.get_untracked() {
+                                                open_search_panel();
+                                            }
+                                            run_chat_search(
+                                                search_query.get_untracked(),
+                                                search_scope.get_untracked(),
+                                                false,
+                                            );
+                                        }
+                                        "ArrowDown" | "ArrowUp" => {
+                                            if search_open.get_untracked() {
+                                                let len = search_results.with_untracked(Vec::len);
+                                                if let Some(Some(idx)) =
+                                                    search_result_step(None, len, &key)
+                                                {
+                                                    ev.prevent_default();
+                                                    search_active_index.set(Some(idx));
+                                                    focus_by_id(&format!(
+                                                        "discuss-search-hit-{idx}"
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                        "Escape" => {
+                                            if search_open.get_untracked() {
+                                                ev.prevent_default();
+                                                ev.stop_propagation();
+                                                close_search_panel(true);
+                                            } else if !search_query.get_untracked().is_empty() {
+                                                ev.prevent_default();
+                                                ev.stop_propagation();
+                                                clear_chat_search();
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
                             />
+                            <Show when=move || !search_query.get().is_empty()>
+                                <button
+                                    type="button"
+                                    class="mh-search-clear-btn"
+                                    aria-label="Clear search"
+                                    title="Clear search"
+                                    on:click=move |_| {
+                                        clear_chat_search();
+                                        focus_by_id(CHAT_SEARCH_INPUT_ID);
+                                    }
+                                >
+                                    <Icon name=IconName::X class="af-icon--sm" />
+                                </button>
+                            </Show>
                         </div>
                         <button
                             type="button"
@@ -3822,7 +4926,13 @@ pub fn DiscussPage() -> impl IntoView {
                             }
                             data-variant="ghost"
                             aria-pressed=move || pinned_open.get().to_string()
-                            on:click=move |_| pinned_open.update(|v| *v = !*v)
+                            on:click=move |_| {
+                                let opening = !pinned_open.get_untracked();
+                                if opening {
+                                    close_search_panel(false);
+                                }
+                                pinned_open.set(opening);
+                            }
                         >
                             <Icon name=IconName::Pin class="af-icon--sm" />
                             <span class="mh-chat-pinned-label">"Pinned"</span>
@@ -3840,11 +4950,21 @@ pub fn DiscussPage() -> impl IntoView {
                             aria-label="Refresh messages"
                             title="Refresh messages"
                             on:click=move |_| {
-                                fetch_messages(
-                                    active_channel.get_untracked(),
-                                    search_query.get_untracked(),
-                                    false,
-                                );
+                                if search_open.get_untracked()
+                                    && !search_query.get_untracked().trim().is_empty()
+                                {
+                                    run_chat_search(
+                                        search_query.get_untracked(),
+                                        search_scope.get_untracked(),
+                                        false,
+                                    );
+                                } else {
+                                    fetch_messages(
+                                        active_channel.get_untracked(),
+                                        DEFAULT_CHAT_PAGE_LIMIT,
+                                        false,
+                                    );
+                                }
                             }
                         >
                             <Icon name=IconName::RefreshCw class="af-icon--sm" />
@@ -3956,6 +5076,12 @@ pub fn DiscussPage() -> impl IntoView {
                     })
                 }}
 
+                <div class="mh-chat-body">
+                    <div
+                        class="mh-chat-live"
+                        inert=move || search_open.get()
+                        aria-hidden=move || search_open.get().to_string()
+                    >
                 <div
                     node_ref=stream_ref
                     class="mh-chat-stream af-v2-scroll"
@@ -3988,7 +5114,7 @@ pub fn DiscussPage() -> impl IntoView {
                                         on:click=move |_| {
                                             fetch_messages(
                                                 active_channel.get_untracked(),
-                                                search_query.get_untracked(),
+                                                DEFAULT_CHAT_PAGE_LIMIT,
                                                 true,
                                             );
                                         }
@@ -4030,52 +5156,18 @@ pub fn DiscussPage() -> impl IntoView {
                             </div>
                         }
                         .into_any(),
-                        StreamState::Empty => {
-                            if !search_query.get().trim().is_empty() {
-                                view! {
-                                    <EmptyState
-                                        icon=IconName::MessageSquare
-                                        title="No matching messages"
-                                        hint="Try another phrase or clear the search."
-                                    >
-                                        <button
-                                            type="button"
-                                            class="af-v2-btn af-v2-btn--sm"
-                                            on:click=move |_| {
-                                                let slug = active_channel.get_untracked();
-                                                search_seq.update(|s| *s = s.wrapping_add(1));
-                                                search_query.set(String::new());
-                                                chat_error.set(None);
-                                                messages.set(Vec::new());
-                                                fetch_messages(slug, String::new(), true);
-                                                focus_by_id("discuss-channel-search");
-                                            }
-                                        >
-                                            "Clear search"
-                                        </button>
-                                    </EmptyState>
-                                }
-                                .into_any()
-                            } else {
-                                view! {
-                                    <EmptyState
-                                        icon=IconName::MessageSquare
-                                        title="Start the conversation"
-                                        hint="Share a quick reaction, or add a topic to start a thread."
-                                    />
-                                }
-                                .into_any()
-                            }
+                        StreamState::Empty => view! {
+                            <EmptyState
+                                icon=IconName::MessageSquare
+                                title="Start the conversation"
+                                hint="Share a quick reaction, or add a topic to start a thread."
+                            />
                         }
+                        .into_any(),
                         StreamState::List => view! {
                             <For
                                 each=move || {
-                                    let marker = search_query
-                                        .get()
-                                        .trim()
-                                        .is_empty()
-                                        .then(|| unread_divider.get())
-                                        .flatten();
+                                    let marker = unread_divider.get();
                                     let self_id = viewer_id_untracked();
                                     messages.with(|list| {
                                         let mut out = Vec::new();
@@ -4121,7 +5213,7 @@ pub fn DiscussPage() -> impl IntoView {
                                 let slug = active_channel.get_untracked();
                                 if has_newer_truncated.get_untracked() {
                                     has_new_messages.set(false);
-                                    fetch_messages(slug, search_query.get_untracked(), true);
+                                    fetch_messages(slug, DEFAULT_CHAT_PAGE_LIMIT, true);
                                 } else {
                                     scroll_stream_bottom();
                                     let last_id =
@@ -4573,6 +5665,632 @@ pub fn DiscussPage() -> impl IntoView {
                     </div>
                     </Show>
                 </div>
+                    </div>
+
+                    <Show when=move || search_open.get()>
+                        <section
+                            id=CHAT_SEARCH_PANEL_ID
+                            class="mh-search-panel"
+                            role="region"
+                            aria-label="Chat search"
+                        >
+                            <div class="mh-search-bar">
+                                <div
+                                    class="af-v2-seg mh-search-scope"
+                                    role="group"
+                                    aria-label="Search scope"
+                                >
+                                    <button
+                                        type="button"
+                                        class=move || {
+                                            if search_scope.get() == SearchScope::AllChannels {
+                                                "af-v2-seg-btn mh-search-scope-btn af-v2-seg-btn--active"
+                                            } else {
+                                                "af-v2-seg-btn mh-search-scope-btn"
+                                            }
+                                        }
+                                        aria-pressed=move || {
+                                            (search_scope.get() == SearchScope::AllChannels)
+                                                .to_string()
+                                        }
+                                        on:click=move |_| {
+                                            switch_search_scope(SearchScope::AllChannels)
+                                        }
+                                    >
+                                        <Icon name=IconName::Globe class="af-icon--sm" />
+                                        <span>"All channels & threads"</span>
+                                    </button>
+                                    <button
+                                        type="button"
+                                        class=move || {
+                                            if search_scope.get() == SearchScope::CurrentChannel {
+                                                "af-v2-seg-btn mh-search-scope-btn af-v2-seg-btn--active"
+                                            } else {
+                                                "af-v2-seg-btn mh-search-scope-btn"
+                                            }
+                                        }
+                                        aria-pressed=move || {
+                                            (search_scope.get() == SearchScope::CurrentChannel)
+                                                .to_string()
+                                        }
+                                        on:click=move |_| {
+                                            switch_search_scope(SearchScope::CurrentChannel)
+                                        }
+                                    >
+                                        {move || {
+                                            let info = current_channel_info();
+                                            let icon_name = channel_icon(&info.icon);
+                                            view! { <Icon name=icon_name class="af-icon--sm" /> }
+                                        }}
+                                        <span class="mh-search-scope-ch-label">
+                                            {current_channel_label}
+                                        </span>
+                                        {move || {
+                                            is_current_channel_archived.get().then(|| {
+                                                view! { <Chip tone="neutral" xs=true>"Archived"</Chip> }
+                                            })
+                                        }}
+                                    </button>
+                                </div>
+                                <button
+                                    type="button"
+                                    class="af-v2-btn af-v2-btn--sm mh-search-close-btn"
+                                    data-variant="ghost"
+                                    aria-label="Close search"
+                                    title="Close search (Esc)"
+                                    on:click=move |_| close_search_panel(true)
+                                >
+                                    <Icon name=IconName::X class="af-icon--sm" />
+                                    <span>"Close"</span>
+                                </button>
+                            </div>
+
+                            <div class="mh-search-meta-bar">
+                                <div class="mh-search-status" role="status" aria-live="polite">
+                                    {move || {
+                                        let q = search_query.get();
+                                        let trimmed = q.trim();
+                                        let scope = search_scope.get();
+                                        let ch_label = current_channel_label();
+                                        let ch_archived = is_current_channel_archived.get();
+                                        if search_loading.get() {
+                                            if search_results.with(Vec::is_empty) {
+                                                "Searching messages…".to_string()
+                                            } else {
+                                                "Updating results…".to_string()
+                                            }
+                                        } else if search_error.get().is_some() {
+                                            "Search paused".to_string()
+                                        } else if trimmed.is_empty() {
+                                            match (scope, ch_archived) {
+                                                (SearchScope::AllChannels, true) => {
+                                                    "Global search covers active channels & threads. Switch to this channel to search archived history.".to_string()
+                                                }
+                                                (SearchScope::AllChannels, false) => {
+                                                    "Search across all active channels and thread replies".to_string()
+                                                }
+                                                (SearchScope::CurrentChannel, true) => {
+                                                    format!("Searching archived channel {ch_label} (read-only)")
+                                                }
+                                                (SearchScope::CurrentChannel, false) => {
+                                                    format!("Search messages and thread replies in {ch_label}")
+                                                }
+                                            }
+                                        } else if search_has_run.get() {
+                                            let count = search_results.with(Vec::len);
+                                            format_search_count_summary(
+                                                count,
+                                                search_has_more.get(),
+                                                search_committed_scope.get(),
+                                                &ch_label,
+                                            )
+                                        } else {
+                                            "Press Enter or pause typing to search".to_string()
+                                        }
+                                    }}
+                                </div>
+                                <span class="mh-search-kbd-hint" aria-hidden="true">
+                                    "↑↓ navigate · Enter open · Esc close"
+                                </span>
+                            </div>
+
+                            <div class="mh-search-body af-v2-scroll">
+                                {move || {
+                                    let q_raw = search_query.get();
+                                    let trimmed = q_raw.trim().to_string();
+                                    let scope = search_scope.get();
+                                    let ch_label = current_channel_label();
+                                    let ch_archived = is_current_channel_archived.get();
+
+                                    if trimmed.is_empty() {
+                                        let title = match scope {
+                                            SearchScope::AllChannels => {
+                                                "Search all channels & threads".to_string()
+                                            }
+                                            SearchScope::CurrentChannel => {
+                                                format!("Search in {ch_label}")
+                                            }
+                                        };
+                                        let hint = match (scope, ch_archived) {
+                                            (SearchScope::AllChannels, true) => {
+                                                "Type keywords, a topic, or a movie/show title. Global search covers active channels; switch scope to search this archived channel.".to_string()
+                                            }
+                                            (SearchScope::AllChannels, false) => {
+                                                "Type keywords, a topic, or a tagged show or movie. Matches both top-level messages and thread replies.".to_string()
+                                            }
+                                            (SearchScope::CurrentChannel, true) => {
+                                                "Search past messages and thread replies in this archived, read-only channel.".to_string()
+                                            }
+                                            (SearchScope::CurrentChannel, false) => {
+                                                format!("Search top-level messages and thread replies in {ch_label}.")
+                                            }
+                                        };
+                                        return view! {
+                                            <EmptyState icon=IconName::Search title=title hint=hint>
+                                                {(scope == SearchScope::AllChannels && ch_archived).then(|| {
+                                                    let btn_label = format!("Search {ch_label} (archived)");
+                                                    view! {
+                                                        <button
+                                                            type="button"
+                                                            class="af-v2-btn af-v2-btn--sm"
+                                                            on:click=move |_| {
+                                                                switch_search_scope(SearchScope::CurrentChannel);
+                                                                focus_by_id(CHAT_SEARCH_INPUT_ID);
+                                                            }
+                                                        >
+                                                            {btn_label}
+                                                        </button>
+                                                    }
+                                                })}
+                                            </EmptyState>
+                                        }
+                                        .into_any();
+                                    }
+
+                                    let results = search_results.get();
+                                    if let Some(err) = search_error.get() {
+                                        if results.is_empty() || !search_loading.get() {
+                                            return view! {
+                                                <div class="mh-search-callout-wrap">
+                                                    {render_search_error_callout(err, false)}
+                                                </div>
+                                            }
+                                            .into_any();
+                                        }
+                                    }
+
+                                    if search_loading.get() && results.is_empty() {
+                                        return view! {
+                                            <div class="mh-search-skeleton-list" aria-hidden="true">
+                                                {(0..4)
+                                                    .map(|_| view! { <div class="af-v2-skeleton mh-search-skeleton-row" /> })
+                                                    .collect_view()}
+                                            </div>
+                                        }
+                                        .into_any();
+                                    }
+
+                                    if search_has_run.get() && results.is_empty() {
+                                        let committed_q = search_committed_query.get();
+                                        let display_q = if committed_q.is_empty() {
+                                            trimmed
+                                        } else {
+                                            committed_q
+                                        };
+                                        let committed_scope = search_committed_scope.get();
+                                        let hint = match (committed_scope, ch_archived) {
+                                            (SearchScope::CurrentChannel, _) => {
+                                                format!("Nothing matched “{display_q}” in {ch_label}.")
+                                            }
+                                            (SearchScope::AllChannels, true) => {
+                                                format!("Nothing matched “{display_q}” in active channels. Archived channels are excluded from global search.")
+                                            }
+                                            (SearchScope::AllChannels, false) => {
+                                                format!("Nothing matched “{display_q}” across active channels and threads. Try fewer keywords or a shorter prefix.")
+                                            }
+                                        };
+                                        return view! {
+                                            <EmptyState
+                                                icon=IconName::Search
+                                                title="No matching messages"
+                                                hint=hint
+                                            >
+                                                <div class="af-v2-toolbar-group">
+                                                    {(committed_scope == SearchScope::CurrentChannel).then(|| {
+                                                        view! {
+                                                            <button
+                                                                type="button"
+                                                                class="af-v2-btn af-v2-btn--sm"
+                                                                data-tone="accent"
+                                                                on:click=move |_| {
+                                                                    switch_search_scope(SearchScope::AllChannels)
+                                                                }
+                                                            >
+                                                                <Icon name=IconName::Globe class="af-icon--sm" />
+                                                                <span>"Search all channels & threads"</span>
+                                                            </button>
+                                                        }
+                                                    })}
+                                                    {(committed_scope == SearchScope::AllChannels && ch_archived).then(|| {
+                                                        let btn_label = format!("Search {ch_label} (archived)");
+                                                        view! {
+                                                            <button
+                                                                type="button"
+                                                                class="af-v2-btn af-v2-btn--sm"
+                                                                data-tone="accent"
+                                                                on:click=move |_| {
+                                                                    switch_search_scope(SearchScope::CurrentChannel)
+                                                                }
+                                                            >
+                                                                {btn_label}
+                                                            </button>
+                                                        }
+                                                    })}
+                                                    <button
+                                                        type="button"
+                                                        class="af-v2-btn af-v2-btn--sm"
+                                                        data-variant="ghost"
+                                                        on:click=move |_| {
+                                                            clear_chat_search();
+                                                            focus_by_id(CHAT_SEARCH_INPUT_ID);
+                                                        }
+                                                    >
+                                                        "Clear search"
+                                                    </button>
+                                                </div>
+                                            </EmptyState>
+                                        }
+                                        .into_any();
+                                    }
+
+                                    let active_q = search_committed_query.get();
+                                    let active_channels = channels.get();
+                                    let loaded_ch = loaded_channel.get();
+                                    let chs_loaded = channels_loaded.get();
+                                    let total_results = results.len();
+
+                                    view! {
+                                        <ul
+                                            id="discuss-search-results"
+                                            class="mh-search-results"
+                                            aria-label="Search results"
+                                        >
+                                            {results
+                                                .into_iter()
+                                                .enumerate()
+                                                .map(|(idx, msg)| {
+                                                    let meta = resolve_search_channel_meta(
+                                                        &msg.channel_slug,
+                                                        &active_channels,
+                                                        loaded_ch.as_ref(),
+                                                        chs_loaded,
+                                                    );
+                                                    let hit_kind = classify_search_hit(&msg);
+                                                    let primary_target =
+                                                        primary_jump_target(&msg, meta.archived);
+                                                    let secondary_thread_target = match &hit_kind {
+                                                        SearchHitKind::ChannelMessage {
+                                                            thread_title,
+                                                            reply_count,
+                                                        } if *reply_count > 0
+                                                            || thread_title.is_some() =>
+                                                        {
+                                                            thread_jump_target(&msg, meta.archived)
+                                                        }
+                                                        _ => None,
+                                                    };
+                                                    let secondary_channel_target = match &hit_kind {
+                                                        SearchHitKind::ThreadReply { .. } => {
+                                                            channel_jump_target(&msg, meta.archived)
+                                                        }
+                                                        _ => None,
+                                                    };
+
+                                                    let masked_body =
+                                                        mask_spoilers_for_snippet(&msg.body);
+                                                    let snippet = excerpt_around_match(
+                                                        &masked_body,
+                                                        &active_q,
+                                                        CHAT_SEARCH_SNIPPET_MAX_CHARS,
+                                                    );
+                                                    let time_full = fmt_date_time(&msg.created_at);
+                                                    let time_rel = fmt_relative_time(&msg.created_at);
+                                                    let author_name = msg.author.display_name.clone();
+                                                    let author_is_admin = msg.author.is_admin;
+                                                    let edited = msg.edited_at.is_some();
+                                                    let is_pinned = msg.pinned && msg.parent_id.is_none();
+                                                    let media_ref = msg.media_ref.clone();
+                                                    let archived_suffix = if meta.archived {
+                                                        " (archived)"
+                                                    } else {
+                                                        ""
+                                                    };
+                                                    let (kind_cls, kind_icon, kind_label, cue_label, primary_aria) =
+                                                        match &hit_kind {
+                                                            SearchHitKind::ThreadReply { .. } => (
+                                                                "mh-search-kind-badge mh-search-kind-badge--reply",
+                                                                IconName::CornerDownRight,
+                                                                "Thread reply".to_string(),
+                                                                "Open reply in thread",
+                                                                format!(
+                                                                    "Open thread reply by {author_name} in {}{archived_suffix}",
+                                                                    meta.label
+                                                                ),
+                                                            ),
+                                                            SearchHitKind::ChannelMessage {
+                                                                thread_title,
+                                                                reply_count,
+                                                            } if *reply_count > 0
+                                                                || thread_title.is_some() =>
+                                                            {
+                                                                let lbl = if *reply_count > 0 {
+                                                                    format!(
+                                                                        "Thread · {}",
+                                                                        reply_count_label(*reply_count)
+                                                                    )
+                                                                } else {
+                                                                    "Thread".to_string()
+                                                                };
+                                                                (
+                                                                    "mh-search-kind-badge mh-search-kind-badge--thread",
+                                                                    IconName::MessageSquare,
+                                                                    lbl,
+                                                                    "Jump to channel message",
+                                                                    format!(
+                                                                        "Jump to thread starter by {author_name} in {}{archived_suffix}",
+                                                                        meta.label
+                                                                    ),
+                                                                )
+                                                            }
+                                                            SearchHitKind::ChannelMessage { .. } => (
+                                                                "mh-search-kind-badge",
+                                                                IconName::Hash,
+                                                                "Channel message".to_string(),
+                                                                "Jump to message",
+                                                                format!(
+                                                                    "Jump to message by {author_name} in {}{archived_suffix}",
+                                                                    meta.label
+                                                                ),
+                                                            ),
+                                                        };
+                                                    let topic_title = match &hit_kind {
+                                                        SearchHitKind::ChannelMessage {
+                                                            thread_title,
+                                                            ..
+                                                        } => thread_title.clone(),
+                                                        SearchHitKind::ThreadReply { .. } => None,
+                                                    };
+                                                    let hit_dom_id =
+                                                        format!("discuss-search-hit-{idx}");
+                                                    let active_q_topic = active_q.clone();
+                                                    let active_q_snip = active_q.clone();
+                                                    let active_q_media = active_q.clone();
+                                                    let meta_label = meta.label.clone();
+                                                    let meta_label_ch_btn = meta.label.clone();
+
+                                                    view! {
+                                                        <li
+                                                            class=move || {
+                                                                if search_active_index.get() == Some(idx) {
+                                                                    "mh-search-hit mh-search-hit--active"
+                                                                } else {
+                                                                    "mh-search-hit"
+                                                                }
+                                                            }
+                                                        >
+                                                            <button
+                                                                id=hit_dom_id
+                                                                type="button"
+                                                                class="mh-search-hit-main"
+                                                                aria-label=primary_aria
+                                                                on:focus=move |_| {
+                                                                    search_active_index.set(Some(idx));
+                                                                }
+                                                                on:keydown=move |ev: leptos::ev::KeyboardEvent| {
+                                                                    let key = ev.key();
+                                                                    if let Some(next) = search_result_step(
+                                                                        Some(idx),
+                                                                        total_results,
+                                                                        &key,
+                                                                    ) {
+                                                                        ev.prevent_default();
+                                                                        match next {
+                                                                            Some(next_idx) => {
+                                                                                search_active_index
+                                                                                    .set(Some(next_idx));
+                                                                                focus_by_id(&format!(
+                                                                                    "discuss-search-hit-{next_idx}"
+                                                                                ));
+                                                                            }
+                                                                            None => {
+                                                                                search_active_index.set(None);
+                                                                                focus_by_id(CHAT_SEARCH_INPUT_ID);
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                                on:click=move |_| {
+                                                                    if let Some(target) = primary_target.clone() {
+                                                                        execute_search_jump(target);
+                                                                    }
+                                                                }
+                                                            >
+                                                                <div class="mh-search-hit-context">
+                                                                    <span class="mh-search-channel-tag">
+                                                                        <Icon name=meta.icon class="af-icon--sm" />
+                                                                        <span>{meta_label}</span>
+                                                                    </span>
+                                                                    {meta.archived.then(|| {
+                                                                        view! { <Chip tone="neutral" xs=true>"Archived"</Chip> }
+                                                                    })}
+                                                                    <span class=kind_cls>
+                                                                        <Icon name=kind_icon class="af-icon--sm" />
+                                                                        <span>{kind_label}</span>
+                                                                    </span>
+                                                                    <span
+                                                                        class="mh-search-hit-time"
+                                                                        title=time_full
+                                                                    >
+                                                                        {time_rel}
+                                                                    </span>
+                                                                </div>
+
+                                                                <div class="mh-search-hit-author-row">
+                                                                    <Avatar user=msg.author.clone() size="sm" />
+                                                                    <span class="mh-msg-author">{author_name}</span>
+                                                                    {author_is_admin.then(|| {
+                                                                        view! { <Chip tone="accent" xs=true>"Admin"</Chip> }
+                                                                    })}
+                                                                    {edited.then(|| {
+                                                                        view! { <span class="mh-msg-edited">"(edited)"</span> }
+                                                                    })}
+                                                                    {is_pinned.then(|| {
+                                                                        view! {
+                                                                            <span class="mh-msg-pin-cue">
+                                                                                <Icon name=IconName::Pin class="af-icon--sm" />
+                                                                                <span>"Pinned"</span>
+                                                                            </span>
+                                                                        }
+                                                                    })}
+                                                                </div>
+
+                                                                {topic_title.map(|t| {
+                                                                    view! {
+                                                                        <div class="mh-search-hit-topic">
+                                                                            {render_highlighted_text(&t, &active_q_topic)}
+                                                                        </div>
+                                                                    }
+                                                                })}
+
+                                                                <div class="mh-search-hit-snippet">
+                                                                    {render_highlighted_text(&snippet, &active_q_snip)}
+                                                                </div>
+
+                                                                {media_ref.map(|media| {
+                                                                    let m_icon = search_media_icon(media.kind);
+                                                                    let m_kind = media.kind.label();
+                                                                    let m_title = match media.year {
+                                                                        Some(y) => format!("{} ({y})", media.title),
+                                                                        None => media.title,
+                                                                    };
+                                                                    view! {
+                                                                        <div class="mh-search-hit-media">
+                                                                            <Icon name=m_icon class="af-icon--sm" />
+                                                                            <span class="mh-search-hit-media-kind">{m_kind}</span>
+                                                                            <span class="mh-search-hit-media-title">
+                                                                                {render_highlighted_text(&m_title, &active_q_media)}
+                                                                            </span>
+                                                                        </div>
+                                                                    }
+                                                                })}
+
+                                                                <div class="mh-search-hit-cue">
+                                                                    <span>{cue_label}</span>
+                                                                    <Icon name=IconName::ChevronRight class="af-icon--sm" />
+                                                                </div>
+                                                            </button>
+
+                                                            {(secondary_thread_target.is_some()
+                                                                || secondary_channel_target.is_some())
+                                                            .then(|| {
+                                                                view! {
+                                                                    <div class="mh-search-hit-actions">
+                                                                        {secondary_thread_target.map(|target| {
+                                                                            view! {
+                                                                                <button
+                                                                                    type="button"
+                                                                                    class="af-v2-btn af-v2-btn--xs mh-search-hit-action"
+                                                                                    data-variant="ghost"
+                                                                                    on:click=move |_| {
+                                                                                        execute_search_jump(target.clone())
+                                                                                    }
+                                                                                >
+                                                                                    <Icon name=IconName::MessageSquare class="af-icon--sm" />
+                                                                                    <span>"Open thread"</span>
+                                                                                </button>
+                                                                            }
+                                                                        })}
+                                                                        {secondary_channel_target.map(|target| {
+                                                                            let ch_aria = format!(
+                                                                                "Open channel {meta_label_ch_btn}"
+                                                                            );
+                                                                            view! {
+                                                                                <button
+                                                                                    type="button"
+                                                                                    class="af-v2-btn af-v2-btn--xs mh-search-hit-action"
+                                                                                    data-variant="ghost"
+                                                                                    aria-label=ch_aria
+                                                                                    on:click=move |_| {
+                                                                                        execute_search_jump(target.clone())
+                                                                                    }
+                                                                                >
+                                                                                    <Icon name=IconName::Hash class="af-icon--sm" />
+                                                                                    <span>"View channel"</span>
+                                                                                </button>
+                                                                            }
+                                                                        })}
+                                                                    </div>
+                                                                }
+                                                            })}
+                                                        </li>
+                                                    }
+                                                })
+                                                .collect_view()}
+                                        </ul>
+
+                                        <div class="mh-search-footer">
+                                            {move || {
+                                                search_load_more_error.get().map(|err| {
+                                                    render_search_error_callout(err, true)
+                                                })
+                                            }}
+                                            {move || {
+                                                if search_has_more.get() {
+                                                    Some(
+                                                        view! {
+                                                            <button
+                                                                type="button"
+                                                                class="af-v2-btn af-v2-btn--sm mh-search-load-more"
+                                                                data-variant="ghost"
+                                                                disabled=move || {
+                                                                    search_loading_more.get()
+                                                                        || search_loading.get()
+                                                                        || search_retry_countdown.get() > 0
+                                                                }
+                                                                on:click=move |_| load_more_search()
+                                                            >
+                                                                {move || {
+                                                                    if search_loading_more.get() {
+                                                                        "Loading more results…"
+                                                                    } else {
+                                                                        "Load more results"
+                                                                    }
+                                                                }}
+                                                            </button>
+                                                        }
+                                                        .into_any(),
+                                                    )
+                                                } else if search_offset.get() > CHAT_SEARCH_PAGE_SIZE {
+                                                    Some(
+                                                        view! {
+                                                            <span class="af-v2-section-meta mh-search-end-note">
+                                                                "End of results"
+                                                            </span>
+                                                        }
+                                                        .into_any(),
+                                                    )
+                                                } else {
+                                                    None
+                                                }
+                                            }}
+                                        </div>
+                                    }
+                                    .into_any()
+                                }}
+                            </div>
+                        </section>
+                    </Show>
+                </div>
             </div>
 
             {move || {
@@ -4867,10 +6585,65 @@ pub fn DiscussPage() -> impl IntoView {
 
 #[cfg(test)]
 mod tests {
+    use mchub_models::{ChannelSummary, ChatMessage, UserSummary, MAX_SEARCH_QUERY_CHARS};
+
     use super::{
-        extract_discuss_thread_id, next_thread_limit, should_clear_stale_thread,
-        strip_thread_query, INITIAL_THREAD_REPLY_LIMIT, MAX_THREAD_REPLY_LIMIT,
+        apply_search_page, channel_jump_target, classify_search_error, classify_search_hit,
+        excerpt_around_match, extract_discuss_thread_id, extract_retry_seconds,
+        format_search_count_summary, mask_spoilers_for_snippet, next_thread_limit,
+        primary_jump_target, resolve_search_channel_meta, search_result_step,
+        should_clear_stale_thread, split_highlight_spans, strip_thread_query, thread_jump_target,
+        ChatSearchError, SearchHitKind, SearchJumpTarget, SearchScope, INITIAL_THREAD_REPLY_LIMIT,
+        MAX_THREAD_REPLY_LIMIT,
     };
+    use crate::api::{build_chat_search_url, ApiErr, ChatSearchResponse, CHAT_SEARCH_MAX_OFFSET};
+    use crate::icons::IconName;
+
+    fn sample_user() -> UserSummary {
+        UserSummary {
+            id: "u1".to_string(),
+            username: "alex".to_string(),
+            display_name: "Alex".to_string(),
+            is_admin: false,
+            has_avatar: false,
+            avatar_url: None,
+        }
+    }
+
+    fn sample_message(id: &str, channel_slug: &str, parent_id: Option<&str>) -> ChatMessage {
+        ChatMessage {
+            id: id.to_string(),
+            channel_slug: channel_slug.to_string(),
+            parent_id: parent_id.map(str::to_string),
+            thread_title: None,
+            author: sample_user(),
+            body: format!("Body for {id}"),
+            media_ref: None,
+            pinned: false,
+            reply_count: 0,
+            last_reply_at: None,
+            created_at: "2026-12-12T18:00:00Z".to_string(),
+            edited_at: None,
+            reactions: Vec::new(),
+        }
+    }
+
+    fn sample_channel(slug: &str, name: &str, icon: &str, archived: bool) -> ChannelSummary {
+        ChannelSummary {
+            slug: slug.to_string(),
+            name: name.to_string(),
+            description: String::new(),
+            icon: icon.to_string(),
+            sort_order: 0,
+            message_count: 10,
+            thread_count: 2,
+            last_message_at: None,
+            unread_count: 0,
+            last_read_message_id: None,
+            archived_at: archived.then(|| "2026-12-10T00:00:00Z".to_string()),
+            created_by: None,
+        }
+    }
 
     #[test]
     fn thread_limit_steps_up_to_server_cap() {
@@ -4933,5 +6706,337 @@ mod tests {
         );
         assert_eq!(extract_discuss_thread_id("/discuss?channel=tv"), None);
         assert_eq!(extract_discuss_thread_id("/issues?thread=m1"), None);
+    }
+
+    #[test]
+    fn search_url_builder_handles_global_scoped_encoding_clamps_and_validation() {
+        assert_eq!(
+            build_chat_search_url("  shield neb  ", None, 25, 0).as_deref(),
+            Some("/api/hub/chat/search?q=shield%20neb&limit=25&offset=0")
+        );
+        assert_eq!(
+            build_chat_search_url("???!", Some("movies"), 25, 50).as_deref(),
+            Some("/api/hub/chat/search?q=%3F%3F%3F%21&limit=25&offset=50&channel=movies")
+        );
+        // Limit clamps to 1..=MAX_CHAT_PAGE_LIMIT (150); offset clamps to CHAT_SEARCH_MAX_OFFSET.
+        assert_eq!(
+            build_chat_search_url("dune", None, 0, 999_999).as_deref(),
+            Some(
+                format!("/api/hub/chat/search?q=dune&limit=1&offset={CHAT_SEARCH_MAX_OFFSET}")
+                    .as_str()
+            )
+        );
+        assert_eq!(
+            build_chat_search_url("dune", Some("  "), 500, 10).as_deref(),
+            Some("/api/hub/chat/search?q=dune&limit=150&offset=10")
+        );
+        // Empty, whitespace-only, overlong queries, and unsafe channel slugs are rejected.
+        assert_eq!(build_chat_search_url("", None, 25, 0), None);
+        assert_eq!(build_chat_search_url("   \t\n ", Some("tv"), 25, 0), None);
+        let overlong = "a".repeat(MAX_SEARCH_QUERY_CHARS + 1);
+        assert_eq!(build_chat_search_url(&overlong, None, 25, 0), None);
+        assert_eq!(build_chat_search_url("dune", Some("../admin"), 25, 0), None);
+        assert_eq!(
+            build_chat_search_url("dune", Some("tv&admin=1"), 25, 0),
+            None
+        );
+    }
+
+    #[test]
+    fn search_scope_switching_maps_channel_param_and_summary() {
+        assert_eq!(SearchScope::AllChannels.channel_param("tv"), None);
+        assert_eq!(SearchScope::CurrentChannel.channel_param("tv"), Some("tv"));
+        assert_eq!(
+            SearchScope::CurrentChannel.channel_param("vault"),
+            Some("vault")
+        );
+
+        assert_eq!(
+            format_search_count_summary(1, false, SearchScope::AllChannels, "TV shows"),
+            "1 match across all channels & threads"
+        );
+        assert_eq!(
+            format_search_count_summary(25, true, SearchScope::AllChannels, "TV shows"),
+            "25+ matches across all channels & threads"
+        );
+        assert_eq!(
+            format_search_count_summary(1, true, SearchScope::CurrentChannel, "Movies"),
+            "1+ matches in Movies"
+        );
+        assert_eq!(
+            format_search_count_summary(4, false, SearchScope::CurrentChannel, "Vault"),
+            "4 matches in Vault"
+        );
+    }
+
+    #[test]
+    fn search_pagination_advances_offset_deduplicates_and_respects_has_more_caps() {
+        let m1 = sample_message("m1", "tv", None);
+        let m2 = sample_message("m2", "movies", Some("r1"));
+        let page1 = apply_search_page(
+            &[],
+            0,
+            ChatSearchResponse {
+                query: "dune".to_string(),
+                messages: vec![m1.clone(), m2.clone()],
+                has_more: true,
+            },
+            false,
+        );
+        assert_eq!(page1.messages.len(), 2);
+        assert_eq!(page1.offset, 2);
+        assert!(page1.has_more);
+
+        // Append page 2 with one overlapping row (e.g. concurrent insert shifted offset)
+        // and one new row: dedupes in UI while advancing SQL offset by incoming count.
+        let m3 = sample_message("m3", "tv", None);
+        let page2 = apply_search_page(
+            &page1.messages,
+            page1.offset,
+            ChatSearchResponse {
+                query: "dune".to_string(),
+                messages: vec![m2.clone(), m3.clone()],
+                has_more: true,
+            },
+            true,
+        );
+        let ids: Vec<&str> = page2.messages.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["m1", "m2", "m3"]);
+        assert_eq!(page2.offset, 4);
+        assert!(page2.has_more);
+
+        // Empty page terminates pagination even if server unexpectedly flags has_more.
+        let page_empty = apply_search_page(
+            &page2.messages,
+            page2.offset,
+            ChatSearchResponse {
+                query: "dune".to_string(),
+                messages: Vec::new(),
+                has_more: true,
+            },
+            true,
+        );
+        assert_eq!(page_empty.messages.len(), 3);
+        assert_eq!(page_empty.offset, 4);
+        assert!(!page_empty.has_more);
+
+        // Reaching server max offset terminates pagination.
+        let page_capped = apply_search_page(
+            &[m1],
+            CHAT_SEARCH_MAX_OFFSET - 1,
+            ChatSearchResponse {
+                query: "dune".to_string(),
+                messages: vec![m3],
+                has_more: true,
+            },
+            true,
+        );
+        assert_eq!(page_capped.offset, CHAT_SEARCH_MAX_OFFSET);
+        assert!(!page_capped.has_more);
+    }
+
+    #[test]
+    fn search_response_deserializes_with_backward_compatible_defaults() {
+        let minimal: ChatSearchResponse =
+            serde_json::from_str("{}").expect("empty object defaults");
+        assert_eq!(minimal.query, "");
+        assert!(minimal.messages.is_empty());
+        assert!(!minimal.has_more);
+
+        let full: ChatSearchResponse =
+            serde_json::from_str(r#"{"query":"chronosync","messages":[],"has_more":true}"#)
+                .expect("standard response");
+        assert_eq!(full.query, "chronosync");
+        assert!(full.has_more);
+    }
+
+    #[test]
+    fn archived_channel_metadata_resolves_across_active_loaded_and_fallback_states() {
+        let active = vec![
+            sample_channel("tv", "TV Shows", "tv", false),
+            sample_channel("movies", "Movies", "film", false),
+        ];
+        let archived_loaded = sample_channel("vault", "Vault", "film", true);
+
+        let tv = resolve_search_channel_meta("tv", &active, Some(&archived_loaded), true);
+        assert_eq!(tv.label, "TV shows");
+        assert_eq!(tv.icon, IconName::Tv);
+        assert!(!tv.archived);
+
+        let vault = resolve_search_channel_meta("vault", &active, Some(&archived_loaded), true);
+        assert_eq!(vault.label, "Vault");
+        assert_eq!(vault.icon, IconName::Film);
+        assert!(vault.archived);
+
+        // Channel missing from active list after channels have loaded is treated as archived.
+        let old_loaded = resolve_search_channel_meta("old-room", &active, None, true);
+        assert_eq!(old_loaded.label, "old room");
+        assert!(old_loaded.archived);
+
+        // Before channels finish loading, unknown slug is not prematurely flagged archived.
+        let old_loading = resolve_search_channel_meta("old-room", &active, None, false);
+        assert!(!old_loading.archived);
+    }
+
+    #[test]
+    fn rate_limit_429_and_error_classification_extract_retry_guidance() {
+        assert_eq!(
+            extract_retry_seconds("Too many search requests. Wait 12s and try again."),
+            Some(12)
+        );
+        assert_eq!(extract_retry_seconds("Please wait 5 seconds."), Some(5));
+        assert_eq!(extract_retry_seconds("Wait 0s"), None);
+        assert_eq!(extract_retry_seconds("Rate limit exceeded"), None);
+
+        let err_429 = ApiErr {
+            status: 429,
+            code: "too_many_requests".to_string(),
+            message: "Too many search requests. Wait 9s and try again.".to_string(),
+        };
+        assert_eq!(
+            classify_search_error(&err_429),
+            ChatSearchError::RateLimited {
+                message: "Too many search requests. Wait 9s and try again.".to_string(),
+                retry_secs: Some(9),
+            }
+        );
+
+        let err_429_empty = ApiErr {
+            status: 429,
+            code: "http_429".to_string(),
+            message: "   ".to_string(),
+        };
+        assert_eq!(
+            classify_search_error(&err_429_empty),
+            ChatSearchError::RateLimited {
+                message: "Too many search requests. Wait a moment and try again.".to_string(),
+                retry_secs: None,
+            }
+        );
+
+        let err_500 = ApiErr {
+            status: 500,
+            code: "internal_error".to_string(),
+            message: "Database busy".to_string(),
+        };
+        assert_eq!(
+            classify_search_error(&err_500),
+            ChatSearchError::Failed("Database busy".to_string())
+        );
+    }
+
+    #[test]
+    fn jump_target_helpers_distinguish_channel_messages_threads_replies_and_reject_unsafe_slugs() {
+        let mut starter = sample_message("root-1", "tv", None);
+        starter.thread_title = Some("Finale talk".to_string());
+        starter.reply_count = 3;
+
+        assert_eq!(
+            classify_search_hit(&starter),
+            SearchHitKind::ChannelMessage {
+                thread_title: Some("Finale talk".to_string()),
+                reply_count: 3,
+            }
+        );
+        assert_eq!(
+            primary_jump_target(&starter, false),
+            Some(SearchJumpTarget::ChannelMessage {
+                channel_slug: "tv".to_string(),
+                message_id: "root-1".to_string(),
+                archived: false,
+            })
+        );
+        assert_eq!(
+            thread_jump_target(&starter, false),
+            Some(SearchJumpTarget::Thread {
+                channel_slug: "tv".to_string(),
+                root_message_id: "root-1".to_string(),
+                highlight_message_id: None,
+                archived: false,
+            })
+        );
+
+        let reply = sample_message("rep-9", "vault", Some("root-1"));
+        assert_eq!(
+            classify_search_hit(&reply),
+            SearchHitKind::ThreadReply {
+                parent_id: "root-1".to_string(),
+            }
+        );
+        assert_eq!(
+            primary_jump_target(&reply, true),
+            Some(SearchJumpTarget::Thread {
+                channel_slug: "vault".to_string(),
+                root_message_id: "root-1".to_string(),
+                highlight_message_id: Some("rep-9".to_string()),
+                archived: true,
+            })
+        );
+        assert_eq!(
+            channel_jump_target(&reply, true),
+            Some(SearchJumpTarget::ChannelOnly {
+                channel_slug: "vault".to_string(),
+                archived: true,
+            })
+        );
+
+        // Unsafe channel slug or empty message ID never produces a jump target.
+        let unsafe_msg = sample_message("m1", "../etc", None);
+        assert_eq!(primary_jump_target(&unsafe_msg, false), None);
+        assert_eq!(thread_jump_target(&unsafe_msg, false), None);
+        assert_eq!(channel_jump_target(&unsafe_msg, false), None);
+
+        let empty_id_msg = sample_message("   ", "tv", None);
+        assert_eq!(primary_jump_target(&empty_id_msg, false), None);
+    }
+
+    #[test]
+    fn search_keyboard_navigation_steps_and_wraps_cleanly() {
+        assert_eq!(search_result_step(None, 0, "ArrowDown"), None);
+        assert_eq!(search_result_step(None, 3, "ArrowDown"), Some(Some(0)));
+        assert_eq!(search_result_step(Some(0), 3, "ArrowDown"), Some(Some(1)));
+        assert_eq!(search_result_step(Some(2), 3, "ArrowDown"), Some(Some(0)));
+        assert_eq!(search_result_step(Some(2), 3, "ArrowUp"), Some(Some(1)));
+        // ArrowUp from the first result returns focus cleanly to the search input.
+        assert_eq!(search_result_step(Some(0), 3, "ArrowUp"), Some(None));
+        assert_eq!(search_result_step(None, 3, "ArrowUp"), Some(Some(2)));
+        assert_eq!(search_result_step(Some(1), 3, "Home"), Some(Some(0)));
+        assert_eq!(search_result_step(Some(1), 3, "End"), Some(Some(2)));
+        assert_eq!(search_result_step(Some(1), 3, "Tab"), None);
+    }
+
+    #[test]
+    fn snippet_masks_spoilers_excerpts_around_match_and_highlights_unicode_safely() {
+        assert_eq!(
+            mask_spoilers_for_snippet("Watch out @alex: ||secret twist|| was wild"),
+            "Watch out @alex: [spoiler] was wild"
+        );
+
+        let long_text = format!(
+            "{} chronosync drift detected {}",
+            "alpha ".repeat(40),
+            "omega ".repeat(40)
+        );
+        let snippet = excerpt_around_match(&long_text, "chronosync", 90);
+        assert!(snippet.contains("chronosync"));
+        assert!(snippet.starts_with('…'));
+        assert!(snippet.ends_with('…'));
+
+        let spans = split_highlight_spans("Quasar DirectPlay on Shield", "shield quasar");
+        assert_eq!(
+            spans,
+            vec![
+                ("Quasar".to_string(), true),
+                (" DirectPlay on ".to_string(), false),
+                ("Shield".to_string(), true),
+            ]
+        );
+
+        // Punctuation fallback and Unicode case-expanding characters never panic.
+        let punct = split_highlight_spans("Wait ???! really?", "???!");
+        assert!(punct.iter().any(|(s, hit)| s == "???!" && *hit));
+        let unicode_spans = split_highlight_spans("İSTANBUL Café 🍿 千と千尋", "café İSTANBUL");
+        assert!(unicode_spans.iter().any(|(s, hit)| s == "Café" && *hit));
+        assert!(unicode_spans.iter().any(|(s, hit)| s == "İSTANBUL" && *hit));
     }
 }
