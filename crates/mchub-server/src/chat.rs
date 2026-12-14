@@ -230,6 +230,8 @@ impl ChatHub {
         user_map.insert(conn_id, device);
     }
 
+    /// Updates this connection's live device entry. Returns `true` when a field other
+    /// devices can see changed (anything but `last_seen_at`), or the entry is new.
     #[allow(clippy::too_many_arguments)]
     pub fn update_device_connection(
         &self,
@@ -242,7 +244,7 @@ impl ChatHub {
         active_summary: &str,
         last_seen_at: &str,
         update_activity: bool,
-    ) {
+    ) -> bool {
         let mut guard = self.devices.lock().unwrap_or_else(|e| e.into_inner());
         let user_map = guard.entry(user_id.to_string()).or_default();
         let existing = user_map.get(&conn_id);
@@ -260,18 +262,25 @@ impl ChatHub {
         } else {
             (active_path.to_string(), active_summary.to_string())
         };
-        user_map.insert(
-            conn_id,
-            ConnectedDevice {
-                device_id: device_id.to_string(),
-                device_label: device_label.to_string(),
-                form_factor: resolved_form_factor,
-                active_path: resolved_path,
-                active_summary: resolved_summary,
-                online: true,
-                last_seen_at: last_seen_at.to_string(),
-            },
-        );
+        let next = ConnectedDevice {
+            device_id: device_id.to_string(),
+            device_label: device_label.to_string(),
+            form_factor: resolved_form_factor,
+            active_path: resolved_path,
+            active_summary: resolved_summary,
+            online: true,
+            last_seen_at: last_seen_at.to_string(),
+        };
+        let visible_change = existing.is_none_or(|prev| {
+            prev.device_id != next.device_id
+                || prev.device_label != next.device_label
+                || prev.form_factor != next.form_factor
+                || prev.active_path != next.active_path
+                || prev.active_summary != next.active_summary
+                || !prev.online
+        });
+        user_map.insert(conn_id, next);
+        visible_change
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1859,9 +1868,11 @@ async fn handle_ws(state: Arc<AppState>, mut auth: AuthUser, mut socket: WebSock
                                 let patch_form_factor = patch.form_factor;
                                 let update_live_activity = patch.last_path.is_some()
                                     || patch.last_activity_summary.is_some();
+                                let client_seq = patch.client_seq;
                                 let sync_res = tokio::task::spawn_blocking(move || -> ApiResult<_> {
-                                    let ws_state = db.update_workspace_state(&uid_c, &patch)?;
-                                    chat.update_device_connection(
+                                    let outcome = db.update_workspace_state_tracked(&uid_c, &patch)?;
+                                    let ws_state = outcome.state;
+                                    let live_changed = chat.update_device_connection(
                                         &uid_c,
                                         conn_id,
                                         &ws_state.last_device_id,
@@ -1872,7 +1883,12 @@ async fn handle_ws(state: Arc<AppState>, mut auth: AuthUser, mut socket: WebSock
                                         &ws_state.updated_at,
                                         update_live_activity,
                                     );
-                                    let devices = chat.merged_devices(&db, &uid_c).ok();
+                                    // Preference-only patches (theme, player prefs, search
+                                    // text on the same page) do not change what other
+                                    // devices show, so skip the device-list fan-out.
+                                    let devices = (outcome.device_presence_changed || live_changed)
+                                        .then(|| chat.merged_devices(&db, &uid_c).ok())
+                                        .flatten();
                                     Ok((ws_state, devices))
                                 })
                                 .await;
@@ -1886,6 +1902,7 @@ async fn handle_ws(state: Arc<AppState>, mut auth: AuthUser, mut socket: WebSock
                                                 state: ws_state,
                                                 origin_device_id,
                                                 origin_device_label,
+                                                origin_client_seq: client_seq,
                                             },
                                         );
                                         if let Some(devices) = devices {

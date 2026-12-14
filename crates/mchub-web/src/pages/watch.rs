@@ -252,10 +252,11 @@ pub fn WatchPage() -> impl IntoView {
     });
 
     // Live-apply portable player preferences synced from another device while playing,
-    // preserving this device's hardware-local volume/mute/quality/aspect settings.
+    // preserving this device's hardware-local volume/mute/quality/aspect settings. The memo
+    // ignores workspace updates that leave the prefs unchanged (route, search, filters).
+    let synced_player_prefs = Memo::new(move |_| ctx.workspace_state.with(|ws| ws.player_prefs));
     Effect::new(move |_| {
-        let synced = ctx.workspace_state.with(|ws| ws.player_prefs);
-        if let Some(prefs) = synced {
+        if let Some(prefs) = synced_player_prefs.get() {
             if !ctx.has_pending_player_prefs() && !crate::player::has_pending_player_prefs_sync() {
                 controller.apply_synced_prefs(prefs);
             }

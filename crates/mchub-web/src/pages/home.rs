@@ -743,7 +743,8 @@ fn ShelfHead(
 pub fn HomePage() -> impl IntoView {
     let ctx = crate::app();
 
-    let initial_ws = ctx.workspace_state.get_untracked();
+    // Shared search state while this device mirrors the others; its own otherwise.
+    let initial_ws = ctx.hydration_workspace_state();
     let home_data = RwSignal::new(None::<MediaHomeResponse>);
     let loading = RwSignal::new(true);
     let load_error = RwSignal::new(None::<String>);
@@ -938,7 +939,8 @@ pub fn HomePage() -> impl IntoView {
                 }
             }
             WsServerEvent::SyncSnapshot { snapshot }
-                if search_query.get_untracked().trim().is_empty()
+                if ctx.follow_live_devices.get_untracked()
+                    && search_query.get_untracked().trim().is_empty()
                     && !snapshot.state.home_search_query.trim().is_empty() =>
             {
                 search_query.set(snapshot.state.home_search_query.clone());
@@ -1281,7 +1283,7 @@ pub fn HomePage() -> impl IntoView {
                                     class="af-v2-btn af-v2-btn--sm"
                                     data-variant="ghost"
                                     on:click=move |_| {
-                                        ctx.continuity_resume.set(None);
+                                        ctx.dismiss_continuity_resume();
                                         if let Some(dk) = dk_dismiss.clone() {
                                             dismissed_draft_key.set(Some(dk));
                                         }

@@ -1049,7 +1049,8 @@ enum StreamState {
 pub fn DiscussPage() -> impl IntoView {
     let ctx = crate::app();
 
-    let initial_ws = ctx.workspace_state.get_untracked();
+    // Shared channel/thread while this device mirrors the others; its own otherwise.
+    let initial_ws = ctx.hydration_workspace_state();
     let url_channel = query_param("channel").filter(|s| is_valid_channel_slug(s));
     let url_thread = query_param("thread").filter(|s| !s.trim().is_empty());
 
