@@ -26,4 +26,4 @@
 
 - [ ] No secrets, tokens, real hostnames, or personal data included
 - [ ] UI changes follow AetherFlow UI v2 rules (dark/light parity, flat surfaces, strict CSP, no inline `style="..."`)
-- [ ] Documentation updated (`README.md`, `ARCHITECTURE.md`, `.env.example`, `CHANGELOG.md`) if routes, behavior, or env vars changed
+- [ ] Documentation updated (`README.md`, `docs/OPERATIONS.md`, `ARCHITECTURE.md`, `.env.example`, `CHANGELOG.md`) if routes, behavior, or env vars changed

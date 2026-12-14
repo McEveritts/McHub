@@ -1,6 +1,7 @@
 /target/
 /dist/
 /data/
+/_pages/
 /.build-cache/
 /.env
 /.env.*

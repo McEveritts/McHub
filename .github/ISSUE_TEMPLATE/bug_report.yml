@@ -39,10 +39,12 @@ body:
       label: Area
       options:
         - Authentication / Jellyfin SSO
-        - Home & Library Search
-        - Requests (Jellyseerr / Seerr proxy)
-        - Chat / WebSockets / Multi-device sync
-        - Help & Fixes / Admin Operations
+        - Home, Library & Live TV EPG
+        - Native Player / Play on TV / Watch Together
+        - Native Requests (Seerr v3+)
+        - Chat / FTS5 Search / Multi-device sync
+        - Unified Command Palette (Ctrl/Cmd+K)
+        - Help & Fixes / Admin Operations / Updater & Backups
         - TV & App Setup / Quick Connect
         - Packaging / Docker / systemd / Reverse proxy
         - Other
@@ -52,7 +54,7 @@ body:
     id: version
     attributes:
       label: McHub version or commit SHA
-      placeholder: "e.g. v0.1.0 or git rev-parse --short HEAD"
+      placeholder: "e.g. v0.2.0 or git rev-parse --short HEAD"
     validations:
       required: true
   - type: textarea
