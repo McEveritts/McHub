@@ -166,6 +166,14 @@ pub struct ResolvedReportOutcome {
     pub deleted_msg: Option<(String, String, Option<String>)>,
 }
 
+/// Result of [`Db::update_workspace_state_tracked`].
+#[derive(Clone, Debug)]
+pub struct WorkspaceUpdateOutcome {
+    pub state: UserWorkspaceState,
+    /// The sender's `user_devices` row changed in a way other devices can see.
+    pub device_presence_changed: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct PurgedUserMessagesOutcome {
     pub user_id: String,
@@ -6468,6 +6476,19 @@ impl Db {
         user_id: &str,
         patch: &UpdateWorkspaceStateRequest,
     ) -> ApiResult<UserWorkspaceState> {
+        self.update_workspace_state_tracked(user_id, patch)
+            .map(|outcome| outcome.state)
+    }
+
+    /// Applies a workspace patch and also reports whether the sending device's row in
+    /// `user_devices` changed in a way other devices can see (label, form factor, path,
+    /// summary, a new row, or a pruned row). Callers use it to skip `DevicesUpdated`
+    /// fan-out for patches that only touch preferences or bump `last_seen_at`.
+    pub fn update_workspace_state_tracked(
+        &self,
+        user_id: &str,
+        patch: &UpdateWorkspaceStateRequest,
+    ) -> ApiResult<WorkspaceUpdateOutcome> {
         let device_id = patch.device_id.trim();
         if !is_safe_device_id(device_id) {
             return Err(ApiError::BadRequest(
@@ -6651,7 +6672,7 @@ impl Db {
 
         let update_device_activity =
             patch.last_path.is_some() || patch.last_activity_summary.is_some();
-        upsert_device_presence_conn(
+        let device_presence_changed = upsert_device_presence_conn(
             &tx,
             user_id,
             device_id,
@@ -6664,7 +6685,10 @@ impl Db {
         )?;
 
         tx.commit()?;
-        Ok(state)
+        Ok(WorkspaceUpdateOutcome {
+            state,
+            device_presence_changed,
+        })
     }
 
     pub fn upsert_device_presence(
@@ -7448,6 +7472,11 @@ fn load_workspace_state_conn(conn: &Connection, user_id: &str) -> ApiResult<User
     }
 }
 
+/// Upserts a device presence row and prunes the user's oldest rows beyond 20.
+///
+/// Returns `true` when the result is visible to other devices: a new row, a changed label,
+/// form factor, active path or summary, or a pruned row. A `last_seen_at` bump alone
+/// returns `false`.
 #[allow(clippy::too_many_arguments)]
 fn upsert_device_presence_conn(
     conn: &Connection,
@@ -7459,7 +7488,29 @@ fn upsert_device_presence_conn(
     active_summary: &str,
     last_seen_at: &str,
     update_activity: bool,
-) -> ApiResult<()> {
+) -> ApiResult<bool> {
+    let previous: Option<(String, String, String, String)> = conn
+        .query_row(
+            "SELECT device_label, form_factor, active_path, active_summary
+             FROM user_devices WHERE user_id = ?1 AND device_id = ?2",
+            params![user_id, device_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let mut visible_change = match &previous {
+        None => true,
+        Some((prev_label, prev_form_factor, prev_path, prev_summary)) => {
+            let next_form_factor = if form_factor == DeviceFormFactor::Unknown {
+                prev_form_factor.as_str()
+            } else {
+                form_factor.as_str()
+            };
+            prev_label != device_label
+                || prev_form_factor != next_form_factor
+                || (update_activity && (prev_path != active_path || prev_summary != active_summary))
+        }
+    };
+
     conn.execute(
         "INSERT INTO user_devices (
             user_id, device_id, device_label, form_factor, active_path, active_summary, last_seen_at
@@ -7491,7 +7542,7 @@ fn upsert_device_presence_conn(
         ],
     )?;
 
-    conn.execute(
+    let pruned = conn.execute(
         "DELETE FROM user_devices
          WHERE user_id = ?1
            AND device_id NOT IN (
@@ -7502,7 +7553,10 @@ fn upsert_device_presence_conn(
            )",
         params![user_id],
     )?;
-    Ok(())
+    if pruned > 0 {
+        visible_change = true;
+    }
+    Ok(visible_change)
 }
 
 fn next_monotonic_draft_revision(

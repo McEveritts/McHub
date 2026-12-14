@@ -910,6 +910,12 @@ pub struct UpdateWorkspaceStateRequest {
     pub follow_live_devices: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub player_prefs: Option<SyncedPlayerPrefs>,
+    /// Client-assigned sequence number for this patch. The server echoes it back as
+    /// `WorkspaceStateSynced.origin_client_seq` so the sender can acknowledge exactly the
+    /// patch it sent, even when the server normalizes values (trimming, collapsing).
+    /// Not persisted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_seq: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -1473,6 +1479,9 @@ pub enum WsServerEvent {
         state: UserWorkspaceState,
         origin_device_id: String,
         origin_device_label: String,
+        /// Echo of the originating patch's `client_seq`, when the sender supplied one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin_client_seq: Option<u64>,
     },
     DraftSynced {
         draft: SyncedDraft,
@@ -4373,6 +4382,7 @@ mod tests {
                     discuss_thread_id: Some(Some("t-99".to_string())),
                     issues_mine_only: Some(true),
                     follow_live_devices: Some(false),
+                    client_seq: Some(17),
                     ..Default::default()
                 },
             },
@@ -4409,6 +4419,50 @@ mod tests {
                 active_path: String::new(),
                 active_summary: String::new(),
             }
+        );
+
+        // Older clients do not send `client_seq`; it must stay optional and omitted when unset.
+        let legacy_patch: WsClientEvent = test_json::from_str(
+            r#"{"type":"sync_workspace","patch":{"device_id":"dev_1","device_label":"Browser","theme":"dark"}}"#,
+        )
+        .expect("deserialize SyncWorkspace without client_seq");
+        match legacy_patch {
+            WsClientEvent::SyncWorkspace { patch } => {
+                assert_eq!(patch.client_seq, None);
+                assert_eq!(patch.theme.as_deref(), Some("dark"));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        let encoded = test_json::to_string(&UpdateWorkspaceStateRequest::default())
+            .expect("serialize default patch");
+        assert!(
+            !encoded.contains("client_seq"),
+            "unset client_seq must be omitted: {encoded}"
+        );
+    }
+
+    #[test]
+    fn workspace_state_synced_origin_client_seq_is_optional() {
+        let state_json =
+            test_json::to_string(&UserWorkspaceState::default()).expect("serialize default state");
+        let legacy = format!(
+            r#"{{"type":"workspace_state_synced","state":{state_json},"origin_device_id":"dev_1","origin_device_label":"Browser"}}"#
+        );
+        let decoded: WsServerEvent =
+            test_json::from_str(&legacy).expect("deserialize legacy WorkspaceStateSynced");
+        assert_eq!(
+            decoded,
+            WsServerEvent::WorkspaceStateSynced {
+                state: UserWorkspaceState::default(),
+                origin_device_id: "dev_1".to_string(),
+                origin_device_label: "Browser".to_string(),
+                origin_client_seq: None,
+            }
+        );
+        let encoded = test_json::to_string(&decoded).expect("serialize WorkspaceStateSynced");
+        assert!(
+            !encoded.contains("origin_client_seq"),
+            "unset origin_client_seq must be omitted: {encoded}"
         );
     }
 
@@ -4488,6 +4542,13 @@ mod tests {
                 state: snapshot.state.clone(),
                 origin_device_id: "dev_macbook-1".to_string(),
                 origin_device_label: "MacBook Pro".to_string(),
+                origin_client_seq: Some(17),
+            },
+            WsServerEvent::WorkspaceStateSynced {
+                state: snapshot.state.clone(),
+                origin_device_id: "dev_macbook-1".to_string(),
+                origin_device_label: "MacBook Pro".to_string(),
+                origin_client_seq: None,
             },
             WsServerEvent::DraftSynced {
                 draft: snapshot.drafts[0].clone(),
