@@ -4,6 +4,13 @@ All notable changes to **McHub** are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Home "Up next" shelf**: Home now shows the next unstarted episode of each series you are following, right after **Continue watching**, most recently watched series first (up to 12). It comes from Jellyfin's Next Up (`/Shows/NextUp` with `EnableResumable=false` and the Jellyfin web default 365-day cutoff), never repeats an episode already in Continue watching, follows the **TV Shows** filter, and opens straight into `/watch/{id}`. `MediaHomeResponse` gains a `#[serde(default)] up_next` list; a failed Next Up lookup leaves the shelf empty instead of failing Home. Demo Mode shows Slow Horses S04E02 and Fallout S01E02 (their previous episodes are now marked watched).
+
+### Fixed
+- **Episode artwork on Home**: Continue watching and Up next episode cards without their own still now use the series art instead of the generic "Episode" placeholder, preferring wide art (thumb, then backdrop) over the poster so the 16:9 card isn't a cropped poster.
+- **Home freshness after playback**: Stopping native playback now drops that viewer's cached Home payload once Jellyfin has the stop report, so Continue watching and Up next update right away instead of up to 20 s later.
+
 ## [0.2.0] - 2026-12-13
 
 Release `0.2.0` brings native Requests for Seerr v3+ (with 4K), the native Library, Play on TV, SyncPlay Watch Together rooms, the Live TV EPG guide, the `Ctrl/Cmd+K` command palette, S3 backup retention, Web Push device management, Minisign-verified updates, and a faster native player (first previewed in `0.2.0-nightly.12.1`). SQLite upgrades automatically from schema v12 (`0.1.8`) to v14 (migrations v13–v14, `MIN_READER_SCHEMA_VERSION = 10`) after writing a `pre-migration-v12-to-v14-*` backup. Both migrations are additive, so 0.1.8 can still open the database if you go back.
