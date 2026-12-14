@@ -4,6 +4,9 @@ All notable changes to **McHub** are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **Home library search layout**: Results show as a poster grid under the search field again. Since `0.2.0`, the Discuss chat-search panel had reused the Home classes `.mh-search-bar` and `.mh-search-results`, and its later flex-toolbar rules won the cascade on Home. Results collapsed into one narrow column at the right edge, with the search field centred against it. The panel's classes are now `.mh-search-panel-bar` and `.mh-search-hit-list`, which also removes a stray bottom border from the chat-search results list. A design-contract test now keeps the two search UIs' `mh-search-*` classes separate.
+
 ## [0.2.0] - 2026-12-13
 
 Release `0.2.0` brings native Requests for Seerr v3+ (with 4K), the native Library, Play on TV, SyncPlay Watch Together rooms, the Live TV EPG guide, the `Ctrl/Cmd+K` command palette, S3 backup retention, Web Push device management, Minisign-verified updates, and a faster native player (first previewed in `0.2.0-nightly.12.1`). SQLite upgrades automatically from schema v12 (`0.1.8`) to v14 (migrations v13–v14, `MIN_READER_SCHEMA_VERSION = 10`) after writing a `pre-migration-v12-to-v14-*` backup. Both migrations are additive, so 0.1.8 can still open the database if you go back.
