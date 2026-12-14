@@ -743,7 +743,8 @@ fn ShelfHead(
 pub fn HomePage() -> impl IntoView {
     let ctx = crate::app();
 
-    let initial_ws = ctx.workspace_state.get_untracked();
+    // Shared search state while this device mirrors the others; its own otherwise.
+    let initial_ws = ctx.hydration_workspace_state();
     let home_data = RwSignal::new(None::<MediaHomeResponse>);
     let loading = RwSignal::new(true);
     let load_error = RwSignal::new(None::<String>);
@@ -938,7 +939,8 @@ pub fn HomePage() -> impl IntoView {
                 }
             }
             WsServerEvent::SyncSnapshot { snapshot }
-                if search_query.get_untracked().trim().is_empty()
+                if ctx.follow_live_devices.get_untracked()
+                    && search_query.get_untracked().trim().is_empty()
                     && !snapshot.state.home_search_query.trim().is_empty() =>
             {
                 search_query.set(snapshot.state.home_search_query.clone());
@@ -1281,7 +1283,7 @@ pub fn HomePage() -> impl IntoView {
                                     class="af-v2-btn af-v2-btn--sm"
                                     data-variant="ghost"
                                     on:click=move |_| {
-                                        ctx.continuity_resume.set(None);
+                                        ctx.dismiss_continuity_resume();
                                         if let Some(dk) = dk_dismiss.clone() {
                                             dismissed_draft_key.set(Some(dk));
                                         }
@@ -1331,7 +1333,7 @@ pub fn HomePage() -> impl IntoView {
                     return None;
                 }
                 let data = home_data.get()?;
-                if !data.continue_watching.is_empty() {
+                if !data.continue_watching.is_empty() || !data.up_next.is_empty() {
                     return None;
                 }
                 let is_admin = ctx.session.with(|s| s.as_ref().is_some_and(|x| x.user.is_admin));
@@ -1740,6 +1742,13 @@ pub fn HomePage() -> impl IntoView {
                     let show_series = active_kind.is_empty() || active_kind == "series";
                     let show_live = active_kind.is_empty() || active_kind == "live_tv";
 
+                    // Up next only holds episodes, so it follows the TV shows filter.
+                    let up_next_items: Vec<MediaItem> = if show_series {
+                        data.up_next
+                    } else {
+                        Vec::new()
+                    };
+
                     let upcoming_items: Vec<UpcomingDrop> = match active_kind.as_str() {
                         "movie" => data
                             .upcoming_drops
@@ -1755,14 +1764,18 @@ pub fn HomePage() -> impl IntoView {
                         _ => data.upcoming_drops,
                     };
 
-                    let show_cw = !is_filtered || !cw_items.is_empty();
+                    // An empty Continue watching only earns its "Nothing in progress" hint when
+                    // Up next has nothing to pick up either.
+                    let show_cw = !cw_items.is_empty() || (!is_filtered && up_next_items.is_empty());
                     let cw_count = cw_items.len();
+                    let up_next_count = up_next_items.len();
                     let movies_count = data.recent_movies.len();
                     let shows_count = data.recent_shows.len();
                     let live_count = data.live_channels.len();
                     let upcoming_count = upcoming_items.len();
 
                     let any_visible_items = !cw_items.is_empty()
+                        || !up_next_items.is_empty()
                         || (show_movies && !data.recent_movies.is_empty())
                         || (show_series && !data.recent_shows.is_empty())
                         || (show_live && !data.live_channels.is_empty())
@@ -1817,6 +1830,24 @@ pub fn HomePage() -> impl IntoView {
                                             }
                                             .into_any()
                                         }}
+                                    </section>
+                                }
+                            })}
+
+                            {(!up_next_items.is_empty()).then(|| {
+                                view! {
+                                    <section class="af-v2-section">
+                                        <ShelfHead
+                                            title="Up next"
+                                            count=up_next_count
+                                            rail_id="shelf-rail-up-next"
+                                        />
+                                        <div id="shelf-rail-up-next" class="mh-media-grid mh-media-grid--wide mh-shelf-rail-wide">
+                                            {up_next_items
+                                                .into_iter()
+                                                .map(|item| view! { <MediaCard item=item wide=true /> })
+                                                .collect_view()}
+                                        </div>
                                     </section>
                                 }
                             })}

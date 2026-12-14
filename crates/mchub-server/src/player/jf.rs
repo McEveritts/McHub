@@ -2427,6 +2427,11 @@ pub async fn handle_event(
         );
         if let Some(handle) = removed {
             report_stopped_and_close_detached(state, handle, req.failed).await;
+            // Jellyfin has now recorded the resume point or watched state, so Home's
+            // Continue watching and Up next must not be served from the 20 s cache.
+            state
+                .media_home_cache
+                .invalidate_user(&auth.session.user.id);
         }
         return Ok(PlaybackEventResponse {
             ok: true,

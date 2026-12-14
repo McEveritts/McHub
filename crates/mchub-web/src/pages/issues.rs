@@ -415,8 +415,9 @@ pub fn IssuesPage() -> impl IntoView {
     let has_loaded = RwSignal::new(false);
     let list_seq = RwSignal::new(0u64);
 
-    // Filter state (hydrated from URL params or cross-device workspace state)
-    let initial_ws = ctx.workspace_state.get_untracked();
+    // Filter state (hydrated from URL params, then the shared workspace while this device
+    // mirrors the others, or this device's own last filters otherwise)
+    let initial_ws = ctx.hydration_workspace_state();
     let url_platform = query_param("platform")
         .and_then(|p| Platform::parse(&p))
         .map(|p| p.as_str().to_string());

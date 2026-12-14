@@ -15,6 +15,7 @@ use mchub_models::{
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use subtle::ConstantTimeEq;
@@ -25,6 +26,11 @@ const MAX_JF_LIST_JSON_BYTES: usize = 8 * 1024 * 1024;
 const MAX_LOGOUT_CONCURRENCY: usize = 8;
 const JF_PUBLIC_INFO_CACHE_TTL: Duration = Duration::from_secs(60);
 const JF_METADATA_NEGATIVE_TTL: Duration = Duration::from_secs(5);
+/// Home "Up next" shelf size.
+const HOME_UP_NEXT_LIMIT: usize = 12;
+/// A series drops out of Up next once its last watched episode is older than this
+/// (Jellyfin web's default "Max days in Next Up").
+const HOME_UP_NEXT_MAX_DAYS: i64 = 365;
 
 pub(crate) async fn read_json_bounded<T: serde::de::DeserializeOwned>(
     mut resp: reqwest::Response,
@@ -196,6 +202,18 @@ struct JfBaseItem {
     overview: Option<String>,
     #[serde(default)]
     user_data: Option<JfUserItemData>,
+    #[serde(default)]
+    series_id: Option<String>,
+    #[serde(default)]
+    series_primary_image_tag: Option<String>,
+    /// Absent when Jellyfin omitted images; present but without `Primary` when the item has no
+    /// still of its own.
+    #[serde(default)]
+    image_tags: Option<HashMap<String, String>>,
+    #[serde(default)]
+    parent_thumb_item_id: Option<String>,
+    #[serde(default)]
+    parent_backdrop_item_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -830,11 +848,44 @@ fn unavailable_media_home(
         counts,
         library: LibrarySummary::default(),
         continue_watching: Vec::new(),
+        up_next: Vec::new(),
         recent_movies: Vec::new(),
         recent_shows: Vec::new(),
         live_channels: Vec::new(),
         upcoming_drops,
     }
+}
+
+/// Jellyfin Next Up for the Home shelf: the next episode of each series the viewer has watched
+/// within [`HOME_UP_NEXT_MAX_DAYS`], most recently watched series first.
+///
+/// `EnableResumable=false` leaves episodes already in progress to Continue watching.
+/// `DisableFirstEpisode=true` stops 10.9/10.10 servers from padding the list with first episodes
+/// of shows the viewer never started; 12.x only considers watched series and ignores it.
+fn home_next_up_url(base: &str, encoded_user_id: &str, now: DateTime<Utc>) -> String {
+    let cutoff = (now - ChronoDuration::days(HOME_UP_NEXT_MAX_DAYS))
+        .to_rfc3339_opts(SecondsFormat::Secs, true);
+    format!(
+        "{base}/Shows/NextUp?UserId={encoded_user_id}&Limit={HOME_UP_NEXT_LIMIT}&Fields=Overview&EnableUserData=true&EnableTotalRecordCount=false&EnableResumable=false&DisableFirstEpisode=true&NextUpDateCutoff={}",
+        urlencoding::encode(&cutoff),
+    )
+}
+
+/// Maps Next Up episodes for the Home shelf. Episodes the viewer has started are dropped even if
+/// the server returned them (servers without `EnableResumable` do): they belong to Continue
+/// watching.
+fn build_up_next(
+    items: Vec<JfBaseItem>,
+    continue_watching: &[MediaItem],
+    public_jf: Option<&str>,
+) -> Vec<MediaItem> {
+    items
+        .into_iter()
+        .map(|item| map_jf_item(item, public_jf, Some(MediaKind::Episode)))
+        .filter(|ep| ep.played_percentage.is_none_or(|p| p <= 0.0))
+        .filter(|ep| !continue_watching.iter().any(|cw| cw.id == ep.id))
+        .take(HOME_UP_NEXT_LIMIT)
+        .collect()
 }
 
 pub async fn fetch_home(state: &AppState, auth: &AuthUser) -> ApiResult<MediaHomeResponse> {
@@ -860,6 +911,7 @@ pub async fn fetch_home(state: &AppState, auth: &AuthUser) -> ApiResult<MediaHom
                 live_channels_count: catalog.live_channels.len() as u64,
             },
             continue_watching: catalog.continue_watching,
+            up_next: catalog.up_next,
             recent_movies: catalog.recent_movies,
             recent_shows: catalog.recent_shows,
             live_channels: catalog.live_channels,
@@ -877,6 +929,7 @@ pub async fn fetch_home(state: &AppState, auth: &AuthUser) -> ApiResult<MediaHom
             counts,
             library: LibrarySummary::default(),
             continue_watching: Vec::new(),
+            up_next: Vec::new(),
             recent_movies: Vec::new(),
             recent_shows: Vec::new(),
             live_channels: Vec::new(),
@@ -931,6 +984,7 @@ pub async fn fetch_home(state: &AppState, auth: &AuthUser) -> ApiResult<MediaHom
         "{base}/LiveTv/Channels?UserId={uid}&Limit=12&AddCurrentProgram=true&EnableUserData=true"
     );
     let now = Utc::now();
+    let next_up_url = home_next_up_url(base, &uid, now);
     let min_start = now.to_rfc3339_opts(SecondsFormat::Secs, true);
     let max_start = (now + ChronoDuration::hours(8)).to_rfc3339_opts(SecondsFormat::Secs, true);
     let programs_url = format!(
@@ -943,6 +997,7 @@ pub async fn fetch_home(state: &AppState, auth: &AuthUser) -> ApiResult<MediaHom
         info_res,
         counts_res,
         resume_res,
+        next_up_res,
         movies_res,
         shows_res,
         live_res,
@@ -959,6 +1014,7 @@ pub async fn fetch_home(state: &AppState, auth: &AuthUser) -> ApiResult<MediaHom
         ),
         jf_get_json::<JfItemCounts>(state, &counts_url, &auth_header, MAX_JF_JSON_BYTES),
         jf_get_json::<JfItemsResult>(state, &resume_url, &auth_header, MAX_JF_LIST_JSON_BYTES),
+        jf_get_json::<JfItemsResult>(state, &next_up_url, &auth_header, MAX_JF_LIST_JSON_BYTES),
         jf_get_json::<JfItemsResult>(state, &movies_url, &auth_header, MAX_JF_LIST_JSON_BYTES),
         jf_get_json::<JfItemsResult>(state, &shows_url, &auth_header, MAX_JF_LIST_JSON_BYTES),
         jf_get_json::<JfItemsResult>(state, &live_url, &auth_header, MAX_JF_LIST_JSON_BYTES),
@@ -969,6 +1025,7 @@ pub async fn fetch_home(state: &AppState, auth: &AuthUser) -> ApiResult<MediaHom
     let all_jellyfin_failed = info_res.is_err()
         && counts_res.is_err()
         && resume_res.is_err()
+        && next_up_res.is_err()
         && movies_res.is_err()
         && shows_res.is_err()
         && live_res.is_err()
@@ -1045,7 +1102,7 @@ pub async fn fetch_home(state: &AppState, auth: &AuthUser) -> ApiResult<MediaHom
         },
     };
 
-    let continue_watching = resume_res
+    let continue_watching: Vec<MediaItem> = resume_res
         .map(|r| {
             r.items
                 .into_iter()
@@ -1053,6 +1110,15 @@ pub async fn fetch_home(state: &AppState, auth: &AuthUser) -> ApiResult<MediaHom
                 .collect()
         })
         .unwrap_or_default();
+
+    // Best-effort: a failed Next Up lookup hides the shelf rather than flagging the library.
+    let up_next = match next_up_res {
+        Ok(r) => build_up_next(r.items, &continue_watching, public_jf),
+        Err(err) => {
+            tracing::debug!(error = %err, "Best-effort Jellyfin Shows/NextUp lookup failed");
+            Vec::new()
+        }
+    };
 
     let recent_movies = movies_res
         .map(|r| {
@@ -1080,6 +1146,7 @@ pub async fn fetch_home(state: &AppState, auth: &AuthUser) -> ApiResult<MediaHom
         counts,
         library,
         continue_watching,
+        up_next,
         recent_movies,
         recent_shows,
         live_channels,
@@ -1117,6 +1184,7 @@ pub async fn search_items(
         all_items.extend(catalog.recent_shows);
         all_items.extend(catalog.recent_movies);
         all_items.extend(catalog.continue_watching);
+        all_items.extend(catalog.up_next);
         all_items.extend(catalog.live_channels);
 
         let items: Vec<MediaItem> = all_items
@@ -1716,6 +1784,41 @@ async fn build_image_proxy_response(resp: reqwest::Response) -> ApiResult<Respon
         .map_err(|e| ApiError::Internal(format!("Failed to build image stream response: {e}")))
 }
 
+/// Same-origin artwork for a Home card. An episode with no still of its own borrows the series'
+/// landscape thumb, then its backdrop, then its poster (as the player does), so wide Continue
+/// watching and Up next cards show series art instead of an empty frame. Without `ImageTags`
+/// the image proxy's own Primary -> Backdrop fallback applies.
+fn home_item_image_url(item: &JfBaseItem, kind: MediaKind) -> Option<String> {
+    if !is_safe_media_id(&item.id) {
+        return None;
+    }
+    let own = || Some(format!("/api/hub/media/image/{}", item.id));
+    let Some(tags) = item.image_tags.as_ref() else {
+        return own();
+    };
+    if kind != MediaKind::Episode || tags.contains_key("Primary") {
+        return own();
+    }
+    if tags.contains_key("Thumb") {
+        return Some(mchub_models::player_paths::image(&item.id, "thumb"));
+    }
+    fn safe_id(id: &Option<String>) -> Option<&str> {
+        id.as_deref().filter(|id| is_safe_media_id(id))
+    }
+    if let Some(parent) = safe_id(&item.parent_thumb_item_id) {
+        return Some(mchub_models::player_paths::image(parent, "thumb"));
+    }
+    if let Some(parent) = safe_id(&item.parent_backdrop_item_id) {
+        return Some(mchub_models::player_paths::image(parent, "backdrop"));
+    }
+    match safe_id(&item.series_id) {
+        Some(series) if item.series_primary_image_tag.is_some() => {
+            Some(format!("/api/hub/media/image/{series}"))
+        }
+        _ => own(),
+    }
+}
+
 fn map_jf_item(
     item: JfBaseItem,
     jellyfin_public_url: Option<&str>,
@@ -1728,6 +1831,7 @@ fn map_jf_item(
         Some("TvChannel") | Some("LiveTvChannel") => MediaKind::LiveTv,
         _ => MediaKind::General,
     });
+    let image_url = home_item_image_url(&item, kind);
 
     let subtitle = match kind {
         MediaKind::Episode => {
@@ -1770,12 +1874,6 @@ fn map_jf_item(
             }
             None => (None, None, None, None),
         };
-
-    let image_url = if is_safe_media_id(&item.id) {
-        Some(format!("/api/hub/media/image/{}", item.id))
-    } else {
-        None
-    };
 
     let jellyfin_url = jellyfin_public_url
         .filter(|_| is_safe_media_id(&item.id))
@@ -1820,6 +1918,7 @@ fn compute_program_progress(start_iso: Option<&str>, end_iso: Option<&str>) -> O
 
 pub(crate) struct DemoCatalog {
     pub(crate) continue_watching: Vec<MediaItem>,
+    pub(crate) up_next: Vec<MediaItem>,
     pub(crate) recent_movies: Vec<MediaItem>,
     pub(crate) recent_shows: Vec<MediaItem>,
     pub(crate) live_channels: Vec<MediaItem>,
@@ -1829,6 +1928,7 @@ impl DemoCatalog {
     pub(crate) fn find(&self, item_id: &str) -> Option<MediaItem> {
         self.continue_watching
             .iter()
+            .chain(self.up_next.iter())
             .chain(self.recent_movies.iter())
             .chain(self.recent_shows.iter())
             .chain(self.live_channels.iter())
@@ -1919,6 +2019,62 @@ pub(crate) fn demo_catalog(public_jf: Option<&str>) -> DemoCatalog {
             ),
             image_url: Some("/api/hub/media/image/demo-ep-shogun-s1e8".to_string()),
             jellyfin_url: jf_link("demo-ep-shogun-s1e8"),
+        },
+    ];
+
+    // The episode before each of these is watched in the demo player and library fixtures.
+    let up_next = vec![
+        MediaItem {
+            id: "demo-ep-slowhorses-s4e2".to_string(),
+            title: "A Stranger Comes to Town".to_string(),
+            subtitle: Some("Slow Horses · S04E02".to_string()),
+            kind: MediaKind::Episode,
+            year: Some(2024),
+            series_name: Some("Slow Horses".to_string()),
+            season_number: Some(4),
+            episode_number: Some(2),
+            channel_number: None,
+            current_program: None,
+            current_program_start: None,
+            current_program_end: None,
+            current_program_progress: None,
+            next_program: None,
+            next_program_start: None,
+            runtime_minutes: Some(44),
+            played_percentage: None,
+            community_rating: Some(8.5),
+            overview: Some(
+                "River chases a quiet lead abroad while Lamb delivers uncomfortable truths to Diana Taverner."
+                    .to_string(),
+            ),
+            image_url: Some("/api/hub/media/image/demo-ep-slowhorses-s4e2".to_string()),
+            jellyfin_url: jf_link("demo-ep-slowhorses-s4e2"),
+        },
+        MediaItem {
+            id: "demo-ep-fallout-s1e2".to_string(),
+            title: "The Target".to_string(),
+            subtitle: Some("Fallout · S01E02".to_string()),
+            kind: MediaKind::Episode,
+            year: Some(2024),
+            series_name: Some("Fallout".to_string()),
+            season_number: Some(1),
+            episode_number: Some(2),
+            channel_number: None,
+            current_program: None,
+            current_program_start: None,
+            current_program_end: None,
+            current_program_progress: None,
+            next_program: None,
+            next_program_start: None,
+            runtime_minutes: Some(65),
+            played_percentage: None,
+            community_rating: Some(8.5),
+            overview: Some(
+                "A lone researcher flees into the wasteland, intersecting the paths of Lucy, Maximus, and the Ghoul."
+                    .to_string(),
+            ),
+            image_url: Some("/api/hub/media/image/demo-ep-fallout-s1e2".to_string()),
+            jellyfin_url: jf_link("demo-ep-fallout-s1e2"),
         },
     ];
 
@@ -2342,6 +2498,7 @@ pub(crate) fn demo_catalog(public_jf: Option<&str>) -> DemoCatalog {
 
     DemoCatalog {
         continue_watching,
+        up_next,
         recent_movies,
         recent_shows,
         live_channels,
@@ -2391,6 +2548,8 @@ fn demo_art_pair(id: &str) -> (usize, u64) {
         "demo-ep-severance-s2e4" => (0, 0),
         "demo-ep-silo-s2e6" => (1, 3),
         "demo-ep-shogun-s1e8" => (2, 4),
+        "demo-ep-slowhorses-s4e2" => (4, 5),
+        "demo-ep-fallout-s1e2" => (6, 2),
         "demo-movie-dune2" => (2, 0),
         "demo-movie-arrival" => (4, 2),
         "demo-movie-wildrobot" => (6, 3),
@@ -3265,6 +3424,7 @@ mod demo_svg_tests {
         let catalog = demo_catalog(None);
         for shelf in [
             &catalog.continue_watching,
+            &catalog.up_next,
             &catalog.recent_movies,
             &catalog.recent_shows,
             &catalog.live_channels,
@@ -3281,6 +3441,7 @@ mod demo_svg_tests {
         }
         let mut items = Vec::new();
         items.extend(catalog.continue_watching);
+        items.extend(catalog.up_next);
         items.extend(catalog.recent_movies);
         items.extend(catalog.recent_shows);
         items.extend(catalog.live_channels);
@@ -3349,5 +3510,158 @@ mod demo_svg_tests {
         };
         assert!(session_matches_user(&with_blank_id, "user-abc", "alex"));
         assert!(!session_matches_user(&with_blank_id, "user-abc", "sam"));
+    }
+}
+
+#[cfg(test)]
+mod up_next_tests {
+    use super::*;
+
+    fn jf_item(value: serde_json::Value) -> JfBaseItem {
+        serde_json::from_value(value).expect("Jellyfin item JSON")
+    }
+
+    fn episode(id: &str, played_percentage: Option<f32>) -> JfBaseItem {
+        jf_item(serde_json::json!({
+            "Id": id,
+            "Name": format!("Episode {id}"),
+            "Type": "Episode",
+            "SeriesName": "Test Show",
+            "SeriesId": "series1",
+            "ParentIndexNumber": 1,
+            "IndexNumber": 2,
+            "ImageTags": { "Primary": "tag" },
+            "UserData": { "PlayedPercentage": played_percentage }
+        }))
+    }
+
+    #[test]
+    fn next_up_url_leaves_started_episodes_to_continue_watching() {
+        let now = DateTime::parse_from_rfc3339("2026-12-14T12:00:00Z")
+            .expect("timestamp")
+            .with_timezone(&Utc);
+        let url = home_next_up_url("http://jf:8096", "user%201", now);
+        assert!(
+            url.starts_with("http://jf:8096/Shows/NextUp?UserId=user%201&"),
+            "{url}"
+        );
+        for param in [
+            "Limit=12",
+            "EnableUserData=true",
+            "EnableResumable=false",
+            "DisableFirstEpisode=true",
+            "NextUpDateCutoff=2025-12-14T12%3A00%3A00Z",
+        ] {
+            assert!(url.contains(param), "{param} missing from {url}");
+        }
+    }
+
+    #[test]
+    fn up_next_drops_started_and_continue_watching_episodes() {
+        let cw = vec![map_jf_item(episode("ep-cw", Some(40.0)), None, None)];
+        let items = vec![
+            episode("ep-next-a", None),
+            episode("ep-cw", None),
+            episode("ep-started", Some(12.5)),
+            episode("ep-next-b", Some(0.0)),
+        ];
+        let up_next = build_up_next(items, &cw, Some("https://jf.example"));
+        let ids: Vec<&str> = up_next.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, ["ep-next-a", "ep-next-b"]);
+        let first = &up_next[0];
+        assert_eq!(first.kind, MediaKind::Episode);
+        assert_eq!(first.subtitle.as_deref(), Some("Test Show · S01E02"));
+        assert_eq!(
+            first.jellyfin_url.as_deref(),
+            Some("https://jf.example/web/index.html#!/details?id=ep-next-a")
+        );
+
+        let many: Vec<JfBaseItem> = (0..20).map(|n| episode(&format!("ep{n}"), None)).collect();
+        assert_eq!(build_up_next(many, &[], None).len(), HOME_UP_NEXT_LIMIT);
+    }
+
+    #[test]
+    fn episode_without_a_still_borrows_series_art() {
+        let image = |value: serde_json::Value| {
+            let item = jf_item(value);
+            let kind = if item.item_type.as_deref() == Some("Episode") {
+                MediaKind::Episode
+            } else {
+                MediaKind::Movie
+            };
+            home_item_image_url(&item, kind)
+        };
+        let base = serde_json::json!({ "Id": "ep1", "Name": "Pilot", "Type": "Episode" });
+        let with = |extra: serde_json::Value| {
+            let mut value = base.clone();
+            for (k, v) in extra.as_object().expect("object") {
+                value[k] = v.clone();
+            }
+            value
+        };
+        let own = Some("/api/hub/media/image/ep1".to_string());
+
+        // Jellyfin did not report images: keep the proxy's own Primary -> Backdrop fallback.
+        assert_eq!(image(base.clone()), own);
+        assert_eq!(
+            image(with(
+                serde_json::json!({ "ImageTags": { "Primary": "t" }, "ParentThumbItemId": "s1" })
+            )),
+            own
+        );
+        assert_eq!(
+            image(with(serde_json::json!({ "ImageTags": { "Thumb": "t" } }))),
+            Some("/api/hub/media/image/ep1?kind=thumb".to_string())
+        );
+        assert_eq!(
+            image(with(serde_json::json!({
+                "ImageTags": {},
+                "ParentThumbItemId": "s1",
+                "ParentBackdropItemId": "s1"
+            }))),
+            Some("/api/hub/media/image/s1?kind=thumb".to_string())
+        );
+        assert_eq!(
+            image(with(
+                serde_json::json!({ "ImageTags": {}, "ParentBackdropItemId": "s1" })
+            )),
+            Some("/api/hub/media/image/s1?kind=backdrop".to_string())
+        );
+        assert_eq!(
+            image(with(serde_json::json!({
+                "ImageTags": {},
+                "SeriesId": "s1",
+                "SeriesPrimaryImageTag": "p"
+            }))),
+            Some("/api/hub/media/image/s1".to_string())
+        );
+        // A series without a poster, or an unsafe parent id, leaves the episode's own URL.
+        assert_eq!(
+            image(with(
+                serde_json::json!({ "ImageTags": {}, "SeriesId": "s1" })
+            )),
+            own
+        );
+        assert_eq!(
+            image(with(
+                serde_json::json!({ "ImageTags": {}, "ParentThumbItemId": "../x" })
+            )),
+            own
+        );
+        // Only episodes borrow parent art.
+        assert_eq!(
+            image(serde_json::json!({
+                "Id": "mv1",
+                "Name": "Film",
+                "Type": "Movie",
+                "ImageTags": {},
+                "ParentBackdropItemId": "lib1"
+            })),
+            Some("/api/hub/media/image/mv1".to_string())
+        );
+        assert_eq!(
+            image(serde_json::json!({ "Id": "a/b", "Name": "Bad" })),
+            None
+        );
     }
 }

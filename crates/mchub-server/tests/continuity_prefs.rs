@@ -197,6 +197,35 @@ async fn wait_for_ws_event<T>(
     }
 }
 
+/// Like [`wait_for_ws_event`], but panics if an event matching `forbidden` arrives first.
+async fn wait_for_ws_event_without<T>(
+    ws: &mut WsStream,
+    mut matcher: impl FnMut(&WsServerEvent) -> Option<T>,
+    forbidden: impl Fn(&WsServerEvent) -> bool,
+    forbidden_label: &str,
+) -> T {
+    let deadline = tokio::time::sleep(Duration::from_secs(5));
+    tokio::pin!(deadline);
+    loop {
+        tokio::select! {
+            _ = &mut deadline => panic!("timed out waiting for expected WS event"),
+            msg = ws.next() => {
+                match msg {
+                    Some(Ok(WsMsg::Text(text))) => {
+                        let ev: WsServerEvent = serde_json::from_str(&text).expect("parse ws event");
+                        assert!(!forbidden(&ev), "unexpected {forbidden_label}: {ev:?}");
+                        if let Some(found) = matcher(&ev) {
+                            return found;
+                        }
+                    }
+                    Some(Ok(WsMsg::Ping(_))) | Some(Ok(WsMsg::Pong(_))) => continue,
+                    other => panic!("unexpected WS frame while waiting: {other:?}"),
+                }
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn migration_v12_to_v14_preserves_legacy_workspace_and_supports_additive_readers() {
     let srv = spawn_test_server().await;
@@ -625,6 +654,7 @@ async fn websocket_workspace_sync_propagates_clamped_player_prefs_and_rich_watch
                 last_path: Some("/watch/demo-movie-1".to_string()),
                 last_activity_summary: Some("Watching · Dune: Part Two".to_string()),
                 follow_live_devices: Some(true),
+                client_seq: Some(41),
                 ..Default::default()
             },
         },
@@ -636,10 +666,11 @@ async fn websocket_workspace_sync_propagates_clamped_player_prefs_and_rich_watch
             state,
             origin_device_id,
             origin_device_label,
+            origin_client_seq,
         } if origin_device_id == "dev-tv"
             && state.last_activity_summary == "Watching · Dune: Part Two" =>
         {
-            Some((state, origin_device_label))
+            Some((state, origin_device_label, origin_client_seq))
         }
         _ => None,
     })
@@ -647,6 +678,11 @@ async fn websocket_workspace_sync_propagates_clamped_player_prefs_and_rich_watch
     assert_eq!(phone_watch_sync.0.last_path, "/watch/demo-movie-1");
     assert!(phone_watch_sync.0.follow_live_devices);
     assert_eq!(phone_watch_sync.1, "Living Room TV");
+    assert_eq!(
+        phone_watch_sync.2,
+        Some(41),
+        "server echoes the patch client_seq"
+    );
 
     // Phone then browses to `/discuss?channel=tv`, advancing global `last_path` / `last_activity_summary`
     // while TV stays actively watching `/watch/demo-movie-1`.
@@ -724,9 +760,59 @@ async fn websocket_workspace_sync_propagates_clamped_player_prefs_and_rich_watch
     assert_eq!(phone_prefs_sync.last_path, "/discuss?channel=tv");
     assert_eq!(phone_prefs_sync.last_activity_summary, "Chat · TV");
 
-    // Verify `DevicesUpdated` broadcast immediately after prefs-only WS sync preserves TV's `/watch` activity.
-    let updated_devices = wait_for_ws_event(&mut ws_phone, |ev| match ev {
-        WsServerEvent::DevicesUpdated { devices } => Some(devices),
+    // A prefs-only sync changes nothing other devices show, so it must not fan out a
+    // `DevicesUpdated`. A second prefs-only patch from the TV acts as a fence: the TV's
+    // socket task would have queued any `DevicesUpdated` for the first patch before it.
+    send_ws(
+        &mut ws_tv,
+        &WsClientEvent::SyncWorkspace {
+            patch: UpdateWorkspaceStateRequest {
+                device_id: "dev-tv".to_string(),
+                device_label: "Living Room TV".to_string(),
+                form_factor: DeviceFormFactor::Tv,
+                theme: Some("dark".to_string()),
+                client_seq: Some(43),
+                ..Default::default()
+            },
+        },
+    )
+    .await;
+    wait_for_ws_event_without(
+        &mut ws_phone,
+        |ev| match ev {
+            WsServerEvent::WorkspaceStateSynced {
+                origin_client_seq: Some(43),
+                ..
+            } => Some(()),
+            _ => None,
+        },
+        |ev| matches!(ev, WsServerEvent::DevicesUpdated { .. }),
+        "DevicesUpdated after a prefs-only sync",
+    )
+    .await;
+
+    // A visible change (the phone's label) still fans out, and the list keeps TV's
+    // `/watch` activity intact after the prefs-only sync.
+    send_ws(
+        &mut ws_phone,
+        &WsClientEvent::SyncWorkspace {
+            patch: UpdateWorkspaceStateRequest {
+                device_id: "dev-phone".to_string(),
+                device_label: "Pixel".to_string(),
+                form_factor: DeviceFormFactor::Phone,
+                ..Default::default()
+            },
+        },
+    )
+    .await;
+    let updated_devices = wait_for_ws_event(&mut ws_tv, |ev| match ev {
+        WsServerEvent::DevicesUpdated { devices }
+            if devices
+                .iter()
+                .any(|d| d.device_id == "dev-phone" && d.device_label == "Pixel") =>
+        {
+            Some(devices)
+        }
         _ => None,
     })
     .await;
@@ -789,4 +875,170 @@ async fn websocket_workspace_sync_propagates_clamped_player_prefs_and_rich_watch
         .expect("dev-tv in tablet snapshot");
     assert_eq!(tv_snap.active_path, "/watch/demo-movie-1");
     assert_eq!(tv_snap.active_summary, "Watching · Dune: Part Two");
+}
+
+#[tokio::test]
+async fn workspace_sync_echoes_client_seq_and_only_fans_out_visible_device_changes() {
+    let srv = spawn_test_server().await;
+    let client = http_client();
+    let (cookie, _session) = login(&client, &srv, "alex", "demo").await;
+
+    let mut ws_desk = connect_ws(&srv, &cookie).await;
+    let mut ws_phone = connect_ws(&srv, &cookie).await;
+    for (ws, id, label, form_factor) in [
+        (&mut ws_desk, "dev-desk", "Desk", DeviceFormFactor::Desktop),
+        (&mut ws_phone, "dev-phone", "Phone", DeviceFormFactor::Phone),
+    ] {
+        send_ws(
+            ws,
+            &WsClientEvent::DeviceHello {
+                device_id: id.to_string(),
+                device_label: label.to_string(),
+                form_factor,
+                active_path: "/".to_string(),
+                active_summary: "Home".to_string(),
+            },
+        )
+        .await;
+        let _ = wait_for_ws_event(ws, |ev| match ev {
+            WsServerEvent::SyncSnapshot { snapshot } => Some(snapshot),
+            _ => None,
+        })
+        .await;
+    }
+    // Drain the phone's own hello fan-out so later waits only see new events.
+    let _ = wait_for_ws_event(&mut ws_phone, |ev| match ev {
+        WsServerEvent::DevicesUpdated { devices }
+            if devices
+                .iter()
+                .any(|d| d.device_id == "dev-phone" && d.online) =>
+        {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+
+    let desk_patch = |path: Option<&str>, seq: u64| UpdateWorkspaceStateRequest {
+        device_id: "dev-desk".to_string(),
+        device_label: "Desk".to_string(),
+        form_factor: DeviceFormFactor::Desktop,
+        last_path: path.map(str::to_string),
+        last_activity_summary: path.map(|_| "Library".to_string()),
+        client_seq: Some(seq),
+        ..Default::default()
+    };
+
+    // 1. A path change is echoed to the sender with its seq and fans out a device list.
+    send_ws(
+        &mut ws_desk,
+        &WsClientEvent::SyncWorkspace {
+            patch: desk_patch(Some("/library/movies"), 1),
+        },
+    )
+    .await;
+    let echoed = wait_for_ws_event(&mut ws_desk, |ev| match ev {
+        WsServerEvent::WorkspaceStateSynced {
+            origin_device_id,
+            origin_client_seq,
+            state,
+            ..
+        } if origin_device_id == "dev-desk" => Some((origin_client_seq, state)),
+        _ => None,
+    })
+    .await;
+    assert_eq!(echoed.0, Some(1));
+    assert_eq!(echoed.1.last_path, "/library/movies");
+    let _ = wait_for_ws_event(&mut ws_phone, |ev| match ev {
+        WsServerEvent::DevicesUpdated { devices }
+            if devices
+                .iter()
+                .any(|d| d.device_id == "dev-desk" && d.active_path == "/library/movies") =>
+        {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+
+    // 2. Re-sending the same path and a prefs-only patch change nothing other devices see:
+    //    no `DevicesUpdated` reaches the phone before the fence (seq 3) arrives.
+    send_ws(
+        &mut ws_desk,
+        &WsClientEvent::SyncWorkspace {
+            patch: desk_patch(Some("/library/movies"), 2),
+        },
+    )
+    .await;
+    send_ws(
+        &mut ws_desk,
+        &WsClientEvent::SyncWorkspace {
+            patch: UpdateWorkspaceStateRequest {
+                home_search_query: Some("dune".to_string()),
+                ..desk_patch(None, 3)
+            },
+        },
+    )
+    .await;
+    let seen = wait_for_ws_event_without(
+        &mut ws_phone,
+        |ev| match ev {
+            WsServerEvent::WorkspaceStateSynced {
+                origin_client_seq: Some(3),
+                state,
+                ..
+            } => Some(state.home_search_query.clone()),
+            _ => None,
+        },
+        |ev| matches!(ev, WsServerEvent::DevicesUpdated { .. }),
+        "DevicesUpdated for an unchanged device",
+    )
+    .await;
+    assert_eq!(seen, "dune");
+
+    // 3. HTTP PUT echoes `client_seq` too; a legacy patch without one echoes `None`.
+    let resp = client
+        .put(srv.url("/api/hub/sync/state"))
+        .header(header::COOKIE, &cookie)
+        .header(header::ORIGIN, &srv.origin)
+        .json(&UpdateWorkspaceStateRequest {
+            theme: Some("light".to_string()),
+            ..desk_patch(None, 9)
+        })
+        .send()
+        .await
+        .expect("PUT /api/hub/sync/state");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let http_seq = wait_for_ws_event(&mut ws_phone, |ev| match ev {
+        WsServerEvent::WorkspaceStateSynced {
+            origin_client_seq,
+            state,
+            ..
+        } if state.theme == "light" => Some(origin_client_seq),
+        _ => None,
+    })
+    .await;
+    assert_eq!(http_seq, Some(9));
+
+    send_ws(
+        &mut ws_desk,
+        &WsClientEvent::SyncWorkspace {
+            patch: UpdateWorkspaceStateRequest {
+                theme: Some("dark".to_string()),
+                client_seq: None,
+                ..desk_patch(None, 0)
+            },
+        },
+    )
+    .await;
+    let legacy_seq = wait_for_ws_event(&mut ws_phone, |ev| match ev {
+        WsServerEvent::WorkspaceStateSynced {
+            origin_client_seq,
+            state,
+            ..
+        } if state.theme == "dark" => Some(origin_client_seq),
+        _ => None,
+    })
+    .await;
+    assert_eq!(legacy_seq, None);
 }

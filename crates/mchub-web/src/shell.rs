@@ -26,12 +26,28 @@ use crate::{modals, pages, read_storage, save_storage, AppContext, Route};
 
 const RECONNECT_BACKOFF_MS: [u32; 5] = [1_000, 2_000, 4_000, 8_000, 15_000];
 const WS_PING_INTERVAL_MS: u32 = 25_000;
-const WS_PONG_TIMEOUT_MS: f64 = (WS_PING_INTERVAL_MS as f64) * 2.0;
+/// How long after a ping the socket gets to show it is alive (any inbound frame counts).
+const WS_PONG_TIMEOUT_MS: u32 = 10_000;
+/// Shorter check used when the tab comes back to the foreground or the network returns.
+const WS_WAKE_PROBE_TIMEOUT_MS: u32 = 5_000;
+// Each ping's answer check finishes before the next ping is due.
+const _: () = assert!(WS_PONG_TIMEOUT_MS < WS_PING_INTERVAL_MS);
 const WS_CLOSE_RESYNC_CODE: u16 = 4000;
 const PRUNED_DEVICES_STORAGE_KEY: &str = "mchub_pruned_devices";
 
-fn pong_deadline_exceeded(last_pong_ms: f64, now_ms: f64) -> bool {
-    now_ms - last_pong_ms >= WS_PONG_TIMEOUT_MS
+/// Whether the socket answered a ping sent at `ping_sent_ms`: anything received since then
+/// counts. The check runs on its own timer after each ping, never against the previous
+/// ping's reply, so a background tab whose timers fire once a minute is not mistaken for a
+/// dead socket.
+fn ping_answered(last_inbound_ms: f64, ping_sent_ms: f64) -> bool {
+    last_inbound_ms >= ping_sent_ms
+}
+
+/// Monotonic milliseconds for keepalive bookkeeping (immune to wall-clock adjustments).
+fn monotonic_ms() -> f64 {
+    web_sys::window()
+        .and_then(|w| w.performance())
+        .map_or_else(js_sys::Date::now, |p| p.now())
 }
 
 fn load_pruned_devices() -> HashMap<String, String> {
@@ -369,7 +385,8 @@ struct WsManagerState {
     reconnect_attempt: usize,
     in_seq: u64,
     has_connected_once: bool,
-    last_pong_ms: f64,
+    /// When the active socket last delivered any frame ([`monotonic_ms`]).
+    last_inbound_ms: f64,
     session_probe_in_flight: bool,
     socket: Option<WebSocket>,
     closures: Option<WsClosures>,
@@ -383,7 +400,7 @@ impl WsManagerState {
             reconnect_attempt: 0,
             in_seq: 0,
             has_connected_once: false,
-            last_pong_ms: 0.0,
+            last_inbound_ms: 0.0,
             session_probe_in_flight: false,
             socket: None,
             closures: None,
@@ -497,9 +514,10 @@ fn schedule_reconnect(
     let delay = RECONNECT_BACKOFF_MS[attempt.min(RECONNECT_BACKOFF_MS.len() - 1)];
     spawn_local(async move {
         TimeoutFuture::new(delay).await;
+        // A wake-up (tab shown, network back) may already have reconnected.
         let still_active = {
             let guard = state.borrow();
-            guard.generation == gen
+            guard.generation == gen && guard.socket.is_none()
         };
         if still_active && ctx.session.try_get_untracked().flatten().is_some() {
             connect_ws(state, ctx, gen, attempt.saturating_add(1));
@@ -539,35 +557,88 @@ fn force_dead_socket_reconnect(
     }
 }
 
+/// The socket this loop belongs to, if it is still the active, open one.
+fn active_open_socket(
+    state: &Rc<RefCell<WsManagerState>>,
+    gen: u64,
+    socket_id: u64,
+) -> Option<WebSocket> {
+    let guard = state.borrow();
+    if guard.generation != gen || guard.socket_id != socket_id {
+        return None;
+    }
+    guard
+        .socket
+        .clone()
+        .filter(|ws| ws.ready_state() == WebSocket::OPEN)
+}
+
+/// Send a ping and give the socket `timeout_ms` to show it is alive; reconnect if it stays
+/// silent. Returns `false` when the socket is gone or was declared dead.
+async fn ping_and_check(
+    state: &Rc<RefCell<WsManagerState>>,
+    ctx: AppContext,
+    gen: u64,
+    socket_id: u64,
+    timeout_ms: u32,
+) -> bool {
+    let Some(ws) = active_open_socket(state, gen, socket_id) else {
+        return false;
+    };
+    let sent_at = monotonic_ms();
+    let sent = serde_json::to_string(&WsClientEvent::Ping)
+        .is_ok_and(|payload| ws.send_with_str(&payload).is_ok());
+    if !sent {
+        force_dead_socket_reconnect(Rc::clone(state), ctx, gen, socket_id);
+        return false;
+    }
+    TimeoutFuture::new(timeout_ms).await;
+    let answered = {
+        let guard = state.borrow();
+        if guard.generation != gen || guard.socket_id != socket_id {
+            return false;
+        }
+        ping_answered(guard.last_inbound_ms, sent_at)
+    };
+    if !answered {
+        force_dead_socket_reconnect(Rc::clone(state), ctx, gen, socket_id);
+    }
+    answered
+}
+
 fn start_ping_loop(state: Rc<RefCell<WsManagerState>>, ctx: AppContext, gen: u64, socket_id: u64) {
     spawn_local(async move {
         loop {
             TimeoutFuture::new(WS_PING_INTERVAL_MS).await;
-            let (ws_opt, last_pong_ms) = {
-                let guard = state.borrow();
-                if guard.generation != gen || guard.socket_id != socket_id {
-                    return;
-                }
-                (guard.socket.clone(), guard.last_pong_ms)
-            };
-            let Some(ws) = ws_opt else {
+            if !ping_and_check(&state, ctx, gen, socket_id, WS_PONG_TIMEOUT_MS).await {
                 return;
-            };
-            if ws.ready_state() != WebSocket::OPEN {
-                return;
-            }
-            if pong_deadline_exceeded(last_pong_ms, js_sys::Date::now()) {
-                force_dead_socket_reconnect(state, ctx, gen, socket_id);
-                return;
-            }
-            if let Ok(payload) = serde_json::to_string(&WsClientEvent::Ping) {
-                if ws.send_with_str(&payload).is_err() {
-                    force_dead_socket_reconnect(state, ctx, gen, socket_id);
-                    return;
-                }
             }
         }
     });
+}
+
+/// The tab came back to the foreground, was restored from the back/forward cache, or the
+/// network returned: reconnect at once if the socket is gone (instead of waiting out a
+/// backoff timer the browser may have throttled), or check quickly that an open one still
+/// answers.
+fn wake_ws(state: &Rc<RefCell<WsManagerState>>, ctx: AppContext) {
+    if ctx.session.try_get_untracked().flatten().is_none() {
+        return;
+    }
+    let (gen, socket_id, socket) = {
+        let guard = state.borrow();
+        (guard.generation, guard.socket_id, guard.socket.clone())
+    };
+    match socket.map(|ws| ws.ready_state()) {
+        Some(WebSocket::OPEN) => {
+            let state = Rc::clone(state);
+            spawn_local(async move {
+                ping_and_check(&state, ctx, gen, socket_id, WS_WAKE_PROBE_TIMEOUT_MS).await;
+            });
+        }
+        Some(WebSocket::CONNECTING) => {}
+        _ => connect_ws(Rc::clone(state), ctx, gen, 0),
+    }
 }
 
 fn connect_ws(state: Rc<RefCell<WsManagerState>>, ctx: AppContext, gen: u64, attempt: usize) {
@@ -613,7 +684,7 @@ fn connect_ws(state: Rc<RefCell<WsManagerState>>, ctx: AppContext, gen: u64, att
                 let reconnect = guard.has_connected_once || attempt > 0;
                 guard.has_connected_once = true;
                 guard.reconnect_attempt = 0;
-                guard.last_pong_ms = js_sys::Date::now();
+                guard.last_inbound_ms = monotonic_ms();
                 (guard.socket.clone(), reconnect)
             } else {
                 (None, false)
@@ -668,6 +739,7 @@ fn connect_ws(state: Rc<RefCell<WsManagerState>>, ctx: AppContext, gen: u64, att
             if guard.generation != gen || guard.socket_id != socket_id {
                 return;
             }
+            guard.last_inbound_ms = monotonic_ms();
             guard.in_seq = guard.in_seq.wrapping_add(1);
             guard.in_seq
         };
@@ -680,12 +752,8 @@ fn connect_ws(state: Rc<RefCell<WsManagerState>>, ctx: AppContext, gen: u64, att
         };
 
         match &parsed {
-            WsServerEvent::Pong => {
-                let mut guard = state_msg.borrow_mut();
-                if guard.generation == gen && guard.socket_id == socket_id {
-                    guard.last_pong_ms = js_sys::Date::now();
-                }
-            }
+            // Keepalive only (`last_inbound_ms` is already updated); pages never see it.
+            WsServerEvent::Pong => return,
             WsServerEvent::Ready { online, .. } | WsServerEvent::Presence { online } => {
                 ctx.online_users.set(online.clone());
             }
@@ -693,17 +761,21 @@ fn connect_ws(state: Rc<RefCell<WsManagerState>>, ctx: AppContext, gen: u64, att
                 ctx.apply_sync_snapshot(snapshot.clone());
             }
             WsServerEvent::DevicesUpdated { devices } => {
-                ctx.connected_devices.set(devices.clone());
+                if ctx.connected_devices.with_untracked(|cur| cur != devices) {
+                    ctx.connected_devices.set(devices.clone());
+                }
             }
             WsServerEvent::WorkspaceStateSynced {
                 state,
                 origin_device_id,
                 origin_device_label,
+                origin_client_seq,
             } => {
                 let prev_state = ctx.workspace_state.get_untracked();
-                ctx.ack_workspace_synced(state, origin_device_id);
+                ctx.ack_workspace_synced(state, origin_device_id, *origin_client_seq);
                 ctx.workspace_state.set(state.clone());
-                ctx.follow_live_devices.set(state.follow_live_devices);
+                // `follow_live_devices` in the shared state is ignored: the mirror switch is
+                // per device (see `AppContext::set_follow_live_devices`).
 
                 if origin_device_id != &ctx.local_device_id() {
                     if !origin_device_label.trim().is_empty() {
@@ -723,18 +795,23 @@ fn connect_ws(state: Rc<RefCell<WsManagerState>>, ctx: AppContext, gen: u64, att
                         || prev_state.last_path != state.last_path
                         || prev_state.last_activity_summary != state.last_activity_summary;
                     let current_path = ctx.path.get_untracked();
+                    let follow = ctx.follow_live_devices.get_untracked();
+                    // The DOM probe only matters when this device would follow.
+                    let editing = follow && route_activity_changed && is_editing_form_or_modal(ctx);
                     match decide_remote_navigation(
                         &current_path,
                         state.last_path.as_str(),
                         state.last_activity_summary.as_str(),
                         origin_device_label.as_str(),
-                        ctx.follow_live_devices.get_untracked(),
-                        is_editing_form_or_modal(ctx),
+                        follow,
+                        editing,
                         route_activity_changed,
                     ) {
                         RemoteNavDecision::Ignore => {}
                         RemoteNavDecision::AutoNavigate(target) => {
-                            ctx.continuity_resume.set(None);
+                            if ctx.continuity_resume.with_untracked(Option::is_some) {
+                                ctx.continuity_resume.set(None);
+                            }
                             ctx.navigate_without_sync(&target);
                         }
                         RemoteNavDecision::OfferContinuity {
@@ -742,8 +819,7 @@ fn connect_ws(state: Rc<RefCell<WsManagerState>>, ctx: AppContext, gen: u64, att
                             summary,
                             device_label,
                         } => {
-                            ctx.continuity_resume
-                                .set(Some((path, summary, device_label)));
+                            ctx.offer_continuity(path, summary, device_label);
                         }
                     }
                 }
@@ -924,9 +1000,9 @@ fn connect_ws(state: Rc<RefCell<WsManagerState>>, ctx: AppContext, gen: u64, att
         if let Some(backoff_attempt) = next_attempt {
             let _ = ctx.ws_connected.try_set(false);
             if ctx.session.try_get_untracked().flatten().is_some() {
-                if is_resync_close {
-                    ctx.bump_resync_epoch();
-                } else {
+                // A resync close (4000) needs no session probe, and the reconnect's `onopen`
+                // bumps the resync epoch, so pages refetch once rather than twice.
+                if !is_resync_close {
                     probe_session_on_ws_close(Rc::clone(&state_close), ctx, gen);
                 }
                 schedule_reconnect(Rc::clone(&state_close), ctx, gen, backoff_attempt);
@@ -1273,11 +1349,38 @@ fn AuthenticatedShell() -> impl IntoView {
         }
     });
 
+    // Reconnect (or re-check the socket) as soon as the tab is shown again, restored from the
+    // back/forward cache, or back online, instead of waiting out a timer the browser throttled.
+    let wake_listeners = StoredValue::new_local(Vec::<gloo_events::EventListener>::new());
+    if let Some(window) = web_sys::window() {
+        let mut listeners = Vec::with_capacity(3);
+        if let Some(document) = window.document() {
+            let doc = document.clone();
+            listeners.push(gloo_events::EventListener::new(
+                &document,
+                "visibilitychange",
+                move |_| {
+                    if doc.visibility_state() == web_sys::VisibilityState::Visible {
+                        ws_state.with_value(|st| wake_ws(st, ctx));
+                    }
+                },
+            ));
+        }
+        for event in ["online", "pageshow"] {
+            listeners.push(gloo_events::EventListener::new(&window, event, move |_| {
+                ws_state.with_value(|st| wake_ws(st, ctx));
+            }));
+        }
+        wake_listeners.set_value(listeners);
+    }
+    on_cleanup(move || wake_listeners.set_value(Vec::new()));
+
     // Keep localStorage player-prefs cache hydrated from server snapshots/updates without
-    // overriding pending local edits or device-local hardware settings.
+    // overriding pending local edits or device-local hardware settings. The memo keeps
+    // unrelated workspace changes (route, search, filters) from rewriting storage.
+    let synced_player_prefs = Memo::new(move |_| ctx.workspace_state.with(|ws| ws.player_prefs));
     Effect::new(move |_| {
-        let synced = ctx.workspace_state.with(|ws| ws.player_prefs);
-        if let Some(prefs) = synced {
+        if let Some(prefs) = synced_player_prefs.get() {
             if !ctx.has_pending_player_prefs() && !crate::player::has_pending_player_prefs_sync() {
                 crate::player::apply_synced_player_prefs_to_local_storage(&prefs);
             }
@@ -1980,7 +2083,7 @@ fn AuthenticatedShell() -> impl IntoView {
                                         <span class="mh-device-toggle-copy">
                                             <span class="mh-device-toggle-title">"Live device mirror"</span>
                                             <span class="mh-device-toggle-hint">
-                                                "Follow pages as you switch on your other devices"
+                                                "This device follows the pages you open on your other devices"
                                             </span>
                                         </span>
                                         {move || {
@@ -2787,25 +2890,32 @@ pub fn AppShell() -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::{
-        current_device_activity_summary, decide_remote_navigation, is_watch_path,
-        pong_deadline_exceeded, RemoteNavDecision, WS_PING_INTERVAL_MS, WS_PONG_TIMEOUT_MS,
+        current_device_activity_summary, decide_remote_navigation, is_watch_path, ping_answered,
+        RemoteNavDecision,
     };
     use crate::Route;
     use mchub_models::UserWorkspaceState;
 
     #[test]
-    fn pong_deadline_triggers_at_two_ping_intervals() {
-        let t0 = 1_000_000.0;
-        assert!(!pong_deadline_exceeded(
-            t0,
-            t0 + f64::from(WS_PING_INTERVAL_MS)
-        ));
-        assert!(!pong_deadline_exceeded(t0, t0 + WS_PONG_TIMEOUT_MS - 1.0));
-        assert!(pong_deadline_exceeded(t0, t0 + WS_PONG_TIMEOUT_MS));
-        assert!(pong_deadline_exceeded(
-            t0,
-            t0 + WS_PONG_TIMEOUT_MS + 5_000.0
-        ));
+    fn ping_is_answered_by_any_frame_received_after_it() {
+        let sent = 1_000_000.0;
+        assert!(ping_answered(sent, sent));
+        assert!(ping_answered(sent + 30.0, sent));
+        // A frame from before this ping says nothing about the socket now.
+        assert!(!ping_answered(sent - 1.0, sent));
+    }
+
+    #[test]
+    fn throttled_background_tab_is_not_declared_dead() {
+        // Hidden tabs may run timers about once a minute. The old check compared the time
+        // since the previous pong with a 50 s deadline before sending the next ping, so a
+        // minute-long timer gap looked like a dead socket and forced a reconnect every minute.
+        // Now only this ping's reply matters, however late the check itself runs.
+        let previous_reply = 1_000_000.0;
+        let ping_sent = previous_reply + 60_000.0;
+        let reply = ping_sent + 40.0;
+        assert!(ping_answered(reply, ping_sent));
+        assert!(!ping_answered(previous_reply, ping_sent));
     }
 
     #[test]

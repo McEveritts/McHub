@@ -3692,3 +3692,68 @@ async fn perf_caches_conditional_304_series_reuse_and_auth_invalidation() {
         after_ban.status()
     );
 }
+
+#[tokio::test]
+async fn playback_stop_drops_cached_home_so_up_next_refreshes() {
+    let (jf_url, rec) = spawn_mock_jellyfin().await;
+    let hub = spawn_hub(false, Some(jf_url)).await;
+    let client = reqwest::Client::new();
+    let cookie = login_cookie(&hub, &client, "alice", "pw").await;
+    let me: mchub_models::SessionResponse = client
+        .get(hub.url("/api/hub/auth/me"))
+        .header(header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let user_id = me.user.id;
+    let cached_home = || mchub_models::MediaHomeResponse {
+        jellyfin_online: true,
+        jellyfin_server_name: Some("Mock".to_string()),
+        jellyfin_version: Some("12.4.0".to_string()),
+        jellyfin_error: None,
+        counts: mchub_models::HubCounts::default(),
+        library: mchub_models::LibrarySummary::default(),
+        continue_watching: Vec::new(),
+        up_next: Vec::new(),
+        recent_movies: Vec::new(),
+        recent_shows: Vec::new(),
+        live_channels: Vec::new(),
+        upcoming_drops: Vec::new(),
+    };
+
+    let sess: PlaybackSession = client
+        .post(hub.url(&player_paths::playback_start(ID_DIRECT)))
+        .header(header::ORIGIN, &hub.origin)
+        .header(header::COOKIE, &cookie)
+        .json(&chrome_start_req())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let stop = || {
+        client
+            .post(hub.url(&player_paths::playback_events(ID_DIRECT, &sess.handle)))
+            .header(header::ORIGIN, &hub.origin)
+            .header(header::COOKIE, &cookie)
+            .json(&serde_json::json!({ "kind": "stop", "position_ticks": 50_000_000 }))
+            .send()
+    };
+
+    // Home cached while the episode played must not outlive the Stopped report: Jellyfin
+    // has just moved it to Continue watching or advanced the show's Up next.
+    hub.state.media_home_cache.set(&user_id, cached_home());
+    assert_eq!(stop().await.unwrap().status(), StatusCode::OK);
+    assert_eq!(rec.lock().unwrap().stopped_bodies.len(), 1);
+    assert!(hub.state.media_home_cache.get_fresh(&user_id).is_none());
+
+    // Repeating the stop reports nothing upstream and leaves a fresh cache alone.
+    hub.state.media_home_cache.set(&user_id, cached_home());
+    assert_eq!(stop().await.unwrap().status(), StatusCode::OK);
+    assert_eq!(rec.lock().unwrap().stopped_bodies.len(), 1);
+    assert!(hub.state.media_home_cache.get_fresh(&user_id).is_some());
+}

@@ -1049,7 +1049,8 @@ enum StreamState {
 pub fn DiscussPage() -> impl IntoView {
     let ctx = crate::app();
 
-    let initial_ws = ctx.workspace_state.get_untracked();
+    // Shared channel/thread while this device mirrors the others; its own otherwise.
+    let initial_ws = ctx.hydration_workspace_state();
     let url_channel = query_param("channel").filter(|s| is_valid_channel_slug(s));
     let url_thread = query_param("thread").filter(|s| !s.trim().is_empty());
 
@@ -5682,7 +5683,7 @@ pub fn DiscussPage() -> impl IntoView {
                             role="region"
                             aria-label="Chat search"
                         >
-                            <div class="mh-search-bar">
+                            <div class="mh-search-panel-bar">
                                 <div
                                     class="af-v2-seg mh-search-scope"
                                     role="group"
@@ -5960,7 +5961,7 @@ pub fn DiscussPage() -> impl IntoView {
                                     view! {
                                         <ul
                                             id="discuss-search-results"
-                                            class="mh-search-results"
+                                            class="mh-search-hit-list"
                                             aria-label="Search results"
                                         >
                                             {results
