@@ -1,0 +1,605 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>McHub — Self-Hosted Jellyfin Community Hub</title>
+  <meta name="description" content="Self-hosted Jellyfin community hub in Rust &amp; WebAssembly: native player, Seerr v3+ requests, Watch Together, Live TV EPG Guide, chat, and playback help.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="McHub — Self-Hosted Jellyfin Community Hub">
+  <meta property="og:description" content="Watch in-app, browse your library, request 4K titles with Seerr v3+, host Watch Together rooms, check the Live TV guide, chat in real time, and troubleshoot playback behind one Jellyfin sign-in.">
+  <meta property="og:url" content="https://mceveritts.github.io/McHub/">
+  <meta property="og:image" content="https://mceveritts.github.io/McHub/assets/social-preview.png">
+  <meta property="og:image:width" content="1280">
+  <meta property="og:image:height" content="640">
+  <meta property="og:image:alt" content="McHub — Self-hosted Jellyfin community hub in Rust and WebAssembly">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:image" content="https://mceveritts.github.io/McHub/assets/social-preview.png">
+  <link rel="icon" type="image/svg+xml" href="./assets/icon.svg">
+  <link rel="apple-touch-icon" href="./assets/apple-touch-icon.png">
+  <link rel="stylesheet" href="./site.css">
+  <script src="./site.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+  <div id="copy-live-status" class="sr-only" aria-live="polite"></div>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="#top" aria-label="McHub home">
+        <img class="brand-mark" src="./assets/icon.svg" width="32" height="32" alt="">
+        <span class="brand-name">McHub</span>
+        <span class="version-pill">v0.2.0</span>
+      </a>
+
+      <nav class="site-nav" aria-label="Primary">
+        <a href="#features">Features</a>
+        <a href="#screenshots">Screenshots</a>
+        <a href="#quickstart">Quick Start</a>
+        <a href="#security">Security</a>
+        <a href="#docs">Docs</a>
+      </nav>
+
+      <div class="header-actions">
+        <button id="text-size-toggle" class="icon-btn" type="button" aria-pressed="false" title="Toggle comfort larger text">Aa</button>
+        <button id="theme-toggle" class="icon-btn" type="button" aria-pressed="false" title="Toggle dark and light theme">
+          <svg class="lucide" viewBox="0 0 24 24" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"></circle>
+            <path d="M12 2v2"></path>
+            <path d="M12 20v2"></path>
+            <path d="m4.93 4.93 1.41 1.41"></path>
+            <path d="m17.66 17.66 1.41 1.41"></path>
+            <path d="M2 12h2"></path>
+            <path d="M20 12h2"></path>
+            <path d="m6.34 17.66-1.41 1.41"></path>
+            <path d="m19.07 4.93-1.41 1.41"></path>
+          </svg>
+          <span data-theme-label>Dark</span>
+        </button>
+        <a class="btn btn-sm" href="https://github.com/McEveritts/McHub" rel="noopener">
+          <svg class="lucide" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M15 22v-4a4.8 4.8 0 0 0-1-3.5c3 0 6-2 6-5.5.08-1.25-.27-2.48-1-3.5.28-1.15.28-2.35 0-3.5 0 0-1 0-3 1.5-2.64-.5-5.36-.5-8 0C6 2 5 2 5 2c-.3 1.15-.3 2.35 0 3.5A5.403 5.403 0 0 0 4 9c0 3.5 3 5.5 6 5.5-.39.49-.68 1.05-.85 1.65-.17.6-.22 1.23-.15 1.85v4"></path>
+            <path d="M9 18c-4.51 2-5-2-7-2"></path>
+          </svg>
+          <span class="btn-github-label">GitHub</span>
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main id="main-content">
+    <section id="top" class="hero">
+      <div class="container">
+        <div class="hero-top">
+          <div class="eyebrow">
+            <span class="status-dot" aria-hidden="true"></span>
+            <span>v0.2.0 Stable · Multi-arch Docker &amp; Linux · MIT</span>
+          </div>
+          <h1>One self-hosted hub for your Jellyfin community.</h1>
+          <p class="hero-lead">
+            Sign in once with Jellyfin to watch in-app, browse your library, request 4K titles through Seerr v3+, host Watch Together rooms, check the Live TV guide, chat in real time, and troubleshoot playback — all from one self-hosted Rust binary with zero third-party iframes.
+          </p>
+          <div class="hero-actions">
+            <a class="btn btn-primary" href="#quickstart">Quick Start with Docker</a>
+            <a class="btn" href="https://github.com/McEveritts/McHub/releases/latest" rel="noopener">Download v0.2.0</a>
+            <a class="btn btn-ghost" href="https://github.com/McEveritts/McHub/blob/main/docs/OPERATIONS.md" rel="noopener">Operations Guide</a>
+          </div>
+        </div>
+
+        <dl class="spec-strip">
+          <div class="spec-item">
+            <dt>Server Stack</dt>
+            <dd>Rust · Axum 0.8 · SQLite WAL</dd>
+          </div>
+          <div class="spec-item">
+            <dt>Frontend</dt>
+            <dd>Leptos 0.8 WASM · AetherFlow UI v2</dd>
+          </div>
+          <div class="spec-item">
+            <dt>Security Posture</dt>
+            <dd>AES-256-GCM Vault · frame-src 'none'</dd>
+          </div>
+          <div class="spec-item">
+            <dt>Container Image</dt>
+            <dd>GHCR · amd64 &amp; arm64</dd>
+          </div>
+        </dl>
+
+        <div class="hero-showcase">
+          <div class="showcase-bar">
+            <span class="showcase-title">hub.example.com/ — AetherFlow UI v2</span>
+            <div class="showcase-controls">
+              <div class="seg-group" role="group" aria-label="Hero theme preview">
+                <button class="seg-btn" type="button" data-hero-mode="dark" aria-pressed="true">Dark</button>
+                <button class="seg-btn" type="button" data-hero-mode="light" aria-pressed="false">Light</button>
+              </div>
+            </div>
+          </div>
+          <button id="hero-preview-trigger" class="hero-frame-btn" type="button" data-shot-src="./screenshots/home-dark.png" data-shot-title="Home — Dark Theme" aria-label="Open full-size Home screenshot">
+            <img id="hero-preview-img" src="./screenshots/home-dark.png" width="1440" height="900" alt="McHub Home screen in AetherFlow UI v2 dark theme">
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <section id="features" class="section">
+      <div class="container">
+        <div class="section-header">
+          <p class="section-kicker">What's in v0.2.0</p>
+          <h2>Built for households and self-hosters</h2>
+          <p>Plain-English navigation for every age group on the front; strict CSP, per-user token isolation, and zero-dependency operations under the hood.</p>
+        </div>
+
+        <div class="feature-grid">
+          <article class="feature-card">
+            <div class="feature-head">
+              <span class="feature-icon tone-library" aria-hidden="true">
+                <svg class="lucide" viewBox="0 0 24 24"><polygon points="6 3 20 12 6 21 6 3"></polygon></svg>
+              </span>
+              <span class="route-chip">/watch/{id}</span>
+            </div>
+            <h3>Native Video Player</h3>
+            <p>Stream movies, episodes, and Live TV via token-free stream URLs with built-in HLS, ASS, and PGS/VobSub subtitles. Includes skip intro, sleep timer, "Ends at" clock, and subtitle search.</p>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-head">
+              <span class="feature-icon tone-home" aria-hidden="true">
+                <svg class="lucide" viewBox="0 0 24 24"><rect x="2" y="7" width="20" height="15" rx="2"></rect><polyline points="17 2 12 7 7 2"></polyline></svg>
+              </span>
+              <span class="route-chip">SyncPlay · Cast</span>
+            </div>
+            <h3>Watch Together &amp; Play on TV</h3>
+            <p>Host 6-character SyncPlay rooms with drift correction and docked chat (<code>[m:ss]</code> seek chips). Or cast directly to your Jellyfin TV sessions with a built-in mini remote.</p>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-head">
+              <span class="feature-icon tone-library" aria-hidden="true">
+                <svg class="lucide" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7"></rect><rect x="14" y="3" width="7" height="7"></rect><rect x="14" y="14" width="7" height="7"></rect><rect x="3" y="14" width="7" height="7"></rect></svg>
+              </span>
+              <span class="route-chip">/library/*</span>
+            </div>
+            <h3>Native Library &amp; Title Details</h3>
+            <p>Explore Movies, Shows, Collections, and Favorites with shareable genre, sort, and unplayed filters. Inspect cast, specs, trailers, and episodes with one-click Favorite/Watched sync.</p>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-head">
+              <span class="feature-icon tone-requests" aria-hidden="true">
+                <svg class="lucide" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"></circle><polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76"></polygon></svg>
+              </span>
+              <span class="route-chip">/requests</span>
+            </div>
+            <h3>Native Requests (Seerr v3+)</h3>
+            <p>Discover trending and upcoming releases with zero iframes. Request Standard or 4K movies and individual TV seasons, track My Requests, and triage the Admin Approval Queue.</p>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-head">
+              <span class="feature-icon tone-requests" aria-hidden="true">
+                <svg class="lucide" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="18" rx="2"></rect><line x1="16" y1="2" x2="16" y2="6"></line><line x1="8" y1="2" x2="8" y2="6"></line><line x1="3" y1="10" x2="21" y2="10"></line></svg>
+              </span>
+              <span class="route-chip">/epg</span>
+            </div>
+            <h3>Live TV EPG Guide</h3>
+            <p>Browse 6h, 12h, or 24h channel grids with a sticky time ruler, category filters, and Jump to Now. Switch cleanly to mobile agenda cards and launch channels in one click.</p>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-head">
+              <span class="feature-icon tone-chat" aria-hidden="true">
+                <svg class="lucide" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path></svg>
+              </span>
+              <span class="route-chip">/discuss</span>
+            </div>
+            <h3>Community Chat &amp; Instant Search</h3>
+            <p>Real-time channels tied to Jellyfin accounts with reply threads, clickable media tags, spoilers, and <code>@mentions</code>. Find past threads fast with global SQLite FTS5 search.</p>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-head">
+              <span class="feature-icon tone-home" aria-hidden="true">
+                <svg class="lucide" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"></circle><path d="m21 21-4.3-4.3"></path></svg>
+              </span>
+              <span class="route-chip">Ctrl/Cmd+K</span>
+            </div>
+            <h3>Unified Command Palette</h3>
+            <p>Jump anywhere without leaving your keyboard. Queries Movies &amp; Shows, Chat, Help &amp; Fixes reports, and Live TV channels in parallel with category filters and keyboard navigation.</p>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-head">
+              <span class="feature-icon tone-issues" aria-hidden="true">
+                <svg class="lucide" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="8" x2="12" y2="12"></line><line x1="12" y1="16" x2="12.01" y2="16"></line></svg>
+              </span>
+              <span class="route-chip">/issues</span>
+            </div>
+            <h3>Help &amp; Fixes + Admin Ops</h3>
+            <p>Guided playback reports with device picker, active-stream diagnostics, duplicate matching, and <em>Me too</em> voting. Routes alerts to Discord, ntfy, Pushover, Gotify, and Telegram alongside S3 backups and Live Pulse.</p>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-head">
+              <span class="feature-icon tone-guide" aria-hidden="true">
+                <svg class="lucide" viewBox="0 0 24 24"><rect x="5" y="2" width="14" height="20" rx="2"></rect><line x1="12" y1="18" x2="12.01" y2="18"></line></svg>
+              </span>
+              <span class="route-chip">PWA · Foldables</span>
+            </div>
+            <h3>Multi-Device Sync &amp; Foldables</h3>
+            <p>Sync active pages, drafts, theme, <strong>Aa</strong> comfort text, and player preferences across desktop, phones, and dual-screen foldables. Includes Quick Connect TV pairing and Web Push device controls.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="screenshots" class="section">
+      <div class="container">
+        <div class="section-header">
+          <p class="section-kicker">Interface</p>
+          <h2>Flat, calm, and consistent across screens</h2>
+          <p>Zero decorative gradients or glass blur. Every view supports full dark and light token parity, <strong>Aa</strong> comfort scaling, and click-to-inspect detail.</p>
+        </div>
+
+        <div class="gallery-grid">
+          <figure class="shot-card">
+            <button class="shot-trigger" type="button" data-gallery-item data-shot-src="./screenshots/home-dark.png" data-shot-title="Home — Dark Theme">
+              <img src="./screenshots/home-dark.png" width="1440" height="900" loading="lazy" alt="McHub Home screen in dark theme">
+            </button>
+            <figcaption class="shot-caption">
+              <div>
+                <strong>Home — Dark Theme</strong>
+                <span>Continue Watching, Recently Added shelves, Library quick chips, and Ctrl/Cmd+K search</span>
+              </div>
+              <span class="shot-zoom-label">Inspect</span>
+            </figcaption>
+          </figure>
+
+          <figure class="shot-card">
+            <button class="shot-trigger" type="button" data-gallery-item data-shot-src="./screenshots/home-light.png" data-shot-title="Home — Light Theme">
+              <img src="./screenshots/home-light.png" width="1440" height="900" loading="lazy" alt="McHub Home screen in light theme">
+            </button>
+            <figcaption class="shot-caption">
+              <div>
+                <strong>Home — Light Theme</strong>
+                <span>1:1 AetherFlow UI v2 light palette with high-contrast surfaces and borders</span>
+              </div>
+              <span class="shot-zoom-label">Inspect</span>
+            </figcaption>
+          </figure>
+
+          <figure class="shot-card">
+            <button class="shot-trigger" type="button" data-gallery-item data-shot-src="./screenshots/player-desktop.png" data-shot-title="Native Player &amp; Watch-Party Chat (/watch/{id})">
+              <img src="./screenshots/player-desktop.png" width="1440" height="900" loading="lazy" alt="McHub Native Player with subtitles, skip intro, and docked watch-party chat">
+            </button>
+            <figcaption class="shot-caption">
+              <div>
+                <strong>Native Player &amp; Watch-Party Chat</strong>
+                <span>Subtitles, Skip Intro, Play on TV, Watch Together, "Ends at" clock, and docked chat</span>
+              </div>
+              <span class="shot-zoom-label">Inspect</span>
+            </figcaption>
+          </figure>
+
+          <figure class="shot-card">
+            <button class="shot-trigger" type="button" data-gallery-item data-shot-src="./screenshots/requests-desktop.png" data-shot-title="Native Requests for Seerr v3+ (/requests)">
+              <img src="./screenshots/requests-desktop.png" width="1440" height="900" loading="lazy" alt="McHub Native Requests discovery grid with 4K and status badges">
+            </button>
+            <figcaption class="shot-caption">
+              <div>
+                <strong>Native Requests (Seerr v3+)</strong>
+                <span>Zero-iframe discovery, Standard &amp; 4K requests, My Requests, and Admin Approval Queue</span>
+              </div>
+              <span class="shot-zoom-label">Inspect</span>
+            </figcaption>
+          </figure>
+
+          <figure class="shot-card">
+            <button class="shot-trigger" type="button" data-gallery-item data-shot-src="./screenshots/library-desktop.png" data-shot-title="Native Library (/library/movies)">
+              <img src="./screenshots/library-desktop.png" width="1440" height="900" loading="lazy" alt="McHub Native Library browsing movies with filters and density toggle">
+            </button>
+            <figcaption class="shot-caption">
+              <div>
+                <strong>Native Library</strong>
+                <span>Browse Movies, Shows, Collections, and Favorites with genre, sort, and density filters</span>
+              </div>
+              <span class="shot-zoom-label">Inspect</span>
+            </figcaption>
+          </figure>
+
+          <figure class="shot-card">
+            <button class="shot-trigger" type="button" data-gallery-item data-shot-src="./screenshots/epg-desktop.png" data-shot-title="Live TV EPG Guide (/epg)">
+              <img src="./screenshots/epg-desktop.png" width="1440" height="900" loading="lazy" alt="McHub Live TV EPG Guide timetable grid with channel filters and live badges">
+            </button>
+            <figcaption class="shot-caption">
+              <div>
+                <strong>Live TV EPG Guide</strong>
+                <span>6h–24h guide grid with Now indicator, category filters, and one-click Watch channel</span>
+              </div>
+              <span class="shot-zoom-label">Inspect</span>
+            </figcaption>
+          </figure>
+
+          <figure class="shot-card">
+            <button class="shot-trigger" type="button" data-gallery-item data-shot-src="./screenshots/discuss-desktop.png" data-shot-title="Community Chat (/discuss)">
+              <img src="./screenshots/discuss-desktop.png" width="1440" height="900" loading="lazy" alt="McHub Community Chat with channels, media tags, and reply threads">
+            </button>
+            <figcaption class="shot-caption">
+              <div>
+                <strong>Community Chat</strong>
+                <span>Channels, spoiler blocks, clickable media tags, reactions, threads, and instant search</span>
+              </div>
+              <span class="shot-zoom-label">Inspect</span>
+            </figcaption>
+          </figure>
+
+          <figure class="shot-card">
+            <button class="shot-trigger" type="button" data-gallery-item data-shot-src="./screenshots/issues-desktop.png" data-shot-title="Guided Help &amp; Fixes (/issues)">
+              <img src="./screenshots/issues-desktop.png" width="1440" height="900" loading="lazy" alt="McHub Help and Fixes playback issue tracker">
+            </button>
+            <figcaption class="shot-caption">
+              <div>
+                <strong>Guided Help &amp; Fixes</strong>
+                <span>Device-aware playback reporting, duplicate matching, and Me too voting</span>
+              </div>
+              <span class="shot-zoom-label">Inspect</span>
+            </figcaption>
+          </figure>
+
+          <figure class="shot-card">
+            <button class="shot-trigger" type="button" data-gallery-item data-shot-src="./screenshots/command-palette.png" data-shot-title="Unified Command Palette (Ctrl/Cmd+K)">
+              <img src="./screenshots/command-palette.png" width="1440" height="900" loading="lazy" alt="McHub Command Palette searching across movies, chat, and issues">
+            </button>
+            <figcaption class="shot-caption">
+              <div>
+                <strong>Unified Command Palette</strong>
+                <span>Instant Ctrl/Cmd+K search across Movies &amp; Shows, Chat, Help &amp; Fixes, and Live TV</span>
+              </div>
+              <span class="shot-zoom-label">Inspect</span>
+            </figcaption>
+          </figure>
+
+          <figure class="shot-card">
+            <button class="shot-trigger shot-trigger-mobile" type="button" data-gallery-item data-shot-src="./screenshots/mobile-dock.png" data-shot-title="Mobile &amp; Foldable Bottom Dock">
+              <img src="./screenshots/mobile-dock.png" width="390" height="844" loading="lazy" alt="McHub mobile view with 5-tab bottom navigation dock">
+            </button>
+            <figcaption class="shot-caption">
+              <div>
+                <strong>Mobile &amp; Foldable Ergonomics</strong>
+                <span>5-tab bottom dock, Library quick chips, 48px touch targets, and bottom-sheet drawers</span>
+              </div>
+              <span class="shot-zoom-label">Inspect</span>
+            </figcaption>
+          </figure>
+        </div>
+      </div>
+    </section>
+
+    <section id="quickstart" class="section">
+      <div class="container">
+        <div class="section-header">
+          <p class="section-kicker">Deploy in minutes</p>
+          <h2>Quick Start</h2>
+          <p>Run the hardened multi-arch container image from GHCR, try McHub locally in Demo Mode, or deploy directly on Linux with <code>systemd</code>.</p>
+        </div>
+
+        <div class="quickstart-shell">
+          <div class="quickstart-tabs">
+            <div class="tab-list" role="tablist" aria-label="Deployment methods">
+              <button class="tab-btn" type="button" role="tab" id="tab-docker" data-qs-tab="docker" aria-selected="true" aria-controls="panel-docker">Docker Compose</button>
+              <button class="tab-btn" type="button" role="tab" id="tab-demo" data-qs-tab="demo" aria-selected="false" aria-controls="panel-demo" tabindex="-1">Local Demo Mode</button>
+              <button class="tab-btn" type="button" role="tab" id="tab-systemd" data-qs-tab="systemd" aria-selected="false" aria-controls="panel-systemd" tabindex="-1">Bare-Metal systemd</button>
+            </div>
+          </div>
+
+          <div id="panel-docker" class="quickstart-panel" role="tabpanel" aria-labelledby="tab-docker" data-qs-panel="docker">
+            <p class="quickstart-note">
+              Copy <a href="https://github.com/McEveritts/McHub/blob/main/.env.example" rel="noopener"><code>.env.example</code></a> to <code>.env</code>, set <code>MCHUB_PUBLIC_URL</code> and <code>JELLYFIN_URL</code> (plus <code>MCHUB_TRUST_PROXY=true</code> behind a reverse proxy), then run <code>docker compose up -d</code>.
+            </p>
+            <div class="code-block">
+              <div class="code-head">
+                <span class="code-label">compose.yaml · ghcr.io/mceveritts/mchub:latest</span>
+                <button class="copy-btn" type="button" data-copy-target="code-docker">
+                  <span data-copy-label>Copy</span>
+                </button>
+              </div>
+              <pre><code id="code-docker">services:
+  mchub:
+    image: ghcr.io/mceveritts/mchub:latest
+    container_name: mchub
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      MCHUB_BIND: "0.0.0.0:8080"
+      MCHUB_DATA_DIR: "/data"
+      MCHUB_DIST_DIR: "/app/dist"
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - mchub_data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  mchub_data:</code></pre>
+            </div>
+            <div class="quickstart-meta">
+              <span>Runs as non-root UID 10001</span>
+              <span>Built-in <code>/api/hub/ready</code> health check</span>
+              <a href="https://github.com/McEveritts/McHub/blob/main/deploy/Caddyfile.example" rel="noopener">Caddy example</a>
+              <a href="https://github.com/McEveritts/McHub/blob/main/deploy/nginx.conf.example" rel="noopener">Nginx example</a>
+            </div>
+          </div>
+
+          <div id="panel-demo" class="quickstart-panel" role="tabpanel" aria-labelledby="tab-demo" data-qs-panel="demo" hidden>
+            <p class="quickstart-note">
+              Explore every screen — including the native player, Native Requests, Live TV EPG Guide, chat, and Admin Operations — with zero external servers. Requires Rust stable (<code>wasm32-unknown-unknown</code>), <code>trunk</code>, and Python 3.
+            </p>
+            <div class="code-block">
+              <div class="code-head">
+                <span class="code-label">shell</span>
+                <button class="copy-btn" type="button" data-copy-target="code-demo">
+                  <span data-copy-label>Copy</span>
+                </button>
+              </div>
+              <pre><code id="code-demo">git clone https://github.com/McEveritts/McHub.git
+cd McHub
+./scripts/dev.sh --demo
+# Open http://127.0.0.1:8080
+# Members: alex / demo · sam / demo
+# Admin:   admin / admin</code></pre>
+            </div>
+            <div class="quickstart-meta">
+              <span>Refuses non-loopback binds unless <code>MCHUB_DEMO_ALLOW_PUBLIC=true</code></span>
+              <span>Never enable Demo Mode in production</span>
+            </div>
+          </div>
+
+          <div id="panel-systemd" class="quickstart-panel" role="tabpanel" aria-labelledby="tab-systemd" data-qs-panel="systemd" hidden>
+            <p class="quickstart-note">
+              Download a Minisign-verified release tarball (<code>linux/x86_64</code> or <code>linux/aarch64</code>) from GitHub Releases and run McHub under a hardened <code>systemd</code> unit with built-in in-app updates.
+            </p>
+            <div class="code-block">
+              <div class="code-head">
+                <span class="code-label">shell</span>
+                <button class="copy-btn" type="button" data-copy-target="code-systemd">
+                  <span data-copy-label>Copy</span>
+                </button>
+              </div>
+              <pre><code id="code-systemd">sudo useradd --system --home-dir /var/lib/mchub --shell /usr/sbin/nologin mchub
+sudo install -d -m 0755 /opt/mchub
+sudo install -m 0755 mchub-server /opt/mchub/mchub-server
+sudo cp -r dist /opt/mchub/dist
+sudo install -d -m 0750 -o root -g mchub /etc/mchub
+sudo install -m 0640 -o root -g mchub .env.example /etc/mchub/mchub.env
+# Edit /etc/mchub/mchub.env, then install deploy/mchub.service:
+sudo install -m 0644 deploy/mchub.service /etc/systemd/system/mchub.service
+sudo systemctl daemon-reload && sudo systemctl enable --now mchub</code></pre>
+            </div>
+            <div class="quickstart-meta">
+              <a href="https://github.com/McEveritts/McHub/blob/main/docs/OPERATIONS.md#bare-metal-linux-with-systemd" rel="noopener">Full systemd &amp; updater guide</a>
+              <a href="https://github.com/McEveritts/McHub/releases/latest" rel="noopener">Download Linux tarballs</a>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="security" class="section">
+      <div class="container">
+        <div class="section-header">
+          <p class="section-kicker">Security &amp; Operations</p>
+          <h2>Hardened by default</h2>
+          <p>Designed to sit safely on the public internet behind a reverse proxy while keeping media credentials and administration locked down.</p>
+        </div>
+
+        <div class="security-grid">
+          <article class="security-card">
+            <h3>
+              <svg class="lucide tone-home" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
+              AES-256-GCM Credential Vault
+            </h3>
+            <p>Passwords are never stored. Jellyfin tokens and per-user Seerr cookies are encrypted at rest with random nonces (64-hex key, Argon2id passphrase, or auto-generated <code>0600</code> master key). Active sessions revalidate against Jellyfin every 15 minutes.</p>
+          </article>
+
+          <article class="security-card">
+            <h3>
+              <svg class="lucide tone-requests" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path></svg>
+              Strict CSP &amp; Zero Iframes
+            </h3>
+            <p>Every route enforces <code>frame-src 'none'</code>, <code>X-Frame-Options: DENY</code>, <code>style-src 'self'</code>, and origin-scoped WebSocket <code>connect-src</code>. Upstream tokens and third-party scripts never enter the browser.</p>
+          </article>
+
+          <article class="security-card">
+            <h3>
+              <svg class="lucide tone-chat" viewBox="0 0 24 24" aria-hidden="true"><polyline points="20 6 9 17 4 12"></polyline></svg>
+              Minisign-Signed Releases &amp; Backups
+            </h3>
+            <p>Official releases sign <code>sha256sums.txt</code> with Minisign Ed25519. SQLite creates automatic pre-migration snapshots, scheduled online <code>VACUUM INTO</code> backups, and optional AWS SigV4 off-site S3 uploads with remote retention.</p>
+          </article>
+
+          <article class="security-card">
+            <h3>
+              <svg class="lucide tone-issues" viewBox="0 0 24 24" aria-hidden="true"><path d="M22 12h-4l-3 9L9 3l-3 9H2"></path></svg>
+              Observability &amp; Safe Upgrades
+            </h3>
+            <p>Ships built-in <code>/api/hub/health</code> and <code>/api/hub/ready</code> probes plus opt-in Prometheus <code>/metrics</code>. Additive SQLite migrations include automatic downgrade protection alongside structured JSON or compact logging.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="docs" class="section">
+      <div class="container">
+        <div class="section-header">
+          <p class="section-kicker">Resources</p>
+          <h2>Documentation &amp; Releases</h2>
+          <p>Everything needed to operate, audit, or contribute to McHub.</p>
+        </div>
+
+        <div class="docs-grid">
+          <a class="doc-link" href="https://github.com/McEveritts/McHub/releases" rel="noopener">
+            <span class="doc-link-title">Releases (Stable &amp; Nightly) <span aria-hidden="true">&rarr;</span></span>
+            <span class="doc-link-desc">Versioned tarballs, SHA-256 checksums, Minisign signatures, and changelogs.</span>
+          </a>
+          <a class="doc-link" href="https://github.com/McEveritts/McHub/pkgs/container/mchub" rel="noopener">
+            <span class="doc-link-title">GHCR Container Images <span aria-hidden="true">&rarr;</span></span>
+            <span class="doc-link-desc">Multi-arch <code>linux/amd64</code> and <code>linux/arm64</code> images published for every release.</span>
+          </a>
+          <a class="doc-link" href="https://github.com/McEveritts/McHub/blob/main/docs/OPERATIONS.md" rel="noopener">
+            <span class="doc-link-title">Operations &amp; Config Guide <span aria-hidden="true">&rarr;</span></span>
+            <span class="doc-link-desc">All env vars, webhooks, S3 backups, restore runbooks, and Minisign keys.</span>
+          </a>
+          <a class="doc-link" href="https://github.com/McEveritts/McHub/blob/main/docs/NATIVE_PLAYER.md" rel="noopener">
+            <span class="doc-link-title">Native Player Spec <span aria-hidden="true">&rarr;</span></span>
+            <span class="doc-link-desc">Opaque handle security model, Jellyfin 12.4 contract, and subtitle engines.</span>
+          </a>
+          <a class="doc-link" href="https://github.com/McEveritts/McHub/blob/main/docs/NATIVE_REQUESTS.md" rel="noopener">
+            <span class="doc-link-title">Native Requests Spec <span aria-hidden="true">&rarr;</span></span>
+            <span class="doc-link-desc">Seerr v3+ integration, encrypted cookie jars, and allowlisted TMDB proxy.</span>
+          </a>
+          <a class="doc-link" href="https://github.com/McEveritts/McHub/blob/main/ARCHITECTURE.md" rel="noopener">
+            <span class="doc-link-title">Architecture &amp; API Map <span aria-hidden="true">&rarr;</span></span>
+            <span class="doc-link-desc">Full HTTP/WebSocket contract, crate boundaries, and AetherFlow UI v2 tokens.</span>
+          </a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div>
+        <strong>McHub</strong> · Released under the <a href="https://github.com/McEveritts/McHub/blob/main/LICENSE" rel="noopener">MIT License</a>.
+        Self-hosted <a href="./fonts/LICENSE-Inter.txt">Inter</a> (SIL OFL 1.1) and <a href="./assets/LICENSE-Lucide.txt">Lucide</a> icons (ISC/MIT).
+      </div>
+      <div class="footer-links">
+        <a href="https://github.com/McEveritts/McHub" rel="noopener">Repository</a>
+        <a href="https://github.com/McEveritts/McHub/blob/main/CHANGELOG.md" rel="noopener">Changelog</a>
+        <a href="https://github.com/McEveritts/McHub/blob/main/SECURITY.md" rel="noopener">Security</a>
+        <a href="https://github.com/McEveritts/McHub/blob/main/CONTRIBUTING.md" rel="noopener">Contributing</a>
+      </div>
+    </div>
+  </footer>
+
+  <dialog id="lightbox" class="lightbox" aria-labelledby="lightbox-caption">
+    <div class="lightbox-bar">
+      <span id="lightbox-caption" class="lightbox-caption">Screenshot</span>
+      <div class="lightbox-controls">
+        <button id="lightbox-prev" class="icon-btn" type="button" aria-label="Previous screenshot">Prev</button>
+        <button id="lightbox-next" class="icon-btn" type="button" aria-label="Next screenshot">Next</button>
+        <button id="lightbox-close" class="icon-btn" type="button" aria-label="Close preview">Close</button>
+      </div>
+    </div>
+    <div class="lightbox-stage">
+      <img id="lightbox-img" src="./screenshots/home-dark.png" alt="">
+    </div>
+  </dialog>
+</body>
+</html>

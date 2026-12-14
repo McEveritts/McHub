@@ -4,8 +4,8 @@ services:
       context: .
       dockerfile: Dockerfile
     # To use a published GHCR image instead of building locally, comment out `build:`
-    # above and uncomment `image:` below with your repository owner/tag:
-    # image: ghcr.io/<owner>/mchub:latest
+    # above and uncomment `image:` below:
+    # image: ghcr.io/mceveritts/mchub:latest
     container_name: mchub
     restart: unless-stopped
     env_file:

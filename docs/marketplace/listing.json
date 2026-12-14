@@ -362,7 +362,7 @@
   "screenshots": [
     {
       "path": "docs/screenshots/home-dark.png",
-      "caption": "Home hub with Continue Watching, Recently Added shelves, and Live TV (dark theme)",
+      "caption": "Home hub with Continue Watching, Recently Added shelves, Library quick chips, and Ctrl+K search (dark theme)",
       "status": "ready"
     },
     {
@@ -371,13 +371,38 @@
       "status": "ready"
     },
     {
+      "path": "docs/screenshots/player-desktop.png",
+      "caption": "Native in-app video player with subtitles, Skip Intro, Play on TV, Watch Together, and docked watch-party chat",
+      "status": "ready"
+    },
+    {
+      "path": "docs/screenshots/requests-desktop.png",
+      "caption": "Native Seerr v3+ Requests discovery grid with Standard/4K badges and Admin Approval Queue",
+      "status": "ready"
+    },
+    {
+      "path": "docs/screenshots/library-desktop.png",
+      "caption": "Native Library browsing Movies, Shows, Collections, and Favorites with filters and poster density toggle",
+      "status": "ready"
+    },
+    {
+      "path": "docs/screenshots/epg-desktop.png",
+      "caption": "Live TV EPG timetable grid with Now indicator, category filters, and one-click Watch channel",
+      "status": "ready"
+    },
+    {
       "path": "docs/screenshots/discuss-desktop.png",
-      "caption": "Community Chat with channels, media tags, reactions, and reply threads",
+      "caption": "Community Chat with channels, media tags, reactions, reply threads, and FTS5 search",
       "status": "ready"
     },
     {
       "path": "docs/screenshots/issues-desktop.png",
-      "caption": "Guided Help & Fixes workflow with device picker and Admin Operations drawer",
+      "caption": "Guided Help & Fixes workflow with device picker, duplicate detection, and Me-too voting",
+      "status": "ready"
+    },
+    {
+      "path": "docs/screenshots/command-palette.png",
+      "caption": "Unified Ctrl/Cmd+K Command Palette searching across Movies & Shows, Chat, Help & Fixes, and Live TV",
       "status": "ready"
     },
     {
