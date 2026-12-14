@@ -4,8 +4,13 @@ All notable changes to **McHub** are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Home "Up next" shelf**: Home now shows the next unstarted episode of each series you are following, right after **Continue watching**, most recently watched series first (up to 12). It comes from Jellyfin's Next Up (`/Shows/NextUp` with `EnableResumable=false` and the Jellyfin web default 365-day cutoff), never repeats an episode already in Continue watching, follows the **TV Shows** filter, and opens straight into `/watch/{id}`. `MediaHomeResponse` gains a `#[serde(default)] up_next` list; a failed Next Up lookup leaves the shelf empty instead of failing Home. Demo Mode shows Slow Horses S04E02 and Fallout S01E02 (their previous episodes are now marked watched).
+
 ### Fixed
 - **Home library search layout**: Results show as a poster grid under the search field again. Since `0.2.0`, the Discuss chat-search panel had reused the Home classes `.mh-search-bar` and `.mh-search-results`, and its later flex-toolbar rules won the cascade on Home. Results collapsed into one narrow column at the right edge, with the search field centred against it. The panel's classes are now `.mh-search-panel-bar` and `.mh-search-hit-list`, which also removes a stray bottom border from the chat-search results list. A design-contract test now keeps the two search UIs' `mh-search-*` classes separate.
+- **Episode artwork on Home**: Continue watching and Up next episode cards without their own still now use the series art instead of the generic "Episode" placeholder, preferring wide art (thumb, then backdrop) over the poster so the 16:9 card isn't a cropped poster.
+- **Home freshness after playback**: Stopping native playback now drops that viewer's cached Home payload once Jellyfin has the stop report, so Continue watching and Up next update right away instead of up to 20 s later.
 
 ## [0.2.0] - 2026-12-13
 

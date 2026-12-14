@@ -190,8 +190,8 @@ const DEMO_EPISODES: &[DemoEpisodeSpec] = &[
         episode: 1,
         title: "Identity Theft",
         year: 2024,
-        played: false,
-        played_percentage: None,
+        played: true,
+        played_percentage: Some(100.0),
         overview: "A bombing in central London pulls Slough House back into Regent's Park's least favorite investigation.",
     },
     DemoEpisodeSpec {
@@ -214,8 +214,8 @@ const DEMO_EPISODES: &[DemoEpisodeSpec] = &[
         episode: 1,
         title: "The End",
         year: 2024,
-        played: false,
-        played_percentage: None,
+        played: true,
+        played_percentage: Some(100.0),
         overview: "Life in Vault 33 is upended, setting Lucy on a course toward the sunlit ruin above.",
     },
     DemoEpisodeSpec {
@@ -843,6 +843,7 @@ mod tests {
         for item in catalog
             .continue_watching
             .iter()
+            .chain(catalog.up_next.iter())
             .chain(catalog.recent_movies.iter())
             .chain(catalog.recent_shows.iter())
             .chain(catalog.live_channels.iter())

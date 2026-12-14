@@ -1886,6 +1886,17 @@ async fn upcoming_drops_live_tv_now_next_and_pwa_assets() {
         .await
         .expect("parse demo home");
     assert!(!demo_home.upcoming_drops.is_empty());
+    let demo_up_next: Vec<&str> = demo_home.up_next.iter().map(|i| i.id.as_str()).collect();
+    assert_eq!(
+        demo_up_next,
+        ["demo-ep-slowhorses-s4e2", "demo-ep-fallout-s1e2"]
+    );
+    assert!(demo_home
+        .up_next
+        .iter()
+        .all(|ep| ep.kind == MediaKind::Episode
+            && ep.played_percentage.is_none()
+            && demo_home.continue_watching.iter().all(|cw| cw.id != ep.id)));
     assert!(demo_home.live_channels.iter().any(|c| {
         c.current_program_start.is_some()
             && c.current_program_end.is_some()
@@ -2172,6 +2183,9 @@ async fn upcoming_drops_live_tv_now_next_and_pwa_assets() {
         .json()
         .await
         .expect("parse upstream home");
+    // This mock has no /Shows/NextUp: the shelf stays empty without flagging the library.
+    assert_eq!(home.jellyfin_error, None);
+    assert!(home.up_next.is_empty());
 
     let live_ch = home
         .live_channels
@@ -4020,4 +4034,180 @@ async fn deleting_issue_heals_online_ws_device_active_path_in_sync_snapshot() {
     assert_eq!(dev.active_summary, "Help & Fixes");
 
     let _ = ws.close(None).await;
+}
+
+#[tokio::test]
+async fn media_home_up_next_comes_from_jellyfin_next_up() {
+    let next_up_queries = Arc::new(Mutex::new(Vec::<HashMap<String, String>>::new()));
+    let recorded = Arc::clone(&next_up_queries);
+
+    let mock_jf = Router::new()
+        .route(
+            "/Users/AuthenticateByName",
+            post(|| async {
+                Json(serde_json::json!({
+                    "User": {
+                        "Id": "jf-next-user",
+                        "Name": "Sam",
+                        "Policy": { "IsAdministrator": false }
+                    },
+                    "AccessToken": "jf-next-token"
+                }))
+            }),
+        )
+        .route(
+            "/System/Info/Public",
+            get(|| async {
+                Json(serde_json::json!({ "ServerName": "MockNextUp", "Version": "12.4.0" }))
+            }),
+        )
+        .route(
+            "/Items/Counts",
+            get(|| async {
+                Json(serde_json::json!({ "MovieCount": 0, "SeriesCount": 3, "EpisodeCount": 40 }))
+            }),
+        )
+        .route(
+            "/Users/{uid}/Items/Resume",
+            get(|| async {
+                Json(serde_json::json!({ "Items": [{
+                    "Id": "ep-office-s1e3",
+                    "Name": "Health Care",
+                    "Type": "Episode",
+                    "SeriesName": "The Office",
+                    "SeriesId": "series-office",
+                    "ParentIndexNumber": 1,
+                    "IndexNumber": 3,
+                    "ImageTags": { "Primary": "p1" },
+                    "UserData": { "PlayedPercentage": 52.0 }
+                }]}))
+            }),
+        )
+        .route(
+            "/Users/{uid}/Items",
+            get(|| async { Json(serde_json::json!({ "Items": [] })) }),
+        )
+        .route(
+            "/LiveTv/Channels",
+            get(|| async { Json(serde_json::json!({ "Items": [] })) }),
+        )
+        .route(
+            "/LiveTv/Programs",
+            get(|| async { Json(serde_json::json!({ "Items": [] })) }),
+        )
+        .route(
+            "/Shows/NextUp",
+            get(move |Query(query): Query<HashMap<String, String>>| {
+                let recorded = Arc::clone(&recorded);
+                async move {
+                    recorded.lock().unwrap().push(query);
+                    Json(serde_json::json!({ "Items": [
+                        {
+                            // Started, so it belongs to Continue watching only.
+                            "Id": "ep-office-s1e3",
+                            "Name": "Health Care",
+                            "Type": "Episode",
+                            "SeriesName": "The Office",
+                            "ParentIndexNumber": 1,
+                            "IndexNumber": 3,
+                            "UserData": { "PlayedPercentage": 52.0 }
+                        },
+                        {
+                            // No still of its own: the card borrows the series thumb.
+                            "Id": "ep-mobland-s2e10",
+                            "Name": "Endgame",
+                            "Type": "Episode",
+                            "SeriesName": "MobLand",
+                            "SeriesId": "series-mobland",
+                            "ParentIndexNumber": 2,
+                            "IndexNumber": 10,
+                            "ImageTags": {},
+                            "ParentThumbItemId": "series-mobland",
+                            "ParentBackdropItemId": "series-mobland",
+                            "UserData": { "Played": false }
+                        },
+                        {
+                            "Id": "ep-tulsa-s4e9",
+                            "Name": "Next Move",
+                            "Type": "Episode",
+                            "SeriesName": "Tulsa King",
+                            "SeriesId": "series-tulsa",
+                            "ParentIndexNumber": 4,
+                            "IndexNumber": 9,
+                            "RunTimeTicks": 27_000_000_000u64,
+                            "ImageTags": { "Primary": "p2" }
+                        }
+                    ]}))
+                }
+            }),
+        );
+    let jf_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock jf next up");
+    let jf_addr = jf_listener.local_addr().expect("mock jf next up addr");
+    tokio::spawn(async move {
+        axum::serve(jf_listener, mock_jf)
+            .await
+            .expect("serve mock jf next up");
+    });
+
+    let srv = spawn_mchub(false, Some(format!("http://{jf_addr}")), None).await;
+    let client = reqwest::Client::new();
+    let (cookie, _) = login_user(&client, &srv, "Sam", "pw").await;
+
+    let home: MediaHomeResponse = client
+        .get(srv.url("/api/hub/media/home"))
+        .header(header::COOKIE, &cookie)
+        .send()
+        .await
+        .expect("home with next up")
+        .json()
+        .await
+        .expect("parse home with next up");
+    assert!(home.jellyfin_online);
+    assert_eq!(home.jellyfin_error, None);
+
+    let cw_ids: Vec<&str> = home
+        .continue_watching
+        .iter()
+        .map(|i| i.id.as_str())
+        .collect();
+    assert_eq!(cw_ids, ["ep-office-s1e3"]);
+    let up_next_ids: Vec<&str> = home.up_next.iter().map(|i| i.id.as_str()).collect();
+    assert_eq!(up_next_ids, ["ep-mobland-s2e10", "ep-tulsa-s4e9"]);
+
+    let mobland = &home.up_next[0];
+    assert_eq!(mobland.kind, MediaKind::Episode);
+    assert_eq!(mobland.subtitle.as_deref(), Some("MobLand · S02E10"));
+    assert_eq!(mobland.played_percentage, None);
+    assert_eq!(
+        mobland.image_url.as_deref(),
+        Some("/api/hub/media/image/series-mobland?kind=thumb")
+    );
+    let tulsa = &home.up_next[1];
+    assert_eq!(
+        tulsa.image_url.as_deref(),
+        Some("/api/hub/media/image/ep-tulsa-s4e9")
+    );
+    assert_eq!(tulsa.runtime_minutes, Some(45));
+
+    let queries = next_up_queries.lock().unwrap().clone();
+    assert_eq!(queries.len(), 1, "one Next Up lookup per home fetch");
+    let q = &queries[0];
+    assert_eq!(q.get("UserId").map(String::as_str), Some("jf-next-user"));
+    assert_eq!(q.get("EnableResumable").map(String::as_str), Some("false"));
+    assert_eq!(
+        q.get("DisableFirstEpisode").map(String::as_str),
+        Some("true")
+    );
+    assert_eq!(q.get("EnableUserData").map(String::as_str), Some("true"));
+    assert_eq!(q.get("Limit").map(String::as_str), Some("12"));
+    let cutoff = chrono::DateTime::parse_from_rfc3339(&q["NextUpDateCutoff"])
+        .expect("NextUpDateCutoff is RFC 3339")
+        .with_timezone(&Utc);
+    let expected = Utc::now() - ChronoDuration::days(365);
+    assert!(
+        (cutoff - expected).num_minutes().abs() <= 5,
+        "cutoff {cutoff} should be about a year ago"
+    );
 }

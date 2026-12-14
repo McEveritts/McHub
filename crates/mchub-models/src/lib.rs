@@ -532,6 +532,10 @@ pub struct MediaHomeResponse {
     pub counts: HubCounts,
     pub library: LibrarySummary,
     pub continue_watching: Vec<MediaItem>,
+    /// Next unstarted episode of each series the viewer is following (Jellyfin Next Up), most
+    /// recently watched series first. Episodes already in `continue_watching` are excluded.
+    #[serde(default)]
+    pub up_next: Vec<MediaItem>,
     pub recent_movies: Vec<MediaItem>,
     pub recent_shows: Vec<MediaItem>,
     pub live_channels: Vec<MediaItem>,
@@ -3306,6 +3310,26 @@ mod tests {
         assert_eq!(s, "Severance — Won't play (Apple TV)");
         let long = derive_issue_summary(&"x".repeat(200), Some("Buffering"), Platform::Roku);
         assert_eq!(long.chars().count(), MAX_ISSUE_SUMMARY_CHARS);
+    }
+
+    #[test]
+    fn media_home_response_defaults_up_next_when_absent() {
+        // Payloads from servers predating Up Next must still deserialize.
+        let raw = serde_json::json!({
+            "jellyfin_online": true,
+            "jellyfin_server_name": "Jellyfin",
+            "jellyfin_version": "12.4.0",
+            "jellyfin_error": null,
+            "counts": HubCounts::default(),
+            "library": LibrarySummary::default(),
+            "continue_watching": [],
+            "recent_movies": [],
+            "recent_shows": [],
+            "live_channels": []
+        });
+        let home: MediaHomeResponse = serde_json::from_value(raw).expect("legacy home payload");
+        assert!(home.up_next.is_empty());
+        assert!(home.upcoming_drops.is_empty());
     }
 
     #[test]
