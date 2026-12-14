@@ -5682,7 +5682,7 @@ pub fn DiscussPage() -> impl IntoView {
                             role="region"
                             aria-label="Chat search"
                         >
-                            <div class="mh-search-bar">
+                            <div class="mh-search-panel-bar">
                                 <div
                                     class="af-v2-seg mh-search-scope"
                                     role="group"
@@ -5960,7 +5960,7 @@ pub fn DiscussPage() -> impl IntoView {
                                     view! {
                                         <ul
                                             id="discuss-search-results"
-                                            class="mh-search-results"
+                                            class="mh-search-hit-list"
                                             aria-label="Search results"
                                         >
                                             {results
