@@ -171,6 +171,8 @@ fn load_auth_user_by_hash(state: &AppState, token_hash: &str) -> ApiResult<AuthU
         state.session_validation_cache.invalidate(token_hash);
         state.session_last_seen_throttle.invalidate(token_hash);
         state.requests.invalidate_session(token_hash);
+        state.tube.auth_cache.evict_session(token_hash);
+        state.tube.auth_cache.evict_user(&session.user.id);
         state.chat.disconnect_user_sessions(&session.user.id);
         state.syncplay.disconnect_user(&session.user.id);
         let mut drained = state.player.drain_user(&session.user.id);
@@ -730,6 +732,7 @@ async fn logout_handler(
         state.session_validation_cache.invalidate(&token_hash);
         state.session_last_seen_throttle.invalidate(&token_hash);
         state.requests.invalidate_session(&token_hash);
+        state.tube.auth_cache.evict_session(&token_hash);
         let db = state.db.clone();
         let hash_for_db = token_hash.clone();
         let session = tokio::task::spawn_blocking(move || {
@@ -739,6 +742,8 @@ async fn logout_handler(
         })
         .await
         .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))?;
+        // Evict again after the delete so a concurrent fill cannot outlive the session.
+        state.tube.auth_cache.evict_session(&token_hash);
         if let Some(session) = session {
             if state.config.jellyseerr_url.is_some() {
                 if let Some(cookies) = session
@@ -914,6 +919,7 @@ async fn revoke_session_handler(
         .session_last_seen_throttle
         .invalidate(&target.token_hash);
     state.requests.invalidate_session(&target.token_hash);
+    state.tube.auth_cache.evict_session(&target.token_hash);
     if state.config.jellyseerr_url.is_some() {
         if let Some(cookies) = target
             .seerr_cookies_enc
@@ -1003,6 +1009,7 @@ async fn revoke_other_sessions_handler(
         state.session_validation_cache.invalidate(&row.token_hash);
         state.session_last_seen_throttle.invalidate(&row.token_hash);
         state.requests.invalidate_session(&row.token_hash);
+        state.tube.auth_cache.evict_session(&row.token_hash);
         if state.config.jellyseerr_url.is_some() {
             if let Some(cookies) = row
                 .seerr_cookies_enc

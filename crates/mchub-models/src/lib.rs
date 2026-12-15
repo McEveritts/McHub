@@ -471,7 +471,11 @@ impl MediaKind {
     pub fn default_channel(self) -> &'static str {
         match self {
             MediaKind::Movie => "movies",
-            MediaKind::Series | MediaKind::Episode | MediaKind::General | MediaKind::YouTube | MediaKind::Unknown => "tv",
+            MediaKind::Series
+            | MediaKind::Episode
+            | MediaKind::General
+            | MediaKind::YouTube
+            | MediaKind::Unknown => "tv",
             MediaKind::LiveTv => "live-tv",
         }
     }

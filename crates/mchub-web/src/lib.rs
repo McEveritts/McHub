@@ -67,10 +67,18 @@ pub enum Route {
     Login,
     /// Native player at `/watch/{item_id}` (item id is read from `AppContext::path`).
     Watch,
+    /// Native YouTube frontend: `/youtube*`, `/feed/*`, `/shorts/*`, `/@*`, `/channel/*`,
+    /// `/playlist`, `/results`, and `/watch?v=` (never Jellyfin's `/watch/{item_id}`).
+    Tube,
 }
 
 impl Route {
     pub fn from_path(raw: &str) -> Self {
+        // Checked before `/watch`, so `/watch?v=…` opens YouTube while `/watch/{id}` stays
+        // Jellyfin's player.
+        if crate::tube::is_youtube_path(raw) {
+            return Route::Tube;
+        }
         let pathname = raw.split('?').next().unwrap_or("/");
         let trimmed = pathname.trim_end_matches('/');
         match trimmed {
@@ -105,6 +113,7 @@ impl Route {
             Route::Guide => "TV & App Setup",
             Route::Login => "Sign in",
             Route::Watch => "Watching",
+            Route::Tube => "YouTube",
         }
     }
 
@@ -119,6 +128,7 @@ impl Route {
             Route::Guide => "TV Setup",
             Route::Login => "Sign in",
             Route::Watch => "Watch",
+            Route::Tube => "YouTube",
         }
     }
 
@@ -134,8 +144,11 @@ impl Route {
     /// Pages that derive everything from `AppContext::path`, so a move between two of their
     /// paths (a tab, filter, title or search change) updates them in place. Other pages read
     /// the URL once when they mount and are rebuilt on every navigation.
+    ///
+    /// YouTube sub-navigation (feed, watch, channel, search) never remounts `<TubePage />`,
+    /// so the persistent `<TubePlayerHost />` and its page state survive every move.
     pub fn keeps_page_on_path_change(self) -> bool {
-        matches!(self, Route::Library | Route::Requests)
+        matches!(self, Route::Library | Route::Requests | Route::Tube)
     }
 }
 
@@ -163,6 +176,7 @@ pub(crate) fn page_title_for_route_kind(
         Route::Issues => "Help & Fixes — McHub",
         Route::Guide => "TV & App Setup — McHub",
         Route::Watch => "Watch — McHub",
+        Route::Tube => "YouTube — McHub",
         Route::Login => "Sign in — McHub",
     }
 }
@@ -915,7 +929,39 @@ pub(crate) fn canonical_sync_path(path: &str, route: Route) -> String {
             return format!("/watch/{id}");
         }
     }
+    if route == Route::Tube {
+        if let tube::TubeView::Watch {
+            video_id,
+            start_secs: Some(_),
+            playlist_id,
+            party_code,
+            is_short,
+        } = tube::parse_tube_view(path)
+        {
+            // Drop the ephemeral `t=` so other devices never resume from a stale offset
+            // (progress syncs separately through `TubeProgressUpdated`).
+            return tube::TubeView::Watch {
+                video_id,
+                start_secs: None,
+                playlist_id,
+                party_code,
+                is_short,
+            }
+            .to_href();
+        }
+    }
     path.to_string()
+}
+
+/// The YouTube video id `path` plays, if it is a YouTube watch or Shorts path.
+fn tube_watch_video_id(path: &str) -> Option<String> {
+    if !tube::is_youtube_path(path) {
+        return None;
+    }
+    match tube::parse_tube_view(path) {
+        tube::TubeView::Watch { video_id, .. } => Some(video_id),
+        _ => None,
+    }
 }
 
 /// Decide whether a client route transition should publish a workspace sync patch.
@@ -933,6 +979,17 @@ pub(crate) fn should_sync_route_change(
         if let (Some(prev_id), Some(next_id)) = (
             pages::watch::watch_item_id(prev_path),
             pages::watch::watch_item_id(next_path),
+        ) {
+            if prev_id == next_id {
+                return false;
+            }
+        }
+    }
+    if next_route == Route::Tube {
+        // Query-only changes on the same YouTube video (`t=`, `list=`) never re-sync.
+        if let (Some(prev_id), Some(next_id)) = (
+            tube_watch_video_id(prev_path),
+            tube_watch_video_id(next_path),
         ) {
             if prev_id == next_id {
                 return false;
@@ -2228,6 +2285,10 @@ impl AppContext {
 
     pub fn logout(&self) {
         let ctx = *self;
+        // Send the final YouTube progress beacon while the session cookie is still valid.
+        if let Some(tube_ui) = crate::tube::tube_ctx() {
+            tube_ui.flush_progress_before_logout();
+        }
         spawn_local(async move {
             account::unsubscribe_current_browser_push().await;
             let _ = api::api_post_empty::<serde_json::Value>("/api/hub/auth/logout").await;
@@ -2725,6 +2786,91 @@ mod tests {
                 "{route:?} reads its URL at mount, so it is rebuilt"
             );
         }
+    }
+
+    #[test]
+    fn youtube_paths_route_to_tube_without_claiming_jellyfin_watch() {
+        // YouTube-shaped URLs open the native YouTube frontend.
+        assert_eq!(Route::from_path("/watch?v=dQw4w9WgXcQ"), Route::Tube);
+        assert_eq!(Route::from_path("/watch?v=dQw4w9WgXcQ&t=42"), Route::Tube);
+        assert_eq!(Route::from_path("/@john.doe"), Route::Tube);
+        assert_eq!(Route::from_path("/@john.doe/videos"), Route::Tube);
+        assert_eq!(Route::from_path("/shorts/dQw4w9WgXcQ"), Route::Tube);
+        assert_eq!(Route::from_path("/feed/subscriptions"), Route::Tube);
+        assert_eq!(Route::from_path("/youtube"), Route::Tube);
+        assert_eq!(Route::from_path("/youtube/settings"), Route::Tube);
+        assert_eq!(
+            Route::from_path("/channel/UC_x5XG1OV2P6uZZ5FSM9Ttw"),
+            Route::Tube
+        );
+        assert_eq!(
+            Route::from_path("/playlist?list=PL590L5WQmH8dsxxjXuVgJ6"),
+            Route::Tube
+        );
+        assert_eq!(Route::from_path("/results?search_query=rust"), Route::Tube);
+
+        // Jellyfin's native player keeps `/watch/{item_id}` (with or without query).
+        assert_eq!(Route::from_path("/watch/movie-42"), Route::Watch);
+        assert_eq!(Route::from_path("/watch/movie-42?t=120"), Route::Watch);
+        assert_eq!(Route::from_path("/watch"), Route::Watch);
+        assert_eq!(Route::from_path("/watch?t=10"), Route::Watch);
+
+        // Unrelated routes are untouched.
+        assert_eq!(Route::from_path("/library"), Route::Library);
+        assert_eq!(Route::from_path("/@"), Route::Home);
+
+        assert_eq!(Route::Tube.title(), "YouTube");
+        assert_eq!(Route::Tube.short_title(), "YouTube");
+        assert!(!Route::Tube.is_immersive());
+        assert_eq!(
+            page_title_for_route(Some(true), "/watch?v=dQw4w9WgXcQ"),
+            "YouTube — McHub"
+        );
+        assert_eq!(
+            page_title_for_route(Some(false), "/feed/subscriptions"),
+            "Sign in — McHub"
+        );
+    }
+
+    #[test]
+    fn tube_sub_navigation_never_remounts_the_tube_page() {
+        assert!(Route::Tube.keeps_page_on_path_change());
+        assert!(!route_change_remounts_page(Route::Tube, Route::Tube));
+        assert!(route_change_remounts_page(Route::Home, Route::Tube));
+        assert!(route_change_remounts_page(Route::Tube, Route::Watch));
+    }
+
+    #[test]
+    fn tube_route_sync_drops_start_offset_and_skips_same_video_updates() {
+        assert_eq!(
+            canonical_sync_path("/watch?v=dQw4w9WgXcQ&t=42", Route::Tube),
+            "/youtube/watch?v=dQw4w9WgXcQ"
+        );
+        // Paths without an offset are published verbatim.
+        assert_eq!(
+            canonical_sync_path("/feed/subscriptions", Route::Tube),
+            "/feed/subscriptions"
+        );
+        assert_eq!(
+            canonical_sync_path("/watch?v=dQw4w9WgXcQ", Route::Tube),
+            "/watch?v=dQw4w9WgXcQ"
+        );
+
+        assert!(should_sync_route_change(
+            "/feed/subscriptions",
+            "/watch?v=dQw4w9WgXcQ",
+            Route::Tube
+        ));
+        assert!(!should_sync_route_change(
+            "/watch?v=dQw4w9WgXcQ",
+            "/watch?v=dQw4w9WgXcQ&t=90",
+            Route::Tube
+        ));
+        assert!(should_sync_route_change(
+            "/watch?v=dQw4w9WgXcQ",
+            "/watch?v=9bZkp7q19f0",
+            Route::Tube
+        ));
     }
 
     #[test]

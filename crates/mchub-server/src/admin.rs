@@ -16,7 +16,8 @@ use mchub_models::{
     AdminLivePulseResponse, AdminNativePlayerHandle, AlertTestResponse, BackupFileInfo,
     BackupStatusResponse, ChannelSummary, ClientBrowserFamily, CreateChannelRequest,
     CreateMuteRequest, NativePlayerPulseSummary, OpsStatusResponse, PlayMethodKind,
-    ReorderChannelsRequest, StopNativePlayerHandleResponse, UpdateChannelRequest,
+    ReorderChannelsRequest, StopNativePlayerHandleResponse, TubeAccessUpdateRequest,
+    TubeAdminHealthResponse, TubeAdminUserRow, TubeStatus, UpdateChannelRequest,
     UsageInsightsResponse, UserMute, UserSummary, WsServerEvent, MAX_ACTIVE_CHANNELS,
     MAX_CHANNEL_DESC_CHARS, MAX_CHANNEL_NAME_CHARS, MAX_MUTE_REASON_CHARS,
 };
@@ -79,6 +80,10 @@ pub fn api_router() -> Router<Arc<AppState>> {
         )
         .route("/channels/reorder", post(reorder_admin_channels))
         .route("/channels/{slug}", patch(update_admin_channel))
+        .route("/tube/health", get(get_tube_health))
+        .route("/tube/canary", post(run_tube_canary))
+        .route("/tube/users", get(list_tube_users))
+        .route("/tube/users/{user_id}", patch(update_tube_user_access))
         .nest("/updates", crate::updater::api_router())
         .nest("/s3-backups", crate::s3_ops::router())
 }
@@ -813,4 +818,200 @@ async fn reorder_admin_channels(
         active_count,
         max_active: MAX_ACTIVE_CHANNELS,
     }))
+}
+
+// =============================================================================================
+// Tube (native YouTube) administration
+// =============================================================================================
+
+/// `GET /api/hub/admin/tube/health`: engine, cache and stream health snapshot.
+async fn get_tube_health(
+    State(state): State<Arc<AppState>>,
+    mut auth: AuthUser,
+) -> ApiResult<Json<TubeAdminHealthResponse>> {
+    require_admin_revalidated(&state, &mut auth).await?;
+    let tube = &state.tube;
+    let engine = tube.engine.health();
+    let cache = tube.cache.clone();
+    let (cached_channels, cached_videos, cached_clients) =
+        tokio::task::spawn_blocking(move || -> ApiResult<_> {
+            let now = Utc::now().timestamp();
+            Ok((
+                cache.count_channels()?,
+                cache.count_videos()?,
+                cache.client_health_entries(now)?,
+            ))
+        })
+        .await
+        .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
+    let clients = if engine.clients.is_empty() {
+        cached_clients
+    } else {
+        engine.clients.clone()
+    };
+    Ok(Json(TubeAdminHealthResponse {
+        enabled: state.config.tube.enabled,
+        demo_mode: state.config.demo_mode,
+        pot_configured: engine.pot_configured,
+        pot_healthy: engine.pot_healthy,
+        jsc_mode: engine.jsc_mode.clone(),
+        active_streams: tube.stream_guard.active_count(),
+        cached_players: engine.cached_players,
+        cached_channels,
+        cached_videos,
+        rss_breaker_open: tube.rss_breaker_open(),
+        clients,
+        last_canary_at: engine.last_canary.as_ref().map(|c| c.checked_at.clone()),
+        last_canary_ok: engine.last_canary.as_ref().map(|c| c.ok),
+    }))
+}
+
+/// `POST /api/hub/admin/tube/canary`: runs an end-to-end extraction + media probe.
+async fn run_tube_canary(
+    State(state): State<Arc<AppState>>,
+    mut auth: AuthUser,
+    headers: HeaderMap,
+    remote: auth::OptionalConnectInfo,
+) -> ApiResult<Json<mchub_youtube::CanaryReport>> {
+    require_admin_revalidated(&state, &mut auth).await?;
+    auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
+    if !state.config.tube.enabled {
+        return Err(ApiError::with_code(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "tube_disabled",
+            "YouTube is disabled on this server",
+        ));
+    }
+    let report = if state.config.demo_mode {
+        mchub_youtube::CanaryReport {
+            ok: true,
+            checked_at: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+            video_id: "mcdAurora01".to_string(),
+            client_used: Some("demo".to_string()),
+            formats: 1,
+            media_ok: Some(true),
+            latency_ms: 0,
+            error: None,
+        }
+    } else {
+        state
+            .tube
+            .engine
+            .run_canary()
+            .await
+            .map_err(crate::tube::proxy::map_yt_error)?
+    };
+    let db = state.db.clone();
+    let actor = auth.session.user.clone();
+    let summary = if report.ok {
+        format!("Tube canary passed ({} ms)", report.latency_ms)
+    } else {
+        format!(
+            "Tube canary failed: {}",
+            report.error.as_deref().unwrap_or("unknown error")
+        )
+    };
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = db.record_audit(
+            Some(&actor),
+            "tube_canary_run",
+            "tube",
+            "canary",
+            &summary,
+            None,
+        );
+    })
+    .await;
+    Ok(Json(report))
+}
+
+/// `GET /api/hub/admin/tube/users`: per-user Tube access flags.
+async fn list_tube_users(
+    State(state): State<Arc<AppState>>,
+    mut auth: AuthUser,
+) -> ApiResult<Json<Vec<TubeAdminUserRow>>> {
+    require_admin_revalidated(&state, &mut auth).await?;
+    let account = state.tube.account.clone();
+    let rows = tokio::task::spawn_blocking(move || account.list_admin_users_tube_access())
+        .await
+        .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
+    Ok(Json(rows))
+}
+
+/// `PATCH /api/hub/admin/tube/users/{user_id}` `{ "enabled": bool }`: toggles Tube access,
+/// evicts the user's cached Tube auth immediately and pushes `TubeStatusUpdated`.
+async fn update_tube_user_access(
+    State(state): State<Arc<AppState>>,
+    mut auth: AuthUser,
+    headers: HeaderMap,
+    remote: auth::OptionalConnectInfo,
+    Path(user_id): Path<String>,
+    Json(req): Json<TubeAccessUpdateRequest>,
+) -> ApiResult<Json<TubeAdminUserRow>> {
+    auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
+    require_admin_revalidated(&state, &mut auth).await?;
+    let user_id = user_id.trim().to_string();
+    if user_id.is_empty() || user_id.len() > 128 {
+        return Err(ApiError::NotFound("User not found".into()));
+    }
+    let account = state.tube.account.clone();
+    let uid = user_id.clone();
+    let enabled = req.enabled;
+    let (updated, row) = tokio::task::spawn_blocking(move || -> ApiResult<_> {
+        let updated = account.set_user_tube_access(&uid, enabled)?;
+        let row = account
+            .list_admin_users_tube_access()?
+            .into_iter()
+            .find(|r| r.user_id == uid);
+        Ok((updated, row))
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
+    let row = match (updated, row) {
+        (true, Some(row)) => row,
+        _ => return Err(ApiError::NotFound("User not found".into())),
+    };
+
+    state.tube.auth_cache.evict_user(&user_id);
+    if !enabled {
+        for room in state.tube.party.leave_all_rooms(&user_id) {
+            crate::tube::party::TubePartyHub::broadcast_room_state_to(
+                &state.chat,
+                &room,
+                &[user_id.as_str()],
+            );
+        }
+    }
+    state.chat.send_to_user(
+        &user_id,
+        WsServerEvent::TubeStatusUpdated {
+            tube: TubeStatus {
+                enabled: state.config.tube.enabled,
+                allowed: state.config.tube.enabled && enabled,
+                demo_mode: state.config.demo_mode,
+                max_height: state.config.tube.max_height,
+            },
+        },
+    );
+
+    let db = state.db.clone();
+    let actor = auth.session.user.clone();
+    let target = row.user_id.clone();
+    let summary = format!(
+        "{} YouTube access for {}",
+        if enabled { "Enabled" } else { "Disabled" },
+        row.username
+    );
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = db.record_audit(
+            Some(&actor),
+            "tube_access_updated",
+            "user",
+            &target,
+            &summary,
+            Some(&json!({ "enabled": enabled })),
+        );
+    })
+    .await;
+    Ok(Json(row))
 }

@@ -94,6 +94,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .nest("/push-devices", push_devices::router())
         .nest("/epg", epg::router())
         .nest("/syncplay", syncplay::router())
+        .nest("/tube", tube::routes::api_router())
         .route(
             "/webhooks/seerr",
             post(notifications::seerr_webhook_handler),

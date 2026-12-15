@@ -1,0 +1,2061 @@
+//! The `/api/hub/tube/*` Axum router.
+//!
+//! Every handler authenticates through [`TubeAuthUser`] (except the cookie-free signed image
+//! route), every account / cache SQLite call runs on the blocking pool, and every URL returned
+//! to the browser is same-origin (`/api/hub/tube/...`): sealed media streams, the DASH
+//! manifest route, caption / HLS proxies and signed image URLs.
+
+use super::archive::{spawn_archive_job, ArchiveRunOptions};
+use super::dearrow::apply_branding_to_videos;
+use super::filters::{annotate_watched, filter_search_items, filter_videos, CompiledTubeFilters};
+use super::party::{normalize_party_code, TubePartyHub};
+use super::proxy::{
+    self, caption_proxy_url, format_stream_url, hls_proxy_url, load_prefs_or_default, map_yt_error,
+};
+use super::service::{blocking, TubeAuthUser};
+use super::sponsorblock::{filter_segments, validate_submission};
+use super::{demo, feed};
+use super::{now_unix, proxied_img_url, unix_to_iso, video_thumbnail_url};
+use crate::error::{ApiError, ApiResult};
+use crate::state::AppState;
+use axum::body::Bytes;
+use axum::extract::{Path, Query, State};
+use axum::http::{header, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post, put};
+use axum::{Json, Router};
+use mchub_models::{
+    is_valid_yt_channel_id, is_valid_yt_handle, is_valid_yt_playlist_id, is_valid_yt_video_id,
+    SponsorSubmitRequest, SponsorVoteRequest, TubeArchiveJob, TubeArchiveRequest,
+    TubeChannelDetail, TubeChannelGroup, TubeChannelGroupRequest, TubeChannelSummary,
+    TubeCommentsResponse, TubeCreatePlaylistRequest, TubeExportPayload, TubeFeedHealth,
+    TubeFeedResponse, TubeHistoryResponse, TubeImportHistoryRequest, TubeImportResult,
+    TubeImportSubscriptionsRequest, TubePartyControlRequest, TubePartyCreateRequest,
+    TubePartyRoomState, TubePlaylistDetail, TubePlaylistItemAddRequest,
+    TubePlaylistItemReorderRequest, TubePlaylistKind, TubePlaylistSummary, TubePrefs,
+    TubePrefsEnvelope, TubeProgressRequest, TubeRemotePlaylistDetail, TubeRemotePlaylistSummary,
+    TubeResolveResponse, TubeSearchItem, TubeSearchResponse, TubeSubscribeRequest,
+    TubeSubscriptionItem, TubeSuggestionsResponse, TubeUpdatePlaylistRequest, TubeVideoKind,
+    TubeVideoSummary, TubeWatchResponse, WsServerEvent, TUBE_MAX_PREFS_BYTES,
+};
+use mchub_youtube::innertube::browse::{resolve_url_locally, LocalResolve};
+use mchub_youtube::MpdTextTrack;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+type AppStateRef = State<Arc<AppState>>;
+
+/// Feed page size.
+pub const FEED_PAGE_SIZE: usize = 30;
+/// Search backfills filtered pages (up to [`SEARCH_MAX_CONTINUATIONS`]) below this many items.
+pub const SEARCH_MIN_ITEMS: usize = 12;
+pub const SEARCH_MAX_CONTINUATIONS: usize = 2;
+/// Largest accepted `POST /progress` body (beacons are tiny).
+pub const MAX_PROGRESS_BODY_BYTES: usize = 16 * 1024;
+const MAX_QUERY_CHARS: usize = 200;
+const MAX_CURSOR_CHARS: usize = 8 * 1024;
+const MAX_URL_CHARS: usize = 2_048;
+
+/// Builds the `/api/hub/tube` router (nested under `/api/hub`).
+pub fn api_router() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/watch/{video_id}", get(watch_handler))
+        .route("/watch/{video_id}/manifest.mpd", get(manifest_handler))
+        .route("/s/{sealed}", get(proxy::stream_format_handler))
+        .route("/hls/{sealed}", get(proxy::hls_handler))
+        .route("/captions/{video_id}/{lang}", get(proxy::captions_handler))
+        .route("/img/{kind}/{id}", get(proxy::image_handler))
+        .route("/demo-media/{video_id}", get(proxy::demo_media_handler))
+        .route(
+            "/demo-media/{video_id}/{asset}",
+            get(proxy::demo_media_asset_handler),
+        )
+        .route("/comments/{video_id}", get(comments_handler))
+        .route("/search", get(search_handler))
+        .route("/suggestions", get(suggestions_handler))
+        .route("/channel/{id_or_handle}", get(channel_handler))
+        .route("/playlist/{playlist_id}", get(remote_playlist_handler))
+        .route("/resolve", get(resolve_handler))
+        .route("/feed", get(feed_handler))
+        .route("/feed/refresh", post(feed_refresh_handler))
+        .route("/subscriptions", get(list_subscriptions_handler))
+        .route(
+            "/subscriptions/{channel_id}",
+            put(subscribe_handler).delete(unsubscribe_handler),
+        )
+        .route(
+            "/groups",
+            get(list_groups_handler).post(create_group_handler),
+        )
+        .route(
+            "/groups/{group_id}",
+            put(update_group_handler).delete(delete_group_handler),
+        )
+        .route(
+            "/history",
+            get(list_history_handler).delete(clear_history_handler),
+        )
+        .route("/history/pause", post(pause_history_handler))
+        .route("/history/{video_id}", delete(delete_history_item_handler))
+        .route("/progress", post(progress_handler))
+        .route(
+            "/playlists",
+            get(list_playlists_handler).post(create_playlist_handler),
+        )
+        .route(
+            "/playlists/builtin/{kind}/toggle",
+            post(toggle_builtin_playlist_handler),
+        )
+        .route(
+            "/playlists/{playlist_id}",
+            get(get_playlist_handler)
+                .patch(update_playlist_handler)
+                .delete(delete_playlist_handler),
+        )
+        .route(
+            "/playlists/{playlist_id}/items",
+            post(add_playlist_item_handler),
+        )
+        .route(
+            "/playlists/{playlist_id}/items/{video_id}",
+            delete(remove_playlist_item_handler),
+        )
+        .route(
+            "/playlists/{playlist_id}/reorder",
+            post(reorder_playlist_handler),
+        )
+        .route(
+            "/remote-playlists",
+            get(list_remote_playlists_handler).post(save_remote_playlist_handler),
+        )
+        .route(
+            "/remote-playlists/{playlist_id}",
+            delete(remove_remote_playlist_handler),
+        )
+        .route("/prefs", get(get_prefs_handler).put(put_prefs_handler))
+        .route("/import/subscriptions", post(import_subscriptions_handler))
+        .route("/import/history", post(import_history_handler))
+        .route("/export", get(export_handler))
+        .route("/segments/{video_id}", get(segments_handler))
+        .route("/sponsorblock/vote", post(sponsorblock_vote_handler))
+        .route("/sponsorblock/submit", post(sponsorblock_submit_handler))
+        .route(
+            "/parties",
+            get(list_parties_handler).post(create_party_handler),
+        )
+        .route("/parties/{code}", get(get_party_handler))
+        .route("/parties/{code}/join", post(join_party_handler))
+        .route("/parties/{code}/leave", post(leave_party_handler))
+        .route("/parties/{code}/control", post(control_party_handler))
+        .route(
+            "/archive",
+            get(list_archive_handler).post(create_archive_handler),
+        )
+        .route("/archive/{job_id}", get(get_archive_handler))
+}
+
+// =============================================================================================
+// Shared helpers
+// =============================================================================================
+
+fn require_video_id(video_id: &str) -> ApiResult<()> {
+    if is_valid_yt_video_id(video_id) {
+        Ok(())
+    } else {
+        Err(ApiError::BadRequest("Invalid YouTube video id".into()))
+    }
+}
+
+fn require_channel_id(channel_id: &str) -> ApiResult<()> {
+    if is_valid_yt_channel_id(channel_id) {
+        Ok(())
+    } else {
+        Err(ApiError::BadRequest("Invalid YouTube channel id".into()))
+    }
+}
+
+fn require_playlist_id(playlist_id: &str) -> ApiResult<()> {
+    if is_valid_yt_playlist_id(playlist_id) {
+        Ok(())
+    } else {
+        Err(ApiError::BadRequest("Invalid YouTube playlist id".into()))
+    }
+}
+
+fn clean_cursor(cursor: Option<String>) -> ApiResult<Option<String>> {
+    match cursor
+        .map(|c| c.trim().to_string())
+        .filter(|c| !c.is_empty())
+    {
+        Some(c) if c.len() > MAX_CURSOR_CHARS => Err(ApiError::BadRequest("Invalid cursor".into())),
+        other => Ok(other),
+    }
+}
+
+fn is_truthy(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"))
+}
+
+fn private_prefs(mut env: TubePrefsEnvelope) -> TubePrefsEnvelope {
+    env.prefs.sponsorblock.user_id = None;
+    env
+}
+
+fn compiled_filters(prefs: &TubePrefs) -> CompiledTubeFilters {
+    CompiledTubeFilters::compile(&prefs.filters).unwrap_or_default()
+}
+
+fn sign_video(crypto: &crate::crypto::Crypto, video: &mut TubeVideoSummary) {
+    if is_valid_yt_video_id(&video.video_id) {
+        video.thumbnail_url = video_thumbnail_url(crypto, &video.video_id);
+    } else {
+        video.thumbnail_url = proxied_img_url(crypto, &video.thumbnail_url).unwrap_or_default();
+    }
+    video.channel_avatar_url = video
+        .channel_avatar_url
+        .as_deref()
+        .and_then(|u| proxied_img_url(crypto, u));
+    video.dearrow_thumbnail_url = video
+        .dearrow_thumbnail_url
+        .as_deref()
+        .and_then(|u| proxied_img_url(crypto, u));
+}
+
+fn sign_channel(crypto: &crate::crypto::Crypto, channel: &mut TubeChannelSummary) {
+    channel.avatar_url = channel
+        .avatar_url
+        .as_deref()
+        .and_then(|u| proxied_img_url(crypto, u));
+}
+
+fn sign_remote_playlist(crypto: &crate::crypto::Crypto, playlist: &mut TubeRemotePlaylistSummary) {
+    playlist.thumbnail_url = playlist
+        .thumbnail_url
+        .as_deref()
+        .and_then(|u| proxied_img_url(crypto, u));
+}
+
+fn sign_search_item(crypto: &crate::crypto::Crypto, item: &mut TubeSearchItem) {
+    match item {
+        TubeSearchItem::Video(v) => sign_video(crypto, v),
+        TubeSearchItem::Channel(c) => sign_channel(crypto, c),
+        TubeSearchItem::Playlist(p) => sign_remote_playlist(crypto, p),
+    }
+}
+
+fn sign_local_playlist(crypto: &crate::crypto::Crypto, playlist: &mut TubePlaylistSummary) {
+    playlist.cover_thumbnail_url = match playlist.cover_video_id.as_deref() {
+        Some(vid) if is_valid_yt_video_id(vid) => Some(video_thumbnail_url(crypto, vid)),
+        _ => playlist
+            .cover_thumbnail_url
+            .as_deref()
+            .and_then(|u| proxied_img_url(crypto, u)),
+    };
+}
+
+fn sign_local_playlist_detail(crypto: &crate::crypto::Crypto, detail: &mut TubePlaylistDetail) {
+    sign_local_playlist(crypto, &mut detail.playlist);
+    for item in &mut detail.items {
+        if is_valid_yt_video_id(&item.video_id) {
+            item.thumbnail_url = video_thumbnail_url(crypto, &item.video_id);
+        }
+    }
+}
+
+/// Fetches DeArrow branding for videos not yet cached (only when the viewer enabled it).
+async fn prefetch_branding(state: &Arc<AppState>, prefs: &TubePrefs, ids: &[String]) {
+    if state.config.demo_mode
+        || ids.is_empty()
+        || !(prefs.dearrow.titles || prefs.dearrow.thumbnails)
+    {
+        return;
+    }
+    state
+        .tube
+        .branding
+        .prefetch_dearrow(ids, &state.tube.cache)
+        .await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ListMode {
+    /// Watched annotation + DeArrow + the viewer's content filters.
+    Filter,
+    /// Watched annotation + DeArrow only (pages the user navigated to explicitly).
+    AnnotateOnly,
+}
+
+/// Branding, watched marks and filters for a video list. Returns `(kept, filtered_out)`.
+async fn postprocess_videos(
+    state: &Arc<AppState>,
+    user_id: &str,
+    prefs: &TubePrefs,
+    videos: Vec<TubeVideoSummary>,
+    mode: ListMode,
+) -> ApiResult<(Vec<TubeVideoSummary>, usize)> {
+    if videos.is_empty() {
+        return Ok((videos, 0));
+    }
+    let ids: Vec<String> = videos.iter().map(|v| v.video_id.clone()).collect();
+    prefetch_branding(state, prefs, &ids).await;
+    let st = Arc::clone(state);
+    let uid = user_id.to_string();
+    let prefs = prefs.clone();
+    blocking(move || {
+        let mut videos = videos;
+        let watched = st.tube.account.get_watched_map(&uid, &ids)?;
+        apply_branding_to_videos(&mut videos, &prefs.dearrow, &st.tube.cache)?;
+        for v in &mut videos {
+            v.dearrow_thumbnail_url = v
+                .dearrow_thumbnail_url
+                .as_deref()
+                .and_then(|u| proxied_img_url(&st.crypto, u));
+        }
+        match mode {
+            ListMode::Filter => Ok(filter_videos(videos, &watched, &compiled_filters(&prefs))),
+            ListMode::AnnotateOnly => {
+                for v in &mut videos {
+                    annotate_watched(v, watched.get(&v.video_id));
+                }
+                Ok((videos, 0))
+            }
+        }
+    })
+    .await
+}
+
+/// Branding, watched marks and filters for search results.
+async fn postprocess_search_items(
+    state: &Arc<AppState>,
+    user_id: &str,
+    prefs: &TubePrefs,
+    items: Vec<TubeSearchItem>,
+) -> ApiResult<(Vec<TubeSearchItem>, usize)> {
+    if items.is_empty() {
+        return Ok((items, 0));
+    }
+    let ids: Vec<String> = items
+        .iter()
+        .filter_map(|item| match item {
+            TubeSearchItem::Video(v) => Some(v.video_id.clone()),
+            _ => None,
+        })
+        .collect();
+    prefetch_branding(state, prefs, &ids).await;
+    let st = Arc::clone(state);
+    let uid = user_id.to_string();
+    let prefs = prefs.clone();
+    blocking(move || {
+        let mut items = items;
+        let watched = st.tube.account.get_watched_map(&uid, &ids)?;
+        let mut videos: Vec<TubeVideoSummary> = items
+            .iter()
+            .filter_map(|item| match item {
+                TubeSearchItem::Video(v) => Some(v.clone()),
+                _ => None,
+            })
+            .collect();
+        if apply_branding_to_videos(&mut videos, &prefs.dearrow, &st.tube.cache)? > 0 {
+            let mut branded = videos.into_iter();
+            for item in &mut items {
+                if let TubeSearchItem::Video(v) = item {
+                    if let Some(b) = branded.next() {
+                        v.dearrow_title = b.dearrow_title;
+                        v.dearrow_thumbnail_url = b
+                            .dearrow_thumbnail_url
+                            .as_deref()
+                            .and_then(|u| proxied_img_url(&st.crypto, u));
+                    }
+                }
+            }
+        }
+        Ok(filter_search_items(
+            items,
+            &watched,
+            &compiled_filters(&prefs),
+        ))
+    })
+    .await
+}
+
+// =============================================================================================
+// Watch
+// =============================================================================================
+
+#[derive(Debug, Default, Deserialize)]
+struct WatchQuery {
+    #[serde(default)]
+    refresh: Option<String>,
+}
+
+/// `/api/hub/tube/watch/{video_id}/manifest.mpd`.
+pub fn manifest_url(video_id: &str) -> String {
+    format!("/api/hub/tube/watch/{video_id}/manifest.mpd")
+}
+
+async fn watch_handler(
+    State(state): AppStateRef,
+    auth: TubeAuthUser,
+    Path(video_id): Path<String>,
+    Query(query): Query<WatchQuery>,
+) -> ApiResult<Json<TubeWatchResponse>> {
+    require_video_id(&video_id)?;
+    let prefs = load_prefs_or_default(&state, &auth.user_id).await;
+    let mut resp = if state.config.demo_mode {
+        demo_watch_response(&state, &prefs, &video_id)?
+    } else {
+        live_watch_response(
+            &state,
+            &auth,
+            &prefs,
+            &video_id,
+            is_truthy(query.refresh.as_deref()),
+        )
+        .await?
+    };
+
+    // Related videos: same-origin images, DeArrow, watched marks, filters.
+    let related = std::mem::take(&mut resp.related);
+    let (related, _) =
+        postprocess_videos(&state, &auth.user_id, &prefs, related, ListMode::Filter).await?;
+    resp.related = related;
+
+    // Viewer-specific state.
+    let st = Arc::clone(&state);
+    let uid = auth.user_id.clone();
+    let vid = video_id.clone();
+    let channel_id = resp.video.channel_id.clone();
+    let (watch_state, subscribed, membership) = blocking(move || {
+        let account = &st.tube.account;
+        let watch_state = account.get_watch_state(&uid, &vid)?;
+        let subscribed = if is_valid_yt_channel_id(&channel_id) {
+            account.is_subscribed(&uid, &channel_id)?
+        } else {
+            false
+        };
+        let membership = account.video_membership(&uid, &vid)?;
+        Ok((watch_state, subscribed, membership))
+    })
+    .await?;
+    if prefs.resume_enabled {
+        resp.resume_secs = watch_state
+            .filter(|w| !w.completed && w.position_secs >= 5.0)
+            .map(|w| w.position_secs);
+    }
+    resp.subscribed = subscribed;
+    let (in_watch_later, liked, playlist_ids) = membership;
+    resp.in_watch_later = in_watch_later;
+    resp.liked = liked;
+    resp.playlist_ids = playlist_ids;
+    Ok(Json(resp))
+}
+
+fn demo_watch_response(
+    state: &AppState,
+    prefs: &TubePrefs,
+    video_id: &str,
+) -> ApiResult<TubeWatchResponse> {
+    let mut resp = demo::demo_watch(&state.crypto, video_id)
+        .ok_or_else(|| ApiError::NotFound("Video not found".into()))?;
+    let sb = if prefs.sponsorblock.enabled {
+        filter_segments(
+            &resp.sponsor_segments,
+            &prefs.sponsorblock,
+            demo::DEMO_MEDIA_DURATION_SECS,
+        )
+    } else {
+        Default::default()
+    };
+    resp.sponsor_segments = sb.segments;
+    resp.ssai_suspected = sb.ssai_suspected;
+    if prefs.dearrow.titles {
+        resp.video.dearrow_title = demo::demo_dearrow_title(video_id).map(str::to_string);
+    }
+    if !prefs.dearrow.return_dislikes {
+        resp.dislike_count = None;
+    }
+    Ok(resp)
+}
+
+async fn live_watch_response(
+    state: &Arc<AppState>,
+    auth: &TubeAuthUser,
+    prefs: &TubePrefs,
+    video_id: &str,
+    force_refresh: bool,
+) -> ApiResult<TubeWatchResponse> {
+    let tube = &state.tube;
+    let want_branding = prefs.dearrow.titles || prefs.dearrow.thumbnails;
+    let (extracted, segments, branding, dislikes) = tokio::join!(
+        tube.engine.extract_watch(video_id, force_refresh),
+        async {
+            if prefs.sponsorblock.enabled {
+                tube.sponsorblock.fetch_segments(video_id).await.ok()
+            } else {
+                None
+            }
+        },
+        async {
+            if want_branding {
+                tube.branding.dearrow_for(video_id, &tube.cache).await
+            } else {
+                None
+            }
+        },
+        async {
+            if prefs.dearrow.return_dislikes {
+                tube.branding.dislikes_for(video_id, &tube.cache).await
+            } else {
+                None
+            }
+        },
+    );
+    let watch = extracted.map_err(map_yt_error)?;
+    let crypto = &state.crypto;
+    let uid = auth.user_id.as_str();
+    let client = watch.client_profile.key.clone();
+    let mut resp = watch.to_watch_response();
+
+    // Same-origin media URLs.
+    if watch.selection.supports_dash() && !watch.player.is_live {
+        resp.mpd_url = Some(manifest_url(video_id));
+    }
+    if let Some(hls) = watch.player.hls_manifest_url.as_deref() {
+        resp.hls_url = hls_proxy_url(crypto, uid, hls, Some(&client), true);
+    }
+    resp.progressive_url = watch
+        .selection
+        .progressive
+        .as_ref()
+        .and_then(|f| format_stream_url(crypto, uid, video_id, &client, f));
+    resp.audio_only_url = watch
+        .selection
+        .audio_only_m4a
+        .as_ref()
+        .and_then(|f| format_stream_url(crypto, uid, video_id, &client, f));
+
+    // Captions, storyboard, chapter thumbnails, cards.
+    for track in &mut resp.captions {
+        track.vtt_url = caption_proxy_url(video_id, &track.lang, track.is_auto);
+    }
+    if let Some(sb) = resp.storyboard.as_mut() {
+        sb.sheet_urls = sb
+            .sheet_urls
+            .iter()
+            .filter_map(|u| proxied_img_url(crypto, u))
+            .collect();
+    }
+    for chapter in &mut resp.chapters {
+        chapter.thumbnail_url = chapter
+            .thumbnail_url
+            .as_deref()
+            .and_then(|u| proxied_img_url(crypto, u));
+    }
+    sign_video(crypto, &mut resp.video);
+    for v in &mut resp.related {
+        sign_video(crypto, v);
+    }
+
+    // SponsorBlock (filtered against the real duration), DeArrow, dislikes.
+    if let Some(raw) = segments {
+        let lookup = filter_segments(&raw, &prefs.sponsorblock, watch.player.duration_secs());
+        resp.sponsor_segments = lookup.segments;
+        resp.ssai_suspected = lookup.ssai_suspected;
+    }
+    if let Some(b) = branding {
+        if prefs.dearrow.titles {
+            resp.video.dearrow_title = b.title;
+        }
+        if prefs.dearrow.thumbnails {
+            resp.video.dearrow_thumbnail_url = b
+                .thumbnail_url
+                .as_deref()
+                .and_then(|u| proxied_img_url(crypto, u));
+        }
+    }
+    resp.dislike_count = dislikes;
+    Ok(resp)
+}
+
+async fn manifest_handler(
+    State(state): AppStateRef,
+    auth: TubeAuthUser,
+    Path(video_id): Path<String>,
+) -> ApiResult<Response> {
+    require_video_id(&video_id)?;
+    if state.config.demo_mode {
+        return Err(ApiError::NotFound(
+            "Demo videos play progressively; no DASH manifest".into(),
+        ));
+    }
+    let mut watch = state
+        .tube
+        .engine
+        .extract_watch(&video_id, false)
+        .await
+        .map_err(map_yt_error)?;
+    let crypto = &state.crypto;
+    let client = watch.client_profile.key.clone();
+    let mut sealed: HashMap<(u32, String), String> = HashMap::new();
+    for format in watch
+        .selection
+        .video
+        .iter()
+        .chain(watch.selection.audio.iter())
+    {
+        if let Some(url) = format_stream_url(crypto, &auth.user_id, &video_id, &client, format) {
+            sealed.insert((format.itag, format.xtags_hash()), url);
+        }
+    }
+    let sealable = |f: &mchub_youtube::MediaFormat| sealed.contains_key(&(f.itag, f.xtags_hash()));
+    watch.selection.video.retain(sealable);
+    watch.selection.audio.retain(sealable);
+    let tracks = MpdTextTrack::from_captions(&watch.player.captions, |c| {
+        caption_proxy_url(&video_id, &c.lang, c.is_auto)
+    });
+    let mpd = watch
+        .dash_mpd(&tracks, |f| {
+            sealed
+                .get(&(f.itag, f.xtags_hash()))
+                .cloned()
+                .unwrap_or_default()
+        })
+        .ok_or_else(|| ApiError::NotFound("No DASH manifest is available for this video".into()))?;
+    let mut resp = (StatusCode::OK, mpd).into_response();
+    let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/dash+xml"),
+    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    Ok(resp)
+}
+
+// =============================================================================================
+// Comments / search / suggestions / channel / playlist / resolve
+// =============================================================================================
+
+#[derive(Debug, Default, Deserialize)]
+struct CursorQuery {
+    #[serde(default)]
+    cursor: Option<String>,
+}
+
+async fn comments_handler(
+    State(state): AppStateRef,
+    _auth: TubeAuthUser,
+    Path(video_id): Path<String>,
+    Query(query): Query<CursorQuery>,
+) -> ApiResult<Json<TubeCommentsResponse>> {
+    require_video_id(&video_id)?;
+    let cursor = clean_cursor(query.cursor)?;
+    if state.config.demo_mode {
+        let mut page = demo::demo_comments(&video_id)
+            .ok_or_else(|| ApiError::NotFound("Comments are unavailable".into()))?;
+        if cursor.is_some() {
+            page.comments.clear();
+            page.next_cursor = None;
+        }
+        return Ok(Json(page));
+    }
+    let mut page = state
+        .tube
+        .engine
+        .comments(&video_id, cursor.as_deref())
+        .await
+        .map_err(map_yt_error)?;
+    for c in &mut page.comments {
+        c.author_avatar_url = c
+            .author_avatar_url
+            .as_deref()
+            .and_then(|u| proxied_img_url(&state.crypto, u));
+    }
+    Ok(Json(page))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SearchQuery {
+    #[serde(default)]
+    q: Option<String>,
+    #[serde(default)]
+    filter: Option<String>,
+    #[serde(default)]
+    cursor: Option<String>,
+}
+
+async fn search_handler(
+    State(state): AppStateRef,
+    auth: TubeAuthUser,
+    Query(query): Query<SearchQuery>,
+) -> ApiResult<Json<TubeSearchResponse>> {
+    let q = query.q.as_deref().unwrap_or_default().trim().to_string();
+    if q.is_empty() || q.chars().count() > MAX_QUERY_CHARS {
+        return Err(ApiError::BadRequest(
+            "Search query must be 1-200 characters".into(),
+        ));
+    }
+    let filter = query
+        .filter
+        .as_deref()
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let cursor = clean_cursor(query.cursor)?;
+    if let Err(retry) = state.tube.search_limiter.check_and_record(&auth.user_id) {
+        return Err(ApiError::TooManyRequests(format!(
+            "Too many searches; try again in {retry}s"
+        )));
+    }
+    let prefs = load_prefs_or_default(&state, &auth.user_id).await;
+    if state.config.demo_mode {
+        let mut resp = demo::demo_search(&state.crypto, &q, &filter);
+        if cursor.is_some() {
+            resp.items.clear();
+            resp.next_cursor = None;
+        }
+        let (items, removed) =
+            postprocess_search_items(&state, &auth.user_id, &prefs, resp.items).await?;
+        resp.items = items;
+        resp.filtered_out = removed;
+        return Ok(Json(resp));
+    }
+
+    let engine = &state.tube.engine;
+    let mut resp = engine
+        .search(&q, &filter, cursor.as_deref())
+        .await
+        .map_err(map_yt_error)?;
+    for item in &mut resp.items {
+        sign_search_item(&state.crypto, item);
+    }
+    let (mut items, mut removed) = postprocess_search_items(
+        &state,
+        &auth.user_id,
+        &prefs,
+        std::mem::take(&mut resp.items),
+    )
+    .await?;
+    let mut continuations = 0;
+    while items.len() < SEARCH_MIN_ITEMS && removed > 0 && continuations < SEARCH_MAX_CONTINUATIONS
+    {
+        let Some(next) = resp.next_cursor.clone() else {
+            break;
+        };
+        continuations += 1;
+        let Ok(mut more) = engine.search(&q, &filter, Some(&next)).await else {
+            break;
+        };
+        for item in &mut more.items {
+            sign_search_item(&state.crypto, item);
+        }
+        let (kept, more_removed) =
+            postprocess_search_items(&state, &auth.user_id, &prefs, more.items).await?;
+        let seen: HashSet<String> = items.iter().map(search_item_key).collect();
+        items.extend(
+            kept.into_iter()
+                .filter(|item| !seen.contains(&search_item_key(item))),
+        );
+        removed += more_removed;
+        resp.next_cursor = more.next_cursor;
+    }
+    resp.items = items;
+    resp.filtered_out = removed;
+    Ok(Json(resp))
+}
+
+fn search_item_key(item: &TubeSearchItem) -> String {
+    match item {
+        TubeSearchItem::Video(v) => format!("v:{}", v.video_id),
+        TubeSearchItem::Channel(c) => format!("c:{}", c.channel_id),
+        TubeSearchItem::Playlist(p) => format!("p:{}", p.playlist_id),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SuggestionsQuery {
+    #[serde(default)]
+    q: Option<String>,
+}
+
+async fn suggestions_handler(
+    State(state): AppStateRef,
+    _auth: TubeAuthUser,
+    Query(query): Query<SuggestionsQuery>,
+) -> ApiResult<Json<TubeSuggestionsResponse>> {
+    let q = query.q.as_deref().unwrap_or_default().trim().to_string();
+    if q.is_empty() || q.chars().count() > MAX_QUERY_CHARS {
+        return Ok(Json(TubeSuggestionsResponse {
+            query: q,
+            suggestions: Vec::new(),
+        }));
+    }
+    if state.config.demo_mode {
+        return Ok(Json(demo::demo_suggestions(&q)));
+    }
+    let suggestions = state
+        .tube
+        .engine
+        .suggestions(&q)
+        .await
+        .map_err(map_yt_error)?;
+    Ok(Json(TubeSuggestionsResponse {
+        query: q,
+        suggestions,
+    }))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ChannelQuery {
+    #[serde(default)]
+    tab: Option<String>,
+    #[serde(default)]
+    cursor: Option<String>,
+}
+
+async fn channel_handler(
+    State(state): AppStateRef,
+    auth: TubeAuthUser,
+    Path(id_or_handle): Path<String>,
+    Query(query): Query<ChannelQuery>,
+) -> ApiResult<Json<TubeChannelDetail>> {
+    let raw = id_or_handle.trim().to_string();
+    let handle = if raw.starts_with('@') {
+        raw.clone()
+    } else {
+        format!("@{raw}")
+    };
+    if !is_valid_yt_channel_id(&raw) && !is_valid_yt_handle(&handle) {
+        return Err(ApiError::BadRequest("Invalid channel id or handle".into()));
+    }
+    let tab = query
+        .tab
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .unwrap_or("videos")
+        .to_ascii_lowercase();
+    let cursor = clean_cursor(query.cursor)?;
+    let prefs = load_prefs_or_default(&state, &auth.user_id).await;
+
+    let mut detail = if state.config.demo_mode {
+        let channel_id = if is_valid_yt_channel_id(&raw) {
+            raw.clone()
+        } else {
+            demo::demo_channel_by_handle(&state.crypto, &handle)
+                .map(|c| c.channel_id)
+                .ok_or_else(|| ApiError::NotFound("Channel not found".into()))?
+        };
+        let mut detail = demo::demo_channel_detail(&state.crypto, &channel_id, &tab)
+            .ok_or_else(|| ApiError::NotFound("Channel not found".into()))?;
+        if cursor.is_some() {
+            detail.videos.clear();
+            detail.playlists.clear();
+            detail.next_cursor = None;
+        }
+        detail
+    } else {
+        let lookup = if is_valid_yt_channel_id(&raw) {
+            raw.clone()
+        } else {
+            handle.clone()
+        };
+        let mut detail = state
+            .tube
+            .engine
+            .channel(&lookup, &tab, cursor.as_deref())
+            .await
+            .map_err(map_yt_error)?;
+        let crypto = &state.crypto;
+        // Keep the feed cache's channel metadata fresh.
+        if cursor.is_none() && is_valid_yt_channel_id(&detail.channel.channel_id) {
+            let st = Arc::clone(&state);
+            let meta = detail.channel.clone();
+            let _ = blocking(move || {
+                st.tube.cache.upsert_channel(
+                    &super::cache::ChannelMetaUpdate {
+                        channel_id: meta.channel_id.clone(),
+                        name: Some(meta.name.clone()).filter(|n| !n.trim().is_empty()),
+                        handle: meta.handle.clone(),
+                        avatar_url: meta
+                            .avatar_url
+                            .as_deref()
+                            .and_then(super::normalize_stored_img_url),
+                        verified: Some(meta.verified),
+                        subscriber_count_text: meta.subscriber_count_text.clone(),
+                        enriched: true,
+                    },
+                    now_unix(),
+                )
+            })
+            .await;
+        }
+        sign_channel(crypto, &mut detail.channel);
+        detail.banner_url = detail
+            .banner_url
+            .as_deref()
+            .and_then(|u| proxied_img_url(crypto, u));
+        for v in &mut detail.videos {
+            sign_video(crypto, v);
+        }
+        for p in &mut detail.playlists {
+            sign_remote_playlist(crypto, p);
+        }
+        detail
+    };
+
+    let videos = std::mem::take(&mut detail.videos);
+    let (videos, _) = postprocess_videos(
+        &state,
+        &auth.user_id,
+        &prefs,
+        videos,
+        ListMode::AnnotateOnly,
+    )
+    .await?;
+    detail.videos = videos;
+    let st = Arc::clone(&state);
+    let uid = auth.user_id.clone();
+    let channel_id = detail.channel.channel_id.clone();
+    detail.channel.subscribed = blocking(move || {
+        if is_valid_yt_channel_id(&channel_id) {
+            st.tube.account.is_subscribed(&uid, &channel_id)
+        } else {
+            Ok(false)
+        }
+    })
+    .await?;
+    Ok(Json(detail))
+}
+
+async fn remote_playlist_handler(
+    State(state): AppStateRef,
+    auth: TubeAuthUser,
+    Path(playlist_id): Path<String>,
+    Query(query): Query<CursorQuery>,
+) -> ApiResult<Json<TubeRemotePlaylistDetail>> {
+    require_playlist_id(&playlist_id)?;
+    let cursor = clean_cursor(query.cursor)?;
+    let prefs = load_prefs_or_default(&state, &auth.user_id).await;
+    let mut detail = if state.config.demo_mode {
+        let mut detail = demo::demo_remote_playlist(&state.crypto, &playlist_id)
+            .ok_or_else(|| ApiError::NotFound("Playlist not found".into()))?;
+        if cursor.is_some() {
+            detail.items.clear();
+            detail.next_cursor = None;
+        }
+        detail
+    } else {
+        let mut detail = state
+            .tube
+            .engine
+            .playlist(&playlist_id, cursor.as_deref())
+            .await
+            .map_err(map_yt_error)?;
+        sign_remote_playlist(&state.crypto, &mut detail.playlist);
+        for v in &mut detail.items {
+            sign_video(&state.crypto, v);
+        }
+        detail
+    };
+    let items = std::mem::take(&mut detail.items);
+    let (items, _) =
+        postprocess_videos(&state, &auth.user_id, &prefs, items, ListMode::AnnotateOnly).await?;
+    detail.items = items;
+    let st = Arc::clone(&state);
+    let uid = auth.user_id.clone();
+    let pid = playlist_id.clone();
+    detail.playlist.saved =
+        blocking(move || st.tube.account.is_remote_playlist_saved(&uid, &pid)).await?;
+    Ok(Json(detail))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ResolveQuery {
+    #[serde(default)]
+    url: Option<String>,
+}
+
+/// Rewrites engine target paths (`/tube/watch/{id}?t=`) to the web app's canonical routes.
+fn canonical_resolve(mut resolved: TubeResolveResponse) -> TubeResolveResponse {
+    let start = resolved
+        .target_path
+        .split_once("?t=")
+        .and_then(|(_, t)| t.split('&').next())
+        .and_then(|t| t.parse::<u64>().ok())
+        .filter(|t| *t > 0);
+    let id = urlencoding::encode(&resolved.id).into_owned();
+    resolved.target_path = match resolved.kind.as_str() {
+        "short" => format!("/shorts/{id}"),
+        "channel" => format!("/youtube/channel/{id}"),
+        "playlist" => format!("/youtube/playlist?list={id}"),
+        _ => match start {
+            Some(t) => format!("/youtube/watch?v={id}&t={t}"),
+            None => format!("/youtube/watch?v={id}"),
+        },
+    };
+    resolved
+}
+
+fn demo_handle_from_url(url: &str) -> Option<String> {
+    let parsed = url::Url::parse(url).ok()?;
+    let first = parsed.path_segments()?.next()?.to_string();
+    first.starts_with('@').then_some(first)
+}
+
+async fn resolve_handler(
+    State(state): AppStateRef,
+    _auth: TubeAuthUser,
+    Query(query): Query<ResolveQuery>,
+) -> ApiResult<Json<TubeResolveResponse>> {
+    let raw = query.url.as_deref().unwrap_or_default().trim().to_string();
+    if raw.is_empty() || raw.len() > MAX_URL_CHARS {
+        return Err(ApiError::BadRequest("Provide a YouTube URL".into()));
+    }
+    let resolved = if state.config.demo_mode {
+        match resolve_url_locally(&raw).map_err(map_yt_error)? {
+            LocalResolve::Done(r) => r,
+            LocalResolve::NeedsNetwork(url) => {
+                let channel = demo_handle_from_url(&url)
+                    .and_then(|h| demo::demo_channel_by_handle(&state.crypto, &h))
+                    .ok_or_else(|| ApiError::NotFound("Could not resolve that URL".into()))?;
+                TubeResolveResponse {
+                    target_path: String::new(),
+                    kind: "channel".into(),
+                    id: channel.channel_id,
+                }
+            }
+        }
+    } else {
+        state
+            .tube
+            .engine
+            .resolve_url(&raw)
+            .await
+            .map_err(map_yt_error)?
+    };
+    Ok(Json(canonical_resolve(resolved)))
+}
+
+// =============================================================================================
+// Feed
+// =============================================================================================
+
+#[derive(Debug, Default, Deserialize)]
+struct FeedQuery {
+    #[serde(default)]
+    cursor: Option<String>,
+    #[serde(default)]
+    group: Option<String>,
+    #[serde(default)]
+    kinds: Option<String>,
+}
+
+fn parse_kinds(raw: Option<&str>) -> Option<HashSet<TubeVideoKind>> {
+    let kinds: HashSet<TubeVideoKind> = raw?
+        .split(',')
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .map(TubeVideoKind::parse)
+        .collect();
+    (!kinds.is_empty()).then_some(kinds)
+}
+
+async fn feed_handler(
+    State(state): AppStateRef,
+    auth: TubeAuthUser,
+    Query(query): Query<FeedQuery>,
+) -> ApiResult<Json<TubeFeedResponse>> {
+    let cursor = clean_cursor(query.cursor)?;
+    let group = query
+        .group
+        .map(|g| g.trim().to_string())
+        .filter(|g| !g.is_empty());
+    let kinds = parse_kinds(query.kinds.as_deref());
+    let prefs = load_prefs_or_default(&state, &auth.user_id).await;
+    let st = Arc::clone(&state);
+    let uid = auth.user_id.clone();
+    let channel_ids = blocking(move || match group.as_deref() {
+        Some(gid) => st.tube.account.group_channel_ids(&uid, gid),
+        None => st.tube.account.list_subscribed_channel_ids(&uid),
+    })
+    .await?;
+
+    let breaker_open = state.tube.rss_breaker_open();
+    let (videos, next_cursor, health) = if state.config.demo_mode {
+        let ids = (!channel_ids.is_empty()).then_some(channel_ids.as_slice());
+        let videos = if cursor.is_some() {
+            Vec::new()
+        } else {
+            demo::demo_feed(&state.crypto, ids)
+        };
+        let health = TubeFeedHealth {
+            source: "demo".into(),
+            rss_breaker_open: false,
+            stale_channels: 0,
+            total_channels: channel_ids.len(),
+            last_poll_at: unix_to_iso(now_unix()),
+        };
+        (videos, None, health)
+    } else {
+        let parsed_cursor = match cursor.as_deref() {
+            Some(raw) => Some(
+                super::cache::FeedCursor::parse(raw)
+                    .ok_or_else(|| ApiError::BadRequest("Invalid feed cursor".into()))?,
+            ),
+            None => None,
+        };
+        let st = Arc::clone(&state);
+        let ids = channel_ids.clone();
+        let (page, cache_health) = blocking(move || {
+            let now = now_unix();
+            let cache = &st.tube.cache;
+            if ids.is_empty() {
+                return Ok((Default::default(), Default::default()));
+            }
+            cache.ensure_channels(&ids, now)?;
+            let page = cache.feed_page(&ids, parsed_cursor.as_ref(), FEED_PAGE_SIZE)?;
+            let health = cache.feed_health_for(&ids, now)?;
+            Ok((page, health))
+        })
+        .await?;
+        let page: super::cache::FeedPage = page;
+        let cache_health: super::cache::FeedCacheHealth = cache_health;
+        let now = now_unix();
+        let videos: Vec<TubeVideoSummary> = page
+            .rows
+            .iter()
+            .map(|row| row.to_summary(&state.crypto, now))
+            .collect();
+        let health = TubeFeedHealth {
+            source: if breaker_open { "innertube" } else { "rss" }.into(),
+            rss_breaker_open: breaker_open,
+            stale_channels: cache_health.stale_channels,
+            total_channels: cache_health.total_channels,
+            last_poll_at: cache_health.last_poll_at.and_then(unix_to_iso),
+        };
+        (videos, page.next_cursor.map(|c| c.encode()), health)
+    };
+
+    let videos: Vec<TubeVideoSummary> = match &kinds {
+        Some(kinds) => videos
+            .into_iter()
+            .filter(|v| kinds.contains(&v.kind))
+            .collect(),
+        None => videos,
+    };
+    let (items, filtered_out) =
+        postprocess_videos(&state, &auth.user_id, &prefs, videos, ListMode::Filter).await?;
+    Ok(Json(TubeFeedResponse {
+        items,
+        next_cursor,
+        health,
+        filtered_out,
+    }))
+}
+
+async fn feed_refresh_handler(
+    State(state): AppStateRef,
+    auth: TubeAuthUser,
+) -> ApiResult<Json<Value>> {
+    let refreshed = feed::refresh_user_feed(&state, &auth.user_id).await?;
+    Ok(Json(json!({ "refreshed": refreshed })))
+}
+
+// =============================================================================================
+// Subscriptions & groups
+// =============================================================================================
+
+async fn list_subscriptions_handler(
+    State(state): AppStateRef,
+    auth: TubeAuthUser,
+) -> ApiResult<Json<Vec<TubeSubscriptionItem>>> {
+    let st = Arc::clone(&state);
+    let uid = auth.user_id.clone();
+    let items = blocking(move || {
+        let mut items = st.tube.account.list_subscriptions(&uid)?;
+        let ids: Vec<String> = items.iter().map(|s| s.channel_id.clone()).collect();
+        let cached = if ids.is_empty() {
+            HashMap::new()
+        } else {
+            st.tube.cache.get_channels(&ids)?
+        };
+        for item in &mut items {
+            if let Some(ch) = cached.get(&item.channel_id) {
+                if item.last_upload_at.is_none() {
+                    item.last_upload_at = ch.last_upload_at.and_then(unix_to_iso);
+                }
+                if item.avatar_url.is_none() {
+                    item.avatar_url = ch.avatar_url.clone();
+                }
+                if item.name.trim().is_empty() && !ch.name.trim().is_empty() {
+                    item.name = ch.name.clone();
+                }
+            }
+            item.avatar_url = item
+                .avatar_url
+                .as_deref()
+                .and_then(|u| proxied_img_url(&st.crypto, u));
+        }
+        Ok(items)
+    })
+    .await?;
+    Ok(Json(items))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SubscribeBody {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    handle: Option<String>,
+    #[serde(default)]
+    avatar_url: Option<String>,
+    #[serde(default)]
+    verified: Option<bool>,
+    #[serde(default)]
+    notify: Option<bool>,
+}
+
+async fn subscribe_handler(
+    State(state): AppStateRef,
+    auth: TubeAuthUser,
+    Path(channel_id): Path<String>,
+    body: Bytes,
+) -> ApiResult<Json<TubeSubscriptionItem>> {
+    require_channel_id(&channel_id)?;
+    let body: SubscribeBody = if body.iter().all(u8::is_ascii_whitespace) {
+        SubscribeBody::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|e| ApiError::BadRequest(format!("Invalid subscription body: {e}")))?
+    };
+    let mut req = TubeSubscribeRequest {
+        channel_id: channel_id.clone(),
+        name: body.name,
+        handle: body.handle,
+        avatar_url: body.avatar_url,
+        verified: body.verified,
+        notify: body.notify,
+    };
+    if state.config.demo_mode {
+        if let Some(ch) = demo::demo_channels(&state.crypto)
+            .into_iter()
+            .find(|c| c.channel_id == channel_id)
+        {
+            req.name = req.name.or(Some(ch.name));
+            req.handle = req.handle.or(ch.handle);
+            req.avatar_url = req.avatar_url.or(ch.avatar_url);
+            req.verified = req.verified.or(Some(ch.verified));
+        }
+    }
+    let st = Arc::clone(&state);
+    let uid = auth.user_id.clone();
+    let mut item = blocking(move || {
+        let now = now_unix();
+        let cache = &st.tube.cache;
+        if req.name.as_deref().is_none_or(|n| n.trim().is_empty()) {
+            if let Some(ch) = cache.get_channel(&req.channel_id)? {
+                if !ch.name.trim().is_empty() {
+                    req.name = Some(ch.name);
+                }
+                req.avatar_url = req.avatar_url.or(ch.avatar_url);
+                req.handle = req.handle.or(ch.handle);
+            }
+        }
+        let item = st.tube.account.subscribe(&uid, &req)?;
+        cache.ensure_channels(std::slice::from_ref(&req.channel_id), now)?;
+        cache.upsert_channel(
+            &super::cache::ChannelMetaUpdate {
+                channel_id: req.channel_id.clone(),
+                name: req.name.clone().filter(|n| !n.trim().is_empty()),
+                handle: req.handle.clone(),
+                avatar_url: req
+                    .avatar_url
+                    .as_deref()
+                    .and_then(super::normalize_stored_img_url),
+                verified: req.verified,
+                subscriber_count_text: None,
+                enriched: false,
+            },
+            now,
+        )?;
+        Ok(item)
+    })
+    .await?;
+    item.avatar_url = item
+        .avatar_url
+        .as_deref()
+        .and_then(|u| proxied_img_url(&state.crypto, u));
+    feed::spawn_channel_poll(&state, &channel_id);
+    Ok(Json(item))
+}
+
+async fn unsubscribe_handler(
+    State(state): AppStateRef,
+    auth: TubeAuthUser,
+    Path(channel_id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    require_channel_id(&channel_id)?;
+    let st = Arc::clone(&state);
+    let uid = auth.user_id.clone();
+    let removed = blocking(move || st.tube.account.unsubscribe(&uid, &channel_id)).await?;
+    Ok(Json(json!({ "removed": removed })))
+}
+
+async fn list_groups_handler(
+    State(state): AppStateRef,
+    auth: TubeAuthUser,
+) -> ApiResult<Json<Vec<TubeChannelGroup>>> {
+    let st = Arc::clone(&state);
+    let uid = auth.user_id.clone();
+    Ok(Json(
+        blocking(move || st.tube.account.list_groups(&uid)).await?,
+    ))
+}
+
+async fn create_group_handler(
+    State(state): AppStateRef,
+    auth: TubeAuthUser,
+    Json(req): Json<TubeChannelGroupRequest>,
+) -> ApiResult<(StatusCode, Json<TubeChannelGroup>)> {
+    let st = Arc::clone(&state);
+    let uid = auth.user_id.clone();
+    let group = blocking(move || st.tube.account.create_group(&uid, &req)).await?;
+    Ok((StatusCode::CREATED, Json(group)))
+}
+
+async fn update_group_handler(
+    State(state): AppStateRef,
+    auth: TubeAuthUser,
+    Path(group_id): Path<String>,
+    Json(req): Json<TubeChannelGroupRequest>,
+) -> ApiResult<Json<TubeChannelGroup>> {
+    let st = Arc::clone(&state);
+    let uid = auth.user_id.clone();
+    Ok(Json(
+        blocking(move || st.tube.account.update_group(&uid, &group_id, &req)).await?,
+    ))
+}
+
+async fn delete_group_handler(
+    State(state): AppStateRef,
+    auth: TubeAuthUser,
+    Path(group_id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let st = Arc::clone(&state);
+    let uid = auth.user_id.clone();
+    let removed = blocking(move || st.tube.account.delete_group(&uid, &group_id)).await?;
+    Ok(Json(json!({ "removed": removed })))
+}
+
+// =============================================================================================
+// History & progress
+// =============================================================================================
+
+#[derive(Debug, Default, Deserialize)]
+struct HistoryQuery {
+    #[serde(default)]
+    q: Option<String>,
+    #[serde(default)]
+    cursor: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+async fn list_history_handler(
+    State(state): AppStateRef,
+    auth: TubeAuthUser,
+    Query(query): Query<HistoryQuery>,
+) -> ApiResult<Json<TubeHistoryResponse>> {
+    let cursor = clean_cursor(query.cursor)?;
+    let q = query
+        .q
+        .map(|q| q.trim().to_string())
+        .filter(|q| !q.is_empty());
+    if q.as_deref()
+        .is_some_and(|q| q.chars().count() > MAX_QUERY_CHARS)
+    {
+        return Err(ApiError::BadRequest("Search query is too long".into()));
+    }
+    let limit = query
+        .limit
+        .unwrap_or(50)
+        .clamp(1, super::account::TUBE_HISTORY_PAGE_MAX);
+    let st = Arc::clone(&state);
+    let uid = auth.user_id.clone();
+    let mut resp = blocking(move || {
+        st.tube
+            .account
+            .list_history(&uid, q.as_deref(), cursor.as_deref(), limit)
+    })
+    .await?;
+    for item in &mut resp.items {
+        if is_valid_yt_video_id(&item.video_id) {
+            item.thumbnail_url = video_thumbnail_url(&state.crypto, &item.video_id);
+        }
+    }
+    Ok(Json(resp))
+}
+
+async fn clear_history_handler(
+    State(state): AppStateRef,
+    auth: TubeAuthUser,
+) -> ApiResult<Json<Value>> {
+    let st = Arc::clone(&state);
+    let uid = auth.user_id.clone();
+    let cleared = blocking(move || st.tube.account.clear_history(&uid)).await?;
+    Ok(Json(json!({ "cleared": cleared })))
+}
+
+async fn delete_history_item_handler(
+    State(state): AppStateRef,
+    auth: TubeAuthUser,
+    Path(video_id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    require_video_id(&video_id)?;
+    let st = Arc::clone(&state);
+    let uid = auth.user_id.clone();
+    let removed = blocking(move || st.tube.account.delete_history_item(&uid, &video_id)).await?;
+    Ok(Json(json!({ "removed": removed })))
+}
+
+#[derive(Debug, Deserialize)]
+struct PauseHistoryBody {
+    paused: bool,
+}
+
+fn broadcast_prefs(state: &AppState, user_id: &str, env: &TubePrefsEnvelope) {
+    match serde_json::to_string(&env.prefs) {
+        Ok(prefs_json) => state.chat.send_to_user(
+            user_id,
+            WsServerEvent::TubePrefsSynced {
+                revision: env.revision,
+                prefs_json,
+            },
+        ),
+        Err(err) => tracing::warn!(error = %err, "Failed to serialize Tube prefs"),
+    }
+}
+
+async fn pause_history_handler(
+    State(state): AppStateRef,
+    auth: TubeAuthUser,
+    Json(body): Json<PauseHistoryBody>,
+) -> ApiResult<Json<TubePrefsEnvelope>> {
+    let st = Arc::clone(&state);
+    let uid = auth.user_id.clone();
+    let env = private_prefs(
+        blocking(move || st.tube.account.set_history_paused(&uid, body.paused)).await?,
+    );
+    broadcast_prefs(&state, &auth.user_id, &env);
+    Ok(Json(env))
+}
+
+/// `POST /progress`: JSON body, also accepted as `text/plain` from `navigator.sendBeacon`.
+async fn progress_handler(
+    State(state): AppStateRef,
+    auth: TubeAuthUser,
+    body: Bytes,
+) -> ApiResult<Json<Value>> {
+    if body.len() > MAX_PROGRESS_BODY_BYTES {
+        return Err(ApiError::PayloadTooLarge(
+            "Progress body is too large".into(),
+        ));
+    }
+    let req: TubeProgressRequest = serde_json::from_slice(&body)
+        .map_err(|e| ApiError::BadRequest(format!("Invalid progress body: {e}")))?;
+    require_video_id(&req.video_id)?;
+    if !req.position_secs.is_finite() || !req.duration_secs.is_finite() {
+        return Err(ApiError::BadRequest("Invalid playback position".into()));
+    }
+    let origin_device_id = req
+        .device_id
+        .as_deref()
+        .map(|d| super::clean_text(d, 128))
+        .unwrap_or_default();
+    let st = Arc::clone(&state);
+    let uid = auth.user_id.clone();
+    let recorded = blocking(move || st.tube.account.record_progress(&uid, &req)).await?;
+    if let Some(item) = recorded.as_ref() {
+        state.chat.send_to_user(
+            &auth.user_id,
+            WsServerEvent::TubeProgressUpdated {
+                video_id: item.video_id.clone(),
+                position_secs: item.position_secs.round() as i64,
+                duration_secs: item.duration_secs.round() as i64,
+                completed: item.completed,
+                origin_device_id,
+            },
+        );
+    }
+    Ok(Json(json!({ "recorded": recorded.is_some() })))
+}
+
+// =============================================================================================
+// Local playlists
+// =============================================================================================
+
+async fn list_playlists_handler(
+    State(state): AppStateRef,
+    auth: TubeAuthUser,
+) -> ApiResult<Json<Vec<TubePlaylistSummary>>> {
+    let st = Arc::clone(&state);
+    let uid = auth.user_id.clone();
+    let mut playlists = blocking(move || st.tube.account.list_playlists(&uid)).await?;
+    for p in &mut playlists {
+        sign_local_playlist(&state.crypto, p);
+    }
+    Ok(Json(playlists))
+}
+
+async fn create_playlist_handler(
+    State(state): AppStateRef,
+    auth: TubeAuthUser,
+    Json(req): Json<TubeCreatePlaylistRequest>,
+) -> ApiResult<(StatusCode, Json<TubePlaylistSummary>)> {
+    let st = Arc::clone(&state);
+    let uid = auth.user_id.clone();
+    let mut playlist = blocking(move || st.tube.account.create_playlist(&uid, &req)).await?;
+    sign_local_playlist(&state.crypto, &mut playlist);
+    Ok((StatusCode::CREATED, Json(playlist)))
+}
+
+async fn get_playlist_handler(
+    State(state): AppStateRef,
+    auth: TubeAuthUser,
+    Path(playlist_id): Path<String>,
+) -> ApiResult<Json<TubePlaylistDetail>> {
+    let st = Arc::clone(&state);
+    let uid = auth.user_id.clone();
+    let mut detail = blocking(move || st.tube.account.get_playlist(&uid, &playlist_id)).await?;
+    sign_local_playlist_detail(&state.crypto, &mut detail);
+    Ok(Json(detail))
+}
+
+async fn update_playlist_handler(
+    State(state): AppStateRef,
+    auth: TubeAuthUser,
+    Path(playlist_id): Path<String>,
+    Json(req): Json<TubeUpdatePlaylistRequest>,
+) -> ApiResult<Json<TubePlaylistSummary>> {
+    let st = Arc::clone(&state);
+    let uid = auth.user_id.clone();
+    let mut playlist =
+        blocking(move || st.tube.account.update_playlist(&uid, &playlist_id, &req)).await?;
+    sign_local_playlist(&state.crypto, &mut playlist);
+    Ok(Json(playlist))
+}
+
+async fn delete_playlist_handler(
+    State(state): AppStateRef,
+    auth: TubeAuthUser,
+    Path(playlist_id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let st = Arc::clone(&state);
+    let uid = auth.user_id.clone();
+    let removed = blocking(move || st.tube.account.delete_playlist(&uid, &playlist_id)).await?;
+    Ok(Json(json!({ "removed": removed })))
+}
+
+async fn add_playlist_item_handler(
+    State(state): AppStateRef,
+    auth: TubeAuthUser,
+    Path(playlist_id): Path<String>,
+    Json(req): Json<TubePlaylistItemAddRequest>,
+) -> ApiResult<Json<TubePlaylistSummary>> {
+    require_video_id(&req.video_id)?;
+    let st = Arc::clone(&state);
+    let uid = auth.user_id.clone();
+    let mut playlist =
+        blocking(move || st.tube.account.add_playlist_item(&uid, &playlist_id, &req)).await?;
+    sign_local_playlist(&state.crypto, &mut playlist);
+    Ok(Json(playlist))
+}
+
+async fn remove_playlist_item_handler(
+    State(state): AppStateRef,
+    auth: TubeAuthUser,
+    Path((playlist_id, video_id)): Path<(String, String)>,
+) -> ApiResult<Json<Value>> {
+    require_video_id(&video_id)?;
+    let st = Arc::clone(&state);
+    let uid = auth.user_id.clone();
+    let removed = blocking(move || {
+        st.tube
+            .account
+            .remove_playlist_item(&uid, &playlist_id, &video_id)
+    })
+    .await?;
+    Ok(Json(json!({ "removed": removed })))
+}
+
+async fn reorder_playlist_handler(
+    State(state): AppStateRef,
+    auth: TubeAuthUser,
+    Path(playlist_id): Path<String>,
+    Json(req): Json<TubePlaylistItemReorderRequest>,
+) -> ApiResult<Json<TubePlaylistDetail>> {
+    require_video_id(&req.video_id)?;
+    let st = Arc::clone(&state);
+    let uid = auth.user_id.clone();
+    let mut detail = blocking(move || {
+        st.tube
+            .account
+            .reorder_playlist_item(&uid, &playlist_id, &req)
+    })
+    .await?;
+    sign_local_playlist_detail(&state.crypto, &mut detail);
+    Ok(Json(detail))
+}
+
+async fn toggle_builtin_playlist_handler(
+    State(state): AppStateRef,
+    auth: TubeAuthUser,
+    Path(kind): Path<String>,
+    Json(req): Json<TubePlaylistItemAddRequest>,
+) -> ApiResult<Json<Value>> {
+    let kind = match TubePlaylistKind::parse(&kind) {
+        k @ (TubePlaylistKind::WatchLater | TubePlaylistKind::Liked) => k,
+        _ => {
+            return Err(ApiError::BadRequest(
+                "Built-in playlist must be watch_later or liked".into(),
+            ))
+        }
+    };
+    require_video_id(&req.video_id)?;
+    let st = Arc::clone(&state);
+    let uid = auth.user_id.clone();
+    let added = blocking(move || {
+        st.tube
+            .account
+            .toggle_builtin_playlist_item(&uid, kind, &req)
+    })
+    .await?;
+    Ok(Json(json!({ "kind": kind.as_str(), "added": added })))
+}
+
+// =============================================================================================
+// Saved remote playlists
+// =============================================================================================
+
+async fn list_remote_playlists_handler(
+    State(state): AppStateRef,
+    auth: TubeAuthUser,
+) -> ApiResult<Json<Vec<TubeRemotePlaylistSummary>>> {
+    let st = Arc::clone(&state);
+    let uid = auth.user_id.clone();
+    let mut playlists = blocking(move || st.tube.account.list_saved_remote_playlists(&uid)).await?;
+    for p in &mut playlists {
+        sign_remote_playlist(&state.crypto, p);
+        p.saved = true;
+    }
+    Ok(Json(playlists))
+}
+
+async fn save_remote_playlist_handler(
+    State(state): AppStateRef,
+    auth: TubeAuthUser,
+    Json(mut req): Json<TubeRemotePlaylistSummary>,
+) -> ApiResult<Json<TubeRemotePlaylistSummary>> {
+    require_playlist_id(&req.playlist_id)?;
+    req.thumbnail_url = req
+        .thumbnail_url
+        .as_deref()
+        .and_then(super::normalize_stored_img_url);
+    let st = Arc::clone(&state);
+    let uid = auth.user_id.clone();
+    let mut saved = blocking(move || st.tube.account.save_remote_playlist(&uid, &req)).await?;
+    sign_remote_playlist(&state.crypto, &mut saved);
+    saved.saved = true;
+    Ok(Json(saved))
+}
+
+async fn remove_remote_playlist_handler(
+    State(state): AppStateRef,
+    auth: TubeAuthUser,
+    Path(playlist_id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    require_playlist_id(&playlist_id)?;
+    let st = Arc::clone(&state);
+    let uid = auth.user_id.clone();
+    let removed =
+        blocking(move || st.tube.account.remove_remote_playlist(&uid, &playlist_id)).await?;
+    Ok(Json(json!({ "removed": removed })))
+}
+
+// =============================================================================================
+// Prefs, import, export
+// =============================================================================================
+
+async fn get_prefs_handler(
+    State(state): AppStateRef,
+    auth: TubeAuthUser,
+) -> ApiResult<Json<TubePrefsEnvelope>> {
+    let st = Arc::clone(&state);
+    let uid = auth.user_id.clone();
+    Ok(Json(private_prefs(
+        blocking(move || st.tube.account.get_prefs(&uid)).await?,
+    )))
+}
+
+/// `PUT /prefs` accepts a bare `TubePrefs` object or a `{ "prefs": {...} }` envelope.
+async fn put_prefs_handler(
+    State(state): AppStateRef,
+    auth: TubeAuthUser,
+    body: Bytes,
+) -> ApiResult<Json<TubePrefsEnvelope>> {
+    if body.len() > TUBE_MAX_PREFS_BYTES {
+        return Err(ApiError::PayloadTooLarge(
+            "Preferences are too large".into(),
+        ));
+    }
+    let value: Value = serde_json::from_slice(&body)
+        .map_err(|e| ApiError::BadRequest(format!("Invalid preferences: {e}")))?;
+    let inner = match value {
+        Value::Object(mut map) if map.get("prefs").is_some_and(Value::is_object) => {
+            map.remove("prefs").unwrap_or_default()
+        }
+        other => other,
+    };
+    let mut prefs: TubePrefs = serde_json::from_value(inner)
+        .map_err(|e| ApiError::BadRequest(format!("Invalid preferences: {e}")))?;
+    // The SponsorBlock submitter id is server-managed: never accept one from the client.
+    prefs.sponsorblock.user_id = None;
+    let st = Arc::clone(&state);
+    let uid = auth.user_id.clone();
+    let env = private_prefs(blocking(move || st.tube.account.put_prefs(&uid, prefs)).await?);
+    broadcast_prefs(&state, &auth.user_id, &env);
+    Ok(Json(env))
+}
+
+async fn import_subscriptions_handler(
+    State(state): AppStateRef,
+    auth: TubeAuthUser,
+    Json(req): Json<TubeImportSubscriptionsRequest>,
+) -> ApiResult<Json<TubeImportResult>> {
+    let done = req.batch_index.saturating_add(1);
+    let total = req.total_batches.max(done);
+    let st = Arc::clone(&state);
+    let uid = auth.user_id.clone();
+    let result = blocking(move || st.tube.account.import_subscriptions_batch(&uid, &req)).await?;
+    state.chat.send_to_user(
+        &auth.user_id,
+        WsServerEvent::TubeImportProgress {
+            kind: "subscriptions".into(),
+            done,
+            total,
+        },
+    );
+    Ok(Json(result))
+}
+
+async fn import_history_handler(
+    State(state): AppStateRef,
+    auth: TubeAuthUser,
+    Json(req): Json<TubeImportHistoryRequest>,
+) -> ApiResult<Json<TubeImportResult>> {
+    let done = req.batch_index.saturating_add(1);
+    let total = req.total_batches.max(done);
+    let st = Arc::clone(&state);
+    let uid = auth.user_id.clone();
+    let result = blocking(move || st.tube.account.import_history_batch(&uid, &req)).await?;
+    state.chat.send_to_user(
+        &auth.user_id,
+        WsServerEvent::TubeImportProgress {
+            kind: "history".into(),
+            done,
+            total,
+        },
+    );
+    Ok(Json(result))
+}
+
+async fn export_handler(State(state): AppStateRef, auth: TubeAuthUser) -> ApiResult<Response> {
+    let st = Arc::clone(&state);
+    let uid = auth.user_id.clone();
+    let mut payload: TubeExportPayload =
+        blocking(move || st.tube.account.export_user_data(&uid)).await?;
+    payload.prefs.sponsorblock.user_id = None;
+    let mut resp = Json(payload).into_response();
+    let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_static("attachment; filename=\"mchub-youtube-export.json\""),
+    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(resp)
+}
+
+// =============================================================================================
+// SponsorBlock
+// =============================================================================================
+
+#[derive(Debug, Default, Deserialize)]
+struct SegmentsQuery {
+    #[serde(default)]
+    duration: Option<f64>,
+}
+
+async fn segments_handler(
+    State(state): AppStateRef,
+    auth: TubeAuthUser,
+    Path(video_id): Path<String>,
+    Query(query): Query<SegmentsQuery>,
+) -> ApiResult<Json<Value>> {
+    require_video_id(&video_id)?;
+    let prefs = load_prefs_or_default(&state, &auth.user_id).await;
+    if !prefs.sponsorblock.enabled {
+        return Ok(Json(
+            json!({ "video_id": video_id, "segments": [], "ssai_suspected": false }),
+        ));
+    }
+    let (raw, duration) = if state.config.demo_mode {
+        (
+            demo::demo_sponsor_segments(&video_id),
+            demo::DEMO_MEDIA_DURATION_SECS,
+        )
+    } else {
+        (
+            state.tube.sponsorblock.fetch_segments(&video_id).await?,
+            query
+                .duration
+                .filter(|d| d.is_finite() && *d > 0.0)
+                .unwrap_or(0.0),
+        )
+    };
+    let lookup = filter_segments(&raw, &prefs.sponsorblock, duration);
+    Ok(Json(json!({
+        "video_id": video_id,
+        "segments": lookup.segments,
+        "ssai_suspected": lookup.ssai_suspected,
+    })))
+}
+
+async fn sponsorblock_vote_handler(
+    State(state): AppStateRef,
+    auth: TubeAuthUser,
+    Json(req): Json<SponsorVoteRequest>,
+) -> ApiResult<Json<Value>> {
+    if !matches!(req.vote_type, 0 | 1 | 20) {
+        return Err(ApiError::BadRequest("vote_type must be 0, 1 or 20".into()));
+    }
+    let uuid = req.uuid.trim().to_string();
+    if uuid.is_empty() || uuid.len() > 128 || !uuid.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return Err(ApiError::BadRequest("Invalid segment id".into()));
+    }
+    if state.config.demo_mode {
+        return Ok(Json(json!({ "ok": true, "demo": true })));
+    }
+    let st = Arc::clone(&state);
+    let uid = auth.user_id.clone();
+    let sb_user = blocking(move || st.tube.account.ensure_sponsorblock_user_id(&uid)).await?;
+    state
+        .tube
+        .sponsorblock
+        .vote_segment(&uuid, req.vote_type, &sb_user)
+        .await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn sponsorblock_submit_handler(
+    State(state): AppStateRef,
+    auth: TubeAuthUser,
+    Json(req): Json<SponsorSubmitRequest>,
+) -> ApiResult<Json<Value>> {
+    validate_submission(&req)?;
+    if state.config.demo_mode {
+        return Ok(Json(json!({ "ok": true, "demo": true, "uuids": [] })));
+    }
+    let st = Arc::clone(&state);
+    let uid = auth.user_id.clone();
+    let sb_user = blocking(move || st.tube.account.ensure_sponsorblock_user_id(&uid)).await?;
+    let uuids = state
+        .tube
+        .sponsorblock
+        .submit_segment(&req, &sb_user)
+        .await?;
+    state.tube.sponsorblock.invalidate_video(&req.video_id);
+    Ok(Json(json!({ "ok": true, "uuids": uuids })))
+}
+
+// =============================================================================================
+// Watch parties
+// =============================================================================================
+
+fn party_code(raw: &str) -> ApiResult<String> {
+    normalize_party_code(raw).ok_or_else(|| ApiError::NotFound("Watch party not found".into()))
+}
+
+async fn list_parties_handler(
+    State(state): AppStateRef,
+    _auth: TubeAuthUser,
+) -> Json<Vec<TubePartyRoomState>> {
+    Json(state.tube.party.list_rooms())
+}
+
+async fn create_party_handler(
+    State(state): AppStateRef,
+    auth: TubeAuthUser,
+    Json(req): Json<TubePartyCreateRequest>,
+) -> ApiResult<(StatusCode, Json<TubePartyRoomState>)> {
+    require_video_id(&req.video_id)?;
+    let room = state.tube.party.create_room(&auth.user, &req)?;
+    TubePartyHub::broadcast_room_state(&state.chat, &room);
+    Ok((StatusCode::CREATED, Json(room)))
+}
+
+async fn get_party_handler(
+    State(state): AppStateRef,
+    _auth: TubeAuthUser,
+    Path(code): Path<String>,
+) -> ApiResult<Json<TubePartyRoomState>> {
+    let code = party_code(&code)?;
+    state
+        .tube
+        .party
+        .get_room(&code)
+        .map(Json)
+        .ok_or_else(|| ApiError::NotFound("Watch party not found".into()))
+}
+
+async fn join_party_handler(
+    State(state): AppStateRef,
+    auth: TubeAuthUser,
+    Path(code): Path<String>,
+) -> ApiResult<Json<TubePartyRoomState>> {
+    let code = party_code(&code)?;
+    let room = state.tube.party.join_room(&code, &auth.user)?;
+    TubePartyHub::broadcast_room_state(&state.chat, &room);
+    Ok(Json(room))
+}
+
+async fn leave_party_handler(
+    State(state): AppStateRef,
+    auth: TubeAuthUser,
+    Path(code): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let code = party_code(&code)?;
+    let room = state.tube.party.leave_room(&code, &auth.user_id);
+    if let Some(room) = room.as_ref() {
+        TubePartyHub::broadcast_room_state_to(&state.chat, room, &[auth.user_id.as_str()]);
+    }
+    Ok(Json(json!({ "left": true, "room": room })))
+}
+
+async fn control_party_handler(
+    State(state): AppStateRef,
+    auth: TubeAuthUser,
+    Path(code): Path<String>,
+    Json(req): Json<TubePartyControlRequest>,
+) -> ApiResult<Json<TubePartyRoomState>> {
+    let code = party_code(&code)?;
+    if let Some(vid) = req.video_id.as_deref() {
+        require_video_id(vid)?;
+    }
+    let room = state.tube.party.apply_control(&code, &auth.user_id, &req)?;
+    TubePartyHub::broadcast_room_state(&state.chat, &room);
+    Ok(Json(room))
+}
+
+// =============================================================================================
+// Archive ("Save to Jellyfin")
+// =============================================================================================
+
+async fn list_archive_handler(
+    State(state): AppStateRef,
+    auth: TubeAuthUser,
+) -> ApiResult<Json<Vec<TubeArchiveJob>>> {
+    let st = Arc::clone(&state);
+    let uid = auth.user_id.clone();
+    Ok(Json(
+        blocking(move || st.tube.archive.list_jobs(&uid)).await?,
+    ))
+}
+
+async fn create_archive_handler(
+    State(state): AppStateRef,
+    auth: TubeAuthUser,
+    Json(req): Json<TubeArchiveRequest>,
+) -> ApiResult<(StatusCode, Json<TubeArchiveJob>)> {
+    require_video_id(&req.video_id)?;
+    let audio_only = req.audio_only.unwrap_or(false);
+    let chunk = state.config.tube.range_chunk_bytes.max(64 * 1024);
+    let opts =
+        ArchiveRunOptions::from_config(&state.config.tube, state.config.demo_mode, audio_only)
+            .with_downloader(state.tube.archive_downloader(chunk));
+    if !opts.is_configured() {
+        return Err(ApiError::with_code(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "tube_archive_not_configured",
+            "Archiving is not configured (set TUBE_ARCHIVE_DIR)",
+        ));
+    }
+    let st = Arc::clone(&state);
+    let uid = auth.user_id.clone();
+    let job = blocking(move || st.tube.archive.create_job(&uid, &req)).await?;
+    spawn_archive_job(state.tube.archive.clone(), job.clone(), opts);
+    Ok((StatusCode::ACCEPTED, Json(job)))
+}
+
+async fn get_archive_handler(
+    State(state): AppStateRef,
+    auth: TubeAuthUser,
+    Path(job_id): Path<String>,
+) -> ApiResult<Json<TubeArchiveJob>> {
+    let st = Arc::clone(&state);
+    let uid = auth.user_id.clone();
+    blocking(move || st.tube.archive.get_job(&uid, &job_id))
+        .await?
+        .map(Json)
+        .ok_or_else(|| ApiError::NotFound("Archive job not found".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonicalizes_resolve_targets() {
+        let r = canonical_resolve(TubeResolveResponse {
+            target_path: "/tube/watch/dQw4w9WgXcQ?t=42".into(),
+            kind: "video".into(),
+            id: "dQw4w9WgXcQ".into(),
+        });
+        assert_eq!(r.target_path, "/youtube/watch?v=dQw4w9WgXcQ&t=42");
+        let r = canonical_resolve(TubeResolveResponse {
+            target_path: "/tube/channel/UC_x5XG1OV2P6uZZ5FSM9Ttw".into(),
+            kind: "channel".into(),
+            id: "UC_x5XG1OV2P6uZZ5FSM9Ttw".into(),
+        });
+        assert_eq!(r.target_path, "/youtube/channel/UC_x5XG1OV2P6uZZ5FSM9Ttw");
+        let r = canonical_resolve(TubeResolveResponse {
+            target_path: "/tube/playlist/PL590L5WQmH8dsxxjXuVgJ6".into(),
+            kind: "playlist".into(),
+            id: "PL590L5WQmH8dsxxjXuVgJ6".into(),
+        });
+        assert_eq!(
+            r.target_path,
+            "/youtube/playlist?list=PL590L5WQmH8dsxxjXuVgJ6"
+        );
+        let r = canonical_resolve(TubeResolveResponse {
+            target_path: "/tube/watch/dQw4w9WgXcQ".into(),
+            kind: "short".into(),
+            id: "dQw4w9WgXcQ".into(),
+        });
+        assert_eq!(r.target_path, "/shorts/dQw4w9WgXcQ");
+    }
+
+    #[test]
+    fn parses_feed_kinds() {
+        let kinds = parse_kinds(Some("video, short")).expect("kinds");
+        assert!(kinds.contains(&TubeVideoKind::Video) && kinds.contains(&TubeVideoKind::Short));
+        assert!(parse_kinds(Some(" , ")).is_none());
+        assert!(parse_kinds(None).is_none());
+    }
+}

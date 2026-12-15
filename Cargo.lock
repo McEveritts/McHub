@@ -1779,7 +1779,6 @@ dependencies = [
 name = "mchub-youtube"
 version = "0.2.1"
 dependencies = [
- "anyhow",
  "base64 0.23.1",
  "bytes",
  "chrono",

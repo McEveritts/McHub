@@ -22,6 +22,7 @@ use crate::api::{
 };
 use crate::components::{instance_host_info, Avatar, Chip, Dot};
 use crate::icons::{Icon, IconName};
+use crate::tube::{TubePlayerMode, TubeUiContext};
 use crate::{modals, pages, read_storage, save_storage, AppContext, Route};
 
 const RECONNECT_BACKOFF_MS: [u32; 5] = [1_000, 2_000, 4_000, 8_000, 15_000];
@@ -87,6 +88,35 @@ pub(crate) enum RemoteNavDecision {
         summary: String,
         device_label: String,
     },
+    /// Another device is on a YouTube page: offer "Continue here" through the YouTube
+    /// player context instead of navigating (and never start playback on this device).
+    TubeHandoff {
+        path: String,
+        device_label: String,
+    },
+}
+
+/// `.af-shell` classes for the immersive flag and the persistent YouTube player's mode.
+pub(crate) fn shell_class(immersive: bool, tube_mode: TubePlayerMode) -> &'static str {
+    match (immersive, tube_mode) {
+        (false, TubePlayerMode::Off) => "af-shell",
+        (false, TubePlayerMode::Theater) => "af-shell af-shell--tube-theater",
+        (false, TubePlayerMode::Mini) => "af-shell af-shell--tube-mini",
+        (true, TubePlayerMode::Off) => "af-shell af-shell--immersive",
+        (true, TubePlayerMode::Theater) => "af-shell af-shell--immersive af-shell--tube-theater",
+        (true, TubePlayerMode::Mini) => "af-shell af-shell--immersive af-shell--tube-mini",
+    }
+}
+
+/// The YouTube video id `path` plays, if it is a YouTube watch or Shorts path.
+fn tube_video_id(path: &str) -> Option<String> {
+    if !crate::tube::is_youtube_path(path) {
+        return None;
+    }
+    match crate::tube::parse_tube_view(path) {
+        crate::tube::TubeView::Watch { video_id, .. } => Some(video_id),
+        _ => None,
+    }
 }
 
 pub(crate) fn is_watch_path(path: &str) -> bool {
@@ -118,6 +148,11 @@ fn is_safe_internal_sync_path(path: &str) -> bool {
 ///   to `/watch/{id}` and spawning duplicate streams; it offers a non-disruptive Continue banner.
 /// - Non-navigation preference updates (`route_activity_changed == false`, e.g. synced player
 ///   prefs or theme changes) never trigger navigation or re-open a dismissed continuity offer.
+/// - A YouTube page on another device NEVER navigates (or auto-plays) here: it becomes a
+///   [`RemoteNavDecision::TubeHandoff`] "Continue here" offer.
+/// - While YouTube plays on this device (`playing_tube_locally`, theater or mini player),
+///   mirroring never navigates away; it offers Continue instead.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn decide_remote_navigation(
     current_path: &str,
     remote_path: &str,
@@ -126,6 +161,7 @@ pub(crate) fn decide_remote_navigation(
     follow_live_devices: bool,
     editing_form_or_modal: bool,
     route_activity_changed: bool,
+    playing_tube_locally: bool,
 ) -> RemoteNavDecision {
     if !route_activity_changed
         || !is_safe_internal_sync_path(remote_path)
@@ -144,8 +180,25 @@ pub(crate) fn decide_remote_navigation(
         }
     }
 
+    let device_label = if origin_device_label.trim().is_empty() {
+        "another device".to_string()
+    } else {
+        origin_device_label.trim().to_string()
+    };
+
+    if crate::tube::is_youtube_path(remote_path) {
+        let remote_video = tube_video_id(remote_path);
+        if remote_video.is_some() && remote_video == tube_video_id(current_path) {
+            return RemoteNavDecision::Ignore;
+        }
+        return RemoteNavDecision::TubeHandoff {
+            path: remote_path.to_string(),
+            device_label,
+        };
+    }
+
     let involves_watch = is_watch_path(current_path) || is_watch_path(remote_path);
-    if follow_live_devices && !editing_form_or_modal && !involves_watch {
+    if follow_live_devices && !editing_form_or_modal && !involves_watch && !playing_tube_locally {
         return RemoteNavDecision::AutoNavigate(remote_path.to_string());
     }
 
@@ -153,11 +206,6 @@ pub(crate) fn decide_remote_navigation(
         Route::from_path(remote_path).title().to_string()
     } else {
         remote_summary.trim().to_string()
-    };
-    let device_label = if origin_device_label.trim().is_empty() {
-        "another device".to_string()
-    } else {
-        origin_device_label.trim().to_string()
     };
     RemoteNavDecision::OfferContinuity {
         path: remote_path.to_string(),
@@ -393,10 +441,12 @@ struct WsManagerState {
     session_probe_in_flight: bool,
     socket: Option<WebSocket>,
     closures: Option<WsClosures>,
+    /// The shell's YouTube player context: receives `Tube*` events and remote handoffs.
+    tube_ui: Option<TubeUiContext>,
 }
 
 impl WsManagerState {
-    fn new() -> Self {
+    fn new(tube_ui: Option<TubeUiContext>) -> Self {
         Self {
             generation: 0,
             socket_id: 0,
@@ -407,6 +457,7 @@ impl WsManagerState {
             session_probe_in_flight: false,
             socket: None,
             closures: None,
+            tube_ui,
         }
     }
 }
@@ -737,14 +788,14 @@ fn connect_ws(state: Rc<RefCell<WsManagerState>>, ctx: AppContext, gen: u64, att
 
     let state_msg = Rc::clone(&state);
     let onmessage = Closure::<dyn FnMut(MessageEvent)>::new(move |ev: MessageEvent| {
-        let seq = {
+        let (seq, tube_ui) = {
             let mut guard = state_msg.borrow_mut();
             if guard.generation != gen || guard.socket_id != socket_id {
                 return;
             }
             guard.last_inbound_ms = monotonic_ms();
             guard.in_seq = guard.in_seq.wrapping_add(1);
-            guard.in_seq
+            (guard.in_seq, guard.tube_ui)
         };
 
         let Some(text) = ev.data().as_string() else {
@@ -801,6 +852,8 @@ fn connect_ws(state: Rc<RefCell<WsManagerState>>, ctx: AppContext, gen: u64, att
                     let follow = ctx.follow_live_devices.get_untracked();
                     // The DOM probe only matters when this device would follow.
                     let editing = follow && route_activity_changed && is_editing_form_or_modal(ctx);
+                    let playing_tube_locally =
+                        tube_ui.is_some_and(|tube| tube.is_playing_locally());
                     match decide_remote_navigation(
                         &current_path,
                         state.last_path.as_str(),
@@ -809,6 +862,7 @@ fn connect_ws(state: Rc<RefCell<WsManagerState>>, ctx: AppContext, gen: u64, att
                         follow,
                         editing,
                         route_activity_changed,
+                        playing_tube_locally,
                     ) {
                         RemoteNavDecision::Ignore => {}
                         RemoteNavDecision::AutoNavigate(target) => {
@@ -823,6 +877,11 @@ fn connect_ws(state: Rc<RefCell<WsManagerState>>, ctx: AppContext, gen: u64, att
                             device_label,
                         } => {
                             ctx.offer_continuity(path, summary, device_label);
+                        }
+                        RemoteNavDecision::TubeHandoff { path, device_label } => {
+                            if let Some(tube) = tube_ui {
+                                tube.handle_remote_tube_path(&path, &device_label);
+                            }
                         }
                     }
                 }
@@ -964,6 +1023,30 @@ fn connect_ws(state: Rc<RefCell<WsManagerState>>, ctx: AppContext, gen: u64, att
                         let _ = ctx.unread_chat_count.try_set(total);
                     }
                 });
+            }
+            WsServerEvent::TubeStatusUpdated { tube } => {
+                let changed = ctx
+                    .session
+                    .with_untracked(|s| s.as_ref().is_some_and(|sess| sess.tube != *tube));
+                if changed {
+                    let updated = tube.clone();
+                    ctx.session.update(|s| {
+                        if let Some(sess) = s.as_mut() {
+                            sess.tube = updated;
+                        }
+                    });
+                }
+                if let Some(tube_ui) = tube_ui {
+                    tube_ui.handle_ws_event(&parsed);
+                }
+            }
+            WsServerEvent::TubeProgressUpdated { .. }
+            | WsServerEvent::TubePrefsSynced { .. }
+            | WsServerEvent::TubeImportProgress { .. }
+            | WsServerEvent::TubePartyUpdated { .. } => {
+                if let Some(tube_ui) = tube_ui {
+                    tube_ui.handle_ws_event(&parsed);
+                }
             }
             _ => {}
         }
@@ -1157,8 +1240,12 @@ pub fn navigate_back_from_watch(ctx: AppContext) {
 #[component]
 fn AuthenticatedShell() -> impl IntoView {
     let ctx = crate::app();
+    // One YouTube player context per signed-in shell, shared by `<TubePlayerHost />`,
+    // `<TubePage />`, the WebSocket hub and logout.
+    let tube_ui = crate::tube::provide_tube_context();
     let is_immersive = Memo::new(move |_| ctx.route.get().is_immersive());
-    let ws_state = StoredValue::new_local(Rc::new(RefCell::new(WsManagerState::new())));
+    let ws_state =
+        StoredValue::new_local(Rc::new(RefCell::new(WsManagerState::new(Some(tube_ui)))));
     let ops_drawer_open = RwSignal::new(false);
     let ops_initial_tab = RwSignal::new(None::<crate::admin_pulse::OpsTab>);
     let sessions_modal_open = RwSignal::new(false);
@@ -1189,6 +1276,12 @@ fn AuthenticatedShell() -> impl IntoView {
     });
     let session_user_memo =
         Memo::new(move |_| ctx.session.with(|s| s.as_ref().map(|x| x.user.clone())));
+    // Server-wide YouTube switch and this user's access (`TubeStatus::allowed` folds in both).
+    let tube_allowed = Memo::new(move |_| {
+        ctx.session
+            .with(|s| s.as_ref().is_some_and(|x| x.tube.allowed))
+    });
+    let tube_mode = Memo::new(move |_| tube_ui.mode.get());
 
     // Track dual-segment foldables (`data-fold="dual"`) and refresh device profile on resize.
     update_fold_dom_and_profile(ctx);
@@ -1543,16 +1636,7 @@ fn AuthenticatedShell() -> impl IntoView {
     };
 
     view! {
-        <div
-            class=move || {
-                if is_immersive.get() {
-                    "af-shell af-shell--immersive"
-                } else {
-                    "af-shell"
-                }
-            }
-            data-ui="v2"
-        >
+        <div class=move || shell_class(is_immersive.get(), tube_mode.get()) data-ui="v2">
             <Show when=move || !is_immersive.get()>
             <a class="af-skip-link" href="#main-content">"Skip to content"</a>
             <aside
@@ -1598,6 +1682,11 @@ fn AuthenticatedShell() -> impl IntoView {
                 <nav class="af-sidebar-nav" aria-label="Primary">
                     {nav_row(Route::Home, "/", IconName::Home, "af-nav-home")}
                     {nav_row(Route::Library, "/library", IconName::Library, "af-nav-library")}
+                    {move || {
+                        tube_allowed.get().then(|| {
+                            nav_row(Route::Tube, "/feed/subscriptions", IconName::Play, "af-nav-tube")
+                        })
+                    }}
                     {nav_row(Route::Epg, "/epg", IconName::Calendar, "af-nav-epg")}
                     {nav_row(Route::Requests, "/requests", IconName::Compass, "af-nav-seerr")}
                     {nav_row(Route::Discuss, "/discuss", IconName::MessageSquare, "af-nav-discuss")}
@@ -2511,6 +2600,26 @@ fn AuthenticatedShell() -> impl IntoView {
                                                     role="menuitem"
                                                     on:click=move |_| {
                                                         account_open.set(false);
+                                                        ctx.navigate("/issues");
+                                                    }
+                                                >
+                                                    <Icon name=IconName::CircleAlert class="af-icon--sm" />
+                                                    <span>"Help & Fixes"</span>
+                                                    {move || {
+                                                        let c = ctx.open_issues_count.get();
+                                                        (c > 0).then(|| {
+                                                            let text = if c > 99 { "99+".to_string() } else { format!("{c} open") };
+                                                            view! { <Chip tone="warn" xs=true class="mh-menu-value">{text}</Chip> }
+                                                        })
+                                                    }}
+                                                </button>
+
+                                                <button
+                                                    type="button"
+                                                    class="mh-menu-item"
+                                                    role="menuitem"
+                                                    on:click=move |_| {
+                                                        account_open.set(false);
                                                         ctx.navigate("/guide");
                                                     }
                                                 >
@@ -2680,6 +2789,10 @@ fn AuthenticatedShell() -> impl IntoView {
                     <modals::AnnouncementBanner pinned_only=true />
                 </Show>
 
+                // Persistent YouTube player: a sibling of <main>, so its <video> never leaves
+                // the DOM when routes change (theater on watch pages, mini player elsewhere).
+                <crate::tube::player_host::TubePlayerHost />
+
                 <main
                     id="main-content"
                     tabindex="-1"
@@ -2726,6 +2839,7 @@ fn AuthenticatedShell() -> impl IntoView {
                         Route::Guide => view! { <pages::guide::GuidePage /> }.into_any(),
                         Route::Login => view! { <pages::login::LoginPage /> }.into_any(),
                         Route::Watch => view! { <pages::watch::WatchPage /> }.into_any(),
+                        Route::Tube => view! { <pages::tube::TubePage /> }.into_any(),
                     }}
                 </main>
             </div>
@@ -2763,6 +2877,26 @@ fn AuthenticatedShell() -> impl IntoView {
                     <Icon name=IconName::Library />
                     <span>{Route::Library.short_title()}</span>
                 </button>
+
+                // With YouTube on, the dock stays at five tabs: YouTube takes Help's place
+                // (Help & Fixes stays one tap away in the account menu).
+                <Show when=move || tube_allowed.get()>
+                    <button
+                        type="button"
+                        class=move || {
+                            if ctx.route.get() == Route::Tube {
+                                "af-mobile-nav-btn af-nav-tube af-mobile-nav-active"
+                            } else {
+                                "af-mobile-nav-btn af-nav-tube"
+                            }
+                        }
+                        aria-current=move || (ctx.route.get() == Route::Tube).then_some("page")
+                        on:click=move |_| ctx.navigate("/feed/subscriptions")
+                    >
+                        <Icon name=IconName::Play />
+                        <span>{Route::Tube.short_title()}</span>
+                    </button>
+                </Show>
 
                 <button
                     type="button"
@@ -2811,40 +2945,42 @@ fn AuthenticatedShell() -> impl IntoView {
                     <span>{Route::Discuss.short_title()}</span>
                 </button>
 
-                <button
-                    type="button"
-                    class=move || {
-                        if ctx.route.get() == Route::Issues {
-                            "af-mobile-nav-btn af-mobile-nav-active"
-                        } else {
-                            "af-mobile-nav-btn"
+                <Show when=move || !tube_allowed.get()>
+                    <button
+                        type="button"
+                        class=move || {
+                            if ctx.route.get() == Route::Issues {
+                                "af-mobile-nav-btn af-mobile-nav-active"
+                            } else {
+                                "af-mobile-nav-btn"
+                            }
                         }
-                    }
-                    aria-current=move || (ctx.route.get() == Route::Issues).then_some("page")
-                    aria-label=move || {
-                        let c = ctx.open_issues_count.get();
-                        if c > 0 {
-                            format!("Help & Fixes, {c} open")
-                        } else {
-                            "Help & Fixes".to_string()
-                        }
-                    }
-                    on:click=move |_| ctx.navigate("/issues")
-                >
-                    <span class="af-mobile-nav-icon">
-                        <Icon name=IconName::CircleAlert />
-                        {move || {
+                        aria-current=move || (ctx.route.get() == Route::Issues).then_some("page")
+                        aria-label=move || {
                             let c = ctx.open_issues_count.get();
-                            (c > 0).then(|| {
-                                let text = if c > 99 { "99+".to_string() } else { c.to_string() };
-                                view! {
-                                    <span class="af-mobile-nav-count" aria-hidden="true">{text}</span>
-                                }
-                            })
-                        }}
-                    </span>
-                    <span>{Route::Issues.short_title()}</span>
-                </button>
+                            if c > 0 {
+                                format!("Help & Fixes, {c} open")
+                            } else {
+                                "Help & Fixes".to_string()
+                            }
+                        }
+                        on:click=move |_| ctx.navigate("/issues")
+                    >
+                        <span class="af-mobile-nav-icon">
+                            <Icon name=IconName::CircleAlert />
+                            {move || {
+                                let c = ctx.open_issues_count.get();
+                                (c > 0).then(|| {
+                                    let text = if c > 99 { "99+".to_string() } else { c.to_string() };
+                                    view! {
+                                        <span class="af-mobile-nav-count" aria-hidden="true">{text}</span>
+                                    }
+                                })
+                            }}
+                        </span>
+                        <span>{Route::Issues.short_title()}</span>
+                    </button>
+                </Show>
             </nav>
             </Show>
 
@@ -2962,8 +3098,9 @@ pub fn AppShell() -> impl IntoView {
 mod tests {
     use super::{
         current_device_activity_summary, decide_remote_navigation, is_watch_path, ping_answered,
-        RemoteNavDecision,
+        shell_class, RemoteNavDecision,
     };
+    use crate::tube::TubePlayerMode;
     use crate::Route;
     use mchub_models::UserWorkspaceState;
 
@@ -3014,6 +3151,7 @@ mod tests {
                 true,
                 false,
                 true,
+                false,
             ),
             RemoteNavDecision::OfferContinuity {
                 path: "/discuss?channel=movies".to_string(),
@@ -3033,6 +3171,7 @@ mod tests {
                 true,
                 false,
                 true,
+                false,
             ),
             RemoteNavDecision::OfferContinuity {
                 path: "/watch/movie-42".to_string(),
@@ -3051,6 +3190,7 @@ mod tests {
                 true,
                 false,
                 true,
+                false,
             ),
             RemoteNavDecision::Ignore
         );
@@ -3065,6 +3205,7 @@ mod tests {
                 true,
                 false,
                 true,
+                false,
             ),
             RemoteNavDecision::OfferContinuity {
                 path: "/watch/ep-2".to_string(),
@@ -3083,6 +3224,7 @@ mod tests {
                 true,
                 false,
                 true,
+                false,
             ),
             RemoteNavDecision::AutoNavigate("/issues?status=open".to_string())
         );
@@ -3097,6 +3239,7 @@ mod tests {
                 true,
                 true,
                 true,
+                false,
             ),
             RemoteNavDecision::OfferContinuity {
                 path: "/discuss?channel=tv".to_string(),
@@ -3107,7 +3250,16 @@ mod tests {
 
         // 7. Prefs-only updates (`route_activity_changed == false`) never navigate or re-pop banner.
         assert_eq!(
-            decide_remote_navigation("/", "/issues", "Help & Fixes", "Laptop", true, false, false,),
+            decide_remote_navigation(
+                "/",
+                "/issues",
+                "Help & Fixes",
+                "Laptop",
+                true,
+                false,
+                false,
+                false,
+            ),
             RemoteNavDecision::Ignore
         );
 
@@ -3122,11 +3274,164 @@ mod tests {
             "/issues\r\nInject",
         ] {
             assert_eq!(
-                decide_remote_navigation("/", bad, "Evil", "Other", true, false, true),
+                decide_remote_navigation("/", bad, "Evil", "Other", true, false, true, false),
                 RemoteNavDecision::Ignore,
                 "path {bad:?} must be ignored"
             );
         }
+    }
+
+    #[test]
+    fn remote_youtube_paths_offer_handoff_and_never_navigate_or_autoplay() {
+        // A YouTube video on another device never auto-plays here, even with the mirror on.
+        assert_eq!(
+            decide_remote_navigation(
+                "/",
+                "/watch?v=dQw4w9WgXcQ",
+                "YouTube",
+                "Phone",
+                true,
+                false,
+                true,
+                false,
+            ),
+            RemoteNavDecision::TubeHandoff {
+                path: "/watch?v=dQw4w9WgXcQ".to_string(),
+                device_label: "Phone".to_string(),
+            }
+        );
+        // Browsing YouTube elsewhere is offered too, never mirrored.
+        assert_eq!(
+            decide_remote_navigation(
+                "/library",
+                "/feed/subscriptions",
+                "",
+                "  ",
+                true,
+                false,
+                true,
+                false,
+            ),
+            RemoteNavDecision::TubeHandoff {
+                path: "/feed/subscriptions".to_string(),
+                device_label: "another device".to_string(),
+            }
+        );
+        // The same video already open here (another offset) is ignored.
+        assert_eq!(
+            decide_remote_navigation(
+                "/watch?v=dQw4w9WgXcQ&t=30",
+                "/youtube/watch?v=dQw4w9WgXcQ",
+                "YouTube",
+                "Phone",
+                true,
+                false,
+                true,
+                true,
+            ),
+            RemoteNavDecision::Ignore
+        );
+        // Jellyfin `/watch/{id}` is not a YouTube path and keeps its own Continue offer.
+        assert_eq!(
+            decide_remote_navigation(
+                "/",
+                "/watch/movie-42",
+                "Watching · Dune",
+                "TV",
+                true,
+                false,
+                true,
+                false,
+            ),
+            RemoteNavDecision::OfferContinuity {
+                path: "/watch/movie-42".to_string(),
+                summary: "Watching · Dune".to_string(),
+                device_label: "TV".to_string(),
+            }
+        );
+        // Prefs-only updates never raise a handoff.
+        assert_eq!(
+            decide_remote_navigation(
+                "/",
+                "/watch?v=dQw4w9WgXcQ",
+                "YouTube",
+                "Phone",
+                true,
+                false,
+                false,
+                false,
+            ),
+            RemoteNavDecision::Ignore
+        );
+    }
+
+    #[test]
+    fn local_youtube_playback_is_never_force_navigated_by_the_mirror() {
+        // Mini player running on Library: a mirrored move offers Continue instead.
+        assert_eq!(
+            decide_remote_navigation(
+                "/library",
+                "/issues?status=open",
+                "Help & Fixes",
+                "Laptop",
+                true,
+                false,
+                true,
+                true,
+            ),
+            RemoteNavDecision::OfferContinuity {
+                path: "/issues?status=open".to_string(),
+                summary: "Help & Fixes".to_string(),
+                device_label: "Laptop".to_string(),
+            }
+        );
+        // Theater on a YouTube watch page is exempt like Jellyfin `/watch/{id}`.
+        assert!(matches!(
+            decide_remote_navigation(
+                "/watch?v=dQw4w9WgXcQ",
+                "/discuss",
+                "Chat",
+                "Laptop",
+                true,
+                false,
+                true,
+                false,
+            ),
+            RemoteNavDecision::OfferContinuity { .. }
+        ));
+        // Without local playback the mirror still follows.
+        assert_eq!(
+            decide_remote_navigation(
+                "/library",
+                "/issues?status=open",
+                "Help & Fixes",
+                "Laptop",
+                true,
+                false,
+                true,
+                false,
+            ),
+            RemoteNavDecision::AutoNavigate("/issues?status=open".to_string())
+        );
+    }
+
+    #[test]
+    fn shell_class_tracks_immersive_and_tube_player_mode() {
+        assert_eq!(shell_class(false, TubePlayerMode::Off), "af-shell");
+        assert_eq!(
+            shell_class(false, TubePlayerMode::Mini),
+            "af-shell af-shell--tube-mini"
+        );
+        assert_eq!(
+            shell_class(false, TubePlayerMode::Theater),
+            "af-shell af-shell--tube-theater"
+        );
+        assert_eq!(
+            shell_class(true, TubePlayerMode::Off),
+            "af-shell af-shell--immersive"
+        );
+        assert!(shell_class(true, TubePlayerMode::Mini).contains("af-shell--tube-mini"));
+        assert!(shell_class(true, TubePlayerMode::Theater).contains("af-shell--immersive"));
     }
 
     #[test]

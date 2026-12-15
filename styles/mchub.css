@@ -137,6 +137,19 @@
   --af-ts-lg: 19px;
   --af-ts-xl: 25px;
 
+  /* SponsorBlock category colours (seek-bar segments & settings swatches). The bar
+     sits over video in both themes, so both themes share SponsorBlock's palette. */
+  --af-sb-sponsor: #00d400;
+  --af-sb-selfpromo: #ffff00;
+  --af-sb-interaction: #cc00ff;
+  --af-sb-intro: #00ffff;
+  --af-sb-outro: #0202ed;
+  --af-sb-preview: #008fd6;
+  --af-sb-filler: #7300ff;
+  --af-sb-music: #ff9900;
+  --af-sb-highlight: #ff1684;
+  --af-sb-exclusive: #008a5c;
+
   /* Structural & foldable layout tokens (--mh-* prefix preserves 1:1 --af-* parity) */
   --mh-header-h: 56px;
   --mh-dock-h: 60px;
@@ -149,6 +162,21 @@
   --mh-fold-top: 50dvh;
   --mh-fold-bottom: 50dvh;
   --mh-hinge-v-gap: 0px;
+
+  /* Persistent YouTube player. Over-video chrome stays dark in both themes (--mh-*,
+     outside the --af-* dark/light mirror). --mh-bottom-stack is the height the mini
+     player claims above the bottom edge (or the phone dock); toasts sit above it. */
+  --mh-tube-bg: #000000;
+  --mh-tube-bar: rgb(7 9 14 / 0.86);
+  --mh-tube-fg: #f1f5f9;
+  --mh-tube-muted: #cbd5e1;
+  --mh-tube-track: rgb(241 245 249 / 0.24);
+  --mh-tube-buffered: rgb(241 245 249 / 0.44);
+  --mh-tube-fill: #818cf8;
+  --mh-tube-mini-w: 360px;
+  --mh-tube-mini-bar-h: 52px;
+  --mh-tube-mini-h: calc(var(--mh-tube-mini-w) * 9 / 16 + var(--mh-tube-mini-bar-h));
+  --mh-bottom-stack: 0px;
 }
 
 html[data-theme="dark"] {
@@ -258,6 +286,18 @@ html[data-theme="light"] {
   --af-ts-md: 16px;
   --af-ts-lg: 19px;
   --af-ts-xl: 25px;
+
+  /* SponsorBlock palette: identical in both themes (the seek bar sits over video). */
+  --af-sb-sponsor: #00d400;
+  --af-sb-selfpromo: #ffff00;
+  --af-sb-interaction: #cc00ff;
+  --af-sb-intro: #00ffff;
+  --af-sb-outro: #0202ed;
+  --af-sb-preview: #008fd6;
+  --af-sb-filler: #7300ff;
+  --af-sb-music: #ff9900;
+  --af-sb-highlight: #ff1684;
+  --af-sb-exclusive: #008a5c;
 }
 
 /* Pre-hydration system light palette when no explicit data-theme attribute is set.
@@ -1534,7 +1574,8 @@ b {
 .af-toast-host {
   position: fixed;
   right: calc(16px + env(safe-area-inset-right, 0px));
-  bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+  /* --mh-bottom-stack lifts toasts above the YouTube mini player. */
+  bottom: calc(16px + env(safe-area-inset-bottom, 0px) + var(--mh-bottom-stack));
   z-index: 95; /* Above .mh-backdrop--nested (90); below .af-skip-link (100). */
   display: flex;
   flex-direction: column;
@@ -11265,7 +11306,7 @@ html[data-theme="light"] .mh-ops-card .af-v2-facts {
   }
 
   .af-toast-host {
-    bottom: calc(var(--mh-dock-h) + env(safe-area-inset-bottom, 0px) + 12px);
+    bottom: calc(var(--mh-dock-h) + env(safe-area-inset-bottom, 0px) + 12px + var(--mh-bottom-stack));
     right: calc(12px + env(safe-area-inset-right, 0px));
     left: calc(12px + env(safe-area-inset-left, 0px));
     max-width: none;
@@ -24364,3 +24405,1466 @@ html[data-text-size="large"] .mh-epg {
   }
 }
 
+
+/* ============================================================================
+   Native YouTube frontend (Tube)
+   Persistent player host (theater / mini / off), over-video chrome, pages,
+   cards, watch layout, and foldable postures. The host is a flex child of
+   .af-shell-main right before <main>, so its <video> survives every route.
+   ============================================================================ */
+
+/* Play glyph is a triangle: nudge it onto the optical centre of the rail icons. */
+.af-nav-tube .af-nav-icon svg {
+  transform: translateX(1px);
+}
+
+/* ---- Player host ---------------------------------------------------------- */
+
+.mh-tube-host {
+  position: relative;
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  background-color: var(--mh-tube-bg);
+  color: var(--mh-tube-fg);
+}
+
+/* Off: nothing to show, but the <video> element stays in the DOM. */
+.mh-tube-host--off {
+  display: none;
+}
+
+.mh-tube-host--theater {
+  width: 100%;
+  border-bottom: 1px solid var(--af-v2-border-subtle);
+}
+
+.mh-tube-host--theater .mh-tube-stage {
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  max-height: min(72dvh, calc(100dvh - var(--mh-header-h) - env(safe-area-inset-top, 0px) - 160px));
+  min-height: 180px;
+}
+
+.mh-tube-host--mini {
+  position: fixed;
+  right: calc(16px + env(safe-area-inset-right, 0px));
+  bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+  z-index: 38; /* Under popovers (50), menus (60) and modal backdrops (70+). */
+  width: var(--mh-tube-mini-w);
+  max-width: calc(100vw - 32px);
+  overflow: hidden;
+  border: 1px solid var(--af-v2-overlay-border);
+  border-radius: var(--af-radius-lg);
+  background-color: var(--af-surface-overlay);
+  box-shadow: var(--af-v2-shadow-popover);
+}
+
+.mh-tube-host--mini .mh-tube-stage {
+  width: 100%;
+  aspect-ratio: 16 / 9;
+}
+
+/* The mini player is a preview: its bar carries play, expand and close. */
+.mh-tube-host--mini .mh-tube-controls,
+.mh-tube-host--mini .mh-tube-sb-prompt,
+.mh-tube-host--mini .mh-tube-storyboard {
+  display: none;
+}
+
+/* Jellyfin's full-screen player owns the viewport. */
+.af-shell--immersive .mh-tube-host--mini {
+  display: none;
+}
+
+/* Toasts and the last rows of a page clear the mini player. */
+.af-shell--tube-mini,
+html:has(.af-shell--tube-mini) {
+  --mh-bottom-stack: calc(var(--mh-tube-mini-h) + 12px);
+}
+
+html:has(.af-shell--tube-mini.af-shell--immersive) {
+  --mh-bottom-stack: 0px;
+}
+
+.af-shell--tube-mini .af-main-scroll:not(.af-main-scroll--locked)::after {
+  content: "";
+  flex: 0 0 var(--mh-bottom-stack);
+}
+
+.af-shell--tube-mini .af-main-scroll--locked:not(.af-main-scroll--immersive) {
+  padding-bottom: var(--mh-bottom-stack);
+}
+
+/* ---- Stage & video -------------------------------------------------------- */
+
+.mh-tube-stage {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 0;
+  overflow: hidden;
+  background-color: var(--mh-tube-bg);
+  color: var(--mh-tube-fg);
+  isolation: isolate;
+}
+
+/* Over-video chrome stays dark when the app is light. */
+html[data-theme="light"] .mh-tube-stage {
+  color-scheme: dark;
+  --af-surface-overlay: #111624;
+  --af-row-hover: #0e131d;
+  --af-fg-primary: #f1f5f9;
+  --af-fg-secondary: #cbd5e1;
+  --af-fg-muted: #a2b1c6;
+  --af-v2-surface-1: #0c1018;
+  --af-v2-surface-2: #121826;
+  --af-v2-surface-3: #182032;
+  --af-v2-overlay-border: #313d55;
+  --af-v2-btn-fill: rgba(117, 159, 254, 0.10);
+  --af-v2-btn-fill-hover: #1b2436;
+  --af-v2-accent: #818cf8;
+  --af-v2-accent-fg: #a5b4fc;
+  --af-v2-accent-soft: rgba(99, 102, 241, 0.14);
+  --af-v2-accent-tint: rgba(99, 102, 241, 0.20);
+}
+
+.mh-tube-video {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  background-color: var(--mh-tube-bg);
+}
+
+/* Captions are native TextTrack cues (they keep working in iOS fullscreen and PiP):
+   a flat solid plate, never a text shadow. */
+video.mh-tube-video::cue {
+  background-color: rgb(7 9 14 / 0.85);
+  color: #f1f5f9;
+  font-family: var(--af-font-ui);
+  line-height: 1.35;
+}
+
+.mh-tube-audio-cover {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 16px;
+  background-color: var(--mh-tube-bg);
+  color: var(--mh-tube-muted);
+  font-size: var(--af-ts-sm);
+  text-align: center;
+}
+
+.mh-tube-audio-cover-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-width: min(90%, 480px);
+  min-width: 0;
+}
+
+.mh-tube-audio-cover-copy > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mh-tube-audio-cover-copy > span:first-child {
+  color: var(--mh-tube-fg);
+  font-size: var(--af-ts-base);
+  font-weight: 600;
+}
+
+.mh-tube-audio-cover img {
+  display: block;
+  max-width: min(60%, 360px);
+  max-height: 70%;
+  aspect-ratio: 16 / 9;
+  object-fit: cover;
+  border-radius: var(--af-radius-md);
+}
+
+/* ---- Controls ------------------------------------------------------------- */
+
+.mh-tube-controls {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px 12px 6px;
+  background-color: var(--mh-tube-bar);
+  color: var(--mh-tube-fg);
+  transition: opacity 160ms ease;
+}
+
+/* The host marks itself idle while playback runs untouched (pointer, touch or focus
+   wakes it), so the chrome steps off the picture and the cursor hides. */
+.mh-tube-host[data-idle="true"][data-playing="true"] .mh-tube-controls {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.mh-tube-host[data-idle="true"][data-playing="true"] .mh-tube-stage {
+  cursor: none;
+}
+
+/* Larger captions (per-device preference). */
+.mh-tube-host[data-caption-size="large"] video.mh-tube-video::cue {
+  font-size: 130%;
+}
+
+/* Element fullscreen targets the host: the stage fills the screen. */
+.mh-tube-host:fullscreen,
+.mh-tube-host[data-fullscreen="true"] {
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  border-radius: 0;
+  background-color: var(--mh-tube-bg);
+}
+
+.mh-tube-host:fullscreen .mh-tube-stage,
+.mh-tube-host[data-fullscreen="true"] .mh-tube-stage {
+  flex: 1 1 auto;
+  width: 100%;
+  height: 100%;
+  max-height: none;
+  aspect-ratio: auto;
+}
+
+.mh-tube-host:fullscreen .mh-tube-mini-bar {
+  display: none;
+}
+
+/* Wide (theater) preference: the stage may take more of the viewport height. */
+.mh-tube-host--theater[data-wide="true"] .mh-tube-stage {
+  max-height: min(82dvh, calc(100dvh - var(--mh-header-h) - env(safe-area-inset-top, 0px) - 96px));
+}
+
+/* Loading, buffering and error states sit centred on the picture. */
+.mh-tube-status {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  pointer-events: none;
+}
+
+.mh-tube-status > * {
+  max-width: min(440px, 100%);
+  pointer-events: auto;
+}
+
+.mh-tube-still-watching {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background-color: rgb(7 9 14 / 0.72);
+}
+
+.mh-tube-still-watching > * {
+  max-width: min(440px, 100%);
+}
+
+.mh-tube-seek {
+  position: relative;
+  display: flex;
+  align-items: center;
+  height: 20px;
+  cursor: pointer;
+  touch-action: none;
+}
+
+.mh-tube-seek-track {
+  position: relative;
+  width: 100%;
+  height: 4px;
+  background-color: var(--mh-tube-track);
+  transition: height 120ms ease;
+}
+
+.mh-tube-seek:hover .mh-tube-seek-track,
+.mh-tube-seek:focus-visible .mh-tube-seek-track,
+.mh-tube-seek:focus-within .mh-tube-seek-track {
+  height: 6px;
+}
+
+.mh-tube-seek:focus-visible {
+  outline: 2px solid var(--af-v2-accent-fg);
+  outline-offset: 2px;
+}
+
+.mh-tube-seek-buf,
+.mh-tube-seek-fill,
+.mh-tube-seek-sb {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  transform-origin: left center;
+  pointer-events: none;
+}
+
+.mh-tube-seek-buf {
+  background-color: var(--mh-tube-buffered);
+}
+
+.mh-tube-seek-fill {
+  z-index: 1;
+  background-color: var(--mh-tube-fill);
+}
+
+/* Segments stay visible over played progress. */
+.mh-tube-seek-sb {
+  z-index: 2;
+  min-width: 2px;
+  background-color: var(--mh-sb-color, var(--af-sb-sponsor));
+}
+
+.mh-tube-seek-sb[data-sb-cat="sponsor"],
+.mh-tube-sb-toast[data-sb-cat="sponsor"],
+.mh-tube-sb-prompt[data-sb-cat="sponsor"] {
+  --mh-sb-color: var(--af-sb-sponsor);
+}
+
+.mh-tube-seek-sb[data-sb-cat="selfpromo"],
+.mh-tube-sb-toast[data-sb-cat="selfpromo"],
+.mh-tube-sb-prompt[data-sb-cat="selfpromo"] {
+  --mh-sb-color: var(--af-sb-selfpromo);
+}
+
+.mh-tube-seek-sb[data-sb-cat="interaction"],
+.mh-tube-sb-toast[data-sb-cat="interaction"],
+.mh-tube-sb-prompt[data-sb-cat="interaction"] {
+  --mh-sb-color: var(--af-sb-interaction);
+}
+
+.mh-tube-seek-sb[data-sb-cat="intro"],
+.mh-tube-sb-toast[data-sb-cat="intro"],
+.mh-tube-sb-prompt[data-sb-cat="intro"] {
+  --mh-sb-color: var(--af-sb-intro);
+}
+
+.mh-tube-seek-sb[data-sb-cat="outro"],
+.mh-tube-sb-toast[data-sb-cat="outro"],
+.mh-tube-sb-prompt[data-sb-cat="outro"] {
+  --mh-sb-color: var(--af-sb-outro);
+}
+
+.mh-tube-seek-sb[data-sb-cat="preview"],
+.mh-tube-sb-toast[data-sb-cat="preview"],
+.mh-tube-sb-prompt[data-sb-cat="preview"] {
+  --mh-sb-color: var(--af-sb-preview);
+}
+
+.mh-tube-seek-sb[data-sb-cat="filler"],
+.mh-tube-sb-toast[data-sb-cat="filler"],
+.mh-tube-sb-prompt[data-sb-cat="filler"] {
+  --mh-sb-color: var(--af-sb-filler);
+}
+
+.mh-tube-seek-sb[data-sb-cat="music_offtopic"],
+.mh-tube-sb-toast[data-sb-cat="music_offtopic"],
+.mh-tube-sb-prompt[data-sb-cat="music_offtopic"] {
+  --mh-sb-color: var(--af-sb-music);
+}
+
+.mh-tube-seek-sb[data-sb-cat="poi_highlight"],
+.mh-tube-sb-toast[data-sb-cat="poi_highlight"],
+.mh-tube-sb-prompt[data-sb-cat="poi_highlight"] {
+  --mh-sb-color: var(--af-sb-highlight);
+}
+
+.mh-tube-seek-sb[data-sb-cat="exclusive_access"],
+.mh-tube-sb-toast[data-sb-cat="exclusive_access"],
+.mh-tube-sb-prompt[data-sb-cat="exclusive_access"] {
+  --mh-sb-color: var(--af-sb-exclusive);
+}
+
+/* Highlight is a point: a 4px marker that stands above the bar. */
+.mh-tube-seek-sb[data-sb-cat="poi_highlight"] {
+  z-index: 3;
+  top: -2px;
+  bottom: -2px;
+  width: 4px;
+  min-width: 4px;
+  transform: translateX(-50%);
+}
+
+/* Chapter boundaries: a 2px notch cut through the bar. */
+.mh-tube-seek-chapter {
+  position: absolute;
+  top: -1px;
+  bottom: -1px;
+  z-index: 4;
+  width: 2px;
+  background-color: var(--mh-tube-bg);
+  transform: translateX(-50%);
+  pointer-events: none;
+}
+
+.mh-tube-seek-thumb {
+  position: absolute;
+  top: 50%;
+  z-index: 5;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background-color: var(--mh-tube-fill);
+  transform: translate(-50%, -50%) scale(0);
+  transition: transform 120ms ease;
+  pointer-events: none;
+}
+
+.mh-tube-seek:hover .mh-tube-seek-thumb,
+.mh-tube-seek:focus-visible .mh-tube-seek-thumb,
+.mh-tube-seek:focus-within .mh-tube-seek-thumb,
+.mh-tube-seek[data-dragging="true"] .mh-tube-seek-thumb {
+  transform: translate(-50%, -50%) scale(1);
+}
+
+@media (hover: none) {
+  .mh-tube-seek-thumb {
+    transform: translate(-50%, -50%) scale(1);
+  }
+}
+
+/* Storyboard hover preview above the seek point. The frame's size and sprite offset
+   arrive as single-property style:* bindings (strict CSP). */
+.mh-tube-storyboard {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  z-index: 6;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  transform: translateX(-50%);
+  pointer-events: none;
+}
+
+.mh-tube-storyboard-frame {
+  max-width: 40vw;
+  border: 1px solid rgb(241 245 249 / 0.24);
+  border-radius: var(--af-radius-sm);
+  background-color: var(--mh-tube-bg);
+  background-repeat: no-repeat;
+}
+
+.mh-tube-storyboard-time {
+  padding: 0 6px;
+  border-radius: var(--af-radius-control);
+  background-color: var(--mh-tube-bar);
+  color: var(--mh-tube-fg);
+  font-size: var(--af-ts-xs);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.mh-tube-controls-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 40px;
+  min-width: 0;
+  color: var(--mh-tube-fg);
+  font-size: var(--af-ts-sm);
+}
+
+.mh-tube-controls-row :is(button, .af-v2-icon-btn) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-width: 40px;
+  height: 40px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--af-radius-sm);
+  background-color: transparent;
+  color: var(--mh-tube-fg);
+  font-size: var(--af-ts-sm);
+  font-weight: 500;
+  transition: background-color 120ms ease;
+}
+
+.mh-tube-controls-row :is(button, .af-v2-icon-btn):hover:not(:disabled) {
+  background-color: rgb(241 245 249 / 0.14);
+  color: var(--mh-tube-fg);
+}
+
+.mh-tube-controls-row :is(button, .af-v2-icon-btn):focus-visible {
+  outline: 2px solid var(--af-v2-accent-fg);
+  outline-offset: -2px;
+}
+
+.mh-tube-controls-row :is(button, .af-v2-icon-btn)[aria-pressed="true"] {
+  color: var(--af-v2-accent-fg);
+}
+
+.mh-tube-controls-spacer {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.mh-tube-volume {
+  width: 80px;
+  min-width: 0;
+  height: 40px;
+  margin: 0 4px;
+  accent-color: var(--mh-tube-fill);
+  background: transparent;
+  cursor: pointer;
+}
+
+/* Phones and tablets use hardware volume. */
+@media (hover: none) {
+  .mh-tube-volume {
+    display: none;
+  }
+}
+
+.mh-tube-menu {
+  position: relative;
+}
+
+/* An open player menu stacks above the SponsorBlock toast and prompt. */
+.mh-tube-controls:has(.mh-tube-menu > .mh-popover) {
+  z-index: 5;
+}
+
+.mh-tube-menu > .mh-popover {
+  top: auto;
+  right: 0;
+  bottom: calc(100% + 8px);
+  left: auto;
+  width: min(280px, calc(100vw - 32px));
+  max-height: min(360px, 60dvh);
+  padding: 4px;
+  gap: 2px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.mh-tube-controls-row time,
+.mh-tube-controls-row .mh-tube-time {
+  padding: 0 6px;
+  color: var(--mh-tube-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* ---- SponsorBlock toast & prompt (over video) ------------------------------ */
+
+/* The layer only groups the toast (left) and the prompt (right); both are placed on
+   the stage above the controls. */
+.mh-tube-sb-toast,
+.mh-tube-sb-prompt {
+  position: absolute;
+  bottom: 72px;
+  z-index: 3;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: calc(100% - 24px);
+  min-height: 40px;
+  padding: 3px 4px 3px 12px;
+  border: 1px solid rgb(241 245 249 / 0.16);
+  border-left: 3px solid var(--mh-sb-color, var(--af-sb-sponsor));
+  border-radius: var(--af-radius-sm);
+  background-color: var(--mh-tube-bar);
+  color: var(--mh-tube-fg);
+  font-size: var(--af-ts-sm);
+  animation: mh-toast-in 160ms ease;
+}
+
+.mh-tube-sb-toast {
+  left: 12px;
+}
+
+.mh-tube-sb-toast > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mh-tube-sb-toast .af-v2-icon-btn {
+  width: 32px;
+  height: 32px;
+  background-color: transparent;
+  color: var(--mh-tube-fg);
+}
+
+.mh-tube-sb-toast .af-v2-icon-btn:hover:not(:disabled) {
+  background-color: rgb(241 245 249 / 0.14);
+}
+
+button.mh-tube-sb-prompt {
+  right: 12px;
+  padding: 0 14px 0 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+
+button.mh-tube-sb-prompt:hover {
+  background-color: rgb(24 32 50 / 0.94);
+}
+
+button.mh-tube-sb-prompt:focus-visible {
+  outline: 2px solid var(--af-v2-accent-fg);
+  outline-offset: 2px;
+}
+
+/* ---- Mini bar --------------------------------------------------------------- */
+
+.mh-tube-mini-bar {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  min-height: var(--mh-tube-mini-bar-h);
+  padding: 6px 6px 6px 12px;
+  background-color: var(--af-surface-overlay);
+  color: var(--af-fg-primary);
+  font-size: var(--af-ts-sm);
+}
+
+/* Title + channel: one button that expands the player back to its watch page. */
+.mh-tube-mini-copy {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+  min-width: 0;
+  padding: 2px 4px 2px 0;
+  border: 0;
+  border-radius: var(--af-radius-control);
+  background-color: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.mh-tube-mini-copy:focus-visible {
+  outline: 2px solid var(--af-v2-accent);
+  outline-offset: 2px;
+}
+
+.mh-tube-mini-copy > .mh-tube-card-title,
+.mh-tube-mini-copy > .mh-tube-card-meta {
+  display: block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mh-tube-mini-copy > .mh-tube-card-title {
+  font-size: var(--af-ts-sm);
+}
+
+.mh-tube-mini-copy > .mh-tube-card-meta {
+  font-size: var(--af-ts-xs);
+}
+
+.mh-tube-mini-bar > .af-v2-icon-btn {
+  flex: 0 0 auto;
+}
+
+/* ---- Handoff ("Continue here") ------------------------------------------- */
+
+.mh-tube-handoff-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 8px 8px 8px 12px;
+  border: 1px solid var(--af-v2-accent-hairline);
+  border-radius: var(--af-radius-md);
+  background-color: var(--af-v2-accent-soft);
+  color: var(--af-fg-primary);
+  font-size: var(--af-ts-sm);
+}
+
+.mh-tube-handoff-bar > :first-child {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+/* ---- Page, sub-navigation & search --------------------------------------- */
+
+.mh-tube-page {
+  min-width: 0;
+  gap: 20px;
+}
+
+.mh-tube-subnav,
+.mh-tube-group-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+  padding-bottom: 2px;
+}
+
+.mh-tube-subnav::-webkit-scrollbar,
+.mh-tube-group-bar::-webkit-scrollbar {
+  display: none;
+}
+
+.mh-tube-subnav > :is(a, button),
+.mh-tube-group-bar > :is(a, button) {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 34px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: var(--af-radius-sm);
+  background-color: var(--af-v2-btn-fill);
+  color: var(--af-fg-secondary);
+  font-size: var(--af-ts-sm);
+  font-weight: 500;
+  white-space: nowrap;
+  text-decoration: none;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.mh-tube-subnav > :is(a, button):hover,
+.mh-tube-group-bar > :is(a, button):hover {
+  background-color: var(--af-v2-btn-fill-hover);
+  color: var(--af-fg-primary);
+}
+
+.mh-tube-subnav > :is([aria-current="page"], [aria-pressed="true"], [aria-selected="true"]),
+.mh-tube-group-bar > :is([aria-current="page"], [aria-pressed="true"], [aria-selected="true"]) {
+  background-color: var(--af-v2-accent-tint);
+  color: var(--af-v2-accent-fg);
+  font-weight: 600;
+}
+
+.mh-tube-search-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.mh-tube-search-row > :is(input, .af-v2-input, .af-v2-search) {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.mh-tube-suggestions {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  right: 0;
+  z-index: 50;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: min(360px, 50dvh);
+  margin: 0;
+  padding: 4px;
+  overflow-y: auto;
+  list-style: none;
+  border: 1px solid var(--af-v2-overlay-border);
+  border-radius: var(--af-radius-md);
+  background-color: var(--af-surface-overlay);
+  box-shadow: var(--af-v2-shadow-popover);
+}
+
+.mh-tube-suggestions > :is(li, button, a, [role="option"]) {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--af-radius-sm);
+  background-color: transparent;
+  color: var(--af-fg-primary);
+  font-size: var(--af-ts-base);
+  text-align: left;
+  cursor: pointer;
+}
+
+.mh-tube-suggestions > :is(li, button, a, [role="option"]):hover,
+.mh-tube-suggestions > [aria-selected="true"] {
+  background-color: var(--af-row-hover);
+}
+
+/* ---- Grids, lists & cards ------------------------------------------------- */
+
+.mh-tube-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 248px), 1fr));
+  gap: 24px 16px;
+  min-width: 0;
+}
+
+.mh-tube-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.mh-tube-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  border-radius: var(--af-radius-md);
+  color: inherit;
+  text-decoration: none;
+}
+
+.mh-tube-card:focus-visible,
+.mh-tube-card :is(a, button).mh-tube-thumb:focus-visible {
+  outline: 2px solid var(--af-v2-accent);
+  outline-offset: 2px;
+}
+
+.mh-tube-list .mh-tube-card {
+  flex-direction: row;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.mh-tube-list .mh-tube-thumb {
+  width: clamp(140px, 38%, 360px);
+}
+
+.mh-tube-thumb {
+  position: relative;
+  flex: 0 0 auto;
+  display: block;
+  aspect-ratio: 16 / 9;
+  overflow: hidden;
+  border-radius: var(--af-radius-md);
+  background-color: var(--af-v2-surface-2);
+}
+
+.mh-tube-thumb-img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  transition: opacity 160ms ease;
+}
+
+.mh-tube-card:hover .mh-tube-thumb-img {
+  opacity: 0.9;
+}
+
+.mh-tube-duration,
+.mh-tube-live-badge {
+  position: absolute;
+  right: 6px;
+  bottom: 6px;
+  z-index: 1;
+  padding: 1px 5px;
+  border-radius: var(--af-radius-control);
+  background-color: var(--af-v2-media-tag-bg);
+  color: var(--af-v2-media-tag-fg);
+  font-size: var(--af-ts-xs);
+  font-weight: 600;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+}
+
+.mh-tube-live-badge {
+  color: var(--af-v2-media-tag-bad);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.mh-tube-card-progress {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 2;
+  height: 3px;
+  background-color: rgb(241 245 249 / 0.32);
+  pointer-events: none;
+}
+
+.mh-tube-card-progress-fill {
+  height: 100%;
+  background-color: var(--af-v2-accent);
+}
+
+.mh-tube-card-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.mh-tube-card-title {
+  display: -webkit-box;
+  margin: 0;
+  text-decoration: none;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  color: var(--af-fg-primary);
+  font-size: var(--af-ts-base);
+  font-weight: 600;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+a.mh-tube-card-title:hover {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.mh-tube-card-meta {
+  margin: 0;
+  color: var(--af-fg-muted);
+  font-size: var(--af-ts-sm);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.mh-tube-card-meta a {
+  color: inherit;
+  text-decoration: none;
+}
+
+.mh-tube-card-meta a:hover {
+  color: var(--af-fg-primary);
+  text-decoration: underline;
+}
+
+.mh-tube-card .mh-tube-actions {
+  gap: 2px;
+}
+
+/* Channel results show a round avatar. */
+.mh-tube-card[data-kind="channel"] .mh-tube-thumb {
+  width: 96px;
+  aspect-ratio: 1;
+  border-radius: 50%;
+}
+
+.mh-tube-grid .mh-tube-card[data-kind="channel"] {
+  align-items: center;
+  text-align: center;
+}
+
+.mh-tube-card--watched .mh-tube-thumb-img {
+  opacity: 0.55;
+}
+
+.mh-tube-card--watched .mh-tube-card-title {
+  color: var(--af-fg-secondary);
+}
+
+/* ---- Watch layout ---------------------------------------------------------- */
+
+.mh-tube-watch-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(300px, 400px);
+  align-items: start;
+  gap: 24px;
+  min-width: 0;
+}
+
+.mh-tube-watch-main {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+
+.mh-tube-watch-main h1 {
+  margin: 0;
+  font-size: var(--af-ts-lg);
+  font-weight: 600;
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+}
+
+.mh-tube-watch-rail {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.mh-tube-watch-rail .mh-tube-list .mh-tube-thumb,
+.mh-tube-watch-rail > .mh-tube-card .mh-tube-thumb {
+  width: 168px;
+}
+
+.mh-tube-watch-rail > .mh-tube-card {
+  flex-direction: row;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.mh-tube-watch-rail .mh-tube-card-title {
+  font-size: var(--af-ts-sm);
+}
+
+.mh-tube-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.mh-tube-chapters {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 360px;
+  margin: 0;
+  padding: 6px;
+  overflow-y: auto;
+  list-style: none;
+  border-radius: var(--af-radius-lg);
+  background-color: var(--af-v2-surface-1);
+}
+
+.mh-tube-chapters :is(button, a) {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 40px;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: var(--af-radius-sm);
+  background-color: transparent;
+  color: var(--af-fg-primary);
+  font-size: var(--af-ts-sm);
+  text-align: left;
+  text-decoration: none;
+}
+
+.mh-tube-chapters :is(button, a):hover {
+  background-color: var(--af-row-hover);
+}
+
+.mh-tube-chapters :is(button, a)[aria-current="true"] {
+  background-color: var(--af-v2-accent-soft);
+  color: var(--af-v2-accent-fg);
+  font-weight: 600;
+}
+
+.mh-tube-chapters :is(time, .mh-tube-time) {
+  flex: 0 0 auto;
+  color: var(--af-fg-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.mh-tube-comments {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+
+.mh-tube-comments article {
+  display: grid;
+  grid-template-columns: 36px minmax(0, 1fr);
+  gap: 4px 12px;
+  align-items: start;
+}
+
+.mh-tube-comments article img {
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  object-fit: cover;
+  background-color: var(--af-v2-surface-2);
+}
+
+.mh-tube-comments p {
+  margin: 0;
+  color: var(--af-v2-fg-body);
+  font-size: var(--af-ts-base);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  white-space: pre-line;
+}
+
+.mh-tube-queue-drawer,
+.mh-tube-party-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid var(--af-v2-card-edge);
+  border-radius: var(--af-radius-lg);
+  background-color: var(--af-v2-surface-1);
+}
+
+.mh-tube-queue-drawer {
+  max-height: min(480px, 60dvh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.mh-tube-party-panel {
+  border-color: var(--af-v2-accent-hairline);
+  background-color: var(--af-v2-accent-soft);
+}
+
+/* ---- Channel pages ---------------------------------------------------------- */
+
+.mh-tube-channel-banner {
+  width: 100%;
+  aspect-ratio: 6 / 1;
+  overflow: hidden;
+  border-radius: var(--af-radius-lg);
+  background-color: var(--af-v2-surface-2);
+}
+
+.mh-tube-channel-banner img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.mh-tube-channel-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px 16px;
+  min-width: 0;
+}
+
+.mh-tube-channel-head > img {
+  flex: 0 0 auto;
+  width: 72px;
+  height: 72px;
+  border-radius: 50%;
+  object-fit: cover;
+  background-color: var(--af-v2-surface-2);
+}
+
+.mh-tube-channel-head h1 {
+  margin: 0;
+  font-size: var(--af-ts-xl);
+  font-weight: 600;
+  line-height: 1.2;
+  overflow-wrap: anywhere;
+}
+
+/* ---- Settings & import --------------------------------------------------- */
+
+.mh-tube-settings-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr));
+  align-items: start;
+  gap: 16px;
+}
+
+.mh-tube-import-drop {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 140px;
+  padding: 24px;
+  border: 1px dashed var(--af-v2-border-strong);
+  border-radius: var(--af-radius-lg);
+  background-color: var(--af-v2-surface-sunken);
+  color: var(--af-fg-secondary);
+  font-size: var(--af-ts-sm);
+  text-align: center;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.mh-tube-import-drop:focus-within,
+.mh-tube-import-drop[data-dragover="true"] {
+  border-color: var(--af-v2-accent-rule);
+  background-color: var(--af-v2-accent-soft);
+  color: var(--af-fg-primary);
+}
+
+/* ---- Admin: YouTube engine & access ------------------------------------- */
+
+.mh-tube-engine-mono {
+  font-family: var(--af-font-mono);
+}
+
+.mh-tube-engine-clients {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.mh-tube-access-admin {
+  margin-left: 6px;
+}
+
+.mh-tube-access-toggle {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--af-radius-sm);
+  background-color: transparent;
+  color: var(--af-fg-secondary);
+  font-size: var(--af-ts-sm);
+  font-weight: 500;
+}
+
+.mh-tube-access-toggle:hover:not(:disabled) {
+  background-color: var(--af-row-hover);
+  color: var(--af-fg-primary);
+}
+
+.mh-tube-access-toggle:disabled {
+  opacity: 0.6;
+}
+
+.mh-tube-access-toggle[aria-checked="true"] .mh-tube-access-state {
+  color: var(--af-v2-ok-fg);
+}
+
+.mh-tube-access-state {
+  min-width: 2.2em;
+  text-align: left;
+}
+
+/* ---- Responsive ------------------------------------------------------------- */
+
+@media (max-width: 1023px) {
+  .mh-tube-watch-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .mh-tube-watch-rail .mh-tube-list .mh-tube-thumb,
+  .mh-tube-watch-rail > .mh-tube-card .mh-tube-thumb {
+    width: clamp(140px, 38%, 240px);
+  }
+}
+
+/* Phones: the mini player is a full-width strip above the dock. */
+@media (max-width: 599px) {
+  :root {
+    --mh-tube-mini-h: 64px;
+  }
+
+  .af-shell--tube-mini,
+  html:has(.af-shell--tube-mini) {
+    --mh-bottom-stack: calc(var(--mh-tube-mini-h) + 8px);
+  }
+
+  html:has(.af-shell--tube-mini.af-shell--immersive) {
+    --mh-bottom-stack: 0px;
+  }
+
+  .mh-tube-host--mini {
+    left: calc(8px + env(safe-area-inset-left, 0px));
+    right: calc(8px + env(safe-area-inset-right, 0px));
+    bottom: calc(var(--mh-dock-h) + env(safe-area-inset-bottom, 0px) + 8px);
+    flex-direction: row;
+    width: auto;
+    max-width: none;
+    height: var(--mh-tube-mini-h);
+    border-radius: var(--af-radius-md);
+  }
+
+  .mh-tube-host--mini .mh-tube-stage {
+    flex: 0 0 auto;
+    width: calc(var(--mh-tube-mini-h) * 16 / 9);
+    height: 100%;
+    aspect-ratio: auto;
+  }
+
+  .mh-tube-host--mini .mh-tube-mini-bar {
+    flex: 1 1 auto;
+    min-height: 0;
+    padding: 4px 4px 4px 10px;
+  }
+
+  .mh-tube-host--theater .mh-tube-stage {
+    min-height: 0;
+    max-height: 40dvh;
+  }
+
+  .mh-tube-controls {
+    padding: 2px 8px 4px;
+  }
+
+  .mh-tube-sb-toast,
+  .mh-tube-sb-prompt {
+    bottom: 64px;
+  }
+
+  .mh-tube-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 20px;
+  }
+
+  .mh-tube-list .mh-tube-thumb {
+    width: 42%;
+  }
+
+  .mh-tube-actions {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+    padding-bottom: 2px;
+  }
+
+  .mh-tube-channel-banner {
+    aspect-ratio: 4 / 1;
+    border-radius: var(--af-radius-md);
+  }
+
+  .mh-tube-channel-head > img {
+    width: 56px;
+    height: 56px;
+  }
+
+  .mh-tube-channel-head h1 {
+    font-size: var(--af-ts-lg);
+  }
+}
+
+/* Soft keyboard: the mini player steps aside while a field has focus, so it never
+   covers the input it would float above (it keeps playing). */
+@media (max-width: 768px) and (pointer: coarse) {
+  .af-shell--tube-mini:has(input:focus, textarea:focus, select:focus, [contenteditable="true"]:focus) .mh-tube-host--mini {
+    visibility: hidden;
+    pointer-events: none;
+  }
+
+  html:has(.af-shell--tube-mini :is(input, textarea, select, [contenteditable="true"]):focus) {
+    --mh-bottom-stack: 0px;
+  }
+}
+
+/* Book fold, side by side: the video fills the left segment under the header and the
+   page scrolls in the right one. (An absolute flex child's static position is the top
+   of the column, so the host is placed explicitly.) */
+@media (horizontal-viewport-segments: 2) {
+  .af-shell--tube-theater > .af-shell-main {
+    position: relative;
+  }
+
+  .af-shell--tube-theater .mh-tube-host--theater {
+    position: absolute;
+    top: calc(var(--mh-header-h) + env(safe-area-inset-top, 0px));
+    bottom: 0;
+    left: 0;
+    z-index: 3;
+    width: calc(var(--mh-fold-left) - var(--mh-rail-total));
+    justify-content: center;
+    border-bottom: 0;
+  }
+
+  .af-shell--tube-theater .mh-tube-host--theater .mh-tube-stage {
+    min-height: 0;
+    max-height: 100%;
+  }
+
+  .af-shell--tube-theater .af-main-scroll {
+    margin-left: calc(var(--mh-fold-left) - var(--mh-rail-total) + var(--mh-hinge-gap));
+  }
+
+  .mh-tube-watch-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .mh-tube-host--mini {
+    right: calc(var(--mh-hinge-buffer) + env(safe-area-inset-right, 0px));
+    max-width: calc(100vw - var(--mh-fold-right) - var(--mh-hinge-buffer) * 2);
+  }
+}
+
+/* Tabletop (horizontal hinge): video on the top segment, page below the hinge. */
+@media (vertical-viewport-segments: 2) {
+  .mh-tube-host--theater .mh-tube-stage {
+    height: calc(var(--mh-fold-top) - var(--mh-header-h) - env(safe-area-inset-top, 0px));
+    max-height: none;
+    min-height: 0;
+    aspect-ratio: auto;
+  }
+
+  .af-shell--tube-theater .mh-tube-host--theater {
+    margin-bottom: var(--mh-hinge-v-gap);
+    border-bottom: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mh-tube-controls,
+  .mh-tube-seek-track,
+  .mh-tube-seek-thumb,
+  .mh-tube-thumb-img,
+  .mh-tube-sb-toast,
+  .mh-tube-sb-prompt {
+    transition: none;
+    animation: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .mh-tube-seek-track {
+    border: 1px solid CanvasText;
+  }
+
+  .mh-tube-seek-fill,
+  .mh-tube-card-progress-fill {
+    background-color: Highlight;
+  }
+
+  .mh-tube-host--mini {
+    border: 1px solid CanvasText;
+  }
+}

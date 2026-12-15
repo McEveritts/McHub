@@ -678,3 +678,158 @@ fn home_and_discuss_search_classes_stay_disjoint() {
          rules restyle the other: {shared:?}"
     );
 }
+
+/// `source` without `//` line and `/* */` block comments; string and template literals
+/// are kept intact (a `//` inside `"https://…"` is not a comment).
+fn strip_js_comments(source: &str) -> String {
+    let chars: Vec<char> = source.chars().collect();
+    let mut out = String::with_capacity(source.len());
+    let mut i = 0usize;
+    let mut quote: Option<char> = None;
+    while i < chars.len() {
+        let ch = chars[i];
+        if let Some(q) = quote {
+            out.push(ch);
+            if ch == '\\' && i + 1 < chars.len() {
+                out.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            if ch == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match ch {
+            '"' | '\'' | '`' => {
+                quote = Some(ch);
+                out.push(ch);
+                i += 1;
+            }
+            // Outside strings a backslash only appears in regex literals (`/\//g`):
+            // keep the escaped character so `\//` is never read as a comment.
+            '\\' => {
+                out.push(ch);
+                if let Some(next) = chars.get(i + 1) {
+                    out.push(*next);
+                }
+                i += 2;
+            }
+            '/' if chars.get(i + 1) == Some(&'/') => {
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
+                }
+            }
+            '/' if chars.get(i + 1) == Some(&'*') => {
+                i += 2;
+                while i < chars.len() && !(chars[i] == '*' && chars.get(i + 1) == Some(&'/')) {
+                    if chars[i] == '\n' {
+                        out.push('\n');
+                    }
+                    i += 1;
+                }
+                i = (i + 2).min(chars.len());
+            }
+            _ => {
+                out.push(ch);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn strip_js_comments_keeps_strings_and_drops_comments() {
+    let src = "const u = \"https://a/b\"; // eval(x)\n/* innerHTML */ let t = `//x`;\nconst r = s.replace(/\\//g, \"_\"); keep();";
+    let stripped = strip_js_comments(src);
+    assert!(stripped.contains("\"https://a/b\""));
+    assert!(stripped.contains("`//x`"));
+    assert!(
+        stripped.contains("keep();"),
+        "regex `/\\//g` must not start a comment"
+    );
+    assert!(!stripped.contains("eval("));
+    assert!(!stripped.contains("innerHTML"));
+}
+
+#[test]
+fn vendored_shaka_player_and_license_exist() {
+    let root = repo_root();
+    for rel in [
+        "public/player/vendor/shaka-player-5.3.8/shaka-player.compiled.js",
+        "public/player/vendor/shaka-player-5.3.8/LICENSE",
+    ] {
+        let path = root.join(rel);
+        let meta = fs::metadata(&path).unwrap_or_else(|e| {
+            panic!(
+                "required vendored asset `{rel}` missing at {}: {e}",
+                path.display()
+            )
+        });
+        assert!(meta.is_file(), "`{rel}` must be a file");
+        assert!(meta.len() > 0, "`{rel}` must not be empty");
+    }
+}
+
+#[test]
+fn tube_bridge_js_is_strict_csp_safe() {
+    let path = web_manifest_dir().join("js/tube-bridge.js");
+    let raw = fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+    assert!(
+        !raw.trim().is_empty(),
+        "crates/mchub-web/js/tube-bridge.js must not be empty"
+    );
+    let code = strip_js_comments(&raw);
+    for needle in [
+        // Strict CSP: no `unsafe-eval`.
+        "eval(",
+        "new Function",
+        // Strict CSP: no inline style writes (`style-src` without `unsafe-inline`).
+        "setAttribute(\"style\"",
+        "setAttribute('style'",
+        ".cssText",
+        // Untrusted text is never parsed as HTML.
+        "innerHTML",
+        // Shaka must keep its native TextTrack displayer so captions survive iOS
+        // fullscreen and Picture-in-Picture.
+        "setVideoContainer(",
+    ] {
+        assert!(
+            !code.contains(needle),
+            "crates/mchub-web/js/tube-bridge.js must not contain `{needle}`"
+        );
+    }
+}
+
+#[test]
+fn service_worker_bypasses_api_requests() {
+    // Range requests for proxied YouTube / Jellyfin media must reach the network untouched:
+    // a service worker that answers them breaks Safari's byte-range playback.
+    let path = repo_root().join("public/sw.js");
+    let raw = fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+    let code = strip_js_comments(&raw);
+    let Some(pos) = code
+        .find("startsWith(\"/api/\")")
+        .or_else(|| code.find("startsWith('/api/')"))
+    else {
+        panic!("public/sw.js must check `pathname.startsWith(\"/api/\")` in its fetch handler");
+    };
+    let window: String = code[pos..].chars().take(160).collect();
+    let returns_early = window
+        .split_once('{')
+        .map(|(_, body)| body.trim_start().starts_with("return"))
+        .unwrap_or(false)
+        || window.contains(") return");
+    assert!(
+        returns_early,
+        "public/sw.js must `return` (fall through to the network) for `/api/` requests, found: {window:?}"
+    );
+    assert!(
+        code.contains("addEventListener(\"fetch\"") || code.contains("addEventListener('fetch'"),
+        "public/sw.js must register its `/api/` bypass in a fetch handler"
+    );
+}

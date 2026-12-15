@@ -9,14 +9,22 @@
 //! - [`party`]: in-memory real-time watch parties.
 //! - [`archive`]: "Save to Jellyfin" archival jobs.
 //! - [`demo`]: deterministic `MCHUB_DEMO_MODE` fixtures.
+//! - [`service`]: `TubeService` (engine + stores), auth cache, stream guard, RSS breaker.
+//! - [`proxy`]: sealed same-origin media / HLS / caption / image proxies.
+//! - [`feed`]: background RSS feed scheduler and on-demand refresh.
+//! - [`routes`]: the `/api/hub/tube/*` Axum router.
 
 pub mod account;
 pub mod archive;
 pub mod cache;
 pub mod dearrow;
 pub mod demo;
+pub mod feed;
 pub mod filters;
 pub mod party;
+pub mod proxy;
+pub mod routes;
+pub mod service;
 pub mod sponsorblock;
 
 use crate::crypto::Crypto;
