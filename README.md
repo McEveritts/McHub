@@ -85,7 +85,7 @@ All screenshots below are captured from McHub `v0.2.0` in built-in Demo Mode (`M
 
 ### Option 1: Docker Compose (Recommended)
 
-Prebuilt multi-arch images (`linux/amd64`, `linux/arm64`) are published to GitHub Container Registry at **`ghcr.io/mceveritts/mchub`** (`latest`, `0.2.0`, and `nightly`).
+Prebuilt multi-arch images (`linux/amd64`, `linux/arm64`) are published to GitHub Container Registry at **`ghcr.io/mceveritts/mchub`** (`latest`, `0.2.1`, and `nightly`).
 
 1. Copy [`.env.example`](.env.example) to `.env` and configure `MCHUB_PUBLIC_URL`, `JELLYFIN_URL`, and optional integrations (`JELLYSEERR_URL`, `JELLYFIN_API_KEY`, `SONARR_URL`, `RADARR_URL`):
    ```bash
