@@ -11,6 +11,8 @@ path = "src/main.rs"
 
 [dependencies]
 mchub-models.workspace = true
+mchub-youtube.workspace = true
+regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true

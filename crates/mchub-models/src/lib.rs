@@ -21,10 +21,12 @@ pub mod syncplay;
 pub use epg::*;
 pub use player::*;
 pub mod requests;
+pub mod tube;
 pub use push_devices::*;
 pub use requests::*;
 pub use s3_ops::*;
 pub use syncplay::*;
+pub use tube::*;
 
 pub const MAX_CHAT_BODY_CHARS: usize = 4_000;
 pub const MAX_THREAD_TITLE_CHARS: usize = 120;
@@ -283,6 +285,8 @@ pub struct PublicConfig {
     pub jellyfin_configured: bool,
     pub jellyfin_public_url: Option<String>,
     pub seerr_configured: bool,
+    #[serde(default)]
+    pub tube_enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -329,6 +333,8 @@ pub struct SeerrStatus {
 pub struct SessionResponse {
     pub user: UserSummary,
     pub seerr: SeerrStatus,
+    #[serde(default)]
+    pub tube: TubeStatus,
     pub demo_mode: bool,
     pub jellyfin_public_url: Option<String>,
     pub expires_at: String,
@@ -405,13 +411,18 @@ pub enum MediaKind {
     Episode,
     LiveTv,
     General,
+    #[serde(rename = "youtube")]
+    YouTube,
+    #[serde(other)]
+    Unknown,
 }
 
 impl MediaKind {
-    pub const ISSUE_CHOICES: [MediaKind; 4] = [
+    pub const ISSUE_CHOICES: [MediaKind; 5] = [
         MediaKind::Series,
         MediaKind::Movie,
         MediaKind::LiveTv,
+        MediaKind::YouTube,
         MediaKind::General,
     ];
 
@@ -422,6 +433,8 @@ impl MediaKind {
             MediaKind::Episode => "episode",
             MediaKind::LiveTv => "live_tv",
             MediaKind::General => "general",
+            MediaKind::YouTube => "youtube",
+            MediaKind::Unknown => "general",
         }
     }
 
@@ -431,6 +444,7 @@ impl MediaKind {
             "series" | "tv" | "show" | "tv_show" => Some(MediaKind::Series),
             "episode" => Some(MediaKind::Episode),
             "live_tv" | "live-tv" | "tvchannel" | "live" | "channel" => Some(MediaKind::LiveTv),
+            "youtube" | "tube" | "yt" => Some(MediaKind::YouTube),
             "general" | "other" => Some(MediaKind::General),
             _ => None,
         }
@@ -449,14 +463,19 @@ impl MediaKind {
             MediaKind::Series => "TV show",
             MediaKind::Episode => "Episode",
             MediaKind::LiveTv => "Live TV",
-            MediaKind::General => "General",
+            MediaKind::YouTube => "YouTube",
+            MediaKind::General | MediaKind::Unknown => "General",
         }
     }
 
     pub fn default_channel(self) -> &'static str {
         match self {
             MediaKind::Movie => "movies",
-            MediaKind::Series | MediaKind::Episode | MediaKind::General => "tv",
+            MediaKind::Series
+            | MediaKind::Episode
+            | MediaKind::General
+            | MediaKind::YouTube
+            | MediaKind::Unknown => "tv",
             MediaKind::LiveTv => "live-tv",
         }
     }
@@ -982,6 +1001,19 @@ pub enum WsClientEvent {
         device_id: String,
         device_label: String,
     },
+    TubeProgress {
+        video_id: String,
+        position_secs: i64,
+        duration_secs: i64,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        channel_id: Option<String>,
+        #[serde(default)]
+        channel_name: Option<String>,
+        #[serde(default)]
+        device_id: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -1504,6 +1536,30 @@ pub enum WsServerEvent {
     },
     NotificationPrefsUpdated {
         prefs: NotificationPrefs,
+    },
+    TubeStatusUpdated {
+        tube: TubeStatus,
+    },
+    TubeProgressUpdated {
+        video_id: String,
+        position_secs: i64,
+        duration_secs: i64,
+        completed: bool,
+        origin_device_id: String,
+    },
+    TubePrefsSynced {
+        revision: i64,
+        prefs_json: String,
+    },
+    TubeImportProgress {
+        kind: String,
+        done: usize,
+        total: usize,
+    },
+    TubePartyUpdated {
+        code: String,
+        revision: u64,
+        room_json: String,
     },
 }
 

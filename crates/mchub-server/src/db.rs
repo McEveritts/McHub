@@ -190,7 +190,7 @@ pub struct DeletedUserData {
     pub former_member: UserSummary,
 }
 
-pub const LATEST_SCHEMA_VERSION: i64 = 14;
+pub const LATEST_SCHEMA_VERSION: i64 = 15;
 /// Minimum binary schema version permitted to read a database written by this version.
 /// Shipped `<= v0.1.7` (schema v9) binaries do not inspect `schema_meta` and refuse any
 /// `user_version > 9`. Schema v11 is additive: bundled SQLite 3.54.1 compiles FTS5, so
@@ -608,8 +608,97 @@ impl Db {
         Ok(())
     }
 
-    fn conn(&self) -> ApiResult<PooledConnection<SqliteConnectionManager>> {
+    pub(crate) fn conn(&self) -> ApiResult<PooledConnection<SqliteConnectionManager>> {
         self.pool.get().map_err(ApiError::from)
+    }
+
+    pub fn is_user_tube_enabled(&self, user_id: &str) -> ApiResult<bool> {
+        let conn = self.conn()?;
+        let val: Option<i64> = conn
+            .query_row(
+                "SELECT tube_enabled FROM users WHERE id = ?1",
+                params![user_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(val.unwrap_or(1) != 0)
+    }
+
+    pub fn set_user_tube_enabled(&self, user_id: &str, enabled: bool) -> ApiResult<bool> {
+        let conn = self.conn()?;
+        let changed = conn.execute(
+            "UPDATE users SET tube_enabled = ?1, updated_at = ?2 WHERE id = ?3",
+            params![i64::from(enabled), now_iso(), user_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_tube_watch_progress(
+        &self,
+        user_id: &str,
+        video_id: &str,
+        position_secs: f64,
+        duration_secs: f64,
+        completed: bool,
+        title: Option<&str>,
+        channel_id: Option<&str>,
+        channel_name: Option<&str>,
+        device_id: &str,
+    ) -> ApiResult<()> {
+        let conn = self.conn()?;
+        let now = now_iso();
+        let pos = if position_secs.is_finite() {
+            position_secs.max(0.0)
+        } else {
+            0.0
+        };
+        let dur = if duration_secs.is_finite() {
+            duration_secs.max(0.0)
+        } else {
+            0.0
+        };
+        let title_str = title.unwrap_or("").trim();
+        let ch_id_str = channel_id.unwrap_or("").trim();
+        let ch_name_str = channel_name.unwrap_or("").trim();
+        let dev_str = device_id.trim();
+        conn.execute(
+            "INSERT INTO tube_watch (
+                 user_id, video_id, position_secs, duration_secs, completed,
+                 title, channel_id, channel_name, watched_at, updated_by_device_id
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(user_id, video_id) DO UPDATE SET
+                 position_secs = CASE
+                     WHEN excluded.completed = 1 THEN excluded.position_secs
+                     WHEN excluded.position_secs > tube_watch.position_secs THEN excluded.position_secs
+                     WHEN excluded.watched_at > tube_watch.watched_at AND excluded.position_secs >= 0 THEN excluded.position_secs
+                     ELSE tube_watch.position_secs
+                 END,
+                 duration_secs = CASE WHEN excluded.duration_secs > 0 THEN excluded.duration_secs ELSE tube_watch.duration_secs END,
+                 completed = CASE
+                     WHEN excluded.completed = 1 THEN 1
+                     WHEN excluded.duration_secs > 0 AND excluded.position_secs < excluded.duration_secs * 0.9 AND excluded.watched_at >= tube_watch.watched_at THEN 0
+                     ELSE tube_watch.completed
+                 END,
+                 title = CASE WHEN excluded.title <> '' THEN excluded.title ELSE tube_watch.title END,
+                 channel_id = CASE WHEN excluded.channel_id <> '' THEN excluded.channel_id ELSE tube_watch.channel_id END,
+                 channel_name = CASE WHEN excluded.channel_name <> '' THEN excluded.channel_name ELSE tube_watch.channel_name END,
+                 watched_at = CASE WHEN excluded.watched_at >= tube_watch.watched_at THEN excluded.watched_at ELSE tube_watch.watched_at END,
+                 updated_by_device_id = CASE WHEN excluded.updated_by_device_id <> '' THEN excluded.updated_by_device_id ELSE tube_watch.updated_by_device_id END",
+            params![
+                user_id,
+                video_id,
+                pos,
+                dur,
+                i64::from(completed),
+                title_str,
+                ch_id_str,
+                ch_name_str,
+                now,
+                dev_str
+            ],
+        )?;
+        Ok(())
     }
 
     fn init_schema(&self, db_path: &Path) -> anyhow::Result<()> {
@@ -728,6 +817,11 @@ impl Db {
                 apply_migration_seerr_user_links(&tx)?;
                 tx.execute_batch("PRAGMA user_version = 14;")
                     .context("Failed to set PRAGMA user_version = 14")?;
+            }
+            if current_version < 15 {
+                apply_migration_tube(&tx)?;
+                tx.execute_batch("PRAGMA user_version = 15;")
+                    .context("Failed to set PRAGMA user_version = 15")?;
             }
 
             upsert_schema_meta(&tx)?;
@@ -8478,6 +8572,125 @@ fn apply_migration_player_prefs(conn: &Connection) -> anyhow::Result<()> {
     if table_exists(conn, "user_workspace_state")? {
         ensure_column(conn, "user_workspace_state", "player_prefs_json", "TEXT")?;
     }
+    Ok(())
+}
+
+fn apply_migration_tube(conn: &Connection) -> anyhow::Result<()> {
+    if table_exists(conn, "users")? {
+        ensure_column(conn, "users", "tube_enabled", "INTEGER NOT NULL DEFAULT 1")?;
+    }
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS tube_subscriptions (
+             user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+             channel_id TEXT NOT NULL,
+             channel_name TEXT NOT NULL DEFAULT '',
+             channel_handle TEXT,
+             channel_avatar_url TEXT,
+             verified INTEGER NOT NULL DEFAULT 0,
+             notify INTEGER NOT NULL DEFAULT 0,
+             created_at TEXT NOT NULL,
+             PRIMARY KEY (user_id, channel_id)
+         );
+         CREATE INDEX IF NOT EXISTS idx_tube_subs_channel
+             ON tube_subscriptions(channel_id);
+
+         CREATE TABLE IF NOT EXISTS tube_channel_groups (
+             id TEXT PRIMARY KEY,
+             user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+             name TEXT NOT NULL,
+             sort_order INTEGER NOT NULL DEFAULT 0,
+             created_at TEXT NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_tube_groups_user
+             ON tube_channel_groups(user_id, sort_order);
+
+         CREATE TABLE IF NOT EXISTS tube_channel_group_members (
+             group_id TEXT NOT NULL REFERENCES tube_channel_groups(id) ON DELETE CASCADE,
+             channel_id TEXT NOT NULL,
+             PRIMARY KEY (group_id, channel_id)
+         );
+
+         CREATE TABLE IF NOT EXISTS tube_watch (
+             user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+             video_id TEXT NOT NULL,
+             position_secs REAL NOT NULL DEFAULT 0,
+             duration_secs REAL NOT NULL DEFAULT 0,
+             completed INTEGER NOT NULL DEFAULT 0,
+             title TEXT NOT NULL DEFAULT '',
+             channel_id TEXT NOT NULL DEFAULT '',
+             channel_name TEXT NOT NULL DEFAULT '',
+             watched_at TEXT NOT NULL,
+             updated_by_device_id TEXT NOT NULL DEFAULT '',
+             PRIMARY KEY (user_id, video_id)
+         );
+         CREATE INDEX IF NOT EXISTS idx_tube_watch_user_recent
+             ON tube_watch(user_id, watched_at DESC);
+
+         CREATE TABLE IF NOT EXISTS tube_playlists (
+             id TEXT PRIMARY KEY,
+             user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+             kind TEXT NOT NULL DEFAULT 'user' CHECK (kind IN ('user', 'watch_later', 'liked')),
+             title TEXT NOT NULL,
+             description TEXT NOT NULL DEFAULT '',
+             item_count INTEGER NOT NULL DEFAULT 0,
+             revision INTEGER NOT NULL DEFAULT 1,
+             created_at TEXT NOT NULL,
+             updated_at TEXT NOT NULL
+         );
+         CREATE UNIQUE INDEX IF NOT EXISTS idx_tube_playlists_singleton
+             ON tube_playlists(user_id, kind) WHERE kind <> 'user';
+         CREATE INDEX IF NOT EXISTS idx_tube_playlists_user
+             ON tube_playlists(user_id, updated_at DESC);
+
+         CREATE TABLE IF NOT EXISTS tube_playlist_items (
+             playlist_id TEXT NOT NULL REFERENCES tube_playlists(id) ON DELETE CASCADE,
+             video_id TEXT NOT NULL,
+             sort_key INTEGER NOT NULL,
+             title TEXT NOT NULL DEFAULT '',
+             channel_id TEXT NOT NULL DEFAULT '',
+             channel_name TEXT NOT NULL DEFAULT '',
+             duration_secs INTEGER,
+             added_at TEXT NOT NULL,
+             PRIMARY KEY (playlist_id, video_id)
+         );
+         CREATE INDEX IF NOT EXISTS idx_tube_playlist_items_order
+             ON tube_playlist_items(playlist_id, sort_key ASC);
+
+         CREATE TABLE IF NOT EXISTS tube_saved_remote_playlists (
+             user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+             playlist_id TEXT NOT NULL,
+             title TEXT NOT NULL DEFAULT '',
+             channel_id TEXT,
+             channel_name TEXT,
+             thumbnail_url TEXT,
+             video_count INTEGER,
+             saved_at TEXT NOT NULL,
+             PRIMARY KEY (user_id, playlist_id)
+         );
+
+         CREATE TABLE IF NOT EXISTS tube_prefs (
+             user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+             prefs_json TEXT NOT NULL,
+             revision INTEGER NOT NULL DEFAULT 1,
+             updated_at TEXT NOT NULL
+         );
+
+         CREATE TABLE IF NOT EXISTS tube_archive_jobs (
+             id TEXT PRIMARY KEY,
+             user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+             video_id TEXT NOT NULL,
+             title TEXT NOT NULL,
+             channel_name TEXT NOT NULL DEFAULT '',
+             status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued', 'running', 'completed', 'failed')),
+             detail TEXT,
+             output_path TEXT,
+             created_at TEXT NOT NULL,
+             updated_at TEXT NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_tube_archive_user
+             ON tube_archive_jobs(user_id, created_at DESC);",
+    )
+    .context("Failed to create tube tables in migration v15")?;
     Ok(())
 }
 

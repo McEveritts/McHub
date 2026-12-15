@@ -8,7 +8,8 @@ use mchub_models::{
     CreateMuteRequest, NativePlayerPulseSummary, OpsStatusResponse, PlayMethodKind,
     PurgeUserMessagesResponse, ReorderChannelsRequest, ReportResolveAction, ReportStatus,
     ResolveMessageReportRequest, ResolveMessageReportResponse, S3BackupStatus,
-    S3BackupUploadOutcome, StopNativePlayerHandleResponse, UpdateChannelRequest,
+    S3BackupUploadOutcome, StopNativePlayerHandleResponse, TubeAccessUpdateRequest,
+    TubeAdminHealthResponse, TubeAdminUserRow, TubeClientHealthEntry, UpdateChannelRequest,
     UsageInsightsResponse, UserBan, UserMute, UserSummary, WsServerEvent, CHANNEL_ICON_CHOICES,
     MAX_ACTIVE_CHANNELS, MAX_BAN_REASON_CHARS, MAX_CHANNEL_DESC_CHARS, MAX_CHANNEL_NAME_CHARS,
     MAX_MUTE_REASON_CHARS,
@@ -272,6 +273,116 @@ fn decide_stop_confirm_escape(
     }
 }
 
+/// Status chip `(label, tone)` for the YouTube engine.
+fn tube_engine_status(health: &TubeAdminHealthResponse) -> (&'static str, &'static str) {
+    if !health.enabled {
+        ("Disabled", "neutral")
+    } else if health.demo_mode {
+        ("Demo", "accent")
+    } else {
+        ("Enabled", "ok")
+    }
+}
+
+/// PO-token provider `(label, tone)`.
+fn tube_pot_status(health: &TubeAdminHealthResponse) -> (&'static str, &'static str) {
+    match (health.pot_configured, health.pot_healthy) {
+        (false, _) => ("Not configured", "neutral"),
+        (true, Some(true)) => ("Healthy", "ok"),
+        (true, Some(false)) => ("Failing", "bad"),
+        (true, None) => ("Configured", "accent"),
+    }
+}
+
+/// Channel RSS circuit breaker `(label, tone)`.
+fn tube_rss_status(health: &TubeAdminHealthResponse) -> (&'static str, &'static str) {
+    if health.rss_breaker_open {
+        ("Paused (breaker open)", "warn")
+    } else {
+        ("Healthy", "ok")
+    }
+}
+
+/// Last live canary `(label, tone)`.
+fn tube_canary_status(last_ok: Option<bool>) -> (&'static str, &'static str) {
+    match last_ok {
+        Some(true) => ("Passed", "ok"),
+        Some(false) => ("Failed", "bad"),
+        None => ("Never run", "neutral"),
+    }
+}
+
+/// Chip tone for one InnerTube client: healthy, backing off, or failing.
+fn tube_client_tone(client: &TubeClientHealthEntry) -> &'static str {
+    if client.healthy {
+        "ok"
+    } else if client.backoff_until.is_some() {
+        "warn"
+    } else {
+        "bad"
+    }
+}
+
+/// Tooltip / accessible description for one InnerTube client chip.
+fn tube_client_detail(client: &TubeClientHealthEntry) -> String {
+    let mut parts = vec![if client.healthy {
+        format!("{}: healthy", client.client)
+    } else {
+        format!("{}: unhealthy", client.client)
+    }];
+    if client.consecutive_failures > 0 {
+        let n = client.consecutive_failures;
+        parts.push(if n == 1 {
+            "1 failure in a row".to_string()
+        } else {
+            format!("{n} failures in a row")
+        });
+    }
+    if let Some(until) = client.backoff_until.as_deref().filter(|u| !u.is_empty()) {
+        parts.push(format!("backing off until {until}"));
+    }
+    if let Some(err) = client
+        .last_error
+        .as_deref()
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+    {
+        parts.push(format!("last error: {err}"));
+    }
+    parts.join(" · ")
+}
+
+/// Pass/fail read from a `POST /api/hub/admin/tube/canary` body, whatever its exact shape.
+fn tube_canary_outcome(body: &serde_json::Value) -> Option<bool> {
+    ["ok", "passed", "success", "last_canary_ok"]
+        .iter()
+        .find_map(|key| body.get(*key).and_then(serde_json::Value::as_bool))
+}
+
+fn tube_access_toast(name: &str, enabled: bool) -> String {
+    if enabled {
+        format!("YouTube turned on for {name}.")
+    } else {
+        format!("YouTube turned off for {name}.")
+    }
+}
+
+/// `GET /api/hub/admin/tube/users`: a bare list or `{ "users": [...] }`.
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum TubeUsersPayload {
+    List(Vec<TubeAdminUserRow>),
+    Wrapped { users: Vec<TubeAdminUserRow> },
+}
+
+impl TubeUsersPayload {
+    fn into_rows(self) -> Vec<TubeAdminUserRow> {
+        match self {
+            Self::List(rows) | Self::Wrapped { users: rows } => rows,
+        }
+    }
+}
+
 fn is_document_hidden() -> bool {
     web_sys::window()
         .and_then(|w| w.document())
@@ -409,6 +520,137 @@ pub fn AdminOpsDrawer(
     let backup_running = RwSignal::new(false);
     let alert_testing = RwSignal::new(false);
     let alert_test_result = RwSignal::new(None::<AlertTestResponse>);
+
+    // YouTube engine health (Pulse) & per-member YouTube access (Moderation)
+    let tube_health = RwSignal::new(None::<TubeAdminHealthResponse>);
+    let tube_health_error = RwSignal::new(None::<String>);
+    // A server without the YouTube engine answers 404: the panel stays hidden.
+    let tube_health_missing = RwSignal::new(false);
+    let tube_health_loaded = Memo::new(move |_| tube_health.with(Option::is_some));
+    let tube_canary_running = RwSignal::new(false);
+    let tube_users = RwSignal::new(None::<Vec<TubeAdminUserRow>>);
+    let tube_users_error = RwSignal::new(None::<String>);
+    let tube_users_loading = RwSignal::new(false);
+    let tube_toggling_user = RwSignal::new(None::<String>);
+
+    let load_tube_health = move |silent: bool| {
+        if !silent {
+            let _ = tube_health_error.try_set(None);
+        }
+        spawn_local(async move {
+            match api_get::<TubeAdminHealthResponse>("/api/hub/admin/tube/health").await {
+                Ok(health) => {
+                    let _ = tube_health_missing.try_set(false);
+                    let _ = tube_health_error.try_set(None);
+                    let _ = tube_health.try_set(Some(health));
+                }
+                Err(err) if err.status == 404 => {
+                    let _ = tube_health_missing.try_set(true);
+                }
+                Err(err) => {
+                    if !silent {
+                        let _ = tube_health_error.try_set(Some(err.message));
+                    }
+                }
+            }
+        });
+    };
+
+    let run_tube_canary = move || {
+        if tube_canary_running.get_untracked() {
+            return;
+        }
+        tube_canary_running.set(true);
+        spawn_local(async move {
+            let res = api_post_empty::<serde_json::Value>("/api/hub/admin/tube/canary").await;
+            let _ = tube_canary_running.try_set(false);
+            let outcome = match res {
+                Ok(body) => {
+                    let health =
+                        serde_json::from_value::<TubeAdminHealthResponse>(body.clone()).ok();
+                    let outcome = tube_canary_outcome(&body)
+                        .or_else(|| health.as_ref().and_then(|h| h.last_canary_ok));
+                    match health {
+                        Some(h) => {
+                            let _ = tube_health.try_set(Some(h));
+                        }
+                        None => load_tube_health(true),
+                    }
+                    Ok(outcome)
+                }
+                // An empty body still means the canary ran.
+                Err(err) if err.code == "decode_error" => {
+                    load_tube_health(true);
+                    Ok(None)
+                }
+                Err(err) => Err(err.message),
+            };
+            match outcome {
+                Ok(Some(true)) => ctx.show_toast("ok", "YouTube live canary passed."),
+                Ok(Some(false)) => ctx.show_toast(
+                    "bad",
+                    "YouTube live canary failed. Check client health in the YouTube Engine panel.",
+                ),
+                Ok(None) => ctx.show_toast("ok", "YouTube live canary finished."),
+                Err(message) => ctx.show_toast("bad", message),
+            }
+        });
+    };
+
+    let load_tube_users = move || {
+        let _ = tube_users_loading.try_set(true);
+        spawn_local(async move {
+            let res = api_get::<TubeUsersPayload>("/api/hub/admin/tube/users").await;
+            let _ = tube_users_loading.try_set(false);
+            match res {
+                Ok(payload) => {
+                    let _ = tube_users_error.try_set(None);
+                    let _ = tube_users.try_set(Some(payload.into_rows()));
+                }
+                Err(err) if err.status == 404 => {
+                    let _ = tube_users_error.try_set(None);
+                    let _ = tube_users.try_set(None);
+                }
+                Err(err) => {
+                    let _ = tube_users_error.try_set(Some(err.message));
+                }
+            }
+        });
+    };
+
+    let toggle_tube_access = move |user_id: String, name: String, enable: bool| {
+        if tube_toggling_user.get_untracked().is_some() {
+            return;
+        }
+        tube_toggling_user.set(Some(user_id.clone()));
+        spawn_local(async move {
+            let url = format!(
+                "/api/hub/admin/tube/users/{}",
+                encode_uri_component(&user_id)
+            );
+            let req = TubeAccessUpdateRequest { enabled: enable };
+            let res = api_patch::<TubeAccessUpdateRequest, serde_json::Value>(&url, &req).await;
+            let _ = tube_toggling_user.try_set(None);
+            let saved = match res {
+                Ok(body) => serde_json::from_value::<TubeAdminUserRow>(body)
+                    .map(|row| row.tube_enabled)
+                    .unwrap_or(enable),
+                Err(err) if err.code == "decode_error" => enable,
+                Err(err) => {
+                    ctx.show_toast("bad", err.message);
+                    return;
+                }
+            };
+            let _ = tube_users.try_update(|rows| {
+                if let Some(rows) = rows.as_mut() {
+                    for row in rows.iter_mut().filter(|r| r.user_id == user_id) {
+                        row.tube_enabled = saved;
+                    }
+                }
+            });
+            ctx.show_toast("ok", tube_access_toast(&name, saved));
+        });
+    };
 
     let load_pulse = move |silent: bool| {
         let Some(canceler) = pulse_canceler.try_get_value() else {
@@ -604,7 +846,9 @@ pub fn AdminOpsDrawer(
         match tab {
             OpsTab::Pulse => {
                 load_pulse(false);
+                load_tube_health(false);
                 spawn_local(async move {
+                    let mut tick = 0u32;
                     loop {
                         TimeoutFuture::new(10_000).await;
                         if pulse_gen.try_get_untracked() != Some(gen)
@@ -617,6 +861,11 @@ pub fn AdminOpsDrawer(
                             continue;
                         }
                         load_pulse(true);
+                        // YouTube engine health changes slowly: refresh every 30s.
+                        tick = tick.wrapping_add(1);
+                        if tick.is_multiple_of(3) && !tube_health_missing.get_untracked() {
+                            load_tube_health(true);
+                        }
                     }
                 });
             }
@@ -628,6 +877,7 @@ pub fn AdminOpsDrawer(
             }
             OpsTab::Moderation => {
                 load_moderation();
+                load_tube_users();
             }
             OpsTab::Backups => {
                 load_backups_and_ops();
@@ -1422,7 +1672,10 @@ pub fn AdminOpsDrawer(
                                             class="af-v2-btn af-v2-btn--sm"
                                             data-variant="ghost"
                                             disabled=move || pulse_loading.get()
-                                            on:click=move |_| load_pulse(false)
+                                            on:click=move |_| {
+                                                load_pulse(false);
+                                                load_tube_health(false);
+                                            }
                                         >
                                             <Icon name=IconName::RefreshCw class="af-icon--sm" />
                                             <span>"Refresh"</span>
@@ -1979,6 +2232,176 @@ pub fn AdminOpsDrawer(
                                             </section>
                                         }
                                         .into_any()
+                                    }}
+
+                                    {move || {
+                                        (!tube_health_missing.get()).then(|| {
+                                            let stat = move |f: fn(&TubeAdminHealthResponse) -> String| {
+                                                Signal::derive(move || {
+                                                    tube_health.with(|h| h.as_ref().map(f).unwrap_or_default())
+                                                })
+                                            };
+                                            let streams_s = stat(|h| h.active_streams.to_string());
+                                            let players_s = stat(|h| h.cached_players.to_string());
+                                            let channels_s = stat(|h| h.cached_channels.to_string());
+                                            let videos_s = stat(|h| h.cached_videos.to_string());
+                                            let streams_meta = stat(|h| {
+                                                if h.active_streams > 0 {
+                                                    "Proxied right now".to_string()
+                                                } else {
+                                                    "Idle".to_string()
+                                                }
+                                            });
+                                            let streams_tone = stat(|h| {
+                                                if h.active_streams > 0 { "accent" } else { "idle" }.to_string()
+                                            });
+                                            view! {
+                                                <section class="mh-ops-card mh-tube-engine" aria-labelledby="ops-tube-engine-title">
+                                                    <div class="mh-ops-bar">
+                                                        <div class="mh-pulse-native-head">
+                                                            <h3 id="ops-tube-engine-title" class="mh-ops-card-title">
+                                                                "YouTube Engine"
+                                                            </h3>
+                                                            {move || {
+                                                                tube_health.with(|h| {
+                                                                    h.as_ref().map(|h| {
+                                                                        let (label, tone) = tube_engine_status(h);
+                                                                        view! { <Chip tone=tone xs=true>{label}</Chip> }
+                                                                    })
+                                                                })
+                                                            }}
+                                                        </div>
+                                                        <button
+                                                            type="button"
+                                                            class="af-v2-btn af-v2-btn--sm"
+                                                            aria-busy=move || tube_canary_running.get().to_string()
+                                                            disabled=move || {
+                                                                tube_canary_running.get()
+                                                                    || !tube_health.with(|h| h.as_ref().is_some_and(|h| h.enabled))
+                                                            }
+                                                            on:click=move |_| run_tube_canary()
+                                                        >
+                                                            <Icon name=IconName::Activity class="af-icon--sm" />
+                                                            <span>
+                                                                {move || {
+                                                                    if tube_canary_running.get() {
+                                                                        "Running canary…"
+                                                                    } else {
+                                                                        "Run live canary"
+                                                                    }
+                                                                }}
+                                                            </span>
+                                                        </button>
+                                                    </div>
+
+                                                    {move || tube_health_error.get().map(|err| view! {
+                                                        <Callout tone="bad" title="Could not load YouTube engine health" body=err />
+                                                    })}
+
+                                                    {move || {
+                                                        if !tube_health_loaded.get() {
+                                                            return view! {
+                                                                <div class="mh-ops-kpis" aria-busy="true" aria-label="Loading YouTube engine health">
+                                                                    {(0..4).map(|_| view! { <div class="af-v2-skeleton mh-skeleton--tile" /> }).collect_view()}
+                                                                </div>
+                                                            }
+                                                            .into_any();
+                                                        }
+                                                        view! {
+                                                            <div class="mh-ops-kpis">
+                                                                <KpiTile label="Active streams" value=streams_s meta=streams_meta tone=streams_tone dot=true />
+                                                                <KpiTile label="Cached players" value=players_s meta="Decoded scripts" />
+                                                                <KpiTile label="Cached channels" value=channels_s meta="Channel feeds" />
+                                                                <KpiTile label="Cached videos" value=videos_s meta="Video metadata" />
+                                                            </div>
+
+                                                            {move || {
+                                                                tube_health.get().map(|h| {
+                                                                    let (pot_label, pot_tone) = tube_pot_status(&h);
+                                                                    let (rss_label, rss_tone) = tube_rss_status(&h);
+                                                                    let (canary_label, canary_tone) = tube_canary_status(h.last_canary_ok);
+                                                                    let canary_when = h
+                                                                        .last_canary_at
+                                                                        .as_deref()
+                                                                        .filter(|at| !at.is_empty())
+                                                                        .map(fmt_relative_time);
+                                                                    let jsc = if h.jsc_mode.trim().is_empty() {
+                                                                        "—".to_string()
+                                                                    } else {
+                                                                        h.jsc_mode.clone()
+                                                                    };
+                                                                    let clients = h.clients.clone();
+                                                                    view! {
+                                                                        <dl class="af-v2-facts mh-ops-facts mh-tube-engine-facts">
+                                                                            <div class="af-v2-fact">
+                                                                                <dt class="af-v2-fact-label">"JS challenge solver"</dt>
+                                                                                <dd class="af-v2-fact-value">
+                                                                                    <Chip tone="neutral" xs=true class="mh-tube-engine-mono">{jsc}</Chip>
+                                                                                </dd>
+                                                                            </div>
+                                                                            <div class="af-v2-fact">
+                                                                                <dt class="af-v2-fact-label">"PO token"</dt>
+                                                                                <dd class="af-v2-fact-value">
+                                                                                    {if pot_tone == "neutral" {
+                                                                                        view! { <span class="af-v2-hint">{pot_label}</span> }.into_any()
+                                                                                    } else {
+                                                                                        view! { <Chip tone=pot_tone xs=true>{pot_label}</Chip> }.into_any()
+                                                                                    }}
+                                                                                </dd>
+                                                                            </div>
+                                                                            <div class="af-v2-fact">
+                                                                                <dt class="af-v2-fact-label">"Channel RSS feeds"</dt>
+                                                                                <dd class="af-v2-fact-value">
+                                                                                    <Chip tone=rss_tone xs=true>{rss_label}</Chip>
+                                                                                </dd>
+                                                                            </div>
+                                                                            <div class="af-v2-fact">
+                                                                                <dt class="af-v2-fact-label">"Last live canary"</dt>
+                                                                                <dd class="af-v2-fact-value">
+                                                                                    {if canary_tone == "neutral" {
+                                                                                        view! { <span class="af-v2-hint">{canary_label}</span> }.into_any()
+                                                                                    } else {
+                                                                                        view! { <Chip tone=canary_tone xs=true>{canary_label}</Chip> }.into_any()
+                                                                                    }}
+                                                                                    {canary_when.map(|when| view! { <span class="mh-muted">{format!(" {when}")}</span> })}
+                                                                                </dd>
+                                                                            </div>
+                                                                            <div class="af-v2-fact mh-tube-engine-facts-wide">
+                                                                                <dt class="af-v2-fact-label">"InnerTube clients"</dt>
+                                                                                <dd class="af-v2-fact-value">
+                                                                                    {if clients.is_empty() {
+                                                                                        view! {
+                                                                                            <span class="af-v2-hint">"No InnerTube client has been used since the server started."</span>
+                                                                                        }
+                                                                                        .into_any()
+                                                                                    } else {
+                                                                                        view! {
+                                                                                            <div class="mh-tube-engine-clients" role="list" aria-label="InnerTube client health">
+                                                                                                {clients.into_iter().map(|c| {
+                                                                                                    let tone = tube_client_tone(&c);
+                                                                                                    let detail = tube_client_detail(&c);
+                                                                                                    view! {
+                                                                                                        <span role="listitem" title=detail.clone() aria-label=detail>
+                                                                                                            <Chip tone=tone xs=true class="mh-tube-engine-mono">{c.client}</Chip>
+                                                                                                        </span>
+                                                                                                    }
+                                                                                                }).collect_view()}
+                                                                                            </div>
+                                                                                        }
+                                                                                        .into_any()
+                                                                                    }}
+                                                                                </dd>
+                                                                            </div>
+                                                                        </dl>
+                                                                    }
+                                                                })
+                                                            }}
+                                                        }
+                                                        .into_any()
+                                                    }}
+                                                </section>
+                                            }
+                                        })
                                     }}
                                 </div>
                             }.into_any(),
@@ -3096,6 +3519,87 @@ pub fn AdminOpsDrawer(
                                         }}
                                     </section>
 
+                                    {move || {
+                                        (tube_users.with(Option::is_some) || tube_users_error.with(Option::is_some)).then(|| view! {
+                                            <section class="mh-ops-card mh-tube-access" aria-labelledby="ops-tube-access-title">
+                                                <div class="mh-ops-bar">
+                                                    <h3 id="ops-tube-access-title" class="mh-ops-card-title">"YouTube access"</h3>
+                                                    <button
+                                                        type="button"
+                                                        class="af-v2-icon-btn"
+                                                        data-variant="ghost"
+                                                        aria-label="Refresh YouTube access"
+                                                        title="Refresh YouTube access"
+                                                        disabled=move || tube_users_loading.get()
+                                                        on:click=move |_| load_tube_users()
+                                                    >
+                                                        <Icon name=IconName::RefreshCw class="af-icon--sm" />
+                                                    </button>
+                                                </div>
+                                                <p class="af-v2-hint">
+                                                    "Choose who can browse and watch YouTube in McHub. Turning it off hides YouTube for that member on every device."
+                                                </p>
+                                                {move || tube_users_error.get().map(|err| view! {
+                                                    <Callout tone="bad" title="Could not load YouTube access" body=err />
+                                                })}
+                                                {move || {
+                                                    let rows = tube_users.get().unwrap_or_default();
+                                                    if rows.is_empty() {
+                                                        return view! { <p class="af-v2-hint">"No members yet."</p> }.into_any();
+                                                    }
+                                                    view! {
+                                                        <div class="mh-ops-list">
+                                                            {rows.into_iter().map(|row| {
+                                                                let name = clean_display_name(&row.display_name);
+                                                                let enabled = row.tube_enabled;
+                                                                let uid_busy = row.user_id.clone();
+                                                                let uid_click = row.user_id.clone();
+                                                                let name_click = name.clone();
+                                                                let aria = format!("YouTube access for {name}");
+                                                                view! {
+                                                                    <div class="mh-ops-list-row">
+                                                                        <div>
+                                                                            <strong>{name}</strong>
+                                                                            <span class="mh-muted">{format!(" (@{})", row.username)}</span>
+                                                                            {row.is_admin.then(|| view! {
+                                                                                <span class="mh-tube-access-admin"><Chip tone="accent" xs=true>"Admin"</Chip></span>
+                                                                            })}
+                                                                        </div>
+                                                                        <button
+                                                                            type="button"
+                                                                            class="mh-tube-access-toggle"
+                                                                            role="switch"
+                                                                            aria-checked=enabled.to_string()
+                                                                            aria-label=aria
+                                                                            disabled=move || tube_toggling_user.get().is_some()
+                                                                            aria-busy=move || {
+                                                                                (tube_toggling_user.get().as_deref() == Some(uid_busy.as_str())).to_string()
+                                                                            }
+                                                                            on:click=move |_| toggle_tube_access(uid_click.clone(), name_click.clone(), !enabled)
+                                                                        >
+                                                                            <span
+                                                                                class=if enabled {
+                                                                                    "mh-switch mh-switch--sm mh-switch--on"
+                                                                                } else {
+                                                                                    "mh-switch mh-switch--sm"
+                                                                                }
+                                                                                aria-hidden="true"
+                                                                            >
+                                                                                <span class="mh-switch-thumb"></span>
+                                                                            </span>
+                                                                            <span class="mh-tube-access-state">{if enabled { "On" } else { "Off" }}</span>
+                                                                        </button>
+                                                                    </div>
+                                                                }
+                                                            }).collect_view()}
+                                                        </div>
+                                                    }
+                                                    .into_any()
+                                                }}
+                                            </section>
+                                        })
+                                    }}
+
                                     <section class="mh-ops-card">
                                         <h3 class="mh-ops-card-title">"Admin audit trail"</h3>
                                         {move || {
@@ -3806,6 +4310,127 @@ mod tests {
         assert_eq!(
             decide_stop_confirm_escape(None, &active, false),
             StopConfirmEscapeAction::FallThrough
+        );
+    }
+
+    fn tube_health(enabled: bool, demo_mode: bool) -> TubeAdminHealthResponse {
+        TubeAdminHealthResponse {
+            enabled,
+            demo_mode,
+            jsc_mode: "worker".to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn tube_engine_chips_cover_enabled_demo_disabled_pot_rss_and_canary() {
+        assert_eq!(
+            tube_engine_status(&tube_health(true, false)),
+            ("Enabled", "ok")
+        );
+        assert_eq!(
+            tube_engine_status(&tube_health(true, true)),
+            ("Demo", "accent")
+        );
+        assert_eq!(
+            tube_engine_status(&tube_health(false, true)),
+            ("Disabled", "neutral")
+        );
+
+        let mut h = tube_health(true, false);
+        assert_eq!(tube_pot_status(&h), ("Not configured", "neutral"));
+        h.pot_configured = true;
+        assert_eq!(tube_pot_status(&h), ("Configured", "accent"));
+        h.pot_healthy = Some(true);
+        assert_eq!(tube_pot_status(&h), ("Healthy", "ok"));
+        h.pot_healthy = Some(false);
+        assert_eq!(tube_pot_status(&h), ("Failing", "bad"));
+
+        assert_eq!(tube_rss_status(&h), ("Healthy", "ok"));
+        h.rss_breaker_open = true;
+        assert_eq!(tube_rss_status(&h).1, "warn");
+
+        assert_eq!(tube_canary_status(None), ("Never run", "neutral"));
+        assert_eq!(tube_canary_status(Some(true)), ("Passed", "ok"));
+        assert_eq!(tube_canary_status(Some(false)), ("Failed", "bad"));
+    }
+
+    #[test]
+    fn tube_client_chips_describe_health_backoff_and_errors() {
+        let healthy = TubeClientHealthEntry {
+            client: "web".to_string(),
+            healthy: true,
+            ..Default::default()
+        };
+        assert_eq!(tube_client_tone(&healthy), "ok");
+        assert_eq!(tube_client_detail(&healthy), "web: healthy");
+
+        let backing_off = TubeClientHealthEntry {
+            client: "ios".to_string(),
+            healthy: false,
+            backoff_until: Some("2026-12-15T10:00:00Z".to_string()),
+            consecutive_failures: 3,
+            last_error: Some("  LOGIN_REQUIRED ".to_string()),
+        };
+        assert_eq!(tube_client_tone(&backing_off), "warn");
+        assert_eq!(
+            tube_client_detail(&backing_off),
+            "ios: unhealthy · 3 failures in a row · backing off until 2026-12-15T10:00:00Z · last error: LOGIN_REQUIRED"
+        );
+
+        let failing = TubeClientHealthEntry {
+            client: "tv".to_string(),
+            healthy: false,
+            consecutive_failures: 1,
+            ..Default::default()
+        };
+        assert_eq!(tube_client_tone(&failing), "bad");
+        assert_eq!(
+            tube_client_detail(&failing),
+            "tv: unhealthy · 1 failure in a row"
+        );
+    }
+
+    #[test]
+    fn tube_canary_and_users_payloads_tolerate_response_shapes() {
+        assert_eq!(
+            tube_canary_outcome(&serde_json::json!({ "ok": true })),
+            Some(true)
+        );
+        assert_eq!(
+            tube_canary_outcome(&serde_json::json!({ "passed": false })),
+            Some(false)
+        );
+        assert_eq!(
+            tube_canary_outcome(&serde_json::json!({ "last_canary_ok": true })),
+            Some(true)
+        );
+        assert_eq!(
+            tube_canary_outcome(&serde_json::json!({ "status": "done" })),
+            None
+        );
+        assert_eq!(tube_canary_outcome(&serde_json::Value::Null), None);
+
+        let row = serde_json::json!({
+            "user_id": "u1",
+            "username": "ana",
+            "display_name": "Ana",
+            "is_admin": false,
+            "tube_enabled": true
+        });
+        let bare: TubeUsersPayload =
+            serde_json::from_value(serde_json::json!([row.clone()])).expect("bare list");
+        assert_eq!(bare.into_rows().len(), 1);
+        let wrapped: TubeUsersPayload =
+            serde_json::from_value(serde_json::json!({ "users": [row] })).expect("wrapped list");
+        let rows = wrapped.into_rows();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].tube_enabled);
+
+        assert_eq!(tube_access_toast("Ana", true), "YouTube turned on for Ana.");
+        assert_eq!(
+            tube_access_toast("Ana", false),
+            "YouTube turned off for Ana."
         );
     }
 }

@@ -349,7 +349,8 @@ fn search_media_icon(kind: MediaKind) -> IconName {
         MediaKind::Movie => IconName::Film,
         MediaKind::Series | MediaKind::Episode => IconName::Tv,
         MediaKind::LiveTv => IconName::Radio,
-        MediaKind::General => IconName::Tag,
+        MediaKind::YouTube => IconName::Play,
+        MediaKind::General | MediaKind::Unknown => IconName::Tag,
     }
 }
 

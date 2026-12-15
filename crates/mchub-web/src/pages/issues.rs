@@ -3579,7 +3579,8 @@ pub fn IssuesPage() -> impl IntoView {
                                                         MediaKind::Series | MediaKind::Episode => "e.g. Severance",
                                                         MediaKind::Movie => "e.g. Dune: Part Two",
                                                         MediaKind::LiveTv => "e.g. Local News HD",
-                                                        MediaKind::General => "e.g. Subtitle downloads or login",
+                                                        MediaKind::YouTube => "e.g. Video title or YouTube ID",
+                                                        MediaKind::General | MediaKind::Unknown => "e.g. Subtitle downloads or login",
                                                     }
                                                     maxlength=MAX_MEDIA_TITLE_CHARS as i64
                                                     required=true
@@ -3719,7 +3720,8 @@ pub fn IssuesPage() -> impl IntoView {
                                                         MediaKind::Series | MediaKind::Episode => "Season / episode (optional)",
                                                         MediaKind::LiveTv => "Channel number / time (optional)",
                                                         MediaKind::Movie => "Where in the movie? (optional)",
-                                                        MediaKind::General => "Area / detail (optional)",
+                                                        MediaKind::YouTube => "Video timestamp or client (optional)",
+                                                        MediaKind::General | MediaKind::Unknown => "Area / detail (optional)",
                                                     }}
                                                 </label>
                                                 <input
@@ -3730,7 +3732,8 @@ pub fn IssuesPage() -> impl IntoView {
                                                         MediaKind::Series | MediaKind::Episode => "e.g. S02E05",
                                                         MediaKind::LiveTv => "e.g. Ch 7.1 at 8:00 PM",
                                                         MediaKind::Movie => "e.g. Around 42 minutes in",
-                                                        MediaKind::General => "e.g. Home screen or subtitle settings",
+                                                        MediaKind::YouTube => "e.g. 04:15 · Buffering or SponsorBlock",
+                                                        MediaKind::General | MediaKind::Unknown => "e.g. Home screen or subtitle settings",
                                                     }
                                                     maxlength=MAX_MEDIA_DETAIL_CHARS as i64
                                                     prop:value=move || form_media_detail.get()
@@ -4186,7 +4189,8 @@ pub fn IssuesPage() -> impl IntoView {
                                             MediaKind::Series | MediaKind::Episode => "Season / episode",
                                             MediaKind::LiveTv => "Channel / time",
                                             MediaKind::Movie => "Where in the movie",
-                                            MediaKind::General => "Area",
+                                            MediaKind::YouTube => "Video detail",
+                                            MediaKind::General | MediaKind::Unknown => "Area",
                                         };
                                         let description = issue.description.trim().to_string();
                                         let comment_count = comments.len();

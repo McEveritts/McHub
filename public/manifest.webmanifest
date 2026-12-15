@@ -45,11 +45,27 @@
       "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192" }]
     },
     {
+      "name": "YouTube",
+      "short_name": "YouTube",
+      "description": "Ad-free subscriptions, playlists, and SponsorBlock YouTube player",
+      "url": "/feed/subscriptions",
+      "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192" }]
+    },
+    {
       "name": "TV & App Setup",
       "short_name": "TV Setup",
       "description": "Watch address, TV code sign-in, and device setup cards",
       "url": "/guide",
       "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192" }]
     }
-  ]
+  ],
+  "share_target": {
+    "action": "/youtube",
+    "method": "GET",
+    "params": {
+      "title": "share_title",
+      "text": "share_text",
+      "url": "share_url"
+    }
+  }
 }

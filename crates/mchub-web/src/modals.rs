@@ -913,7 +913,15 @@ pub fn AnnouncementBanner(
 
     view! {
         {move || {
-            let route_full_bleed = ctx.route.get().is_full_bleed();
+            let route = ctx.route.get();
+            let route_full_bleed = route.is_full_bleed();
+            let is_tube_watch = route == crate::Route::Tube
+                && ctx.path.with(|p| {
+                    matches!(
+                        crate::tube::routing::parse_tube_view(p),
+                        crate::tube::routing::TubeView::Watch { .. }
+                    )
+                });
             let visible = ctx
                 .announcements
                 .get()
@@ -922,7 +930,7 @@ pub fn AnnouncementBanner(
 
             visible.and_then(|ann| {
                 let is_critical = ann.tone == AnnouncementTone::Bad;
-                let should_pin = is_critical || route_full_bleed || fine_pointer;
+                let should_pin = is_critical || route_full_bleed || is_tube_watch || fine_pointer;
                 if pinned_only && !should_pin {
                     return None;
                 }

@@ -213,8 +213,12 @@ async fn delete_account_data(
             }
         });
     }
+    state.tube.auth_cache.evict_user(&user_id);
     state.chat.disconnect_user_sessions(&user_id);
     state.syncplay.disconnect_user(&user_id);
+    state
+        .tube
+        .leave_all_parties_and_broadcast(&state.chat, &user_id);
     state.media_home_cache.invalidate_user(&user_id);
 
     if deleted.anonymized_chat_count

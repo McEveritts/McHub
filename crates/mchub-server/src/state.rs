@@ -1044,6 +1044,8 @@ pub struct AppState {
     pub metrics: Arc<crate::metrics::Metrics>,
     pub epg: Arc<crate::epg::EpgState>,
     pub syncplay: Arc<crate::syncplay::SyncPlayState>,
+    /// Native YouTube subsystem (`/api/hub/tube/*`).
+    pub tube: Arc<crate::tube::service::TubeService>,
 }
 
 impl AppState {
@@ -1175,6 +1177,16 @@ impl AppState {
 
         let auth_session_cache = db.auth_session_cache();
 
+        let tube = Arc::new(
+            crate::tube::service::TubeService::new(
+                &config,
+                db.clone(),
+                crypto.clone(),
+                http.clone(),
+            )
+            .context("Failed to initialize the Tube subsystem")?,
+        );
+
         Ok(Arc::new(Self {
             config,
             canonical_dist_dir,
@@ -1263,6 +1275,7 @@ impl AppState {
             metrics: Arc::new(crate::metrics::Metrics::new()),
             epg: Arc::new(crate::epg::EpgState::new()),
             syncplay: Arc::new(crate::syncplay::SyncPlayState::new()),
+            tube,
         }))
     }
 }

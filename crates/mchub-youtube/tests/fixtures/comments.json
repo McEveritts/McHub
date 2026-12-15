@@ -1,0 +1,175 @@
+{
+ "responseContext": {},
+ "onResponseReceivedEndpoints": [
+  {
+   "reloadContinuationItemsCommand": {
+    "slot": "RELOAD_CONTINUATION_SLOT_HEADER",
+    "continuationItems": [
+     {
+      "commentsHeaderRenderer": {
+       "createRenderer": {
+        "commentSimpleboxRenderer": {}
+       },
+       "showSeparator": true
+      }
+     }
+    ]
+   }
+  },
+  {
+   "reloadContinuationItemsCommand": {
+    "slot": "RELOAD_CONTINUATION_SLOT_BODY",
+    "continuationItems": [
+     {
+      "commentThreadRenderer": {
+       "commentViewModel": {
+        "commentViewModel": {
+         "commentKey": "Eg0SC2tleTE=",
+         "commentId": "UgzPinned0001",
+         "pinnedText": "Pinned by Fixture Channel"
+        }
+       },
+       "renderingPriority": "RENDERING_PRIORITY_PINNED_COMMENT"
+      }
+     },
+     {
+      "commentThreadRenderer": {
+       "commentViewModel": {
+        "commentViewModel": {
+         "commentKey": "Eg0SC2tleTI=",
+         "commentId": "UgzRegular002"
+        }
+       },
+       "renderingPriority": "RENDERING_PRIORITY_UNKNOWN",
+       "replies": {
+        "commentRepliesRenderer": {
+         "contents": [
+          {
+           "continuationItemRenderer": {
+            "button": {
+             "buttonRenderer": {
+              "text": {
+               "runs": [
+                {
+                 "text": "Show more replies"
+                }
+               ]
+              }
+             }
+            },
+            "continuationEndpoint": {
+             "continuationCommand": {
+              "token": "Eg0SC0FiQ2RFZkdoSWpLGAYyWhpLEhpVZ3pfcmVwbGllc19maXh0dXJlX3Rva2Vu",
+              "request": "CONTINUATION_REQUEST_TYPE_WATCH_NEXT"
+             }
+            }
+           }
+          }
+         ]
+        }
+       }
+      }
+     },
+     {
+      "continuationItemRenderer": {
+       "continuationEndpoint": {
+        "continuationCommand": {
+         "token": "Eg0SC0FiQ2RFZkdoSWpLGAYyJSIRIgtBYkNkRWZHaElqSzAAeAJCEGNvbW1lbnRzLXBhZ2UtMg%3D%3D",
+         "request": "CONTINUATION_REQUEST_TYPE_WATCH_NEXT"
+        }
+       }
+      }
+     }
+    ]
+   }
+  }
+ ],
+ "frameworkUpdates": {
+  "entityBatchUpdate": {
+   "mutations": [
+    {
+     "entityKey": "Eg0SC2tleTE=",
+     "type": "ENTITY_MUTATION_TYPE_REPLACE",
+     "payload": {
+      "commentEntityPayload": {
+       "key": "Eg0SC2tleTE=",
+       "properties": {
+        "commentId": "UgzPinned0001",
+        "content": {
+         "content": "Welcome! Read the <docs> & enjoy."
+        },
+        "publishedTime": "2 days ago (edited)",
+        "replyLevel": 0,
+        "authorButtonA11y": "@FixtureChannel"
+       },
+       "author": {
+        "channelId": "UCabcdefghijklmnopqrstuv",
+        "displayName": "@FixtureChannel",
+        "avatarThumbnailUrl": "https://yt3.ggpht.com/ytc/AUTHOR=s88",
+        "isCreator": true,
+        "isVerified": false
+       },
+       "toolbar": {
+        "likeCountNotliked": "1.1K",
+        "replyCount": "0",
+        "heartActiveTooltip": "\u2764 by Fixture Channel"
+       },
+       "avatar": {
+        "image": {
+         "sources": [
+          {
+           "url": "https://yt3.ggpht.com/ytc/AUTHOR=s88",
+           "width": 88,
+           "height": 88
+          }
+         ]
+        }
+       }
+      }
+     }
+    },
+    {
+     "entityKey": "Eg0SC2tleTI=",
+     "type": "ENTITY_MUTATION_TYPE_REPLACE",
+     "payload": {
+      "commentEntityPayload": {
+       "key": "Eg0SC2tleTI=",
+       "properties": {
+        "commentId": "UgzRegular002",
+        "content": {
+         "content": "Great video"
+        },
+        "publishedTime": "1 day ago",
+        "replyLevel": 0,
+        "authorButtonA11y": "@viewer-one"
+       },
+       "author": {
+        "channelId": "UCviewer000000000000000a",
+        "displayName": "@viewer-one",
+        "avatarThumbnailUrl": "https://yt3.ggpht.com/ytc/AUTHOR=s88",
+        "isCreator": false,
+        "isVerified": false
+       },
+       "toolbar": {
+        "likeCountNotliked": "37",
+        "replyCount": "4",
+        "heartActiveTooltip": ""
+       },
+       "avatar": {
+        "image": {
+         "sources": [
+          {
+           "url": "https://yt3.ggpht.com/ytc/AUTHOR=s88",
+           "width": 88,
+           "height": 88
+          }
+         ]
+        }
+       }
+      }
+     }
+    }
+   ]
+  }
+ }
+}
