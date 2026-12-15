@@ -1,0 +1,209 @@
+{
+ "responseContext": {},
+ "header": {
+  "pageHeaderRenderer": {
+   "pageTitle": "Fixture Channel",
+   "content": {
+    "pageHeaderViewModel": {
+     "title": {
+      "dynamicTextViewModel": {
+       "text": {
+        "content": "Fixture Channel"
+       }
+      }
+     },
+     "image": {
+      "decoratedAvatarViewModel": {
+       "avatar": {
+        "avatarViewModel": {
+         "image": {
+          "sources": [
+           {
+            "url": "https://yt3.googleusercontent.com/CHANAVATAR=s160",
+            "width": 160,
+            "height": 160
+           }
+          ]
+         }
+        }
+       }
+      }
+     },
+     "metadata": {
+      "contentMetadataViewModel": {
+       "metadataRows": [
+        {
+         "metadataParts": [
+          {
+           "text": {
+            "content": "@fixture"
+           }
+          }
+         ]
+        },
+        {
+         "metadataParts": [
+          {
+           "text": {
+            "content": "98.7K subscribers"
+           }
+          },
+          {
+           "text": {
+            "content": "321 videos"
+           }
+          }
+         ]
+        }
+       ]
+      }
+     },
+     "description": {
+      "descriptionPreviewViewModel": {
+       "description": {
+        "content": "Fixtures all the way down."
+       }
+      }
+     },
+     "banner": {
+      "imageBannerViewModel": {
+       "image": {
+        "sources": [
+         {
+          "url": "https://yt3.googleusercontent.com/BANNER=w1060",
+          "width": 1060,
+          "height": 175
+         },
+         {
+          "url": "https://yt3.googleusercontent.com/BANNER=w2560",
+          "width": 2560,
+          "height": 424
+         }
+        ]
+       }
+      }
+     }
+    }
+   }
+  }
+ },
+ "metadata": {
+  "channelMetadataRenderer": {
+   "title": "Fixture Channel",
+   "description": "Fixtures all the way down.",
+   "externalId": "UCabcdefghijklmnopqrstuv",
+   "vanityChannelUrl": "http://www.youtube.com/@fixture",
+   "avatar": {
+    "thumbnails": [
+     {
+      "url": "https://yt3.googleusercontent.com/CHANAVATAR=s900",
+      "width": 900,
+      "height": 900
+     }
+    ]
+   }
+  }
+ },
+ "contents": {
+  "twoColumnBrowseResultsRenderer": {
+   "tabs": [
+    {
+     "tabRenderer": {
+      "title": "Home",
+      "selected": false
+     }
+    },
+    {
+     "tabRenderer": {
+      "title": "Videos",
+      "selected": true,
+      "content": {
+       "richGridRenderer": {
+        "contents": [
+         {
+          "richItemRenderer": {
+           "content": {
+            "videoRenderer": {
+             "videoId": "Chv00000001",
+             "title": {
+              "runs": [
+               {
+                "text": "Newest upload"
+               }
+              ]
+             },
+             "thumbnail": {
+              "thumbnails": [
+               {
+                "url": "https://i.ytimg.com/vi/Chv00000001/hqdefault.jpg",
+                "width": 360,
+                "height": 202
+               }
+              ]
+             },
+             "publishedTimeText": {
+              "simpleText": "2 hours ago"
+             },
+             "lengthText": {
+              "simpleText": "10:00"
+             },
+             "viewCountText": {
+              "simpleText": "1.2K views"
+             }
+            }
+           }
+          }
+         },
+         {
+          "richItemRenderer": {
+           "content": {
+            "videoRenderer": {
+             "videoId": "Chv00000002",
+             "title": {
+              "runs": [
+               {
+                "text": "Older upload"
+               }
+              ]
+             },
+             "thumbnail": {
+              "thumbnails": [
+               {
+                "url": "https://i.ytimg.com/vi/Chv00000002/hqdefault.jpg",
+                "width": 360,
+                "height": 202
+               }
+              ]
+             },
+             "publishedTimeText": {
+              "simpleText": "1 week ago"
+             },
+             "lengthText": {
+              "simpleText": "1:02:03"
+             },
+             "viewCountText": {
+              "simpleText": "45,678 views"
+             }
+            }
+           }
+          }
+         },
+         {
+          "continuationItemRenderer": {
+           "continuationEndpoint": {
+            "continuationCommand": {
+             "token": "4qmFsgKrCBIYVUNhYmNkZWZnaGlqa2xtbm9wcXJzdHV2GoQIOGdhX0JocjhCblJm",
+             "request": "CONTINUATION_REQUEST_TYPE_BROWSE"
+            }
+           }
+          }
+         }
+        ]
+       }
+      }
+     }
+    }
+   ]
+  }
+ }
+}

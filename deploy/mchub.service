@@ -59,6 +59,10 @@ ProtectHome=true
 PrivateTmp=true
 PrivateDevices=true
 ReadWritePaths=/var/lib/mchub
+# If using native YouTube "Save to Jellyfin" archiving (TUBE_ARCHIVE_DIR), add that
+# directory here so ProtectSystem=strict allows writes (e.g. ReadWritePaths=/var/lib/mchub /srv/media/youtube).
+# Note: MemoryDenyWriteExecute=true below is inherited by TUBE_ARCHIVE_HOOK_CMD, so hook
+# commands must not require a JIT runtime (QuickJS-ng built into mchub-server has no JIT).
 ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectKernelLogs=true

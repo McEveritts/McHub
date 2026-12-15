@@ -1,0 +1,88 @@
+{
+ "responseContext": {},
+ "onResponseReceivedCommands": [
+  {
+   "appendContinuationItemsAction": {
+    "continuationItems": [
+     {
+      "itemSectionRenderer": {
+       "contents": [
+        {
+         "videoRenderer": {
+          "videoId": "Vid00000002",
+          "thumbnail": {
+           "thumbnails": [
+            {
+             "url": "https://i.ytimg.com/vi/Vid00000002/hq720.jpg",
+             "width": 360,
+             "height": 202
+            }
+           ]
+          },
+          "title": {
+           "runs": [
+            {
+             "text": "Page two result"
+            }
+           ]
+          },
+          "publishedTimeText": {
+           "simpleText": "3 days ago"
+          },
+          "lengthText": {
+           "simpleText": "12:34"
+          },
+          "viewCountText": {
+           "simpleText": "1,234 views"
+          },
+          "ownerText": {
+           "runs": [
+            {
+             "text": "Fixture Channel",
+             "navigationEndpoint": {
+              "browseEndpoint": {
+               "browseId": "UCabcdefghijklmnopqrstuv",
+               "canonicalBaseUrl": "/@fixture"
+              }
+             }
+            }
+           ]
+          },
+          "channelThumbnailSupportedRenderers": {
+           "channelThumbnailWithLinkRenderer": {
+            "thumbnail": {
+             "thumbnails": [
+              {
+               "url": "https://yt3.ggpht.com/ytc/AVATAR=s68-c-k",
+               "width": 68,
+               "height": 68
+              }
+             ]
+            },
+            "navigationEndpoint": {
+             "browseEndpoint": {
+              "browseId": "UCabcdefghijklmnopqrstuv"
+             }
+            }
+           }
+          }
+         }
+        }
+       ]
+      }
+     },
+     {
+      "continuationItemRenderer": {
+       "continuationEndpoint": {
+        "continuationCommand": {
+         "token": "EpMDEgRydXN0GoYDU0JTQ0FRdFNjM1Z6WkVWa0xVRkRSUUFTR3ROcF9TRUFSQ2hfcGFnZTM",
+         "request": "CONTINUATION_REQUEST_TYPE_SEARCH"
+        }
+       }
+      }
+     }
+    ]
+   }
+  }
+ ]
+}

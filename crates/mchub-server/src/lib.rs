@@ -26,6 +26,7 @@ pub mod seerr;
 pub mod state;
 pub mod sync;
 pub mod syncplay;
+pub mod tube;
 pub mod upcoming;
 pub mod updater;
 pub mod webhooks;
@@ -93,6 +94,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .nest("/push-devices", push_devices::router())
         .nest("/epg", epg::router())
         .nest("/syncplay", syncplay::router())
+        .nest("/tube", tube::routes::api_router())
         .route(
             "/webhooks/seerr",
             post(notifications::seerr_webhook_handler),
@@ -335,10 +337,19 @@ async fn spa_fallback(State(state): State<Arc<AppState>>, req: Request) -> Respo
             return resp;
         }
 
-        let has_extension = rel_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|name| name.contains('.'));
+        let is_spa_route_prefix = path == "/youtube"
+            || path.starts_with("/youtube/")
+            || path.starts_with("/@")
+            || path.starts_with("/shorts/")
+            || path.starts_with("/channel/")
+            || path.starts_with("/feed/")
+            || path == "/playlist"
+            || path == "/results";
+        let has_extension = !is_spa_route_prefix
+            && rel_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| name.contains('.'));
         if has_extension {
             return (StatusCode::NOT_FOUND, "Asset not found").into_response();
         }

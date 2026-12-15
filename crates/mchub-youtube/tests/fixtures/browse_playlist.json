@@ -1,0 +1,226 @@
+{
+ "responseContext": {},
+ "header": {
+  "pageHeaderRenderer": {
+   "pageTitle": "Fixture Playlist",
+   "content": {
+    "pageHeaderViewModel": {
+     "title": {
+      "dynamicTextViewModel": {
+       "text": {
+        "content": "Fixture Playlist"
+       }
+      }
+     },
+     "metadata": {
+      "contentMetadataViewModel": {
+       "metadataRows": [
+        {
+         "metadataParts": [
+          {
+           "avatarStack": {
+            "avatarStackViewModel": {
+             "text": {
+              "content": "by Fixture Channel",
+              "commandRuns": [
+               {
+                "onTap": {
+                 "innertubeCommand": {
+                  "browseEndpoint": {
+                   "browseId": "UCabcdefghijklmnopqrstuv"
+                  }
+                 }
+                }
+               }
+              ]
+             }
+            }
+           }
+          }
+         ]
+        },
+        {
+         "metadataParts": [
+          {
+           "text": {
+            "content": "Playlist"
+           }
+          },
+          {
+           "text": {
+            "content": "3 videos"
+           }
+          },
+          {
+           "text": {
+            "content": "1,234 views"
+           }
+          }
+         ]
+        }
+       ]
+      }
+     }
+    }
+   }
+  }
+ },
+ "contents": {
+  "twoColumnBrowseResultsRenderer": {
+   "tabs": [
+    {
+     "tabRenderer": {
+      "selected": true,
+      "content": {
+       "sectionListRenderer": {
+        "contents": [
+         {
+          "itemSectionRenderer": {
+           "contents": [
+            {
+             "playlistVideoListRenderer": {
+              "playlistId": "PLfixture0000000000000000000000001",
+              "contents": [
+               {
+                "playlistVideoRenderer": {
+                 "videoId": "Plv00000001",
+                 "title": {
+                  "runs": [
+                   {
+                    "text": "First in list"
+                   }
+                  ]
+                 },
+                 "index": {
+                  "simpleText": "1"
+                 },
+                 "thumbnail": {
+                  "thumbnails": [
+                   {
+                    "url": "https://i.ytimg.com/vi/Plv00000001/hqdefault.jpg",
+                    "width": 360,
+                    "height": 202
+                   }
+                  ]
+                 },
+                 "lengthSeconds": "61",
+                 "shortBylineText": {
+                  "runs": [
+                   {
+                    "text": "Fixture Channel",
+                    "navigationEndpoint": {
+                     "browseEndpoint": {
+                      "browseId": "UCabcdefghijklmnopqrstuv"
+                     }
+                    }
+                   }
+                  ]
+                 },
+                 "videoInfo": {
+                  "runs": [
+                   {
+                    "text": "12K views"
+                   },
+                   {
+                    "text": " \u2022 "
+                   },
+                   {
+                    "text": "3 months ago"
+                   }
+                  ]
+                 }
+                }
+               },
+               {
+                "playlistVideoRenderer": {
+                 "videoId": "Plv00000002",
+                 "title": {
+                  "runs": [
+                   {
+                    "text": "Second in list"
+                   }
+                  ]
+                 },
+                 "index": {
+                  "simpleText": "2"
+                 },
+                 "thumbnail": {
+                  "thumbnails": [
+                   {
+                    "url": "https://i.ytimg.com/vi/Plv00000002/hqdefault.jpg",
+                    "width": 360,
+                    "height": 202
+                   }
+                  ]
+                 },
+                 "lengthText": {
+                  "simpleText": "4:05"
+                 },
+                 "shortBylineText": {
+                  "runs": [
+                   {
+                    "text": "Fixture Channel",
+                    "navigationEndpoint": {
+                     "browseEndpoint": {
+                      "browseId": "UCabcdefghijklmnopqrstuv"
+                     }
+                    }
+                   }
+                  ]
+                 }
+                }
+               },
+               {
+                "continuationItemRenderer": {
+                 "continuationEndpoint": {
+                  "continuationCommand": {
+                   "token": "4qmFsgJhEiRWTFBMZml4dHVyZTAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDE",
+                   "request": "CONTINUATION_REQUEST_TYPE_BROWSE"
+                  }
+                 }
+                }
+               }
+              ]
+             }
+            }
+           ]
+          }
+         }
+        ]
+       }
+      }
+     }
+    }
+   ]
+  }
+ },
+ "sidebar": {
+  "playlistSidebarRenderer": {
+   "items": [
+    {
+     "playlistSidebarPrimaryInfoRenderer": {
+      "title": {
+       "runs": [
+        {
+         "text": "Fixture Playlist"
+        }
+       ]
+      },
+      "stats": [
+       {
+        "runs": [
+         {
+          "text": "3 videos"
+         }
+        ]
+       },
+       {
+        "simpleText": "1,234 views"
+       }
+      ]
+     }
+    }
+   ]
+  }
+ }
+}

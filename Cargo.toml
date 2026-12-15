@@ -2,11 +2,13 @@
 resolver = "2"
 members = [
     "crates/mchub-models",
+    "crates/mchub-youtube",
     "crates/mchub-server",
     "crates/mchub-web",
 ]
 default-members = [
     "crates/mchub-models",
+    "crates/mchub-youtube",
     "crates/mchub-server",
 ]
 
@@ -17,6 +19,7 @@ license = "MIT"
 
 [workspace.dependencies]
 mchub-models = { path = "crates/mchub-models" }
+mchub-youtube = { path = "crates/mchub-youtube" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 chrono = { version = "0.4", features = ["serde"] }
@@ -53,6 +56,9 @@ bytes = "1.9"
 mime_guess = "2.0"
 http = "1.1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rquickjs = { version = "0.15", default-features = false, features = ["std"] }
+quick-xml = { version = "0.42", features = ["serialize"] }
+regex = "1.13"
 
 # Frontend (WASM) dependencies
 leptos = { version = "0.8", features = ["csr"] }
@@ -107,6 +113,11 @@ web-sys = { version = "0.3", features = [
     "MediaQueryList",
     "HtmlMediaElement",
     "HtmlVideoElement",
+    "HtmlAudioElement",
+    "HtmlTrackElement",
+    "TextTrack",
+    "TextTrackList",
+    "TextTrackMode",
     "HtmlCanvasElement",
     "TimeRanges",
     "MediaError",

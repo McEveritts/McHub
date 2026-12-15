@@ -8,6 +8,11 @@ use tracing_subscriber::EnvFilter;
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    // The YouTube JS-challenge sandbox re-executes this binary as a stdio worker: dispatch it
+    // before any env / logging / runtime setup so the worker stays minimal.
+    if args.get(1).map(String::as_str) == Some(mchub_youtube::JSC_WORKER_ARG) {
+        std::process::exit(mchub_youtube::run_jsc_worker_stdio());
+    }
     if args.get(1).map(String::as_str) == Some("healthcheck") {
         let _ = dotenvy::dotenv();
         std::process::exit(mchub_server::metrics::run_healthcheck_cli(&args[2..]));
@@ -62,7 +67,21 @@ async fn run_server() -> anyhow::Result<()> {
     let state = AppState::new(config)?;
     mchub_server::updater::reconcile_receipts_on_startup(state.clone()).await;
 
+    let archive_store = state.tube.archive.clone();
+    match tokio::task::spawn_blocking(move || archive_store.fail_interrupted_jobs()).await {
+        Ok(Ok(n)) if n > 0 => {
+            tracing::info!(failed = n, "Marked interrupted Tube archive jobs as failed")
+        }
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) => tracing::warn!(error = %err, "Failed to reconcile Tube archive jobs"),
+        Err(err) => tracing::warn!(error = %err, "Tube archive reconcile task failed"),
+    }
+
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let tube_feed_handle = tokio::spawn(mchub_server::tube::feed::run_background_feed_scheduler(
+        state.clone(),
+        shutdown_rx.clone(),
+    ));
     let updater_state = state.clone();
     let updater_shutdown = shutdown_rx.clone();
     let updater_handle = tokio::spawn(async move {
@@ -285,11 +304,17 @@ async fn run_server() -> anyhow::Result<()> {
 
     let signal_chat = shutdown_state.chat.clone();
     let signal_syncplay = std::sync::Arc::clone(&shutdown_state.syncplay);
+    let signal_tube = std::sync::Arc::clone(&shutdown_state.tube);
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal(shutdown_tx, signal_chat, signal_syncplay))
+    .with_graceful_shutdown(shutdown_signal(
+        shutdown_tx,
+        signal_chat,
+        signal_syncplay,
+        signal_tube,
+    ))
     .await?;
 
     let flushed = shutdown_state
@@ -299,7 +324,14 @@ async fn run_server() -> anyhow::Result<()> {
     if flushed > 0 {
         tracing::info!(flushed, "Flushed pending Just Added batches on shutdown");
     }
-    let _ = tokio::join!(pruner_handle, backup_handle, updater_handle);
+    let _ = tokio::join!(
+        pruner_handle,
+        backup_handle,
+        updater_handle,
+        tube_feed_handle
+    );
+    let tube_cache = shutdown_state.tube.cache.clone();
+    let _ = tokio::task::spawn_blocking(move || tube_cache.checkpoint()).await;
     let db_for_checkpoint = shutdown_state.db.clone();
     let _ = tokio::task::spawn_blocking(move || db_for_checkpoint.wal_checkpoint_passive()).await;
     tracing::info!("McHub server shut down cleanly");
@@ -310,6 +342,7 @@ async fn shutdown_signal(
     shutdown_tx: watch::Sender<bool>,
     chat: mchub_server::chat::ChatHub,
     syncplay: std::sync::Arc<mchub_server::syncplay::SyncPlayState>,
+    tube: std::sync::Arc<mchub_server::tube::service::TubeService>,
 ) {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
@@ -336,5 +369,7 @@ async fn shutdown_signal(
 
     chat.close_all_for_restart();
     syncplay.close_all();
+    // Abort in-flight Tube media relays so graceful shutdown is not held open by streams.
+    tube.signal_shutdown();
     let _ = shutdown_tx.send(true);
 }

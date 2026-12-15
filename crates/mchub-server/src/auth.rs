@@ -171,8 +171,13 @@ fn load_auth_user_by_hash(state: &AppState, token_hash: &str) -> ApiResult<AuthU
         state.session_validation_cache.invalidate(token_hash);
         state.session_last_seen_throttle.invalidate(token_hash);
         state.requests.invalidate_session(token_hash);
+        state.tube.auth_cache.evict_session(token_hash);
+        state.tube.auth_cache.evict_user(&session.user.id);
         state.chat.disconnect_user_sessions(&session.user.id);
         state.syncplay.disconnect_user(&session.user.id);
+        state
+            .tube
+            .leave_all_parties_and_broadcast(&state.chat, &session.user.id);
         let mut drained = state.player.drain_user(&session.user.id);
         drained.extend(state.player.drain_session(token_hash));
         crate::player::spawn_teardown(state, drained);
@@ -667,9 +672,25 @@ async fn login_handler(
     }
 
     let seerr = build_seerr_status(&state.config, &session_record);
+    let tube_allowed = {
+        let db = state.db.clone();
+        let uid = user.id.clone();
+        tokio::task::spawn_blocking(move || db.is_user_tube_enabled(&uid))
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or(true)
+    };
+    let tube = mchub_models::TubeStatus {
+        enabled: state.config.tube.enabled,
+        allowed: state.config.tube.enabled && tube_allowed,
+        demo_mode: state.config.demo_mode,
+        max_height: state.config.tube.max_height,
+    };
     let payload = SessionResponse {
         user,
         seerr,
+        tube,
         demo_mode: state.config.demo_mode && state.config.jellyfin_url.is_none(),
         jellyfin_public_url: state
             .config
@@ -714,6 +735,7 @@ async fn logout_handler(
         state.session_validation_cache.invalidate(&token_hash);
         state.session_last_seen_throttle.invalidate(&token_hash);
         state.requests.invalidate_session(&token_hash);
+        state.tube.auth_cache.evict_session(&token_hash);
         let db = state.db.clone();
         let hash_for_db = token_hash.clone();
         let session = tokio::task::spawn_blocking(move || {
@@ -723,6 +745,8 @@ async fn logout_handler(
         })
         .await
         .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))?;
+        // Evict again after the delete so a concurrent fill cannot outlive the session.
+        state.tube.auth_cache.evict_session(&token_hash);
         if let Some(session) = session {
             if state.config.jellyseerr_url.is_some() {
                 if let Some(cookies) = session
@@ -741,6 +765,14 @@ async fn logout_handler(
             state
                 .syncplay
                 .disconnect_session(&session.user.id, &token_hash);
+            if !state
+                .chat
+                .has_other_session_connections(&session.user.id, &token_hash)
+            {
+                state
+                    .tube
+                    .leave_all_parties_and_broadcast(&state.chat, &session.user.id);
+            }
             state.player.invalidate_user_caches(&session.user.id);
             let handles = state.player.drain_session(&token_hash);
             let logouts = match state.crypto.decrypt_str(&session.jf_token_enc) {
@@ -780,9 +812,25 @@ async fn me_handler(State(state): State<Arc<AppState>>, mut auth: AuthUser) -> A
     crate::jellyfin::revalidate_session(&state, &mut auth, false).await?;
 
     let seerr = build_seerr_status(&state.config, &auth.session);
+    let tube_allowed = {
+        let db = state.db.clone();
+        let uid = auth.session.user.id.clone();
+        tokio::task::spawn_blocking(move || db.is_user_tube_enabled(&uid))
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or(true)
+    };
+    let tube = mchub_models::TubeStatus {
+        enabled: state.config.tube.enabled,
+        allowed: state.config.tube.enabled && tube_allowed,
+        demo_mode: state.config.demo_mode,
+        max_height: state.config.tube.max_height,
+    };
     let payload = SessionResponse {
         user: auth.session.user,
         seerr,
+        tube,
         demo_mode: state.config.demo_mode && state.config.jellyfin_url.is_none(),
         jellyfin_public_url: state
             .config
@@ -882,6 +930,7 @@ async fn revoke_session_handler(
         .session_last_seen_throttle
         .invalidate(&target.token_hash);
     state.requests.invalidate_session(&target.token_hash);
+    state.tube.auth_cache.evict_session(&target.token_hash);
     if state.config.jellyseerr_url.is_some() {
         if let Some(cookies) = target
             .seerr_cookies_enc
@@ -901,6 +950,14 @@ async fn revoke_session_handler(
     state
         .syncplay
         .disconnect_session(&auth.session.user.id, &target.token_hash);
+    if !state
+        .chat
+        .has_other_session_connections(&auth.session.user.id, &target.token_hash)
+    {
+        state
+            .tube
+            .leave_all_parties_and_broadcast(&state.chat, &auth.session.user.id);
+    }
     let handles = state.player.drain_session(&target.token_hash);
     let logouts = match state.crypto.decrypt_str(&target.jf_token_enc) {
         Ok(jf_token) => vec![crate::player::DeferredJfLogout {
@@ -971,6 +1028,7 @@ async fn revoke_other_sessions_handler(
         state.session_validation_cache.invalidate(&row.token_hash);
         state.session_last_seen_throttle.invalidate(&row.token_hash);
         state.requests.invalidate_session(&row.token_hash);
+        state.tube.auth_cache.evict_session(&row.token_hash);
         if state.config.jellyseerr_url.is_some() {
             if let Some(cookies) = row
                 .seerr_cookies_enc

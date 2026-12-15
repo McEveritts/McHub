@@ -18,7 +18,8 @@ fn item_fallback_icon(item: &LibraryItem) -> (IconName, &'static str) {
             MediaKind::Movie => (IconName::Film, "Movie"),
             MediaKind::Series | MediaKind::Episode => (IconName::Tv, "TV Show"),
             MediaKind::LiveTv => (IconName::Radio, "Live TV"),
-            MediaKind::General => (IconName::Library, "Library"),
+            MediaKind::YouTube => (IconName::Play, "YouTube"),
+            MediaKind::General | MediaKind::Unknown => (IconName::Library, "Library"),
         }
     }
 }
