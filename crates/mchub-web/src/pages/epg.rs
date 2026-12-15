@@ -4,8 +4,10 @@ use gloo_timers::callback::Interval;
 use gloo_timers::future::TimeoutFuture;
 use leptos::prelude::*;
 use mchub_models::{
-    is_safe_media_id, EpgChannel, EpgGuideResponse, EpgProgram, EPG_ALLOWED_BUCKETS,
-    EPG_DEFAULT_HOURS,
+    epg_channel_name_is_kids, epg_channel_name_is_movie, epg_channel_name_is_news,
+    epg_channel_name_is_sports, epg_label_is_kids, epg_label_is_movie, epg_label_is_news,
+    epg_label_is_sports, is_safe_media_id, EpgChannel, EpgGuideResponse, EpgProgram,
+    EPG_ALLOWED_BUCKETS, EPG_DEFAULT_HOURS,
 };
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::spawn_local;
@@ -103,7 +105,7 @@ impl EpgCategory {
         }
     }
 
-    fn matches(self, prog: &EpgProgram) -> bool {
+    fn matches_program(self, prog: &EpgProgram) -> bool {
         let cat = prog.category.as_deref().unwrap_or("").trim();
         match self {
             EpgCategory::All => true,
@@ -111,21 +113,43 @@ impl EpgCategory {
             EpgCategory::New => prog.is_new,
             EpgCategory::Movies => {
                 prog.is_movie
-                    || cat.eq_ignore_ascii_case("movie")
-                    || cat.eq_ignore_ascii_case("movies")
-                    || cat.eq_ignore_ascii_case("film")
+                    || epg_label_is_movie(cat)
+                    || prog.genres.iter().any(|g| epg_label_is_movie(g))
             }
             EpgCategory::Sports => {
                 prog.is_sports
-                    || cat.eq_ignore_ascii_case("sport")
-                    || cat.eq_ignore_ascii_case("sports")
+                    || epg_label_is_sports(cat)
+                    || prog.genres.iter().any(|g| epg_label_is_sports(g))
             }
-            EpgCategory::News => prog.is_news || cat.eq_ignore_ascii_case("news"),
+            EpgCategory::News => {
+                prog.is_news
+                    || epg_label_is_news(cat)
+                    || prog.genres.iter().any(|g| epg_label_is_news(g))
+            }
             EpgCategory::Kids => {
                 prog.is_kids
-                    || cat.eq_ignore_ascii_case("kids")
-                    || cat.eq_ignore_ascii_case("children")
-                    || cat.eq_ignore_ascii_case("family")
+                    || epg_label_is_kids(cat)
+                    || prog.genres.iter().any(|g| epg_label_is_kids(g))
+            }
+        }
+    }
+
+    fn matches_channel(self, ch: &EpgChannel) -> bool {
+        match self {
+            EpgCategory::All => true,
+            EpgCategory::Live | EpgCategory::New => false,
+            EpgCategory::Movies => {
+                ch.tags.iter().any(|t| epg_label_is_movie(t)) || epg_channel_name_is_movie(&ch.name)
+            }
+            EpgCategory::Sports => {
+                ch.tags.iter().any(|t| epg_label_is_sports(t))
+                    || epg_channel_name_is_sports(&ch.name)
+            }
+            EpgCategory::News => {
+                ch.tags.iter().any(|t| epg_label_is_news(t)) || epg_channel_name_is_news(&ch.name)
+            }
+            EpgCategory::Kids => {
+                ch.tags.iter().any(|t| epg_label_is_kids(t)) || epg_channel_name_is_kids(&ch.name)
             }
         }
     }
@@ -280,30 +304,35 @@ fn program_matches_query(prog: &EpgProgram, needle: &str) -> bool {
     if needle.is_empty() {
         return true;
     }
-    prog.title.to_ascii_lowercase().contains(needle)
+    prog.title.to_lowercase().contains(needle)
         || prog
             .episode_title
             .as_deref()
-            .is_some_and(|s| s.to_ascii_lowercase().contains(needle))
+            .is_some_and(|s| s.to_lowercase().contains(needle))
         || prog
             .category
             .as_deref()
-            .is_some_and(|s| s.to_ascii_lowercase().contains(needle))
+            .is_some_and(|s| s.to_lowercase().contains(needle))
+        || prog
+            .genres
+            .iter()
+            .any(|g| g.to_lowercase().contains(needle))
         || prog
             .overview
             .as_deref()
-            .is_some_and(|s| s.to_ascii_lowercase().contains(needle))
+            .is_some_and(|s| s.to_lowercase().contains(needle))
 }
 
 fn channel_matches_query(ch: &EpgChannel, needle: &str) -> bool {
     if needle.is_empty() {
         return true;
     }
-    ch.name.to_ascii_lowercase().contains(needle)
+    ch.name.to_lowercase().contains(needle)
         || ch
             .number
             .as_deref()
-            .is_some_and(|n| n.to_ascii_lowercase().contains(needle))
+            .is_some_and(|n| n.to_lowercase().contains(needle))
+        || ch.tags.iter().any(|t| t.to_lowercase().contains(needle))
 }
 
 fn filter_channels(
@@ -311,7 +340,7 @@ fn filter_channels(
     cat: EpgCategory,
     raw_query: &str,
 ) -> Vec<FilteredChannel> {
-    let needle = raw_query.trim().to_ascii_lowercase();
+    let needle = raw_query.trim().to_lowercase();
     let has_cat = cat != EpgCategory::All;
     let has_query = !needle.is_empty();
 
@@ -329,32 +358,36 @@ fn filter_channels(
 
     let mut out = Vec::new();
     for ch in channels {
-        let ch_matched = has_query && channel_matches_query(ch, &needle);
+        let ch_cat_matched = has_cat && cat.matches_channel(ch);
+        let ch_query_matched = has_query && channel_matches_query(ch, &needle);
         let matched_ids: Vec<String> = ch
             .programs
             .iter()
             .filter(|p| {
-                let cat_ok = cat.matches(p);
+                let cat_ok = !has_cat || cat.matches_program(p) || (has_query && ch_cat_matched);
                 if !cat_ok {
                     return false;
                 }
                 if !has_query {
                     return true;
                 }
-                ch_matched || program_matches_query(p, &needle)
+                ch_query_matched || program_matches_query(p, &needle)
             })
             .map(|p| p.id.clone())
             .collect();
 
         if !matched_ids.is_empty() {
-            let show_all_as_normal =
-                !has_cat && ch_matched && ch.programs.len() == matched_ids.len();
+            let show_all_as_normal = ch_query_matched
+                && ch.programs.len() == matched_ids.len()
+                && (!has_cat || ch_cat_matched);
             out.push(FilteredChannel {
                 channel: ch.clone(),
                 filter_active: !show_all_as_normal,
                 matched_program_ids: matched_ids,
             });
-        } else if !has_cat && ch_matched {
+        } else if (has_cat && ch_cat_matched && !has_query)
+            || (ch_query_matched && (!has_cat || ch_cat_matched))
+        {
             out.push(FilteredChannel {
                 channel: ch.clone(),
                 filter_active: false,
@@ -2193,6 +2226,7 @@ mod tests {
             is_news: false,
             is_kids: false,
             category: None,
+            genres: Vec::new(),
             official_rating: Some("TV-PG".to_string()),
         }
     }
@@ -2301,6 +2335,7 @@ mod tests {
                 name: "ESPN HD".to_string(),
                 number: Some("206".to_string()),
                 image_url: None,
+                tags: vec!["National Sports".to_string()],
                 programs: vec![live_sports],
             },
             EpgChannel {
@@ -2308,6 +2343,7 @@ mod tests {
                 name: "Cinema Prime".to_string(),
                 number: Some("12.1".to_string()),
                 image_url: None,
+                tags: vec!["Movies".to_string()],
                 programs: vec![movie],
             },
         ];
@@ -2324,6 +2360,155 @@ mod tests {
         let ch_num_search = filter_channels(&channels, EpgCategory::All, "206");
         assert_eq!(ch_num_search.len(), 1);
         assert_eq!(ch_num_search[0].channel.id, "ch-espn");
+    }
+
+    #[test]
+    fn sports_filter_includes_tagged_channels_and_secondary_sports_genres() {
+        // Sports channel whose EPG source emits zero XMLTV <category> tags (like ESPN HD / FS1).
+        let untagged_show = sample_program("p-espn-1", "SportsCenter");
+        let lakers_game = sample_program("p-lakers-1", "NBA Basketball: Pelicans at Lakers");
+
+        // Program whose first genre is "Series" and secondary genre is "Sports talk".
+        let mut secondary_genre = sample_program("p-ca-1", "Postgame Live");
+        secondary_genre.category = Some("Series".to_string());
+        secondary_genre.genres = vec!["Series".to_string(), "Sports talk".to_string()];
+
+        // F1 TV program categorized only as "Auto racing".
+        let mut f1 = sample_program("p-f1-1", "Formula 1 Grand Prix");
+        f1.category = Some("Auto racing".to_string());
+        f1.genres = vec!["Auto racing".to_string()];
+
+        // Local TV channel airing one NBA game and one local newscast.
+        let mut local_nba = sample_program("p-nbc-nba", "NBA Basketball");
+        local_nba.is_sports = true;
+        local_nba.category = Some("Sports".to_string());
+        local_nba.genres = vec!["Sports".to_string(), "Basketball".to_string()];
+        let mut local_news = sample_program("p-nbc-news", "NBC 5 News");
+        local_news.is_news = true;
+        local_news.category = Some("News".to_string());
+
+        // Entertainment channel with non-sports shows.
+        let mut drama = sample_program("p-ent-1", "Evening Drama");
+        drama.category = Some("Drama".to_string());
+
+        let channels = vec![
+            EpgChannel {
+                id: "ch-espn".to_string(),
+                name: "US: ESPN HD".to_string(),
+                number: Some("136".to_string()),
+                image_url: None,
+                tags: vec!["National Sports".to_string()],
+                programs: vec![untagged_show],
+            },
+            EpgChannel {
+                id: "ch-lakers".to_string(),
+                name: "US: Spectrum Sportsnet Lakers".to_string(),
+                number: Some("130".to_string()),
+                image_url: None,
+                tags: vec!["Regional Sports".to_string()],
+                programs: vec![lakers_game],
+            },
+            EpgChannel {
+                id: "ch-empty-sports".to_string(),
+                name: "US: Overflow Sports".to_string(),
+                number: Some("199".to_string()),
+                image_url: None,
+                tags: vec!["National Sports".to_string()],
+                programs: Vec::new(),
+            },
+            EpgChannel {
+                id: "ch-f1".to_string(),
+                name: "F1 TV".to_string(),
+                number: Some("159".to_string()),
+                image_url: None,
+                tags: Vec::new(),
+                programs: vec![f1],
+            },
+            EpgChannel {
+                id: "ch-ca".to_string(),
+                name: "CA Network".to_string(),
+                number: Some("122".to_string()),
+                image_url: None,
+                tags: Vec::new(),
+                programs: vec![secondary_genre],
+            },
+            EpgChannel {
+                id: "ch-espnews".to_string(),
+                name: "ESPNews".to_string(),
+                number: Some("139".to_string()),
+                image_url: None,
+                tags: vec!["National Sports".to_string()],
+                programs: vec![sample_program("p-espnews", "Morning Desk")],
+            },
+            EpgChannel {
+                id: "ch-nbc".to_string(),
+                name: "NBC 5 Chicago".to_string(),
+                number: Some("2".to_string()),
+                image_url: None,
+                tags: vec!["Local TV".to_string()],
+                programs: vec![local_news, local_nba],
+            },
+            EpgChannel {
+                id: "ch-ent".to_string(),
+                name: "Prestige Drama".to_string(),
+                number: Some("108".to_string()),
+                image_url: None,
+                tags: vec!["Entertainment".to_string()],
+                programs: vec![drama],
+            },
+        ];
+
+        let sports = filter_channels(&channels, EpgCategory::Sports, "");
+        let sports_ids: Vec<&str> = sports.iter().map(|r| r.channel.id.as_str()).collect();
+        assert_eq!(
+            sports_ids,
+            vec![
+                "ch-espn",
+                "ch-lakers",
+                "ch-empty-sports",
+                "ch-f1",
+                "ch-ca",
+                "ch-espnews",
+                "ch-nbc",
+            ]
+        );
+
+        // Tagless sports channel shows its programs normally (not dimmed on desktop or empty on mobile).
+        let espn_row = sports.iter().find(|r| r.channel.id == "ch-espn").unwrap();
+        assert!(!espn_row.filter_active);
+
+        // Local TV channel still highlights only the sports program and dims Local News.
+        let nbc_row = sports.iter().find(|r| r.channel.id == "ch-nbc").unwrap();
+        assert!(nbc_row.filter_active);
+        assert_eq!(nbc_row.matched_program_ids, vec!["p-nbc-nba"]);
+
+        // Combined Sports + search query works on both channel name and program titles on tagless channels.
+        let sports_espn = filter_channels(&channels, EpgCategory::Sports, "espn");
+        let espn_search_ids: Vec<&str> =
+            sports_espn.iter().map(|r| r.channel.id.as_str()).collect();
+        assert_eq!(espn_search_ids, vec!["ch-espn", "ch-espnews"]);
+        assert!(!sports_espn[0].filter_active);
+
+        let sports_pelicans = filter_channels(&channels, EpgCategory::Sports, "pelicans");
+        assert_eq!(sports_pelicans.len(), 1);
+        assert_eq!(sports_pelicans[0].channel.id, "ch-lakers");
+        assert!(sports_pelicans[0].filter_active);
+        assert_eq!(sports_pelicans[0].matched_program_ids, vec!["p-lakers-1"]);
+
+        // Text search also matches channel tags ("regional sports") and secondary program genres ("sports talk").
+        let regional = filter_channels(&channels, EpgCategory::All, "regional sports");
+        assert_eq!(regional.len(), 1);
+        assert_eq!(regional[0].channel.id, "ch-lakers");
+
+        let talk = filter_channels(&channels, EpgCategory::All, "sports talk");
+        assert_eq!(talk.len(), 1);
+        assert_eq!(talk[0].channel.id, "ch-ca");
+
+        // ESPNews must not leak into News, and Live stays program-only.
+        let news = filter_channels(&channels, EpgCategory::News, "");
+        assert_eq!(news.len(), 1);
+        assert_eq!(news[0].channel.id, "ch-nbc");
+        assert!(filter_channels(&channels, EpgCategory::Live, "").is_empty());
     }
 
     #[test]
