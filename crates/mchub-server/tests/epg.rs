@@ -118,6 +118,22 @@ fn record_auth(state: &Arc<Mutex<MockEpgState>>, headers: &HeaderMap, uri: &Uri)
     guard.auth_headers.push(auth);
 }
 
+/// Applies Jellyfin-style `StartIndex` / `Limit` paging to a mock result set.
+fn page_items(
+    items: Vec<serde_json::Value>,
+    q: &HashMap<String, String>,
+) -> Vec<serde_json::Value> {
+    let start = q
+        .get("StartIndex")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    let limit = q
+        .get("Limit")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(usize::MAX);
+    items.into_iter().skip(start).take(limit).collect()
+}
+
 async fn spawn_mock_jellyfin(initial: MockEpgState) -> (String, Arc<Mutex<MockEpgState>>) {
     let state = Arc::new(Mutex::new(initial));
 
@@ -143,7 +159,10 @@ async fn spawn_mock_jellyfin(initial: MockEpgState) -> (String, Arc<Mutex<MockEp
         .route(
             "/LiveTv/Channels",
             get(
-                |State(st): State<Arc<Mutex<MockEpgState>>>, h: HeaderMap, u: Uri| async move {
+                |State(st): State<Arc<Mutex<MockEpgState>>>,
+                 h: HeaderMap,
+                 u: Uri,
+                 Query(q): Query<HashMap<String, String>>| async move {
                     record_auth(&st, &h, &u);
                     let (fail, items) = {
                         let mut guard = st.lock().unwrap();
@@ -153,7 +172,10 @@ async fn spawn_mock_jellyfin(initial: MockEpgState) -> (String, Arc<Mutex<MockEp
                     if let Some(code) = fail {
                         return code.into_response();
                     }
-                    Json(serde_json::json!({ "Items": items })).into_response()
+                    let total = items.len();
+                    let page = page_items(items, &q);
+                    Json(serde_json::json!({ "Items": page, "TotalRecordCount": total }))
+                        .into_response()
                 },
             ),
         )
@@ -193,7 +215,7 @@ async fn spawn_mock_jellyfin(initial: MockEpgState) -> (String, Arc<Mutex<MockEp
                             .cloned()
                             .collect()
                     };
-                    Json(serde_json::json!({ "Items": items })).into_response()
+                    Json(serde_json::json!({ "Items": page_items(items, &q) })).into_response()
                 },
             ),
         )
@@ -743,6 +765,144 @@ async fn epg_mock_jellyfin_negative_cache_and_channel_batching() {
     let mut batch_sizes: Vec<usize> = st.program_channel_batches.iter().map(Vec::len).collect();
     batch_sizes.sort_unstable();
     assert_eq!(batch_sizes, vec![10, 25]);
+}
+
+fn aligned_half_hour_now() -> DateTime<Utc> {
+    let half_hour = 30 * 60;
+    DateTime::from_timestamp(Utc::now().timestamp().div_euclid(half_hour) * half_hour, 0).unwrap()
+}
+
+fn iso(dt: DateTime<Utc>) -> String {
+    dt.to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+#[tokio::test]
+async fn epg_mock_jellyfin_returns_full_180_channel_lineup_for_24h() {
+    let aligned = aligned_half_hour_now();
+    let mut channels_payload = Vec::new();
+    let mut programs_payload = Vec::new();
+    // Reverse order: the guide must not depend on Jellyfin's own ordering.
+    for i in (1..=180).rev() {
+        let ch_id = format!("ch-{i:03}");
+        channels_payload.push(serde_json::json!({
+            "Id": ch_id,
+            "Name": format!("Channel {i}"),
+            "ChannelNumber": format!("{i}")
+        }));
+        for slot in 0..48 {
+            let start = aligned + ChronoDuration::minutes(30 * slot);
+            programs_payload.push(serde_json::json!({
+                "Id": format!("prog-{i:03}-{slot:02}"),
+                "ChannelId": ch_id,
+                "Name": format!("Show {slot} on {i}"),
+                "StartDate": iso(start),
+                "EndDate": iso(start + ChronoDuration::minutes(30))
+            }));
+        }
+    }
+
+    let (jf_url, rec) = spawn_mock_jellyfin(MockEpgState {
+        channels_payload,
+        programs_payload,
+        ..Default::default()
+    })
+    .await;
+    let hub = spawn_hub(false, Some(jf_url), None).await;
+    let client = reqwest::Client::new();
+    let cookie = login_cookie(&hub, &client, "alice", "pw").await;
+
+    let resp = client
+        .get(hub.url("/api/hub/epg/guide?hours=24"))
+        .header(header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let guide: EpgGuideResponse = resp.json().await.unwrap();
+    assert!(guide.jellyfin_error.is_none());
+    assert_eq!(
+        guide.channels.len(),
+        180,
+        "every Jellyfin channel is listed"
+    );
+    let numbers: Vec<String> = guide
+        .channels
+        .iter()
+        .map(|c| c.number.clone().unwrap_or_default())
+        .collect();
+    let expected: Vec<String> = (1..=180).map(|i| i.to_string()).collect();
+    assert_eq!(numbers, expected, "channels sorted by number");
+    for ch in &guide.channels {
+        assert_eq!(ch.programs.len(), 48, "full 24h of listings for {}", ch.id);
+    }
+
+    let st = rec.lock().unwrap();
+    assert_eq!(st.channels_hits, 1);
+    assert!(
+        st.program_channel_batches.iter().all(|b| b.len() <= 10),
+        "24h windows use narrower batches"
+    );
+    let batched: usize = st.program_channel_batches.iter().map(Vec::len).sum();
+    assert_eq!(batched, 180);
+}
+
+#[tokio::test]
+async fn epg_mock_jellyfin_pages_channels_and_dense_program_batches() {
+    let aligned = aligned_half_hour_now();
+    let mut channels_payload = Vec::new();
+    let mut programs_payload = Vec::new();
+    for i in 1..=600 {
+        let ch_id = format!("ch-{i:03}");
+        channels_payload.push(serde_json::json!({
+            "Id": ch_id,
+            "Name": format!("Channel {i}"),
+            "ChannelNumber": format!("{i}")
+        }));
+        // Channels 1-25 share the first batch and carry 15-minute slots: 25 x 24 = 600 rows,
+        // more than one 500-row page.
+        let (slots, minutes) = if i <= 25 { (24, 15) } else { (1, 60) };
+        for slot in 0..slots {
+            let start = aligned + ChronoDuration::minutes(minutes * slot);
+            programs_payload.push(serde_json::json!({
+                "Id": format!("prog-{i:03}-{slot:02}"),
+                "ChannelId": ch_id,
+                "Name": format!("Show {slot} on {i}"),
+                "StartDate": iso(start),
+                "EndDate": iso(start + ChronoDuration::minutes(minutes))
+            }));
+        }
+    }
+
+    let (jf_url, rec) = spawn_mock_jellyfin(MockEpgState {
+        channels_payload,
+        programs_payload,
+        ..Default::default()
+    })
+    .await;
+    let hub = spawn_hub(false, Some(jf_url), None).await;
+    let client = reqwest::Client::new();
+    let cookie = login_cookie(&hub, &client, "alice", "pw").await;
+
+    let resp = client
+        .get(hub.url("/api/hub/epg/guide?hours=6"))
+        .header(header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let guide: EpgGuideResponse = resp.json().await.unwrap();
+    assert_eq!(guide.channels.len(), 600);
+    for ch in &guide.channels[..25] {
+        assert_eq!(ch.programs.len(), 24, "dense channel {} fully paged", ch.id);
+    }
+    assert!(guide.channels[25..].iter().all(|c| c.programs.len() == 1));
+
+    let st = rec.lock().unwrap();
+    assert_eq!(st.channels_hits, 2, "600 channels take two 500-row pages");
+    assert_eq!(
+        st.programs_hits, 25,
+        "24 batches of 25 channels, the dense one needing a second page"
+    );
 }
 
 #[tokio::test]
