@@ -9,7 +9,10 @@ use std::collections::{HashMap, HashSet};
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
-use mchub_models::{is_safe_media_id, EpgChannel, EpgGuideResponse, EpgProgram};
+use mchub_models::{
+    epg_label_is_kids, epg_label_is_movie, epg_label_is_news, epg_label_is_sports,
+    is_safe_media_id, EpgChannel, EpgGuideResponse, EpgProgram,
+};
 use serde::Deserialize;
 
 use crate::auth::AuthUser;
@@ -34,6 +37,16 @@ const MAX_PROGRAMS_PER_CHANNEL_HOUR: usize = 6;
 const MAX_EPG_PROGRAMS_TOTAL: usize = 50_000;
 const MAX_BATCH_CONCURRENCY: usize = 4;
 const MAX_EPG_JSON_BYTES: usize = 8 * 1024 * 1024;
+const MAX_EPG_TAGS_PER_CHANNEL: usize = 16;
+const MAX_EPG_GENRES_PER_PROGRAM: usize = 16;
+
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
+}
 
 /// Channels per program batch for a window of `hours`: narrower batches for longer windows so
 /// a single `PROGRAM_PAGE_SIZE` page normally holds the whole batch.
@@ -67,6 +80,10 @@ struct JfChannelDto {
     name: String,
     channel_number: Option<String>,
     number: Option<String>,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    tags: Vec<String>,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    genres: Vec<String>,
     current_program: Option<JfProgramDto>,
 }
 
@@ -86,14 +103,23 @@ struct JfProgramDto {
     overview: Option<String>,
     start_date: Option<String>,
     end_date: Option<String>,
+    #[serde(deserialize_with = "deserialize_null_default")]
     is_live: bool,
+    #[serde(deserialize_with = "deserialize_null_default")]
     is_new: bool,
+    #[serde(deserialize_with = "deserialize_null_default")]
     is_premiere: bool,
+    #[serde(deserialize_with = "deserialize_null_default")]
     is_movie: bool,
+    #[serde(deserialize_with = "deserialize_null_default")]
     is_sports: bool,
+    #[serde(deserialize_with = "deserialize_null_default")]
     is_news: bool,
+    #[serde(deserialize_with = "deserialize_null_default")]
     is_kids: bool,
+    #[serde(deserialize_with = "deserialize_null_default")]
     is_series: bool,
+    #[serde(deserialize_with = "deserialize_null_default")]
     genres: Vec<String>,
     official_rating: Option<String>,
 }
@@ -150,19 +176,47 @@ fn non_empty_trimmed(raw: Option<String>) -> Option<String> {
     raw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
-fn derive_category(dto: &JfProgramDto) -> Option<String> {
-    if let Some(genre) = dto.genres.iter().map(|g| g.trim()).find(|g| !g.is_empty()) {
-        return Some(genre.to_string());
+fn clean_labels<I>(iter: I, max_len: usize) -> Vec<String>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in iter {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if seen.insert(trimmed.to_ascii_lowercase()) {
+            out.push(trimmed.to_string());
+            if out.len() >= max_len {
+                break;
+            }
+        }
     }
-    if dto.is_sports {
+    out
+}
+
+fn derive_category(
+    genres: &[String],
+    is_sports: bool,
+    is_news: bool,
+    is_movie: bool,
+    is_kids: bool,
+    is_series: bool,
+) -> Option<String> {
+    if let Some(genre) = genres.first() {
+        return Some(genre.clone());
+    }
+    if is_sports {
         Some("Sports".to_string())
-    } else if dto.is_news {
+    } else if is_news {
         Some("News".to_string())
-    } else if dto.is_movie {
+    } else if is_movie {
         Some("Movies".to_string())
-    } else if dto.is_kids {
+    } else if is_kids {
         Some("Kids".to_string())
-    } else if dto.is_series {
+    } else if is_series {
         Some("Series".to_string())
     } else {
         None
@@ -186,13 +240,26 @@ fn map_program(
         return None;
     }
 
-    let category = derive_category(&dto);
     let channel_id =
         non_empty_trimmed(dto.channel_id).or_else(|| fallback_channel_id.map(str::to_string))?;
     if !is_safe_media_id(&channel_id) {
         return None;
     }
     let title = non_empty_trimmed(dto.name)?;
+
+    let genres = clean_labels(dto.genres, MAX_EPG_GENRES_PER_PROGRAM);
+    let is_movie = dto.is_movie || genres.iter().any(|g| epg_label_is_movie(g));
+    let is_sports = dto.is_sports || genres.iter().any(|g| epg_label_is_sports(g));
+    let is_news = dto.is_news || genres.iter().any(|g| epg_label_is_news(g));
+    let is_kids = dto.is_kids || genres.iter().any(|g| epg_label_is_kids(g));
+    let category = derive_category(
+        &genres,
+        is_sports,
+        is_news,
+        is_movie,
+        is_kids,
+        dto.is_series,
+    );
 
     let start_at = format_utc_rfc3339(start_dt);
     let end_at = format_utc_rfc3339(end_dt);
@@ -208,11 +275,12 @@ fn map_program(
         end_at,
         is_live: dto.is_live,
         is_new: dto.is_new || dto.is_premiere,
-        is_movie: dto.is_movie,
-        is_sports: dto.is_sports,
-        is_news: dto.is_news,
-        is_kids: dto.is_kids,
+        is_movie,
+        is_sports,
+        is_news,
+        is_kids,
         category,
+        genres,
         official_rating: non_empty_trimmed(dto.official_rating),
     };
     Some((channel_id, program))
@@ -231,7 +299,7 @@ async fn fetch_all_channels(
     let mut total_hint: Option<usize> = None;
     while start_index < MAX_EPG_CHANNELS && total_hint.is_none_or(|t| start_index < t) {
         let url = format!(
-            "{base}/LiveTv/Channels?UserId={uid}&StartIndex={start_index}&Limit={CHANNEL_PAGE_SIZE}&SortBy=SortName&AddCurrentProgram=true&EnableUserData=false&EnableImageTypes=Primary"
+            "{base}/LiveTv/Channels?UserId={uid}&StartIndex={start_index}&Limit={CHANNEL_PAGE_SIZE}&SortBy=SortName&Fields=Tags,Genres&AddCurrentProgram=true&EnableUserData=false&EnableImageTypes=Primary"
         );
         let page =
             jf_get_json::<JfChannelsEnvelope>(state, &url, auth_header, "Jellyfin LiveTv/Channels")
@@ -369,7 +437,7 @@ pub(crate) async fn fetch_guide(state: &AppState, auth: &AuthUser, hours: u32) -
         .map(|ids| {
             let joined = ids.join(",");
             let url = format!(
-                "{base}/LiveTv/Programs?UserId={uid_owned}&ChannelIds={}&MinEndDate={min_end_q}&MaxStartDate={max_start_q}&Fields=Overview&SortBy=StartDate,SortName&SortOrder=Ascending&EnableTotalRecordCount=false",
+                "{base}/LiveTv/Programs?UserId={uid_owned}&ChannelIds={}&MinEndDate={min_end_q}&MaxStartDate={max_start_q}&Fields=Overview,Genres&SortBy=StartDate,SortName&SortOrder=Ascending&EnableTotalRecordCount=false",
                 urlencoding::encode(&joined),
             );
             (url, ids.len() * per_channel_cap)
@@ -465,12 +533,17 @@ pub(crate) async fn fetch_guide(state: &AppState, auth: &AuthUser, hours: u32) -
 
         let number = non_empty_trimmed(ch.channel_number.or(ch.number));
         let image_url = Some(format!("/api/hub/media/image/{}?max_width=160", ch.id));
+        let tags = clean_labels(
+            ch.tags.into_iter().chain(ch.genres),
+            MAX_EPG_TAGS_PER_CHANNEL,
+        );
 
         channels.push(EpgChannel {
             id: ch.id,
             name: ch.name.trim().to_string(),
             number,
             image_url,
+            tags,
             programs: progs,
         });
     }
