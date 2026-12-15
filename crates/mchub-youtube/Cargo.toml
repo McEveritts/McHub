@@ -3,6 +3,7 @@ name = "mchub-youtube"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 description = "Self-contained native Rust YouTube InnerTube extractor, format/MPD/HLS synthesizer, and isolated QuickJS-ng EJS cipher solver for McHub."
 
 [features]
