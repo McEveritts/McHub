@@ -38,8 +38,14 @@ pub fn LibraryPosterCard(item: LibraryItem, #[prop(optional)] compact: bool) -> 
 
     let title = item.title.clone();
     let title_attr = title.clone();
-    let meta = library_item_meta(&item);
     let is_collection = item.is_collection || item.item_type.eq_ignore_ascii_case("boxset");
+    // Counts ride the meta line ("2022 · TV-MA · 2 left"; a collection's own meta
+    // already reads "3 titles"), leaving the art's top row to the favourite and
+    // watched marks and the rating.
+    let meta = match item.unplayed_count.filter(|&n| n > 0) {
+        Some(n) if !is_collection => format!("{} · {n} left", library_item_meta(&item)),
+        _ => library_item_meta(&item),
+    };
 
     let src = item
         .image_url
@@ -51,12 +57,6 @@ pub fn LibraryPosterCard(item: LibraryItem, #[prop(optional)] compact: bool) -> 
 
     let is_favorite = item.is_favorite;
     let is_played = item.played;
-    let unplayed_count = item.unplayed_count.filter(|&n| n > 0);
-    let child_count = if is_collection {
-        item.child_count.filter(|&n| n > 0)
-    } else {
-        None
-    };
     let rating = if is_collection {
         None
     } else {
@@ -113,6 +113,8 @@ pub fn LibraryPosterCard(item: LibraryItem, #[prop(optional)] compact: bool) -> 
                         .into_any(),
                     }}
 
+                    // Status marks (favorite, watched) share one top-left row; the
+                    // rating owns the top-right corner, matching Home's poster cards.
                     {(is_favorite || is_played).then(|| {
                         view! {
                             <div class="mh-lib-poster-badges-left">
@@ -139,44 +141,6 @@ pub fn LibraryPosterCard(item: LibraryItem, #[prop(optional)] compact: bool) -> 
                             </div>
                         }
                     })}
-
-                    {if let Some(n) = unplayed_count {
-                        let badge_title = if n == 1 {
-                            "1 unwatched episode".to_string()
-                        } else {
-                            format!("{n} unwatched episodes")
-                        };
-                        view! {
-                            <span
-                                class="mh-lib-badge mh-lib-badge--count mh-lib-poster-badge-tr"
-                                role="img"
-                                title=badge_title.clone()
-                                aria-label=badge_title
-                            >
-                                {n}
-                            </span>
-                        }
-                        .into_any()
-                    } else if let Some(n) = child_count {
-                        let badge_title = if n == 1 {
-                            "1 title in collection".to_string()
-                        } else {
-                            format!("{n} titles in collection")
-                        };
-                        view! {
-                            <span
-                                class="mh-lib-badge mh-lib-poster-badge-tr"
-                                role="img"
-                                title=badge_title.clone()
-                                aria-label=badge_title
-                            >
-                                {n}
-                            </span>
-                        }
-                        .into_any()
-                    } else {
-                        ().into_any()
-                    }}
 
                     {rating.map(|r| {
                         view! {

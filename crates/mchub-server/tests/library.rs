@@ -871,6 +871,7 @@ fn dummy_home_response() -> MediaHomeResponse {
         counts: HubCounts::default(),
         library: LibrarySummary::default(),
         continue_watching: Vec::new(),
+        up_next: Vec::new(),
         recent_movies: Vec::new(),
         recent_shows: Vec::new(),
         live_channels: Vec::new(),

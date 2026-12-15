@@ -44,6 +44,87 @@ fn scroll_rail_by(rail_id: &str, direction: f64) {
     el.set_scroll_left(el.scroll_left().saturating_add(step));
 }
 
+/// Keeps a shelf's arrow state in sync with its rail: `can_prev` / `can_next`
+/// say whether there is anything to scroll to in that direction. Re-measured
+/// when the rail scrolls or its box resizes (window resize, sidebar collapse).
+pub(crate) fn watch_rail_overflow(
+    rail_id: &'static str,
+    can_prev: RwSignal<bool>,
+    can_next: RwSignal<bool>,
+) {
+    use wasm_bindgen::closure::Closure;
+    use wasm_bindgen::JsCast;
+
+    struct RailWatch {
+        el: web_sys::Element,
+        observer: web_sys::ResizeObserver,
+        scroll_cb: Closure<dyn FnMut()>,
+        _resize_cb: Closure<dyn FnMut(js_sys::Array)>,
+    }
+
+    let rail_el = move || {
+        web_sys::window()
+            .and_then(|w| w.document())
+            .and_then(|d| d.get_element_by_id(rail_id))
+    };
+    let measure = move || {
+        let Some(el) = rail_el() else {
+            return;
+        };
+        let left = f64::from(el.scroll_left());
+        let max = f64::from(el.scroll_width() - el.client_width());
+        let prev = left > 1.0;
+        let next = max - left > 1.0;
+        if can_prev.try_get_untracked() != Some(prev) {
+            let _ = can_prev.try_set(prev);
+        }
+        if can_next.try_get_untracked() != Some(next) {
+            let _ = can_next.try_set(next);
+        }
+    };
+
+    let guard = StoredValue::new_local(Option::<RailWatch>::None);
+    request_animation_frame(move || {
+        let Some(el) = rail_el() else {
+            return;
+        };
+        measure();
+        let scroll_cb = Closure::<dyn FnMut()>::new(measure);
+        let resize_cb = Closure::<dyn FnMut(js_sys::Array)>::new(move |_: js_sys::Array| measure());
+        let _ = el.add_event_listener_with_callback("scroll", scroll_cb.as_ref().unchecked_ref());
+        if let Ok(observer) = web_sys::ResizeObserver::new(resize_cb.as_ref().unchecked_ref()) {
+            observer.observe(&el);
+            let _ = guard.try_set_value(Some(RailWatch {
+                el,
+                observer,
+                scroll_cb,
+                _resize_cb: resize_cb,
+            }));
+        }
+    });
+    on_cleanup(move || {
+        if let Some(Some(watch)) = guard.try_update_value(Option::take) {
+            watch.observer.disconnect();
+            let _ = watch.el.remove_event_listener_with_callback(
+                "scroll",
+                watch.scroll_cb.as_ref().unchecked_ref(),
+            );
+        }
+    });
+}
+
+/// "17m left" for a resume card: the unwatched share of the runtime, or empty
+/// when less than a minute remains.
+fn time_left_label(runtime_minutes: u32, played_percentage: f32) -> String {
+    let left =
+        (runtime_minutes as f32 * (1.0 - played_percentage.clamp(0.0, 100.0) / 100.0)).round();
+    if left < 1.0 {
+        String::new()
+    } else {
+        format!("{} left", format_runtime(left as u32))
+    }
+}
+
 fn format_item_meta(item: &MediaItem) -> String {
     if let Some(sub) = item.subtitle.as_deref().filter(|s| !s.trim().is_empty()) {
         return sub.to_string();
@@ -280,8 +361,22 @@ fn MediaCard(
     #[prop(optional)] direct_resume: bool,
 ) -> impl IntoView {
     let ctx = crate::app();
-    let meta = format_item_meta(&item);
     let pct = item.played_percentage.map(|p| p.clamp(0.0, 100.0));
+    // A resume card shows progress once, as the bar under the art; the meta line
+    // turns it into the time left.
+    let meta = match (wide, pct, item.runtime_minutes) {
+        (true, Some(p), Some(mins)) => {
+            let left = time_left_label(mins, p);
+            let base = format_item_meta(&item);
+            if left.is_empty() {
+                base
+            } else {
+                format!("{base} · {left}")
+            }
+        }
+        _ => format_item_meta(&item),
+    };
+    let meta_title = meta.clone();
     let rating = item.community_rating.filter(|r| *r > 0.0);
     let title = item.title.clone();
     let title_attr = title.clone();
@@ -325,7 +420,6 @@ fn MediaCard(
             {match (wide, pct, rating) {
                 (true, Some(p), _) => view! {
                     <>
-                        <span class="mh-poster-tag">{format!("{p:.0}%")}</span>
                         <span
                             class="mh-poster-progress"
                             role="progressbar"
@@ -361,7 +455,7 @@ fn MediaCard(
         <PosterThumb item=item.clone() wide=wide>{overlay}</PosterThumb>
         <div class="mh-media-body">
             <h3 class="mh-media-title" title=title_attr>{title}</h3>
-            <p class="mh-media-meta">{meta}</p>
+            <p class="mh-media-meta" title=meta_title>{meta}</p>
         </div>
     };
 
@@ -424,7 +518,12 @@ fn MediaCard(
                     .into_any(),
                 }
             }}
-            <CardActions item=item show_watch=wide direct_resume=direct_resume />
+            // Only a resume card carries the Watch / Chat / Help row. A poster card
+            // is the Library's card: the whole card opens the title (or plays a
+            // channel), so a shelf of them is not a stack of identical rows.
+            {wide.then(|| view! {
+                <CardActions item=item show_watch=true direct_resume=direct_resume />
+            })}
         </article>
     }
 }
@@ -641,10 +740,8 @@ fn ShelfHead(
     #[prop(optional, into)] link_label: String,
     #[prop(optional, into)] link_aria: String,
     #[prop(optional)] link_href: Option<&'static str>,
-    #[prop(optional)] link_icon: Option<IconName>,
     #[prop(optional)] on_link: Option<Callback<()>>,
     #[prop(optional, into)] secondary_link_label: String,
-    #[prop(optional)] secondary_link_icon: Option<IconName>,
     #[prop(optional)] on_secondary_link: Option<Callback<()>>,
 ) -> impl IntoView {
     let ctx = crate::app();
@@ -662,27 +759,36 @@ fn ShelfHead(
                 {rail_id.map(|rid| {
                     let prev_aria = format!("Scroll {title_for_prev} left");
                     let next_aria = format!("Scroll {title_for_next} right");
+                    // Arrows only exist while the rail overflows; the direction
+                    // with nothing left to reveal is disabled.
+                    let can_prev = RwSignal::new(false);
+                    let can_next = RwSignal::new(false);
+                    watch_rail_overflow(rid, can_prev, can_next);
                     view! {
-                        <div class="mh-rail-nav">
-                            <button
-                                type="button"
-                                class="af-v2-icon-btn af-v2-icon-btn--sm mh-rail-btn"
-                                data-variant="ghost"
-                                aria-label=prev_aria
-                                on:click=move |_| scroll_rail_by(rid, -1.0)
-                            >
-                                <Icon name=IconName::ChevronLeft class="af-icon--sm" />
-                            </button>
-                            <button
-                                type="button"
-                                class="af-v2-icon-btn af-v2-icon-btn--sm mh-rail-btn"
-                                data-variant="ghost"
-                                aria-label=next_aria
-                                on:click=move |_| scroll_rail_by(rid, 1.0)
-                            >
-                                <Icon name=IconName::ChevronRight class="af-icon--sm" />
-                            </button>
-                        </div>
+                        <Show when=move || can_prev.get() || can_next.get()>
+                            <div class="mh-rail-nav">
+                                <button
+                                    type="button"
+                                    class="af-v2-icon-btn af-v2-icon-btn--sm mh-rail-btn"
+                                    data-variant="ghost"
+                                    aria-label=prev_aria.clone()
+                                    disabled=move || !can_prev.get()
+                                    on:click=move |_| scroll_rail_by(rid, -1.0)
+                                >
+                                    <Icon name=IconName::ChevronLeft class="af-icon--sm" />
+                                </button>
+                                <button
+                                    type="button"
+                                    class="af-v2-icon-btn af-v2-icon-btn--sm mh-rail-btn"
+                                    data-variant="ghost"
+                                    aria-label=next_aria.clone()
+                                    disabled=move || !can_next.get()
+                                    on:click=move |_| scroll_rail_by(rid, 1.0)
+                                >
+                                    <Icon name=IconName::ChevronRight class="af-icon--sm" />
+                                </button>
+                            </div>
+                        </Show>
                     }
                 })}
                 {on_secondary_link.map(|cb| {
@@ -692,7 +798,6 @@ fn ShelfHead(
                             class="af-v2-section-link"
                             on:click=move |_| cb.run(())
                         >
-                            {secondary_link_icon.map(|i| view! { <Icon name=i class="af-icon--sm" /> })}
                             <span>{secondary_link_label.clone()}</span>
                             <Icon name=IconName::ChevronRight class="af-icon--sm" />
                         </button>
@@ -711,7 +816,6 @@ fn ShelfHead(
                                 }
                             }
                         >
-                            {link_icon.map(|i| view! { <Icon name=i class="af-icon--sm" /> })}
                             <span>{link_label.clone()}</span>
                             <Icon name=IconName::ChevronRight class="af-icon--sm" />
                         </a>
@@ -725,7 +829,6 @@ fn ShelfHead(
                             aria-label=link_aria_opt.clone()
                             on:click=move |_| cb.run(())
                         >
-                            {link_icon.map(|i| view! { <Icon name=i class="af-icon--sm" /> })}
                             <span>{link_label.clone()}</span>
                             <Icon name=IconName::ChevronRight class="af-icon--sm" />
                         </button>
@@ -743,7 +846,8 @@ fn ShelfHead(
 pub fn HomePage() -> impl IntoView {
     let ctx = crate::app();
 
-    let initial_ws = ctx.workspace_state.get_untracked();
+    // Shared search state while this device mirrors the others; its own otherwise.
+    let initial_ws = ctx.hydration_workspace_state();
     let home_data = RwSignal::new(None::<MediaHomeResponse>);
     let loading = RwSignal::new(true);
     let load_error = RwSignal::new(None::<String>);
@@ -938,7 +1042,8 @@ pub fn HomePage() -> impl IntoView {
                 }
             }
             WsServerEvent::SyncSnapshot { snapshot }
-                if search_query.get_untracked().trim().is_empty()
+                if ctx.follow_live_devices.get_untracked()
+                    && search_query.get_untracked().trim().is_empty()
                     && !snapshot.state.home_search_query.trim().is_empty() =>
             {
                 search_query.set(snapshot.state.home_search_query.clone());
@@ -1194,16 +1299,20 @@ pub fn HomePage() -> impl IntoView {
                                 view! {
                                     <div class="mh-hero-status">
                                         <Dot tone=tone />
-                                        <span>{summary}</span>
-                                        {move || {
-                                            last_refreshed.get().map(|stamp| {
-                                                view! {
-                                                    <span class="mh-hero-updated" aria-live="polite">
-                                                        {format!("· {stamp}")}
-                                                    </span>
-                                                }
-                                            })
-                                        }}
+                                        // The refresh stamp runs inline so its
+                                        // separator spacing matches the summary's.
+                                        <span>
+                                            {summary}
+                                            {move || {
+                                                last_refreshed.get().map(|stamp| {
+                                                    view! {
+                                                        <span class="mh-hero-updated" aria-live="polite">
+                                                            {format!(" · {stamp}")}
+                                                        </span>
+                                                    }
+                                                })
+                                            }}
+                                        </span>
                                     </div>
                                 }
                             })
@@ -1213,8 +1322,9 @@ pub fn HomePage() -> impl IntoView {
                 <div class="af-v2-page-actions mh-home-actions">
                     <button
                         type="button"
-                        class="af-v2-btn mh-home-refresh-btn"
+                        class="af-v2-btn af-v2-page-refresh mh-home-refresh-btn"
                         data-variant="ghost"
+                        title="Refresh"
                         disabled=move || loading.get()
                         on:click=move |_| fetch_home()
                     >
@@ -1227,7 +1337,7 @@ pub fn HomePage() -> impl IntoView {
                         }>
                             <Icon name=IconName::RefreshCw class="af-icon--sm" />
                         </span>
-                        <span>"Refresh"</span>
+                        <span class="af-v2-page-refresh-label">"Refresh"</span>
                     </button>
                     <button
                         type="button"
@@ -1281,7 +1391,7 @@ pub fn HomePage() -> impl IntoView {
                                     class="af-v2-btn af-v2-btn--sm"
                                     data-variant="ghost"
                                     on:click=move |_| {
-                                        ctx.continuity_resume.set(None);
+                                        ctx.dismiss_continuity_resume();
                                         if let Some(dk) = dk_dismiss.clone() {
                                             dismissed_draft_key.set(Some(dk));
                                         }
@@ -1331,7 +1441,7 @@ pub fn HomePage() -> impl IntoView {
                     return None;
                 }
                 let data = home_data.get()?;
-                if !data.continue_watching.is_empty() {
+                if !data.continue_watching.is_empty() || !data.up_next.is_empty() {
                     return None;
                 }
                 let is_admin = ctx.session.with(|s| s.as_ref().is_some_and(|x| x.user.is_admin));
@@ -1515,10 +1625,9 @@ pub fn HomePage() -> impl IntoView {
                                 }
                                 .into_any()
                             } else {
-                                view! {
-                                    <kbd class="af-v2-kbd mh-search-kbd" aria-hidden="true">"/"</kbd>
-                                }
-                                .into_any()
+                                // No "/" hint chip: the top bar's palette trigger is the one
+                                // search that advertises a key, so the two never read as twins.
+                                ().into_any()
                             }
                         }}
                     </div>
@@ -1740,6 +1849,13 @@ pub fn HomePage() -> impl IntoView {
                     let show_series = active_kind.is_empty() || active_kind == "series";
                     let show_live = active_kind.is_empty() || active_kind == "live_tv";
 
+                    // Up next only holds episodes, so it follows the TV shows filter.
+                    let up_next_items: Vec<MediaItem> = if show_series {
+                        data.up_next
+                    } else {
+                        Vec::new()
+                    };
+
                     let upcoming_items: Vec<UpcomingDrop> = match active_kind.as_str() {
                         "movie" => data
                             .upcoming_drops
@@ -1755,14 +1871,18 @@ pub fn HomePage() -> impl IntoView {
                         _ => data.upcoming_drops,
                     };
 
-                    let show_cw = !is_filtered || !cw_items.is_empty();
+                    // An empty Continue watching only earns its "Nothing in progress" hint when
+                    // Up next has nothing to pick up either.
+                    let show_cw = !cw_items.is_empty() || (!is_filtered && up_next_items.is_empty());
                     let cw_count = cw_items.len();
+                    let up_next_count = up_next_items.len();
                     let movies_count = data.recent_movies.len();
                     let shows_count = data.recent_shows.len();
                     let live_count = data.live_channels.len();
                     let upcoming_count = upcoming_items.len();
 
                     let any_visible_items = !cw_items.is_empty()
+                        || !up_next_items.is_empty()
                         || (show_movies && !data.recent_movies.is_empty())
                         || (show_series && !data.recent_shows.is_empty())
                         || (show_live && !data.live_channels.is_empty())
@@ -1817,6 +1937,24 @@ pub fn HomePage() -> impl IntoView {
                                             }
                                             .into_any()
                                         }}
+                                    </section>
+                                }
+                            })}
+
+                            {(!up_next_items.is_empty()).then(|| {
+                                view! {
+                                    <section class="af-v2-section">
+                                        <ShelfHead
+                                            title="Up next"
+                                            count=up_next_count
+                                            rail_id="shelf-rail-up-next"
+                                        />
+                                        <div id="shelf-rail-up-next" class="mh-media-grid mh-media-grid--wide mh-shelf-rail-wide">
+                                            {up_next_items
+                                                .into_iter()
+                                                .map(|item| view! { <MediaCard item=item wide=true /> })
+                                                .collect_view()}
+                                        </div>
                                     </section>
                                 }
                             })}
@@ -1901,10 +2039,8 @@ pub fn HomePage() -> impl IntoView {
                                             count=live_count
                                             rail_id="shelf-rail-live"
                                             secondary_link_label="Full TV Guide"
-                                            secondary_link_icon=IconName::Calendar
                                             on_secondary_link=go_epg
                                             link_label="Live TV chat"
-                                            link_icon=IconName::MessageSquare
                                             on_link=go_live
                                         />
                                         {if data.live_channels.is_empty() {
@@ -1940,7 +2076,6 @@ pub fn HomePage() -> impl IntoView {
                                             count=upcoming_count
                                             rail_id="shelf-rail-upcoming"
                                             link_label="Request a title"
-                                            link_icon=IconName::Compass
                                             on_link=go_seerr
                                         />
                                         <div id="shelf-rail-upcoming" class="mh-shelf-rail mh-shelf-rail--upcoming">
@@ -1984,6 +2119,7 @@ pub fn HomePage() -> impl IntoView {
                         unit="messages"
                         meta=chat_meta
                         tone=chat_tone
+                        dot=true
                         on_click=go_discuss
                     />
                     <KpiTile
@@ -1992,10 +2128,25 @@ pub fn HomePage() -> impl IntoView {
                         unit="open"
                         meta=issues_meta
                         tone=issues_tone
+                        dot=true
                         on_click=go_issues
                     />
                 </div>
             </section>
         </section>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::time_left_label;
+
+    #[test]
+    fn time_left_label_rounds_the_unwatched_share_of_the_runtime() {
+        assert_eq!(time_left_label(54, 68.0), "17m left");
+        assert_eq!(time_left_label(150, 20.0), "2h left");
+        assert_eq!(time_left_label(166, 10.0), "2h 29m left");
+        assert_eq!(time_left_label(54, 99.5), "");
+        assert_eq!(time_left_label(54, 140.0), "");
     }
 }

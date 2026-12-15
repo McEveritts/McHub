@@ -1000,12 +1000,14 @@ fn paginate_requests(all: Vec<RequestSummary>, page: u32) -> RequestsListRespons
     }
 }
 
-fn cast(id: u64, name: &str, character: &str, file: &str) -> RequestCastMember {
+/// Demo cast carry no portrait (the `file` stem still resolves in `image.rs`),
+/// so the tile shows the same initials fallback as the Library title page.
+fn cast(id: u64, name: &str, character: &str, _portrait_file: &str) -> RequestCastMember {
     RequestCastMember {
         id,
         name: name.to_string(),
         character: Some(character.to_string()),
-        profile_url: Some(requests_paths::image("w185", file)),
+        profile_url: None,
     }
 }
 

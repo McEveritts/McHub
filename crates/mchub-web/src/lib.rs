@@ -19,7 +19,7 @@ pub mod sessions;
 pub mod shell;
 
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::AssertUnwindSafe;
 
 use gloo_events::EventListener;
@@ -43,6 +43,11 @@ const THEME_STORAGE_KEY: &str = "mchub_theme";
 const TEXT_SIZE_STORAGE_KEY: &str = "mchub_text_size";
 const DEVICE_ID_STORAGE_KEY: &str = "mchub_device_id";
 const SIDEBAR_STORAGE_KEY: &str = "mchub_sidebar";
+/// Per-device "Live device mirror" switch. Not synced: each device decides whether it follows.
+const FOLLOW_LIVE_DEVICES_STORAGE_KEY: &str = "mchub_follow_live_devices";
+/// Prefix for this device's own workspace snapshot (`{prefix}{user_id}`), used to restore
+/// pages while the mirror is off instead of another device's search, channel or filters.
+const LOCAL_WORKSPACE_STORAGE_PREFIX: &str = "mchub_local_workspace:";
 const TOAST_DURATION_MS: u32 = 4_500;
 const TOAST_ERROR_DURATION_MS: u32 = 5_500;
 const TOAST_RESUME_MIN_MS: u32 = 800;
@@ -116,20 +121,6 @@ impl Route {
         }
     }
 
-    pub fn subtitle(self) -> &'static str {
-        match self {
-            Route::Home => "Continue watching, library search, and live TV",
-            Route::Requests => "Ask for movies and TV shows",
-            Route::Library => "Browse movies, shows, collections, and favorites",
-            Route::Epg => "Live TV timetable and upcoming broadcasts",
-            Route::Discuss => "Show talk and community channels",
-            Route::Issues => "Report playback problems and track fixes",
-            Route::Guide => "Connect your TV, phone, or computer",
-            Route::Login => "Sign in with your media account",
-            Route::Watch => "Play movies, shows, and live TV in McHub",
-        }
-    }
-
     pub fn is_full_bleed(self) -> bool {
         matches!(self, Route::Discuss | Route::Watch)
     }
@@ -138,6 +129,18 @@ impl Route {
     pub fn is_immersive(self) -> bool {
         matches!(self, Route::Watch)
     }
+
+    /// Pages that derive everything from `AppContext::path`, so a move between two of their
+    /// paths (a tab, filter, title or search change) updates them in place. Other pages read
+    /// the URL once when they mount and are rebuilt on every navigation.
+    pub fn keeps_page_on_path_change(self) -> bool {
+        matches!(self, Route::Library | Route::Requests)
+    }
+}
+
+/// Whether moving from `prev` to `next` must rebuild the page component.
+pub(crate) fn route_change_remounts_page(prev: Route, next: Route) -> bool {
+    prev != next || !next.keeps_page_on_path_change()
 }
 
 pub(crate) fn page_title_for_route_kind(
@@ -363,11 +366,35 @@ pub(crate) enum PendingDraftOp {
     },
 }
 
+/// When to send a workspace change recorded by [`PendingSyncQueue::record_workspace_patch`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WorkspaceFlush {
+    /// First change of a burst: send it now, then end the burst on the next tick
+    /// ([`PendingSyncQueue::end_burst`]) and send what it collected.
+    Now,
+    /// A burst is open: the change goes out with the send at its end.
+    AtBurstEnd,
+}
+
 /// Tracks unacknowledged local workspace patches and draft edits so writes sent into a
 /// half-open or disconnected socket are preserved across `SyncSnapshot` and replayed on reconnect.
+///
+/// Workspace changes are sent in bursts: [`Self::record_workspace_patch`] has the first change
+/// of a burst sent at once and collects the rest until [`Self::end_burst`], and
+/// [`Self::take_unsent_workspace`] hands each send out as one patch tagged with a fresh
+/// `client_seq`. The server echoes that number, so the sender acknowledges exactly what it
+/// sent even when the server trims or rewrites values.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PendingSyncQueue {
+    /// Workspace changes recorded but not sent yet.
+    unsent_workspace: Option<UpdateWorkspaceStateRequest>,
+    /// A burst's first change went out and its end-of-burst send is scheduled.
+    burst_open: bool,
+    /// Workspace changes sent but not yet acknowledged, merged; `client_seq` is the newest send.
     workspace_patch: Option<UpdateWorkspaceStateRequest>,
+    /// Last `client_seq` handed out. Each tab starts at a random offset so tabs that share a
+    /// device id never acknowledge each other's patches.
+    last_seq: u64,
     drafts: HashMap<String, PendingDraftOp>,
 }
 
@@ -428,6 +455,9 @@ fn merge_workspace_patch(
     }
     if next.player_prefs.is_some() {
         base.player_prefs = next.player_prefs;
+    }
+    if next.client_seq.is_some() {
+        base.client_seq = next.client_seq;
     }
 }
 
@@ -502,63 +532,103 @@ fn workspace_state_matches_patch(
 }
 
 impl PendingSyncQueue {
-    pub(crate) fn record_workspace_patch(&mut self, patch: UpdateWorkspaceStateRequest) {
-        match self.workspace_patch.as_mut() {
-            Some(existing) => merge_workspace_patch(existing, patch),
-            None => self.workspace_patch = Some(patch),
+    /// A queue whose first `client_seq` is `start + 1`.
+    pub(crate) fn with_seq_start(start: u64) -> Self {
+        Self {
+            last_seq: start,
+            ..Self::default()
         }
     }
 
+    /// Records a local workspace change and says when to send it. The first change of a burst
+    /// goes out at once, so a route change reaches the other devices before this page renders.
+    /// Changes made while the burst is open (the new page's own redirect or restore, in the
+    /// same tick) are merged and sent together when it ends.
+    pub(crate) fn record_workspace_patch(
+        &mut self,
+        mut patch: UpdateWorkspaceStateRequest,
+    ) -> WorkspaceFlush {
+        patch.client_seq = None;
+        match self.unsent_workspace.as_mut() {
+            Some(existing) => merge_workspace_patch(existing, patch),
+            None => self.unsent_workspace = Some(patch),
+        }
+        if self.burst_open {
+            WorkspaceFlush::AtBurstEnd
+        } else {
+            self.burst_open = true;
+            WorkspaceFlush::Now
+        }
+    }
+
+    /// Closes the current burst. The caller then sends whatever the burst collected.
+    pub(crate) fn end_burst(&mut self) {
+        self.burst_open = false;
+    }
+
+    /// Takes the changes not sent yet as one patch with a fresh `client_seq` and keeps them as
+    /// unacknowledged until the server echoes that number.
+    pub(crate) fn take_unsent_workspace(&mut self) -> Option<UpdateWorkspaceStateRequest> {
+        let mut patch = self.unsent_workspace.take()?;
+        self.last_seq = self.last_seq.wrapping_add(1).max(1);
+        patch.client_seq = Some(self.last_seq);
+        match self.workspace_patch.as_mut() {
+            Some(existing) => merge_workspace_patch(existing, patch.clone()),
+            None => self.workspace_patch = Some(patch.clone()),
+        }
+        Some(patch)
+    }
+
+    /// Acknowledges this device's own `WorkspaceStateSynced` echo.
     pub(crate) fn ack_workspace_synced(
         &mut self,
         state: &UserWorkspaceState,
         origin_device_id: &str,
         local_device_id: &str,
+        origin_client_seq: Option<u64>,
     ) {
         if origin_device_id != local_device_id {
             return;
         }
-        if self
-            .workspace_patch
-            .as_ref()
-            .is_some_and(|p| workspace_state_matches_patch(state, p))
-        {
+        self.ack_workspace(state, origin_client_seq);
+    }
+
+    /// Acknowledges an HTTP `PUT /api/hub/sync/state` that sent `sent_seq`.
+    pub(crate) fn ack_workspace_http(&mut self, state: &UserWorkspaceState, sent_seq: Option<u64>) {
+        self.ack_workspace(state, sent_seq);
+    }
+
+    /// The server applies one socket's patches in order, so the echo of the newest send
+    /// covers every earlier one. An echo without a number (an older server) falls back to
+    /// comparing the merged fields with the new state.
+    fn ack_workspace(&mut self, state: &UserWorkspaceState, seq: Option<u64>) {
+        let Some(pending) = self.workspace_patch.as_ref() else {
+            return;
+        };
+        let acked = match (seq, pending.client_seq) {
+            (Some(echo), Some(newest)) => echo == newest,
+            _ => workspace_state_matches_patch(state, pending),
+        };
+        if acked {
             self.workspace_patch = None;
         }
     }
 
-    pub(crate) fn ack_workspace_http(&mut self, state: &UserWorkspaceState) {
-        if self
-            .workspace_patch
-            .as_ref()
-            .is_some_and(|p| workspace_state_matches_patch(state, p))
-        {
-            self.workspace_patch = None;
-        }
+    fn any_pending_workspace(&self, has: impl Fn(&UpdateWorkspaceStateRequest) -> bool) -> bool {
+        self.unsent_workspace.as_ref().is_some_and(&has)
+            || self.workspace_patch.as_ref().is_some_and(&has)
     }
 
     pub(crate) fn has_pending_theme(&self) -> bool {
-        self.workspace_patch
-            .as_ref()
-            .is_some_and(|p| p.theme.is_some())
+        self.any_pending_workspace(|p| p.theme.is_some())
     }
 
     pub(crate) fn has_pending_text_size(&self) -> bool {
-        self.workspace_patch
-            .as_ref()
-            .is_some_and(|p| p.text_size.is_some())
-    }
-
-    pub(crate) fn has_pending_follow_live(&self) -> bool {
-        self.workspace_patch
-            .as_ref()
-            .is_some_and(|p| p.follow_live_devices.is_some())
+        self.any_pending_workspace(|p| p.text_size.is_some())
     }
 
     pub(crate) fn has_pending_player_prefs(&self) -> bool {
-        self.workspace_patch
-            .as_ref()
-            .is_some_and(|p| p.player_prefs.is_some())
+        self.any_pending_workspace(|p| p.player_prefs.is_some())
     }
 
     pub(crate) fn record_draft_upsert(
@@ -709,6 +779,8 @@ impl PendingSyncQueue {
     }
 
     pub(crate) fn clear(&mut self) {
+        self.unsent_workspace = None;
+        self.burst_open = false;
         self.workspace_patch = None;
         self.drafts.clear();
     }
@@ -754,9 +826,17 @@ pub struct AppContext {
     pub workspace_state: RwSignal<UserWorkspaceState>,
     pub synced_drafts: RwSignal<HashMap<String, SyncedDraft>>,
     pub connected_devices: RwSignal<Vec<ConnectedDevice>>,
+    /// "Live device mirror" for this device only (stored in localStorage, never synced).
     pub follow_live_devices: RwSignal<bool>,
     pub last_remote_sync_label: RwSignal<Option<String>>,
     pub continuity_resume: RwSignal<Option<(String, String, String)>>,
+    /// Devices whose "Continue from …" offer was dismissed in this tab; they are not offered
+    /// again until the next sign-in or reload, however often they change pages.
+    continuity_dismissed: StoredValue<HashSet<String>>,
+    /// This device's own workspace fields `(user id, state)`, loaded lazily from localStorage.
+    local_workspace: StoredValue<Option<(String, UserWorkspaceState)>>,
+    /// Bumped by each `navigate_without_sync`; only the newest one ends the suppression.
+    remote_nav_gen: StoredValue<u64>,
     /// True when the latest navigation was applied from another device's synced route
     /// (`follow_live_devices`), not from a gesture in this tab. The player must not autoplay then.
     pub nav_is_remote: RwSignal<bool>,
@@ -772,6 +852,57 @@ pub struct AppContext {
     ws_out_seq: RwSignal<u64>,
     ws_outbound_queue: StoredValue<RefCell<VecDeque<WsClientEvent>>, LocalStorage>,
     pending_sync: StoredValue<RefCell<PendingSyncQueue>, LocalStorage>,
+}
+
+fn local_workspace_storage_key(user_id: &str) -> String {
+    format!("{LOCAL_WORKSPACE_STORAGE_PREFIX}{user_id}")
+}
+
+/// Copy the fields pages restore on mount (search, channel, thread, filters, last path) from a
+/// patch this device sent into its own snapshot.
+pub(crate) fn apply_patch_to_local_workspace(
+    state: &mut UserWorkspaceState,
+    patch: &UpdateWorkspaceStateRequest,
+) {
+    if let Some(v) = &patch.last_path {
+        state.last_path = v.clone();
+    }
+    if let Some(v) = &patch.last_activity_summary {
+        state.last_activity_summary = v.clone();
+    }
+    if let Some(v) = &patch.home_search_query {
+        state.home_search_query = v.clone();
+    }
+    if let Some(v) = &patch.home_search_kind {
+        state.home_search_kind = v.clone();
+    }
+    if let Some(v) = &patch.discuss_channel {
+        state.discuss_channel = v.clone();
+    }
+    if let Some(v) = &patch.discuss_thread_id {
+        state.discuss_thread_id = v.clone();
+    }
+    if let Some(v) = &patch.issues_status_filter {
+        state.issues_status_filter = v.clone();
+    }
+    if let Some(v) = &patch.issues_media_filter {
+        state.issues_media_filter = v.clone();
+    }
+    if let Some(v) = &patch.issues_platform_filter {
+        state.issues_platform_filter = v.clone();
+    }
+    if let Some(v) = &patch.issues_sort {
+        state.issues_sort = v.clone();
+    }
+    if let Some(v) = patch.issues_mine_only {
+        state.issues_mine_only = v;
+    }
+    if let Some(v) = &patch.issues_search_query {
+        state.issues_search_query = v.clone();
+    }
+    if let Some(v) = &patch.issues_detail_id {
+        state.issues_detail_id = v.clone();
+    }
 }
 
 /// Canonicalize the path published to multi-device workspace sync.
@@ -812,18 +943,35 @@ pub(crate) fn should_sync_route_change(
 
 impl AppContext {
     pub fn navigate(&self, path: &str) {
+        self.navigate_with_history(path, false);
+    }
+
+    /// Move to `path`, pushing a history entry or (`replace`) rewriting the current one.
+    /// The page is rebuilt only when [`route_change_remounts_page`] says so; pages that
+    /// follow `path` (Library, Requests) update in place.
+    fn navigate_with_history(&self, path: &str, replace: bool) {
         let normalized = if path.is_empty() { "/" } else { path };
         let prev_path = self.path.get_untracked();
         let prev_route = self.route.get_untracked();
         let next_route = Route::from_path(normalized);
-        let watch_back = compute_watch_back_eligible(prev_route, next_route, false, false);
-        push_url_with_watch_back(normalized, watch_back);
+        let watch_back = if replace {
+            let prev_eligible = self.can_history_back_from_watch.get_untracked();
+            let eligible = compute_watch_back_eligible(prev_route, next_route, prev_eligible, true);
+            replace_url_with_watch_back(normalized, eligible);
+            eligible
+        } else {
+            let eligible = compute_watch_back_eligible(prev_route, next_route, false, false);
+            push_url_with_watch_back(normalized, eligible);
+            eligible
+        };
         self.can_history_back_from_watch.set(watch_back);
         self.watch_return_start.set_value(None);
         self.nav_is_remote
             .set(self.suppress_route_sync.get_untracked());
         self.path.set(normalized.to_string());
-        self.route.set(next_route);
+        if route_change_remounts_page(prev_route, next_route) {
+            self.route.set(next_route);
+        }
 
         self.clear_continuity_resume_for(normalized);
         self.sync_route(&prev_path, normalized, next_route);
@@ -939,10 +1087,26 @@ impl AppContext {
         path
     }
 
+    /// Apply a navigation that came from another device (Live device mirror).
+    ///
+    /// Nothing this device does while the new page settles is published back: the page's
+    /// mount effects (a Library tab redirect, a deep-linked thread) run as microtasks after
+    /// this returns, so the suppression lasts until a zero-delay timeout. A move within the
+    /// same page rewrites the current history entry instead of adding one, so Back on this
+    /// device does not step through every filter, tab and keystroke of the other device.
     pub(crate) fn navigate_without_sync(&self, path: &str) {
+        let gen = self.remote_nav_gen.get_value().wrapping_add(1);
+        self.remote_nav_gen.set_value(gen);
         self.suppress_route_sync.set(true);
-        self.navigate(path);
-        self.suppress_route_sync.set(false);
+        let same_route = Route::from_path(path) == self.route.get_untracked();
+        self.navigate_with_history(path, same_route);
+        let ctx = *self;
+        Timeout::new(0, move || {
+            if ctx.remote_nav_gen.try_get_value() == Some(gen) {
+                let _ = ctx.suppress_route_sync.try_set(false);
+            }
+        })
+        .forget();
     }
 
     pub fn local_device_id(&self) -> String {
@@ -982,6 +1146,11 @@ impl AppContext {
         let _ = self.connected_devices.try_set(Vec::new());
         let _ = self.last_remote_sync_label.try_set(None);
         let _ = self.continuity_resume.try_set(None);
+        let _ = self.continuity_dismissed.try_update_value(HashSet::clear);
+        // Signing out leaves nothing of this user's searches or threads on a shared device.
+        if let Some(Some((user_id, _))) = self.local_workspace.try_update_value(Option::take) {
+            remove_storage(&local_workspace_storage_key(&user_id));
+        }
         self.clear_toasts();
         let _ = self
             .ws_outbound_queue
@@ -1089,27 +1258,139 @@ impl AppContext {
         }
     }
 
+    /// Publish a workspace change. The first change of a burst is sent at once; changes made
+    /// while it settles (the new page's own redirect or restore, in the same tick) are merged
+    /// and sent as one patch on the next tick.
+    ///
+    /// While a navigation from another device is being applied, nothing is published: those
+    /// changes are echoes of the other device's own state.
     pub fn push_workspace_patch(&self, patch: UpdateWorkspaceStateRequest) {
         if self.session.get_untracked().is_none() {
             return;
         }
-        let _ = self
+        self.record_local_workspace(&patch);
+        if self.suppress_route_sync.get_untracked() {
+            return;
+        }
+        let flush = self
             .pending_sync
-            .try_with_value(|q| q.borrow_mut().record_workspace_patch(patch.clone()));
+            .try_with_value(|q| q.borrow_mut().record_workspace_patch(patch));
+        if flush == Some(WorkspaceFlush::Now) {
+            // The server applies one socket's patches in order. Without the socket, the whole
+            // burst goes out as one HTTP request at its end, so two requests of one burst can
+            // never be applied out of order.
+            if self.ws_connected.get_untracked() {
+                self.flush_workspace_patches();
+            }
+            let ctx = *self;
+            Timeout::new(0, move || {
+                let _ = ctx
+                    .pending_sync
+                    .try_with_value(|q| q.borrow_mut().end_burst());
+                ctx.flush_workspace_patches();
+            })
+            .forget();
+        }
+    }
+
+    fn flush_workspace_patches(&self) {
+        if self.session.try_with_untracked(Option::is_some) != Some(true) {
+            return;
+        }
+        let Some(patch) = self
+            .pending_sync
+            .try_with_value(|q| q.borrow_mut().take_unsent_workspace())
+            .flatten()
+        else {
+            return;
+        };
         if self.ws_connected.get_untracked() {
             self.send_ws(WsClientEvent::SyncWorkspace { patch });
         } else {
             let ctx = *self;
+            let sent_seq = patch.client_seq;
             spawn_local(async move {
                 if let Ok(state) =
                     api::api_put::<_, UserWorkspaceState>("/api/hub/sync/state", &patch).await
                 {
                     let _ = ctx
                         .pending_sync
-                        .try_with_value(|q| q.borrow_mut().ack_workspace_http(&state));
+                        .try_with_value(|q| q.borrow_mut().ack_workspace_http(&state, sent_seq));
                     let _ = ctx.workspace_state.try_set(state);
                 }
             });
+        }
+    }
+
+    /// Keep this device's own snapshot of what it last showed, for page restores while the
+    /// mirror is off.
+    fn record_local_workspace(&self, patch: &UpdateWorkspaceStateRequest) {
+        let Some(user_id) = self
+            .session
+            .with_untracked(|s| s.as_ref().map(|s| s.user.id.clone()))
+        else {
+            return;
+        };
+        let encoded = self.with_local_workspace(&user_id, |state| {
+            apply_patch_to_local_workspace(state, patch);
+            serde_json::to_string(state).ok()
+        });
+        if let Some(Some(json)) = encoded {
+            save_storage(&local_workspace_storage_key(&user_id), &json);
+        }
+    }
+
+    fn with_local_workspace<R>(
+        &self,
+        user_id: &str,
+        f: impl FnOnce(&mut UserWorkspaceState) -> R,
+    ) -> Option<R> {
+        self.local_workspace
+            .try_update_value(|slot| {
+                if slot.as_ref().is_none_or(|(owner, _)| owner != user_id) {
+                    let loaded = read_storage(&local_workspace_storage_key(user_id))
+                        .and_then(|raw| serde_json::from_str::<UserWorkspaceState>(&raw).ok())
+                        .unwrap_or_default();
+                    *slot = Some((user_id.to_string(), loaded));
+                }
+                slot.as_mut().map(|(_, state)| f(state))
+            })
+            .flatten()
+    }
+
+    /// The workspace a page restores when it mounts: the shared account state while this
+    /// device follows the others, otherwise this device's own last search, channel and filters.
+    pub fn hydration_workspace_state(&self) -> UserWorkspaceState {
+        if self.follow_live_devices.get_untracked() {
+            return self.workspace_state.get_untracked();
+        }
+        self.session
+            .with_untracked(|s| s.as_ref().map(|s| s.user.id.clone()))
+            .and_then(|user_id| self.with_local_workspace(&user_id, |state| state.clone()))
+            .unwrap_or_default()
+    }
+
+    /// Show the "Continue from …" offer unless the user dismissed this device's offers.
+    pub(crate) fn offer_continuity(&self, path: String, summary: String, device_label: String) {
+        if self
+            .continuity_dismissed
+            .with_value(|dismissed| dismissed.contains(&device_label))
+        {
+            return;
+        }
+        let next = Some((path, summary, device_label));
+        if self.continuity_resume.with_untracked(|cur| cur != &next) {
+            self.continuity_resume.set(next);
+        }
+    }
+
+    /// Hide the continuity offer and stop offering that device's pages in this tab.
+    pub fn dismiss_continuity_resume(&self) {
+        if let Some((_, _, device_label)) = self.continuity_resume.get_untracked() {
+            self.continuity_dismissed.update_value(|dismissed| {
+                dismissed.insert(device_label);
+            });
+            self.continuity_resume.set(None);
         }
     }
 
@@ -1244,11 +1525,20 @@ impl AppContext {
             .unwrap_or(false)
     }
 
-    pub(crate) fn ack_workspace_synced(&self, state: &UserWorkspaceState, origin_device_id: &str) {
+    pub(crate) fn ack_workspace_synced(
+        &self,
+        state: &UserWorkspaceState,
+        origin_device_id: &str,
+        origin_client_seq: Option<u64>,
+    ) {
         let local_id = self.local_device_id();
         let _ = self.pending_sync.try_with_value(|q| {
-            q.borrow_mut()
-                .ack_workspace_synced(state, origin_device_id, &local_id)
+            q.borrow_mut().ack_workspace_synced(
+                state,
+                origin_device_id,
+                &local_id,
+                origin_client_seq,
+            )
         });
     }
 
@@ -1281,11 +1571,15 @@ impl AppContext {
         self.synced_drafts.with(|m| m.get(scope).cloned())
     }
 
+    /// Turn "Live device mirror" on or off for this device only.
     pub fn set_follow_live_devices(&self, enabled: bool) {
-        self.follow_live_devices.set(enabled);
-        let mut patch = self.new_workspace_patch();
-        patch.follow_live_devices = Some(enabled);
-        self.push_workspace_patch(patch);
+        save_storage(
+            FOLLOW_LIVE_DEVICES_STORAGE_KEY,
+            if enabled { "true" } else { "false" },
+        );
+        if self.follow_live_devices.get_untracked() != enabled {
+            self.follow_live_devices.set(enabled);
+        }
     }
 
     pub(crate) fn apply_synced_preferences(&self, theme: &str, text_size: &str) {
@@ -1312,23 +1606,24 @@ impl AppContext {
             draft_map.insert(draft.scope.clone(), draft);
         }
         let existing_local = self.synced_drafts.get_untracked();
-        let (pending_theme, pending_text_size, pending_follow) = self
+        let (pending_theme, pending_text_size) = self
             .pending_sync
             .try_with_value(|q| {
                 let guard = q.borrow();
                 guard.overlay_draft_map(&mut draft_map, &existing_local);
-                (
-                    guard.has_pending_theme(),
-                    guard.has_pending_text_size(),
-                    guard.has_pending_follow_live(),
-                )
+                (guard.has_pending_theme(), guard.has_pending_text_size())
             })
-            .unwrap_or((false, false, false));
+            .unwrap_or((false, false));
 
-        self.synced_drafts.set(draft_map);
-        self.connected_devices.set(snap.devices);
-        if !pending_follow {
-            self.follow_live_devices.set(state.follow_live_devices);
+        // Every reconnect delivers a snapshot; only notify readers when something changed.
+        if existing_local != draft_map {
+            self.synced_drafts.set(draft_map);
+        }
+        if self
+            .connected_devices
+            .with_untracked(|cur| cur != &snap.devices)
+        {
+            self.connected_devices.set(snap.devices);
         }
 
         if state.revision > 0 {
@@ -1340,14 +1635,18 @@ impl AppContext {
                     || state.theme == "light"
                     || (!state.last_device_id.is_empty() && state.last_device_id != local_id));
             if should_apply_synced_theme {
-                apply_theme_to_dom(&state.theme);
                 save_storage(THEME_STORAGE_KEY, &state.theme);
-                self.theme.set(state.theme.clone());
+                if self.theme.get_untracked() != state.theme {
+                    apply_theme_to_dom(&state.theme);
+                    self.theme.set(state.theme.clone());
+                }
             }
             if !pending_text_size && (state.text_size == "normal" || state.text_size == "large") {
-                apply_text_size_to_dom(&state.text_size);
                 save_storage(TEXT_SIZE_STORAGE_KEY, &state.text_size);
-                self.text_size.set(state.text_size.clone());
+                if self.text_size.get_untracked() != state.text_size {
+                    apply_text_size_to_dom(&state.text_size);
+                    self.text_size.set(state.text_size.clone());
+                }
             }
 
             let current_path = self.path.get_untracked();
@@ -1373,12 +1672,13 @@ impl AppContext {
                 } else {
                     state.last_device_label.clone()
                 };
-                self.continuity_resume
-                    .set(Some((state.last_path.clone(), summary, device)));
+                self.offer_continuity(state.last_path.clone(), summary, device);
             }
         }
 
-        self.workspace_state.set(state);
+        if self.workspace_state.with_untracked(|cur| cur != &state) {
+            self.workspace_state.set(state);
+        }
     }
 
     pub fn show_toast(&self, tone: &str, message: impl Into<String>) {
@@ -2091,9 +2391,14 @@ pub fn App() -> impl IntoView {
         workspace_state: RwSignal::new(UserWorkspaceState::default()),
         synced_drafts: RwSignal::new(HashMap::new()),
         connected_devices: RwSignal::new(Vec::new()),
-        follow_live_devices: RwSignal::new(false),
+        follow_live_devices: RwSignal::new(
+            read_storage(FOLLOW_LIVE_DEVICES_STORAGE_KEY).as_deref() == Some("true"),
+        ),
         last_remote_sync_label: RwSignal::new(None),
         continuity_resume: RwSignal::new(None),
+        continuity_dismissed: StoredValue::new(HashSet::new()),
+        local_workspace: StoredValue::new(None),
+        remote_nav_gen: StoredValue::new(0),
         nav_is_remote: RwSignal::new(false),
         can_history_back_from_watch: RwSignal::new(initial_watch_back),
         watch_return_start: StoredValue::new(None),
@@ -2102,7 +2407,11 @@ pub fn App() -> impl IntoView {
         toast_timer: StoredValue::new_local(RefCell::new(ToastTimerState::default())),
         ws_out_seq: RwSignal::new(0),
         ws_outbound_queue: StoredValue::new_local(RefCell::new(VecDeque::new())),
-        pending_sync: StoredValue::new_local(RefCell::new(PendingSyncQueue::default())),
+        // Random per-tab start so tabs sharing a device id never ack each other's patches;
+        // below 2^48 so the numbers stay exact in JavaScript too.
+        pending_sync: StoredValue::new_local(RefCell::new(PendingSyncQueue::with_seq_start(
+            (js_sys::Math::random() * 281_474_976_710_656.0) as u64,
+        ))),
     };
 
     provide_context(ctx);
@@ -2147,8 +2456,11 @@ pub fn App() -> impl IntoView {
             ctx.can_history_back_from_watch
                 .set(next_route.is_immersive() && read_watch_back_from_history());
             ctx.nav_is_remote.set(false);
+            let prev_route = ctx.route.get_untracked();
             ctx.path.set(next_path.clone());
-            ctx.route.set(next_route);
+            if route_change_remounts_page(prev_route, next_route) {
+                ctx.route.set(next_route);
+            }
             ctx.clear_continuity_resume_for(&next_path);
             ctx.sync_route(&prev_path, &next_path, next_route);
         });
@@ -2195,6 +2507,225 @@ pub fn App() -> impl IntoView {
 mod tests {
     use super::*;
 
+    /// Records `patch` as a lone change (sent at once, then its burst ends); returns its seq.
+    fn record_and_flush(q: &mut PendingSyncQueue, patch: UpdateWorkspaceStateRequest) -> u64 {
+        assert_eq!(q.record_workspace_patch(patch), WorkspaceFlush::Now);
+        let seq = q
+            .take_unsent_workspace()
+            .and_then(|p| p.client_seq)
+            .expect("flushed patch carries a client_seq");
+        q.end_burst();
+        assert!(
+            q.take_unsent_workspace().is_none(),
+            "nothing left for the burst end"
+        );
+        seq
+    }
+
+    fn laptop_patch() -> UpdateWorkspaceStateRequest {
+        UpdateWorkspaceStateRequest {
+            device_id: "dev-1".to_string(),
+            device_label: "Laptop".to_string(),
+            form_factor: DeviceFormFactor::Desktop,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn pending_sync_queue_sends_first_change_at_once_and_coalesces_the_rest_of_its_burst() {
+        let mut q = PendingSyncQueue::with_seq_start(1000);
+
+        // A route change opens a burst and goes out before the new page renders.
+        assert_eq!(
+            q.record_workspace_patch(UpdateWorkspaceStateRequest {
+                last_path: Some("/library".to_string()),
+                ..laptop_patch()
+            }),
+            WorkspaceFlush::Now
+        );
+        let first = q
+            .take_unsent_workspace()
+            .expect("first change sent at once");
+        assert_eq!(first.last_path.as_deref(), Some("/library"));
+        assert_eq!(first.client_seq, Some(1001), "callers never choose the seq");
+
+        // The new page's redirect and a preference change in the same tick wait for the end.
+        assert_eq!(
+            q.record_workspace_patch(UpdateWorkspaceStateRequest {
+                last_path: Some("/library/movies".to_string()),
+                ..laptop_patch()
+            }),
+            WorkspaceFlush::AtBurstEnd
+        );
+        assert_eq!(
+            q.record_workspace_patch(UpdateWorkspaceStateRequest {
+                theme: Some("dark".to_string()),
+                client_seq: Some(7),
+                ..laptop_patch()
+            }),
+            WorkspaceFlush::AtBurstEnd
+        );
+        assert!(
+            q.has_pending_theme(),
+            "unsent changes still shield local prefs"
+        );
+        match q.events_to_replay().as_slice() {
+            [WsClientEvent::SyncWorkspace { patch }] => {
+                assert_eq!(
+                    patch.last_path.as_deref(),
+                    Some("/library"),
+                    "a reconnect replays only what was sent; the rest goes out at the burst end"
+                );
+            }
+            other => panic!("unexpected replay: {other:?}"),
+        }
+
+        q.end_burst();
+        let rest = q
+            .take_unsent_workspace()
+            .expect("one patch for the rest of the burst");
+        assert_eq!(rest.last_path.as_deref(), Some("/library/movies"));
+        assert_eq!(rest.theme.as_deref(), Some("dark"));
+        assert_eq!(rest.client_seq, Some(1002));
+        assert!(q.take_unsent_workspace().is_none());
+        assert!(q.has_pending_theme(), "sent but unacknowledged");
+
+        // The next change after the burst ended opens a new one.
+        assert_eq!(
+            q.record_workspace_patch(UpdateWorkspaceStateRequest {
+                last_path: Some("/requests".to_string()),
+                ..laptop_patch()
+            }),
+            WorkspaceFlush::Now
+        );
+    }
+
+    #[test]
+    fn pending_sync_queue_acks_by_client_seq_when_server_normalizes_values() {
+        let mut q = PendingSyncQueue::with_seq_start(40);
+        let seq = record_and_flush(
+            &mut q,
+            UpdateWorkspaceStateRequest {
+                home_search_query: Some("  dune   part two ".to_string()),
+                last_activity_summary: Some(format!("Searching “{}”", "x".repeat(300))),
+                ..laptop_patch()
+            },
+        );
+        // The server trims and clamps, so the fields never compare equal.
+        let normalized = UserWorkspaceState {
+            home_search_query: "dune part two".to_string(),
+            last_activity_summary: "Searching".to_string(),
+            ..Default::default()
+        };
+        q.ack_workspace_synced(&normalized, "dev-1", "dev-1", None);
+        assert_eq!(q.events_to_replay().len(), 1, "field fallback cannot match");
+
+        // Another tab on the same device (same device id, other seq range) is not our ack.
+        q.ack_workspace_synced(&normalized, "dev-1", "dev-1", Some(seq + 5_000));
+        assert_eq!(q.events_to_replay().len(), 1);
+
+        q.ack_workspace_synced(&normalized, "dev-1", "dev-1", Some(seq));
+        assert!(
+            q.events_to_replay().is_empty(),
+            "the seq echo acknowledges it"
+        );
+    }
+
+    #[test]
+    fn pending_sync_queue_replays_merged_patch_and_waits_for_newest_echo() {
+        let mut q = PendingSyncQueue::with_seq_start(0);
+        let older = record_and_flush(
+            &mut q,
+            UpdateWorkspaceStateRequest {
+                theme: Some("light".to_string()),
+                ..laptop_patch()
+            },
+        );
+        let newer = record_and_flush(
+            &mut q,
+            UpdateWorkspaceStateRequest {
+                last_path: Some("/requests".to_string()),
+                ..laptop_patch()
+            },
+        );
+        assert!(newer > older);
+
+        let replay = q.events_to_replay();
+        assert_eq!(replay.len(), 1);
+        match &replay[0] {
+            WsClientEvent::SyncWorkspace { patch } => {
+                assert_eq!(patch.theme.as_deref(), Some("light"));
+                assert_eq!(patch.last_path.as_deref(), Some("/requests"));
+                assert_eq!(patch.client_seq, Some(newer));
+            }
+            other => panic!("expected SyncWorkspace, got {other:?}"),
+        }
+
+        let state = UserWorkspaceState::default();
+        q.ack_workspace_synced(&state, "dev-1", "dev-1", Some(older));
+        assert_eq!(q.events_to_replay().len(), 1, "older echo is only partial");
+        q.ack_workspace_http(&state, Some(newer));
+        assert!(q.events_to_replay().is_empty());
+        assert!(!q.has_pending_theme());
+    }
+
+    #[test]
+    fn local_workspace_snapshot_keeps_only_this_devices_page_state() {
+        let mut local = UserWorkspaceState {
+            home_search_query: "alien".to_string(),
+            discuss_channel: "movies".to_string(),
+            discuss_thread_id: Some("t-1".to_string()),
+            issues_sort: "votes".to_string(),
+            ..Default::default()
+        };
+        apply_patch_to_local_workspace(
+            &mut local,
+            &UpdateWorkspaceStateRequest {
+                last_path: Some("/discuss?channel=tv".to_string()),
+                discuss_channel: Some("tv".to_string()),
+                discuss_thread_id: Some(None),
+                issues_mine_only: Some(true),
+                theme: Some("light".to_string()),
+                ..laptop_patch()
+            },
+        );
+        assert_eq!(local.last_path, "/discuss?channel=tv");
+        assert_eq!(local.discuss_channel, "tv");
+        assert_eq!(local.discuss_thread_id, None, "an explicit clear is kept");
+        assert!(local.issues_mine_only);
+        assert_eq!(local.home_search_query, "alien", "untouched fields stay");
+        assert_eq!(local.issues_sort, "votes");
+        assert_eq!(
+            local.theme,
+            UserWorkspaceState::default().theme,
+            "account preferences are not part of the snapshot"
+        );
+    }
+
+    #[test]
+    fn route_change_remounts_only_pages_that_read_the_url_once() {
+        assert!(route_change_remounts_page(Route::Home, Route::Library));
+        assert!(route_change_remounts_page(Route::Library, Route::Requests));
+        assert!(!route_change_remounts_page(Route::Library, Route::Library));
+        assert!(!route_change_remounts_page(
+            Route::Requests,
+            Route::Requests
+        ));
+        for route in [
+            Route::Home,
+            Route::Discuss,
+            Route::Issues,
+            Route::Epg,
+            Route::Guide,
+            Route::Watch,
+        ] {
+            assert!(
+                route_change_remounts_page(route, route),
+                "{route:?} reads its URL at mount, so it is rebuilt"
+            );
+        }
+    }
+
     #[test]
     fn watch_return_path_prefers_the_reported_position() {
         assert_eq!(watch_return_path("abc", Some(754)), "/watch/abc?t=754");
@@ -2213,7 +2744,7 @@ mod tests {
             ..Default::default()
         };
         p1.theme = Some("light".to_string());
-        q.record_workspace_patch(p1);
+        record_and_flush(&mut q, p1);
 
         let mut p2 = UpdateWorkspaceStateRequest {
             device_id: "dev-1".to_string(),
@@ -2222,7 +2753,7 @@ mod tests {
             ..Default::default()
         };
         p2.last_path = Some("/discuss?channel=movies".to_string());
-        q.record_workspace_patch(p2);
+        record_and_flush(&mut q, p2);
 
         let replay = q.events_to_replay();
         assert_eq!(replay.len(), 1);
@@ -2240,17 +2771,17 @@ mod tests {
             last_path: "/".to_string(),
             ..Default::default()
         };
-        q.ack_workspace_synced(&stale, "dev-1", "dev-1");
+        q.ack_workspace_synced(&stale, "dev-1", "dev-1", None);
         assert_eq!(q.events_to_replay().len(), 1);
 
         // Echo from another device must NOT clear our pending patch.
         let mut remote = stale.clone();
         remote.last_path = "/discuss?channel=movies".to_string();
-        q.ack_workspace_synced(&remote, "dev-other", "dev-1");
+        q.ack_workspace_synced(&remote, "dev-other", "dev-1", None);
         assert_eq!(q.events_to_replay().len(), 1);
 
         // Matching echo from our own device clears the pending patch.
-        q.ack_workspace_synced(&remote, "dev-1", "dev-1");
+        q.ack_workspace_synced(&remote, "dev-1", "dev-1", None);
         assert!(q.events_to_replay().is_empty());
     }
 
@@ -2509,7 +3040,7 @@ mod tests {
             last_activity_summary: Some("Help & Fixes · Viewing report".to_string()),
             ..Default::default()
         };
-        q.record_workspace_patch(issue_patch);
+        record_and_flush(&mut q, issue_patch);
 
         // Must NOT ack if summary changed while issue ID is still present (non-healed mismatch).
         let unhealed = UserWorkspaceState {
@@ -2518,7 +3049,7 @@ mod tests {
             last_activity_summary: "Help & Fixes".to_string(),
             ..Default::default()
         };
-        q.ack_workspace_synced(&unhealed, "dev-1", "dev-1");
+        q.ack_workspace_synced(&unhealed, "dev-1", "dev-1", None);
         assert_eq!(q.events_to_replay().len(), 1);
 
         // Server-healed echo clears the pending patch.
@@ -2528,7 +3059,7 @@ mod tests {
             last_activity_summary: "Help & Fixes".to_string(),
             ..Default::default()
         };
-        q.ack_workspace_synced(&healed_issue, "dev-1", "dev-1");
+        q.ack_workspace_synced(&healed_issue, "dev-1", "dev-1", None);
         assert!(q.events_to_replay().is_empty());
 
         // 2. Deleted chat thread healed by server clears pending patch via HTTP ack.
@@ -2541,7 +3072,7 @@ mod tests {
             last_path: Some("/discuss?channel=tv&thread=deleted-thread".to_string()),
             ..Default::default()
         };
-        q.record_workspace_patch(thread_patch);
+        record_and_flush(&mut q, thread_patch);
 
         let healed_thread = UserWorkspaceState {
             discuss_channel: "tv".to_string(),
@@ -2549,7 +3080,7 @@ mod tests {
             last_path: "/discuss?channel=tv".to_string(),
             ..Default::default()
         };
-        q.ack_workspace_http(&healed_thread);
+        q.ack_workspace_http(&healed_thread, None);
         assert!(q.events_to_replay().is_empty());
 
         // 3. Explicit `Some(None)` clears must NOT be acked while server still reports `Some(id)`.
@@ -2561,15 +3092,15 @@ mod tests {
             last_path: Some("/issues".to_string()),
             ..Default::default()
         };
-        q.record_workspace_patch(clear_issue_patch);
+        record_and_flush(&mut q, clear_issue_patch);
 
         let still_open_issue = UserWorkspaceState {
             issues_detail_id: Some("live-issue".to_string()),
             last_path: "/issues".to_string(),
             ..Default::default()
         };
-        q.ack_workspace_synced(&still_open_issue, "dev-1", "dev-1");
-        q.ack_workspace_http(&still_open_issue);
+        q.ack_workspace_synced(&still_open_issue, "dev-1", "dev-1", None);
+        q.ack_workspace_http(&still_open_issue, None);
         assert_eq!(q.events_to_replay().len(), 1);
 
         let cleared_issue = UserWorkspaceState {
@@ -2577,7 +3108,7 @@ mod tests {
             last_path: "/issues".to_string(),
             ..Default::default()
         };
-        q.ack_workspace_synced(&cleared_issue, "dev-1", "dev-1");
+        q.ack_workspace_synced(&cleared_issue, "dev-1", "dev-1", None);
         assert!(q.events_to_replay().is_empty());
 
         let clear_thread_patch = UpdateWorkspaceStateRequest {
@@ -2588,14 +3119,14 @@ mod tests {
             last_path: Some("/discuss?channel=tv".to_string()),
             ..Default::default()
         };
-        q.record_workspace_patch(clear_thread_patch);
+        record_and_flush(&mut q, clear_thread_patch);
 
         let still_open_thread = UserWorkspaceState {
             discuss_thread_id: Some("live-thread".to_string()),
             last_path: "/discuss?channel=tv".to_string(),
             ..Default::default()
         };
-        q.ack_workspace_http(&still_open_thread);
+        q.ack_workspace_http(&still_open_thread, None);
         assert_eq!(q.events_to_replay().len(), 1);
 
         let cleared_thread = UserWorkspaceState {
@@ -2603,7 +3134,7 @@ mod tests {
             last_path: "/discuss?channel=tv".to_string(),
             ..Default::default()
         };
-        q.ack_workspace_http(&cleared_thread);
+        q.ack_workspace_http(&cleared_thread, None);
         assert!(q.events_to_replay().is_empty());
     }
 
@@ -2694,7 +3225,7 @@ mod tests {
             last_path: Some("/watch/ep-1".to_string()),
             ..Default::default()
         };
-        q.record_workspace_patch(p1);
+        record_and_flush(&mut q, p1);
         assert!(!q.has_pending_player_prefs());
 
         let mut prefs = mchub_models::SyncedPlayerPrefs {
@@ -2711,7 +3242,7 @@ mod tests {
             player_prefs: Some(prefs),
             ..Default::default()
         };
-        q.record_workspace_patch(p2);
+        record_and_flush(&mut q, p2);
         assert!(q.has_pending_player_prefs());
 
         // Stale echo without `player_prefs` must NOT ack the pending patch.
@@ -2720,7 +3251,7 @@ mod tests {
             player_prefs: None,
             ..Default::default()
         };
-        q.ack_workspace_synced(&stale, "dev-1", "dev-1");
+        q.ack_workspace_synced(&stale, "dev-1", "dev-1", None);
         assert!(q.has_pending_player_prefs());
 
         // Echo with server-sanitized `player_prefs` DOES ack the pending patch.
@@ -2729,7 +3260,7 @@ mod tests {
             player_prefs: Some(prefs.sanitized()),
             ..Default::default()
         };
-        q.ack_workspace_synced(&acked, "dev-1", "dev-1");
+        q.ack_workspace_synced(&acked, "dev-1", "dev-1", None);
         assert!(!q.has_pending_player_prefs());
         assert!(q.events_to_replay().is_empty());
     }

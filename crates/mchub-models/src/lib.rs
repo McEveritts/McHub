@@ -532,6 +532,10 @@ pub struct MediaHomeResponse {
     pub counts: HubCounts,
     pub library: LibrarySummary,
     pub continue_watching: Vec<MediaItem>,
+    /// Next unstarted episode of each series the viewer is following (Jellyfin Next Up), most
+    /// recently watched series first. Episodes already in `continue_watching` are excluded.
+    #[serde(default)]
+    pub up_next: Vec<MediaItem>,
     pub recent_movies: Vec<MediaItem>,
     pub recent_shows: Vec<MediaItem>,
     pub live_channels: Vec<MediaItem>,
@@ -910,6 +914,12 @@ pub struct UpdateWorkspaceStateRequest {
     pub follow_live_devices: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub player_prefs: Option<SyncedPlayerPrefs>,
+    /// Client-assigned sequence number for this patch. The server echoes it back as
+    /// `WorkspaceStateSynced.origin_client_seq` so the sender can acknowledge exactly the
+    /// patch it sent, even when the server normalizes values (trimming, collapsing).
+    /// Not persisted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_seq: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -1473,6 +1483,9 @@ pub enum WsServerEvent {
         state: UserWorkspaceState,
         origin_device_id: String,
         origin_device_label: String,
+        /// Echo of the originating patch's `client_seq`, when the sender supplied one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin_client_seq: Option<u64>,
     },
     DraftSynced {
         draft: SyncedDraft,
@@ -3309,6 +3322,26 @@ mod tests {
     }
 
     #[test]
+    fn media_home_response_defaults_up_next_when_absent() {
+        // Payloads from servers predating Up Next must still deserialize.
+        let raw = serde_json::json!({
+            "jellyfin_online": true,
+            "jellyfin_server_name": "Jellyfin",
+            "jellyfin_version": "12.4.0",
+            "jellyfin_error": null,
+            "counts": HubCounts::default(),
+            "library": LibrarySummary::default(),
+            "continue_watching": [],
+            "recent_movies": [],
+            "recent_shows": [],
+            "live_channels": []
+        });
+        let home: MediaHomeResponse = serde_json::from_value(raw).expect("legacy home payload");
+        assert!(home.up_next.is_empty());
+        assert!(home.upcoming_drops.is_empty());
+    }
+
+    #[test]
     fn media_kind_channel_mapping() {
         assert_eq!(MediaKind::Movie.default_channel(), "movies");
         assert_eq!(MediaKind::Series.default_channel(), "tv");
@@ -4373,6 +4406,7 @@ mod tests {
                     discuss_thread_id: Some(Some("t-99".to_string())),
                     issues_mine_only: Some(true),
                     follow_live_devices: Some(false),
+                    client_seq: Some(17),
                     ..Default::default()
                 },
             },
@@ -4409,6 +4443,50 @@ mod tests {
                 active_path: String::new(),
                 active_summary: String::new(),
             }
+        );
+
+        // Older clients do not send `client_seq`; it must stay optional and omitted when unset.
+        let legacy_patch: WsClientEvent = test_json::from_str(
+            r#"{"type":"sync_workspace","patch":{"device_id":"dev_1","device_label":"Browser","theme":"dark"}}"#,
+        )
+        .expect("deserialize SyncWorkspace without client_seq");
+        match legacy_patch {
+            WsClientEvent::SyncWorkspace { patch } => {
+                assert_eq!(patch.client_seq, None);
+                assert_eq!(patch.theme.as_deref(), Some("dark"));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        let encoded = test_json::to_string(&UpdateWorkspaceStateRequest::default())
+            .expect("serialize default patch");
+        assert!(
+            !encoded.contains("client_seq"),
+            "unset client_seq must be omitted: {encoded}"
+        );
+    }
+
+    #[test]
+    fn workspace_state_synced_origin_client_seq_is_optional() {
+        let state_json =
+            test_json::to_string(&UserWorkspaceState::default()).expect("serialize default state");
+        let legacy = format!(
+            r#"{{"type":"workspace_state_synced","state":{state_json},"origin_device_id":"dev_1","origin_device_label":"Browser"}}"#
+        );
+        let decoded: WsServerEvent =
+            test_json::from_str(&legacy).expect("deserialize legacy WorkspaceStateSynced");
+        assert_eq!(
+            decoded,
+            WsServerEvent::WorkspaceStateSynced {
+                state: UserWorkspaceState::default(),
+                origin_device_id: "dev_1".to_string(),
+                origin_device_label: "Browser".to_string(),
+                origin_client_seq: None,
+            }
+        );
+        let encoded = test_json::to_string(&decoded).expect("serialize WorkspaceStateSynced");
+        assert!(
+            !encoded.contains("origin_client_seq"),
+            "unset origin_client_seq must be omitted: {encoded}"
         );
     }
 
@@ -4488,6 +4566,13 @@ mod tests {
                 state: snapshot.state.clone(),
                 origin_device_id: "dev_macbook-1".to_string(),
                 origin_device_label: "MacBook Pro".to_string(),
+                origin_client_seq: Some(17),
+            },
+            WsServerEvent::WorkspaceStateSynced {
+                state: snapshot.state.clone(),
+                origin_device_id: "dev_macbook-1".to_string(),
+                origin_device_label: "MacBook Pro".to_string(),
+                origin_client_seq: None,
             },
             WsServerEvent::DraftSynced {
                 draft: snapshot.drafts[0].clone(),

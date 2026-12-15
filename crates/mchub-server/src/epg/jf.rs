@@ -18,11 +18,33 @@ use crate::jellyfin::{build_auth_header, read_json_bounded};
 use crate::player::jf::compare_channel_numbers;
 use crate::state::AppState;
 
-const MAX_EPG_CHANNELS: usize = 80;
-const MAX_EPG_PROGRAMS: usize = 1_200;
-const CHANNEL_BATCH_SIZE: usize = 25;
+/// Channels are paged out of Jellyfin until its `TotalRecordCount` is reached, so the guide
+/// shows the whole lineup. This ceiling only guards against a runaway upstream.
+const MAX_EPG_CHANNELS: usize = 2_000;
+const CHANNEL_PAGE_SIZE: usize = 500;
+/// `LiveTv/Programs` page size; a batch keeps paging while a page comes back full.
+const PROGRAM_PAGE_SIZE: usize = 500;
+/// Upper bound on channels per `ChannelIds` batch (keeps the query string short).
+const MAX_CHANNEL_BATCH_SIZE: usize = 25;
+/// Typical listings density used to size batches so one page usually covers a batch.
+const EXPECTED_PROGRAMS_PER_CHANNEL_HOUR: usize = 2;
+/// Per-channel budget: 10-minute slots across the window, plus the straddling edges.
+const MAX_PROGRAMS_PER_CHANNEL_HOUR: usize = 6;
+/// Absolute ceiling on programs in one guide response.
+const MAX_EPG_PROGRAMS_TOTAL: usize = 50_000;
 const MAX_BATCH_CONCURRENCY: usize = 4;
 const MAX_EPG_JSON_BYTES: usize = 8 * 1024 * 1024;
+
+/// Channels per program batch for a window of `hours`: narrower batches for longer windows so
+/// a single `PROGRAM_PAGE_SIZE` page normally holds the whole batch.
+fn channel_batch_size(hours: u32) -> usize {
+    let expected_per_channel = (hours as usize).max(1) * EXPECTED_PROGRAMS_PER_CHANNEL_HOUR;
+    (PROGRAM_PAGE_SIZE / expected_per_channel).clamp(1, MAX_CHANNEL_BATCH_SIZE)
+}
+
+fn per_channel_program_cap(hours: u32) -> usize {
+    (hours as usize).max(1) * MAX_PROGRAMS_PER_CHANNEL_HOUR + 2
+}
 
 pub(crate) enum JfGuideOutcome {
     Ok(EpgGuideResponse),
@@ -35,6 +57,7 @@ pub(crate) enum JfGuideOutcome {
 #[serde(rename_all = "PascalCase", default)]
 struct JfChannelsEnvelope {
     items: Vec<JfChannelDto>,
+    total_record_count: Option<usize>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -195,6 +218,83 @@ fn map_program(
     Some((channel_id, program))
 }
 
+/// Pages `LiveTv/Channels` until Jellyfin's `TotalRecordCount` (or a short page) is reached.
+async fn fetch_all_channels(
+    state: &AppState,
+    base: &str,
+    uid: &str,
+    auth_header: &str,
+) -> Result<Vec<JfChannelDto>, JfHttpErr> {
+    let mut all = Vec::new();
+    let mut seen = HashSet::new();
+    let mut start_index = 0usize;
+    let mut total_hint: Option<usize> = None;
+    while start_index < MAX_EPG_CHANNELS && total_hint.is_none_or(|t| start_index < t) {
+        let url = format!(
+            "{base}/LiveTv/Channels?UserId={uid}&StartIndex={start_index}&Limit={CHANNEL_PAGE_SIZE}&SortBy=SortName&AddCurrentProgram=true&EnableUserData=false&EnableImageTypes=Primary"
+        );
+        let page =
+            jf_get_json::<JfChannelsEnvelope>(state, &url, auth_header, "Jellyfin LiveTv/Channels")
+                .await?;
+        if page.total_record_count.is_some() {
+            total_hint = page.total_record_count;
+        }
+        let page_len = page.items.len();
+        if page_len == 0 {
+            break;
+        }
+        start_index = start_index.saturating_add(page_len);
+        let mut added = 0usize;
+        for ch in page.items {
+            if seen.insert(ch.id.clone()) {
+                all.push(ch);
+                added += 1;
+            }
+        }
+        if added == 0 || page_len < CHANNEL_PAGE_SIZE {
+            break;
+        }
+    }
+    Ok(all)
+}
+
+/// Fetches every program for one `ChannelIds` batch, paging while pages come back full, up to
+/// enough rows to fill each channel's budget. A failure after the first page keeps what loaded.
+async fn fetch_program_batch(
+    state: &AppState,
+    batch_url: &str,
+    auth_header: &str,
+    max_rows: usize,
+) -> Result<Vec<JfProgramDto>, JfHttpErr> {
+    let mut all = Vec::new();
+    let mut start_index = 0usize;
+    while start_index < max_rows {
+        let url = format!("{batch_url}&StartIndex={start_index}&Limit={PROGRAM_PAGE_SIZE}");
+        let page = match jf_get_json::<JfProgramsEnvelope>(
+            state,
+            &url,
+            auth_header,
+            "Jellyfin LiveTv/Programs",
+        )
+        .await
+        {
+            Ok(page) => page,
+            Err(JfHttpErr::Other(err)) if start_index > 0 => {
+                tracing::debug!(error = %err, start_index, "EPG LiveTv/Programs page failed; keeping earlier pages");
+                break;
+            }
+            Err(err) => return Err(err),
+        };
+        let page_len = page.items.len();
+        all.extend(page.items);
+        if page_len < PROGRAM_PAGE_SIZE {
+            break;
+        }
+        start_index = start_index.saturating_add(page_len);
+    }
+    Ok(all)
+}
+
 pub(crate) async fn fetch_guide(state: &AppState, auth: &AuthUser, hours: u32) -> JfGuideOutcome {
     let Some(raw_base) = state.config.jellyfin_url.as_deref() else {
         return JfGuideOutcome::Unconfigured(unavailable_guide(
@@ -212,19 +312,8 @@ pub(crate) async fn fetch_guide(state: &AppState, auth: &AuthUser, hours: u32) -
     let auth_header = build_auth_header(&auth.session.jf_device_id, Some(&auth.jf_access_token));
     let uid = urlencoding::encode(&auth.session.user.id);
 
-    let channels_url = format!(
-        "{base}/LiveTv/Channels?UserId={uid}&Limit={MAX_EPG_CHANNELS}&AddCurrentProgram=true&EnableUserData=false&EnableImageTypes=Primary"
-    );
-
-    let channels_env = match jf_get_json::<JfChannelsEnvelope>(
-        state,
-        &channels_url,
-        &auth_header,
-        "Jellyfin LiveTv/Channels",
-    )
-    .await
-    {
-        Ok(env) => env,
+    let fetched_channels = match fetch_all_channels(state, base, &uid, &auth_header).await {
+        Ok(channels) => channels,
         Err(JfHttpErr::Unauthorized(code)) => {
             return JfGuideOutcome::Unauthorized(unavailable_guide(
                 hours,
@@ -236,8 +325,7 @@ pub(crate) async fn fetch_guide(state: &AppState, auth: &AuthUser, hours: u32) -
         Err(JfHttpErr::Other(msg)) => return JfGuideOutcome::UpstreamError(msg),
     };
 
-    let mut raw_channels: Vec<JfChannelDto> = channels_env
-        .items
+    let mut raw_channels: Vec<JfChannelDto> = fetched_channels
         .into_iter()
         .filter(|ch| is_safe_media_id(&ch.id) && !ch.name.trim().is_empty())
         .collect();
@@ -269,39 +357,29 @@ pub(crate) async fn fetch_guide(state: &AppState, auth: &AuthUser, hours: u32) -
     }
 
     let channel_ids: Vec<String> = raw_channels.iter().map(|ch| ch.id.clone()).collect();
-    let batches: Vec<Vec<String>> = channel_ids
-        .chunks(CHANNEL_BATCH_SIZE)
-        .map(|chunk| chunk.to_vec())
-        .collect();
-    let batch_count = batches.len().max(1);
-    let batch_limit = if batch_count == 1 {
-        MAX_EPG_PROGRAMS
-    } else {
-        (MAX_EPG_PROGRAMS / batch_count).clamp(250, 600)
-    };
+    let batch_size = channel_batch_size(hours);
+    let per_channel_cap = per_channel_program_cap(hours);
 
     let min_end_q = urlencoding::encode(&window_start_iso);
     let max_start_q = urlencoding::encode(&window_end_iso);
     let uid_owned = uid.into_owned();
 
-    let batch_urls: Vec<String> = batches
-        .into_iter()
+    let batch_requests: Vec<(String, usize)> = channel_ids
+        .chunks(batch_size)
         .map(|ids| {
             let joined = ids.join(",");
-            format!(
-                "{base}/LiveTv/Programs?UserId={uid_owned}&ChannelIds={}&MinEndDate={min_end_q}&MaxStartDate={max_start_q}&Fields=Overview&SortBy=StartDate&SortOrder=Ascending&EnableTotalRecordCount=false&Limit={batch_limit}",
+            let url = format!(
+                "{base}/LiveTv/Programs?UserId={uid_owned}&ChannelIds={}&MinEndDate={min_end_q}&MaxStartDate={max_start_q}&Fields=Overview&SortBy=StartDate,SortName&SortOrder=Ascending&EnableTotalRecordCount=false",
                 urlencoding::encode(&joined),
-            )
+            );
+            (url, ids.len() * per_channel_cap)
         })
         .collect();
 
-    let results: Vec<Result<JfProgramsEnvelope, JfHttpErr>> = futures::stream::iter(batch_urls)
-        .map(|url| {
+    let results: Vec<Result<Vec<JfProgramDto>, JfHttpErr>> = futures::stream::iter(batch_requests)
+        .map(|(url, max_rows)| {
             let hdr = auth_header.clone();
-            async move {
-                jf_get_json::<JfProgramsEnvelope>(state, &url, &hdr, "Jellyfin LiveTv/Programs")
-                    .await
-            }
+            async move { fetch_program_batch(state, &url, &hdr, max_rows).await }
         })
         .buffered(MAX_BATCH_CONCURRENCY)
         .collect()
@@ -316,13 +394,19 @@ pub(crate) async fn fetch_guide(state: &AppState, auth: &AuthUser, hours: u32) -
 
     for res in results {
         match res {
-            Ok(env) => {
+            Ok(items) => {
                 succeeded_batches += 1;
-                for dto in env.items {
-                    if total_programs >= MAX_EPG_PROGRAMS {
+                for dto in items {
+                    if total_programs >= MAX_EPG_PROGRAMS_TOTAL {
                         break;
                     }
                     if let Some((ch_id, prog)) = map_program(dto, None, window_start, window_end) {
+                        if programs_by_channel
+                            .get(&ch_id)
+                            .is_some_and(|progs| progs.len() >= per_channel_cap)
+                        {
+                            continue;
+                        }
                         let id_key = (ch_id.clone(), prog.id.clone());
                         let slot_key = (
                             ch_id.clone(),
@@ -355,7 +439,7 @@ pub(crate) async fn fetch_guide(state: &AppState, auth: &AuthUser, hours: u32) -
     for ch in raw_channels {
         let mut progs = programs_by_channel.remove(&ch.id).unwrap_or_default();
         if let Some(cur_dto) = ch.current_program {
-            if total_programs < MAX_EPG_PROGRAMS {
+            if total_programs < MAX_EPG_PROGRAMS_TOTAL && progs.len() < per_channel_cap {
                 if let Some((ch_id, prog)) =
                     map_program(cur_dto, Some(&ch.id), window_start, window_end)
                 {

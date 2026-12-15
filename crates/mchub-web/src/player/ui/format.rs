@@ -596,6 +596,30 @@ pub fn format_item_subtitle(item: &PlayerItem) -> Option<String> {
     raw_sub.map(str::to_string)
 }
 
+/// [`format_item_subtitle`] split into `(lead, episode_code)` so a narrow header can
+/// truncate the series name while the trailing episode code stays readable.
+pub fn format_item_subtitle_parts(item: &PlayerItem) -> Option<(String, Option<String>)> {
+    let has_channel = item
+        .channel_number
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|c| !c.is_empty());
+    if !has_channel {
+        if let Some(code) = format_episode_code_padded(item.season_number, item.episode_number) {
+            let series = item
+                .series_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            return Some(match series {
+                Some(s) => (s.to_string(), Some(code)),
+                None => (code, None),
+            });
+        }
+    }
+    format_item_subtitle(item).map(|s| (s, None))
+}
+
 /// Concise episode code like `"S1 E3"` (or `None` when episode number is absent).
 #[allow(dead_code)]
 pub fn episode_code(season: Option<u32>, episode: Option<u32>, spaced_dot: bool) -> Option<String> {

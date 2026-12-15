@@ -17,10 +17,11 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::api::{
-    api_delete, api_get, api_patch, api_post, copy_to_clipboard, current_search,
-    encode_uri_component, event_within, fmt_date_time, fmt_day_separator, fmt_relative_time,
-    fmt_short_time, focus_by_id, iso_to_ms, local_day_key, query_param, replace_url,
-    search_chat_messages, ApiErr, ChatSearchResponse, RequestCanceler, CHAT_SEARCH_MAX_OFFSET,
+    api_delete, api_get, api_patch, api_post, clean_display_name, copy_to_clipboard,
+    current_search, encode_uri_component, event_within, fmt_date_time, fmt_day_separator,
+    fmt_relative_time, fmt_short_time, focus_by_id, iso_to_ms, local_day_key, query_param,
+    replace_url, search_chat_messages, ApiErr, ChatSearchResponse, RequestCanceler,
+    CHAT_SEARCH_MAX_OFFSET,
 };
 use crate::components::{Avatar, Callout, Chip, Dot, EmptyState, MediaTagChip};
 use crate::icons::{Icon, IconName};
@@ -755,6 +756,9 @@ enum StreamRow {
         key: i64,
         anchor: String,
         label: String,
+        /// The first unread message opens this day: one combined "New" row
+        /// instead of a day line stacked on an unread line.
+        unread: bool,
     },
     UnreadDivider {
         anchor: String,
@@ -776,7 +780,12 @@ fn reactions_fingerprint(reactions: &[ReactionSummary]) -> String {
 impl StreamRow {
     fn key(&self) -> String {
         match self {
-            StreamRow::Day { key, anchor, .. } => format!("d:{key}:{anchor}"),
+            StreamRow::Day {
+                key,
+                anchor,
+                unread,
+                ..
+            } => format!("d:{key}:{anchor}:{unread}"),
             StreamRow::UnreadDivider { anchor } => format!("u:{anchor}"),
             StreamRow::Msg { msg, compact } => format!(
                 "m:{}:{}:{}:{}:{}:{}",
@@ -881,6 +890,8 @@ fn build_rows(
             Some((_, prev_day, _)) => prev_day != day,
             None => true,
         };
+        let unread_here = divider_index == Some(idx);
+        let mut unread_shown = false;
         if new_day {
             if let Some(key) = day {
                 let label = ts_cache.day_label(key, &msg.created_at);
@@ -888,11 +899,12 @@ fn build_rows(
                     key,
                     anchor: msg.id.clone(),
                     label,
+                    unread: unread_here,
                 });
+                unread_shown = unread_here;
             }
         }
-        let unread_here = divider_index == Some(idx);
-        if unread_here {
+        if unread_here && !unread_shown {
             rows.push(StreamRow::UnreadDivider {
                 anchor: msg.id.clone(),
             });
@@ -1049,7 +1061,8 @@ enum StreamState {
 pub fn DiscussPage() -> impl IntoView {
     let ctx = crate::app();
 
-    let initial_ws = ctx.workspace_state.get_untracked();
+    // Shared channel/thread while this device mirrors the others; its own otherwise.
+    let initial_ws = ctx.hydration_workspace_state();
     let url_channel = query_param("channel").filter(|s| is_valid_channel_slug(s));
     let url_thread = query_param("thread").filter(|s| !s.trim().is_empty());
 
@@ -3538,11 +3551,18 @@ pub fn DiscussPage() -> impl IntoView {
                 let opts = web_sys::ScrollIntoViewOptions::new();
                 opts.set_block(web_sys::ScrollLogicalPosition::Nearest);
                 menu.scroll_into_view_with_scroll_into_view_options(&opts);
-                if let Some(first) = menu
-                    .first_element_child()
-                    .and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok())
-                {
-                    let _ = first.focus();
+                // The first item the layout shows (touch-only items are hidden
+                // with a mouse, and a hidden element takes no focus).
+                let mut child = menu.first_element_child();
+                while let Some(el) = child {
+                    let next = el.next_element_sibling();
+                    if let Ok(item) = el.dyn_into::<web_sys::HtmlElement>() {
+                        if item.offset_parent().is_some() {
+                            let _ = item.focus();
+                            break;
+                        }
+                    }
+                    child = next;
                 }
             }
         });
@@ -3567,17 +3587,21 @@ pub fn DiscussPage() -> impl IntoView {
             current.previous_element_sibling()
         };
         while let Some(sib) = next {
-            if sib.tag_name().eq_ignore_ascii_case("button") {
-                if let Ok(el) = sib.dyn_into::<web_sys::HtmlElement>() {
-                    let _ = el.focus();
-                }
-                break;
-            }
-            next = if key == "ArrowDown" {
+            let after = if key == "ArrowDown" {
                 sib.next_element_sibling()
             } else {
                 sib.previous_element_sibling()
             };
+            if sib.tag_name().eq_ignore_ascii_case("button") {
+                if let Ok(el) = sib.dyn_into::<web_sys::HtmlElement>() {
+                    // Skip items the layout hides (touch-only ones with a mouse).
+                    if el.offset_parent().is_some() {
+                        let _ = el.focus();
+                        break;
+                    }
+                }
+            }
+            next = after;
         }
     };
 
@@ -3954,6 +3978,10 @@ pub fn DiscussPage() -> impl IntoView {
                     let has_mod_actions =
                         report_author_outer.is_some() || mute_outer.is_some() || can_delete;
                     let archived_now = is_current_channel_archived.get_untracked();
+                    // Touch layouts fold React and Reply into the ⋯ menu (one icon per
+                    // message instead of three); these feed its touch-only items.
+                    let touch_react_id = id.clone();
+                    let touch_reply_id = id.clone();
                     view! {
                         {(!archived_now).then(|| {
                             view! {
@@ -3961,7 +3989,7 @@ pub fn DiscussPage() -> impl IntoView {
                                     <button
                                         id=format!("msg-react-{react_id}")
                                         type="button"
-                                        class="mh-card-action"
+                                        class="mh-card-action mh-msg-react-btn"
                                         aria-label="Add reaction"
                                         aria-haspopup="menu"
                                         aria-expanded=move || {
@@ -4026,7 +4054,7 @@ pub fn DiscussPage() -> impl IntoView {
                             view! {
                                 <button
                                     type="button"
-                                    class="mh-card-action"
+                                    class="mh-card-action mh-msg-reply-btn"
                                     on:click=move |_| open_thread(reply_id.clone())
                                 >
                                     <Icon name=IconName::CornerDownRight class="af-icon--sm" />
@@ -4067,6 +4095,8 @@ pub fn DiscussPage() -> impl IntoView {
                                                 let rep_mid = report_msg_id.clone();
                                                 let rep_excerpt = report_excerpt.clone();
                                                 let rep_author = report_author_outer.clone();
+                                                let touch_react = touch_react_id.clone();
+                                                let touch_reply = touch_reply_id.clone();
                                                 view! {
                                                     <div
                                                         id=menu_dom_id.clone()
@@ -4081,6 +4111,37 @@ pub fn DiscussPage() -> impl IntoView {
                                                         aria-label="Message actions"
                                                         on:keydown=menu_keydown
                                                     >
+                                                        {(!archived_now).then(|| {
+                                                            view! {
+                                                                <button
+                                                                    type="button"
+                                                                    class="mh-menu-item mh-menu-item--touch"
+                                                                    role="menuitem"
+                                                                    on:click=move |ev| {
+                                                                        open_reaction_picker(touch_react.clone(), ev)
+                                                                    }
+                                                                >
+                                                                    <Icon name=IconName::SmilePlus class="af-icon--sm" />
+                                                                    <span>"Add reaction"</span>
+                                                                </button>
+                                                            }
+                                                        })}
+                                                        {(show_reply && !archived_now).then(|| {
+                                                            view! {
+                                                                <button
+                                                                    type="button"
+                                                                    class="mh-menu-item mh-menu-item--touch"
+                                                                    role="menuitem"
+                                                                    on:click=move |_| {
+                                                                        menu_open_id.set(None);
+                                                                        open_thread(touch_reply.clone());
+                                                                    }
+                                                                >
+                                                                    <Icon name=IconName::CornerDownRight class="af-icon--sm" />
+                                                                    <span>"Reply in thread"</span>
+                                                                </button>
+                                                            }
+                                                        })}
                                                         <button
                                                             type="button"
                                                             class="mh-menu-item"
@@ -4394,7 +4455,7 @@ pub fn DiscussPage() -> impl IntoView {
                     {(!compact).then(|| {
                         view! {
                             <div class="mh-msg-head">
-                                <span class="mh-msg-author">{msg.author.display_name.clone()}</span>
+                                <span class="mh-msg-author">{clean_display_name(&msg.author.display_name)}</span>
                                 {msg.author.is_admin.then(|| view! { <Chip tone="accent" xs=true>"Admin"</Chip> })}
                                 <span class="mh-msg-time" title=time_full.clone()>
                                     {fmt_relative_time(&msg.created_at)}
@@ -4605,8 +4666,24 @@ pub fn DiscussPage() -> impl IntoView {
                 }
                 aria-label="Channels and online members"
             >
+                // Two lines, like the room header beside it: both bands carry a
+                // title and a muted line on the same baselines.
                 <div class="mh-chan-rail-head">
-                    <span class="mh-chan-group-label">"Channels"</span>
+                    <div class="mh-chan-rail-copy">
+                        <span class="mh-chan-rail-title">"Channels"</span>
+                        <span class="mh-chan-rail-desc">
+                            {move || {
+                                let unread = channels.with(|list| {
+                                    list.iter().filter(|c| c.unread_count > 0).count()
+                                });
+                                match unread {
+                                    0 => "All caught up".to_string(),
+                                    1 => "1 with new messages".to_string(),
+                                    n => format!("{n} with new messages"),
+                                }
+                            }}
+                        </span>
+                    </div>
                     <button
                         type="button"
                         class="af-v2-icon-btn af-v2-icon-btn--sm mh-chat-rail-btn"
@@ -4701,7 +4778,7 @@ pub fn DiscussPage() -> impl IntoView {
                                 users
                                     .into_iter()
                                     .map(|u| {
-                                        let name = u.display_name.clone();
+                                        let name = clean_display_name(&u.display_name);
                                         let is_admin = u.is_admin;
                                         view! {
                                             <div class="mh-presence-row">
@@ -4802,9 +4879,7 @@ pub fn DiscussPage() -> impl IntoView {
                                 class="af-v2-input mh-chat-search-input"
                                 maxlength=MAX_SEARCH_QUERY_CHARS as i64
                                 placeholder=move || match search_scope.get() {
-                                    SearchScope::AllChannels => {
-                                        "Search all channels & threads".to_string()
-                                    }
+                                    SearchScope::AllChannels => "Search chat".to_string(),
                                     SearchScope::CurrentChannel => {
                                         format!("Search {}", current_channel_label())
                                     }
@@ -5015,7 +5090,7 @@ pub fn DiscussPage() -> impl IntoView {
                                                 <div class="mh-pinned-item">
                                                     <div class="mh-pinned-copy">
                                                         <div class="mh-msg-head">
-                                                            <span class="mh-msg-author">{pm.author.display_name}</span>
+                                                            <span class="mh-msg-author">{clean_display_name(&pm.author.display_name)}</span>
                                                             <span class="mh-msg-time" title=fmt_date_time(&pm.created_at)>
                                                                 {fmt_relative_time(&pm.created_at)}
                                                             </span>
@@ -5187,9 +5262,19 @@ pub fn DiscussPage() -> impl IntoView {
                                 }
                                 key=|row| row.key()
                                 children=move |row| match row {
-                                    StreamRow::Day { label, .. } => view! {
+                                    StreamRow::Day { label, unread: false, .. } => view! {
                                         <div class="mh-day-sep">
                                             <span>{label}</span>
+                                        </div>
+                                    }
+                                    .into_any(),
+                                    StreamRow::Day { label, unread: true, .. } => view! {
+                                        <div
+                                            class="mh-unread-sep"
+                                            role="separator"
+                                            aria-label=format!("New messages, {label}")
+                                        >
+                                            <span>{format!("New · {label}")}</span>
                                         </div>
                                     }
                                     .into_any(),
@@ -5682,7 +5767,7 @@ pub fn DiscussPage() -> impl IntoView {
                             role="region"
                             aria-label="Chat search"
                         >
-                            <div class="mh-search-bar">
+                            <div class="mh-search-panel-bar">
                                 <div
                                     class="af-v2-seg mh-search-scope"
                                     role="group"
@@ -5960,7 +6045,7 @@ pub fn DiscussPage() -> impl IntoView {
                                     view! {
                                         <ul
                                             id="discuss-search-results"
-                                            class="mh-search-results"
+                                            class="mh-search-hit-list"
                                             aria-label="Search results"
                                         >
                                             {results
@@ -6003,7 +6088,7 @@ pub fn DiscussPage() -> impl IntoView {
                                                     );
                                                     let time_full = fmt_date_time(&msg.created_at);
                                                     let time_rel = fmt_relative_time(&msg.created_at);
-                                                    let author_name = msg.author.display_name.clone();
+                                                    let author_name = clean_display_name(&msg.author.display_name);
                                                     let author_is_admin = msg.author.is_admin;
                                                     let edited = msg.edited_at.is_some();
                                                     let is_pinned = msg.pinned && msg.parent_id.is_none();
@@ -6352,7 +6437,7 @@ pub fn DiscussPage() -> impl IntoView {
                                             <div class="mh-thread-root">
                                                 <div class="mh-msg-head">
                                                     <Avatar user=root.author.clone() size="sm" />
-                                                    <span class="mh-msg-author">{root.author.display_name.clone()}</span>
+                                                    <span class="mh-msg-author">{clean_display_name(&root.author.display_name)}</span>
                                                     {root.author.is_admin.then(|| view! { <Chip tone="accent" xs=true>"Admin"</Chip> })}
                                                     <span class="mh-msg-time" title=fmt_date_time(&root.created_at)>
                                                         {fmt_relative_time(&root.created_at)}

@@ -136,7 +136,7 @@ pub fn LoginPage() -> impl IntoView {
                     }
                     on:click=move |_| ctx.toggle_text_size()
                 >
-                    "Aa"
+                    <Icon name=IconName::ALargeSmall />
                 </button>
                 <button
                     type="button"
@@ -152,11 +152,13 @@ pub fn LoginPage() -> impl IntoView {
                     }
                     on:click=move |_| ctx.toggle_theme()
                 >
+                    // The icon names the current theme, like the app's sidebar and
+                    // account menu; the title says what a press does.
                     {move || {
                         if ctx.is_light() {
-                            view! { <Icon name=IconName::Moon /> }.into_any()
-                        } else {
                             view! { <Icon name=IconName::Sun /> }.into_any()
+                        } else {
+                            view! { <Icon name=IconName::Moon /> }.into_any()
                         }
                     }}
                 </button>
@@ -298,7 +300,7 @@ pub fn LoginPage() -> impl IntoView {
                                 <div class="af-login-demo-copy">
                                     <span class="af-login-demo-title">"Try a demo account"</span>
                                     <span class="af-login-demo-body">
-                                        "Pick a sample account below, then click Sign in."
+                                        "Fill in a sample account, then sign\u{a0}in."
                                     </span>
                                 </div>
                                 <div class="af-login-demo-actions">
@@ -337,7 +339,7 @@ pub fn LoginPage() -> impl IntoView {
                     </span>
                     <span class="af-login-assure">
                         <Icon name=IconName::Lock class="af-icon--sm" />
-                        <span>"Checked directly with your media server — never saved here."</span>
+                        <span>"Verified by your media server, never stored."</span>
                     </span>
                 </footer>
             </main>

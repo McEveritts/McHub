@@ -281,8 +281,7 @@ fn severity_tone(sev: IssueSeverity) -> &'static str {
     match sev {
         IssueSeverity::Low => "idle",
         IssueSeverity::Normal => "",
-        IssueSeverity::High => "warn",
-        IssueSeverity::Outage => "bad",
+        IssueSeverity::High | IssueSeverity::Outage => "bad",
     }
 }
 
@@ -331,12 +330,43 @@ fn truncate_excerpt(text: &str, max_chars: usize) -> String {
 }
 
 fn media_line(issue: &IssueSummary) -> String {
-    match issue.media_detail.as_deref().map(str::trim) {
-        Some(d) if !d.is_empty() => {
-            format!("{}: {} ({d})", issue.media_kind.label(), issue.media_title)
-        }
-        _ => format!("{}: {}", issue.media_kind.label(), issue.media_title),
-    }
+    format!("{}: {}", issue.media_kind.label(), issue.media_title)
+}
+
+/// The bracketed detail after the media line (" (Ch 220 · Live Guide)"), if any.
+fn media_detail_suffix(issue: &IssueSummary) -> Option<String> {
+    issue
+        .media_detail
+        .as_deref()
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .map(|d| format!(" ({d})"))
+}
+
+/// One list-row fact as a single unbreakable run: on a phone the facts wrap as
+/// one line of text, and this keeps every break on a "·" between two facts.
+fn unbreakable(text: &str) -> String {
+    text.replace(' ', "\u{a0}")
+}
+
+/// Makes the spaces inside parentheses non-breaking, so a label like
+/// "Apple TV 4K (Living Room)" can wrap before the bracket but never inside it.
+fn keep_parentheticals_together(text: &str) -> String {
+    let mut depth = 0usize;
+    text.chars()
+        .map(|c| match c {
+            '(' => {
+                depth += 1;
+                c
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+                c
+            }
+            ' ' if depth > 0 => '\u{a0}',
+            _ => c,
+        })
+        .collect()
 }
 
 fn plural(count: i64, one: &str, many: &str) -> String {
@@ -415,8 +445,9 @@ pub fn IssuesPage() -> impl IntoView {
     let has_loaded = RwSignal::new(false);
     let list_seq = RwSignal::new(0u64);
 
-    // Filter state (hydrated from URL params or cross-device workspace state)
-    let initial_ws = ctx.workspace_state.get_untracked();
+    // Filter state (hydrated from URL params, then the shared workspace while this device
+    // mirrors the others, or this device's own last filters otherwise)
+    let initial_ws = ctx.hydration_workspace_state();
     let url_platform = query_param("platform")
         .and_then(|p| Platform::parse(&p))
         .map(|p| p.as_str().to_string());
@@ -1065,6 +1096,19 @@ pub fn IssuesPage() -> impl IntoView {
             } else {
                 *cur = target.to_string();
             }
+        });
+        push_issues_workspace_sync();
+    };
+
+    // The Me-too tile is a shortcut for the "Most me-too votes" sort, pressed
+    // while that sort is on; a second press returns to newest first.
+    let toggle_votes_sort = move || {
+        filter_sort.update(|cur| {
+            *cur = if cur == "votes" {
+                "newest".to_string()
+            } else {
+                "votes".to_string()
+            };
         });
         push_issues_workspace_sync();
     };
@@ -2509,6 +2553,17 @@ pub fn IssuesPage() -> impl IntoView {
             || filter_mine.get()
     });
 
+    // Phones fold the filter selects and My reports behind a "Filters" toggle;
+    // its badge counts the settings in there that differ from the defaults.
+    let filters_open = RwSignal::new(false);
+    let changed_filter_count = Memo::new(move |_| {
+        usize::from(!filter_status.with(String::is_empty))
+            + usize::from(!filter_media_kind.with(String::is_empty))
+            + usize::from(!filter_platform.with(String::is_empty))
+            + usize::from(filter_sort.with(|s| s != "newest"))
+            + usize::from(filter_mine.get())
+    });
+
     let list_state = Memo::new(move |_| {
         if issues.with(|l| !l.is_empty()) {
             ListState::Rows
@@ -2600,13 +2655,14 @@ pub fn IssuesPage() -> impl IntoView {
                 <div class="af-v2-page-actions">
                     <button
                         type="button"
-                        class="af-v2-btn"
+                        class="af-v2-btn af-v2-page-refresh"
                         data-variant="ghost"
+                        title="Refresh"
                         disabled=move || loading.get()
                         on:click=move |_| fetch_issues(false)
                     >
                         <Icon name=IconName::RefreshCw class="af-icon--sm" />
-                        <span>"Refresh"</span>
+                        <span class="af-v2-page-refresh-label">"Refresh"</span>
                     </button>
                     <button
                         id="issues-report-btn"
@@ -2616,7 +2672,7 @@ pub fn IssuesPage() -> impl IntoView {
                         }
                         on:click=move |_| open_report_drawer()
                     >
-                        <Icon name=IconName::Plus class="af-icon--sm" />
+                        <Icon name=IconName::TriangleAlert class="af-icon--sm" />
                         <span>"Report a problem"</span>
                     </button>
                 </div>
@@ -2654,11 +2710,14 @@ pub fn IssuesPage() -> impl IntoView {
                     label="Me-too votes"
                     value=kpi_votes
                     meta="By viewers".to_string()
-                    tone=kpi_tone("")
+                    tone=kpi_tone("accent")
+                    dot=true
+                    pressed=Signal::derive(move || filter_sort.with(|s| s == "votes"))
+                    on_click=Callback::new(move |_| toggle_votes_sort())
                 />
             </div>
 
-            <div class="af-v2-panel af-v2-panel--pad">
+            <div class="af-v2-panel af-v2-panel--pad af-v2-panel--toolbar">
                 <div class="af-v2-toolbar mh-issue-toolbar">
                     <div class="af-v2-search af-v2-input-wrap">
                         <Icon name=IconName::Search class="af-icon af-v2-search-icon" />
@@ -2666,7 +2725,7 @@ pub fn IssuesPage() -> impl IntoView {
                             id=SEARCH_INPUT_ID
                             type="search"
                             class="af-v2-input af-v2-input--affix"
-                            placeholder="Search problems or titles…"
+                            placeholder="Search problems…"
                             aria-label="Search problems"
                             autocomplete="off"
                             prop:value=move || filter_q_input.get()
@@ -2712,6 +2771,27 @@ pub fn IssuesPage() -> impl IntoView {
                         }}
                     </div>
 
+                    // Phone only (hidden by CSS elsewhere): opens the filters below.
+                    <button
+                        type="button"
+                        class="af-v2-btn mh-issue-filters-btn"
+                        aria-expanded=move || filters_open.get().to_string()
+                        aria-controls="issue-filter-selects"
+                        aria-label=move || match changed_filter_count.get() {
+                            0 => "Filters".to_string(),
+                            n => format!("Filters, {n} set"),
+                        }
+                        on:click=move |_| filters_open.update(|v| *v = !*v)
+                    >
+                        <Icon name=IconName::SlidersHorizontal class="af-icon--sm" />
+                        <span>"Filters"</span>
+                        {move || {
+                            let n = changed_filter_count.get();
+                            (n > 0).then(|| view! { <span class="mh-issue-filters-count">{n}</span> })
+                        }}
+                        <Icon name=IconName::ChevronDown class="af-icon--sm mh-issue-filters-chevron" />
+                    </button>
+
                     <div class="af-v2-seg mh-issue-status-seg" role="group" aria-label="Filter by issue status">
                         {status_tabs
                             .into_iter()
@@ -2739,7 +2819,35 @@ pub fn IssuesPage() -> impl IntoView {
                             .collect_view()}
                     </div>
 
-                    <div class="mh-issue-selects">
+                    <div
+                        id="issue-filter-selects"
+                        class=move || {
+                            if filters_open.get() {
+                                "mh-issue-selects mh-issue-selects--open"
+                            } else {
+                                "mh-issue-selects"
+                            }
+                        }
+                    >
+                        // Phones swap the five-segment status control for this select.
+                        <select
+                            class="af-v2-select mh-issue-status-select"
+                            aria-label="Filter by issue status"
+                            prop:value=move || filter_status.get()
+                            on:change=move |ev| {
+                                filter_status.set(event_target_value(&ev));
+                                push_issues_workspace_sync();
+                            }
+                        >
+                            {status_tabs
+                                .into_iter()
+                                .map(|(val, label)| {
+                                    let text = if val.is_empty() { "All statuses" } else { label };
+                                    view! { <option value=val>{text}</option> }
+                                })
+                                .collect_view()}
+                        </select>
+
                         <select
                             id="issues-filter-media"
                             class="af-v2-select"
@@ -2793,9 +2901,9 @@ pub fn IssuesPage() -> impl IntoView {
                             type="button"
                             class=move || {
                                 if filter_mine.get() {
-                                    "af-v2-btn af-v2-btn--sm af-v2-btn--active"
+                                    "af-v2-btn af-v2-btn--active mh-issue-mine-btn"
                                 } else {
-                                    "af-v2-btn af-v2-btn--sm"
+                                    "af-v2-btn mh-issue-mine-btn"
                                 }
                             }
                             aria-pressed=move || filter_mine.get().to_string()
@@ -2804,7 +2912,7 @@ pub fn IssuesPage() -> impl IntoView {
                                 push_issues_workspace_sync();
                             }
                         >
-                            <Icon name=IconName::Filter class="af-icon--sm" />
+                            <Icon name=IconName::User class="af-icon--sm" />
                             <span>"My reports"</span>
                         </button>
                     </div>
@@ -2956,20 +3064,35 @@ pub fn IssuesPage() -> impl IntoView {
                                             && !s.eq_ignore_ascii_case("other")
                                             && !summary_lc.contains(&s.to_lowercase())
                                     });
-                                let mut meta: Vec<(String, Option<String>)> = vec![
-                                    (issue.platform.label().to_string(), None),
-                                    (media_line(&issue), None),
+                                // (text, tooltip, detail, keep with the fact before): the
+                                // media fact's bracketed detail is its own span, which phones
+                                // leave out, and the time never wraps away from its reporter.
+                                let mut meta: Vec<(String, Option<String>, Option<String>, bool)> = vec![
+                                    (unbreakable(issue.platform.label()), None, None, false),
+                                    (
+                                        unbreakable(&media_line(&issue)),
+                                        None,
+                                        media_detail_suffix(&issue).map(|d| unbreakable(&d)),
+                                        false,
+                                    ),
                                 ];
                                 if let Some(sym) = symptom {
-                                    meta.push((sym, None));
+                                    meta.push((unbreakable(&sym), None, None, false));
                                 }
-                                meta.push((issue.reporter.display_name.clone(), None));
+                                meta.push((unbreakable(&issue.reporter.display_name), None, None, false));
                                 meta.push((
-                                    fmt_relative_time(&issue.created_at),
+                                    unbreakable(&fmt_relative_time(&issue.created_at)),
                                     Some(fmt_date_time(&issue.created_at)),
+                                    None,
+                                    true,
                                 ));
                                 if issue.comment_count > 0 {
-                                    meta.push((plural(issue.comment_count, "comment", "comments"), None));
+                                    meta.push((
+                                        unbreakable(&plural(issue.comment_count, "comment", "comments")),
+                                        None,
+                                        None,
+                                        false,
+                                    ));
                                 }
                                 let excerpt = truncate_excerpt(&issue.description, 150);
                                 let show_severity =
@@ -3018,15 +3141,17 @@ pub fn IssuesPage() -> impl IntoView {
                                         >
                                             <span class="mh-issue-top">
                                                 <span class="mh-issue-title">{issue.summary.clone()}</span>
+                                                // Severity first, status last: the status chip keeps one
+                                                // slot at the end of the group on every layout.
                                                 <span class="mh-issue-badges">
-                                                    <Chip tone=status_tone(issue.status) xs=true>
-                                                        {issue.status.label()}
-                                                    </Chip>
                                                     {show_severity.then(|| view! {
                                                         <Chip tone=severity_tone(issue.severity) xs=true>
                                                             {severity_label(issue.severity)}
                                                         </Chip>
                                                     })}
+                                                    <Chip tone=status_tone(issue.status) xs=true>
+                                                        {issue.status.label()}
+                                                    </Chip>
                                                 </span>
                                             </span>
                                             {(!excerpt.is_empty()).then(|| view! {
@@ -3035,9 +3160,21 @@ pub fn IssuesPage() -> impl IntoView {
                                             <span class="mh-issue-meta">
                                                 {meta
                                                     .into_iter()
-                                                    .map(|(text, title)| view! {
-                                                        <span class="mh-issue-meta-item" title=title>
-                                                            <span class="mh-issue-meta-text">{text}</span>
+                                                    .map(|(text, title, detail, glued)| view! {
+                                                        <span
+                                                            class=if glued {
+                                                                "mh-issue-meta-item mh-issue-meta-item--glued"
+                                                            } else {
+                                                                "mh-issue-meta-item"
+                                                            }
+                                                            title=title
+                                                        >
+                                                            <span class="mh-issue-meta-text">
+                                                                {text}
+                                                                {detail.map(|d| view! {
+                                                                    <span class="mh-issue-meta-detail">{d}</span>
+                                                                })}
+                                                            </span>
                                                         </span>
                                                     })
                                                     .collect_view()}
@@ -3221,7 +3358,7 @@ pub fn IssuesPage() -> impl IntoView {
                                                     let pos = sug
                                                         .position_label
                                                         .clone()
-                                                        .map(|p| format!(" at {p}"))
+                                                        .map(|p| format!(" at\u{a0}{p}"))
                                                         .unwrap_or_default();
                                                     let detail_line = sug
                                                         .media_detail
@@ -3233,14 +3370,23 @@ pub fn IssuesPage() -> impl IntoView {
                                                             <div class="mh-playback-suggest-copy">
                                                                 <span class="mh-playback-suggest-eyebrow">{when_label}</span>
                                                                 <p class="mh-playback-suggest-text">
-                                                                    <strong>{sug.media_title.clone()}</strong>
-                                                                    {format!("{detail_line} on {}{pos}", sug.device_label)}
+                                                                    <span class="mh-playback-suggest-what">
+                                                                        <strong>{sug.media_title.clone()}</strong>
+                                                                        {detail_line}
+                                                                    </span>
+                                                                    <span class="mh-playback-suggest-where">
+                                                                        {format!(
+                                                                            "{}{pos}",
+                                                                            keep_parentheticals_together(&sug.device_label),
+                                                                        )}
+                                                                    </span>
                                                                 </p>
                                                             </div>
                                                             <div class="mh-playback-suggest-actions">
                                                                 <button
                                                                     type="button"
-                                                                    class="af-v2-btn-primary af-v2-btn-primary--sm"
+                                                                    class="af-v2-btn af-v2-btn--sm"
+                                                                    data-tone="accent"
                                                                     on:click=move |_| {
                                                                         form_platform.set(Some(sug_apply.platform));
                                                                         form_platform_details.set(sug_apply.device_label.clone());
@@ -4889,11 +5035,25 @@ pub fn IssuesPage() -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::{
-        issue_detail_watch_aria_label, path_matches_issue_detail,
+        issue_detail_watch_aria_label, keep_parentheticals_together, path_matches_issue_detail,
         resolve_issue_detail_watch_action, should_clear_stale_detail, strip_issue_detail_query,
         IssueDetailWatchAction,
     };
     use mchub_models::MediaKind;
+
+    #[test]
+    fn keep_parentheticals_together_only_glues_inside_brackets() {
+        assert_eq!(
+            keep_parentheticals_together("Apple TV 4K (Living Room)"),
+            "Apple TV 4K (Living\u{a0}Room)"
+        );
+        assert_eq!(
+            keep_parentheticals_together("Web (MacBook Pro (Safari)) x"),
+            "Web (MacBook\u{a0}Pro\u{a0}(Safari)) x"
+        );
+        assert_eq!(keep_parentheticals_together("Roku Ultra"), "Roku Ultra");
+        assert_eq!(keep_parentheticals_together("a) b ( c"), "a) b (\u{a0}c");
+    }
 
     #[test]
     fn should_clear_stale_detail_only_on_404_when_open() {

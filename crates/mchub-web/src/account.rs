@@ -900,12 +900,12 @@ pub fn NotificationSettingsModal(open: RwSignal<bool>) -> impl IntoView {
                         <button
                             id=NOTIF_PREFS_CLOSE_ID
                             type="button"
-                            class="af-v2-icon-btn af-v2-icon-btn--sm"
+                            class="af-v2-icon-btn"
                             data-variant="ghost"
                             aria-label="Close Notification settings"
                             on:click=move |_| open.set(false)
                         >
-                            <Icon name=IconName::X class="af-icon--sm" />
+                            <Icon name=IconName::X class="af-icon" />
                         </button>
                     </div>
 
@@ -1540,13 +1540,13 @@ pub fn YourDataModal(open: RwSignal<bool>) -> impl IntoView {
                         <button
                             id=YOUR_DATA_CLOSE_ID
                             type="button"
-                            class="af-v2-icon-btn af-v2-icon-btn--sm"
+                            class="af-v2-icon-btn"
                             data-variant="ghost"
                             aria-label="Close Your data"
                             disabled=move || deleting.get()
                             on:click=move |_| open.set(false)
                         >
-                            <Icon name=IconName::X class="af-icon--sm" />
+                            <Icon name=IconName::X class="af-icon" />
                         </button>
                     </div>
 

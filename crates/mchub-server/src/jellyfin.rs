@@ -15,6 +15,7 @@ use mchub_models::{
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use subtle::ConstantTimeEq;
@@ -25,6 +26,11 @@ const MAX_JF_LIST_JSON_BYTES: usize = 8 * 1024 * 1024;
 const MAX_LOGOUT_CONCURRENCY: usize = 8;
 const JF_PUBLIC_INFO_CACHE_TTL: Duration = Duration::from_secs(60);
 const JF_METADATA_NEGATIVE_TTL: Duration = Duration::from_secs(5);
+/// Home "Up next" shelf size.
+const HOME_UP_NEXT_LIMIT: usize = 12;
+/// A series drops out of Up next once its last watched episode is older than this
+/// (Jellyfin web's default "Max days in Next Up").
+const HOME_UP_NEXT_MAX_DAYS: i64 = 365;
 
 pub(crate) async fn read_json_bounded<T: serde::de::DeserializeOwned>(
     mut resp: reqwest::Response,
@@ -196,6 +202,18 @@ struct JfBaseItem {
     overview: Option<String>,
     #[serde(default)]
     user_data: Option<JfUserItemData>,
+    #[serde(default)]
+    series_id: Option<String>,
+    #[serde(default)]
+    series_primary_image_tag: Option<String>,
+    /// Absent when Jellyfin omitted images; present but without `Primary` when the item has no
+    /// still of its own.
+    #[serde(default)]
+    image_tags: Option<HashMap<String, String>>,
+    #[serde(default)]
+    parent_thumb_item_id: Option<String>,
+    #[serde(default)]
+    parent_backdrop_item_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -830,11 +848,44 @@ fn unavailable_media_home(
         counts,
         library: LibrarySummary::default(),
         continue_watching: Vec::new(),
+        up_next: Vec::new(),
         recent_movies: Vec::new(),
         recent_shows: Vec::new(),
         live_channels: Vec::new(),
         upcoming_drops,
     }
+}
+
+/// Jellyfin Next Up for the Home shelf: the next episode of each series the viewer has watched
+/// within [`HOME_UP_NEXT_MAX_DAYS`], most recently watched series first.
+///
+/// `EnableResumable=false` leaves episodes already in progress to Continue watching.
+/// `DisableFirstEpisode=true` stops 10.9/10.10 servers from padding the list with first episodes
+/// of shows the viewer never started; 12.x only considers watched series and ignores it.
+fn home_next_up_url(base: &str, encoded_user_id: &str, now: DateTime<Utc>) -> String {
+    let cutoff = (now - ChronoDuration::days(HOME_UP_NEXT_MAX_DAYS))
+        .to_rfc3339_opts(SecondsFormat::Secs, true);
+    format!(
+        "{base}/Shows/NextUp?UserId={encoded_user_id}&Limit={HOME_UP_NEXT_LIMIT}&Fields=Overview&EnableUserData=true&EnableTotalRecordCount=false&EnableResumable=false&DisableFirstEpisode=true&NextUpDateCutoff={}",
+        urlencoding::encode(&cutoff),
+    )
+}
+
+/// Maps Next Up episodes for the Home shelf. Episodes the viewer has started are dropped even if
+/// the server returned them (servers without `EnableResumable` do): they belong to Continue
+/// watching.
+fn build_up_next(
+    items: Vec<JfBaseItem>,
+    continue_watching: &[MediaItem],
+    public_jf: Option<&str>,
+) -> Vec<MediaItem> {
+    items
+        .into_iter()
+        .map(|item| map_jf_item(item, public_jf, Some(MediaKind::Episode)))
+        .filter(|ep| ep.played_percentage.is_none_or(|p| p <= 0.0))
+        .filter(|ep| !continue_watching.iter().any(|cw| cw.id == ep.id))
+        .take(HOME_UP_NEXT_LIMIT)
+        .collect()
 }
 
 pub async fn fetch_home(state: &AppState, auth: &AuthUser) -> ApiResult<MediaHomeResponse> {
@@ -860,6 +911,7 @@ pub async fn fetch_home(state: &AppState, auth: &AuthUser) -> ApiResult<MediaHom
                 live_channels_count: catalog.live_channels.len() as u64,
             },
             continue_watching: catalog.continue_watching,
+            up_next: catalog.up_next,
             recent_movies: catalog.recent_movies,
             recent_shows: catalog.recent_shows,
             live_channels: catalog.live_channels,
@@ -877,6 +929,7 @@ pub async fn fetch_home(state: &AppState, auth: &AuthUser) -> ApiResult<MediaHom
             counts,
             library: LibrarySummary::default(),
             continue_watching: Vec::new(),
+            up_next: Vec::new(),
             recent_movies: Vec::new(),
             recent_shows: Vec::new(),
             live_channels: Vec::new(),
@@ -931,6 +984,7 @@ pub async fn fetch_home(state: &AppState, auth: &AuthUser) -> ApiResult<MediaHom
         "{base}/LiveTv/Channels?UserId={uid}&Limit=12&AddCurrentProgram=true&EnableUserData=true"
     );
     let now = Utc::now();
+    let next_up_url = home_next_up_url(base, &uid, now);
     let min_start = now.to_rfc3339_opts(SecondsFormat::Secs, true);
     let max_start = (now + ChronoDuration::hours(8)).to_rfc3339_opts(SecondsFormat::Secs, true);
     let programs_url = format!(
@@ -943,6 +997,7 @@ pub async fn fetch_home(state: &AppState, auth: &AuthUser) -> ApiResult<MediaHom
         info_res,
         counts_res,
         resume_res,
+        next_up_res,
         movies_res,
         shows_res,
         live_res,
@@ -959,6 +1014,7 @@ pub async fn fetch_home(state: &AppState, auth: &AuthUser) -> ApiResult<MediaHom
         ),
         jf_get_json::<JfItemCounts>(state, &counts_url, &auth_header, MAX_JF_JSON_BYTES),
         jf_get_json::<JfItemsResult>(state, &resume_url, &auth_header, MAX_JF_LIST_JSON_BYTES),
+        jf_get_json::<JfItemsResult>(state, &next_up_url, &auth_header, MAX_JF_LIST_JSON_BYTES),
         jf_get_json::<JfItemsResult>(state, &movies_url, &auth_header, MAX_JF_LIST_JSON_BYTES),
         jf_get_json::<JfItemsResult>(state, &shows_url, &auth_header, MAX_JF_LIST_JSON_BYTES),
         jf_get_json::<JfItemsResult>(state, &live_url, &auth_header, MAX_JF_LIST_JSON_BYTES),
@@ -969,6 +1025,7 @@ pub async fn fetch_home(state: &AppState, auth: &AuthUser) -> ApiResult<MediaHom
     let all_jellyfin_failed = info_res.is_err()
         && counts_res.is_err()
         && resume_res.is_err()
+        && next_up_res.is_err()
         && movies_res.is_err()
         && shows_res.is_err()
         && live_res.is_err()
@@ -1045,7 +1102,7 @@ pub async fn fetch_home(state: &AppState, auth: &AuthUser) -> ApiResult<MediaHom
         },
     };
 
-    let continue_watching = resume_res
+    let continue_watching: Vec<MediaItem> = resume_res
         .map(|r| {
             r.items
                 .into_iter()
@@ -1053,6 +1110,15 @@ pub async fn fetch_home(state: &AppState, auth: &AuthUser) -> ApiResult<MediaHom
                 .collect()
         })
         .unwrap_or_default();
+
+    // Best-effort: a failed Next Up lookup hides the shelf rather than flagging the library.
+    let up_next = match next_up_res {
+        Ok(r) => build_up_next(r.items, &continue_watching, public_jf),
+        Err(err) => {
+            tracing::debug!(error = %err, "Best-effort Jellyfin Shows/NextUp lookup failed");
+            Vec::new()
+        }
+    };
 
     let recent_movies = movies_res
         .map(|r| {
@@ -1080,6 +1146,7 @@ pub async fn fetch_home(state: &AppState, auth: &AuthUser) -> ApiResult<MediaHom
         counts,
         library,
         continue_watching,
+        up_next,
         recent_movies,
         recent_shows,
         live_channels,
@@ -1117,6 +1184,7 @@ pub async fn search_items(
         all_items.extend(catalog.recent_shows);
         all_items.extend(catalog.recent_movies);
         all_items.extend(catalog.continue_watching);
+        all_items.extend(catalog.up_next);
         all_items.extend(catalog.live_channels);
 
         let items: Vec<MediaItem> = all_items
@@ -1440,7 +1508,11 @@ async fn proxy_item_image_inner(
             .find(item_id)
             .or_else(|| crate::player::demo::find_demo_episode_media_item(item_id))
             .ok_or_else(|| ApiError::NotFound("Demo media artwork not found".into()))?;
-        let svg = render_demo_poster_svg(&item);
+        let svg = match normalized_kind {
+            "logo" => render_demo_logo_svg(&item),
+            "backdrop" => render_demo_backdrop_svg(&item),
+            _ => render_demo_poster_svg(&item),
+        };
         return Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "image/svg+xml; charset=utf-8")
@@ -1716,6 +1788,41 @@ async fn build_image_proxy_response(resp: reqwest::Response) -> ApiResult<Respon
         .map_err(|e| ApiError::Internal(format!("Failed to build image stream response: {e}")))
 }
 
+/// Same-origin artwork for a Home card. An episode with no still of its own borrows the series'
+/// landscape thumb, then its backdrop, then its poster (as the player does), so wide Continue
+/// watching and Up next cards show series art instead of an empty frame. Without `ImageTags`
+/// the image proxy's own Primary -> Backdrop fallback applies.
+fn home_item_image_url(item: &JfBaseItem, kind: MediaKind) -> Option<String> {
+    if !is_safe_media_id(&item.id) {
+        return None;
+    }
+    let own = || Some(format!("/api/hub/media/image/{}", item.id));
+    let Some(tags) = item.image_tags.as_ref() else {
+        return own();
+    };
+    if kind != MediaKind::Episode || tags.contains_key("Primary") {
+        return own();
+    }
+    if tags.contains_key("Thumb") {
+        return Some(mchub_models::player_paths::image(&item.id, "thumb"));
+    }
+    fn safe_id(id: &Option<String>) -> Option<&str> {
+        id.as_deref().filter(|id| is_safe_media_id(id))
+    }
+    if let Some(parent) = safe_id(&item.parent_thumb_item_id) {
+        return Some(mchub_models::player_paths::image(parent, "thumb"));
+    }
+    if let Some(parent) = safe_id(&item.parent_backdrop_item_id) {
+        return Some(mchub_models::player_paths::image(parent, "backdrop"));
+    }
+    match safe_id(&item.series_id) {
+        Some(series) if item.series_primary_image_tag.is_some() => {
+            Some(format!("/api/hub/media/image/{series}"))
+        }
+        _ => own(),
+    }
+}
+
 fn map_jf_item(
     item: JfBaseItem,
     jellyfin_public_url: Option<&str>,
@@ -1728,6 +1835,7 @@ fn map_jf_item(
         Some("TvChannel") | Some("LiveTvChannel") => MediaKind::LiveTv,
         _ => MediaKind::General,
     });
+    let image_url = home_item_image_url(&item, kind);
 
     let subtitle = match kind {
         MediaKind::Episode => {
@@ -1770,12 +1878,6 @@ fn map_jf_item(
             }
             None => (None, None, None, None),
         };
-
-    let image_url = if is_safe_media_id(&item.id) {
-        Some(format!("/api/hub/media/image/{}", item.id))
-    } else {
-        None
-    };
 
     let jellyfin_url = jellyfin_public_url
         .filter(|_| is_safe_media_id(&item.id))
@@ -1820,6 +1922,7 @@ fn compute_program_progress(start_iso: Option<&str>, end_iso: Option<&str>) -> O
 
 pub(crate) struct DemoCatalog {
     pub(crate) continue_watching: Vec<MediaItem>,
+    pub(crate) up_next: Vec<MediaItem>,
     pub(crate) recent_movies: Vec<MediaItem>,
     pub(crate) recent_shows: Vec<MediaItem>,
     pub(crate) live_channels: Vec<MediaItem>,
@@ -1829,6 +1932,7 @@ impl DemoCatalog {
     pub(crate) fn find(&self, item_id: &str) -> Option<MediaItem> {
         self.continue_watching
             .iter()
+            .chain(self.up_next.iter())
             .chain(self.recent_movies.iter())
             .chain(self.recent_shows.iter())
             .chain(self.live_channels.iter())
@@ -1919,6 +2023,62 @@ pub(crate) fn demo_catalog(public_jf: Option<&str>) -> DemoCatalog {
             ),
             image_url: Some("/api/hub/media/image/demo-ep-shogun-s1e8".to_string()),
             jellyfin_url: jf_link("demo-ep-shogun-s1e8"),
+        },
+    ];
+
+    // The episode before each of these is watched in the demo player and library fixtures.
+    let up_next = vec![
+        MediaItem {
+            id: "demo-ep-slowhorses-s4e2".to_string(),
+            title: "A Stranger Comes to Town".to_string(),
+            subtitle: Some("Slow Horses · S04E02".to_string()),
+            kind: MediaKind::Episode,
+            year: Some(2024),
+            series_name: Some("Slow Horses".to_string()),
+            season_number: Some(4),
+            episode_number: Some(2),
+            channel_number: None,
+            current_program: None,
+            current_program_start: None,
+            current_program_end: None,
+            current_program_progress: None,
+            next_program: None,
+            next_program_start: None,
+            runtime_minutes: Some(44),
+            played_percentage: None,
+            community_rating: Some(8.5),
+            overview: Some(
+                "River chases a quiet lead abroad while Lamb delivers uncomfortable truths to Diana Taverner."
+                    .to_string(),
+            ),
+            image_url: Some("/api/hub/media/image/demo-ep-slowhorses-s4e2".to_string()),
+            jellyfin_url: jf_link("demo-ep-slowhorses-s4e2"),
+        },
+        MediaItem {
+            id: "demo-ep-fallout-s1e2".to_string(),
+            title: "The Target".to_string(),
+            subtitle: Some("Fallout · S01E02".to_string()),
+            kind: MediaKind::Episode,
+            year: Some(2024),
+            series_name: Some("Fallout".to_string()),
+            season_number: Some(1),
+            episode_number: Some(2),
+            channel_number: None,
+            current_program: None,
+            current_program_start: None,
+            current_program_end: None,
+            current_program_progress: None,
+            next_program: None,
+            next_program_start: None,
+            runtime_minutes: Some(65),
+            played_percentage: None,
+            community_rating: Some(8.5),
+            overview: Some(
+                "A lone researcher flees into the wasteland, intersecting the paths of Lucy, Maximus, and the Ghoul."
+                    .to_string(),
+            ),
+            image_url: Some("/api/hub/media/image/demo-ep-fallout-s1e2".to_string()),
+            jellyfin_url: jf_link("demo-ep-fallout-s1e2"),
         },
     ];
 
@@ -2030,7 +2190,7 @@ pub(crate) fn demo_catalog(public_jf: Option<&str>) -> DemoCatalog {
         MediaItem {
             id: "demo-movie-conclave".to_string(),
             title: "Conclave".to_string(),
-            subtitle: Some("2024 · 2h 00m".to_string()),
+            subtitle: Some("2024 · 2h".to_string()),
             kind: MediaKind::Movie,
             year: Some(2024),
             series_name: None,
@@ -2085,7 +2245,7 @@ pub(crate) fn demo_catalog(public_jf: Option<&str>) -> DemoCatalog {
         MediaItem {
             id: "demo-show-severance".to_string(),
             title: "Severance".to_string(),
-            subtitle: Some("2 Seasons · Sci-Fi Thriller".to_string()),
+            subtitle: Some("2022 · 2 Seasons".to_string()),
             kind: MediaKind::Series,
             year: Some(2022),
             series_name: Some("Severance".to_string()),
@@ -2111,7 +2271,7 @@ pub(crate) fn demo_catalog(public_jf: Option<&str>) -> DemoCatalog {
         MediaItem {
             id: "demo-show-silo".to_string(),
             title: "Silo".to_string(),
-            subtitle: Some("2 Seasons · Dystopian Mystery".to_string()),
+            subtitle: Some("2023 · 2 Seasons".to_string()),
             kind: MediaKind::Series,
             year: Some(2023),
             series_name: Some("Silo".to_string()),
@@ -2137,7 +2297,7 @@ pub(crate) fn demo_catalog(public_jf: Option<&str>) -> DemoCatalog {
         MediaItem {
             id: "demo-show-andor".to_string(),
             title: "Andor".to_string(),
-            subtitle: Some("2 Seasons · Sci-Fi Drama".to_string()),
+            subtitle: Some("2022 · 2 Seasons".to_string()),
             kind: MediaKind::Series,
             year: Some(2022),
             series_name: Some("Andor".to_string()),
@@ -2163,7 +2323,7 @@ pub(crate) fn demo_catalog(public_jf: Option<&str>) -> DemoCatalog {
         MediaItem {
             id: "demo-show-shogun".to_string(),
             title: "Shogun".to_string(),
-            subtitle: Some("1 Season · Historical Drama".to_string()),
+            subtitle: Some("2024 · 1 Season".to_string()),
             kind: MediaKind::Series,
             year: Some(2024),
             series_name: Some("Shogun".to_string()),
@@ -2189,7 +2349,7 @@ pub(crate) fn demo_catalog(public_jf: Option<&str>) -> DemoCatalog {
         MediaItem {
             id: "demo-show-slowhorses".to_string(),
             title: "Slow Horses".to_string(),
-            subtitle: Some("4 Seasons · Espionage".to_string()),
+            subtitle: Some("2022 · 4 Seasons".to_string()),
             kind: MediaKind::Series,
             year: Some(2022),
             series_name: Some("Slow Horses".to_string()),
@@ -2215,7 +2375,7 @@ pub(crate) fn demo_catalog(public_jf: Option<&str>) -> DemoCatalog {
         MediaItem {
             id: "demo-show-fallout".to_string(),
             title: "Fallout".to_string(),
-            subtitle: Some("1 Season · Post-Apocalyptic".to_string()),
+            subtitle: Some("2024 · 1 Season".to_string()),
             kind: MediaKind::Series,
             year: Some(2024),
             series_name: Some("Fallout".to_string()),
@@ -2342,6 +2502,7 @@ pub(crate) fn demo_catalog(public_jf: Option<&str>) -> DemoCatalog {
 
     DemoCatalog {
         continue_watching,
+        up_next,
         recent_movies,
         recent_shows,
         live_channels,
@@ -2391,6 +2552,8 @@ fn demo_art_pair(id: &str) -> (usize, u64) {
         "demo-ep-severance-s2e4" => (0, 0),
         "demo-ep-silo-s2e6" => (1, 3),
         "demo-ep-shogun-s1e8" => (2, 4),
+        "demo-ep-slowhorses-s4e2" => (4, 5),
+        "demo-ep-fallout-s1e2" => (6, 2),
         "demo-movie-dune2" => (2, 0),
         "demo-movie-arrival" => (4, 2),
         "demo-movie-wildrobot" => (6, 3),
@@ -2523,91 +2686,83 @@ fn render_demo_poster_svg(item: &MediaItem) -> String {
     let base = DEMO_SVG_BASE;
     let font = DEMO_SVG_FONT;
     let accessible_title = xml_escape(&item.title);
-    let is_live = item.kind == MediaKind::LiveTv;
 
     let monogram_src = item.series_name.as_deref().unwrap_or(&item.title);
     let monogram = xml_escape(&demo_monogram(monogram_src));
-    let meta_stamp = xml_escape(
-        &item
-            .year
-            .map(|y| y.to_string())
-            .or_else(|| item.channel_number.as_ref().map(|c| format!("CH {c}")))
-            .unwrap_or_else(|| item.kind.label().to_uppercase()),
-    );
 
-    let badge_raw = match item.kind {
-        MediaKind::Episode => "HDR".to_string(),
-        MediaKind::LiveTv => item
-            .channel_number
-            .as_ref()
-            .map(|c| format!("CH {c}"))
-            .unwrap_or_else(|| "LIVE".to_string()),
-        MediaKind::Movie => "4K".to_string(),
-        MediaKind::Series => "SERIES".to_string(),
-        _ => "HD".to_string(),
-    };
-    let badge = xml_escape(&badge_raw);
-    let dot_extra = if is_live { 14 } else { 0 };
-    let badge_w = badge_raw.chars().count() * 8 + 20 + dot_extra;
-
+    // Placeholder art stays pure artwork: no baked-in "4K"/"HDR"/"SERIES" chips,
+    // year stamps, or inset frames that would read as UI and collide with the
+    // real overlay badges (favorite, watched, rating, progress, play).
     let is_wide = matches!(item.kind, MediaKind::Episode | MediaKind::LiveTv);
     if is_wide {
         let (w, h) = (640, 360);
-        let badge_x = 24;
-        let badge_y = 24;
-        let badge_inner = if is_live {
-            let dot_cx = badge_x + 12;
-            let text_x = badge_x + 22;
-            format!(
-                r##"<circle cx="{dot_cx}" cy="37" r="3.5" fill="#fb7185"/>
-  <text x="{text_x}" y="41" fill="{accent}" font-family="{font}" font-size="11" font-weight="600" letter-spacing="0.1em">{badge}</text>"##
-            )
-        } else {
-            let text_x = badge_x + badge_w / 2;
-            format!(
-                r##"<text x="{text_x}" y="41" text-anchor="middle" fill="{accent}" font-family="{font}" font-size="11" font-weight="600" letter-spacing="0.1em">{badge}</text>"##
-            )
-        };
         format!(
             r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}">
   <title>{accessible_title}</title>
   <rect width="{w}" height="{h}" fill="{base}"/>
   <rect x="0" y="0" width="224" height="{h}" fill="{deep}" fill-opacity="0.5"/>
   <rect x="224" y="24" width="1" height="312" fill="{accent}" fill-opacity="0.2"/>
-  <text x="36" y="216" fill="{accent}" fill-opacity="0.92" font-family="{font}" font-size="68" font-weight="600" letter-spacing="-0.03em">{monogram}</text>
-  <rect x="36" y="240" width="44" height="2" fill="{accent}" fill-opacity="0.55"/>
-  <text x="36" y="268" fill="#cbd5e1" fill-opacity="0.72" font-family="{font}" font-size="14" font-weight="500" letter-spacing="0.12em">{meta_stamp}</text>
+  <text x="36" y="196" fill="{accent}" fill-opacity="0.92" font-family="{font}" font-size="68" font-weight="600" letter-spacing="-0.03em">{monogram}</text>
+  <rect x="36" y="220" width="44" height="2" fill="{accent}" fill-opacity="0.55"/>
   <g transform="translate(274 20) scale(1.0667)">
     {motif}
   </g>
-  <rect x="12.5" y="12.5" width="615" height="335" rx="6" fill="none" stroke="{accent}" stroke-opacity="0.22"/>
-  <rect x="{badge_x}.5" y="{badge_y}.5" width="{badge_w}" height="24" rx="4" fill="{base}" fill-opacity="0.92" stroke="{accent}" stroke-opacity="0.5"/>
-  {badge_inner}
 </svg>"##
         )
     } else {
         let (w, h) = (360, 540);
-        let badge_x = 24;
-        let badge_y = 24;
-        let badge_tx = badge_x + badge_w / 2;
         format!(
             r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}">
   <title>{accessible_title}</title>
   <rect width="{w}" height="{h}" fill="{base}"/>
   <rect x="0" y="376" width="{w}" height="164" fill="{deep}" fill-opacity="0.55"/>
   <rect x="24" y="376" width="312" height="1" fill="{accent}" fill-opacity="0.24"/>
-  <g transform="translate(24 56) scale(1.04)">
+  <g transform="translate(24 38) scale(1.04)">
     {motif}
   </g>
-  <text x="28" y="468" fill="{accent}" fill-opacity="0.92" font-family="{font}" font-size="56" font-weight="600" letter-spacing="-0.03em">{monogram}</text>
-  <text x="332" y="464" text-anchor="end" fill="#cbd5e1" fill-opacity="0.72" font-family="{font}" font-size="15" font-weight="500" letter-spacing="0.1em">{meta_stamp}</text>
-  <rect x="28" y="492" width="48" height="2" fill="{accent}" fill-opacity="0.55"/>
-  <rect x="12.5" y="12.5" width="335" height="515" rx="6" fill="none" stroke="{accent}" stroke-opacity="0.22"/>
-  <rect x="{badge_x}.5" y="{badge_y}.5" width="{badge_w}" height="24" rx="4" fill="{base}" fill-opacity="0.92" stroke="{accent}" stroke-opacity="0.5"/>
-  <text x="{badge_tx}" y="41" text-anchor="middle" fill="{accent}" font-family="{font}" font-size="11" font-weight="600" letter-spacing="0.1em">{badge}</text>
+  <text x="180" y="466" text-anchor="middle" fill="{accent}" fill-opacity="0.92" font-family="{font}" font-size="58" font-weight="600" letter-spacing="-0.02em">{monogram}</text>
+  <rect x="152" y="488" width="56" height="2" fill="{accent}" fill-opacity="0.55"/>
 </svg>"##
         )
     }
+}
+
+/// Wide demo backdrop for title-page heroes: the request pages' banner composition,
+/// so a 21:9 frame shows the whole motif instead of a cropped band of the 2:3
+/// poster. Episodes and live channels already draw 16:9 art and keep it.
+fn render_demo_backdrop_svg(item: &MediaItem) -> String {
+    if matches!(item.kind, MediaKind::Episode | MediaKind::LiveTv) {
+        return render_demo_poster_svg(item);
+    }
+    let (palette_idx, motif_variant) = demo_art_pair(&item.id);
+    let (accent, deep, mid) = DEMO_PALETTES[palette_idx];
+    let banner = crate::requests::image::demo_banner_motif_svg(motif_variant, accent, deep, mid);
+    let accessible_title = xml_escape(&item.title);
+    format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 220" width="960" height="220">
+  <title>{accessible_title}</title>
+  {banner}
+</svg>"##
+    )
+}
+
+/// Square demo logo (channel icons): the motif alone on the palette base, so a
+/// 1:1 icon frame never crops a poster's monogram band.
+fn render_demo_logo_svg(item: &MediaItem) -> String {
+    let (palette_idx, motif_variant) = demo_art_pair(&item.id);
+    let (accent, deep, mid) = DEMO_PALETTES[palette_idx];
+    let motif = demo_motif_svg(motif_variant, accent, deep, mid);
+    let base = DEMO_SVG_BASE;
+    let accessible_title = xml_escape(&item.title);
+    format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 360" width="360" height="360">
+  <title>{accessible_title}</title>
+  <rect width="360" height="360" fill="{base}"/>
+  <g transform="translate(24 24) scale(1.04)">
+    {motif}
+  </g>
+</svg>"##
+    )
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -3265,6 +3420,7 @@ mod demo_svg_tests {
         let catalog = demo_catalog(None);
         for shelf in [
             &catalog.continue_watching,
+            &catalog.up_next,
             &catalog.recent_movies,
             &catalog.recent_shows,
             &catalog.live_channels,
@@ -3281,6 +3437,7 @@ mod demo_svg_tests {
         }
         let mut items = Vec::new();
         items.extend(catalog.continue_watching);
+        items.extend(catalog.up_next);
         items.extend(catalog.recent_movies);
         items.extend(catalog.recent_shows);
         items.extend(catalog.live_channels);
@@ -3294,18 +3451,72 @@ mod demo_svg_tests {
             ] {
                 assert!(!svg.contains(forbidden), "{} contains {forbidden}", item.id);
             }
-            // Corner badge, monogram, and year stamp render concise <text>; full title is never duplicated outside <title>.
-            assert!(
-                svg.matches("<text ").count() <= 3,
+            // Only the monogram renders as <text>; no baked-in badges, year stamps, or inset
+            // frames that would read as UI chrome. The full title never appears outside <title>.
+            assert_eq!(
+                svg.matches("<text ").count(),
+                1,
                 "unexpected <text> count for {}",
                 item.id
             );
+            for chrome in [
+                ">4K<",
+                ">HDR<",
+                ">SERIES<",
+                ">LIVE<",
+                "rx=\"6\" fill=\"none\"",
+            ] {
+                assert!(
+                    !svg.contains(chrome),
+                    "{} bakes in UI-like chrome {chrome}",
+                    item.id
+                );
+            }
             let after_title = svg.split("</title>").nth(1).unwrap_or("");
             assert!(
                 !after_title.contains(&item.title),
                 "title duplicated in SVG body for {}",
                 item.id
             );
+            // Backdrops: posters' wide banner (no text); 16:9 items keep their own art.
+            let backdrop = render_demo_backdrop_svg(item);
+            if matches!(item.kind, MediaKind::Episode | MediaKind::LiveTv) {
+                assert_eq!(backdrop, svg, "{}", item.id);
+            } else {
+                assert!(
+                    backdrop.contains("viewBox=\"0 0 960 220\""),
+                    "{} backdrop frame",
+                    item.id
+                );
+                assert_eq!(backdrop.matches("<text ").count(), 0, "{}", item.id);
+                for forbidden in ["Gradient", "<filter", "filter=", "<script", "<image"] {
+                    assert!(
+                        !backdrop.contains(forbidden),
+                        "{} backdrop contains {forbidden}",
+                        item.id
+                    );
+                }
+            }
+            // Square logo variant (channel icons): motif only, no monogram text.
+            let logo = render_demo_logo_svg(item);
+            assert!(
+                logo.starts_with("<svg") && logo.contains("viewBox=\"0 0 360 360\""),
+                "{}",
+                item.id
+            );
+            assert_eq!(
+                logo.matches("<text ").count(),
+                0,
+                "logo text for {}",
+                item.id
+            );
+            for forbidden in ["Gradient", "<filter", "filter=", "<script", "<image"] {
+                assert!(
+                    !logo.contains(forbidden),
+                    "{} logo contains {forbidden}",
+                    item.id
+                );
+            }
         }
         let mut hostile = items[0].clone();
         hostile.title = "<b>\"Rock & Roll\"</b>".to_string();
@@ -3349,5 +3560,158 @@ mod demo_svg_tests {
         };
         assert!(session_matches_user(&with_blank_id, "user-abc", "alex"));
         assert!(!session_matches_user(&with_blank_id, "user-abc", "sam"));
+    }
+}
+
+#[cfg(test)]
+mod up_next_tests {
+    use super::*;
+
+    fn jf_item(value: serde_json::Value) -> JfBaseItem {
+        serde_json::from_value(value).expect("Jellyfin item JSON")
+    }
+
+    fn episode(id: &str, played_percentage: Option<f32>) -> JfBaseItem {
+        jf_item(serde_json::json!({
+            "Id": id,
+            "Name": format!("Episode {id}"),
+            "Type": "Episode",
+            "SeriesName": "Test Show",
+            "SeriesId": "series1",
+            "ParentIndexNumber": 1,
+            "IndexNumber": 2,
+            "ImageTags": { "Primary": "tag" },
+            "UserData": { "PlayedPercentage": played_percentage }
+        }))
+    }
+
+    #[test]
+    fn next_up_url_leaves_started_episodes_to_continue_watching() {
+        let now = DateTime::parse_from_rfc3339("2026-12-14T12:00:00Z")
+            .expect("timestamp")
+            .with_timezone(&Utc);
+        let url = home_next_up_url("http://jf:8096", "user%201", now);
+        assert!(
+            url.starts_with("http://jf:8096/Shows/NextUp?UserId=user%201&"),
+            "{url}"
+        );
+        for param in [
+            "Limit=12",
+            "EnableUserData=true",
+            "EnableResumable=false",
+            "DisableFirstEpisode=true",
+            "NextUpDateCutoff=2025-12-14T12%3A00%3A00Z",
+        ] {
+            assert!(url.contains(param), "{param} missing from {url}");
+        }
+    }
+
+    #[test]
+    fn up_next_drops_started_and_continue_watching_episodes() {
+        let cw = vec![map_jf_item(episode("ep-cw", Some(40.0)), None, None)];
+        let items = vec![
+            episode("ep-next-a", None),
+            episode("ep-cw", None),
+            episode("ep-started", Some(12.5)),
+            episode("ep-next-b", Some(0.0)),
+        ];
+        let up_next = build_up_next(items, &cw, Some("https://jf.example"));
+        let ids: Vec<&str> = up_next.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, ["ep-next-a", "ep-next-b"]);
+        let first = &up_next[0];
+        assert_eq!(first.kind, MediaKind::Episode);
+        assert_eq!(first.subtitle.as_deref(), Some("Test Show · S01E02"));
+        assert_eq!(
+            first.jellyfin_url.as_deref(),
+            Some("https://jf.example/web/index.html#!/details?id=ep-next-a")
+        );
+
+        let many: Vec<JfBaseItem> = (0..20).map(|n| episode(&format!("ep{n}"), None)).collect();
+        assert_eq!(build_up_next(many, &[], None).len(), HOME_UP_NEXT_LIMIT);
+    }
+
+    #[test]
+    fn episode_without_a_still_borrows_series_art() {
+        let image = |value: serde_json::Value| {
+            let item = jf_item(value);
+            let kind = if item.item_type.as_deref() == Some("Episode") {
+                MediaKind::Episode
+            } else {
+                MediaKind::Movie
+            };
+            home_item_image_url(&item, kind)
+        };
+        let base = serde_json::json!({ "Id": "ep1", "Name": "Pilot", "Type": "Episode" });
+        let with = |extra: serde_json::Value| {
+            let mut value = base.clone();
+            for (k, v) in extra.as_object().expect("object") {
+                value[k] = v.clone();
+            }
+            value
+        };
+        let own = Some("/api/hub/media/image/ep1".to_string());
+
+        // Jellyfin did not report images: keep the proxy's own Primary -> Backdrop fallback.
+        assert_eq!(image(base.clone()), own);
+        assert_eq!(
+            image(with(
+                serde_json::json!({ "ImageTags": { "Primary": "t" }, "ParentThumbItemId": "s1" })
+            )),
+            own
+        );
+        assert_eq!(
+            image(with(serde_json::json!({ "ImageTags": { "Thumb": "t" } }))),
+            Some("/api/hub/media/image/ep1?kind=thumb".to_string())
+        );
+        assert_eq!(
+            image(with(serde_json::json!({
+                "ImageTags": {},
+                "ParentThumbItemId": "s1",
+                "ParentBackdropItemId": "s1"
+            }))),
+            Some("/api/hub/media/image/s1?kind=thumb".to_string())
+        );
+        assert_eq!(
+            image(with(
+                serde_json::json!({ "ImageTags": {}, "ParentBackdropItemId": "s1" })
+            )),
+            Some("/api/hub/media/image/s1?kind=backdrop".to_string())
+        );
+        assert_eq!(
+            image(with(serde_json::json!({
+                "ImageTags": {},
+                "SeriesId": "s1",
+                "SeriesPrimaryImageTag": "p"
+            }))),
+            Some("/api/hub/media/image/s1".to_string())
+        );
+        // A series without a poster, or an unsafe parent id, leaves the episode's own URL.
+        assert_eq!(
+            image(with(
+                serde_json::json!({ "ImageTags": {}, "SeriesId": "s1" })
+            )),
+            own
+        );
+        assert_eq!(
+            image(with(
+                serde_json::json!({ "ImageTags": {}, "ParentThumbItemId": "../x" })
+            )),
+            own
+        );
+        // Only episodes borrow parent art.
+        assert_eq!(
+            image(serde_json::json!({
+                "Id": "mv1",
+                "Name": "Film",
+                "Type": "Movie",
+                "ImageTags": {},
+                "ParentBackdropItemId": "lib1"
+            })),
+            Some("/api/hub/media/image/mv1".to_string())
+        );
+        assert_eq!(
+            image(serde_json::json!({ "Id": "a/b", "Name": "Bad" })),
+            None
+        );
     }
 }

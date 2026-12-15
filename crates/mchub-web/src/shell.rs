@@ -26,12 +26,28 @@ use crate::{modals, pages, read_storage, save_storage, AppContext, Route};
 
 const RECONNECT_BACKOFF_MS: [u32; 5] = [1_000, 2_000, 4_000, 8_000, 15_000];
 const WS_PING_INTERVAL_MS: u32 = 25_000;
-const WS_PONG_TIMEOUT_MS: f64 = (WS_PING_INTERVAL_MS as f64) * 2.0;
+/// How long after a ping the socket gets to show it is alive (any inbound frame counts).
+const WS_PONG_TIMEOUT_MS: u32 = 10_000;
+/// Shorter check used when the tab comes back to the foreground or the network returns.
+const WS_WAKE_PROBE_TIMEOUT_MS: u32 = 5_000;
+// Each ping's answer check finishes before the next ping is due.
+const _: () = assert!(WS_PONG_TIMEOUT_MS < WS_PING_INTERVAL_MS);
 const WS_CLOSE_RESYNC_CODE: u16 = 4000;
 const PRUNED_DEVICES_STORAGE_KEY: &str = "mchub_pruned_devices";
 
-fn pong_deadline_exceeded(last_pong_ms: f64, now_ms: f64) -> bool {
-    now_ms - last_pong_ms >= WS_PONG_TIMEOUT_MS
+/// Whether the socket answered a ping sent at `ping_sent_ms`: anything received since then
+/// counts. The check runs on its own timer after each ping, never against the previous
+/// ping's reply, so a background tab whose timers fire once a minute is not mistaken for a
+/// dead socket.
+fn ping_answered(last_inbound_ms: f64, ping_sent_ms: f64) -> bool {
+    last_inbound_ms >= ping_sent_ms
+}
+
+/// Monotonic milliseconds for keepalive bookkeeping (immune to wall-clock adjustments).
+fn monotonic_ms() -> f64 {
+    web_sys::window()
+        .and_then(|w| w.performance())
+        .map_or_else(js_sys::Date::now, |p| p.now())
 }
 
 fn load_pruned_devices() -> HashMap<String, String> {
@@ -192,35 +208,38 @@ fn is_editing_form_or_modal(ctx: AppContext) -> bool {
         .is_some()
 }
 
-fn focus_page_search(route: Route) {
+/// Focuses the page's own search field and reports whether focus landed on it. A
+/// field the layout hides (Home's at rest from 760px, where the top bar's palette
+/// search stands in for it) cannot take focus, so the caller opens the palette.
+fn focus_page_search(route: Route) -> bool {
     let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
-        return;
+        return false;
+    };
+    let focus = |el: web_sys::Element| -> bool {
+        let Ok(html) = el.dyn_into::<web_sys::HtmlElement>() else {
+            return false;
+        };
+        let _ = html.focus();
+        let node: &web_sys::Node = html.as_ref();
+        doc.active_element()
+            .is_some_and(|active| active.is_same_node(Some(node)))
     };
     let preferred_id = match route {
         Route::Home => Some("home-library-search"),
         Route::Requests => Some("requests-search-input"),
         _ => None,
     };
-    if let Some(id) = preferred_id {
-        if let Some(el) = doc.get_element_by_id(id) {
-            if let Ok(html) = el.dyn_into::<web_sys::HtmlElement>() {
-                let _ = html.focus();
-                return;
-            }
-        }
+    if let Some(el) = preferred_id.and_then(|id| doc.get_element_by_id(id)) {
+        return focus(el);
     }
     if let Some(el) = doc.get_element_by_id("home-library-search") {
-        if let Ok(html) = el.dyn_into::<web_sys::HtmlElement>() {
-            let _ = html.focus();
-            return;
-        }
+        return focus(el);
     }
     if let Ok(Some(el)) = doc.query_selector("main input[type='search'], main .af-v2-search input")
     {
-        if let Ok(html) = el.dyn_into::<web_sys::HtmlElement>() {
-            let _ = html.focus();
-        }
+        return focus(el);
     }
+    false
 }
 
 static POPOVER_FOCUS_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -369,7 +388,8 @@ struct WsManagerState {
     reconnect_attempt: usize,
     in_seq: u64,
     has_connected_once: bool,
-    last_pong_ms: f64,
+    /// When the active socket last delivered any frame ([`monotonic_ms`]).
+    last_inbound_ms: f64,
     session_probe_in_flight: bool,
     socket: Option<WebSocket>,
     closures: Option<WsClosures>,
@@ -383,7 +403,7 @@ impl WsManagerState {
             reconnect_attempt: 0,
             in_seq: 0,
             has_connected_once: false,
-            last_pong_ms: 0.0,
+            last_inbound_ms: 0.0,
             session_probe_in_flight: false,
             socket: None,
             closures: None,
@@ -497,9 +517,10 @@ fn schedule_reconnect(
     let delay = RECONNECT_BACKOFF_MS[attempt.min(RECONNECT_BACKOFF_MS.len() - 1)];
     spawn_local(async move {
         TimeoutFuture::new(delay).await;
+        // A wake-up (tab shown, network back) may already have reconnected.
         let still_active = {
             let guard = state.borrow();
-            guard.generation == gen
+            guard.generation == gen && guard.socket.is_none()
         };
         if still_active && ctx.session.try_get_untracked().flatten().is_some() {
             connect_ws(state, ctx, gen, attempt.saturating_add(1));
@@ -539,35 +560,88 @@ fn force_dead_socket_reconnect(
     }
 }
 
+/// The socket this loop belongs to, if it is still the active, open one.
+fn active_open_socket(
+    state: &Rc<RefCell<WsManagerState>>,
+    gen: u64,
+    socket_id: u64,
+) -> Option<WebSocket> {
+    let guard = state.borrow();
+    if guard.generation != gen || guard.socket_id != socket_id {
+        return None;
+    }
+    guard
+        .socket
+        .clone()
+        .filter(|ws| ws.ready_state() == WebSocket::OPEN)
+}
+
+/// Send a ping and give the socket `timeout_ms` to show it is alive; reconnect if it stays
+/// silent. Returns `false` when the socket is gone or was declared dead.
+async fn ping_and_check(
+    state: &Rc<RefCell<WsManagerState>>,
+    ctx: AppContext,
+    gen: u64,
+    socket_id: u64,
+    timeout_ms: u32,
+) -> bool {
+    let Some(ws) = active_open_socket(state, gen, socket_id) else {
+        return false;
+    };
+    let sent_at = monotonic_ms();
+    let sent = serde_json::to_string(&WsClientEvent::Ping)
+        .is_ok_and(|payload| ws.send_with_str(&payload).is_ok());
+    if !sent {
+        force_dead_socket_reconnect(Rc::clone(state), ctx, gen, socket_id);
+        return false;
+    }
+    TimeoutFuture::new(timeout_ms).await;
+    let answered = {
+        let guard = state.borrow();
+        if guard.generation != gen || guard.socket_id != socket_id {
+            return false;
+        }
+        ping_answered(guard.last_inbound_ms, sent_at)
+    };
+    if !answered {
+        force_dead_socket_reconnect(Rc::clone(state), ctx, gen, socket_id);
+    }
+    answered
+}
+
 fn start_ping_loop(state: Rc<RefCell<WsManagerState>>, ctx: AppContext, gen: u64, socket_id: u64) {
     spawn_local(async move {
         loop {
             TimeoutFuture::new(WS_PING_INTERVAL_MS).await;
-            let (ws_opt, last_pong_ms) = {
-                let guard = state.borrow();
-                if guard.generation != gen || guard.socket_id != socket_id {
-                    return;
-                }
-                (guard.socket.clone(), guard.last_pong_ms)
-            };
-            let Some(ws) = ws_opt else {
+            if !ping_and_check(&state, ctx, gen, socket_id, WS_PONG_TIMEOUT_MS).await {
                 return;
-            };
-            if ws.ready_state() != WebSocket::OPEN {
-                return;
-            }
-            if pong_deadline_exceeded(last_pong_ms, js_sys::Date::now()) {
-                force_dead_socket_reconnect(state, ctx, gen, socket_id);
-                return;
-            }
-            if let Ok(payload) = serde_json::to_string(&WsClientEvent::Ping) {
-                if ws.send_with_str(&payload).is_err() {
-                    force_dead_socket_reconnect(state, ctx, gen, socket_id);
-                    return;
-                }
             }
         }
     });
+}
+
+/// The tab came back to the foreground, was restored from the back/forward cache, or the
+/// network returned: reconnect at once if the socket is gone (instead of waiting out a
+/// backoff timer the browser may have throttled), or check quickly that an open one still
+/// answers.
+fn wake_ws(state: &Rc<RefCell<WsManagerState>>, ctx: AppContext) {
+    if ctx.session.try_get_untracked().flatten().is_none() {
+        return;
+    }
+    let (gen, socket_id, socket) = {
+        let guard = state.borrow();
+        (guard.generation, guard.socket_id, guard.socket.clone())
+    };
+    match socket.map(|ws| ws.ready_state()) {
+        Some(WebSocket::OPEN) => {
+            let state = Rc::clone(state);
+            spawn_local(async move {
+                ping_and_check(&state, ctx, gen, socket_id, WS_WAKE_PROBE_TIMEOUT_MS).await;
+            });
+        }
+        Some(WebSocket::CONNECTING) => {}
+        _ => connect_ws(Rc::clone(state), ctx, gen, 0),
+    }
 }
 
 fn connect_ws(state: Rc<RefCell<WsManagerState>>, ctx: AppContext, gen: u64, attempt: usize) {
@@ -613,7 +687,7 @@ fn connect_ws(state: Rc<RefCell<WsManagerState>>, ctx: AppContext, gen: u64, att
                 let reconnect = guard.has_connected_once || attempt > 0;
                 guard.has_connected_once = true;
                 guard.reconnect_attempt = 0;
-                guard.last_pong_ms = js_sys::Date::now();
+                guard.last_inbound_ms = monotonic_ms();
                 (guard.socket.clone(), reconnect)
             } else {
                 (None, false)
@@ -668,6 +742,7 @@ fn connect_ws(state: Rc<RefCell<WsManagerState>>, ctx: AppContext, gen: u64, att
             if guard.generation != gen || guard.socket_id != socket_id {
                 return;
             }
+            guard.last_inbound_ms = monotonic_ms();
             guard.in_seq = guard.in_seq.wrapping_add(1);
             guard.in_seq
         };
@@ -680,12 +755,8 @@ fn connect_ws(state: Rc<RefCell<WsManagerState>>, ctx: AppContext, gen: u64, att
         };
 
         match &parsed {
-            WsServerEvent::Pong => {
-                let mut guard = state_msg.borrow_mut();
-                if guard.generation == gen && guard.socket_id == socket_id {
-                    guard.last_pong_ms = js_sys::Date::now();
-                }
-            }
+            // Keepalive only (`last_inbound_ms` is already updated); pages never see it.
+            WsServerEvent::Pong => return,
             WsServerEvent::Ready { online, .. } | WsServerEvent::Presence { online } => {
                 ctx.online_users.set(online.clone());
             }
@@ -693,17 +764,21 @@ fn connect_ws(state: Rc<RefCell<WsManagerState>>, ctx: AppContext, gen: u64, att
                 ctx.apply_sync_snapshot(snapshot.clone());
             }
             WsServerEvent::DevicesUpdated { devices } => {
-                ctx.connected_devices.set(devices.clone());
+                if ctx.connected_devices.with_untracked(|cur| cur != devices) {
+                    ctx.connected_devices.set(devices.clone());
+                }
             }
             WsServerEvent::WorkspaceStateSynced {
                 state,
                 origin_device_id,
                 origin_device_label,
+                origin_client_seq,
             } => {
                 let prev_state = ctx.workspace_state.get_untracked();
-                ctx.ack_workspace_synced(state, origin_device_id);
+                ctx.ack_workspace_synced(state, origin_device_id, *origin_client_seq);
                 ctx.workspace_state.set(state.clone());
-                ctx.follow_live_devices.set(state.follow_live_devices);
+                // `follow_live_devices` in the shared state is ignored: the mirror switch is
+                // per device (see `AppContext::set_follow_live_devices`).
 
                 if origin_device_id != &ctx.local_device_id() {
                     if !origin_device_label.trim().is_empty() {
@@ -723,18 +798,23 @@ fn connect_ws(state: Rc<RefCell<WsManagerState>>, ctx: AppContext, gen: u64, att
                         || prev_state.last_path != state.last_path
                         || prev_state.last_activity_summary != state.last_activity_summary;
                     let current_path = ctx.path.get_untracked();
+                    let follow = ctx.follow_live_devices.get_untracked();
+                    // The DOM probe only matters when this device would follow.
+                    let editing = follow && route_activity_changed && is_editing_form_or_modal(ctx);
                     match decide_remote_navigation(
                         &current_path,
                         state.last_path.as_str(),
                         state.last_activity_summary.as_str(),
                         origin_device_label.as_str(),
-                        ctx.follow_live_devices.get_untracked(),
-                        is_editing_form_or_modal(ctx),
+                        follow,
+                        editing,
                         route_activity_changed,
                     ) {
                         RemoteNavDecision::Ignore => {}
                         RemoteNavDecision::AutoNavigate(target) => {
-                            ctx.continuity_resume.set(None);
+                            if ctx.continuity_resume.with_untracked(Option::is_some) {
+                                ctx.continuity_resume.set(None);
+                            }
                             ctx.navigate_without_sync(&target);
                         }
                         RemoteNavDecision::OfferContinuity {
@@ -742,8 +822,7 @@ fn connect_ws(state: Rc<RefCell<WsManagerState>>, ctx: AppContext, gen: u64, att
                             summary,
                             device_label,
                         } => {
-                            ctx.continuity_resume
-                                .set(Some((path, summary, device_label)));
+                            ctx.offer_continuity(path, summary, device_label);
                         }
                     }
                 }
@@ -924,9 +1003,9 @@ fn connect_ws(state: Rc<RefCell<WsManagerState>>, ctx: AppContext, gen: u64, att
         if let Some(backoff_attempt) = next_attempt {
             let _ = ctx.ws_connected.try_set(false);
             if ctx.session.try_get_untracked().flatten().is_some() {
-                if is_resync_close {
-                    ctx.bump_resync_epoch();
-                } else {
+                // A resync close (4000) needs no session probe, and the reconnect's `onopen`
+                // bumps the resync epoch, so pages refetch once rather than twice.
+                if !is_resync_close {
                     probe_session_on_ws_close(Rc::clone(&state_close), ctx, gen);
                 }
                 schedule_reconnect(Rc::clone(&state_close), ctx, gen, backoff_attempt);
@@ -1094,6 +1173,14 @@ fn AuthenticatedShell() -> impl IntoView {
     let pruned_devices = RwSignal::new(load_pruned_devices());
     let show_offline_strip = RwSignal::new(false);
     let offline_timer_seq = RwSignal::new(0u64);
+    // Phone top bar: set once the page's own H1 has scrolled out of view. Until
+    // then CSS shows the brand mark in place of the title, which would repeat
+    // the H1 a line below. A new route starts back at the top.
+    let past_page_title = RwSignal::new(false);
+    Effect::new(move |_| {
+        ctx.route.track();
+        past_page_title.set(false);
+    });
 
     // Fine-grained session memos so Seerr status updates never remount Account menu or AdminOpsDrawer (P-12).
     let is_admin_memo = Memo::new(move |_| {
@@ -1233,7 +1320,12 @@ fn AuthenticatedShell() -> impl IntoView {
             && !is_text_input_focused()
         {
             ev.prevent_default();
-            focus_page_search(ctx.route.get_untracked());
+            if !focus_page_search(ctx.route.get_untracked()) {
+                devices_open.set(false);
+                account_open.set(false);
+                ctx.notif_popover_open.set(false);
+                command_palette_open.set(true);
+            }
         }
     });
     on_cleanup(move || keydown_handle.remove());
@@ -1273,11 +1365,38 @@ fn AuthenticatedShell() -> impl IntoView {
         }
     });
 
+    // Reconnect (or re-check the socket) as soon as the tab is shown again, restored from the
+    // back/forward cache, or back online, instead of waiting out a timer the browser throttled.
+    let wake_listeners = StoredValue::new_local(Vec::<gloo_events::EventListener>::new());
+    if let Some(window) = web_sys::window() {
+        let mut listeners = Vec::with_capacity(3);
+        if let Some(document) = window.document() {
+            let doc = document.clone();
+            listeners.push(gloo_events::EventListener::new(
+                &document,
+                "visibilitychange",
+                move |_| {
+                    if doc.visibility_state() == web_sys::VisibilityState::Visible {
+                        ws_state.with_value(|st| wake_ws(st, ctx));
+                    }
+                },
+            ));
+        }
+        for event in ["online", "pageshow"] {
+            listeners.push(gloo_events::EventListener::new(&window, event, move |_| {
+                ws_state.with_value(|st| wake_ws(st, ctx));
+            }));
+        }
+        wake_listeners.set_value(listeners);
+    }
+    on_cleanup(move || wake_listeners.set_value(Vec::new()));
+
     // Keep localStorage player-prefs cache hydrated from server snapshots/updates without
-    // overriding pending local edits or device-local hardware settings.
+    // overriding pending local edits or device-local hardware settings. The memo keeps
+    // unrelated workspace changes (route, search, filters) from rewriting storage.
+    let synced_player_prefs = Memo::new(move |_| ctx.workspace_state.with(|ws| ws.player_prefs));
     Effect::new(move |_| {
-        let synced = ctx.workspace_state.with(|ws| ws.player_prefs);
-        if let Some(prefs) = synced {
+        if let Some(prefs) = synced_player_prefs.get() {
             if !ctx.has_pending_player_prefs() && !crate::player::has_pending_player_prefs_sync() {
                 crate::player::apply_synced_player_prefs_to_local_storage(&prefs);
             }
@@ -1509,10 +1628,12 @@ fn AuthenticatedShell() -> impl IntoView {
                     >
                         <span class="af-nav-icon">
                             {move || {
+                                // The panel glyph with its arrow, at the rail icons' size: a bare
+                                // chevron read smaller than its neighbours in the collapsed rail.
                                 if ctx.sidebar_expanded.get() {
-                                    view! { <Icon name=IconName::PanelLeft /> }.into_any()
+                                    view! { <Icon name=IconName::PanelLeftClose /> }.into_any()
                                 } else {
-                                    view! { <Icon name=IconName::ChevronRight /> }.into_any()
+                                    view! { <Icon name=IconName::PanelLeftOpen /> }.into_any()
                                 }
                             }}
                         </span>
@@ -1607,17 +1728,28 @@ fn AuthenticatedShell() -> impl IntoView {
             </aside>
             </Show>
 
-            <div class="af-shell-main">
+            <div class=move || {
+                if past_page_title.get() {
+                    "af-shell-main af-shell-main--past-title"
+                } else {
+                    "af-shell-main"
+                }
+            }>
                 <Show when=move || !is_immersive.get()>
                 <header class="af-header">
+                    // On phones the brand (mark and name) stands in for the section name
+                    // while the page's own H1 is in view, so the two never repeat each
+                    // other (see past_page_title and the .af-header-mark rules).
                     <div class="af-header-heading">
+                        <img
+                            class="af-header-mark"
+                            src="/icon.svg"
+                            alt=""
+                            width="24"
+                            height="24"
+                        />
+                        <span class="af-header-brand" aria-hidden="true">"McHub"</span>
                         <span class="af-header-title">{move || ctx.route.get().title()}</span>
-                        {move || {
-                            let route = ctx.route.get();
-                            route.is_full_bleed().then(|| {
-                                view! { <span class="af-header-sub">{route.subtitle()}</span> }
-                            })
-                        }}
                     </div>
 
                     <div class="af-header-actions">
@@ -1980,16 +2112,21 @@ fn AuthenticatedShell() -> impl IntoView {
                                         <span class="mh-device-toggle-copy">
                                             <span class="mh-device-toggle-title">"Live device mirror"</span>
                                             <span class="mh-device-toggle-hint">
-                                                "Follow pages as you switch on your other devices"
+                                                "This device follows the pages you open on your other devices"
                                             </span>
                                         </span>
-                                        {move || {
-                                            if ctx.follow_live_devices.get() {
-                                                view! { <Chip tone="ok" xs=true>"On"</Chip> }.into_any()
-                                            } else {
-                                                view! { <Chip tone="neutral" xs=true>"Off"</Chip> }.into_any()
+                                        <span
+                                            class=move || {
+                                                if ctx.follow_live_devices.get() {
+                                                    "mh-switch mh-switch--sm mh-switch--on"
+                                                } else {
+                                                    "mh-switch mh-switch--sm"
+                                                }
                                             }
-                                        }}
+                                            aria-hidden="true"
+                                        >
+                                            <span class="mh-switch-thumb"></span>
+                                        </span>
                                     </button>
                                 </div>
                             </Show>
@@ -2031,7 +2168,8 @@ fn AuthenticatedShell() -> impl IntoView {
                             }
                             on:click=move |_| ctx.toggle_text_size()
                         >
-                            "Aa"
+                            <Icon name=IconName::ALargeSmall class="af-icon--sm" />
+                            <span class="af-header-btn-label">"Text size"</span>
                         </button>
 
                         {move || {
@@ -2163,6 +2301,21 @@ fn AuthenticatedShell() -> impl IntoView {
                                                             {move || app_version_label.get()}
                                                         </span>
                                                     </span>
+                                                    // Phones show the menu as a near screen-tall sheet, so it
+                                                    // carries its own close (hidden on wider layouts).
+                                                    <button
+                                                        type="button"
+                                                        class="af-v2-icon-btn af-v2-icon-btn--sm mh-account-close"
+                                                        data-variant="ghost"
+                                                        role="menuitem"
+                                                        aria-label="Close account menu"
+                                                        on:click=move |_| {
+                                                            account_open.set(false);
+                                                            focus_by_id("header-account-btn");
+                                                        }
+                                                    >
+                                                        <Icon name=IconName::X class="af-icon--sm" />
+                                                    </button>
                                                 </div>
 
                                                 {is_admin.then(|| {
@@ -2256,7 +2409,7 @@ fn AuthenticatedShell() -> impl IntoView {
                                                     aria-checked=move || ctx.is_large_text().to_string()
                                                     on:click=move |_| ctx.toggle_text_size()
                                                 >
-                                                    <Icon name=IconName::SlidersHorizontal class="af-icon--sm" />
+                                                    <Icon name=IconName::ALargeSmall class="af-icon--sm" />
                                                     <span>"Text size"</span>
                                                     {move || {
                                                         if ctx.is_large_text() {
@@ -2309,18 +2462,22 @@ fn AuthenticatedShell() -> impl IntoView {
                                                 >
                                                     <Icon name=IconName::Smartphone class="af-icon--sm" />
                                                     <span>"Live device mirror"</span>
-                                                    {move || {
-                                                        if ctx.follow_live_devices.get() {
-                                                            view! {
-                                                                <Chip tone="ok" xs=true class="mh-menu-value">"On"</Chip>
-                                                            }.into_any()
-                                                        } else {
-                                                            view! {
-                                                                <Chip xs=true class="mh-menu-value">"Off"</Chip>
-                                                            }.into_any()
+                                                    // The same switch as the devices popover's toggle, compact.
+                                                    <span
+                                                        class=move || {
+                                                            if ctx.follow_live_devices.get() {
+                                                                "mh-switch mh-switch--sm mh-switch--on mh-menu-value"
+                                                            } else {
+                                                                "mh-switch mh-switch--sm mh-menu-value"
+                                                            }
                                                         }
-                                                    }}
+                                                        aria-hidden="true"
+                                                    >
+                                                        <span class="mh-switch-thumb"></span>
+                                                    </span>
                                                 </button>
+
+                                                <div class="mh-menu-divider" role="separator"></div>
 
                                                 <button
                                                     type="button"
@@ -2526,6 +2683,25 @@ fn AuthenticatedShell() -> impl IntoView {
                 <main
                     id="main-content"
                     tabindex="-1"
+                    on:scroll=move |ev| {
+                        let Some(main) = ev
+                            .target()
+                            .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+                        else {
+                            return;
+                        };
+                        let past = main
+                            .query_selector("h1")
+                            .ok()
+                            .flatten()
+                            .is_some_and(|h1| {
+                                h1.get_bounding_client_rect().bottom()
+                                    <= main.get_bounding_client_rect().top()
+                            });
+                        if past_page_title.get_untracked() != past {
+                            past_page_title.set(past);
+                        }
+                    }
                     class=move || {
                         let route = ctx.route.get();
                         if route.is_immersive() {
@@ -2559,19 +2735,33 @@ fn AuthenticatedShell() -> impl IntoView {
                 <button
                     type="button"
                     class=move || {
-                        if matches!(ctx.route.get(), Route::Home | Route::Library | Route::Epg) {
+                        if ctx.route.get() == Route::Home {
                             "af-mobile-nav-btn af-mobile-nav-active"
                         } else {
                             "af-mobile-nav-btn"
                         }
                     }
-                    aria-current=move || {
-                        matches!(ctx.route.get(), Route::Home | Route::Library).then_some("page")
-                    }
+                    aria-current=move || (ctx.route.get() == Route::Home).then_some("page")
                     on:click=move |_| ctx.navigate("/")
                 >
                     <Icon name=IconName::Home />
                     <span>{Route::Home.short_title()}</span>
+                </button>
+
+                <button
+                    type="button"
+                    class=move || {
+                        if ctx.route.get() == Route::Library {
+                            "af-mobile-nav-btn af-mobile-nav-active"
+                        } else {
+                            "af-mobile-nav-btn"
+                        }
+                    }
+                    aria-current=move || (ctx.route.get() == Route::Library).then_some("page")
+                    on:click=move |_| ctx.navigate("/library")
+                >
+                    <Icon name=IconName::Library />
+                    <span>{Route::Library.short_title()}</span>
                 </button>
 
                 <button
@@ -2654,22 +2844,6 @@ fn AuthenticatedShell() -> impl IntoView {
                         }}
                     </span>
                     <span>{Route::Issues.short_title()}</span>
-                </button>
-
-                <button
-                    type="button"
-                    class=move || {
-                        if ctx.route.get() == Route::Guide {
-                            "af-mobile-nav-btn af-mobile-nav-active"
-                        } else {
-                            "af-mobile-nav-btn"
-                        }
-                    }
-                    aria-current=move || (ctx.route.get() == Route::Guide).then_some("page")
-                    on:click=move |_| ctx.navigate("/guide")
-                >
-                    <Icon name=IconName::BookOpen />
-                    <span>{Route::Guide.short_title()}</span>
                 </button>
             </nav>
             </Show>
@@ -2787,25 +2961,32 @@ pub fn AppShell() -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::{
-        current_device_activity_summary, decide_remote_navigation, is_watch_path,
-        pong_deadline_exceeded, RemoteNavDecision, WS_PING_INTERVAL_MS, WS_PONG_TIMEOUT_MS,
+        current_device_activity_summary, decide_remote_navigation, is_watch_path, ping_answered,
+        RemoteNavDecision,
     };
     use crate::Route;
     use mchub_models::UserWorkspaceState;
 
     #[test]
-    fn pong_deadline_triggers_at_two_ping_intervals() {
-        let t0 = 1_000_000.0;
-        assert!(!pong_deadline_exceeded(
-            t0,
-            t0 + f64::from(WS_PING_INTERVAL_MS)
-        ));
-        assert!(!pong_deadline_exceeded(t0, t0 + WS_PONG_TIMEOUT_MS - 1.0));
-        assert!(pong_deadline_exceeded(t0, t0 + WS_PONG_TIMEOUT_MS));
-        assert!(pong_deadline_exceeded(
-            t0,
-            t0 + WS_PONG_TIMEOUT_MS + 5_000.0
-        ));
+    fn ping_is_answered_by_any_frame_received_after_it() {
+        let sent = 1_000_000.0;
+        assert!(ping_answered(sent, sent));
+        assert!(ping_answered(sent + 30.0, sent));
+        // A frame from before this ping says nothing about the socket now.
+        assert!(!ping_answered(sent - 1.0, sent));
+    }
+
+    #[test]
+    fn throttled_background_tab_is_not_declared_dead() {
+        // Hidden tabs may run timers about once a minute. The old check compared the time
+        // since the previous pong with a 50 s deadline before sending the next ping, so a
+        // minute-long timer gap looked like a dead socket and forced a reconnect every minute.
+        // Now only this ping's reply matters, however late the check itself runs.
+        let previous_reply = 1_000_000.0;
+        let ping_sent = previous_reply + 60_000.0;
+        let reply = ping_sent + 40.0;
+        assert!(ping_answered(reply, ping_sent));
+        assert!(!ping_answered(previous_reply, ping_sent));
     }
 
     #[test]

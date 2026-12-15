@@ -150,20 +150,28 @@ def main() -> None:
     with open(meta_path, "w", encoding="utf-8") as f:
         f.write("\n".join(meta_lines) + "\n")
 
-    # Calm animated low-frequency diagonal gradient (smooth, pleasant, compresses very efficiently)
+    # Calm animated low-frequency diagonal gradient (smooth, pleasant, compresses very efficiently).
+    # Each channel is clipped: an unclipped negative red value wraps to bright red and paints a
+    # jagged pink blob into the top-left corner.
+    #
+    # The card keeps the player's overlay zones clear: the title pills along the top edge, the
+    # centred transport (a single button on desktop, a full-width row of buttons on phones, about
+    # y 126-235 here), Skip intro and the control dock along the bottom. So the chapter tag and the
+    # title sit above that band and the running timecode below it.
     vf = (
         "geq="
-        "r='36+28*sin(2*PI*(X/W*0.7+T/15))+14*cos(2*PI*(Y/H*0.5-T/22))':"
-        "g='58+34*sin(2*PI*(X/W*0.5+Y/H*0.6+T/18+0.25))':"
-        "b='102+48*cos(2*PI*(Y/H*0.7-X/W*0.4+T/20))',"
+        "r='clip(36+28*sin(2*PI*(X/W*0.7+T/15))+14*cos(2*PI*(Y/H*0.5-T/22)),0,255)':"
+        "g='clip(58+34*sin(2*PI*(X/W*0.5+Y/H*0.6+T/18+0.25)),0,255)':"
+        "b='clip(102+48*cos(2*PI*(Y/H*0.7-X/W*0.4+T/20)),0,255)',"
         "scale=640:360:flags=bicubic,format=yuv420p,"
         "drawbox=x=0:y=0:w=iw:h=ih:color=0x14304d@0.35:t=fill:enable='between(t,3,12)',"
         "drawbox=x=0:y=0:w=iw:h=ih:color=0x2d1b46@0.38:t=fill:enable='between(t,38,45)',"
-        "drawbox=x=110:y=84:w=420:h=168:color=black@0.38:t=fill,"
-        f"drawtext=fontfile={FONT_SANS}:text='McHub Demo':x=(w-text_w)/2:y=108:fontsize=40:fontcolor=white,"
-        f"drawtext=fontfile={FONT_SANS}:text='%{{pts\\:hms}}':x=(w-text_w)/2:y=172:fontsize=34:fontcolor=0x80e5ff,"
-        f"drawtext=fontfile={FONT_SANS}:text='INTRO':x=24:y=20:fontsize=18:fontcolor=0xffe082:box=1:boxcolor=black@0.45:boxborderw=6:enable='between(t,3,12)',"
-        f"drawtext=fontfile={FONT_SANS}:text='OUTRO':x=24:y=20:fontsize=18:fontcolor=0xd4a5ff:box=1:boxcolor=black@0.45:boxborderw=6:enable='between(t,38,45)'"
+        f"drawtext=fontfile={FONT_SANS}:text='INTRO':x=(w-text_w)/2:y=44:fontsize=16:fontcolor=0xffe082:box=1:boxcolor=black@0.45:boxborderw=6:enable='between(t,3,12)',"
+        f"drawtext=fontfile={FONT_SANS}:text='OUTRO':x=(w-text_w)/2:y=44:fontsize=16:fontcolor=0xd4a5ff:box=1:boxcolor=black@0.45:boxborderw=6:enable='between(t,38,45)',"
+        f"drawtext=fontfile={FONT_SANS}:text='McHub Demo':x=(w-text_w)/2:y=76:fontsize=40:fontcolor=white:box=1:boxcolor=black@0.38:boxborderw=10,"
+        # The expanded timecode measures 12 px wider than its glyphs, all on the left: shift it
+        # 6 px and pad its box unevenly so both the digits and the box are centred.
+        f"drawtext=fontfile={FONT_SANS}:text='%{{pts\\:hms}}':x=(w-text_w)/2-6:y=252:fontsize=34:fontcolor=0x80e5ff:box=1:boxcolor=black@0.38:boxborderw=10|16|10|4"
     )
     # Warm calm Cmaj7 ambient stereo pad (~96 kb/s AAC-LC)
     af = (

@@ -628,3 +628,53 @@ fn css_supports_foldables_comfort_text_and_dl_reset() {
         "index.html viewport meta must include `interactive-widget=resizes-content`"
     );
 }
+
+/// Every distinct `prefix*` class token in `source`, matched on CSS identifier boundaries.
+fn class_tokens_with_prefix(source: &str, prefix: &str) -> BTreeSet<String> {
+    let is_ident_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
+    let bytes = source.as_bytes();
+    let mut tokens = BTreeSet::new();
+    let mut from = 0usize;
+    while let Some(pos) = source[from..].find(prefix) {
+        let start = from + pos;
+        let mut end = start + prefix.len();
+        while end < bytes.len() && is_ident_byte(bytes[end]) {
+            end += 1;
+        }
+        if start == 0 || !is_ident_byte(bytes[start - 1]) {
+            tokens.insert(source[start..end].to_string());
+        }
+        from = end;
+    }
+    tokens
+}
+
+#[test]
+fn home_and_discuss_search_classes_stay_disjoint() {
+    // Home's library search (`pages/home.rs`) and the Discuss chat-search panel
+    // (`pages/discuss.rs`) share the `mh-search-*` namespace. When the panel reused
+    // `.mh-search-bar` and `.mh-search-results`, its later flex-toolbar rules won the cascade
+    // on Home: results collapsed into one narrow column at the far edge and the search field
+    // was centred against that column.
+    let pages = web_manifest_dir().join("src/pages");
+    let read = |name: &str| {
+        let path = pages.join(name);
+        fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()))
+    };
+    let home = class_tokens_with_prefix(&read("home.rs"), "mh-search");
+    let discuss = class_tokens_with_prefix(&read("discuss.rs"), "mh-search");
+    for (page, tokens) in [("home.rs", &home), ("discuss.rs", &discuss)] {
+        assert!(
+            !tokens.is_empty(),
+            "expected `mh-search-*` classes in pages/{page}; update this contract if search moved"
+        );
+    }
+
+    let shared: Vec<&String> = home.intersection(&discuss).collect();
+    assert!(
+        shared.is_empty(),
+        "Home library search and Discuss chat search must not share classes, or one page's \
+         rules restyle the other: {shared:?}"
+    );
+}

@@ -343,7 +343,23 @@ fn demo_motif_svg(variant: u64, accent: &str, deep: &str, mid: &str) -> String {
     }
 }
 
-fn demo_banner_motif_svg(variant: u64, accent: &str, deep: &str, mid: &str) -> String {
+/// Portrait (360×540) thumbnail form of the nested-squares motif: each ring takes
+/// the frame's proportions, so the deep field runs edge to edge.
+fn demo_thumb_rings_svg(accent: &str, deep: &str, mid: &str) -> String {
+    let base = DEMO_SVG_BASE;
+    format!(
+        r##"<rect width="360" height="540" fill="{deep}"/>
+  <rect x="54" y="81" width="252" height="378" fill="{mid}" stroke="{accent}" stroke-opacity="0.38" stroke-width="3"/>
+  <rect x="102" y="153" width="156" height="234" fill="{base}" stroke="{accent}" stroke-opacity="0.55" stroke-width="3"/>
+  <rect x="144" y="234" width="72" height="72" fill="{accent}" fill-opacity="0.9"/>
+  <rect y="269" width="54" height="2" fill="{accent}" fill-opacity="0.35"/>
+  <rect x="306" y="269" width="54" height="2" fill="{accent}" fill-opacity="0.35"/>"##
+    )
+}
+
+/// Wide (960×220) banner composition of each motif, centred so 21:9 heroes from
+/// tablet to desktop show it whole. Library title backdrops draw it too.
+pub(crate) fn demo_banner_motif_svg(variant: u64, accent: &str, deep: &str, mid: &str) -> String {
     let base = DEMO_SVG_BASE;
     match variant % 6 {
         0 => format!(
@@ -384,10 +400,10 @@ fn demo_banner_motif_svg(variant: u64, accent: &str, deep: &str, mid: &str) -> S
         3 => format!(
             r##"<rect width="960" height="220" fill="{base}"/>
   <rect y="184" width="960" height="36" fill="{deep}" fill-opacity="0.55"/>
-  <path d="M 384 220 V 112 A 96 96 0 0 1 576 112 V 220 Z" fill="{deep}"/>
-  <path d="M 412 220 V 116 A 68 68 0 0 1 548 116 V 220 Z" fill="{mid}"/>
-  <path d="M 442 220 V 124 A 38 38 0 0 1 518 124 V 220 Z" fill="{base}"/>
-  <circle cx="480" cy="122" r="20" fill="{accent}" fill-opacity="0.9"/>
+  <path d="M 398.4 220 V 128.2 A 81.6 81.6 0 0 1 561.6 128.2 V 220 Z" fill="{deep}"/>
+  <path d="M 422.2 220 V 131.6 A 57.8 57.8 0 0 1 537.8 131.6 V 220 Z" fill="{mid}"/>
+  <path d="M 447.7 220 V 138.4 A 32.3 32.3 0 0 1 512.3 138.4 V 220 Z" fill="{base}"/>
+  <circle cx="480" cy="136.7" r="17" fill="{accent}" fill-opacity="0.9"/>
   <rect x="240" y="184" width="480" height="1" fill="{accent}" fill-opacity="0.45"/>"##
         ),
         4 => format!(
@@ -452,6 +468,30 @@ pub fn render_demo_request_svg(size: &str, stem: &str) -> String {
   {banner_motif}
 </svg>"##
         )
+    } else if matches!(size, "w92" | "w154") {
+        // Thumbnail renditions (queue rows) drop the monogram, which would shrink
+        // to ~8px text at 56px wide: the motif alone fills the frame, its middle
+        // scaled past the frame's height and centred (the sides cropped), so no
+        // band of bare base colour sits above or below it like a letterbox. The
+        // nested-squares motif is redrawn in the frame's 2:3 proportions instead:
+        // cropped, its rings would cross the frame as horizontal bands.
+        let art = if meta.motif_variant % 6 == 5 {
+            demo_thumb_rings_svg(accent, deep, mid)
+        } else {
+            let motif = demo_motif_svg(meta.motif_variant, accent, deep, mid);
+            format!(
+                r##"<g transform="translate(-150 -60) scale(2.2)">
+    {motif}
+  </g>"##
+            )
+        };
+        format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 540" width="360" height="540">
+  <title>{title_esc}</title>
+  <rect width="360" height="540" fill="{base}"/>
+  {art}
+</svg>"##
+        )
     } else {
         let motif = demo_motif_svg(meta.motif_variant, accent, deep, mid);
         let monogram = xml_escape(&demo_monogram(meta.title));
@@ -467,7 +507,6 @@ pub fn render_demo_request_svg(size: &str, stem: &str) -> String {
   </g>
   <text x="180" y="466" text-anchor="middle" fill="{accent}" fill-opacity="0.92" font-family="{font}" font-size="58" font-weight="600" letter-spacing="-0.02em">{monogram}</text>
   <rect x="152" y="488" width="56" height="2" fill="{accent}" fill-opacity="0.55"/>
-  <rect x="12.5" y="12.5" width="335" height="515" rx="6" fill="none" stroke="{accent}" stroke-opacity="0.22"/>
 </svg>"##
         )
     }
@@ -525,6 +564,19 @@ mod tests {
             validate_raster_magic_bytes("image/png", &[0x89, b'P']),
             None
         );
+    }
+
+    #[test]
+    fn demo_thumbnail_posters_keep_the_motif_without_text() {
+        for size in ["w92", "w154"] {
+            let svg = render_demo_request_svg(size, "demo_dune2");
+            assert!(svg.contains("viewBox=\"0 0 360 540\""), "{size}: 2:3 frame");
+            assert!(
+                !svg.contains("<text"),
+                "{size}: thumbnails carry no monogram"
+            );
+            assert!(!svg.contains("<script"));
+        }
     }
 
     #[test]

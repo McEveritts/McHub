@@ -73,8 +73,10 @@ async fn update_workspace_state(
     let chat = state.chat.clone();
     let uid_for_db = auth.session.user.id.clone();
     let update_live_activity = req.last_path.is_some() || req.last_activity_summary.is_some();
+    let client_seq = req.client_seq;
     let (updated, devices) = tokio::task::spawn_blocking(move || -> ApiResult<_> {
-        let updated = db.update_workspace_state(&uid_for_db, &req)?;
+        let outcome = db.update_workspace_state_tracked(&uid_for_db, &req)?;
+        let updated = outcome.state;
         if update_live_activity {
             chat.update_live_device_by_id(
                 &uid_for_db,
@@ -86,7 +88,11 @@ async fn update_workspace_state(
                 &updated.updated_at,
             );
         }
-        let devices = chat.merged_devices(&db, &uid_for_db).ok();
+        // Skip the device-list fan-out when nothing other devices can see changed.
+        let devices = outcome
+            .device_presence_changed
+            .then(|| chat.merged_devices(&db, &uid_for_db).ok())
+            .flatten();
         Ok((updated, devices))
     })
     .await
@@ -99,6 +105,7 @@ async fn update_workspace_state(
             state: updated.clone(),
             origin_device_id: updated.last_device_id.clone(),
             origin_device_label: updated.last_device_label.clone(),
+            origin_client_seq: client_seq,
         },
     );
 
