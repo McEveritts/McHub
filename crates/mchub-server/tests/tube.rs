@@ -4,7 +4,7 @@
 use std::{net::SocketAddr, time::Duration};
 
 use axum::http::{header, HeaderValue};
-use futures::StreamExt;
+use futures::{SinkExt, StreamExt};
 use mchub_models::{
     LoginRequest, TubeArchiveJob, TubeArchiveStatus, TubeChannelDetail, TubeChannelGroup,
     TubeCommentsResponse, TubeFeedResponse, TubeHistoryResponse, TubeImportResult,
@@ -1047,7 +1047,7 @@ async fn tube_library_sync_parties_and_archive() {
         .send_json(
             Method::POST,
             "/api/hub/tube/sponsorblock/vote",
-            Some(json!({ "uuid": "abc123", "vote_type": 1 })),
+            Some(json!({ "uuid": "abc123-legacy-uuid", "vote_type": 1 })),
             StatusCode::OK,
         )
         .await;
@@ -1088,6 +1088,12 @@ async fn tube_library_sync_parties_and_archive() {
         )
         .await;
     assert_eq!(room.host_user_id, "demo-alex");
+    // Non-participants cannot enumerate private party codes via GET /parties.
+    let sam_before_join: Vec<TubePartyRoomState> = sam.get_json("/api/hub/tube/parties").await;
+    assert!(
+        !sam_before_join.iter().any(|r| r.code == room.code),
+        "non-member should not see alex's party code"
+    );
     let joined: TubePartyRoomState = sam
         .send_json(
             Method::POST,
@@ -1145,8 +1151,84 @@ async fn tube_library_sync_parties_and_archive() {
         StatusCode::NOT_FOUND
     );
 
-    // ---- archive job (demo simulation) -------------------------------------------------------
-    let job: TubeArchiveJob = alex
+    // ---- WS TubeProgress enforces history_paused & completion floor --------------------------
+    let _: Value = alex
+        .send_json(
+            Method::POST,
+            "/api/hub/tube/history/pause",
+            Some(json!({ "paused": true })),
+            StatusCode::OK,
+        )
+        .await;
+    let ws_progress = serde_json::to_string(&mchub_models::WsClientEvent::TubeProgress {
+        video_id: "mcdAurora02".into(),
+        position_secs: 5,
+        duration_secs: 25,
+        title: Some("Paused short".into()),
+        channel_id: Some(AURORA_CHANNEL.into()),
+        channel_name: Some("Aurora".into()),
+        device_id: "dev-test".into(),
+    })
+    .unwrap();
+    alex_ws
+        .send(WsMsg::Text(ws_progress.into()))
+        .await
+        .expect("send paused WS progress");
+    // Unpause, then send a valid WS progress for a short clip: must NOT mark completed at 5s/25s.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let hist_paused: TubeHistoryResponse = alex.get_json("/api/hub/tube/history").await;
+    assert!(
+        !hist_paused
+            .items
+            .iter()
+            .any(|i| i.video_id == "mcdAurora02"),
+        "WS TubeProgress must honor history_paused"
+    );
+    let _: Value = alex
+        .send_json(
+            Method::POST,
+            "/api/hub/tube/history/pause",
+            Some(json!({ "paused": false })),
+            StatusCode::OK,
+        )
+        .await;
+    let ws_short = serde_json::to_string(&mchub_models::WsClientEvent::TubeProgress {
+        video_id: "mcdAurora02".into(),
+        position_secs: 5,
+        duration_secs: 25,
+        title: Some("Short clip".into()),
+        channel_id: Some(AURORA_CHANNEL.into()),
+        channel_name: Some("Aurora".into()),
+        device_id: "dev-test".into(),
+    })
+    .unwrap();
+    alex_ws
+        .send(WsMsg::Text(ws_short.into()))
+        .await
+        .expect("send short WS progress");
+    let ev = wait_for_ws_event(&mut alex_ws, |ev| {
+        matches!(ev, WsServerEvent::TubeProgressUpdated { video_id, .. } if video_id == "mcdAurora02")
+    })
+    .await;
+    match ev {
+        WsServerEvent::TubeProgressUpdated { completed, .. } => {
+            assert!(!completed, "25s video at 5s must not be marked completed");
+        }
+        other => panic!("unexpected event {other:?}"),
+    }
+
+    // ---- archive job (admin-only + demo simulation) ------------------------------------------
+    let denied = alex
+        .send(
+            Method::POST,
+            "/api/hub/tube/archive",
+            Some(json!({ "video_id": AURORA_VIDEO, "title": "Aurora" })),
+        )
+        .await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+
+    let admin = User::login(&srv, "admin", "admin").await;
+    let job: TubeArchiveJob = admin
         .send_json(
             Method::POST,
             "/api/hub/tube/archive",
@@ -1157,7 +1239,7 @@ async fn tube_library_sync_parties_and_archive() {
     assert_eq!(job.video_id, AURORA_VIDEO);
     let mut done = None;
     for _ in 0..50 {
-        let current: TubeArchiveJob = alex
+        let current: TubeArchiveJob = admin
             .get_json(&format!("/api/hub/tube/archive/{}", job.id))
             .await;
         if matches!(
@@ -1176,7 +1258,7 @@ async fn tube_library_sync_parties_and_archive() {
         "{:?}",
         done.detail
     );
-    let jobs: Vec<TubeArchiveJob> = alex.get_json("/api/hub/tube/archive").await;
+    let jobs: Vec<TubeArchiveJob> = admin.get_json("/api/hub/tube/archive").await;
     assert!(jobs.iter().any(|j| j.id == job.id));
     assert_eq!(
         sam.get(&format!("/api/hub/tube/archive/{}", job.id))

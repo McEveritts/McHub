@@ -411,33 +411,37 @@ async fn load_media(tube: TubeUiContext, epoch: u64) {
     }
     let prefs = tube.prefs.with_untracked(|e| e.prefs.clone());
     let preferred = preferred_caption(&bundle.captions, &prefs).cloned();
-    let mut tracks: Vec<_> = bundle
-        .captions
-        .iter()
-        .filter(|c| prefs.captions_allow_auto || !c.is_auto)
-        .cloned()
-        .collect();
-    tracks.sort_by_key(|c| {
-        (
-            preferred
-                .as_ref()
-                .map(|p| p.vtt_url != c.vtt_url)
-                .unwrap_or(true),
-            c.is_auto,
-        )
-    });
-    tracks.truncate(MAX_CAPTION_TRACKS);
-    for track in &tracks {
-        let label = if track.is_auto {
-            format!("{} (auto-generated)", track.label)
-        } else {
-            track.label.clone()
-        };
-        player
-            .add_text_track(&track.vtt_url, &track.lang, &label)
-            .await;
-        if stale() {
-            return;
+    // DASH manifests already declare `<AdaptationSet contentType="text">` tracks; only
+    // side-load VTT tracks when Shaka has none (e.g. HLS or progressive playback).
+    if player.text_tracks().is_empty() {
+        let mut tracks: Vec<_> = bundle
+            .captions
+            .iter()
+            .filter(|c| prefs.captions_allow_auto || !c.is_auto)
+            .cloned()
+            .collect();
+        tracks.sort_by_key(|c| {
+            (
+                preferred
+                    .as_ref()
+                    .map(|p| p.vtt_url != c.vtt_url)
+                    .unwrap_or(true),
+                c.is_auto,
+            )
+        });
+        tracks.truncate(MAX_CAPTION_TRACKS);
+        for track in &tracks {
+            let label = if track.is_auto {
+                format!("{} (auto-generated)", track.label)
+            } else {
+                track.label.clone()
+            };
+            player
+                .add_text_track(&track.vtt_url, &track.lang, &label)
+                .await;
+            if stale() {
+                return;
+            }
         }
     }
     let pick = preferred.map(|c| c.lang);
@@ -603,7 +607,18 @@ pub fn TubePlayerHost() -> impl IntoView {
     let idle_timer = StoredValue::new_local(None::<gloo_timers::callback::Timeout>);
     let element_listeners = StoredValue::new_local(Vec::<EventListener>::new());
 
-    tube.ensure_prefs_loaded();
+    // Load Tube preferences once the session permits YouTube access (avoids 403/503 noise
+    // for users without access, and loads automatically if access is granted live).
+    if let Some(app) = app {
+        Effect::new(move |_| {
+            let allowed = app
+                .session
+                .with(|s| s.as_ref().is_some_and(|s| s.tube.enabled && s.tube.allowed));
+            if allowed {
+                tube.ensure_prefs_loaded();
+            }
+        });
+    }
 
     // Bind the persistent elements exactly once.
     Effect::new(move |bound: Option<bool>| {

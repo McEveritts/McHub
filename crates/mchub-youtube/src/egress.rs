@@ -105,8 +105,17 @@ fn is_forbidden_v6(ip: &Ipv6Addr) -> bool {
         || (seg[0] & 0xfe00) == 0xfc00
         // 2001:db8::/32 documentation
         || (seg[0] == 0x2001 && seg[1] == 0x0db8)
+        // 64:ff9b::/96 well-known NAT64 prefix (RFC 6052)
+        || (seg[0] == 0x0064
+            && seg[1] == 0xff9b
+            && seg[2] == 0
+            && seg[3] == 0
+            && seg[4] == 0
+            && seg[5] == 0)
         // 64:ff9b:1::/48 local-use NAT64
         || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001)
+        // 2002::/16 6to4 IPv4 translation prefix
+        || seg[0] == 0x2002
         // ::/96 IPv4-compatible (deprecated) addresses
         || (seg[0..6].iter().all(|s| *s == 0))
 }
@@ -541,6 +550,14 @@ mod tests {
         assert!(media_redirect_allowed(gv, 3).is_ok());
         assert!(media_redirect_allowed(gv, 4).is_err());
         assert!(media_redirect_allowed("https://evil.com/videoplayback", 1).is_err());
+    }
+
+    #[test]
+    fn forbidden_v6_blocks_6to4_and_nat64() {
+        assert!(is_forbidden_ip(&ip("2002:0a00:0001::1")));
+        assert!(is_forbidden_ip(&ip("64:ff9b::127.0.0.1")));
+        assert!(is_forbidden_ip(&ip("64:ff9b:1::1")));
+        assert!(!is_forbidden_ip(&ip("2607:f8b0:4005:80b::200e")));
     }
 
     #[tokio::test]

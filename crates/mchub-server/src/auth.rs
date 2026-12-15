@@ -175,6 +175,9 @@ fn load_auth_user_by_hash(state: &AppState, token_hash: &str) -> ApiResult<AuthU
         state.tube.auth_cache.evict_user(&session.user.id);
         state.chat.disconnect_user_sessions(&session.user.id);
         state.syncplay.disconnect_user(&session.user.id);
+        state
+            .tube
+            .leave_all_parties_and_broadcast(&state.chat, &session.user.id);
         let mut drained = state.player.drain_user(&session.user.id);
         drained.extend(state.player.drain_session(token_hash));
         crate::player::spawn_teardown(state, drained);
@@ -762,6 +765,14 @@ async fn logout_handler(
             state
                 .syncplay
                 .disconnect_session(&session.user.id, &token_hash);
+            if !state
+                .chat
+                .has_other_session_connections(&session.user.id, &token_hash)
+            {
+                state
+                    .tube
+                    .leave_all_parties_and_broadcast(&state.chat, &session.user.id);
+            }
             state.player.invalidate_user_caches(&session.user.id);
             let handles = state.player.drain_session(&token_hash);
             let logouts = match state.crypto.decrypt_str(&session.jf_token_enc) {
@@ -939,6 +950,14 @@ async fn revoke_session_handler(
     state
         .syncplay
         .disconnect_session(&auth.session.user.id, &target.token_hash);
+    if !state
+        .chat
+        .has_other_session_connections(&auth.session.user.id, &target.token_hash)
+    {
+        state
+            .tube
+            .leave_all_parties_and_broadcast(&state.chat, &auth.session.user.id);
+    }
     let handles = state.player.drain_session(&target.token_hash);
     let logouts = match state.crypto.decrypt_str(&target.jf_token_enc) {
         Ok(jf_token) => vec![crate::player::DeferredJfLogout {

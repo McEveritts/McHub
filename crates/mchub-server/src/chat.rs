@@ -485,6 +485,23 @@ impl ChatHub {
         }
     }
 
+    /// Returns `true` when `user_id` still has at least one active WebSocket connection.
+    pub fn has_user_connections(&self, user_id: &str) -> bool {
+        let guard = self.user_conns.lock().unwrap_or_else(|e| e.into_inner());
+        guard.get(user_id).is_some_and(|conns| !conns.is_empty())
+    }
+
+    /// Returns `true` when `user_id` has an active WebSocket connection on any session other
+    /// than `exclude_session_hash`.
+    pub fn has_other_session_connections(&self, user_id: &str, exclude_session_hash: &str) -> bool {
+        let guard = self.user_conns.lock().unwrap_or_else(|e| e.into_inner());
+        guard.get(user_id).is_some_and(|conns| {
+            conns
+                .values()
+                .any(|entry| entry.session_hash != exclude_session_hash)
+        })
+    }
+
     /// Immediately disconnects every WebSocket connection belonging to `user_id`
     /// with close code 4001 (used on account suspension and McHub data deletion).
     pub fn disconnect_user_sessions(&self, user_id: &str) {
@@ -1528,9 +1545,31 @@ pub async fn ws_handler(
         }))
 }
 
+/// Removes a disconnected user from all Tube watch parties once their final WebSocket closes
+/// (must be declared BEFORE `_user_conn_guard` so reverse drop order runs this after the
+/// connection is removed from `ChatHub::user_conns`).
+struct TubePartyDisconnectGuard {
+    user_id: String,
+    state: Arc<AppState>,
+}
+
+impl Drop for TubePartyDisconnectGuard {
+    fn drop(&mut self) {
+        if !self.state.chat.has_user_connections(&self.user_id) {
+            self.state
+                .tube
+                .leave_all_parties_and_broadcast(&self.state.chat, &self.user_id);
+        }
+    }
+}
+
 async fn handle_ws(state: Arc<AppState>, mut auth: AuthUser, mut socket: WebSocket) {
     let uid = auth.session.user.id.clone();
     let conn_id = state.chat.next_connection_id();
+    let _tube_party_guard = TubePartyDisconnectGuard {
+        user_id: uid.clone(),
+        state: Arc::clone(&state),
+    };
     let (_presence_guard, online) = state.chat.register_connection(auth.session.user.clone());
     let (_user_conn_guard, mut user_rx, mut close_rx) = state.chat.register_user_channel(
         &uid,
@@ -2121,39 +2160,43 @@ async fn handle_ws(state: Arc<AppState>, mut auth: AuthUser, mut socket: WebSock
                                 channel_name,
                                 device_id,
                             }) => {
-                                if mchub_models::is_valid_yt_video_id(&video_id) {
-                                    let pos = position_secs.max(0) as f64;
-                                    let dur = duration_secs.max(0) as f64;
-                                    let completed = dur > 0.0
-                                        && (pos / dur >= 0.90 || (dur - pos) <= 30.0);
-                                    let db = state.db.clone();
+                                if state.config.tube.enabled
+                                    && mchub_models::is_valid_yt_video_id(&video_id)
+                                {
+                                    let valid_channel_id = channel_id
+                                        .map(|c| c.trim().to_string())
+                                        .filter(|c| mchub_models::is_valid_yt_channel_id(c));
+                                    let req = mchub_models::TubeProgressRequest {
+                                        video_id: video_id.clone(),
+                                        position_secs: position_secs.max(0) as f64,
+                                        duration_secs: duration_secs.max(0) as f64,
+                                        completed: None,
+                                        title,
+                                        channel_id: valid_channel_id,
+                                        channel_name,
+                                        device_id: Some(device_id),
+                                    };
+                                    let st = Arc::clone(&state);
                                     let uid_c = uid.clone();
-                                    let vid_c = video_id.clone();
-                                    let dev_c = device_id.clone();
-                                    let _ = tokio::task::spawn_blocking(move || {
-                                        let _ = db.upsert_tube_watch_progress(
-                                            &uid_c,
-                                            &vid_c,
-                                            pos,
-                                            dur,
-                                            completed,
-                                            title.as_deref(),
-                                            channel_id.as_deref(),
-                                            channel_name.as_deref(),
-                                            &dev_c,
-                                        );
+                                    let saved = tokio::task::spawn_blocking(move || {
+                                        if !st.db.is_user_tube_enabled(&uid_c)? {
+                                            return Ok(None);
+                                        }
+                                        st.tube.account.record_progress(&uid_c, &req)
                                     })
                                     .await;
-                                    state.chat.send_to_user(
-                                        &uid,
-                                        WsServerEvent::TubeProgressUpdated {
-                                            video_id,
-                                            position_secs: position_secs.max(0),
-                                            duration_secs: duration_secs.max(0),
-                                            completed,
-                                            origin_device_id: device_id,
-                                        },
-                                    );
+                                    if let Ok(Ok(Some(item))) = saved {
+                                        state.chat.send_to_user(
+                                            &uid,
+                                            WsServerEvent::TubeProgressUpdated {
+                                                video_id: item.video_id,
+                                                position_secs: item.position_secs.round() as i64,
+                                                duration_secs: item.duration_secs.round() as i64,
+                                                completed: item.completed,
+                                                origin_device_id: item.updated_by_device_id,
+                                            },
+                                        );
+                                    }
                                 }
                             }
                             Err(_) => {

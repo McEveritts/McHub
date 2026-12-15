@@ -1529,7 +1529,7 @@ fn WatchInfo(watch: TubeWatchResponse) -> impl IntoView {
             )),
         );
     };
-    let archive = move |_| {
+    let archive = Callback::new(move |_: web_sys::MouseEvent| {
         if archive_busy.get_untracked() {
             return;
         }
@@ -1553,7 +1553,7 @@ fn WatchInfo(watch: TubeWatchResponse) -> impl IntoView {
                 }
             }
         });
-    };
+    });
     let copy_link = move |_| {
         let id = copy_id.clone();
         spawn_local(async move {
@@ -1673,15 +1673,20 @@ fn WatchInfo(watch: TubeWatchResponse) -> impl IntoView {
                     <Icon name=IconName::Users />
                     {move || if tube.party.with(Option::is_some) { "Party" } else { "Watch party" }}
                 </button>
-                <button
-                    type="button"
-                    class="af-v2-btn af-v2-btn--sm"
-                    disabled=move || archive_busy.get()
-                    on:click=archive
-                >
-                    <Icon name=IconName::HardDrive />
-                    "Save to Jellyfin"
-                </button>
+                <Show when=move || {
+                    app.session
+                        .with(|s| s.as_ref().is_some_and(|s| s.user.is_admin))
+                }>
+                    <button
+                        type="button"
+                        class="af-v2-btn af-v2-btn--sm"
+                        disabled=move || archive_busy.get()
+                        on:click=move |ev| archive.run(ev)
+                    >
+                        <Icon name=IconName::HardDrive />
+                        "Save to Jellyfin"
+                    </button>
+                </Show>
                 <button type="button" class="af-v2-icon-btn" aria-label="Copy link" title="Copy link" on:click=copy_link>
                     <Icon name=IconName::Link />
                 </button>

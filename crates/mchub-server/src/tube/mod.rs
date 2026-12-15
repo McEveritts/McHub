@@ -199,10 +199,60 @@ pub fn decode_remote_img_ref(id: &str) -> Option<String> {
     allowed_remote_img_url(&raw)
 }
 
-/// Passes through already-local tube URLs and signs allowlisted remote image URLs.
+/// Validates a local `/api/hub/tube/img/{kind}/{id}[?sig=<32 hex>]` path strictly:
+/// rejects `%`-encoding (such as `%2e%2e`), extra path segments, non-image kinds, and
+/// unexpected query parameters so stored image URLs can never pivot to another API route.
+pub fn is_safe_local_img_url(raw: &str) -> bool {
+    let Some(rest) = raw
+        .strip_prefix(IMG_ROUTE_PREFIX)
+        .and_then(|s| s.strip_prefix('/'))
+    else {
+        return false;
+    };
+    if raw.contains('%') || raw.contains("..") || raw.contains('\\') || raw.contains('#') {
+        return false;
+    }
+    let (path, query) = match rest.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (rest, None),
+    };
+    let Some((kind, id)) = path.split_once('/') else {
+        return false;
+    };
+    if id.is_empty() || id.contains('/') {
+        return false;
+    }
+    let valid_id = match kind {
+        IMG_KIND_VIDEO | IMG_KIND_DEMO_AVATAR | IMG_KIND_DEMO_BANNER => {
+            id.len() <= 64
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        }
+        IMG_KIND_REMOTE => {
+            id.len() <= 2048
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                && decode_remote_img_ref(id).is_some()
+        }
+        _ => false,
+    };
+    if !valid_id {
+        return false;
+    }
+    match query {
+        None => true,
+        Some(q) => q.strip_prefix("sig=").is_some_and(|sig| {
+            sig.len() == 32 && sig.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        }),
+    }
+}
+
+/// Passes through validated local `/api/hub/tube/img/*` URLs and signs allowlisted remote image URLs.
 pub fn proxied_img_url(crypto: &Crypto, raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.starts_with("/api/hub/tube/") {
+    if is_safe_local_img_url(trimmed) {
         return Some(trimmed.to_string());
     }
     signed_remote_img_url(crypto, trimmed)
@@ -210,8 +260,8 @@ pub fn proxied_img_url(crypto: &Crypto, raw: &str) -> Option<String> {
 
 /// Normalizes a client- or upstream-supplied image URL for storage: signed remote proxy URLs
 /// are decoded back to their upstream URL (so stored data survives key rotation), allowlisted
-/// upstream URLs are kept, local `/api/hub/tube/img/` paths are kept verbatim, and anything
-/// else is dropped.
+/// upstream URLs are kept, validated local `/api/hub/tube/img/` paths are kept verbatim, and
+/// anything else is dropped.
 pub fn normalize_stored_img_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 2048 {
@@ -219,16 +269,17 @@ pub fn normalize_stored_img_url(raw: &str) -> Option<String> {
     }
     let remote_prefix = format!("{IMG_ROUTE_PREFIX}/{IMG_KIND_REMOTE}/");
     if let Some(rest) = trimmed.strip_prefix(&remote_prefix) {
+        if trimmed.contains('%') || trimmed.contains("..") {
+            return None;
+        }
         let id = rest.split('?').next().unwrap_or_default();
-        let id = urlencoding::decode(id).ok()?;
-        return decode_remote_img_ref(&id);
+        if id.contains('/') {
+            return None;
+        }
+        return decode_remote_img_ref(id);
     }
     if trimmed.starts_with(IMG_ROUTE_PREFIX) {
-        let safe = !trimmed.contains("..")
-            && trimmed
-                .chars()
-                .all(|c| c.is_ascii_graphic() && !matches!(c, '"' | '\'' | '<' | '>' | '\\'));
-        return safe.then(|| trimmed.to_string());
+        return is_safe_local_img_url(trimmed).then(|| trimmed.to_string());
     }
     allowed_remote_img_url(trimmed)
 }
@@ -299,10 +350,17 @@ mod tests {
             decode_remote_img_ref(id).as_deref(),
             Some("https://yt3.ggpht.com/abc=s88")
         );
+        let signed_vi = signed_img_url(&crypto, IMG_KIND_VIDEO, "dQw4w9WgXcQ");
         assert_eq!(
-            proxied_img_url(&crypto, "/api/hub/tube/img/vi/x?sig=1").as_deref(),
-            Some("/api/hub/tube/img/vi/x?sig=1")
+            proxied_img_url(&crypto, &signed_vi).as_deref(),
+            Some(signed_vi.as_str())
         );
+        // Encoded traversal and arbitrary `/api/hub/tube/*` paths must be rejected.
+        assert!(normalize_stored_img_url("/api/hub/tube/img/%2e%2e/watch/dQw4w9WgXcQ").is_none());
+        assert!(proxied_img_url(&crypto, "/api/hub/tube/img/%2e%2e/watch/dQw4w9WgXcQ").is_none());
+        assert!(proxied_img_url(&crypto, "/api/hub/tube/watch/dQw4w9WgXcQ?refresh=1").is_none());
+        assert!(normalize_stored_img_url("/api/hub/tube/img/vi/abc?sig=nothex").is_none());
+        assert!(normalize_stored_img_url("/api/hub/tube/img/evil/abc").is_none());
     }
 
     #[test]

@@ -675,7 +675,11 @@ impl Db {
                      ELSE tube_watch.position_secs
                  END,
                  duration_secs = CASE WHEN excluded.duration_secs > 0 THEN excluded.duration_secs ELSE tube_watch.duration_secs END,
-                 completed = CASE WHEN excluded.completed = 1 THEN 1 ELSE tube_watch.completed END,
+                 completed = CASE
+                     WHEN excluded.completed = 1 THEN 1
+                     WHEN excluded.duration_secs > 0 AND excluded.position_secs < excluded.duration_secs * 0.9 AND excluded.watched_at >= tube_watch.watched_at THEN 0
+                     ELSE tube_watch.completed
+                 END,
                  title = CASE WHEN excluded.title <> '' THEN excluded.title ELSE tube_watch.title END,
                  channel_id = CASE WHEN excluded.channel_id <> '' THEN excluded.channel_id ELSE tube_watch.channel_id END,
                  channel_name = CASE WHEN excluded.channel_name <> '' THEN excluded.channel_name ELSE tube_watch.channel_name END,

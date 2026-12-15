@@ -35,7 +35,6 @@ pub const FEED_STALE_AFTER_SECS: i64 = 6 * 3_600;
 
 const POLL_HOT_SECS: i64 = 15 * 60;
 const POLL_WARM_SECS: i64 = 60 * 60;
-const POLL_COLD_SECS: i64 = 360 * 60;
 const POLL_MAX_BACKOFF_SECS: i64 = 24 * 3_600;
 const CLIENT_BASE_BACKOFF_SECS: i64 = 30;
 const CLIENT_MAX_BACKOFF_SECS: i64 = 30 * 60;
@@ -377,17 +376,21 @@ pub struct CachePruneStats {
 /// Adaptive feed poll interval: uploads `<24h` old poll every 15m, `<7d` every 60m, else 360m
 /// (unknown upload age = 60m). Failures back off exponentially (×2 per failure, max 24h) and
 /// `jitter_unit ∈ [-1, 1]` spreads the result by ±10%.
-pub fn adaptive_poll_interval_secs(
+pub fn adaptive_poll_interval_secs_with_base(
     last_upload_at: Option<i64>,
     now: i64,
     poll_failures: u32,
     jitter_unit: f64,
+    warm_secs: i64,
 ) -> i64 {
+    let warm = warm_secs.clamp(15 * 60, 12 * 3_600);
+    let hot = (warm / 4).max(POLL_HOT_SECS).min(warm);
+    let cold = warm.saturating_mul(6).min(POLL_MAX_BACKOFF_SECS);
     let base = match last_upload_at {
-        Some(at) if now - at < 86_400 => POLL_HOT_SECS,
-        Some(at) if now - at < 7 * 86_400 => POLL_WARM_SECS,
-        Some(_) => POLL_COLD_SECS,
-        None => POLL_WARM_SECS,
+        Some(at) if now - at < 86_400 => hot,
+        Some(at) if now - at < 7 * 86_400 => warm,
+        Some(_) => cold,
+        None => warm,
     };
     let backoff = if poll_failures == 0 {
         base
@@ -402,6 +405,21 @@ pub fn adaptive_poll_interval_secs(
     };
     let spread = (backoff as f64 * 0.10 * jitter).round() as i64;
     (backoff + spread).max(60)
+}
+
+pub fn adaptive_poll_interval_secs(
+    last_upload_at: Option<i64>,
+    now: i64,
+    poll_failures: u32,
+    jitter_unit: f64,
+) -> i64 {
+    adaptive_poll_interval_secs_with_base(
+        last_upload_at,
+        now,
+        poll_failures,
+        jitter_unit,
+        POLL_WARM_SECS,
+    )
 }
 
 /// Deterministic jitter in `[-1, 1]` derived from the channel id and wall clock.
@@ -442,6 +460,7 @@ fn non_empty(raw: Option<&str>) -> Option<&str> {
 pub struct TubeCache {
     pool: Pool<SqliteConnectionManager>,
     path: PathBuf,
+    warm_poll_secs: i64,
 }
 
 impl TubeCache {
@@ -467,10 +486,20 @@ impl TubeCache {
         let cache = Self {
             pool,
             path: path.to_path_buf(),
+            warm_poll_secs: POLL_WARM_SECS,
         };
         cache.init_schema()?;
         crate::db::tighten_db_file_permissions(path);
         Ok(cache)
+    }
+
+    /// Configures the base ("warm") adaptive poll cadence from `TUBE_FEED_POLL_MINUTES`.
+    pub fn with_poll_minutes(mut self, minutes: u64) -> Self {
+        let secs = i64::try_from(minutes.clamp(15, 720))
+            .unwrap_or(60)
+            .saturating_mul(60);
+        self.warm_poll_secs = secs;
+        self
     }
 
     pub fn path(&self) -> &Path {
@@ -1032,11 +1061,12 @@ impl TubeCache {
             u32::try_from(failures.saturating_add(1)).unwrap_or(u32::MAX)
         };
         let next = now
-            + adaptive_poll_interval_secs(
+            + adaptive_poll_interval_secs_with_base(
                 last_upload,
                 now,
                 failures,
                 jitter_unit_for(channel_id, now),
+                self.warm_poll_secs,
             );
         tx.execute(
             "UPDATE tube_channels SET next_poll_at = ?2, poll_failures = ?3, updated_at = ?4
@@ -1187,15 +1217,36 @@ impl TubeCache {
         cursor: Option<&FeedCursor>,
         limit: usize,
     ) -> ApiResult<FeedPage> {
+        self.feed_page_filtered(channel_ids, None, cursor, limit)
+    }
+
+    /// Keyset-paginated subscription feed with an optional SQL-level `kind` filter applied
+    /// before `LIMIT` so filtered tabs (Shorts / Live) always fill a full page.
+    pub fn feed_page_filtered(
+        &self,
+        channel_ids: &[String],
+        kinds: Option<&[TubeVideoKind]>,
+        cursor: Option<&FeedCursor>,
+        limit: usize,
+    ) -> ApiResult<FeedPage> {
         let limit = limit.clamp(1, 200);
         if channel_ids.is_empty() {
             return Ok(FeedPage::default());
         }
+        let kinds_json: Option<String> = match kinds {
+            Some([]) => return Ok(FeedPage::default()),
+            Some(list) => {
+                let strs: Vec<String> = list.iter().map(|k| k.as_str().to_string()).collect();
+                Some(json_array(&strs)?)
+            }
+            None => None,
+        };
         let conn = self.conn()?;
         let mut stmt = conn.prepare(&format!(
             "{FEED_SELECT}
              WHERE v.channel_id IN (SELECT value FROM json_each(?1))
                AND (?2 IS NULL OR v.published_at < ?2 OR (v.published_at = ?2 AND v.video_id < ?3))
+               AND (?5 IS NULL OR v.kind IN (SELECT value FROM json_each(?5)))
              ORDER BY v.published_at DESC, v.video_id DESC
              LIMIT ?4"
         ))?;
@@ -1205,7 +1256,8 @@ impl TubeCache {
                 json_array(channel_ids)?,
                 cursor.map(|c| c.published_at),
                 cursor.map(|c| c.video_id.as_str()),
-                fetch
+                fetch,
+                kinds_json.as_deref()
             ],
             map_feed_row,
         )?;

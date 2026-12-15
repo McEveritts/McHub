@@ -302,6 +302,15 @@ impl TubePartyHub {
         out
     }
 
+    /// Active (non-empty) rooms that `user_id` is currently a participant in (so private
+    /// invite codes of other rooms are never enumerated to non-members).
+    pub fn list_rooms_for_user(&self, user_id: &str) -> Vec<TubePartyRoomState> {
+        self.list_rooms()
+            .into_iter()
+            .filter(|r| r.participants.iter().any(|p| p.user_id == user_id))
+            .collect()
+    }
+
     /// Rooms that `user_id` currently participates in.
     pub fn rooms_for_user(&self, user_id: &str) -> Vec<TubePartyRoomState> {
         self.lock()

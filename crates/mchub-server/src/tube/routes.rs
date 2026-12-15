@@ -612,7 +612,15 @@ async fn manifest_handler(
     let sealable = |f: &mchub_youtube::MediaFormat| sealed.contains_key(&(f.itag, f.xtags_hash()));
     watch.selection.video.retain(sealable);
     watch.selection.audio.retain(sealable);
-    let tracks = MpdTextTrack::from_captions(&watch.player.captions, |c| {
+    let prefs = load_prefs_or_default(&state, &auth.user_id).await;
+    let filtered_captions: Vec<_> = watch
+        .player
+        .captions
+        .iter()
+        .filter(|c| prefs.captions_allow_auto || !c.is_auto)
+        .cloned()
+        .collect();
+    let tracks = MpdTextTrack::from_captions(&filtered_captions, |c| {
         caption_proxy_url(&video_id, &c.lang, c.is_auto)
     });
     let mpd = watch
@@ -1112,6 +1120,9 @@ async fn feed_handler(
         };
         let st = Arc::clone(&state);
         let ids = channel_ids.clone();
+        let kinds_filter: Option<Vec<TubeVideoKind>> = kinds
+            .as_ref()
+            .map(|set| set.iter().copied().collect::<Vec<_>>());
         let (page, cache_health) = blocking(move || {
             let now = now_unix();
             let cache = &st.tube.cache;
@@ -1119,7 +1130,12 @@ async fn feed_handler(
                 return Ok((Default::default(), Default::default()));
             }
             cache.ensure_channels(&ids, now)?;
-            let page = cache.feed_page(&ids, parsed_cursor.as_ref(), FEED_PAGE_SIZE)?;
+            let page = cache.feed_page_filtered(
+                &ids,
+                kinds_filter.as_deref(),
+                parsed_cursor.as_ref(),
+                FEED_PAGE_SIZE,
+            )?;
             let health = cache.feed_health_for(&ids, now)?;
             Ok((page, health))
         })
@@ -1269,22 +1285,10 @@ async fn subscribe_handler(
             }
         }
         let item = st.tube.account.subscribe(&uid, &req)?;
+        // Schedule the channel in the shared feed cache without letting client-supplied
+        // fields overwrite other subscribers' cached channel metadata (only RSS / InnerTube
+        // enrichment writes shared `tube_channels` metadata).
         cache.ensure_channels(std::slice::from_ref(&req.channel_id), now)?;
-        cache.upsert_channel(
-            &super::cache::ChannelMetaUpdate {
-                channel_id: req.channel_id.clone(),
-                name: req.name.clone().filter(|n| !n.trim().is_empty()),
-                handle: req.handle.clone(),
-                avatar_url: req
-                    .avatar_url
-                    .as_deref()
-                    .and_then(super::normalize_stored_img_url),
-                verified: req.verified,
-                subscriber_count_text: None,
-                enriched: false,
-            },
-            now,
-        )?;
         Ok(item)
     })
     .await?;
@@ -1842,11 +1846,26 @@ async fn sponsorblock_vote_handler(
     auth: TubeAuthUser,
     Json(req): Json<SponsorVoteRequest>,
 ) -> ApiResult<Json<Value>> {
+    if let Err(retry) = state
+        .tube
+        .sponsorblock_write_limiter
+        .check_and_record(&auth.user_id)
+    {
+        return Err(ApiError::TooManyRequests(format!(
+            "Too many SponsorBlock requests; try again in {retry}s"
+        )));
+    }
     if !matches!(req.vote_type, 0 | 1 | 20) {
         return Err(ApiError::BadRequest("vote_type must be 0, 1 or 20".into()));
     }
     let uuid = req.uuid.trim().to_string();
-    if uuid.is_empty() || uuid.len() > 128 || !uuid.chars().all(|c| c.is_ascii_alphanumeric()) {
+    let valid_uuid = !uuid.is_empty()
+        && uuid.len() <= 128
+        && !uuid.starts_with('-')
+        && !uuid.ends_with('-')
+        && !uuid.contains("--")
+        && uuid.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    if !valid_uuid {
         return Err(ApiError::BadRequest("Invalid segment id".into()));
     }
     if state.config.demo_mode {
@@ -1868,6 +1887,15 @@ async fn sponsorblock_submit_handler(
     auth: TubeAuthUser,
     Json(req): Json<SponsorSubmitRequest>,
 ) -> ApiResult<Json<Value>> {
+    if let Err(retry) = state
+        .tube
+        .sponsorblock_write_limiter
+        .check_and_record(&auth.user_id)
+    {
+        return Err(ApiError::TooManyRequests(format!(
+            "Too many SponsorBlock requests; try again in {retry}s"
+        )));
+    }
     validate_submission(&req)?;
     if state.config.demo_mode {
         return Ok(Json(json!({ "ok": true, "demo": true, "uuids": [] })));
@@ -1894,9 +1922,9 @@ fn party_code(raw: &str) -> ApiResult<String> {
 
 async fn list_parties_handler(
     State(state): AppStateRef,
-    _auth: TubeAuthUser,
+    auth: TubeAuthUser,
 ) -> Json<Vec<TubePartyRoomState>> {
-    Json(state.tube.party.list_rooms())
+    Json(state.tube.party.list_rooms_for_user(&auth.user_id))
 }
 
 async fn create_party_handler(
@@ -1983,12 +2011,18 @@ async fn create_archive_handler(
     auth: TubeAuthUser,
     Json(req): Json<TubeArchiveRequest>,
 ) -> ApiResult<(StatusCode, Json<TubeArchiveJob>)> {
+    if !auth.user.is_admin {
+        return Err(ApiError::Forbidden(
+            "Administrator privileges required to archive videos to Jellyfin".into(),
+        ));
+    }
     require_video_id(&req.video_id)?;
     let audio_only = req.audio_only.unwrap_or(false);
     let chunk = state.config.tube.range_chunk_bytes.max(64 * 1024);
     let opts =
         ArchiveRunOptions::from_config(&state.config.tube, state.config.demo_mode, audio_only)
-            .with_downloader(state.tube.archive_downloader(chunk));
+            .with_downloader(state.tube.archive_downloader(chunk))
+            .with_concurrency_limit(Arc::clone(&state.tube.archive_slots));
     if !opts.is_configured() {
         return Err(ApiError::with_code(
             StatusCode::SERVICE_UNAVAILABLE,

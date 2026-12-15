@@ -4,7 +4,10 @@
 //! RSS circuit breaker, and the native "Save to Jellyfin" downloader.
 
 use super::account::TubeAccountStore;
-use super::archive::{sanitize_path_component, TubeArchiveDownloader, TubeArchiveStore};
+use super::archive::{
+    sanitize_path_component, TubeArchiveDownloader, TubeArchiveStore,
+    TUBE_ARCHIVE_MAX_GLOBAL_CONCURRENT,
+};
 use super::cache::{ThumbDiskCache, TubeCache};
 use super::dearrow::BrandingClient;
 use super::party::TubePartyHub;
@@ -585,6 +588,8 @@ pub struct TubeService {
     pub rss_breaker: Arc<Mutex<RssBreakerState>>,
     pub feed_refresh_limiter: LoginRateLimiter,
     pub search_limiter: LoginRateLimiter,
+    pub sponsorblock_write_limiter: LoginRateLimiter,
+    pub archive_slots: Arc<Semaphore>,
     pub remints: FormatRemintCache,
     pub demo_mode: bool,
     shutdown_tx: watch::Sender<bool>,
@@ -690,7 +695,9 @@ impl TubeService {
         http: reqwest::Client,
     ) -> anyhow::Result<Self> {
         let tube_cfg = &config.tube;
-        let cache = TubeCache::open(&config.data_dir).context("Failed to open tube cache")?;
+        let cache = TubeCache::open(&config.data_dir)
+            .context("Failed to open tube cache")?
+            .with_poll_minutes(tube_cfg.feed_poll_minutes);
         let thumbs = ThumbDiskCache::open(&config.data_dir)
             .context("Failed to open tube thumbnail cache")?;
         let engine = build_engine(tube_cfg)?;
@@ -715,6 +722,8 @@ impl TubeService {
             rss_breaker: Arc::new(Mutex::new(RssBreakerState::default())),
             feed_refresh_limiter: LoginRateLimiter::new(1, Duration::from_secs(60)),
             search_limiter: LoginRateLimiter::new(30, Duration::from_secs(60)),
+            sponsorblock_write_limiter: LoginRateLimiter::new(15, Duration::from_secs(60)),
+            archive_slots: Arc::new(Semaphore::new(TUBE_ARCHIVE_MAX_GLOBAL_CONCURRENT)),
             remints: FormatRemintCache::default(),
             demo_mode: config.demo_mode,
             shutdown_tx,
@@ -758,10 +767,19 @@ impl TubeService {
         tripped
     }
 
+    /// Removes `user_id` from every watch party and notifies remaining participants
+    /// (including any host handoff).
+    pub fn leave_all_parties_and_broadcast(&self, chat: &crate::chat::ChatHub, user_id: &str) {
+        for room in self.party.leave_all_rooms(user_id) {
+            TubePartyHub::broadcast_room_state_to(chat, &room, &[user_id]);
+        }
+    }
+
     /// Native archive downloader backed by this engine.
     pub fn archive_downloader(&self, chunk_bytes: u64) -> Arc<dyn TubeArchiveDownloader> {
         Arc::new(EngineArchiveDownloader {
             engine: self.engine.clone(),
+            stream_guard: self.stream_guard.clone(),
             chunk_bytes: chunk_bytes.max(256 * 1024),
             shutdown: self.shutdown_rx(),
         })
@@ -775,6 +793,7 @@ impl TubeService {
 /// Downloads one stream through [`DirectRangeStreamSource`] into `TUBE_ARCHIVE_DIR`.
 pub struct EngineArchiveDownloader {
     engine: YouTubeEngine,
+    stream_guard: TubeStreamGuard,
     chunk_bytes: u64,
     shutdown: watch::Receiver<bool>,
 }
@@ -818,6 +837,11 @@ impl EngineArchiveDownloader {
         target_dir: &Path,
         audio_only: bool,
     ) -> Result<PathBuf, String> {
+        let _stream_permit = self
+            .stream_guard
+            .acquire(&job.user_id, &format!("archive:{}", job.id))
+            .await
+            .map_err(|_| "Too many active YouTube streams; retry shortly".to_string())?;
         let watch = self
             .engine
             .extract_watch_with(&job.video_id, true, Lane::Background)

@@ -648,7 +648,7 @@ impl TubeAccountStore {
         if duration > 0.0 {
             position = position.min(duration);
         }
-        let completed = req.completed == Some(true) || is_watch_completed(position, duration);
+        let completed = is_watch_completed(position, duration);
         let channel_id = optional_channel_id(req.channel_id.as_deref())?;
         let title = req.title.as_deref().map(|t| clean_text(t, MAX_TITLE_CHARS));
         let channel_name = req
@@ -1874,6 +1874,18 @@ mod tests {
             .unwrap();
         assert!(!stored.completed);
         assert_eq!(stored.position_secs, 50.0);
+        let done = store
+            .record_progress("u1", &progress("vid00000001", 590.0, 600.0))
+            .unwrap()
+            .unwrap();
+        assert!(done.completed);
+        // Rewatching from an earlier position un-completes the video so resume works again.
+        let rewatched = store
+            .record_progress("u1", &progress("vid00000001", 120.0, 600.0))
+            .unwrap()
+            .unwrap();
+        assert!(!rewatched.completed);
+        // Re-finish it so downstream assertions below observe completed = true.
         let done = store
             .record_progress("u1", &progress("vid00000001", 590.0, 600.0))
             .unwrap()

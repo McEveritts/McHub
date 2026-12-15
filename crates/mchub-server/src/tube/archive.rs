@@ -17,12 +17,16 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 pub const TUBE_ARCHIVE_MAX_ACTIVE_PER_USER: usize = 3;
+pub const TUBE_ARCHIVE_MAX_GLOBAL_CONCURRENT: usize = 2;
+pub const TUBE_ARCHIVE_DAILY_QUOTA: usize = 20;
 pub const TUBE_ARCHIVE_LIST_LIMIT: usize = 100;
 pub const TUBE_ARCHIVE_HOOK_TIMEOUT: Duration = Duration::from_secs(2 * 3_600);
 pub const TUBE_ARCHIVE_DEMO_DELAY: Duration = Duration::from_millis(1_500);
 const OUTPUT_TAIL_BYTES: usize = 8 * 1024;
 const MAX_DETAIL_CHARS: usize = 500;
-const MAX_COMPONENT_CHARS: usize = 120;
+/// Kept well below Linux/macOS `NAME_MAX` (255 bytes) so appending ` [videoId].mp4.part`
+/// never trips `ENAMETOOLONG` even for multi-byte CJK / emoji titles.
+const MAX_COMPONENT_BYTES: usize = 180;
 const DEMO_ARCHIVE_ROOT: &str = "/media/youtube";
 /// Environment variables forwarded to the hook process (everything else is scrubbed).
 const HOOK_ENV_PASSTHROUGH: [&str; 5] = ["PATH", "HOME", "LANG", "LC_ALL", "TMPDIR"];
@@ -51,6 +55,8 @@ pub struct ArchiveRunOptions {
     pub demo_delay: Duration,
     pub downloader: Option<Arc<dyn TubeArchiveDownloader>>,
     pub on_update: Option<ArchiveUpdateFn>,
+    /// Optional server-wide concurrency cap shared across all archive jobs.
+    pub concurrency_limit: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 impl ArchiveRunOptions {
@@ -64,6 +70,7 @@ impl ArchiveRunOptions {
             demo_delay: TUBE_ARCHIVE_DEMO_DELAY,
             downloader: None,
             on_update: None,
+            concurrency_limit: None,
         }
     }
 
@@ -74,6 +81,11 @@ impl ArchiveRunOptions {
 
     pub fn with_on_update(mut self, on_update: ArchiveUpdateFn) -> Self {
         self.on_update = Some(on_update);
+        self
+    }
+
+    pub fn with_concurrency_limit(mut self, limit: Arc<tokio::sync::Semaphore>) -> Self {
+        self.concurrency_limit = Some(limit);
         self
     }
 
@@ -128,6 +140,18 @@ impl TubeArchiveStore {
         if usize::try_from(active).unwrap_or(usize::MAX) >= TUBE_ARCHIVE_MAX_ACTIVE_PER_USER {
             return Err(ApiError::TooManyRequests(format!(
                 "At most {TUBE_ARCHIVE_MAX_ACTIVE_PER_USER} archive jobs may run at once"
+            )));
+        }
+        let cutoff = (chrono::Utc::now() - chrono::Duration::hours(24))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let daily: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM tube_archive_jobs WHERE user_id = ?1 AND created_at >= ?2",
+            params![user_id, cutoff],
+            |r| r.get(0),
+        )?;
+        if usize::try_from(daily).unwrap_or(usize::MAX) >= TUBE_ARCHIVE_DAILY_QUOTA {
+            return Err(ApiError::TooManyRequests(format!(
+                "Daily archive quota reached ({TUBE_ARCHIVE_DAILY_QUOTA} jobs per 24 hours)"
             )));
         }
         let id = uuid::Uuid::new_v4().to_string();
@@ -247,20 +271,24 @@ fn map_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<TubeArchiveJob> {
     })
 }
 
-/// Makes a single safe path component (no separators, reserved characters, or dot-only names).
+/// Makes a single safe path component (no separators, reserved characters, dot-only names,
+/// or UTF-8 byte lengths that could push the final filename over `NAME_MAX`).
 pub fn sanitize_path_component(raw: &str) -> String {
-    let mapped: String = raw
-        .chars()
-        .map(|c| {
-            if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
-                '_'
-            } else {
-                c
-            }
-        })
-        .take(MAX_COMPONENT_CHARS)
-        .collect();
-    let trimmed = mapped.trim().trim_matches('.').trim();
+    let mut out = String::new();
+    for c in raw.chars() {
+        let mapped = if c.is_control()
+            || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        {
+            '_'
+        } else {
+            c
+        };
+        if out.len() + mapped.len_utf8() > MAX_COMPONENT_BYTES {
+            break;
+        }
+        out.push(mapped);
+    }
+    let trimmed = out.trim().trim_matches('.').trim();
     if trimmed.is_empty() {
         "Unknown".to_string()
     } else {
@@ -468,13 +496,19 @@ async fn run_hook(
         .map(str::trim)
         .rfind(|l| !l.is_empty())
         .map(PathBuf::from);
-    let output_path = target.map(|(root, target_dir)| {
-        reported
-            .and_then(|p| contained_path(root, &p))
-            .unwrap_or_else(|| target_dir.clone())
-            .display()
-            .to_string()
-    });
+    let output_path = match (target, reported) {
+        (Some((root, target_dir)), Some(p)) => {
+            let root = root.clone();
+            let target_dir = target_dir.clone();
+            let checked = tokio::task::spawn_blocking(move || contained_path(&root, &p))
+                .await
+                .ok()
+                .flatten();
+            Some(checked.unwrap_or(target_dir).display().to_string())
+        }
+        (Some((_, target_dir)), None) => Some(target_dir.display().to_string()),
+        (None, _) => None,
+    };
     Ok(HookOutcome {
         output_path,
         detail: "Archived via TUBE_ARCHIVE_HOOK_CMD".into(),
@@ -487,6 +521,38 @@ fn notify(opts: &ArchiveRunOptions, job: Option<&TubeArchiveJob>) {
     }
 }
 
+async fn persist_status(
+    store: &TubeArchiveStore,
+    opts: &ArchiveRunOptions,
+    job_id: &str,
+    status: TubeArchiveStatus,
+    detail: Option<&str>,
+    path: Option<&str>,
+) -> Option<TubeArchiveJob> {
+    let store = store.clone();
+    let id = job_id.to_string();
+    let detail_owned = detail.map(str::to_string);
+    let path_owned = path.map(str::to_string);
+    match tokio::task::spawn_blocking(move || {
+        store.update_job_status(&id, status, detail_owned.as_deref(), path_owned.as_deref())
+    })
+    .await
+    {
+        Ok(Ok(updated)) => {
+            notify(opts, updated.as_ref());
+            updated
+        }
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, job_id = %job_id, "Failed to persist archive job status");
+            None
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, job_id = %job_id, "Archive status persist task panicked");
+            None
+        }
+    }
+}
+
 /// Runs one archive job to completion, persisting every status transition. Returns the final
 /// job state (falls back to the input job if the row vanished).
 pub async fn run_archive_job(
@@ -494,20 +560,35 @@ pub async fn run_archive_job(
     job: TubeArchiveJob,
     opts: &ArchiveRunOptions,
 ) -> TubeArchiveJob {
-    let persist = |status: TubeArchiveStatus, detail: Option<&str>, path: Option<&str>| match store
-        .update_job_status(&job.id, status, detail, path)
-    {
-        Ok(updated) => {
-            notify(opts, updated.as_ref());
-            updated
-        }
-        Err(err) => {
-            tracing::warn!(error = %err, job_id = %job.id, "Failed to persist archive job status");
-            None
-        }
+    // Acquire the optional global concurrency slot before flipping the job to Running.
+    let _global_permit = match &opts.concurrency_limit {
+        Some(sem) => match sem.clone().acquire_owned().await {
+            Ok(permit) => Some(permit),
+            Err(_) => {
+                return persist_status(
+                    store,
+                    opts,
+                    &job.id,
+                    TubeArchiveStatus::Failed,
+                    Some("Server is shutting down"),
+                    None,
+                )
+                .await
+                .unwrap_or(job);
+            }
+        },
+        None => None,
     };
 
-    persist(TubeArchiveStatus::Running, Some("Archiving…"), None);
+    persist_status(
+        store,
+        opts,
+        &job.id,
+        TubeArchiveStatus::Running,
+        Some("Archiving…"),
+        None,
+    )
+    .await;
 
     if opts.demo_mode {
         tokio::time::sleep(opts.demo_delay).await;
@@ -522,21 +603,51 @@ pub async fn run_archive_job(
             sanitize_path_component(&job.title),
             job.video_id
         );
-        return persist(
+        return persist_status(
+            store,
+            opts,
+            &job.id,
             TubeArchiveStatus::Completed,
             Some("Demo mode: archive simulated"),
             Some(&simulated),
         )
+        .await
         .unwrap_or(job);
     }
 
-    let target = match opts.archive_dir.as_deref() {
-        Some(dir) => match prepare_target_dir(dir, &job.channel_name) {
-            Ok(t) => Some(t),
-            Err(err) => {
-                return persist(TubeArchiveStatus::Failed, Some(&err), None).unwrap_or(job);
+    let target = match opts.archive_dir.clone() {
+        Some(dir) => {
+            let channel_name = job.channel_name.clone();
+            match tokio::task::spawn_blocking(move || prepare_target_dir(&dir, &channel_name)).await
+            {
+                Ok(Ok(t)) => Some(t),
+                Ok(Err(err)) => {
+                    return persist_status(
+                        store,
+                        opts,
+                        &job.id,
+                        TubeArchiveStatus::Failed,
+                        Some(&err),
+                        None,
+                    )
+                    .await
+                    .unwrap_or(job);
+                }
+                Err(err) => {
+                    let msg = format!("Failed to prepare archive directory: {err}");
+                    return persist_status(
+                        store,
+                        opts,
+                        &job.id,
+                        TubeArchiveStatus::Failed,
+                        Some(&msg),
+                        None,
+                    )
+                    .await
+                    .unwrap_or(job);
+                }
             }
-        },
+        }
         None => None,
     };
 
@@ -549,10 +660,17 @@ pub async fn run_archive_job(
         }
     } else if let (Some(downloader), Some((root, target_dir))) = (&opts.downloader, &target) {
         match downloader.download(&job, target_dir, opts.audio_only).await {
-            Ok(path) => match contained_path(root, &path) {
-                Some(p) => Ok((Some(p.display().to_string()), "Archived".into())),
-                None => Err("Downloader wrote outside TUBE_ARCHIVE_DIR".into()),
-            },
+            Ok(path) => {
+                let root = root.clone();
+                let checked = tokio::task::spawn_blocking(move || contained_path(&root, &path))
+                    .await
+                    .ok()
+                    .flatten();
+                match checked {
+                    Some(p) => Ok((Some(p.display().to_string()), "Archived".into())),
+                    None => Err("Downloader wrote outside TUBE_ARCHIVE_DIR".into()),
+                }
+            }
             Err(err) => Err(err),
         }
     } else if opts.downloader.is_some() {
@@ -562,10 +680,26 @@ pub async fn run_archive_job(
     };
 
     match result {
-        Ok((path, detail)) => {
-            persist(TubeArchiveStatus::Completed, Some(&detail), path.as_deref()).unwrap_or(job)
-        }
-        Err(err) => persist(TubeArchiveStatus::Failed, Some(&err), None).unwrap_or(job),
+        Ok((path, detail)) => persist_status(
+            store,
+            opts,
+            &job.id,
+            TubeArchiveStatus::Completed,
+            Some(&detail),
+            path.as_deref(),
+        )
+        .await
+        .unwrap_or(job),
+        Err(err) => persist_status(
+            store,
+            opts,
+            &job.id,
+            TubeArchiveStatus::Failed,
+            Some(&err),
+            None,
+        )
+        .await
+        .unwrap_or(job),
     }
 }
 
@@ -609,6 +743,7 @@ mod tests {
             demo_delay: Duration::from_millis(1),
             downloader: None,
             on_update: None,
+            concurrency_limit: None,
         }
     }
 
@@ -617,6 +752,11 @@ mod tests {
         assert_eq!(sanitize_path_component("../a/b"), "_a_b");
         assert_eq!(sanitize_path_component(".."), "Unknown");
         assert_eq!(sanitize_path_component("  "), "Unknown");
+        // Multi-byte titles stay well below 255-byte NAME_MAX.
+        let cjk = "日本語タイトル".repeat(30);
+        let safe_cjk = sanitize_path_component(&cjk);
+        assert!(safe_cjk.len() <= MAX_COMPONENT_BYTES);
+        assert!(!safe_cjk.is_empty());
         assert_eq!(
             split_command_line(r#"/usr/bin/tool --name "a b" 'c d' e\ f"#).unwrap(),
             vec!["/usr/bin/tool", "--name", "a b", "c d", "e f"]

@@ -200,13 +200,14 @@ pub fn fmt_count(n: u64) -> String {
     }
 }
 
-/// Mirrors the server's completion rule closely enough for UI marks: 90% watched or within
-/// 15 seconds of the end.
+/// Mirrors the server's completion rule (`>= 90%` watched, or `< 30s` remaining on videos
+/// of at least two minutes so short clips never complete on open).
 pub fn progress_completed(position_secs: f64, duration_secs: f64) -> bool {
     if !(position_secs.is_finite() && duration_secs.is_finite()) || duration_secs <= 0.0 {
         return false;
     }
-    position_secs >= duration_secs * 0.9 || duration_secs - position_secs <= 15.0
+    position_secs >= duration_secs * 0.9
+        || (duration_secs >= 120.0 && position_secs > 0.0 && duration_secs - position_secs < 30.0)
 }
 
 /// Where a video should start given the server resume point (ignores points near either end).
@@ -500,9 +501,13 @@ impl TubeUiContext {
         self.mode.get_untracked() != TubePlayerMode::Off && self.playing.get_untracked()
     }
 
-    /// Beacons the current position, then stops local playback (the session is ending).
+    /// Beacons the current position, leaves any active watch party, then stops local playback
+    /// (the session is ending).
     pub fn flush_progress_before_logout(&self) {
         self.flush_progress(TubeFlushReason::Logout);
+        if self.party.with_untracked(Option::is_some) {
+            self.party_leave();
+        }
         self.stop_timers();
         self.media_pause();
         if let Some(session) = self.media_session.try_update_value(Option::take).flatten() {
@@ -1559,6 +1564,17 @@ impl TubeUiContext {
         if self.prefs_loaded.get_untracked() || self.prefs_fetching.get_value() {
             return;
         }
+        let tube_allowed = self
+            .app
+            .and_then(|a| {
+                a.session
+                    .try_with_untracked(|s| s.as_ref().map(|s| s.tube.enabled && s.tube.allowed))
+                    .flatten()
+            })
+            .unwrap_or(false);
+        if !tube_allowed {
+            return;
+        }
         self.prefs_fetching.set_value(true);
         let ctx = *self;
         spawn_local(async move {
@@ -2099,6 +2115,9 @@ impl TubeUiContext {
         if self.party_code().as_deref() == Some(code.as_str()) || self.party_busy.get_untracked() {
             return;
         }
+        if self.party.with_untracked(Option::is_some) {
+            self.party_leave();
+        }
         self.party_busy.set(true);
         let ctx = *self;
         spawn_local(async move {
@@ -2314,6 +2333,8 @@ mod tests {
         assert!(progress_completed(90.0, 100.0));
         assert!(progress_completed(990.0, 1000.0));
         assert!(progress_completed(586.0, 600.0));
+        assert!(!progress_completed(1.0, 20.0));
+        assert!(!progress_completed(16.0, 45.0));
         assert_eq!(resume_start(None, Some(600.0)), None);
         assert_eq!(resume_start(Some(5.0), Some(600.0)), None);
         assert_eq!(resume_start(Some(120.0), Some(600.0)), Some(120.0));
