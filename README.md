@@ -33,14 +33,15 @@ Under the hood, McHub ships as a single Rust binary (Axum + SQLite WAL) paired w
 
 ## Features
 
-Highlights as of **v0.2.0**:
+Highlights as of **v0.2.1** (adds Home **Up next**, per-device Live device mirror, full-lineup Live TV EPG, restored Home search grid, and a page-by-page web UI visual polish pass):
 
 ### Watch & Browse
+- **Home & Up Next (`/`)** — Resume from **Continue watching**, jump into the next unstarted episode of followed series from the **Up next** shelf (powered by Jellyfin Next Up with immediate post-playback refresh), and search your library or Live TV in a poster grid.
 - **Native Video Player (`/watch/{id}`)** — Stream movies, episodes, and Live TV via opaque token-free handles. Includes built-in `hls.js`, `jassub` (ASS), and `libbitsub` (PGS/VobSub) engines, skip-intro segments, sleep timer, "Ends at" clock, and remote subtitle search.
 - **Watch Together & Play on TV** — Host synchronized 6-character SyncPlay rooms with drift correction and docked watch-party chat (`[m:ss]` seek chips), or cast directly to your own Jellyfin TV sessions with a mini remote.
 - **Native Library (`/library/*`)** — Browse Movies, Shows, Collections, and Favorites with shareable genre/sort/unplayed filters, poster density controls, rich title detail pages, trailers, episode pickers, and one-click Favorite/Watched sync.
 - **Native Requests for Seerr v3+ (`/requests`)** — Discover trending and upcoming releases, submit Standard or 4K movie requests and per-season TV pickers, track My Requests, and manage the Admin Approval Queue — rendered natively with zero iframes, per-user encrypted Seerr cookie jars, and an allowlisted raster-only TMDB artwork proxy.
-- **Live TV EPG Guide (`/epg`)** — Browse 6h, 12h, or 24h channel grids with a sticky time ruler, category and text filters, Jump to Now, mobile agenda cards, and one-click **Watch channel**.
+- **Live TV EPG Guide (`/epg`)** — Browse every Jellyfin Live TV channel across 6h, 12h, or 24h grids with a sticky time ruler, category and text filters, Jump to Now, mobile agenda cards, and one-click **Watch channel**.
 
 ### Community & Support
 - **Community Chat & Instant Search (`/discuss`)** — Real-time WebSocket channels tied to Jellyfin identities, with reply threads, clickable media tag chips, spoiler blocks, `@mentions`, emoji reactions, admin channel management, and global SQLite FTS5 search.
@@ -49,12 +50,12 @@ Highlights as of **v0.2.0**:
 
 ### Devices & Admin
 - **Admin Operations Drawer** — Live stream pulse, active native-player handles, moderation tools, durable outbound alerts (Discord, ntfy, Pushover, Gotify, Telegram), local and off-site S3 SQLite backups, and Minisign-verified updates.
-- **Multi-Device Continuity & Foldables** — Live workspace, draft, theme, `Aa` comfort text, and portable player preference sync across desktop, phones (5-tab bottom dock), and dual-screen foldables, plus PWA Web Push device management.
+- **Multi-Device Continuity & Foldables** — Sync drafts, theme, `Aa` comfort text, and portable player preferences across desktop, phones (5-tab bottom dock), and dual-screen foldables, with an opt-in per-device **Live device mirror** (each device keeps its own search, channel, and filter state when off), plus PWA Web Push device management.
 - **TV & App Setup (`/guide`)** — Step-by-step setup guides for Apple TV, Roku, Fire TV, Google/Android TV, iOS, and Web, plus 6-digit Jellyfin Quick Connect TV pairing and inline SVG QR codes.
 
 ## Screenshots
 
-All screenshots below are captured from McHub `v0.2.0` in built-in Demo Mode (`MCHUB_DEMO_MODE=true`) with synthetic data and the collapsed icon rail.
+All screenshots below are captured from McHub `v0.2.1` in built-in Demo Mode (`MCHUB_DEMO_MODE=true`) with synthetic data and the collapsed icon rail.
 
 | Home — Dark Theme | Home — Light Theme |
 | :---: | :---: |
