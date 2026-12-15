@@ -4,6 +4,19 @@ All notable changes to **McHub** are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-15
+
+Release `0.2.2` introduces McHub's self-contained **Native YouTube** frontend (`/youtube/*`), server extraction engine (`mchub-youtube`), persistent Shaka 5.3.8 theater & mini player, SponsorBlock integration, synchronized Watch Party rooms, and Admin Pulse YouTube Engine diagnostics — all built with zero third-party iframes under AetherFlow UI v2's flat-surface contract. SQLite upgrades automatically from schema v14 (`0.2.1`) to v15 (`MIN_READER_SCHEMA_VERSION = 10`) after writing a `pre-migration-v14-to-v15-*` backup; the migration is purely additive so `0.2.1` can still open the database if you roll back.
+
+### Added
+- **Native YouTube Workspace (`/youtube/*`)**: Browse Subscriptions (with channel groups and video/short/live filters), Search, Channel pages, Library & Playlists (Watch Later, Liked, custom playlists, saved remote playlists, channel groups, and subscriptions), Watch History with resume bars, and YouTube Settings — plus full Demo Mode fixtures.
+- **Native Rust YouTube Engine (`mchub-youtube` + `/api/hub/tube/*`)**: Self-contained InnerTube extraction pipeline, HLS/DASH manifest synthesis and byte-range stream proxying, isolated QuickJS-ng EJS cipher solver worker, PO-token support, RSS feed polling, encrypted/isolated image & metadata caches, and SQLite schema **v15** tables for per-user subscriptions, groups, playlists, watch history/progress, and preferences.
+- **Persistent Shaka 5.3.8 Theater & Mini Player**: Single persistent `<video>`/`<audio>` element that transitions seamlessly between theater playback and a floating desktop card (`360px`) or flush mobile bottom dock (`60px`), with adaptive ABR quality selection, multi-track audio, native `TextTrack` captions (surviving iOS fullscreen and PiP), audio-only mode, storyboard seek previews, and a 4-tier container-responsive control bar (`wide desktop`, `laptop`, `tablet`, and `mobile`) with zero overflow or mid-number clock truncation from `320px` to `1440px` across normal and Large Text.
+- **SponsorBlock Integration**: Category-colored seekbar segments, chapter notches, elevated `poi_highlight` markers, over-video `Jump to highlight` chips and `Skipped sponsor` undo/vote toasts (auto-hiding when player menus/drawers open), and in-player segment submission.
+- **YouTube Watch Party & Up Next Queue**: Synchronized household Watch Party rooms with invite codes, host-only or shared playback controls, live-dot status handoff across control tiers, empty-room host-cap reclaim, and an interactive Up Next queue drawer (desktop/tablet stage drawer + flush mobile bottom sheets).
+- **Admin Pulse — YouTube Engine**: Live operational health card inside Admin Operations → Pulse showing mode, solver/PO-token status, cache metrics, InnerTube client health chips, and an on-demand **Run live canary** trigger.
+- **AetherFlow UI v2 & Supply-Chain Hardening**: Extended `design_contract` CI tests (`17/17`) to recurse into `@container` blocks, verify exact 67-token dark cinema-frame parity in light mode, restore dark off-state switches inside player overlays, and enforce `--mh-tube-sheet-scrim` parity across all theme scopes.
+
 ## [0.2.1] - 2026-12-14
 
 Release `0.2.1` adds the Home **Up next** shelf, makes the Live device mirror a per-device switch that no longer lags or echoes, shows every Jellyfin Live TV channel in the guide, fixes the Home library search layout, and brings a page-by-page visual polish pass across the web UI. There are no SQLite schema changes (the schema stays at v14), so upgrading from `0.2.0` runs no migrations. After updating, the Live device mirror starts off on every device; turn it on again on the device that should follow.
