@@ -13,8 +13,8 @@ use leptos::prelude::*;
 use mchub_models::{
     requests_paths, DiscoverSection, MediaKind, RequestAvailability, RequestBootstrapResponse,
     RequestCapabilities, RequestMediaKind, RequestQuota, RequestQuotaBucket, RequestSeasonInfo,
-    RequestServerFeatures, RequestSummary, RequestTitleDetail, SeerrStatus, WsServerEvent,
-    MAX_SEARCH_QUERY_CHARS,
+    RequestServerFeatures, RequestSummary, RequestTitleDetail, RequestsFilter, SeerrStatus,
+    WsServerEvent, MAX_SEARCH_QUERY_CHARS,
 };
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
@@ -23,13 +23,13 @@ use crate::api::{
     api_post_empty, copy_to_clipboard, encode_uri_component, event_within, focus_by_id,
     get_json_cancellable, ApiErr, RequestCanceler,
 };
-use crate::components::{Callout, Dot};
+use crate::components::{Callout, Chip, Dot};
 use crate::icons::{Icon, IconName};
 
 use connect_modal::ConnectModal;
 use detail::TitleDetailView;
 use discover::{BrowseSectionView, DiscoverHomeView, SearchResultsView};
-use queue::{QueueMode, RequestsQueueView};
+use queue::{QueueMode, QueueStatusSeg, RequestsQueueView};
 use request_modal::RequestModal;
 
 const SEARCH_INPUT_ID: &str = "requests-search-input";
@@ -360,6 +360,20 @@ pub fn RequestsPage() -> impl IntoView {
     let sub_route = Memo::new(move |_| parse_requests_route(&ctx.path.get()));
     let sub_route_kind = Memo::new(move |_| sub_route.get().kind());
 
+    // The search sits in one fill-only toolbar panel on every tab, so it keeps
+    // its place when the tab changes; My requests and the approval queue add
+    // their status filter to its row. The mounted list owns the filter's
+    // default and says when the filter has a use.
+    let queue_filter = RwSignal::new(RequestsFilter::All);
+    let queue_filters_shown = RwSignal::new(false);
+    let toolbar_has_filter = Memo::new(move |_| {
+        queue_filters_shown.get()
+            && matches!(
+                sub_route_kind.get(),
+                SubRouteKind::Mine | SubRouteKind::Queue
+            )
+    });
+
     // Keep the search input synchronized with external URL / Back-Forward changes.
     Effect::new(move |_| match sub_route.get() {
         RequestsRoute::Search(url_q) => {
@@ -581,12 +595,15 @@ pub fn RequestsPage() -> impl IntoView {
             return ("idle", "Checking connection…".to_string());
         }
         match current_status() {
-            Some(s) if s.demo_mode && s.connected => ("accent", "Demo preview".to_string()),
             Some(s) if s.connected => ("ok", "Connected".to_string()),
             Some(s) if s.configured => ("warn", "Sign-in needed".to_string()),
             _ => ("idle", "Not set up".to_string()),
         }
     };
+
+    // Demo mode is flagged the way the TV Guide flags its demo data: a neutral
+    // chip closing the status line, after the connection state it qualifies.
+    let is_demo_preview = move || current_status().is_some_and(|s| s.demo_mode && s.connected);
 
     let signed_in_as = move || {
         let st = current_status()?;
@@ -597,7 +614,7 @@ pub fn RequestsPage() -> impl IntoView {
         st.username
             .or(st.email)
             .or(jf_user)
-            .map(|u| format!("Signed in as {u}"))
+            .map(|u| format!("Signed in as {}", crate::api::clean_display_name(&u)))
     };
 
     let open_in_seerr_url = move || {
@@ -722,23 +739,40 @@ pub fn RequestsPage() -> impl IntoView {
     let bootstrap_sig: Signal<Option<RequestBootstrapResponse>> = bootstrap.into();
 
     view! {
-        <section class="af-page mh-req" data-ui="v2">
-            <h1 class="af-sr-only">"Requests"</h1>
-
-            <header class="mh-req-head">
-                <div class="mh-req-head-left" role="status">
-                    {move || {
-                        let (tone, label) = status_line();
-                        view! {
-                            <span class="mh-req-status">
+        <section
+            class="af-page mh-req"
+            class:mh-req--detail=move || matches!(sub_route.get(), RequestsRoute::Detail(_, _))
+            data-ui="v2"
+        >
+            <header class="af-v2-page-head mh-req-head">
+                <div class="af-v2-page-head-copy">
+                    <h1 class="af-v2-page-title">"Requests"</h1>
+                    <p class="af-v2-lede">"Ask for movies and TV shows, and follow them until they're ready to watch."</p>
+                    <div class="mh-hero-status" role="status">
+                        {move || {
+                            let (tone, label) = status_line();
+                            view! {
                                 <Dot tone=tone />
-                                <span>{label}</span>
-                            </span>
-                        }
-                    }}
-                    {move || {
-                        signed_in_as().map(|line| view! { <span class="mh-req-meta">{line}</span> })
-                    }}
+                                // The "Signed in as" part runs inline so the
+                                // separator gets plain word spacing on both sides.
+                                <span>
+                                    {label}
+                                    {move || {
+                                        signed_in_as().map(|line| {
+                                            view! {
+                                                <span class="mh-req-meta">{format!(" · {line}")}</span>
+                                            }
+                                        })
+                                    }}
+                                </span>
+                                {move || is_demo_preview().then(|| view! {
+                                    <Chip tone="neutral" xs=true class="mh-hero-status-chip">
+                                        "Demo preview"
+                                    </Chip>
+                                })}
+                            }
+                        }}
+                    </div>
                 </div>
 
                 <div class="mh-req-head-right">
@@ -746,19 +780,19 @@ pub fn RequestsPage() -> impl IntoView {
                         <Show when=connected>
                             <button
                                 type="button"
-                                class="af-v2-btn af-v2-btn--sm"
+                                class="af-v2-btn af-v2-page-refresh"
                                 data-variant="ghost"
                                 aria-label="Refresh requests"
                                 title="Refresh"
                                 on:click=move |_| fetch_bootstrap(false, true)
                             >
                                 <Icon name=IconName::RefreshCw class="af-icon--sm" />
-                                <span>"Refresh"</span>
+                                <span class="af-v2-page-refresh-label">"Refresh"</span>
                             </button>
                             {move || {
                                 open_in_seerr_url().map(|url| view! {
                                     <a
-                                        class="af-v2-btn af-v2-btn--sm"
+                                        class="af-v2-btn"
                                         data-variant="ghost"
                                         href=url
                                         target="_blank"
@@ -775,7 +809,7 @@ pub fn RequestsPage() -> impl IntoView {
                         <Show when=can_manage_account>
                             <button
                                 type="button"
-                                class="af-v2-btn af-v2-btn--sm mh-seerr-secondary"
+                                class="af-v2-btn mh-seerr-secondary"
                                 data-variant="ghost"
                                 on:click=move |_| {
                                     more_open.set(false);
@@ -787,7 +821,7 @@ pub fn RequestsPage() -> impl IntoView {
                             </button>
                             <button
                                 type="button"
-                                class="af-v2-btn af-v2-btn--sm mh-seerr-secondary"
+                                class="af-v2-btn mh-seerr-secondary"
                                 data-variant="ghost"
                                 data-tone="bad"
                                 disabled=move || disconnecting.get()
@@ -800,7 +834,7 @@ pub fn RequestsPage() -> impl IntoView {
                                 <button
                                     id=MORE_BTN_ID
                                     type="button"
-                                    class="af-v2-icon-btn af-v2-icon-btn--sm"
+                                    class="af-v2-icon-btn"
                                     data-variant="ghost"
                                     aria-label="Account actions"
                                     aria-haspopup="menu"
@@ -1021,6 +1055,7 @@ pub fn RequestsPage() -> impl IntoView {
                             </Show>
                         </nav>
 
+                        <div class="mh-req-toolbar af-v2-panel af-v2-panel--toolbar">
                         <div class="mh-req-search-wrap" role="search">
                             <Icon name=IconName::Search class="af-icon af-v2-search-icon" />
                             <input
@@ -1065,12 +1100,15 @@ pub fn RequestsPage() -> impl IntoView {
                                     }
                                     .into_any()
                                 } else {
-                                    view! {
-                                        <kbd class="af-v2-kbd mh-search-kbd" aria-hidden="true">"/"</kbd>
-                                    }
-                                    .into_any()
+                                    // No "/" hint chip, as on Home: only the top bar's palette
+                                    // trigger advertises a key.
+                                    ().into_any()
                                 }
                             }}
+                        </div>
+                        <Show when=move || toolbar_has_filter.get()>
+                            <QueueStatusSeg filter=queue_filter />
+                        </Show>
                         </div>
                     </div>
 
@@ -1151,6 +1189,8 @@ pub fn RequestsPage() -> impl IntoView {
                             SubRouteKind::Mine => view! {
                                 <RequestsQueueView
                                     mode=QueueMode::Mine
+                                    filter=queue_filter
+                                    filters_shown=queue_filters_shown
                                     refresh_nonce=refresh_nonce
                                     on_mutated=on_mutated
                                     on_reconnect_needed=on_reconnect_needed
@@ -1172,6 +1212,8 @@ pub fn RequestsPage() -> impl IntoView {
                                         Some(true) => view! {
                                             <RequestsQueueView
                                                 mode=QueueMode::AdminQueue
+                                                filter=queue_filter
+                                                filters_shown=queue_filters_shown
                                                 refresh_nonce=refresh_nonce
                                                 on_mutated=on_mutated
                                                 on_reconnect_needed=on_reconnect_needed

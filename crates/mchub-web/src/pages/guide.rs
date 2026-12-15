@@ -48,7 +48,7 @@ const DEVICE_CARDS: [SetupCard; 6] = [
                 after: "",
             },
             GuideStep::Plain(
-                "Select Quick Connect on your TV, then tap Connect this Apple TV to enter the 6-digit code.",
+                "Select Quick Connect on your TV, then tap Connect this Apple TV to enter the 6‑digit code.",
             ),
         ],
         tip: "Swiftfin is free and works with TV code sign-in. Infuse is another great Apple TV app if you prefer signing in with your username and password.",
@@ -70,7 +70,7 @@ const DEVICE_CARDS: [SetupCard; 6] = [
                 after: "",
             },
             GuideStep::Plain(
-                "Choose Quick Connect on your TV, then tap Connect this Roku to approve the 6-digit code.",
+                "Choose Quick Connect on your TV, then tap Connect this Roku to approve the 6‑digit code.",
             ),
         ],
         tip: "Once connected, your Roku stays signed in so you only have to type the address once.",
@@ -92,7 +92,7 @@ const DEVICE_CARDS: [SetupCard; 6] = [
                 after: "",
             },
             GuideStep::Plain(
-                "Pick Quick Connect on your TV, then tap Connect this Fire TV to enter the 6-digit code.",
+                "Pick Quick Connect on your TV, then tap Connect this Fire TV to enter the 6‑digit code.",
             ),
         ],
         tip: "If surround sound feels quiet on a soundbar, open Jellyfin Settings → Playback and switch Audio Output to Direct.",
@@ -114,7 +114,7 @@ const DEVICE_CARDS: [SetupCard; 6] = [
                 after: "",
             },
             GuideStep::Plain(
-                "Choose Quick Connect on your TV, then tap Connect this TV and enter the 6-digit code.",
+                "Choose Quick Connect on your TV, then tap Connect this TV and enter the 6‑digit code.",
             ),
         ],
         tip: "If a movie ever looks slightly choppy, turn on Refresh Rate Switching in the app's playback settings.",
@@ -324,7 +324,7 @@ pub fn GuidePage() -> impl IntoView {
                     <h2 class="af-v2-section-title">"Watch address"</h2>
                     {move || {
                         let (_, is_demo_placeholder) = effective_jf_url.get();
-                        is_demo_placeholder.then(|| view! { <Chip tone="accent" small=true>"Demo address"</Chip> })
+                        is_demo_placeholder.then(|| view! { <Chip tone="neutral" xs=true>"Demo address"</Chip> })
                     }}
                 </div>
                 <p class="af-v2-hint">
@@ -351,12 +351,14 @@ pub fn GuidePage() -> impl IntoView {
                             <div class="mh-guide-server-main">
                                 <div class="mh-guide-url-bar">
                                     <code class="mh-guide-url-code">{url.clone()}</code>
+                                    // A demo placeholder gets no actions: the hint below says
+                                    // Copy and the QR code appear once a real address is set.
+                                    {open_href.map(|href| view! {
                                     <div class="af-v2-toolbar-group">
                                         <button
                                             type="button"
                                             class="af-v2-btn af-v2-btn--sm"
                                             data-tone=move || if copied.get() { "ok" } else { "accent" }
-                                            disabled=is_demo_placeholder
                                             on:click=copy_url
                                         >
                                             {move || {
@@ -375,21 +377,18 @@ pub fn GuidePage() -> impl IntoView {
                                                 }
                                             }}
                                         </button>
-                                        {open_href.map(|href| {
-                                            view! {
-                                                <a
-                                                    class="af-v2-btn af-v2-btn--sm"
-                                                    data-variant="ghost"
-                                                    href=href
-                                                    target="_blank"
-                                                    rel="noopener noreferrer"
-                                                >
-                                                    <Icon name=IconName::ExternalLink class="af-icon--sm" />
-                                                    <span>"Open in browser"</span>
-                                                </a>
-                                            }
-                                        })}
+                                        <a
+                                            class="af-v2-btn af-v2-btn--sm"
+                                            data-variant="ghost"
+                                            href=href
+                                            target="_blank"
+                                            rel="noopener noreferrer"
+                                        >
+                                            <Icon name=IconName::ExternalLink class="af-icon--sm" />
+                                            <span>"Open in browser"</span>
+                                        </a>
                                     </div>
+                                    })}
                                 </div>
                                 {is_demo_placeholder.then(|| view! {
                                     <p class="af-v2-hint">
@@ -423,12 +422,18 @@ pub fn GuidePage() -> impl IntoView {
 
             <section class="af-v2-section">
                 <div class="af-v2-section-head">
-                    <h2 class="af-v2-section-title">"Pick your device"</h2>
-                    <span class="af-v2-section-meta">"6 devices"</span>
+                    <h2 class="af-v2-section-title">
+                        "Pick your device"
+                        <span class="af-v2-section-count">
+                            {DEVICE_CARDS.len()}
+                            <span class="af-sr-only">" devices"</span>
+                        </span>
+                    </h2>
                 </div>
 
+                // The section title already asks for the device; the chips need no
+                // label of their own (the landmark keeps one for screen readers).
                 <div class="mh-guide-jump-bar" role="navigation" aria-label="Jump to device setup">
-                    <span class="af-v2-hint mh-guide-jump-label">"Which device do you have?"</span>
                     <div class="mh-guide-jump-chips">
                         {DEVICE_CARDS
                             .into_iter()
@@ -466,12 +471,13 @@ pub fn GuidePage() -> impl IntoView {
                                         view! {
                                             <button
                                                 type="button"
-                                                class="af-v2-btn af-v2-btn--sm"
+                                                class="af-v2-btn af-v2-btn--sm mh-guide-connect-btn"
                                                 data-tone="accent"
                                                 aria-label=aria
                                                 on:click=move |_| ctx.quick_connect_open.set(true)
                                             >
-                                                {visible}
+                                                <Icon name=IconName::Tv class="af-icon--sm" />
+                                                <span>{visible}</span>
                                             </button>
                                         }
                                     });

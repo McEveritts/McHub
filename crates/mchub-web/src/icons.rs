@@ -28,6 +28,8 @@ pub enum IconName {
     ChevronLeft,
     ChevronDown,
     PanelLeft,
+    PanelLeftOpen,
+    PanelLeftClose,
     Sun,
     Moon,
     LogOut,
@@ -111,11 +113,14 @@ pub enum IconName {
     CheckCircle,
     Timer,
     Square,
+    ALargeSmall,
+    User,
+    CornerDownLeft,
 }
 
 impl IconName {
     /// Complete list of icons for design-system contract checks.
-    pub const ALL: [IconName; 103] = [
+    pub const ALL: [IconName; 108] = [
         IconName::Home,
         IconName::Compass,
         IconName::MessageSquare,
@@ -136,6 +141,8 @@ impl IconName {
         IconName::ChevronLeft,
         IconName::ChevronDown,
         IconName::PanelLeft,
+        IconName::PanelLeftOpen,
+        IconName::PanelLeftClose,
         IconName::Sun,
         IconName::Moon,
         IconName::LogOut,
@@ -219,6 +226,9 @@ impl IconName {
         IconName::CheckCircle,
         IconName::Timer,
         IconName::Square,
+        IconName::ALargeSmall,
+        IconName::User,
+        IconName::CornerDownLeft,
     ];
 
     /// SVG path geometry on a 24×24 viewBox.
@@ -293,6 +303,16 @@ impl IconName {
             IconName::PanelLeft => &[
                 "M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z",
                 "M9 3v18",
+            ],
+            IconName::PanelLeftOpen => &[
+                "M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z",
+                "M9 3v18",
+                "m14 9 3 3-3 3",
+            ],
+            IconName::PanelLeftClose => &[
+                "M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z",
+                "M9 3v18",
+                "m16 15-3-3 3-3",
             ],
             IconName::Sun => &[
                 "M8 12a4 4 0 1 0 8 0a4 4 0 1 0-8 0",
@@ -673,6 +693,19 @@ impl IconName {
             IconName::Square => &[
                 "M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z",
             ],
+            // Lucide a-large-small, redrawn to fill the box like the outline icons
+            // beside it: a 17-unit capital (3.5-20.5) and a small "a" at its x-height.
+            IconName::ALargeSmall => &[
+                "M22.5 17h-6.5",
+                "M16 20.5v-6a3.25 3.25 0 0 1 6.5 0v6",
+                "M3.8 14.5h8.4",
+                "m1.5 20.5 6.5-17 6.5 17",
+            ],
+            IconName::User => &[
+                "M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2",
+                "M8 7a4 4 0 1 0 8 0a4 4 0 1 0-8 0",
+            ],
+            IconName::CornerDownLeft => &["M20 4v7a4 4 0 0 1-4 4H4", "m9 10-5 5 5 5"],
         }
     }
     pub fn from_channel_icon_key(key: &str) -> Self {

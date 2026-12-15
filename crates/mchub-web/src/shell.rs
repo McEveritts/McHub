@@ -208,35 +208,38 @@ fn is_editing_form_or_modal(ctx: AppContext) -> bool {
         .is_some()
 }
 
-fn focus_page_search(route: Route) {
+/// Focuses the page's own search field and reports whether focus landed on it. A
+/// field the layout hides (Home's at rest from 760px, where the top bar's palette
+/// search stands in for it) cannot take focus, so the caller opens the palette.
+fn focus_page_search(route: Route) -> bool {
     let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
-        return;
+        return false;
+    };
+    let focus = |el: web_sys::Element| -> bool {
+        let Ok(html) = el.dyn_into::<web_sys::HtmlElement>() else {
+            return false;
+        };
+        let _ = html.focus();
+        let node: &web_sys::Node = html.as_ref();
+        doc.active_element()
+            .is_some_and(|active| active.is_same_node(Some(node)))
     };
     let preferred_id = match route {
         Route::Home => Some("home-library-search"),
         Route::Requests => Some("requests-search-input"),
         _ => None,
     };
-    if let Some(id) = preferred_id {
-        if let Some(el) = doc.get_element_by_id(id) {
-            if let Ok(html) = el.dyn_into::<web_sys::HtmlElement>() {
-                let _ = html.focus();
-                return;
-            }
-        }
+    if let Some(el) = preferred_id.and_then(|id| doc.get_element_by_id(id)) {
+        return focus(el);
     }
     if let Some(el) = doc.get_element_by_id("home-library-search") {
-        if let Ok(html) = el.dyn_into::<web_sys::HtmlElement>() {
-            let _ = html.focus();
-            return;
-        }
+        return focus(el);
     }
     if let Ok(Some(el)) = doc.query_selector("main input[type='search'], main .af-v2-search input")
     {
-        if let Ok(html) = el.dyn_into::<web_sys::HtmlElement>() {
-            let _ = html.focus();
-        }
+        return focus(el);
     }
+    false
 }
 
 static POPOVER_FOCUS_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1170,6 +1173,14 @@ fn AuthenticatedShell() -> impl IntoView {
     let pruned_devices = RwSignal::new(load_pruned_devices());
     let show_offline_strip = RwSignal::new(false);
     let offline_timer_seq = RwSignal::new(0u64);
+    // Phone top bar: set once the page's own H1 has scrolled out of view. Until
+    // then CSS shows the brand mark in place of the title, which would repeat
+    // the H1 a line below. A new route starts back at the top.
+    let past_page_title = RwSignal::new(false);
+    Effect::new(move |_| {
+        ctx.route.track();
+        past_page_title.set(false);
+    });
 
     // Fine-grained session memos so Seerr status updates never remount Account menu or AdminOpsDrawer (P-12).
     let is_admin_memo = Memo::new(move |_| {
@@ -1309,7 +1320,12 @@ fn AuthenticatedShell() -> impl IntoView {
             && !is_text_input_focused()
         {
             ev.prevent_default();
-            focus_page_search(ctx.route.get_untracked());
+            if !focus_page_search(ctx.route.get_untracked()) {
+                devices_open.set(false);
+                account_open.set(false);
+                ctx.notif_popover_open.set(false);
+                command_palette_open.set(true);
+            }
         }
     });
     on_cleanup(move || keydown_handle.remove());
@@ -1612,10 +1628,12 @@ fn AuthenticatedShell() -> impl IntoView {
                     >
                         <span class="af-nav-icon">
                             {move || {
+                                // The panel glyph with its arrow, at the rail icons' size: a bare
+                                // chevron read smaller than its neighbours in the collapsed rail.
                                 if ctx.sidebar_expanded.get() {
-                                    view! { <Icon name=IconName::PanelLeft /> }.into_any()
+                                    view! { <Icon name=IconName::PanelLeftClose /> }.into_any()
                                 } else {
-                                    view! { <Icon name=IconName::ChevronRight /> }.into_any()
+                                    view! { <Icon name=IconName::PanelLeftOpen /> }.into_any()
                                 }
                             }}
                         </span>
@@ -1710,17 +1728,28 @@ fn AuthenticatedShell() -> impl IntoView {
             </aside>
             </Show>
 
-            <div class="af-shell-main">
+            <div class=move || {
+                if past_page_title.get() {
+                    "af-shell-main af-shell-main--past-title"
+                } else {
+                    "af-shell-main"
+                }
+            }>
                 <Show when=move || !is_immersive.get()>
                 <header class="af-header">
+                    // On phones the brand (mark and name) stands in for the section name
+                    // while the page's own H1 is in view, so the two never repeat each
+                    // other (see past_page_title and the .af-header-mark rules).
                     <div class="af-header-heading">
+                        <img
+                            class="af-header-mark"
+                            src="/icon.svg"
+                            alt=""
+                            width="24"
+                            height="24"
+                        />
+                        <span class="af-header-brand" aria-hidden="true">"McHub"</span>
                         <span class="af-header-title">{move || ctx.route.get().title()}</span>
-                        {move || {
-                            let route = ctx.route.get();
-                            route.is_full_bleed().then(|| {
-                                view! { <span class="af-header-sub">{route.subtitle()}</span> }
-                            })
-                        }}
                     </div>
 
                     <div class="af-header-actions">
@@ -2086,13 +2115,18 @@ fn AuthenticatedShell() -> impl IntoView {
                                                 "This device follows the pages you open on your other devices"
                                             </span>
                                         </span>
-                                        {move || {
-                                            if ctx.follow_live_devices.get() {
-                                                view! { <Chip tone="ok" xs=true>"On"</Chip> }.into_any()
-                                            } else {
-                                                view! { <Chip tone="neutral" xs=true>"Off"</Chip> }.into_any()
+                                        <span
+                                            class=move || {
+                                                if ctx.follow_live_devices.get() {
+                                                    "mh-switch mh-switch--sm mh-switch--on"
+                                                } else {
+                                                    "mh-switch mh-switch--sm"
+                                                }
                                             }
-                                        }}
+                                            aria-hidden="true"
+                                        >
+                                            <span class="mh-switch-thumb"></span>
+                                        </span>
                                     </button>
                                 </div>
                             </Show>
@@ -2134,7 +2168,8 @@ fn AuthenticatedShell() -> impl IntoView {
                             }
                             on:click=move |_| ctx.toggle_text_size()
                         >
-                            "Aa"
+                            <Icon name=IconName::ALargeSmall class="af-icon--sm" />
+                            <span class="af-header-btn-label">"Text size"</span>
                         </button>
 
                         {move || {
@@ -2266,6 +2301,21 @@ fn AuthenticatedShell() -> impl IntoView {
                                                             {move || app_version_label.get()}
                                                         </span>
                                                     </span>
+                                                    // Phones show the menu as a near screen-tall sheet, so it
+                                                    // carries its own close (hidden on wider layouts).
+                                                    <button
+                                                        type="button"
+                                                        class="af-v2-icon-btn af-v2-icon-btn--sm mh-account-close"
+                                                        data-variant="ghost"
+                                                        role="menuitem"
+                                                        aria-label="Close account menu"
+                                                        on:click=move |_| {
+                                                            account_open.set(false);
+                                                            focus_by_id("header-account-btn");
+                                                        }
+                                                    >
+                                                        <Icon name=IconName::X class="af-icon--sm" />
+                                                    </button>
                                                 </div>
 
                                                 {is_admin.then(|| {
@@ -2359,7 +2409,7 @@ fn AuthenticatedShell() -> impl IntoView {
                                                     aria-checked=move || ctx.is_large_text().to_string()
                                                     on:click=move |_| ctx.toggle_text_size()
                                                 >
-                                                    <Icon name=IconName::SlidersHorizontal class="af-icon--sm" />
+                                                    <Icon name=IconName::ALargeSmall class="af-icon--sm" />
                                                     <span>"Text size"</span>
                                                     {move || {
                                                         if ctx.is_large_text() {
@@ -2412,18 +2462,22 @@ fn AuthenticatedShell() -> impl IntoView {
                                                 >
                                                     <Icon name=IconName::Smartphone class="af-icon--sm" />
                                                     <span>"Live device mirror"</span>
-                                                    {move || {
-                                                        if ctx.follow_live_devices.get() {
-                                                            view! {
-                                                                <Chip tone="ok" xs=true class="mh-menu-value">"On"</Chip>
-                                                            }.into_any()
-                                                        } else {
-                                                            view! {
-                                                                <Chip xs=true class="mh-menu-value">"Off"</Chip>
-                                                            }.into_any()
+                                                    // The same switch as the devices popover's toggle, compact.
+                                                    <span
+                                                        class=move || {
+                                                            if ctx.follow_live_devices.get() {
+                                                                "mh-switch mh-switch--sm mh-switch--on mh-menu-value"
+                                                            } else {
+                                                                "mh-switch mh-switch--sm mh-menu-value"
+                                                            }
                                                         }
-                                                    }}
+                                                        aria-hidden="true"
+                                                    >
+                                                        <span class="mh-switch-thumb"></span>
+                                                    </span>
                                                 </button>
+
+                                                <div class="mh-menu-divider" role="separator"></div>
 
                                                 <button
                                                     type="button"
@@ -2629,6 +2683,25 @@ fn AuthenticatedShell() -> impl IntoView {
                 <main
                     id="main-content"
                     tabindex="-1"
+                    on:scroll=move |ev| {
+                        let Some(main) = ev
+                            .target()
+                            .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+                        else {
+                            return;
+                        };
+                        let past = main
+                            .query_selector("h1")
+                            .ok()
+                            .flatten()
+                            .is_some_and(|h1| {
+                                h1.get_bounding_client_rect().bottom()
+                                    <= main.get_bounding_client_rect().top()
+                            });
+                        if past_page_title.get_untracked() != past {
+                            past_page_title.set(past);
+                        }
+                    }
                     class=move || {
                         let route = ctx.route.get();
                         if route.is_immersive() {
@@ -2662,19 +2735,33 @@ fn AuthenticatedShell() -> impl IntoView {
                 <button
                     type="button"
                     class=move || {
-                        if matches!(ctx.route.get(), Route::Home | Route::Library | Route::Epg) {
+                        if ctx.route.get() == Route::Home {
                             "af-mobile-nav-btn af-mobile-nav-active"
                         } else {
                             "af-mobile-nav-btn"
                         }
                     }
-                    aria-current=move || {
-                        matches!(ctx.route.get(), Route::Home | Route::Library).then_some("page")
-                    }
+                    aria-current=move || (ctx.route.get() == Route::Home).then_some("page")
                     on:click=move |_| ctx.navigate("/")
                 >
                     <Icon name=IconName::Home />
                     <span>{Route::Home.short_title()}</span>
+                </button>
+
+                <button
+                    type="button"
+                    class=move || {
+                        if ctx.route.get() == Route::Library {
+                            "af-mobile-nav-btn af-mobile-nav-active"
+                        } else {
+                            "af-mobile-nav-btn"
+                        }
+                    }
+                    aria-current=move || (ctx.route.get() == Route::Library).then_some("page")
+                    on:click=move |_| ctx.navigate("/library")
+                >
+                    <Icon name=IconName::Library />
+                    <span>{Route::Library.short_title()}</span>
                 </button>
 
                 <button
@@ -2757,22 +2844,6 @@ fn AuthenticatedShell() -> impl IntoView {
                         }}
                     </span>
                     <span>{Route::Issues.short_title()}</span>
-                </button>
-
-                <button
-                    type="button"
-                    class=move || {
-                        if ctx.route.get() == Route::Guide {
-                            "af-mobile-nav-btn af-mobile-nav-active"
-                        } else {
-                            "af-mobile-nav-btn"
-                        }
-                    }
-                    aria-current=move || (ctx.route.get() == Route::Guide).then_some("page")
-                    on:click=move |_| ctx.navigate("/guide")
-                >
-                    <Icon name=IconName::BookOpen />
-                    <span>{Route::Guide.short_title()}</span>
                 </button>
             </nav>
             </Show>

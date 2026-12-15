@@ -58,6 +58,18 @@ fn append_unique_requests(target: &mut Vec<RequestSummary>, incoming: Vec<Reques
     }
 }
 
+/// Queue posters are 56px wide: ask the artwork proxy for TMDB's 154px
+/// rendition instead of the card-size poster.
+fn thumb_poster_url(url: &str) -> String {
+    const PROXY: &str = "/api/hub/requests/image/";
+    url.strip_prefix(PROXY)
+        .and_then(|rest| rest.split_once('/'))
+        .map_or_else(
+            || url.to_string(),
+            |(_, file)| format!("{PROXY}w154/{file}"),
+        )
+}
+
 fn requester_user_summary(req: &RequestSummary) -> UserSummary {
     let avatar_url = req
         .requested_by_avatar_url
@@ -102,7 +114,11 @@ pub(crate) fn RequestRow(
     let poster_href = detail_href.clone();
     let poster_nav = detail_href.clone();
     let title_nav = detail_href.clone();
-    let poster_url = req.poster_url.clone().filter(|u| !u.trim().is_empty());
+    let poster_url = req
+        .poster_url
+        .as_deref()
+        .filter(|u| !u.trim().is_empty())
+        .map(thumb_poster_url);
     let title_text = req.title.clone();
     let poster_alt = title_text.clone();
     let kind_icon = media_kind_icon(req.media_type);
@@ -469,9 +485,9 @@ pub(crate) fn RequestRow(
                                 view! {
                                     <button
                                         type="button"
-                                        class="af-v2-btn af-v2-btn--sm mh-req-delete-btn"
-                                        data-variant="ghost"
+                                        class="af-v2-icon-btn af-v2-icon-btn--sm mh-req-delete-btn"
                                         aria-label=d_aria
+                                        title="Delete request"
                                         disabled=move || busy.get()
                                         on:click=move |_| {
                                             confirming_delete.set(true);
@@ -485,7 +501,6 @@ pub(crate) fn RequestRow(
                                         }
                                     >
                                         <Icon name=IconName::Trash2 class="af-icon--sm" />
-                                        <span>"Delete"</span>
                                     </button>
                                 }
                                 .into_any()
@@ -498,10 +513,47 @@ pub(crate) fn RequestRow(
     }
 }
 
+/// The status filter for My requests and the approval queue. The requests page
+/// renders it in its toolbar, on the search field's row.
+#[component]
+pub fn QueueStatusSeg(filter: RwSignal<RequestsFilter>) -> impl IntoView {
+    view! {
+        <div class="af-v2-seg mh-req-status-seg" role="group" aria-label="Filter requests by status">
+            {QUEUE_FILTERS
+                .into_iter()
+                .map(|choice| {
+                    view! {
+                        <button
+                            type="button"
+                            class=move || {
+                                if filter.get() == choice {
+                                    "af-v2-seg-btn af-v2-seg-btn--active"
+                                } else {
+                                    "af-v2-seg-btn"
+                                }
+                            }
+                            aria-pressed=move || (filter.get() == choice).to_string()
+                            on:click=move |_| filter.set(choice)
+                        >
+                            {choice.label()}
+                        </button>
+                    }
+                })
+                .collect_view()}
+        </div>
+    }
+}
+
 /// Paginated list of either the viewer's own requests or the admin approval queue.
+///
+/// The page owns the status `filter` so its toolbar can show [`QueueStatusSeg`]
+/// beside the search field; this view raises `filters_shown` while it wants
+/// that control (it steps aside when there are no requests at all).
 #[component]
 pub fn RequestsQueueView(
     mode: QueueMode,
+    filter: RwSignal<RequestsFilter>,
+    filters_shown: RwSignal<bool>,
     refresh_nonce: RwSignal<u64>,
     on_mutated: Callback<()>,
     on_reconnect_needed: Callback<()>,
@@ -511,7 +563,8 @@ pub fn RequestsQueueView(
         QueueMode::Mine => RequestsFilter::All,
         QueueMode::AdminQueue => RequestsFilter::Pending,
     };
-    let filter = RwSignal::new(initial_filter);
+    // Every visit starts on the view's own default filter.
+    filter.set(initial_filter);
     let items = RwSignal::new(Vec::<RequestSummary>::new());
     let page = RwSignal::new(1u32);
     let total_pages = RwSignal::new(1u32);
@@ -675,6 +728,14 @@ pub fn RequestsQueueView(
         }
     });
 
+    // With no requests at all there is nothing to filter, so the status filters
+    // step aside for the empty state (a filtered empty view keeps them).
+    let show_filters = Memo::new(move |_| queue_state.get() != QueueState::Empty);
+    Effect::new(move |_| filters_shown.set(show_filters.get()));
+    on_cleanup(move || {
+        let _ = filters_shown.try_set(false);
+    });
+
     let heading = match mode {
         QueueMode::Mine => "My requests",
         QueueMode::AdminQueue => "Approval queue",
@@ -682,44 +743,20 @@ pub fn RequestsQueueView(
     let has_more = move || page.get() < total_pages.get();
 
     view! {
-        <section class="mh-req-section">
-            <div class="mh-req-shelf-head">
-                <h2 class="mh-req-shelf-title">
-                    {heading}
-                    {move || {
-                        let total = total_results.get();
-                        (!loading.get() && total > 0).then(|| view! {
-                            <span class="af-v2-section-count">{total}</span>
-                        })
-                    }}
-                </h2>
-            </div>
+        <section class="mh-req-section mh-req-queue-section">
+            // The active tab already names this view, so its heading is for
+            // screen readers only.
+            <h2 class="af-sr-only">{heading}</h2>
 
-            <div class="mh-req-filters">
-                <div class="af-v2-seg" role="group" aria-label="Filter requests by status">
-                    {QUEUE_FILTERS
-                        .into_iter()
-                        .map(|choice| {
-                            view! {
-                                <button
-                                    type="button"
-                                    class=move || {
-                                        if filter.get() == choice {
-                                            "af-v2-seg-btn af-v2-seg-btn--active"
-                                        } else {
-                                            "af-v2-seg-btn"
-                                        }
-                                    }
-                                    aria-pressed=move || (filter.get() == choice).to_string()
-                                    on:click=move |_| filter.set(choice)
-                                >
-                                    {choice.label()}
-                                </button>
-                            }
-                        })
-                        .collect_view()}
-                </div>
-            </div>
+            // The status filter rides the page toolbar; the filtered total
+            // opens the list.
+            {move || {
+                let total = total_results.get();
+                (!loading.get() && total > 0).then(|| {
+                    let noun = if total == 1 { "request" } else { "requests" };
+                    view! { <p class="mh-req-filter-count">{format!("{total} {noun}")}</p> }
+                })
+            }}
 
             {move || match queue_state.get() {
                 QueueState::Skeleton => view! { <QueueSkeleton count=5 /> }.into_any(),
@@ -866,5 +903,22 @@ pub fn RequestsQueueView(
                 .into_any(),
             }}
         </section>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::thumb_poster_url;
+
+    #[test]
+    fn queue_thumbs_request_the_154px_rendition() {
+        assert_eq!(
+            thumb_poster_url("/api/hub/requests/image/w342/abc.jpg"),
+            "/api/hub/requests/image/w154/abc.jpg"
+        );
+        assert_eq!(
+            thumb_poster_url("https://cdn.example.test/poster.jpg"),
+            "https://cdn.example.test/poster.jpg"
+        );
     }
 }

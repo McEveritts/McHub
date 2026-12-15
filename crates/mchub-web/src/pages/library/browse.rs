@@ -272,6 +272,22 @@ pub fn LibraryBrowseView(kind: Signal<LibraryKind>, query: Signal<BrowseQuery>) 
         save_density(next);
     };
 
+    // Phones fold the sort and filter controls (and the poster-size toggle) behind a
+    // Filters toggle on the result-count row. Its badge counts the settings that are
+    // off their defaults; a sort and its direction count as one.
+    let filters_open = RwSignal::new(false);
+    let changed_filter_count = Memo::new(move |_| {
+        let k = kind.get();
+        query.with(|q| {
+            let watch_filter_set = q.filter != LibraryFilter::All
+                && !(k == LibraryKind::Favorites && q.filter == LibraryFilter::Favorites);
+            usize::from(q.view.is_some())
+                + usize::from(q.genre.is_some())
+                + usize::from(q.sort != LibrarySort::Name || q.order != q.sort.default_order())
+                + usize::from(watch_filter_set)
+        })
+    });
+
     let refresh_now = move |_| {
         if loading.try_get_untracked().unwrap_or(false) {
             return;
@@ -283,6 +299,48 @@ pub fn LibraryBrowseView(kind: Signal<LibraryKind>, query: Signal<BrowseQuery>) 
         fetch_first_page(k, q);
     };
 
+    // The poster-size toggle sits in the page header; on phones it moves into the
+    // folded sort and filter panel, so the H1 line keeps only Refresh, as on the other
+    // pages. CSS shows one placement at a time.
+    let density_toggle = move |placement: &'static str| {
+        view! {
+            <div
+                class=format!("af-v2-seg mh-lib-density-seg mh-lib-density-seg--{placement}")
+                role="group"
+                aria-label="Poster size"
+            >
+                <button
+                    type="button"
+                    class=move || {
+                        if !density.get().is_compact() {
+                            "af-v2-seg-btn af-v2-seg-btn--active"
+                        } else {
+                            "af-v2-seg-btn"
+                        }
+                    }
+                    aria-pressed=move || (!density.get().is_compact()).to_string()
+                    on:click=move |_| set_density(LibraryDensity::Comfortable)
+                >
+                    "Standard"
+                </button>
+                <button
+                    type="button"
+                    class=move || {
+                        if density.get().is_compact() {
+                            "af-v2-seg-btn af-v2-seg-btn--active"
+                        } else {
+                            "af-v2-seg-btn"
+                        }
+                    }
+                    aria-pressed=move || density.get().is_compact().to_string()
+                    on:click=move |_| set_density(LibraryDensity::Compact)
+                >
+                    "Compact"
+                </button>
+            </div>
+        }
+    };
+
     view! {
         <section class="af-page mh-library-page" data-ui="v2" aria-label="Library">
             <header class="af-v2-page-head mh-lib-head">
@@ -292,53 +350,22 @@ pub fn LibraryBrowseView(kind: Signal<LibraryKind>, query: Signal<BrowseQuery>) 
                         "Browse movies, TV shows, collections, and your favorites."
                     </p>
                 </div>
-                <div class="af-v2-page-actions mh-lib-head-actions">
-                    <div
-                        class="af-v2-seg mh-lib-density-seg"
-                        role="group"
-                        aria-label="Poster size"
-                    >
-                        <button
-                            type="button"
-                            class=move || {
-                                if !density.get().is_compact() {
-                                    "af-v2-seg-btn af-v2-seg-btn--active"
-                                } else {
-                                    "af-v2-seg-btn"
-                                }
-                            }
-                            aria-pressed=move || (!density.get().is_compact()).to_string()
-                            on:click=move |_| set_density(LibraryDensity::Comfortable)
-                        >
-                            "Standard"
-                        </button>
-                        <button
-                            type="button"
-                            class=move || {
-                                if density.get().is_compact() {
-                                    "af-v2-seg-btn af-v2-seg-btn--active"
-                                } else {
-                                    "af-v2-seg-btn"
-                                }
-                            }
-                            aria-pressed=move || density.get().is_compact().to_string()
-                            on:click=move |_| set_density(LibraryDensity::Compact)
-                        >
-                            "Compact"
-                        </button>
-                    </div>
+                // Refresh leads the actions, as on every other page head.
+                <div class="af-v2-page-actions">
                     <button
                         type="button"
-                        class="af-v2-btn mh-lib-refresh-btn"
+                        class="af-v2-btn af-v2-page-refresh mh-lib-refresh-btn"
                         data-variant="ghost"
+                        title="Refresh"
                         aria-disabled=move || loading.get().to_string()
                         on:click=refresh_now
                     >
                         <span class=move || if loading.get() { "mh-icon-spin" } else { "" }>
                             <Icon name=IconName::RefreshCw class="af-icon--sm" />
                         </span>
-                        <span>"Refresh"</span>
+                        <span class="af-v2-page-refresh-label">"Refresh"</span>
                     </button>
+                    {density_toggle("head")}
                 </div>
             </header>
 
@@ -379,7 +406,61 @@ pub fn LibraryBrowseView(kind: Signal<LibraryKind>, query: Signal<BrowseQuery>) 
                     .collect_view()}
             </nav>
 
-            <div class="af-v2-panel mh-lib-toolbar" role="region" aria-label="Sort and filter library">
+            <div class="mh-lib-summary-row">
+                <div class="mh-lib-summary" aria-live="polite">
+                    {move || {
+                        let active_kind = kind.get();
+                        if loading.get() {
+                            let noun = count_noun(active_kind, 2);
+                            format!("Loading {noun}…")
+                        } else if load_error.with(Option::is_some) {
+                            String::new()
+                        } else {
+                            let shown = items.with(Vec::len);
+                            let total = total_count.get().max(shown);
+                            let noun = count_noun(active_kind, total);
+                            if shown < total && shown > 0 {
+                                format!("Showing {shown} of {total} {noun}")
+                            } else {
+                                format!("{total} {noun}")
+                            }
+                        }
+                    }}
+                </div>
+                // Phone only (hidden by CSS elsewhere): opens the sort and filter panel below.
+                <button
+                    type="button"
+                    class="af-v2-btn mh-lib-filters-btn"
+                    aria-expanded=move || filters_open.get().to_string()
+                    aria-controls="lib-filter-panel"
+                    aria-label=move || match changed_filter_count.get() {
+                        0 => "Filters".to_string(),
+                        n => format!("Filters, {n} set"),
+                    }
+                    on:click=move |_| filters_open.update(|v| *v = !*v)
+                >
+                    <Icon name=IconName::SlidersHorizontal class="af-icon--sm" />
+                    <span>"Filters"</span>
+                    {move || {
+                        let n = changed_filter_count.get();
+                        (n > 0).then(|| view! { <span class="mh-issue-filters-count">{n}</span> })
+                    }}
+                    <Icon name=IconName::ChevronDown class="af-icon--sm mh-issue-filters-chevron" />
+                </button>
+            </div>
+
+            <div
+                id="lib-filter-panel"
+                class=move || {
+                    if filters_open.get() {
+                        "af-v2-panel af-v2-panel--toolbar mh-lib-toolbar mh-lib-toolbar--open"
+                    } else {
+                        "af-v2-panel af-v2-panel--toolbar mh-lib-toolbar"
+                    }
+                }
+                role="region"
+                aria-label="Sort and filter library"
+            >
                 <div class="mh-lib-controls-row">
                     {move || {
                         let list = matching_views.get();
@@ -551,6 +632,31 @@ pub fn LibraryBrowseView(kind: Signal<LibraryKind>, query: Signal<BrowseQuery>) 
                                                 })
                                                 .collect_view()}
                                         </div>
+                                        // Phones swap the five-segment control for this select.
+                                        <select
+                                            class="af-v2-select mh-lib-filter-select"
+                                            aria-label="Filter by watch status"
+                                            prop:value=move || query.get().filter.as_str()
+                                            on:change=move |ev| {
+                                                if let Some(f) = LibraryFilter::parse(&event_target_value(&ev)) {
+                                                    update_query(Box::new(move |q| {
+                                                        q.filter = f;
+                                                    }));
+                                                }
+                                            }
+                                        >
+                                            {LibraryFilter::ALL
+                                                .into_iter()
+                                                .filter(|f| {
+                                                    !(active_kind == LibraryKind::Favorites
+                                                        && *f == LibraryFilter::Favorites)
+                                                })
+                                                .map(|f| {
+                                                    let text = if f == LibraryFilter::All { "All titles" } else { f.label() };
+                                                    view! { <option value=f.as_str()>{text}</option> }
+                                                })
+                                                .collect_view()}
+                                        </select>
                                     }
                                 })}
 
@@ -573,27 +679,8 @@ pub fn LibraryBrowseView(kind: Signal<LibraryKind>, query: Signal<BrowseQuery>) 
                         }
                     })
                 }}
-            </div>
 
-            <div class="mh-lib-summary" aria-live="polite">
-                {move || {
-                    let active_kind = kind.get();
-                    if loading.get() {
-                        let noun = count_noun(active_kind, 2);
-                        format!("Loading {noun}…")
-                    } else if load_error.with(Option::is_some) {
-                        String::new()
-                    } else {
-                        let shown = items.with(Vec::len);
-                        let total = total_count.get().max(shown);
-                        let noun = count_noun(active_kind, total);
-                        if shown < total && shown > 0 {
-                            format!("Showing {shown} of {total} {noun}")
-                        } else {
-                            format!("{total} {noun}")
-                        }
-                    }
-                }}
+                {density_toggle("inline")}
             </div>
 
             {move || {

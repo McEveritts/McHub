@@ -15,8 +15,8 @@ use crate::player::{
 use crate::remote::PlayOnTvButton;
 
 use super::format::{
-    compute_end_epoch_ms, format_item_subtitle, format_locale_clock, format_rate_chip,
-    format_remaining, format_time, progress_ratio, sleep_timer_chip_label,
+    compute_end_epoch_ms, format_item_subtitle, format_item_subtitle_parts, format_locale_clock,
+    format_rate_chip, format_remaining, format_time, progress_ratio, sleep_timer_chip_label,
 };
 use super::seek_bar::SeekBar;
 use super::state::{
@@ -122,6 +122,12 @@ pub fn TopBar(controller: PlayerController, ui: UiState, visible: Memo<bool>) ->
             .item
             .with(|item| item.as_ref().and_then(|i| format_item_subtitle(&i.item)))
     });
+    let subtitle_parts = Memo::new(move |_| {
+        controller.item.with(|item| {
+            item.as_ref()
+                .and_then(|i| format_item_subtitle_parts(&i.item))
+        })
+    });
 
     let chat_open = Memo::new(move |_| ui.active_panel.get() == Some(PlayerPanel::Chat));
     let is_live = move || controller.is_live.get();
@@ -182,7 +188,19 @@ pub fn TopBar(controller: PlayerController, ui: UiState, visible: Memo<bool>) ->
                             class="mh-player-subtitle"
                             title=move || subtitle.get().unwrap_or_default()
                         >
-                            {move || subtitle.get().unwrap_or_default()}
+                            <span class="mh-player-subtitle-lead">
+                                {move || subtitle_parts.get().map(|(lead, _)| lead).unwrap_or_default()}
+                            </span>
+                            {move || {
+                                subtitle_parts
+                                    .get()
+                                    .and_then(|(_, code)| code)
+                                    .map(|code| {
+                                        view! {
+                                            <span class="mh-player-subtitle-code">{format!(" · {code}")}</span>
+                                        }
+                                    })
+                            }}
                         </p>
                     </Show>
                 </div>
@@ -292,7 +310,7 @@ pub fn TopBar(controller: PlayerController, ui: UiState, visible: Memo<bool>) ->
                 <button
                     id="mhp-btn-report"
                     type="button"
-                    class="mh-player-bar-btn mh-player-bar-btn--quiet"
+                    class="mh-player-bar-btn"
                     aria-label="Report a problem"
                     title="Report a problem"
                     on:click=move |_| crate::player::integrations::report_problem(controller)

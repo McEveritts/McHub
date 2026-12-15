@@ -1508,7 +1508,11 @@ async fn proxy_item_image_inner(
             .find(item_id)
             .or_else(|| crate::player::demo::find_demo_episode_media_item(item_id))
             .ok_or_else(|| ApiError::NotFound("Demo media artwork not found".into()))?;
-        let svg = render_demo_poster_svg(&item);
+        let svg = match normalized_kind {
+            "logo" => render_demo_logo_svg(&item),
+            "backdrop" => render_demo_backdrop_svg(&item),
+            _ => render_demo_poster_svg(&item),
+        };
         return Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "image/svg+xml; charset=utf-8")
@@ -2186,7 +2190,7 @@ pub(crate) fn demo_catalog(public_jf: Option<&str>) -> DemoCatalog {
         MediaItem {
             id: "demo-movie-conclave".to_string(),
             title: "Conclave".to_string(),
-            subtitle: Some("2024 · 2h 00m".to_string()),
+            subtitle: Some("2024 · 2h".to_string()),
             kind: MediaKind::Movie,
             year: Some(2024),
             series_name: None,
@@ -2241,7 +2245,7 @@ pub(crate) fn demo_catalog(public_jf: Option<&str>) -> DemoCatalog {
         MediaItem {
             id: "demo-show-severance".to_string(),
             title: "Severance".to_string(),
-            subtitle: Some("2 Seasons · Sci-Fi Thriller".to_string()),
+            subtitle: Some("2022 · 2 Seasons".to_string()),
             kind: MediaKind::Series,
             year: Some(2022),
             series_name: Some("Severance".to_string()),
@@ -2267,7 +2271,7 @@ pub(crate) fn demo_catalog(public_jf: Option<&str>) -> DemoCatalog {
         MediaItem {
             id: "demo-show-silo".to_string(),
             title: "Silo".to_string(),
-            subtitle: Some("2 Seasons · Dystopian Mystery".to_string()),
+            subtitle: Some("2023 · 2 Seasons".to_string()),
             kind: MediaKind::Series,
             year: Some(2023),
             series_name: Some("Silo".to_string()),
@@ -2293,7 +2297,7 @@ pub(crate) fn demo_catalog(public_jf: Option<&str>) -> DemoCatalog {
         MediaItem {
             id: "demo-show-andor".to_string(),
             title: "Andor".to_string(),
-            subtitle: Some("2 Seasons · Sci-Fi Drama".to_string()),
+            subtitle: Some("2022 · 2 Seasons".to_string()),
             kind: MediaKind::Series,
             year: Some(2022),
             series_name: Some("Andor".to_string()),
@@ -2319,7 +2323,7 @@ pub(crate) fn demo_catalog(public_jf: Option<&str>) -> DemoCatalog {
         MediaItem {
             id: "demo-show-shogun".to_string(),
             title: "Shogun".to_string(),
-            subtitle: Some("1 Season · Historical Drama".to_string()),
+            subtitle: Some("2024 · 1 Season".to_string()),
             kind: MediaKind::Series,
             year: Some(2024),
             series_name: Some("Shogun".to_string()),
@@ -2345,7 +2349,7 @@ pub(crate) fn demo_catalog(public_jf: Option<&str>) -> DemoCatalog {
         MediaItem {
             id: "demo-show-slowhorses".to_string(),
             title: "Slow Horses".to_string(),
-            subtitle: Some("4 Seasons · Espionage".to_string()),
+            subtitle: Some("2022 · 4 Seasons".to_string()),
             kind: MediaKind::Series,
             year: Some(2022),
             series_name: Some("Slow Horses".to_string()),
@@ -2371,7 +2375,7 @@ pub(crate) fn demo_catalog(public_jf: Option<&str>) -> DemoCatalog {
         MediaItem {
             id: "demo-show-fallout".to_string(),
             title: "Fallout".to_string(),
-            subtitle: Some("1 Season · Post-Apocalyptic".to_string()),
+            subtitle: Some("2024 · 1 Season".to_string()),
             kind: MediaKind::Series,
             year: Some(2024),
             series_name: Some("Fallout".to_string()),
@@ -2682,91 +2686,83 @@ fn render_demo_poster_svg(item: &MediaItem) -> String {
     let base = DEMO_SVG_BASE;
     let font = DEMO_SVG_FONT;
     let accessible_title = xml_escape(&item.title);
-    let is_live = item.kind == MediaKind::LiveTv;
 
     let monogram_src = item.series_name.as_deref().unwrap_or(&item.title);
     let monogram = xml_escape(&demo_monogram(monogram_src));
-    let meta_stamp = xml_escape(
-        &item
-            .year
-            .map(|y| y.to_string())
-            .or_else(|| item.channel_number.as_ref().map(|c| format!("CH {c}")))
-            .unwrap_or_else(|| item.kind.label().to_uppercase()),
-    );
 
-    let badge_raw = match item.kind {
-        MediaKind::Episode => "HDR".to_string(),
-        MediaKind::LiveTv => item
-            .channel_number
-            .as_ref()
-            .map(|c| format!("CH {c}"))
-            .unwrap_or_else(|| "LIVE".to_string()),
-        MediaKind::Movie => "4K".to_string(),
-        MediaKind::Series => "SERIES".to_string(),
-        _ => "HD".to_string(),
-    };
-    let badge = xml_escape(&badge_raw);
-    let dot_extra = if is_live { 14 } else { 0 };
-    let badge_w = badge_raw.chars().count() * 8 + 20 + dot_extra;
-
+    // Placeholder art stays pure artwork: no baked-in "4K"/"HDR"/"SERIES" chips,
+    // year stamps, or inset frames that would read as UI and collide with the
+    // real overlay badges (favorite, watched, rating, progress, play).
     let is_wide = matches!(item.kind, MediaKind::Episode | MediaKind::LiveTv);
     if is_wide {
         let (w, h) = (640, 360);
-        let badge_x = 24;
-        let badge_y = 24;
-        let badge_inner = if is_live {
-            let dot_cx = badge_x + 12;
-            let text_x = badge_x + 22;
-            format!(
-                r##"<circle cx="{dot_cx}" cy="37" r="3.5" fill="#fb7185"/>
-  <text x="{text_x}" y="41" fill="{accent}" font-family="{font}" font-size="11" font-weight="600" letter-spacing="0.1em">{badge}</text>"##
-            )
-        } else {
-            let text_x = badge_x + badge_w / 2;
-            format!(
-                r##"<text x="{text_x}" y="41" text-anchor="middle" fill="{accent}" font-family="{font}" font-size="11" font-weight="600" letter-spacing="0.1em">{badge}</text>"##
-            )
-        };
         format!(
             r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}">
   <title>{accessible_title}</title>
   <rect width="{w}" height="{h}" fill="{base}"/>
   <rect x="0" y="0" width="224" height="{h}" fill="{deep}" fill-opacity="0.5"/>
   <rect x="224" y="24" width="1" height="312" fill="{accent}" fill-opacity="0.2"/>
-  <text x="36" y="216" fill="{accent}" fill-opacity="0.92" font-family="{font}" font-size="68" font-weight="600" letter-spacing="-0.03em">{monogram}</text>
-  <rect x="36" y="240" width="44" height="2" fill="{accent}" fill-opacity="0.55"/>
-  <text x="36" y="268" fill="#cbd5e1" fill-opacity="0.72" font-family="{font}" font-size="14" font-weight="500" letter-spacing="0.12em">{meta_stamp}</text>
+  <text x="36" y="196" fill="{accent}" fill-opacity="0.92" font-family="{font}" font-size="68" font-weight="600" letter-spacing="-0.03em">{monogram}</text>
+  <rect x="36" y="220" width="44" height="2" fill="{accent}" fill-opacity="0.55"/>
   <g transform="translate(274 20) scale(1.0667)">
     {motif}
   </g>
-  <rect x="12.5" y="12.5" width="615" height="335" rx="6" fill="none" stroke="{accent}" stroke-opacity="0.22"/>
-  <rect x="{badge_x}.5" y="{badge_y}.5" width="{badge_w}" height="24" rx="4" fill="{base}" fill-opacity="0.92" stroke="{accent}" stroke-opacity="0.5"/>
-  {badge_inner}
 </svg>"##
         )
     } else {
         let (w, h) = (360, 540);
-        let badge_x = 24;
-        let badge_y = 24;
-        let badge_tx = badge_x + badge_w / 2;
         format!(
             r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}">
   <title>{accessible_title}</title>
   <rect width="{w}" height="{h}" fill="{base}"/>
   <rect x="0" y="376" width="{w}" height="164" fill="{deep}" fill-opacity="0.55"/>
   <rect x="24" y="376" width="312" height="1" fill="{accent}" fill-opacity="0.24"/>
-  <g transform="translate(24 56) scale(1.04)">
+  <g transform="translate(24 38) scale(1.04)">
     {motif}
   </g>
-  <text x="28" y="468" fill="{accent}" fill-opacity="0.92" font-family="{font}" font-size="56" font-weight="600" letter-spacing="-0.03em">{monogram}</text>
-  <text x="332" y="464" text-anchor="end" fill="#cbd5e1" fill-opacity="0.72" font-family="{font}" font-size="15" font-weight="500" letter-spacing="0.1em">{meta_stamp}</text>
-  <rect x="28" y="492" width="48" height="2" fill="{accent}" fill-opacity="0.55"/>
-  <rect x="12.5" y="12.5" width="335" height="515" rx="6" fill="none" stroke="{accent}" stroke-opacity="0.22"/>
-  <rect x="{badge_x}.5" y="{badge_y}.5" width="{badge_w}" height="24" rx="4" fill="{base}" fill-opacity="0.92" stroke="{accent}" stroke-opacity="0.5"/>
-  <text x="{badge_tx}" y="41" text-anchor="middle" fill="{accent}" font-family="{font}" font-size="11" font-weight="600" letter-spacing="0.1em">{badge}</text>
+  <text x="180" y="466" text-anchor="middle" fill="{accent}" fill-opacity="0.92" font-family="{font}" font-size="58" font-weight="600" letter-spacing="-0.02em">{monogram}</text>
+  <rect x="152" y="488" width="56" height="2" fill="{accent}" fill-opacity="0.55"/>
 </svg>"##
         )
     }
+}
+
+/// Wide demo backdrop for title-page heroes: the request pages' banner composition,
+/// so a 21:9 frame shows the whole motif instead of a cropped band of the 2:3
+/// poster. Episodes and live channels already draw 16:9 art and keep it.
+fn render_demo_backdrop_svg(item: &MediaItem) -> String {
+    if matches!(item.kind, MediaKind::Episode | MediaKind::LiveTv) {
+        return render_demo_poster_svg(item);
+    }
+    let (palette_idx, motif_variant) = demo_art_pair(&item.id);
+    let (accent, deep, mid) = DEMO_PALETTES[palette_idx];
+    let banner = crate::requests::image::demo_banner_motif_svg(motif_variant, accent, deep, mid);
+    let accessible_title = xml_escape(&item.title);
+    format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 220" width="960" height="220">
+  <title>{accessible_title}</title>
+  {banner}
+</svg>"##
+    )
+}
+
+/// Square demo logo (channel icons): the motif alone on the palette base, so a
+/// 1:1 icon frame never crops a poster's monogram band.
+fn render_demo_logo_svg(item: &MediaItem) -> String {
+    let (palette_idx, motif_variant) = demo_art_pair(&item.id);
+    let (accent, deep, mid) = DEMO_PALETTES[palette_idx];
+    let motif = demo_motif_svg(motif_variant, accent, deep, mid);
+    let base = DEMO_SVG_BASE;
+    let accessible_title = xml_escape(&item.title);
+    format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 360" width="360" height="360">
+  <title>{accessible_title}</title>
+  <rect width="360" height="360" fill="{base}"/>
+  <g transform="translate(24 24) scale(1.04)">
+    {motif}
+  </g>
+</svg>"##
+    )
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -3455,18 +3451,72 @@ mod demo_svg_tests {
             ] {
                 assert!(!svg.contains(forbidden), "{} contains {forbidden}", item.id);
             }
-            // Corner badge, monogram, and year stamp render concise <text>; full title is never duplicated outside <title>.
-            assert!(
-                svg.matches("<text ").count() <= 3,
+            // Only the monogram renders as <text>; no baked-in badges, year stamps, or inset
+            // frames that would read as UI chrome. The full title never appears outside <title>.
+            assert_eq!(
+                svg.matches("<text ").count(),
+                1,
                 "unexpected <text> count for {}",
                 item.id
             );
+            for chrome in [
+                ">4K<",
+                ">HDR<",
+                ">SERIES<",
+                ">LIVE<",
+                "rx=\"6\" fill=\"none\"",
+            ] {
+                assert!(
+                    !svg.contains(chrome),
+                    "{} bakes in UI-like chrome {chrome}",
+                    item.id
+                );
+            }
             let after_title = svg.split("</title>").nth(1).unwrap_or("");
             assert!(
                 !after_title.contains(&item.title),
                 "title duplicated in SVG body for {}",
                 item.id
             );
+            // Backdrops: posters' wide banner (no text); 16:9 items keep their own art.
+            let backdrop = render_demo_backdrop_svg(item);
+            if matches!(item.kind, MediaKind::Episode | MediaKind::LiveTv) {
+                assert_eq!(backdrop, svg, "{}", item.id);
+            } else {
+                assert!(
+                    backdrop.contains("viewBox=\"0 0 960 220\""),
+                    "{} backdrop frame",
+                    item.id
+                );
+                assert_eq!(backdrop.matches("<text ").count(), 0, "{}", item.id);
+                for forbidden in ["Gradient", "<filter", "filter=", "<script", "<image"] {
+                    assert!(
+                        !backdrop.contains(forbidden),
+                        "{} backdrop contains {forbidden}",
+                        item.id
+                    );
+                }
+            }
+            // Square logo variant (channel icons): motif only, no monogram text.
+            let logo = render_demo_logo_svg(item);
+            assert!(
+                logo.starts_with("<svg") && logo.contains("viewBox=\"0 0 360 360\""),
+                "{}",
+                item.id
+            );
+            assert_eq!(
+                logo.matches("<text ").count(),
+                0,
+                "logo text for {}",
+                item.id
+            );
+            for forbidden in ["Gradient", "<filter", "filter=", "<script", "<image"] {
+                assert!(
+                    !logo.contains(forbidden),
+                    "{} logo contains {forbidden}",
+                    item.id
+                );
+            }
         }
         let mut hostile = items[0].clone();
         hostile.title = "<b>\"Rock & Roll\"</b>".to_string();

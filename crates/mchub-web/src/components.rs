@@ -157,9 +157,16 @@ pub fn KpiTile(
         (!t.is_empty()).then_some(t)
     };
     let interactive = on_click.is_some();
+    // The status dot leads the label, so every tile's figure starts on the same
+    // left edge whether or not it carries a dot.
     let content = view! {
         <span class="af-v2-tile-head">
-            <span class="af-v2-tile-label">{label}</span>
+            <span class="af-v2-tile-label">
+                {dot.then(|| view! {
+                    <span class="af-v2-dot af-v2-tile-dot" data-tone=tone_attr aria-hidden="true"></span>
+                })}
+                {label}
+            </span>
             {interactive.then(|| view! {
                 <span class="af-v2-tile-cue">
                     <Icon name=IconName::ChevronRight class="af-icon--sm" />
@@ -167,9 +174,6 @@ pub fn KpiTile(
             })}
         </span>
         <span class="af-v2-tile-val-row">
-            {dot.then(|| view! {
-                <span class="af-v2-dot af-v2-tile-dot" data-tone=tone_attr aria-hidden="true"></span>
-            })}
             <span class="af-v2-tile-value">{move || value.get()}</span>
             {has_unit.then(|| view! { <span class="af-v2-tile-unit">{unit.clone()}</span> })}
         </span>
@@ -198,6 +202,16 @@ pub fn KpiTile(
         }
         .into_any(),
     }
+}
+
+/// Whether `url` is a YouTube page, so an external trailer link can name where
+/// it goes ("YouTube trailer") rather than looking like the in-app one.
+pub(crate) fn is_youtube_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.starts_with("https://www.youtube.com/")
+        || lower.starts_with("https://youtube.com/")
+        || lower.starts_with("https://youtu.be/")
+        || lower.starts_with("https://m.youtube.com/")
 }
 
 /// Whether a `MediaKind` can open inside McHub's native `/watch/{id}` player.

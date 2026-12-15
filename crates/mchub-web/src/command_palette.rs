@@ -471,13 +471,54 @@ fn format_live_subtitle(item: &MediaItem) -> String {
     "Live channel".to_string()
 }
 
-fn format_chat_title(msg: &ChatMessage) -> String {
+/// How far into a chat hit's line (thread title, " — ", then the message) the
+/// search term may start before the message is windowed around it: past this
+/// the row's width can cut the line inside the very term that matched.
+const CHAT_MATCH_LEAD_CHARS: usize = 40;
+/// Words of context kept before the term when the message is windowed.
+const CHAT_MATCH_LEAD_WORDS: usize = 2;
+
+/// The message as a chat hit shows it: whole, or, when the search term starts
+/// more than `budget` characters in, from a couple of words before the term
+/// behind an ellipsis ("…to watching Dune: Part Two with…"), so the matched
+/// term stays on the visible part of the row.
+fn chat_body_window(body: &str, query: &str, budget: usize) -> String {
+    let collapsed = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return collapsed;
+    }
+    let lower = collapsed.to_lowercase();
+    // Byte offsets carry over only when lower-casing kept every byte length.
+    if lower.len() != collapsed.len() {
+        return collapsed;
+    }
+    let Some(pos) = lower.find(&needle) else {
+        return collapsed;
+    };
+    if !collapsed.is_char_boundary(pos) || collapsed[..pos].chars().count() <= budget {
+        return collapsed;
+    }
+    let before: Vec<&str> = collapsed[..pos]
+        .split(' ')
+        .filter(|w| !w.is_empty())
+        .collect();
+    if before.len() <= CHAT_MATCH_LEAD_WORDS {
+        return collapsed;
+    }
+    let lead = before[before.len() - CHAT_MATCH_LEAD_WORDS..].join(" ");
+    format!("…{lead} {}", &collapsed[pos..])
+}
+
+fn format_chat_title(msg: &ChatMessage, query: &str) -> String {
     let thread = msg
         .thread_title
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let body = truncate_chars(&msg.body, 88);
+    let prefix_chars = thread.map_or(0, |t| t.chars().count() + 3);
+    let budget = CHAT_MATCH_LEAD_CHARS.saturating_sub(prefix_chars);
+    let body = truncate_chars(&chat_body_window(&msg.body, query, budget), 88);
     match (thread, body.is_empty()) {
         (Some(t), false) => truncate_chars(&format!("{t} — {body}"), 96),
         (Some(t), true) => truncate_chars(t, 96),
@@ -1178,7 +1219,7 @@ pub fn build_palette_groups(
                 for msg in messages.iter().take(SEARCH_RESULT_LIMIT) {
                     let flat_index = next_idx;
                     next_idx += 1;
-                    let title = format_chat_title(msg);
+                    let title = format_chat_title(msg, normalized_query);
                     let subtitle = format_chat_subtitle(msg);
                     let path = chat_deep_link(&msg.channel_slug, msg.parent_id.as_deref());
                     let is_reply = msg
@@ -2241,6 +2282,7 @@ pub fn CommandPalette(open: RwSignal<bool>) -> impl IntoView {
                                             }
                                         }
                                         aria-pressed=move || is_active().to_string()
+                                        data-empty=move || (count_memo.get() == Some(0)).then_some("true")
                                         on:click=move |_| {
                                             category.set(tab);
                                             run_search_now(query.get_untracked(), tab);
@@ -2250,8 +2292,10 @@ pub fn CommandPalette(open: RwSignal<bool>) -> impl IntoView {
                                         }
                                     >
                                         <span>{tab.label()}</span>
+                                        // Every tab shows its count once results are in (0 included),
+                                        // so no tab reads as unloaded next to its siblings.
                                         {move || {
-                                            count_memo.get().filter(|&n| n > 0).map(|n| {
+                                            count_memo.get().map(|n| {
                                                 view! { <span class="mh-palette-chip-count">{n}</span> }
                                             })
                                         }}
@@ -2462,13 +2506,21 @@ pub fn CommandPalette(open: RwSignal<bool>) -> impl IntoView {
                     </div>
 
                     <div class="mh-palette-foot" aria-hidden="true">
+                        // Arrow keys are drawn icons: the mono font's arrow glyphs
+                        // render far smaller than the "Esc" text beside them.
                         <span class="mh-palette-foot-hint">
-                            <kbd class="af-v2-kbd">"↑"</kbd>
-                            <kbd class="af-v2-kbd">"↓"</kbd>
+                            <kbd class="af-v2-kbd af-v2-kbd--icon">
+                                <Icon name=IconName::ArrowUp class="af-icon--xs" />
+                            </kbd>
+                            <kbd class="af-v2-kbd af-v2-kbd--icon">
+                                <Icon name=IconName::ArrowDown class="af-icon--xs" />
+                            </kbd>
                             <span>"Move"</span>
                         </span>
                         <span class="mh-palette-foot-hint">
-                            <kbd class="af-v2-kbd">"↵"</kbd>
+                            <kbd class="af-v2-kbd af-v2-kbd--icon">
+                                <Icon name=IconName::CornerDownLeft class="af-icon--xs" />
+                            </kbd>
                             <span>"Open"</span>
                         </span>
                         <span class="mh-palette-foot-hint">
@@ -2589,6 +2641,20 @@ mod tests {
             created_at: "2026-04-01T12:00:00Z".to_string(),
             updated_at: "2026-04-01T12:30:00Z".to_string(),
         }
+    }
+
+    #[test]
+    fn chat_hit_windows_the_message_around_a_deep_match() {
+        let body = "Finally got around to watching Dune: Part Two with the Atmos track turned up.";
+        assert_eq!(
+            chat_body_window(body, "dune", 13),
+            "…to watching Dune: Part Two with the Atmos track turned up."
+        );
+        // A match near the start, no match, or no query: the message stays whole.
+        assert_eq!(chat_body_window(body, "finally", 13), body);
+        assert_eq!(chat_body_window(body, "severance", 13), body);
+        assert_eq!(chat_body_window(body, "", 13), body);
+        assert_eq!(chat_body_window(body, "dune", 60), body);
     }
 
     #[test]
