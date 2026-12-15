@@ -33,9 +33,10 @@ Under the hood, McHub ships as a single Rust binary (Axum + SQLite WAL) paired w
 
 ## Features
 
-Highlights as of **v0.2.1** (adds Home **Up next**, per-device Live device mirror, full-lineup Live TV EPG, restored Home search grid, and a page-by-page web UI visual polish pass):
+Highlights as of **v0.2.2** (adds the self-contained **Native YouTube** frontend & engine with persistent Shaka 5.3.8 player, SponsorBlock, Watch Party, and Admin Pulse YouTube Engine diagnostics):
 
 ### Watch & Browse
+- **Native YouTube (`/youtube/*`)** — Self-contained Rust InnerTube engine and Leptos frontend with subscriptions, channel groups, search, playlists, watch history, SponsorBlock seekbar markers & auto-skip, synchronized Watch Party rooms, persistent theater-to-mini playback (Shaka 5.3.8), and Admin Pulse diagnostics — zero third-party iframes.
 - **Home & Up Next (`/`)** — Resume from **Continue watching**, jump into the next unstarted episode of followed series from the **Up next** shelf (powered by Jellyfin Next Up with immediate post-playback refresh), and search your library or Live TV in a poster grid.
 - **Native Video Player (`/watch/{id}`)** — Stream movies, episodes, and Live TV via opaque token-free handles. Includes built-in `hls.js`, `jassub` (ASS), and `libbitsub` (PGS/VobSub) engines, skip-intro segments, sleep timer, "Ends at" clock, and remote subtitle search.
 - **Watch Together & Play on TV** — Host synchronized 6-character SyncPlay rooms with drift correction and docked watch-party chat (`[m:ss]` seek chips), or cast directly to your own Jellyfin TV sessions with a mini remote.
@@ -86,7 +87,7 @@ All screenshots below are captured from McHub `v0.2.1` in built-in Demo Mode (`M
 
 ### Option 1: Docker Compose (Recommended)
 
-Prebuilt multi-arch images (`linux/amd64`, `linux/arm64`) are published to GitHub Container Registry at **`ghcr.io/mceveritts/mchub`** (`latest`, `0.2.1`, and `nightly`).
+Prebuilt multi-arch images (`linux/amd64`, `linux/arm64`) are published to GitHub Container Registry at **`ghcr.io/mceveritts/mchub`** (`latest`, `0.2.2`, and `nightly`).
 
 1. Copy [`.env.example`](.env.example) to `.env` and configure `MCHUB_PUBLIC_URL`, `JELLYFIN_URL`, and optional integrations (`JELLYSEERR_URL`, `JELLYFIN_API_KEY`, `SONARR_URL`, `RADARR_URL`):
    ```bash
