@@ -26,6 +26,7 @@ pub mod seerr;
 pub mod state;
 pub mod sync;
 pub mod syncplay;
+pub mod tube;
 pub mod upcoming;
 pub mod updater;
 pub mod webhooks;

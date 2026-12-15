@@ -1,0 +1,945 @@
+//! Typed bindings for `/js/tube-bridge.js`: Shaka Player 5.3.8, Picture-in-Picture, fullscreen,
+//! Media Session and unload beacons for the native YouTube dock.
+//!
+//! The raw `wasm-bindgen` imports only exist on `wasm32`. On the host every wrapper compiles to a
+//! no-op stub (`false`, empty lists, or `Err`) so `cargo test -p mchub-web --lib` stays green and
+//! the pure JSON DTO helpers below stay unit-testable.
+//!
+//! Shaka is never given a video container (`setVideoContainer`), so captions always render as
+//! native `<video>` `TextTrack` cues (styled through `video::cue`, working in iOS fullscreen).
+
+use mchub_models::TubeCodecPref;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use web_sys::{HtmlElement, HtmlVideoElement};
+
+/// Must match `API_VERSION` exported by `js/tube-bridge.js`.
+pub const TUBE_BRIDGE_API_VERSION: u32 = 1;
+
+/// Shaka `shaka.util.Error.Severity.CRITICAL`.
+pub const SHAKA_SEVERITY_CRITICAL: u8 = 2;
+
+// ---------------------------------------------------------------------------
+// Pure DTOs returned by the bridge (host-testable)
+// ---------------------------------------------------------------------------
+
+/// One Shaka variant (video+audio pairing) from `listShakaVariantsJson`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ShakaVariantInfo {
+    pub id: u32,
+    pub width: u32,
+    pub height: u32,
+    pub frame_rate: f64,
+    pub video_codec: String,
+    pub audio_codec: String,
+    /// Bits per second.
+    pub bandwidth: f64,
+    pub language: String,
+    pub active: bool,
+}
+
+impl ShakaVariantInfo {
+    pub fn is_audio_only(&self) -> bool {
+        self.height == 0
+    }
+
+    /// Rounded frame rate, only when above 30 fps (`1080p60`).
+    pub fn high_frame_rate(&self) -> Option<u32> {
+        let fps = self.frame_rate.round();
+        (fps.is_finite() && fps > 30.0).then_some(fps as u32)
+    }
+
+    /// Human label such as `1080p60`, `720p`, or `Audio`.
+    pub fn quality_label(&self) -> String {
+        if self.is_audio_only() {
+            return "Audio".to_string();
+        }
+        match self.high_frame_rate() {
+            Some(fps) => format!("{}p{fps}", self.height),
+            None => format!("{}p", self.height),
+        }
+    }
+
+    /// `H.264`, `VP9`, `AV1`, `HEVC`, or empty when unknown.
+    pub fn codec_family(&self) -> &'static str {
+        codec_family(&self.video_codec)
+    }
+}
+
+/// Maps a codec string (`avc1.640028`, `vp09.00.40.08`, `vp9`, `av01.0.08M.08`) to a family name.
+pub fn codec_family(codec: &str) -> &'static str {
+    let c = codec.trim().to_ascii_lowercase();
+    if c.starts_with("avc1") || c.starts_with("avc3") {
+        "H.264"
+    } else if c.starts_with("vp09") || c.starts_with("vp9") {
+        "VP9"
+    } else if c.starts_with("av01") {
+        "AV1"
+    } else if c.starts_with("hvc1") || c.starts_with("hev1") {
+        "HEVC"
+    } else {
+        ""
+    }
+}
+
+/// One Shaka text track from `listShakaTextTracksJson`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShakaTextTrackInfo {
+    pub id: u32,
+    pub language: String,
+    pub label: String,
+    pub kind: String,
+    pub active: bool,
+    pub forced: bool,
+}
+
+impl ShakaTextTrackInfo {
+    pub fn display_label(&self) -> String {
+        if !self.label.trim().is_empty() {
+            self.label.trim().to_string()
+        } else if !self.language.trim().is_empty() {
+            self.language.trim().to_string()
+        } else {
+            format!("Track {}", self.id)
+        }
+    }
+}
+
+/// A Shaka `error` event as delivered to `onError(code, severity, detail)`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ShakaErrorInfo {
+    pub code: u32,
+    /// `1` = recoverable, `2` = critical.
+    pub severity: u8,
+    pub detail: String,
+}
+
+impl ShakaErrorInfo {
+    pub fn from_js(code: f64, severity: f64, detail: String) -> Self {
+        let code = if code.is_finite() && code >= 0.0 {
+            code.min(u32::MAX as f64) as u32
+        } else {
+            0
+        };
+        let severity = if severity.is_finite() && (1.0..=2.0).contains(&severity) {
+            severity as u8
+        } else {
+            SHAKA_SEVERITY_CRITICAL
+        };
+        Self {
+            code,
+            severity,
+            detail,
+        }
+    }
+
+    pub fn is_critical(&self) -> bool {
+        self.severity >= SHAKA_SEVERITY_CRITICAL
+    }
+}
+
+/// Why `onExpired` fired: the stream URL answered HTTP 410, or the server asked for a fresh
+/// extraction via `X-Tube-Reextract: 1`. Either way the UI re-fetches `/watch` and calls
+/// [`ShakaPlayer::load`] again at the current position.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShakaExpiryReason {
+    Gone,
+    Reextract,
+}
+
+impl ShakaExpiryReason {
+    pub fn parse(raw: &str) -> Self {
+        if raw.trim().eq_ignore_ascii_case("reextract") {
+            Self::Reextract
+        } else {
+            Self::Gone
+        }
+    }
+}
+
+/// Token `loadShaka` understands for a codec preference (`""` = let Shaka choose).
+pub fn codec_pref_token(pref: TubeCodecPref) -> &'static str {
+    match pref {
+        TubeCodecPref::H264 => "h264",
+        TubeCodecPref::Vp9 => "vp9",
+        TubeCodecPref::Av1 => "av1",
+        TubeCodecPref::Auto | TubeCodecPref::Unknown => "",
+    }
+}
+
+fn parse_json_list<T: DeserializeOwned>(raw: &str) -> Vec<T> {
+    match serde_json::from_str::<Vec<serde_json::Value>>(raw) {
+        Ok(values) => values
+            .into_iter()
+            .filter_map(|v| serde_json::from_value(v).ok())
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+pub fn parse_variants_json(raw: &str) -> Vec<ShakaVariantInfo> {
+    parse_json_list(raw)
+}
+
+/// Parses the single-variant JSON passed to `onVariantChanged` (empty string = none active).
+pub fn parse_variant_json(raw: &str) -> Option<ShakaVariantInfo> {
+    if raw.trim().is_empty() {
+        return None;
+    }
+    serde_json::from_str(raw).ok()
+}
+
+pub fn parse_text_tracks_json(raw: &str) -> Vec<ShakaTextTrackInfo> {
+    parse_json_list(raw)
+}
+
+/// Collapses Shaka's variant list (one entry per audio x video pairing) into a quality menu:
+/// one entry per `height` + high-frame-rate bucket, preferring the active variant and otherwise
+/// the highest bandwidth. Audio-only variants are excluded. Sorted best-first.
+pub fn quality_ladder(variants: &[ShakaVariantInfo]) -> Vec<ShakaVariantInfo> {
+    let mut ladder: Vec<ShakaVariantInfo> = Vec::new();
+    for v in variants.iter().filter(|v| !v.is_audio_only()) {
+        let key = (v.height, v.high_frame_rate());
+        match ladder
+            .iter_mut()
+            .find(|e| (e.height, e.high_frame_rate()) == key)
+        {
+            Some(existing) => {
+                let better = (v.active && !existing.active)
+                    || (v.active == existing.active && v.bandwidth > existing.bandwidth);
+                if better {
+                    *existing = v.clone();
+                }
+            }
+            None => ladder.push(v.clone()),
+        }
+    }
+    ladder.sort_by(|a, b| {
+        b.height.cmp(&a.height).then_with(|| {
+            b.high_frame_rate()
+                .unwrap_or(0)
+                .cmp(&a.high_frame_rate().unwrap_or(0))
+        })
+    });
+    ladder
+}
+
+// ---------------------------------------------------------------------------
+// Callback bundles
+// ---------------------------------------------------------------------------
+
+/// Callbacks registered once per dock lifecycle by [`ShakaPlayer::attach`].
+pub struct ShakaCallbacks {
+    pub on_error: Box<dyn FnMut(ShakaErrorInfo)>,
+    pub on_buffering: Box<dyn FnMut(bool)>,
+    /// `None` when Shaka reports no active variant (e.g. after unload).
+    pub on_variant_changed: Box<dyn FnMut(Option<ShakaVariantInfo>)>,
+    /// Fires at most once per [`ShakaPlayer::load`].
+    pub on_expired: Box<dyn FnMut(ShakaExpiryReason)>,
+}
+
+/// Media Session action handlers. `on_prev` / `on_next` = `None` hides those OS buttons.
+pub struct TubeMediaSessionHandlers {
+    pub on_play: Box<dyn FnMut()>,
+    pub on_pause: Box<dyn FnMut()>,
+    /// Receives the requested offset in seconds (defaults to 10).
+    pub on_seek_backward: Box<dyn FnMut(f64)>,
+    pub on_seek_forward: Box<dyn FnMut(f64)>,
+    pub on_prev: Option<Box<dyn FnMut()>>,
+    pub on_next: Option<Box<dyn FnMut()>>,
+    /// Receives the absolute target time in seconds.
+    pub on_seek_to: Box<dyn FnMut(f64)>,
+}
+
+// ---------------------------------------------------------------------------
+// Raw imports (wasm32 only)
+// ---------------------------------------------------------------------------
+
+#[cfg(target_arch = "wasm32")]
+mod ffi {
+    use js_sys::{Function, Promise};
+    use wasm_bindgen::prelude::*;
+    use web_sys::HtmlVideoElement;
+
+    #[wasm_bindgen(module = "/js/tube-bridge.js")]
+    extern "C" {
+        #[wasm_bindgen(js_name = apiVersion)]
+        pub fn api_version() -> u32;
+
+        #[wasm_bindgen(js_name = isShakaSupported)]
+        pub fn is_shaka_supported() -> Promise;
+
+        #[wasm_bindgen(js_name = attachShaka)]
+        pub fn attach_shaka(
+            video: &HtmlVideoElement,
+            on_error: &Function,
+            on_buffering: &Function,
+            on_variant_changed: &Function,
+            on_expired: &Function,
+        ) -> Promise;
+
+        #[wasm_bindgen(js_name = loadShaka)]
+        pub fn load_shaka(
+            player: &JsValue,
+            manifest_url: &str,
+            start_sec: f64,
+            max_height: u32,
+            preferred_codec: &str,
+            preferred_audio_lang: &str,
+        ) -> Promise;
+
+        #[wasm_bindgen(js_name = unloadShaka)]
+        pub fn unload_shaka(player: &JsValue) -> Promise;
+
+        #[wasm_bindgen(js_name = listShakaVariantsJson)]
+        pub fn list_shaka_variants_json(player: &JsValue) -> String;
+
+        #[wasm_bindgen(js_name = selectShakaVariant)]
+        pub fn select_shaka_variant(player: &JsValue, variant_id: u32) -> bool;
+
+        #[wasm_bindgen(js_name = setShakaAbr)]
+        pub fn set_shaka_abr(player: &JsValue, enabled: bool, max_height: u32);
+
+        #[wasm_bindgen(js_name = selectShakaAudioLang)]
+        pub fn select_shaka_audio_lang(player: &JsValue, lang: &str) -> bool;
+
+        #[wasm_bindgen(js_name = listShakaTextTracksJson)]
+        pub fn list_shaka_text_tracks_json(player: &JsValue) -> String;
+
+        #[wasm_bindgen(js_name = addShakaTextTrack)]
+        pub fn add_shaka_text_track(
+            player: &JsValue,
+            vtt_url: &str,
+            lang: &str,
+            label: &str,
+        ) -> Promise;
+
+        #[wasm_bindgen(js_name = selectShakaTextTrack)]
+        pub fn select_shaka_text_track(player: &JsValue, lang_or_empty: &str) -> bool;
+
+        #[wasm_bindgen(js_name = destroyShaka)]
+        pub fn destroy_shaka(player: &JsValue) -> Promise;
+
+        #[wasm_bindgen(js_name = requestVideoPip)]
+        pub fn request_video_pip(video: &HtmlVideoElement) -> Promise;
+
+        #[wasm_bindgen(js_name = exitVideoPip)]
+        pub fn exit_video_pip() -> Promise;
+
+        #[wasm_bindgen(js_name = isInPip)]
+        pub fn is_in_pip() -> bool;
+
+        #[wasm_bindgen(js_name = enterFullscreen)]
+        pub fn enter_fullscreen(container: &JsValue, video: &HtmlVideoElement) -> Promise;
+
+        #[wasm_bindgen(js_name = exitFullscreen)]
+        pub fn exit_fullscreen() -> Promise;
+
+        #[wasm_bindgen(js_name = setTubeMediaSession)]
+        #[allow(clippy::too_many_arguments)]
+        pub fn set_tube_media_session(
+            title: &str,
+            artist: &str,
+            artwork_url: &str,
+            on_play: &Function,
+            on_pause: &Function,
+            on_seek_backward: &Function,
+            on_seek_forward: &Function,
+            on_prev: &JsValue,
+            on_next: &JsValue,
+            on_seek_to: &Function,
+        );
+
+        #[wasm_bindgen(js_name = updateTubePositionState)]
+        pub fn update_tube_position_state(duration: f64, playback_rate: f64, position: f64);
+
+        #[wasm_bindgen(js_name = clearTubeMediaSession)]
+        pub fn clear_tube_media_session();
+
+        #[wasm_bindgen(js_name = sendBeaconText)]
+        pub fn send_beacon_text(url: &str, text_payload: &str) -> bool;
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+mod glue {
+    use wasm_bindgen::{JsCast, JsValue};
+
+    pub async fn await_bool(promise: js_sys::Promise) -> bool {
+        wasm_bindgen_futures::JsFuture::from(promise)
+            .await
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    }
+
+    pub async fn await_unit(promise: js_sys::Promise) -> Result<(), String> {
+        wasm_bindgen_futures::JsFuture::from(promise)
+            .await
+            .map(|_| ())
+            .map_err(js_error_text)
+    }
+
+    pub fn js_error_text(err: JsValue) -> String {
+        if let Some(e) = err.dyn_ref::<js_sys::Error>() {
+            return String::from(e.message());
+        }
+        err.as_string()
+            .unwrap_or_else(|| "tube bridge error".to_string())
+    }
+
+    pub fn function_of<T: ?Sized>(
+        closure: &wasm_bindgen::closure::Closure<T>,
+    ) -> &js_sys::Function {
+        closure.as_ref().unchecked_ref()
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+struct ShakaClosures {
+    _on_error: wasm_bindgen::closure::Closure<dyn FnMut(f64, f64, String)>,
+    _on_buffering: wasm_bindgen::closure::Closure<dyn FnMut(bool)>,
+    _on_variant_changed: wasm_bindgen::closure::Closure<dyn FnMut(String)>,
+    _on_expired: wasm_bindgen::closure::Closure<dyn FnMut(String)>,
+}
+
+// ---------------------------------------------------------------------------
+// Shaka player handle
+// ---------------------------------------------------------------------------
+
+/// The ONE `shaka.Player` a dock keeps for its whole lifecycle. Owns the JS callbacks; call
+/// [`ShakaPlayer::destroy`] when the dock unmounts.
+pub struct ShakaPlayer {
+    #[cfg(target_arch = "wasm32")]
+    handle: wasm_bindgen::JsValue,
+    #[cfg(target_arch = "wasm32")]
+    _closures: ShakaClosures,
+    #[cfg(not(target_arch = "wasm32"))]
+    _host: (),
+}
+
+impl ShakaPlayer {
+    /// Lazy-loads Shaka (first call only), creates the player and attaches it to `video`.
+    pub async fn attach(
+        video: &HtmlVideoElement,
+        callbacks: ShakaCallbacks,
+    ) -> Result<Self, String> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            use wasm_bindgen::closure::Closure;
+
+            let ShakaCallbacks {
+                mut on_error,
+                mut on_buffering,
+                mut on_variant_changed,
+                mut on_expired,
+            } = callbacks;
+            let closures = ShakaClosures {
+                _on_error: Closure::new(move |code: f64, severity: f64, detail: String| {
+                    on_error(ShakaErrorInfo::from_js(code, severity, detail));
+                }),
+                _on_buffering: Closure::new(move |buffering: bool| on_buffering(buffering)),
+                _on_variant_changed: Closure::new(move |json: String| {
+                    on_variant_changed(parse_variant_json(&json));
+                }),
+                _on_expired: Closure::new(move |reason: String| {
+                    on_expired(ShakaExpiryReason::parse(&reason));
+                }),
+            };
+            let promise = ffi::attach_shaka(
+                video,
+                glue::function_of(&closures._on_error),
+                glue::function_of(&closures._on_buffering),
+                glue::function_of(&closures._on_variant_changed),
+                glue::function_of(&closures._on_expired),
+            );
+            let handle = wasm_bindgen_futures::JsFuture::from(promise)
+                .await
+                .map_err(glue::js_error_text)?;
+            Ok(Self {
+                handle,
+                _closures: closures,
+            })
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = (video, callbacks);
+            Err("Shaka Player is only available in the browser".to_string())
+        }
+    }
+
+    /// Loads a manifest (unloading the previous one first). `max_height == 0` means uncapped;
+    /// `preferred_audio_lang == None` keeps Shaka's default (original) track.
+    pub async fn load(
+        &self,
+        manifest_url: &str,
+        start_secs: f64,
+        max_height: u16,
+        preferred_codec: TubeCodecPref,
+        preferred_audio_lang: Option<&str>,
+    ) -> Result<(), String> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            glue::await_unit(ffi::load_shaka(
+                &self.handle,
+                manifest_url,
+                start_secs,
+                u32::from(max_height),
+                codec_pref_token(preferred_codec),
+                preferred_audio_lang.unwrap_or(""),
+            ))
+            .await
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = (
+                manifest_url,
+                start_secs,
+                max_height,
+                preferred_codec,
+                preferred_audio_lang,
+            );
+            Err("Shaka Player is only available in the browser".to_string())
+        }
+    }
+
+    pub async fn unload(&self) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = glue::await_unit(ffi::unload_shaka(&self.handle)).await;
+        }
+    }
+
+    pub fn variants(&self) -> Vec<ShakaVariantInfo> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            parse_variants_json(&ffi::list_shaka_variants_json(&self.handle))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Vec::new()
+        }
+    }
+
+    /// Disables ABR and pins `variant_id`. Returns `false` when the id is unknown.
+    pub fn select_variant(&self, variant_id: u32) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        {
+            ffi::select_shaka_variant(&self.handle, variant_id)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = variant_id;
+            false
+        }
+    }
+
+    /// Re-enables (or disables) ABR with an optional height cap (`0` = uncapped).
+    pub fn set_abr(&self, enabled: bool, max_height: u16) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            ffi::set_shaka_abr(&self.handle, enabled, u32::from(max_height));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = (enabled, max_height);
+        }
+    }
+
+    pub fn select_audio_lang(&self, lang: &str) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        {
+            ffi::select_shaka_audio_lang(&self.handle, lang)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = lang;
+            false
+        }
+    }
+
+    pub fn text_tracks(&self) -> Vec<ShakaTextTrackInfo> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            parse_text_tracks_json(&ffi::list_shaka_text_tracks_json(&self.handle))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Vec::new()
+        }
+    }
+
+    /// Side-loads a WebVTT caption (`TubeCaptionTrack::vtt_url`) after [`ShakaPlayer::load`].
+    pub async fn add_text_track(&self, vtt_url: &str, lang: &str, label: &str) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        {
+            glue::await_bool(ffi::add_shaka_text_track(
+                &self.handle,
+                vtt_url,
+                lang,
+                label,
+            ))
+            .await
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = (vtt_url, lang, label);
+            false
+        }
+    }
+
+    /// Shows the native caption track for `lang`; `None` hides captions.
+    pub fn select_text_track(&self, lang: Option<&str>) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        {
+            ffi::select_shaka_text_track(&self.handle, lang.unwrap_or(""))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = lang;
+            false
+        }
+    }
+
+    /// Destroys the JS player, then drops the Rust callbacks.
+    pub async fn destroy(self) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = glue::await_unit(ffi::destroy_shaka(&self.handle)).await;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Media Session
+// ---------------------------------------------------------------------------
+
+#[cfg(target_arch = "wasm32")]
+struct MediaSessionClosures {
+    _on_play: wasm_bindgen::closure::Closure<dyn FnMut()>,
+    _on_pause: wasm_bindgen::closure::Closure<dyn FnMut()>,
+    _on_seek_backward: wasm_bindgen::closure::Closure<dyn FnMut(f64)>,
+    _on_seek_forward: wasm_bindgen::closure::Closure<dyn FnMut(f64)>,
+    _on_prev: Option<wasm_bindgen::closure::Closure<dyn FnMut()>>,
+    _on_next: Option<wasm_bindgen::closure::Closure<dyn FnMut()>>,
+    _on_seek_to: wasm_bindgen::closure::Closure<dyn FnMut(f64)>,
+}
+
+/// Keeps the Media Session handlers alive. Replace by installing a new one; call
+/// [`TubeMediaSession::clear`] when playback ends (dropping alone leaves inert handlers).
+pub struct TubeMediaSession {
+    #[cfg(target_arch = "wasm32")]
+    _closures: MediaSessionClosures,
+    #[cfg(not(target_arch = "wasm32"))]
+    _host: (),
+}
+
+impl TubeMediaSession {
+    pub fn install(
+        title: &str,
+        artist: &str,
+        artwork_url: &str,
+        handlers: TubeMediaSessionHandlers,
+    ) -> Self {
+        #[cfg(target_arch = "wasm32")]
+        {
+            use wasm_bindgen::closure::Closure;
+            use wasm_bindgen::JsValue;
+
+            let TubeMediaSessionHandlers {
+                on_play,
+                on_pause,
+                on_seek_backward,
+                on_seek_forward,
+                on_prev,
+                on_next,
+                on_seek_to,
+            } = handlers;
+            let closures = MediaSessionClosures {
+                _on_play: Closure::wrap(on_play),
+                _on_pause: Closure::wrap(on_pause),
+                _on_seek_backward: Closure::wrap(on_seek_backward),
+                _on_seek_forward: Closure::wrap(on_seek_forward),
+                _on_prev: on_prev.map(Closure::wrap),
+                _on_next: on_next.map(Closure::wrap),
+                _on_seek_to: Closure::wrap(on_seek_to),
+            };
+            let optional = |c: &Option<Closure<dyn FnMut()>>| -> JsValue {
+                c.as_ref()
+                    .map(|c| JsValue::from(glue::function_of(c).clone()))
+                    .unwrap_or(JsValue::UNDEFINED)
+            };
+            ffi::set_tube_media_session(
+                title,
+                artist,
+                artwork_url,
+                glue::function_of(&closures._on_play),
+                glue::function_of(&closures._on_pause),
+                glue::function_of(&closures._on_seek_backward),
+                glue::function_of(&closures._on_seek_forward),
+                &optional(&closures._on_prev),
+                &optional(&closures._on_next),
+                glue::function_of(&closures._on_seek_to),
+            );
+            Self {
+                _closures: closures,
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = (title, artist, artwork_url, handlers);
+            Self { _host: () }
+        }
+    }
+
+    /// Removes every handler and the metadata, then drops the closures.
+    pub fn clear(self) {
+        clear_tube_media_session();
+    }
+}
+
+pub fn update_tube_position_state(duration: f64, playback_rate: f64, position: f64) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        ffi::update_tube_position_state(duration, playback_rate, position);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (duration, playback_rate, position);
+    }
+}
+
+pub fn clear_tube_media_session() {
+    #[cfg(target_arch = "wasm32")]
+    {
+        ffi::clear_tube_media_session();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Capabilities, PiP, fullscreen, beacons
+// ---------------------------------------------------------------------------
+
+/// The JS bridge's `API_VERSION` (host: [`TUBE_BRIDGE_API_VERSION`]).
+pub fn api_version() -> u32 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        ffi::api_version()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        TUBE_BRIDGE_API_VERSION
+    }
+}
+
+/// `true` when the loaded bridge matches the version this WASM build expects.
+pub fn bridge_version_matches() -> bool {
+    api_version() == TUBE_BRIDGE_API_VERSION
+}
+
+/// Loads Shaka if needed and asks `shaka.Player.isBrowserSupported()`.
+pub async fn is_shaka_supported() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        glue::await_bool(ffi::is_shaka_supported()).await
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        false
+    }
+}
+
+/// Must be called from a user gesture. Uses the standard API or Safari presentation mode.
+pub async fn request_video_pip(video: &HtmlVideoElement) -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        glue::await_bool(ffi::request_video_pip(video)).await
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = video;
+        false
+    }
+}
+
+pub async fn exit_video_pip() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        glue::await_bool(ffi::exit_video_pip()).await
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        false
+    }
+}
+
+pub fn is_in_pip() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        ffi::is_in_pip()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        false
+    }
+}
+
+/// Element fullscreen on `container` (falls back to the video, then to iPhone
+/// `webkitEnterFullscreen`). Must be called from a user gesture.
+pub async fn enter_fullscreen(container: Option<&HtmlElement>, video: &HtmlVideoElement) -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let container = container
+            .map(|c| wasm_bindgen::JsValue::from(c.clone()))
+            .unwrap_or(wasm_bindgen::JsValue::UNDEFINED);
+        glue::await_bool(ffi::enter_fullscreen(&container, video)).await
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (container, video);
+        false
+    }
+}
+
+pub async fn exit_fullscreen() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        glue::await_bool(ffi::exit_fullscreen()).await
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        false
+    }
+}
+
+/// `navigator.sendBeacon` with a `text/plain` body (no CORS preflight), falling back to a
+/// keepalive `fetch`. Returns `true` only when the beacon itself was queued.
+pub fn send_beacon_text(url: &str, text_payload: &str) -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        ffi::send_beacon_text(url, text_payload)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (url, text_payload);
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn variant(id: u32, height: u32, fps: f64, bw: f64, active: bool) -> ShakaVariantInfo {
+        ShakaVariantInfo {
+            id,
+            width: height * 16 / 9,
+            height,
+            frame_rate: fps,
+            video_codec: "avc1.640028".into(),
+            audio_codec: "mp4a.40.2".into(),
+            bandwidth: bw,
+            language: "en".into(),
+            active,
+        }
+    }
+
+    #[test]
+    fn parses_variant_list_and_skips_malformed_items() {
+        let raw = r#"[
+            {"id":1,"width":1920,"height":1080,"frameRate":60,"videoCodec":"vp09.00.40.08","audioCodec":"opus","bandwidth":4500000,"language":"en","active":true},
+            {"id":null,"height":"tall"},
+            {"id":2,"height":720,"futureField":"ignored"}
+        ]"#;
+        let list = parse_variants_json(raw);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].quality_label(), "1080p60");
+        assert_eq!(list[0].codec_family(), "VP9");
+        assert!(list[0].active);
+        assert_eq!(list[1].quality_label(), "720p");
+        assert_eq!(list[1].bandwidth, 0.0);
+        assert!(parse_variants_json("not json").is_empty());
+        assert!(parse_variants_json("").is_empty());
+    }
+
+    #[test]
+    fn parses_single_variant_and_empty_payload() {
+        assert_eq!(parse_variant_json(""), None);
+        assert_eq!(parse_variant_json("   "), None);
+        let v = parse_variant_json(r#"{"id":7,"height":480,"frameRate":30}"#).unwrap();
+        assert_eq!(v.id, 7);
+        assert_eq!(v.quality_label(), "480p");
+        assert_eq!(v.high_frame_rate(), None);
+    }
+
+    #[test]
+    fn parses_text_tracks_and_labels() {
+        let raw = r#"[{"id":3,"language":"en","label":"English","kind":"subtitles","active":true,"forced":false},
+                      {"id":4,"language":"de","label":"","kind":"subtitles"},
+                      {"id":5}]"#;
+        let tracks = parse_text_tracks_json(raw);
+        assert_eq!(tracks.len(), 3);
+        assert_eq!(tracks[0].display_label(), "English");
+        assert_eq!(tracks[1].display_label(), "de");
+        assert_eq!(tracks[2].display_label(), "Track 5");
+    }
+
+    #[test]
+    fn quality_ladder_dedupes_by_height_and_fps() {
+        let variants = vec![
+            variant(1, 720, 30.0, 2_000_000.0, false),
+            variant(2, 720, 30.0, 2_500_000.0, false),
+            variant(3, 1080, 60.0, 6_000_000.0, false),
+            variant(4, 1080, 30.0, 4_000_000.0, true),
+            variant(5, 1080, 30.0, 4_500_000.0, false),
+            variant(6, 0, 0.0, 128_000.0, false),
+        ];
+        let ladder = quality_ladder(&variants);
+        let labels: Vec<String> = ladder.iter().map(|v| v.quality_label()).collect();
+        assert_eq!(labels, vec!["1080p60", "1080p", "720p"]);
+        // Active variant wins over a higher-bandwidth sibling; otherwise highest bandwidth.
+        assert_eq!(ladder[1].id, 4);
+        assert_eq!(ladder[2].id, 2);
+    }
+
+    #[test]
+    fn codec_tokens_and_families() {
+        assert_eq!(codec_pref_token(TubeCodecPref::H264), "h264");
+        assert_eq!(codec_pref_token(TubeCodecPref::Vp9), "vp9");
+        assert_eq!(codec_pref_token(TubeCodecPref::Av1), "av1");
+        assert_eq!(codec_pref_token(TubeCodecPref::Auto), "");
+        assert_eq!(codec_pref_token(TubeCodecPref::Unknown), "");
+        assert_eq!(codec_family("avc1.4d401f"), "H.264");
+        assert_eq!(codec_family("vp9"), "VP9");
+        assert_eq!(codec_family("av01.0.08M.08"), "AV1");
+        assert_eq!(codec_family("hev1.1.6.L93"), "HEVC");
+        assert_eq!(codec_family("mystery"), "");
+    }
+
+    #[test]
+    fn error_info_and_expiry_reason_are_defensive() {
+        let e = ShakaErrorInfo::from_js(1001.0, 1.0, "net".into());
+        assert_eq!(e.code, 1001);
+        assert!(!e.is_critical());
+        let e = ShakaErrorInfo::from_js(f64::NAN, f64::NAN, String::new());
+        assert_eq!(e.code, 0);
+        assert!(e.is_critical());
+        assert_eq!(
+            ShakaExpiryReason::parse("reextract"),
+            ShakaExpiryReason::Reextract
+        );
+        assert_eq!(ShakaExpiryReason::parse("gone"), ShakaExpiryReason::Gone);
+        assert_eq!(ShakaExpiryReason::parse("???"), ShakaExpiryReason::Gone);
+    }
+
+    #[test]
+    fn host_stubs_are_inert() {
+        assert!(bridge_version_matches());
+        assert!(!send_beacon_text("/api/hub/tube/progress", "{}"));
+        assert!(!is_in_pip());
+        update_tube_position_state(10.0, 1.0, 5.0);
+        clear_tube_media_session();
+    }
+}

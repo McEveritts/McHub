@@ -1,0 +1,555 @@
+{
+ "responseContext": {},
+ "contents": {
+  "twoColumnWatchNextResults": {
+   "results": {
+    "results": {
+     "contents": [
+      {
+       "videoPrimaryInfoRenderer": {
+        "title": {
+         "runs": [
+          {
+           "text": "Synthetic Fixture: Building a <Tiny> Engine & Friends"
+          }
+         ]
+        },
+        "viewCount": {
+         "videoViewCountRenderer": {
+          "viewCount": {
+           "simpleText": "1,234,567 views"
+          }
+         }
+        },
+        "dateText": {
+         "simpleText": "May 1, 2024"
+        },
+        "videoActions": {
+         "menuRenderer": {
+          "topLevelButtons": [
+           {
+            "segmentedLikeDislikeButtonViewModel": {
+             "likeButtonViewModel": {
+              "likeButtonViewModel": {
+               "toggleButtonViewModel": {
+                "toggleButtonViewModel": {
+                 "defaultButtonViewModel": {
+                  "buttonViewModel": {
+                   "title": "45K",
+                   "accessibilityText": "like this video along with 45,678 other people"
+                  }
+                 }
+                }
+               }
+              }
+             }
+            }
+           }
+          ]
+         }
+        }
+       }
+      },
+      {
+       "videoSecondaryInfoRenderer": {
+        "owner": {
+         "videoOwnerRenderer": {
+          "title": {
+           "runs": [
+            {
+             "text": "Fixture Channel",
+             "navigationEndpoint": {
+              "browseEndpoint": {
+               "browseId": "UCabcdefghijklmnopqrstuv",
+               "canonicalBaseUrl": "/@fixture"
+              }
+             }
+            }
+           ]
+          },
+          "thumbnail": {
+           "thumbnails": [
+            {
+             "url": "https://yt3.ggpht.com/OWNER=s48",
+             "width": 48,
+             "height": 48
+            },
+            {
+             "url": "https://yt3.ggpht.com/OWNER=s176",
+             "width": 176,
+             "height": 176
+            }
+           ]
+          },
+          "subscriberCountText": {
+           "simpleText": "98.7K subscribers"
+          },
+          "badges": [
+           {
+            "metadataBadgeRenderer": {
+             "style": "BADGE_STYLE_TYPE_VERIFIED"
+            }
+           }
+          ],
+          "navigationEndpoint": {
+           "browseEndpoint": {
+            "browseId": "UCabcdefghijklmnopqrstuv"
+           }
+          }
+         }
+        },
+        "attributedDescription": {
+         "content": "Chapters:\n0:00 Intro\n1:05 Parsing & tokens\n2:30 Wrap-up\n"
+        }
+       }
+      }
+     ]
+    }
+   },
+   "secondaryResults": {
+    "secondaryResults": {
+     "results": [
+      {
+       "lockupViewModel": {
+        "contentId": "AbCdEfGhIjK",
+        "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+        "contentImage": {
+         "thumbnailViewModel": {
+          "image": {
+           "sources": [
+            {
+             "url": "https://i.ytimg.com/vi/AbCdEfGhIjK/hqdefault.jpg",
+             "width": 336,
+             "height": 188
+            }
+           ]
+          },
+          "overlays": [
+           {
+            "thumbnailBottomOverlayViewModel": {
+             "badges": [
+              {
+               "thumbnailBadgeViewModel": {
+                "text": "3:33",
+                "badgeStyle": "THUMBNAIL_OVERLAY_BADGE_STYLE_DEFAULT"
+               }
+              }
+             ]
+            }
+           }
+          ]
+         }
+        },
+        "metadata": {
+         "lockupMetadataViewModel": {
+          "title": {
+           "content": "Self reference should be dropped"
+          },
+          "image": {
+           "decoratedAvatarViewModel": {
+            "avatar": {
+             "avatarViewModel": {
+              "image": {
+               "sources": [
+                {
+                 "url": "https://yt3.ggpht.com/AVATAR=s68",
+                 "width": 68,
+                 "height": 68
+                }
+               ]
+              }
+             }
+            },
+            "rendererContext": {
+             "commandContext": {
+              "onTap": {
+               "innertubeCommand": {
+                "browseEndpoint": {
+                 "browseId": "UCabcdefghijklmnopqrstuv"
+                }
+               }
+              }
+             }
+            }
+           }
+          },
+          "metadata": {
+           "contentMetadataViewModel": {
+            "delimiter": " \u2022 ",
+            "metadataRows": [
+             {
+              "metadataParts": [
+               {
+                "text": {
+                 "content": "Fixture Channel"
+                }
+               }
+              ]
+             },
+             {
+              "metadataParts": [
+               {
+                "accessibilityLabel": "5 views",
+                "text": {
+                 "content": "5"
+                }
+               },
+               {
+                "text": {
+                 "content": "1 day ago"
+                }
+               }
+              ]
+             }
+            ]
+           }
+          }
+         }
+        },
+        "rendererContext": {
+         "commandContext": {
+          "onTap": {
+           "innertubeCommand": {
+            "watchEndpoint": {
+             "videoId": "AbCdEfGhIjK"
+            }
+           }
+          }
+         }
+        }
+       }
+      },
+      {
+       "lockupViewModel": {
+        "contentId": "Rel00000001",
+        "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+        "contentImage": {
+         "thumbnailViewModel": {
+          "image": {
+           "sources": [
+            {
+             "url": "https://i.ytimg.com/vi/Rel00000001/hqdefault.jpg",
+             "width": 336,
+             "height": 188
+            }
+           ]
+          },
+          "overlays": [
+           {
+            "thumbnailBottomOverlayViewModel": {
+             "badges": [
+              {
+               "thumbnailBadgeViewModel": {
+                "text": "5:31",
+                "badgeStyle": "THUMBNAIL_OVERLAY_BADGE_STYLE_DEFAULT"
+               }
+              }
+             ]
+            }
+           }
+          ]
+         }
+        },
+        "metadata": {
+         "lockupMetadataViewModel": {
+          "title": {
+           "content": "Related one"
+          },
+          "image": {
+           "decoratedAvatarViewModel": {
+            "avatar": {
+             "avatarViewModel": {
+              "image": {
+               "sources": [
+                {
+                 "url": "https://yt3.ggpht.com/AVATAR=s68",
+                 "width": 68,
+                 "height": 68
+                }
+               ]
+              }
+             }
+            },
+            "rendererContext": {
+             "commandContext": {
+              "onTap": {
+               "innertubeCommand": {
+                "browseEndpoint": {
+                 "browseId": "UCzyxwvutsrqponmlkjihgfe"
+                }
+               }
+              }
+             }
+            }
+           }
+          },
+          "metadata": {
+           "contentMetadataViewModel": {
+            "delimiter": " \u2022 ",
+            "metadataRows": [
+             {
+              "metadataParts": [
+               {
+                "text": {
+                 "content": "Other Channel"
+                }
+               }
+              ]
+             },
+             {
+              "metadataParts": [
+               {
+                "accessibilityLabel": "2 million views",
+                "text": {
+                 "content": "2M"
+                }
+               },
+               {
+                "text": {
+                 "content": "2 months ago"
+                }
+               }
+              ]
+             }
+            ]
+           }
+          }
+         }
+        },
+        "rendererContext": {
+         "commandContext": {
+          "onTap": {
+           "innertubeCommand": {
+            "watchEndpoint": {
+             "videoId": "Rel00000001"
+            }
+           }
+          }
+         }
+        }
+       }
+      },
+      {
+       "lockupViewModel": {
+        "contentId": "Rel00000002",
+        "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+        "contentImage": {
+         "thumbnailViewModel": {
+          "image": {
+           "sources": [
+            {
+             "url": "https://i.ytimg.com/vi/Rel00000002/hqdefault.jpg",
+             "width": 336,
+             "height": 188
+            }
+           ]
+          },
+          "overlays": [
+           {
+            "thumbnailBottomOverlayViewModel": {
+             "badges": [
+              {
+               "thumbnailBadgeViewModel": {
+                "text": "1:02:03",
+                "badgeStyle": "THUMBNAIL_OVERLAY_BADGE_STYLE_DEFAULT"
+               }
+              }
+             ]
+            }
+           }
+          ]
+         }
+        },
+        "metadata": {
+         "lockupMetadataViewModel": {
+          "title": {
+           "content": "Related two"
+          },
+          "image": {
+           "decoratedAvatarViewModel": {
+            "avatar": {
+             "avatarViewModel": {
+              "image": {
+               "sources": [
+                {
+                 "url": "https://yt3.ggpht.com/AVATAR=s68",
+                 "width": 68,
+                 "height": 68
+                }
+               ]
+              }
+             }
+            },
+            "rendererContext": {
+             "commandContext": {
+              "onTap": {
+               "innertubeCommand": {
+                "browseEndpoint": {
+                 "browseId": "UCzyxwvutsrqponmlkjihgfe"
+                }
+               }
+              }
+             }
+            }
+           }
+          },
+          "metadata": {
+           "contentMetadataViewModel": {
+            "delimiter": " \u2022 ",
+            "metadataRows": [
+             {
+              "metadataParts": [
+               {
+                "text": {
+                 "content": "Other Channel"
+                }
+               }
+              ]
+             },
+             {
+              "metadataParts": [
+               {
+                "accessibilityLabel": "3,456 views",
+                "text": {
+                 "content": "3.4K"
+                }
+               },
+               {
+                "text": {
+                 "content": "1 year ago"
+                }
+               }
+              ]
+             }
+            ]
+           }
+          }
+         }
+        },
+        "rendererContext": {
+         "commandContext": {
+          "onTap": {
+           "innertubeCommand": {
+            "watchEndpoint": {
+             "videoId": "Rel00000002"
+            }
+           }
+          }
+         }
+        }
+       }
+      }
+     ]
+    }
+   }
+  }
+ },
+ "playerOverlays": {
+  "playerOverlayRenderer": {
+   "decoratedPlayerBarRenderer": {
+    "decoratedPlayerBarRenderer": {
+     "playerBar": {
+      "multiMarkersPlayerBarRenderer": {
+       "markersMap": [
+        {
+         "key": "DESCRIPTION_CHAPTERS",
+         "value": {
+          "chapters": [
+           {
+            "chapterRenderer": {
+             "title": {
+              "simpleText": "Intro"
+             },
+             "timeRangeStartMillis": 0,
+             "thumbnail": {
+              "thumbnails": [
+               {
+                "url": "https://i.ytimg.com/vi_webp/AbCdEfGhIjK/mqdefault_0.webp",
+                "width": 320,
+                "height": 180
+               }
+              ]
+             }
+            }
+           },
+           {
+            "chapterRenderer": {
+             "title": {
+              "simpleText": "Parsing & tokens"
+             },
+             "timeRangeStartMillis": 65000
+            }
+           },
+           {
+            "chapterRenderer": {
+             "title": {
+              "simpleText": "Wrap-up"
+             },
+             "timeRangeStartMillis": 150000
+            }
+           }
+          ]
+         }
+        }
+       ]
+      }
+     }
+    }
+   }
+  }
+ },
+ "engagementPanels": [
+  {
+   "engagementPanelSectionListRenderer": {
+    "panelIdentifier": "engagement-panel-structured-description",
+    "content": {}
+   }
+  },
+  {
+   "engagementPanelSectionListRenderer": {
+    "panelIdentifier": "engagement-panel-comments-section",
+    "header": {
+     "engagementPanelTitleHeaderRenderer": {
+      "title": {
+       "runs": [
+        {
+         "text": "Comments"
+        }
+       ]
+      },
+      "contextualInfo": {
+       "runs": [
+        {
+         "text": "1.2K"
+        }
+       ]
+      }
+     }
+    },
+    "content": {
+     "sectionListRenderer": {
+      "contents": [
+       {
+        "itemSectionRenderer": {
+         "contents": [
+          {
+           "continuationItemRenderer": {
+            "continuationEndpoint": {
+             "continuationCommand": {
+              "token": "Eg0SC0FiQ2RFZkdoSWpLGAYyJSIRIgtBYkNkRWZHaElqSzAAeAJCEGNvbW1lbnRzLXNlY3Rpb24%3D",
+              "request": "CONTINUATION_REQUEST_TYPE_WATCH_NEXT"
+             }
+            }
+           }
+          }
+         ],
+         "sectionIdentifier": "comment-item-section"
+        }
+       }
+      ]
+     }
+    }
+   }
+  }
+ ]
+}

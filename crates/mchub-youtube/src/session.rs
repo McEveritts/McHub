@@ -1,0 +1,371 @@
+//! McHub-wide anonymous InnerTube visitor session (`visitorData`).
+//!
+//! One `visitorData` value is shared by every InnerTube call so YouTube sees a
+//! single, consistent anonymous visitor. It is seeded from the persisted cache
+//! on boot, bootstrapped on demand, and rotated every 24h or right after a
+//! bot-check so a flagged identity is never reused.
+
+use crate::clients::ClientProfile;
+use crate::error::YouTubeError;
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use regex::Regex;
+use serde_json::{json, Value};
+use std::sync::{Arc, OnceLock, RwLock};
+
+/// Callback invoked whenever a fresh `visitorData` is minted (for persistence).
+pub type VisitorPersistFn = Arc<dyn Fn(&str, DateTime<Utc>) + Send + Sync>;
+
+const VISITOR_ID_URL: &str = "https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false";
+const SW_JS_DATA_URL: &str = "https://www.youtube.com/sw.js_data";
+const HOMEPAGE_URL: &str = "https://www.youtube.com/?hl=en&persist_hl=1";
+const MAX_BOOTSTRAP_BODY: usize = 4 * 1024 * 1024;
+
+/// Point-in-time view of the visitor session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VisitorSnapshot {
+    pub visitor_data: String,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Default)]
+struct VisitorState {
+    visitor_data: Option<String>,
+    updated_at: Option<DateTime<Utc>>,
+    flagged: bool,
+}
+
+/// Shared visitor session manager.
+pub struct VisitorSessionManager {
+    state: RwLock<VisitorState>,
+    rotate_after: ChronoDuration,
+    persist: RwLock<Option<VisitorPersistFn>>,
+    bootstrap_lock: tokio::sync::Mutex<()>,
+}
+
+impl Default for VisitorSessionManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for VisitorSessionManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        f.debug_struct("VisitorSessionManager")
+            .field("has_visitor_data", &state.visitor_data.is_some())
+            .field("updated_at", &state.updated_at)
+            .field("flagged", &state.flagged)
+            .finish()
+    }
+}
+
+/// Whether a string is plausible `visitorData` (protobuf, base64url, maybe %-encoded).
+pub fn is_plausible_visitor_data(raw: &str) -> bool {
+    (8..=1024).contains(&raw.len())
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'%' | b'='))
+}
+
+impl VisitorSessionManager {
+    pub fn new() -> Self {
+        Self::with_rotation(ChronoDuration::hours(24))
+    }
+
+    pub fn with_rotation(rotate_after: ChronoDuration) -> Self {
+        Self {
+            state: RwLock::new(VisitorState::default()),
+            rotate_after,
+            persist: RwLock::new(None),
+            bootstrap_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    /// Register the persistence callback (called after every rotation).
+    pub fn set_persist_callback(&self, callback: VisitorPersistFn) {
+        *self.persist.write().unwrap_or_else(|e| e.into_inner()) = Some(callback);
+    }
+
+    /// Seed from the persisted cache. Ignored when implausible.
+    pub fn seed_visitor_data(&self, visitor_data: &str, updated_at: DateTime<Utc>) -> bool {
+        if !is_plausible_visitor_data(visitor_data) {
+            return false;
+        }
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        state.visitor_data = Some(visitor_data.to_string());
+        state.updated_at = Some(updated_at);
+        state.flagged = false;
+        true
+    }
+
+    /// Current value (even when due for rotation).
+    pub fn snapshot(&self) -> Option<VisitorSnapshot> {
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        match (&state.visitor_data, state.updated_at) {
+            (Some(vd), Some(at)) => Some(VisitorSnapshot {
+                visitor_data: vd.clone(),
+                updated_at: at,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Getter used by the persistence layer.
+    pub fn visitor_data(&self) -> Option<String> {
+        self.snapshot().map(|s| s.visitor_data)
+    }
+
+    /// Age of the current identity in seconds.
+    pub fn age_secs(&self, now: DateTime<Utc>) -> Option<i64> {
+        self.snapshot()
+            .map(|s| (now - s.updated_at).num_seconds().max(0))
+    }
+
+    /// True when missing, flagged by a bot check, or older than the rotation window.
+    pub fn needs_rotation(&self, now: DateTime<Utc>) -> bool {
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        match (&state.visitor_data, state.updated_at) {
+            (Some(_), Some(at)) => state.flagged || now - at >= self.rotate_after,
+            _ => true,
+        }
+    }
+
+    /// A bot check was observed: rotate before the next request.
+    pub fn mark_bot_check(&self) {
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        state.flagged = true;
+    }
+
+    /// Adopt a `visitorData` echoed by InnerTube when we have none yet.
+    pub fn observe_response_visitor_data(&self, visitor_data: &str) {
+        if !is_plausible_visitor_data(visitor_data) {
+            return;
+        }
+        let adopted = {
+            let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+            if state.visitor_data.is_some() && !state.flagged {
+                return;
+            }
+            let now = Utc::now();
+            state.visitor_data = Some(visitor_data.to_string());
+            state.updated_at = Some(now);
+            state.flagged = false;
+            now
+        };
+        self.persist(visitor_data, adopted);
+    }
+
+    fn install(&self, visitor_data: String) -> String {
+        let now = Utc::now();
+        {
+            let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+            state.visitor_data = Some(visitor_data.clone());
+            state.updated_at = Some(now);
+            state.flagged = false;
+        }
+        self.persist(&visitor_data, now);
+        visitor_data
+    }
+
+    fn persist(&self, visitor_data: &str, at: DateTime<Utc>) {
+        let callback = self
+            .persist
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(cb) = callback {
+            cb(visitor_data, at);
+        }
+    }
+
+    /// Return a usable `visitorData`, bootstrapping/rotating when required.
+    ///
+    /// When bootstrapping fails but an older value exists, the stale value is
+    /// returned (degraded but functional) rather than failing the request.
+    pub async fn ensure(
+        &self,
+        http: &reqwest::Client,
+        web: &ClientProfile,
+        hl: &str,
+        gl: &str,
+    ) -> Result<String, YouTubeError> {
+        if !self.needs_rotation(Utc::now()) {
+            if let Some(vd) = self.visitor_data() {
+                return Ok(vd);
+            }
+        }
+        let _guard = self.bootstrap_lock.lock().await;
+        // Another task may have finished bootstrapping while we waited.
+        if !self.needs_rotation(Utc::now()) {
+            if let Some(vd) = self.visitor_data() {
+                return Ok(vd);
+            }
+        }
+        match bootstrap_visitor_data(http, web, hl, gl).await {
+            Ok(fresh) => Ok(self.install(fresh)),
+            Err(err) => {
+                tracing::warn!(error = %err, "visitorData bootstrap failed");
+                let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+                state.visitor_data.clone().ok_or(err)
+            }
+        }
+    }
+}
+
+/// Mint a new `visitorData` via `/youtubei/v1/visitor_id`, falling back to
+/// `sw.js_data`, then the homepage `ytcfg`.
+pub async fn bootstrap_visitor_data(
+    http: &reqwest::Client,
+    web: &ClientProfile,
+    hl: &str,
+    gl: &str,
+) -> Result<String, YouTubeError> {
+    let mut errors = Vec::new();
+
+    let body = json!({ "context": web.context_json(hl, gl, None) });
+    let mut req = http.post(VISITOR_ID_URL).json(&body);
+    for (k, v) in web.headers(None) {
+        req = req.header(k, v);
+    }
+    match send_text(req).await {
+        Ok(text) => match serde_json::from_str::<Value>(&text) {
+            Ok(json) => {
+                if let Some(vd) = json
+                    .pointer("/responseContext/visitorData")
+                    .and_then(Value::as_str)
+                    .filter(|v| is_plausible_visitor_data(v))
+                {
+                    return Ok(vd.to_string());
+                }
+                errors.push("visitor_id: no visitorData".to_string());
+            }
+            Err(e) => errors.push(format!("visitor_id: {e}")),
+        },
+        Err(e) => errors.push(format!("visitor_id: {e}")),
+    }
+
+    let req = http
+        .get(SW_JS_DATA_URL)
+        .header("User-Agent", &web.user_agent)
+        .header("Referer", "https://www.youtube.com/sw.js");
+    match send_text(req).await {
+        Ok(text) => {
+            if let Some(vd) = parse_sw_js_data(&text) {
+                return Ok(vd);
+            }
+            errors.push("sw.js_data: no visitorData".to_string());
+        }
+        Err(e) => errors.push(format!("sw.js_data: {e}")),
+    }
+
+    let req = http
+        .get(HOMEPAGE_URL)
+        .header("User-Agent", &web.user_agent)
+        .header("Accept-Language", "en-US,en;q=0.9");
+    match send_text(req).await {
+        Ok(html) => {
+            if let Some(vd) = extract_ytcfg_visitor_data(&html) {
+                return Ok(vd);
+            }
+            errors.push("homepage: no VISITOR_DATA in ytcfg".to_string());
+        }
+        Err(e) => errors.push(format!("homepage: {e}")),
+    }
+
+    Err(YouTubeError::Network(format!(
+        "visitorData bootstrap failed: {}",
+        errors.join("; ")
+    )))
+}
+
+async fn send_text(req: reqwest::RequestBuilder) -> Result<String, YouTubeError> {
+    let resp = req.send().await?;
+    let status = resp.status();
+    if status.as_u16() == 429 {
+        return Err(YouTubeError::RateLimited(
+            "HTTP 429 during visitor bootstrap".into(),
+        ));
+    }
+    if !status.is_success() {
+        return Err(YouTubeError::Network(format!("HTTP {status}")));
+    }
+    let bytes = crate::util::read_body_limited(resp, MAX_BOOTSTRAP_BODY).await?;
+    String::from_utf8(bytes.to_vec()).map_err(|_| YouTubeError::Parse("non-utf8 body".into()))
+}
+
+/// Parse `https://www.youtube.com/sw.js_data`: `)]}'` + JSON array where the
+/// visitor data lives at `[0][2][0][0][13]`.
+pub fn parse_sw_js_data(body: &str) -> Option<String> {
+    let trimmed = body.trim_start();
+    let json_text = trimmed.strip_prefix(")]}'").unwrap_or(trimmed);
+    let value: Value = serde_json::from_str(json_text.trim()).ok()?;
+    let candidate = value.pointer("/0/2/0/0/13").and_then(Value::as_str)?;
+    is_plausible_visitor_data(candidate).then(|| candidate.to_string())
+}
+
+/// Extract `VISITOR_DATA` (or `visitorData`) from a page's inline `ytcfg`.
+pub fn extract_ytcfg_visitor_data(html: &str) -> Option<String> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r#""(?:VISITOR_DATA|visitorData)"\s*:\s*"([A-Za-z0-9_\-%=]{8,1024})""#)
+            .expect("static regex")
+    });
+    re.captures(html).map(|c| c[1].to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn parses_sw_js_data_and_ytcfg() {
+        let body = r#")]}'
+[["yt.sw.adr",null,[[["1","2",null,null,null,null,null,null,null,null,null,null,null,"CgtWaXNpdG9yMTIzKP2Z",null]]]]]"#;
+        assert_eq!(
+            parse_sw_js_data(body).as_deref(),
+            Some("CgtWaXNpdG9yMTIzKP2Z")
+        );
+        assert_eq!(parse_sw_js_data("garbage"), None);
+
+        let html = r#"<script>ytcfg.set({"INNERTUBE_API_KEY":"k","VISITOR_DATA":"CgtBQkNERUZHSElKSyiAgICA%3D%3D","X":1});</script>"#;
+        assert_eq!(
+            extract_ytcfg_visitor_data(html).as_deref(),
+            Some("CgtBQkNERUZHSElKSyiAgICA%3D%3D")
+        );
+        assert_eq!(extract_ytcfg_visitor_data("<html></html>"), None);
+    }
+
+    #[test]
+    fn rotation_seed_and_bot_check() {
+        let mgr = VisitorSessionManager::new();
+        let now = Utc::now();
+        assert!(mgr.needs_rotation(now));
+        assert!(!mgr.seed_visitor_data("bad value!", now));
+        assert!(mgr.seed_visitor_data("CgtWaXNpdG9yMTIz", now - ChronoDuration::hours(1)));
+        assert!(!mgr.needs_rotation(now));
+        assert_eq!(mgr.age_secs(now), Some(3600));
+        mgr.mark_bot_check();
+        assert!(mgr.needs_rotation(now));
+        assert!(mgr.seed_visitor_data("CgtWaXNpdG9yMTIz", now - ChronoDuration::hours(25)));
+        assert!(mgr.needs_rotation(now));
+    }
+
+    #[test]
+    fn observe_response_adopts_only_when_empty_or_flagged() {
+        let mgr = VisitorSessionManager::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c2 = calls.clone();
+        mgr.set_persist_callback(Arc::new(move |_, _| {
+            c2.fetch_add(1, Ordering::SeqCst);
+        }));
+        mgr.observe_response_visitor_data("CgtGaXJzdFZhbHVl");
+        assert_eq!(mgr.visitor_data().as_deref(), Some("CgtGaXJzdFZhbHVl"));
+        mgr.observe_response_visitor_data("CgtTZWNvbmRWYWx1ZQ");
+        assert_eq!(mgr.visitor_data().as_deref(), Some("CgtGaXJzdFZhbHVl"));
+        mgr.mark_bot_check();
+        mgr.observe_response_visitor_data("CgtTZWNvbmRWYWx1ZQ");
+        assert_eq!(mgr.visitor_data().as_deref(), Some("CgtTZWNvbmRWYWx1ZQ"));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+}

@@ -1,0 +1,382 @@
+{
+ "responseContext": {
+  "visitorData": "CgtTWU5USEVUSUMxMjMoAQ%3D%3D"
+ },
+ "estimatedResults": "1000",
+ "contents": {
+  "twoColumnSearchResultsRenderer": {
+   "primaryContents": {
+    "sectionListRenderer": {
+     "contents": [
+      {
+       "itemSectionRenderer": {
+        "contents": [
+         {
+          "searchPyvRenderer": {
+           "ads": [
+            {
+             "adSlotRenderer": {
+              "fulfillmentContent": {
+               "fulfilledLayout": {
+                "inFeedAdLayoutRenderer": {
+                 "renderingContent": {
+                  "videoDisplayCompactButtonGroupLayoutViewModel": {
+                   "videoLockup": {
+                    "lockupViewModel": {
+                     "contentId": "AdAdAdAdAd1",
+                     "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                     "metadata": {
+                      "lockupMetadataViewModel": {
+                       "title": {
+                        "content": "Sponsored"
+                       }
+                      }
+                     }
+                    }
+                   }
+                  }
+                 }
+                }
+               }
+              }
+             }
+            }
+           ]
+          }
+         },
+         {
+          "videoRenderer": {
+           "videoId": "Vid00000001",
+           "thumbnail": {
+            "thumbnails": [
+             {
+              "url": "https://i.ytimg.com/vi/Vid00000001/hq720.jpg",
+              "width": 360,
+              "height": 202
+             }
+            ]
+           },
+           "title": {
+            "runs": [
+             {
+              "text": "Rust in 100 Seconds"
+             }
+            ]
+           },
+           "publishedTimeText": {
+            "simpleText": "3 days ago"
+           },
+           "lengthText": {
+            "simpleText": "12:34"
+           },
+           "viewCountText": {
+            "simpleText": "1,234 views"
+           },
+           "ownerText": {
+            "runs": [
+             {
+              "text": "Fixture Channel",
+              "navigationEndpoint": {
+               "browseEndpoint": {
+                "browseId": "UCabcdefghijklmnopqrstuv",
+                "canonicalBaseUrl": "/@fixture"
+               }
+              }
+             }
+            ]
+           },
+           "channelThumbnailSupportedRenderers": {
+            "channelThumbnailWithLinkRenderer": {
+             "thumbnail": {
+              "thumbnails": [
+               {
+                "url": "https://yt3.ggpht.com/ytc/AVATAR=s68-c-k",
+                "width": 68,
+                "height": 68
+               }
+              ]
+             },
+             "navigationEndpoint": {
+              "browseEndpoint": {
+               "browseId": "UCabcdefghijklmnopqrstuv"
+              }
+             }
+            }
+           },
+           "ownerBadges": [
+            {
+             "metadataBadgeRenderer": {
+              "style": "BADGE_STYLE_TYPE_VERIFIED",
+              "tooltip": "Verified"
+             }
+            }
+           ]
+          }
+         },
+         {
+          "channelRenderer": {
+           "channelId": "UCzyxwvutsrqponmlkjihgfe",
+           "title": {
+            "simpleText": "Second Channel"
+           },
+           "thumbnail": {
+            "thumbnails": [
+             {
+              "url": "//yt3.ggpht.com/ytc/CHAN=s88",
+              "width": 88,
+              "height": 88
+             }
+            ]
+           },
+           "descriptionSnippet": {
+            "runs": [
+             {
+              "text": "A channel about fixtures."
+             }
+            ]
+           },
+           "subscriberCountText": {
+            "simpleText": "@secondchannel"
+           },
+           "videoCountText": {
+            "runs": [
+             {
+              "text": "1.2M subscribers"
+             }
+            ]
+           },
+           "navigationEndpoint": {
+            "browseEndpoint": {
+             "browseId": "UCzyxwvutsrqponmlkjihgfe",
+             "canonicalBaseUrl": "/@secondchannel"
+            }
+           }
+          }
+         },
+         {
+          "reelShelfRenderer": {
+           "title": {
+            "simpleText": "Shorts"
+           },
+           "items": [
+            {
+             "shortsLockupViewModel": {
+              "entityId": "shorts-shelf-item-Short000001",
+              "thumbnail": {
+               "sources": [
+                {
+                 "url": "https://i.ytimg.com/vi/Short000001/frame0.jpg",
+                 "width": 405,
+                 "height": 720
+                }
+               ]
+              },
+              "onTap": {
+               "innertubeCommand": {
+                "reelWatchEndpoint": {
+                 "videoId": "Short000001"
+                }
+               }
+              },
+              "overlayMetadata": {
+               "primaryText": {
+                "content": "A short one"
+               },
+               "secondaryText": {
+                "content": "1.5M views"
+               }
+              },
+              "accessibilityText": "A short one, 1.5 million views - play Short"
+             }
+            }
+           ]
+          }
+         },
+         {
+          "lockupViewModel": {
+           "contentId": "PLfixture0000000000000000000000001",
+           "contentType": "LOCKUP_CONTENT_TYPE_PLAYLIST",
+           "contentImage": {
+            "collectionThumbnailViewModel": {
+             "primaryThumbnail": {
+              "thumbnailViewModel": {
+               "image": {
+                "sources": [
+                 {
+                  "url": "https://i.ytimg.com/vi/Vid00000001/hqdefault.jpg",
+                  "width": 480,
+                  "height": 270
+                 }
+                ]
+               },
+               "overlays": [
+                {
+                 "thumbnailOverlayBadgeViewModel": {
+                  "thumbnailBadges": [
+                   {
+                    "thumbnailBadgeViewModel": {
+                     "text": "12 videos"
+                    }
+                   }
+                  ]
+                 }
+                }
+               ]
+              }
+             }
+            }
+           },
+           "metadata": {
+            "lockupMetadataViewModel": {
+             "title": {
+              "content": "Fixture Playlist"
+             },
+             "metadata": {
+              "contentMetadataViewModel": {
+               "metadataRows": [
+                {
+                 "metadataParts": [
+                  {
+                   "text": {
+                    "content": "Fixture Channel",
+                    "commandRuns": [
+                     {
+                      "onTap": {
+                       "innertubeCommand": {
+                        "browseEndpoint": {
+                         "browseId": "UCabcdefghijklmnopqrstuv"
+                        }
+                       }
+                      }
+                     }
+                    ]
+                   }
+                  }
+                 ]
+                }
+               ]
+              }
+             }
+            }
+           }
+          }
+         },
+         {
+          "videoRenderer": {
+           "videoId": "Vid00000001",
+           "thumbnail": {
+            "thumbnails": [
+             {
+              "url": "https://i.ytimg.com/vi/Vid00000001/hq720.jpg",
+              "width": 360,
+              "height": 202
+             }
+            ]
+           },
+           "title": {
+            "runs": [
+             {
+              "text": "Rust in 100 Seconds (duplicate)"
+             }
+            ]
+           },
+           "publishedTimeText": {
+            "simpleText": "3 days ago"
+           },
+           "lengthText": {
+            "simpleText": "12:34"
+           },
+           "viewCountText": {
+            "simpleText": "1,234 views"
+           },
+           "ownerText": {
+            "runs": [
+             {
+              "text": "Fixture Channel",
+              "navigationEndpoint": {
+               "browseEndpoint": {
+                "browseId": "UCabcdefghijklmnopqrstuv",
+                "canonicalBaseUrl": "/@fixture"
+               }
+              }
+             }
+            ]
+           },
+           "channelThumbnailSupportedRenderers": {
+            "channelThumbnailWithLinkRenderer": {
+             "thumbnail": {
+              "thumbnails": [
+               {
+                "url": "https://yt3.ggpht.com/ytc/AVATAR=s68-c-k",
+                "width": 68,
+                "height": 68
+               }
+              ]
+             },
+             "navigationEndpoint": {
+              "browseEndpoint": {
+               "browseId": "UCabcdefghijklmnopqrstuv"
+              }
+             }
+            }
+           }
+          }
+         }
+        ]
+       }
+      },
+      {
+       "continuationItemRenderer": {
+        "trigger": "CONTINUATION_TRIGGER_ON_ITEM_SHOWN",
+        "continuationEndpoint": {
+         "continuationCommand": {
+          "token": "EpMDEgRydXN0GoYDU0JTQ0FRdFNjM1Z6WkVWa0xVRkRSUUFTR3ROcF9TRUFSQ2hfZml4dHVyZQ",
+          "request": "CONTINUATION_REQUEST_TYPE_SEARCH"
+         }
+        }
+       }
+      }
+     ]
+    }
+   }
+  }
+ },
+ "onResponseReceivedCommands": [
+  {
+   "adsControlFlowOpportunityReceivedCommand": {
+    "opportunityType": "OPPORTUNITY_TYPE_ORGANIC_BROWSE_RESPONSE_RECEIVED",
+    "isInitialLoad": true,
+    "enablePacfLoggingWeb": false
+   }
+  }
+ ],
+ "header": {
+  "searchHeaderRenderer": {
+   "chipBar": {
+    "chipCloudRenderer": {
+     "chips": [
+      {
+       "chipCloudChipRenderer": {
+        "text": {
+         "simpleText": "All"
+        }
+       }
+      }
+     ]
+    }
+   }
+  }
+ },
+ "topbar": {
+  "desktopTopbarRenderer": {
+   "logo": {
+    "topbarLogoRenderer": {}
+   }
+  }
+ },
+ "frameworkUpdates": {
+  "entityBatchUpdate": {
+   "mutations": []
+  }
+ }
+}

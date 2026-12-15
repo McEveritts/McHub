@@ -27,7 +27,6 @@ urlencoding.workspace = true
 http.workspace = true
 bytes.workspace = true
 thiserror.workspace = true
-anyhow.workspace = true
 tracing.workspace = true
 rand.workspace = true
 base64.workspace = true

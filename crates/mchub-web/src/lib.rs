@@ -17,6 +17,7 @@ pub mod remote;
 pub mod report_modal;
 pub mod sessions;
 pub mod shell;
+pub mod tube;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};

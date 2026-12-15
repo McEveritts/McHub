@@ -202,7 +202,7 @@ impl Default for TubeConfig {
             clients: vec![
                 "visionos".to_string(),
                 "ios_producer".to_string(),
-                "tv_samsung".to_string(),
+                "tv_simply".to_string(),
                 "tv_downgraded".to_string(),
             ],
             clients_override_file: None,
@@ -228,78 +228,101 @@ impl Default for TubeConfig {
 
 impl TubeConfig {
     pub fn from_env() -> anyhow::Result<Self> {
-        let mut cfg = Self::default();
-        cfg.enabled = parse_bool_env("TUBE_ENABLED", true);
-        cfg.max_height = parse_u64_env("TUBE_MAX_HEIGHT", 0).min(4320) as u16;
-        if let Some(fam) = env_non_empty("TUBE_EGRESS_FAMILY") {
-            let lower = fam.to_ascii_lowercase();
-            if matches!(lower.as_str(), "ipv4" | "ipv6" | "any") {
-                cfg.egress_family = lower;
+        let defaults = Self::default();
+        let enabled = parse_bool_env("TUBE_ENABLED", defaults.enabled);
+        let max_height =
+            parse_u64_env("TUBE_MAX_HEIGHT", u64::from(defaults.max_height)).min(4320) as u16;
+        let egress_family = env_non_empty("TUBE_EGRESS_FAMILY")
+            .map(|v| v.to_ascii_lowercase())
+            .filter(|v| matches!(v.as_str(), "ipv4" | "ipv6" | "any"))
+            .unwrap_or(defaults.egress_family);
+        let clients = env_non_empty("TUBE_CLIENTS")
+            .map(|raw| {
+                raw.split(',')
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .filter(|v| !v.is_empty())
+            .unwrap_or(defaults.clients);
+        let clients_override_file = env_non_empty("TUBE_CLIENTS_OVERRIDE_FILE").map(PathBuf::from);
+        let jsc_mode = env_non_empty("TUBE_JSC")
+            .map(|v| v.to_ascii_lowercase())
+            .filter(|v| matches!(v.as_str(), "subprocess" | "inprocess" | "off"))
+            .unwrap_or(defaults.jsc_mode);
+        let pot_allow_remote = parse_bool_env("TUBE_POT_ALLOW_REMOTE", defaults.pot_allow_remote);
+        let pot_provider_url = match env_non_empty("TUBE_POT_PROVIDER_URL") {
+            Some(raw_pot) => {
+                let pot_url = validate_http_url("TUBE_POT_PROVIDER_URL", &raw_pot)?;
+                let parsed = Url::parse(&pot_url)?;
+                let is_loopback = parsed
+                    .host_str()
+                    .is_some_and(|h| matches!(h, "127.0.0.1" | "localhost" | "::1" | "[::1]"));
+                if !is_loopback && !pot_allow_remote {
+                    bail!(
+                        "TUBE_POT_PROVIDER_URL must point to loopback (127.0.0.1 / ::1) unless TUBE_POT_ALLOW_REMOTE=1"
+                    );
+                }
+                Some(pot_url)
             }
-        }
-        if let Some(raw_clients) = env_non_empty("TUBE_CLIENTS") {
-            let parsed: Vec<String> = raw_clients
-                .split(',')
-                .map(|s| s.trim().to_ascii_lowercase())
-                .filter(|s| !s.is_empty())
-                .collect();
-            if !parsed.is_empty() {
-                cfg.clients = parsed;
-            }
-        }
-        cfg.clients_override_file = env_non_empty("TUBE_CLIENTS_OVERRIDE_FILE").map(PathBuf::from);
-        if let Some(jsc) = env_non_empty("TUBE_JSC") {
-            let lower = jsc.to_ascii_lowercase();
-            if matches!(lower.as_str(), "subprocess" | "inprocess" | "off") {
-                cfg.jsc_mode = lower;
-            }
-        }
-        cfg.pot_allow_remote = parse_bool_env("TUBE_POT_ALLOW_REMOTE", false);
-        if let Some(raw_pot) = env_non_empty("TUBE_POT_PROVIDER_URL") {
-            let pot_url = validate_http_url("TUBE_POT_PROVIDER_URL", &raw_pot)?;
-            let parsed = Url::parse(&pot_url)?;
-            let is_loopback = parsed
-                .host_str()
-                .is_some_and(|h| matches!(h, "127.0.0.1" | "localhost" | "::1" | "[::1]"));
-            if !is_loopback && !cfg.pot_allow_remote {
-                bail!(
-                    "TUBE_POT_PROVIDER_URL must point to loopback (127.0.0.1 / ::1) unless TUBE_POT_ALLOW_REMOTE=1"
-                );
-            }
-            cfg.pot_provider_url = Some(pot_url);
-        }
-        if let Some(sb) = env_non_empty("SPONSORBLOCK_API_URL") {
-            cfg.sponsorblock_api_url = validate_http_url("SPONSORBLOCK_API_URL", &sb)?;
-        }
-        if let Some(da) = env_non_empty("DEARROW_API_URL") {
-            cfg.dearrow_api_url = validate_http_url("DEARROW_API_URL", &da)?;
-        }
-        if let Some(rps) = env_non_empty("TUBE_INNERTUBE_RPS").and_then(|v| v.parse::<f64>().ok()) {
-            if rps.is_finite() && rps > 0.0 {
-                cfg.innertube_rps = rps.clamp(0.1, 20.0);
-            }
-        }
-        if let Some(rps) = env_non_empty("TUBE_BACKGROUND_RPS").and_then(|v| v.parse::<f64>().ok()) {
-            if rps.is_finite() && rps > 0.0 {
-                cfg.background_rps = rps.clamp(0.05, 5.0);
-            }
-        }
-        cfg.feed_poll_minutes = parse_u64_env("TUBE_FEED_POLL_MINUTES", 60).clamp(15, 720);
-        cfg.max_streams_per_session =
-            parse_usize_env("TUBE_STREAMS_PER_SESSION", 6).clamp(1, 32);
-        cfg.max_streams_per_user = parse_usize_env("TUBE_STREAMS_PER_USER", 12).clamp(2, 64);
-        cfg.max_streams_global = parse_usize_env("TUBE_STREAMS_GLOBAL", 48).clamp(4, 256);
-        cfg.range_chunk_bytes =
-            parse_u64_env("TUBE_RANGE_CHUNK_BYTES", 10 * 1024 * 1024).clamp(256 * 1024, 16 * 1024 * 1024);
-        if let Some(hl) = env_non_empty("TUBE_HL") {
-            cfg.hl = hl;
-        }
-        if let Some(gl) = env_non_empty("TUBE_GL") {
-            cfg.gl = gl;
-        }
-        cfg.archive_dir = env_non_empty("TUBE_ARCHIVE_DIR").map(PathBuf::from);
-        cfg.archive_hook_cmd = env_non_empty("TUBE_ARCHIVE_HOOK_CMD");
-        Ok(cfg)
+            None => None,
+        };
+        let sponsorblock_api_url = match env_non_empty("SPONSORBLOCK_API_URL") {
+            Some(sb) => validate_http_url("SPONSORBLOCK_API_URL", &sb)?,
+            None => defaults.sponsorblock_api_url,
+        };
+        let dearrow_api_url = match env_non_empty("DEARROW_API_URL") {
+            Some(da) => validate_http_url("DEARROW_API_URL", &da)?,
+            None => defaults.dearrow_api_url,
+        };
+        let innertube_rps = env_non_empty("TUBE_INNERTUBE_RPS")
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| v.clamp(0.1, 20.0))
+            .unwrap_or(defaults.innertube_rps);
+        let background_rps = env_non_empty("TUBE_BACKGROUND_RPS")
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| v.clamp(0.05, 5.0))
+            .unwrap_or(defaults.background_rps);
+        let feed_poll_minutes =
+            parse_u64_env("TUBE_FEED_POLL_MINUTES", defaults.feed_poll_minutes).clamp(15, 720);
+        let max_streams_per_session =
+            parse_usize_env("TUBE_STREAMS_PER_SESSION", defaults.max_streams_per_session)
+                .clamp(1, 32);
+        let max_streams_per_user =
+            parse_usize_env("TUBE_STREAMS_PER_USER", defaults.max_streams_per_user).clamp(2, 64);
+        let max_streams_global =
+            parse_usize_env("TUBE_STREAMS_GLOBAL", defaults.max_streams_global).clamp(4, 256);
+        let range_chunk_bytes = parse_u64_env("TUBE_RANGE_CHUNK_BYTES", defaults.range_chunk_bytes)
+            .clamp(256 * 1024, 16 * 1024 * 1024);
+        let hl = env_non_empty("TUBE_HL").unwrap_or(defaults.hl);
+        let gl = env_non_empty("TUBE_GL").unwrap_or(defaults.gl);
+        let archive_dir = env_non_empty("TUBE_ARCHIVE_DIR").map(PathBuf::from);
+        let archive_hook_cmd = env_non_empty("TUBE_ARCHIVE_HOOK_CMD");
+        Ok(Self {
+            enabled,
+            max_height,
+            egress_family,
+            clients,
+            clients_override_file,
+            jsc_mode,
+            pot_provider_url,
+            pot_allow_remote,
+            sponsorblock_api_url,
+            dearrow_api_url,
+            innertube_rps,
+            background_rps,
+            feed_poll_minutes,
+            max_streams_per_session,
+            max_streams_per_user,
+            max_streams_global,
+            range_chunk_bytes,
+            hl,
+            gl,
+            archive_dir,
+            archive_hook_cmd,
+        })
     }
 }
 

@@ -232,8 +232,7 @@ impl Crypto {
     pub fn verify_deterministic_hex(&self, domain: &str, payload: &str, sig_hex: &str) -> bool {
         use subtle::ConstantTimeEq;
         let expected = self.sign_deterministic_hex(domain, payload);
-        expected.len() == sig_hex.len()
-            && bool::from(expected.as_bytes().ct_eq(sig_hex.as_bytes()))
+        expected.len() == sig_hex.len() && bool::from(expected.as_bytes().ct_eq(sig_hex.as_bytes()))
     }
 }
 
