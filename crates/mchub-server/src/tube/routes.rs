@@ -350,6 +350,22 @@ async fn postprocess_search_items(
     blocking(move || {
         let mut items = items;
         let watched = st.tube.account.get_watched_map(&uid, &ids)?;
+        if items
+            .iter()
+            .any(|item| matches!(item, TubeSearchItem::Channel(_)))
+        {
+            let sub_ids: std::collections::HashSet<String> = st
+                .tube
+                .account
+                .list_subscribed_channel_ids(&uid)?
+                .into_iter()
+                .collect();
+            for item in &mut items {
+                if let TubeSearchItem::Channel(ch) = item {
+                    ch.subscribed = sub_ids.contains(&ch.channel_id);
+                }
+            }
+        }
         let mut videos: Vec<TubeVideoSummary> = items
             .iter()
             .filter_map(|item| match item {

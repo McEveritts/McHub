@@ -468,6 +468,7 @@ pub struct TubeUiContext {
     pub party: RwSignal<Option<TubePartyRoomState>>,
     pub party_open: RwSignal<bool>,
     pub party_busy: RwSignal<bool>,
+    pub open_card_menu: RwSignal<Option<String>>,
 
     // Progress & sync
     pub progress_marks: RwSignal<HashMap<String, TubeProgressMark>>,
@@ -615,11 +616,13 @@ impl TubeUiContext {
                             self.apply_party_room(room);
                         } else {
                             self.party.set(None);
+                            self.clear_party_url();
                             self.toast("warn", "You left the watch party.");
                         }
                     }
                     Err(_) if room_json.trim().is_empty() || room_json.trim() == "null" => {
                         self.party.set(None);
+                        self.clear_party_url();
                         self.toast("warn", "The watch party ended.");
                     }
                     Err(_) => {}
@@ -993,24 +996,52 @@ impl TubeUiContext {
         self.save_device_prefs();
     }
 
-    /// `None` = Auto (ABR); `Some(id)` pins a Shaka variant.
+    /// `None` = Auto (ABR); `Some(id)` pins a Shaka variant (or simulated demo ladder item).
     pub fn select_quality(&self, variant_id: Option<u32>) {
         self.touch();
-        let Some(shaka) = self.shaka_player() else {
+        let shaka_has_video = self
+            .shaka_player()
+            .is_some_and(|s| s.variants().iter().any(|v| !v.is_audio_only()));
+        if shaka_has_video {
+            if let Some(shaka) = self.shaka_player() {
+                match variant_id {
+                    None => {
+                        shaka.set_abr(true, self.effective_max_height());
+                        self.abr_auto.set(true);
+                    }
+                    Some(id) => {
+                        if shaka.select_variant(id) {
+                            self.abr_auto.set(false);
+                        }
+                    }
+                }
+                self.variants.set(shaka.variants());
+            }
             return;
-        };
+        }
+        // Demo progressive clips advertise a synthetic quality ladder without Shaka ABR tracks.
+        let is_demo = self
+            .watch
+            .with_untracked(|w| w.as_ref().is_some_and(|w| w.client_used == "demo"));
+        if !is_demo {
+            return;
+        }
         match variant_id {
             None => {
-                shaka.set_abr(true, self.effective_max_height());
                 self.abr_auto.set(true);
+                let top = self.variants.with_untracked(|v| v.first().cloned());
+                self.active_variant.set(top);
             }
             Some(id) => {
-                if shaka.select_variant(id) {
+                if let Some(picked) = self
+                    .variants
+                    .with_untracked(|v| v.iter().find(|item| item.id == id).cloned())
+                {
                     self.abr_auto.set(false);
+                    self.active_variant.set(Some(picked));
                 }
             }
         }
-        self.variants.set(shaka.variants());
     }
 
     /// `None` hides captions.
@@ -1045,7 +1076,14 @@ impl TubeUiContext {
             if shaka.select_audio_lang(&lang) {
                 self.audio_lang.set(Some(lang));
                 self.variants.set(shaka.variants());
+                return;
             }
+        }
+        let is_demo = self
+            .watch
+            .with_untracked(|w| w.as_ref().is_some_and(|w| w.client_used == "demo"));
+        if is_demo {
+            self.audio_lang.set(Some(lang));
         }
     }
 
@@ -1344,6 +1382,10 @@ impl TubeUiContext {
         }
         let has_video = self.video_id.with_untracked(Option::is_some);
         let next = mode_for_path(path, has_video);
+        if next != TubePlayerMode::Theater {
+            set_if_changed(self.queue_open, false);
+            set_if_changed(self.party_open, false);
+        }
         set_if_changed(self.mode, next);
     }
 
@@ -2090,6 +2132,7 @@ impl TubeUiContext {
                     ctx.party_revision.set_value(0);
                     let code = room.code.clone();
                     ctx.store_party_room(room);
+                    let _ = ctx.queue_open.try_set(false);
                     let _ = ctx.party_open.try_set(true);
                     if let (Some(app), Some(href)) = (ctx.app, ctx.current_watch_href()) {
                         if ctx.mode.get_untracked() == TubePlayerMode::Theater {
@@ -2127,6 +2170,7 @@ impl TubeUiContext {
             match result {
                 Ok(room) => {
                     ctx.party_revision.set_value(0);
+                    let _ = ctx.queue_open.try_set(false);
                     let _ = ctx.party_open.try_set(true);
                     ctx.apply_party_room(room);
                 }
@@ -2138,6 +2182,14 @@ impl TubeUiContext {
         });
     }
 
+    fn clear_party_url(&self) {
+        if self.mode.get_untracked() == TubePlayerMode::Theater {
+            if let (Some(app), Some(href)) = (self.app, self.current_watch_href()) {
+                app.replace_path(&href);
+            }
+        }
+    }
+
     pub fn party_leave(&self) {
         let Some(code) = self.party_code() else {
             return;
@@ -2145,6 +2197,7 @@ impl TubeUiContext {
         self.party.set(None);
         self.party_open.set(false);
         self.party_revision.set_value(0);
+        self.clear_party_url();
         spawn_local(async move {
             let path = format!(
                 "/api/hub/tube/parties/{}/leave",
@@ -2246,6 +2299,7 @@ pub fn provide_tube_context() -> TubeUiContext {
         party: RwSignal::new(None),
         party_open: RwSignal::new(false),
         party_busy: RwSignal::new(false),
+        open_card_menu: RwSignal::new(None),
         progress_marks: RwSignal::new(HashMap::new()),
         import_progress: RwSignal::new(None),
         return_path: RwSignal::new("/youtube".to_string()),

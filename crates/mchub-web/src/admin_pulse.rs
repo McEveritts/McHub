@@ -2274,7 +2274,6 @@ pub fn AdminOpsDrawer(
                                                         <button
                                                             type="button"
                                                             class="af-v2-btn af-v2-btn--sm"
-                                                            data-variant="ghost"
                                                             aria-busy=move || tube_canary_running.get().to_string()
                                                             disabled=move || {
                                                                 tube_canary_running.get()
@@ -2311,8 +2310,8 @@ pub fn AdminOpsDrawer(
                                                         view! {
                                                             <div class="mh-ops-kpis">
                                                                 <KpiTile label="Active streams" value=streams_s meta=streams_meta tone=streams_tone dot=true />
-                                                                <KpiTile label="Cached players" value=players_s meta="Decoded player scripts" />
-                                                                <KpiTile label="Cached channels" value=channels_s meta="Subscription metadata" />
+                                                                <KpiTile label="Cached players" value=players_s meta="Decoded scripts" />
+                                                                <KpiTile label="Cached channels" value=channels_s meta="Channel feeds" />
                                                                 <KpiTile label="Cached videos" value=videos_s meta="Video metadata" />
                                                             </div>
 
@@ -2336,12 +2335,18 @@ pub fn AdminOpsDrawer(
                                                                         <dl class="af-v2-facts mh-ops-facts mh-tube-engine-facts">
                                                                             <div class="af-v2-fact">
                                                                                 <dt class="af-v2-fact-label">"JS challenge solver"</dt>
-                                                                                <dd class="af-v2-fact-value mh-tube-engine-mono">{jsc}</dd>
+                                                                                <dd class="af-v2-fact-value">
+                                                                                    <Chip tone="neutral" xs=true class="mh-tube-engine-mono">{jsc}</Chip>
+                                                                                </dd>
                                                                             </div>
                                                                             <div class="af-v2-fact">
                                                                                 <dt class="af-v2-fact-label">"PO token"</dt>
                                                                                 <dd class="af-v2-fact-value">
-                                                                                    <Chip tone=pot_tone xs=true>{pot_label}</Chip>
+                                                                                    {if pot_tone == "neutral" {
+                                                                                        view! { <span class="af-v2-hint">{pot_label}</span> }.into_any()
+                                                                                    } else {
+                                                                                        view! { <Chip tone=pot_tone xs=true>{pot_label}</Chip> }.into_any()
+                                                                                    }}
                                                                                 </dd>
                                                                             </div>
                                                                             <div class="af-v2-fact">
@@ -2353,33 +2358,41 @@ pub fn AdminOpsDrawer(
                                                                             <div class="af-v2-fact">
                                                                                 <dt class="af-v2-fact-label">"Last live canary"</dt>
                                                                                 <dd class="af-v2-fact-value">
-                                                                                    <Chip tone=canary_tone xs=true>{canary_label}</Chip>
+                                                                                    {if canary_tone == "neutral" {
+                                                                                        view! { <span class="af-v2-hint">{canary_label}</span> }.into_any()
+                                                                                    } else {
+                                                                                        view! { <Chip tone=canary_tone xs=true>{canary_label}</Chip> }.into_any()
+                                                                                    }}
                                                                                     {canary_when.map(|when| view! { <span class="mh-muted">{format!(" {when}")}</span> })}
                                                                                 </dd>
                                                                             </div>
-                                                                        </dl>
-
-                                                                        {if clients.is_empty() {
-                                                                            view! {
-                                                                                <p class="af-v2-hint">"No InnerTube client has been used since the server started."</p>
-                                                                            }
-                                                                            .into_any()
-                                                                        } else {
-                                                                            view! {
-                                                                                <div class="mh-tube-engine-clients" role="list" aria-label="InnerTube client health">
-                                                                                    {clients.into_iter().map(|c| {
-                                                                                        let tone = tube_client_tone(&c);
-                                                                                        let detail = tube_client_detail(&c);
+                                                                            <div class="af-v2-fact mh-tube-engine-facts-wide">
+                                                                                <dt class="af-v2-fact-label">"InnerTube clients"</dt>
+                                                                                <dd class="af-v2-fact-value">
+                                                                                    {if clients.is_empty() {
                                                                                         view! {
-                                                                                            <span role="listitem" title=detail.clone() aria-label=detail>
-                                                                                                <Chip tone=tone xs=true>{c.client}</Chip>
-                                                                                            </span>
+                                                                                            <span class="af-v2-hint">"No InnerTube client has been used since the server started."</span>
                                                                                         }
-                                                                                    }).collect_view()}
-                                                                                </div>
-                                                                            }
-                                                                            .into_any()
-                                                                        }}
+                                                                                        .into_any()
+                                                                                    } else {
+                                                                                        view! {
+                                                                                            <div class="mh-tube-engine-clients" role="list" aria-label="InnerTube client health">
+                                                                                                {clients.into_iter().map(|c| {
+                                                                                                    let tone = tube_client_tone(&c);
+                                                                                                    let detail = tube_client_detail(&c);
+                                                                                                    view! {
+                                                                                                        <span role="listitem" title=detail.clone() aria-label=detail>
+                                                                                                            <Chip tone=tone xs=true class="mh-tube-engine-mono">{c.client}</Chip>
+                                                                                                        </span>
+                                                                                                    }
+                                                                                                }).collect_view()}
+                                                                                            </div>
+                                                                                        }
+                                                                                        .into_any()
+                                                                                    }}
+                                                                                </dd>
+                                                                            </div>
+                                                                        </dl>
                                                                     }
                                                                 })
                                                             }}

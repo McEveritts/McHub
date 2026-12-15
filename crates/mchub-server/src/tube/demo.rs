@@ -924,9 +924,9 @@ pub fn demo_watch(crypto: &Crypto, video_id: &str) -> Option<TubeWatchResponse> 
         Vec::new()
     };
     let mut description = format!(
-        "{}\n\n{}\n\nAll footage in McHub demo mode is synthetic; every video plays the same \
+        "{}\n\nAll footage in McHub demo mode is synthetic; every video plays the same \
          45-second clip.",
-        video.title, channel.description
+        channel.description
     );
     if !chapters.is_empty() {
         description.push_str("\n\nChapters:\n");
@@ -959,13 +959,34 @@ pub fn demo_watch(crypto: &Crypto, video_id: &str) -> Option<TubeWatchResponse> 
         progressive_url: media(None),
         audio_only_url: media(None),
         expires_at: unix_to_iso(now + DEMO_WATCH_TTL_SECS).unwrap_or_default(),
-        audio_tracks: vec![TubeAudioTrackOption {
-            id: "en.original".to_string(),
-            lang: "en".to_string(),
-            label: "English (original)".to_string(),
-            is_original: true,
-            is_drc: false,
-        }],
+        audio_tracks: if upcoming {
+            Vec::new()
+        } else if video.kind == TubeVideoKind::Video {
+            vec![
+                TubeAudioTrackOption {
+                    id: "en.original".to_string(),
+                    lang: "en".to_string(),
+                    label: "English".to_string(),
+                    is_original: true,
+                    is_drc: false,
+                },
+                TubeAudioTrackOption {
+                    id: "es.dub".to_string(),
+                    lang: "es".to_string(),
+                    label: "Spanish".to_string(),
+                    is_original: false,
+                    is_drc: false,
+                },
+            ]
+        } else {
+            vec![TubeAudioTrackOption {
+                id: "en.original".to_string(),
+                lang: "en".to_string(),
+                label: "English".to_string(),
+                is_original: true,
+                is_drc: false,
+            }]
+        },
         qualities: if upcoming {
             Vec::new()
         } else {
@@ -985,7 +1006,7 @@ pub fn demo_watch(crypto: &Crypto, video_id: &str) -> Option<TubeWatchResponse> 
                 },
                 TubeCaptionTrack {
                     lang: "en".to_string(),
-                    label: "English (auto-generated)".to_string(),
+                    label: "English".to_string(),
                     is_auto: true,
                     vtt_url: url,
                 },
@@ -1140,31 +1161,57 @@ pub fn demo_image_svg(kind: &str, id: &str) -> Option<String> {
         IMG_KIND_VIDEO => {
             let video = find_video(id)?;
             let channel = channel_for(video);
-            let hue = (channel.hue + (stable_hash(video.id) % 40) as u16) % 360;
+            let h_val = stable_hash(video.id);
+            let hue = (channel.hue + (h_val % 36) as u16) % 360;
+            let hue2 = (hue + 48) % 360;
+            let accent = (hue + 140) % 360;
             let (w, h) = if video.kind == TubeVideoKind::Short {
                 (270, 480)
             } else {
                 (480, 270)
             };
-            let title: String = video.title.chars().take(42).collect();
+            let title: String = video.title.chars().take(48).collect();
+            let pattern = h_val % 4;
+            let motif = match pattern {
+                0 => format!(
+                    "<circle cx=\"{}\" cy=\"{}\" r=\"{}\" fill=\"hsl({accent},75%,65%)\" fill-opacity=\"0.18\"/>\
+                     <circle cx=\"{}\" cy=\"{}\" r=\"{}\" fill=\"none\" stroke=\"rgba(255,255,255,0.22)\" stroke-width=\"2\"/>\
+                     <rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" rx=\"12\" fill=\"rgba(255,255,255,0.08)\"/>",
+                    w * 7 / 10, h * 4 / 10, h * 3 / 8,
+                    w * 7 / 10, h * 4 / 10, h * 5 / 16,
+                    w / 12, h / 5, w / 3, h / 2,
+                ),
+                1 => format!(
+                    "<path d=\"M0 {} Q {} {} {} {} L {} {} L 0 {} Z\" fill=\"rgba(255,255,255,0.09)\"/>\
+                     <circle cx=\"{}\" cy=\"{}\" r=\"{}\" fill=\"hsl({accent},80%,68%)\" fill-opacity=\"0.22\"/>\
+                     <rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"6\" rx=\"3\" fill=\"rgba(255,255,255,0.24)\"/>",
+                    h * 2 / 3, w / 2, h / 4, w, h * 3 / 5, w, h, h,
+                    w / 4, h * 2 / 5, h / 5,
+                    w / 10, h / 5, w / 4,
+                ),
+                2 => format!(
+                    "<polygon points=\"{},{} {},{} {},{}\" fill=\"rgba(255,255,255,0.10)\"/>\
+                     <circle cx=\"{}\" cy=\"{}\" r=\"{}\" fill=\"none\" stroke=\"hsl({accent},80%,70%)\" stroke-opacity=\"0.35\" stroke-width=\"16\"/>",
+                    w / 6, h, w * 5 / 8, h / 6, w, h,
+                    w * 3 / 4, h * 2 / 5, h / 4,
+                ),
+                _ => format!(
+                    "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" rx=\"16\" fill=\"rgba(255,255,255,0.09)\"/>\
+                     <rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" rx=\"16\" fill=\"hsl({accent},70%,60%)\" fill-opacity=\"0.16\"/>\
+                     <circle cx=\"{}\" cy=\"{}\" r=\"{}\" fill=\"rgba(255,255,255,0.16)\"/>",
+                    w / 10, h / 6, w * 2 / 5, h * 2 / 3,
+                    w * 9 / 20, h / 4, w * 9 / 20, h / 2,
+                    w * 7 / 10, h / 2, h / 6,
+                ),
+            };
             Some(format!(
                 "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\">\
+                 <title>{} — {}</title>\
                  <defs><linearGradient id=\"g\" x1=\"0\" y1=\"0\" x2=\"1\" y2=\"1\">\
-                 <stop offset=\"0\" stop-color=\"hsl({hue},70%,45%)\"/>\
-                 <stop offset=\"1\" stop-color=\"hsl({},65%,18%)\"/></linearGradient></defs>\
-                 <rect width=\"{w}\" height=\"{h}\" fill=\"url(#g)\"/>\
-                 <circle cx=\"{}\" cy=\"{}\" r=\"{}\" fill=\"rgba(255,255,255,0.12)\"/>\
-                 <text x=\"16\" y=\"{}\" font-family=\"system-ui,sans-serif\" font-size=\"18\" \
-                 font-weight=\"700\" fill=\"#fff\">{}</text>\
-                 <text x=\"16\" y=\"{}\" font-family=\"system-ui,sans-serif\" font-size=\"13\" \
-                 fill=\"rgba(255,255,255,0.8)\">{}</text></svg>",
-                (hue + 60) % 360,
-                w * 3 / 4,
-                h / 3,
-                h / 4,
-                h - 40,
+                 <stop offset=\"0\" stop-color=\"hsl({hue},58%,36%)\"/>\
+                 <stop offset=\"1\" stop-color=\"hsl({hue2},52%,15%)\"/></linearGradient></defs>\
+                 <rect width=\"{w}\" height=\"{h}\" fill=\"url(#g)\"/>{motif}</svg>",
                 xml_escape(&title),
-                h - 18,
                 xml_escape(channel.name),
             ))
         }
@@ -1172,25 +1219,28 @@ pub fn demo_image_svg(kind: &str, id: &str) -> Option<String> {
             let (_, channel) = find_channel(id)?;
             Some(format!(
                 "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"176\" height=\"176\" viewBox=\"0 0 176 176\">\
-                 <circle cx=\"88\" cy=\"88\" r=\"88\" fill=\"hsl({},60%,42%)\"/>\
-                 <text x=\"88\" y=\"104\" text-anchor=\"middle\" font-family=\"system-ui,sans-serif\" \
-                 font-size=\"56\" font-weight=\"700\" fill=\"#fff\">{}</text></svg>",
+                 <circle cx=\"88\" cy=\"88\" r=\"88\" fill=\"hsl({},56%,40%)\"/>\
+                 <text x=\"88\" y=\"114\" text-anchor=\"middle\" font-family=\"system-ui,sans-serif\" \
+                 font-size=\"76\" font-weight=\"600\" fill=\"#fff\">{}</text></svg>",
                 channel.hue,
                 xml_escape(&initials(channel.name)),
             ))
         }
         IMG_KIND_DEMO_BANNER => {
             let (_, channel) = find_channel(id)?;
+            let hue = channel.hue;
+            let hue2 = (hue + 44) % 360;
+            let accent = (hue + 150) % 360;
             Some(format!(
                 "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1280\" height=\"212\" viewBox=\"0 0 1280 212\">\
+                 <title>{}</title>\
                  <defs><linearGradient id=\"b\" x1=\"0\" y1=\"0\" x2=\"1\" y2=\"0\">\
-                 <stop offset=\"0\" stop-color=\"hsl({},55%,30%)\"/>\
-                 <stop offset=\"1\" stop-color=\"hsl({},60%,50%)\"/></linearGradient></defs>\
+                 <stop offset=\"0\" stop-color=\"hsl({hue},50%,24%)\"/>\
+                 <stop offset=\"1\" stop-color=\"hsl({hue2},56%,38%)\"/></linearGradient></defs>\
                  <rect width=\"1280\" height=\"212\" fill=\"url(#b)\"/>\
-                 <text x=\"640\" y=\"122\" text-anchor=\"middle\" font-family=\"system-ui,sans-serif\" \
-                 font-size=\"44\" font-weight=\"700\" fill=\"#fff\">{}</text></svg>",
-                channel.hue,
-                (channel.hue + 40) % 360,
+                 <circle cx=\"220\" cy=\"106\" r=\"160\" fill=\"rgba(255,255,255,0.06)\"/>\
+                 <circle cx=\"980\" cy=\"90\" r=\"210\" fill=\"hsl({accent},70%,62%)\" fill-opacity=\"0.12\"/>\
+                 <path d=\"M0 170 Q 340 90 680 155 T 1280 120 L 1280 212 L 0 212 Z\" fill=\"rgba(255,255,255,0.07)\"/></svg>",
                 xml_escape(channel.name),
             ))
         }

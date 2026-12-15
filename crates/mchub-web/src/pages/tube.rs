@@ -6,6 +6,7 @@
 //! in the persistent `<TubePlayerHost />`; this page drives it through [`TubeUiContext`].
 
 use gloo_timers::callback::Timeout;
+use leptos::ev;
 use leptos::prelude::*;
 use mchub_models::{
     is_safe_tube_party_code, is_valid_yt_handle, TubeResolveResponse, TubeStatus,
@@ -199,7 +200,25 @@ pub fn TubePage() -> impl IntoView {
             return;
         }
         let current = view.get();
+        tube.open_card_menu.set(None);
         untrack(move || drive_view(app, tube, current));
+    });
+
+    let card_menu_outside = window_event_listener(ev::pointerdown, move |ev| {
+        if tube.open_card_menu.with_untracked(Option::is_some)
+            && !crate::api::event_within(&ev, "[data-tube-card-menu]")
+        {
+            tube.open_card_menu.set(None);
+        }
+    });
+    let card_menu_escape = window_event_listener(ev::keydown, move |ev| {
+        if ev.key() == "Escape" && tube.open_card_menu.with_untracked(Option::is_some) {
+            tube.open_card_menu.set(None);
+        }
+    });
+    on_cleanup(move || {
+        card_menu_outside.remove();
+        card_menu_escape.remove();
     });
 
     let party_dialog = RwSignal::new(false);
@@ -244,16 +263,29 @@ pub fn TubePage() -> impl IntoView {
                 }
                 TubeAccess::Ready { .. } => {
                     view! {
-                        <div class="af-v2-toolbar">
-                            <TubeSubnav app=app view=view party_dialog=party_dialog />
-                            <TubeSearchBox app=app view=view />
-                        </div>
-                        <Show when=move || demo.get()>
-                            <Callout
-                                tone="warn"
-                                title="Demo mode"
-                                body="YouTube is showing built-in sample videos instead of live results."
-                            />
+                        <Show when=move || kind.get() != TubeViewKind::Watch>
+                            <div class="mh-tube-topbar">
+                                <TubeSubnav app=app view=view />
+                                <div class="mh-tube-topbar-tools">
+                                    <TubeSearchBox app=app view=view />
+                                    <button
+                                        type="button"
+                                        class="af-v2-btn af-v2-btn--sm mh-tube-join-btn"
+                                        data-variant="ghost"
+                                        title="Join a watch party with a code"
+                                        on:click=move |_| party_dialog.set(true)
+                                    >
+                                        <Icon name=IconName::Users />
+                                        <span>"Join party"</span>
+                                    </button>
+                                </div>
+                            </div>
+                        </Show>
+                        <Show when=move || demo.get() && kind.get() != TubeViewKind::Watch>
+                            <div class="mh-tube-demo-strip" role="note">
+                                <span class="af-v2-chip af-v2-chip--xs" data-tone="warn">"Demo mode"</span>
+                                <span>"Showing built-in sample YouTube videos and channels."</span>
+                            </div>
                         </Show>
                         {move || match kind.get() {
                             TubeViewKind::Feed => view! { <FeedView view=view /> }.into_any(),
@@ -347,13 +379,13 @@ fn nav_section(view: &TubeView) -> Option<NavSection> {
 }
 
 #[component]
-fn TubeSubnav(
-    app: AppContext,
-    view: Memo<TubeView>,
-    party_dialog: RwSignal<bool>,
-) -> impl IntoView {
+fn TubeSubnav(app: AppContext, view: Memo<TubeView>) -> impl IntoView {
     let section = Memo::new(move |_| view.with(nav_section));
-    let link = move |target: NavSection, href: String, label: &'static str, icon: IconName| {
+    let link = move |target: NavSection,
+                     href: String,
+                     label: &'static str,
+                     ext: Option<&'static str>,
+                     icon: IconName| {
         let click_href = href.clone();
         view! {
             <a
@@ -367,7 +399,10 @@ fn TubeSubnav(
                 }
             >
                 <Icon name=icon />
-                <span>{label}</span>
+                <span>
+                    {label}
+                    {ext.map(|s| view! { <span class="mh-tube-tab-ext">{s}</span> })}
+                </span>
             </a>
         }
     };
@@ -377,25 +412,30 @@ fn TubeSubnav(
                 NavSection::Feed,
                 TUBE_BASE_PATH.to_string(),
                 "Subscriptions",
+                None,
                 IconName::TvMinimalPlay,
             )}
-            {link(NavSection::History, TubeView::History.to_href(), "History", IconName::Clock)}
+            {link(
+                NavSection::History,
+                TubeView::History.to_href(),
+                "History",
+                None,
+                IconName::Clock,
+            )}
             {link(
                 NavSection::Playlists,
                 TubeView::Playlists.to_href(),
                 "Playlists",
+                None,
                 IconName::ListVideo,
             )}
             {link(
                 NavSection::Settings,
                 TubeView::Settings.to_href(),
-                "Settings & filters",
+                "Settings",
+                Some(" & filters"),
                 IconName::SlidersHorizontal,
             )}
-            <button type="button" on:click=move |_| party_dialog.set(true)>
-                <Icon name=IconName::Users />
-                <span>"Join party"</span>
-            </button>
         </nav>
     }
 }
@@ -413,19 +453,17 @@ fn TubeSearchBox(app: AppContext, view: Memo<TubeView>) -> impl IntoView {
     let seq = StoredValue::new(0u64);
     let timer = StoredValue::new_local(None::<Timeout>);
 
-    // Follow the routed query (back/forward, chips, links).
+    // Follow the routed query (and clear stale queries when navigating away from Search).
     Effect::new(move |_| {
         let routed = view.with(|v| match v {
-            TubeView::Search { query, .. } => Some(query.clone()),
-            _ => None,
+            TubeView::Search { query, .. } => query.clone(),
+            _ => String::new(),
         });
-        if let Some(q) = routed {
-            untrack(|| {
-                if text.get_untracked() != q {
-                    text.set(q);
-                }
-            });
-        }
+        untrack(|| {
+            if text.get_untracked() != routed {
+                text.set(routed);
+            }
+        });
     });
     on_cleanup(move || {
         let _ = timer.try_set_value(None);
@@ -527,33 +565,47 @@ fn TubeSearchBox(app: AppContext, view: Memo<TubeView>) -> impl IntoView {
             <label class="af-sr-only" for="mh-tube-search-input">
                 "Search YouTube"
             </label>
-            <input
-                id="mh-tube-search-input"
-                class="af-v2-input"
-                type="search"
-                placeholder="Search YouTube or paste a link"
-                autocomplete="off"
-                enterkeyhint="search"
-                maxlength="300"
-                role="combobox"
-                aria-autocomplete="list"
-                aria-controls="mh-tube-search-suggestions"
-                aria-expanded=move || open.get().to_string()
-                aria-activedescendant=move || {
-                    active.get().map(|i| format!("mh-tube-suggestion-{i}"))
-                }
-                prop:value=move || text.get()
-                on:input=move |ev| {
-                    let value = event_target_value(&ev);
-                    text.set(value.clone());
-                    schedule(value);
-                }
-                on:keydown=on_keydown
-                on:focusout=move |_| close()
-            />
-            <button type="submit" class="af-v2-btn af-v2-btn--sm" aria-label="Search">
-                <Icon name=IconName::Search />
-            </button>
+            <div class="af-v2-search mh-tube-search-field">
+                <Icon name=IconName::Search class="af-icon--sm mh-tube-search-icon" />
+                <input
+                    id="mh-tube-search-input"
+                    class="af-v2-input"
+                    type="search"
+                    placeholder="Search YouTube or paste a link"
+                    autocomplete="off"
+                    enterkeyhint="search"
+                    maxlength="300"
+                    role="combobox"
+                    aria-autocomplete="list"
+                    aria-controls="mh-tube-search-suggestions"
+                    aria-expanded=move || open.get().to_string()
+                    aria-activedescendant=move || {
+                        active.get().map(|i| format!("mh-tube-suggestion-{i}"))
+                    }
+                    prop:value=move || text.get()
+                    on:input=move |ev| {
+                        let value = event_target_value(&ev);
+                        text.set(value.clone());
+                        schedule(value);
+                    }
+                    on:keydown=on_keydown
+                    on:focusout=move |_| close()
+                />
+                <Show when=move || !text.with(|s| s.is_empty())>
+                    <button
+                        type="button"
+                        class="af-v2-icon-btn mh-tube-search-clear"
+                        aria-label="Clear search"
+                        on:click=move |_| {
+                            text.set(String::new());
+                            suggestions.set(Vec::new());
+                            close();
+                        }
+                    >
+                        <Icon name=IconName::X class="af-icon--sm" />
+                    </button>
+                </Show>
+            </div>
             <Show when=move || open.get() && !suggestions.with(Vec::is_empty)>
                 <ul
                     id="mh-tube-search-suggestions"
@@ -625,11 +677,12 @@ fn PartyCodeDialog(app: AppContext, open: RwSignal<bool>) -> impl IntoView {
                         inputmode="text"
                         autocomplete="off"
                         autocapitalize="characters"
+                        spellcheck="false"
                         maxlength="6"
                         placeholder="ABC123"
                         prop:value=move || code.get()
                         on:input=move |ev| {
-                            code.set(event_target_value(&ev));
+                            code.set(event_target_value(&ev).to_ascii_uppercase());
                             error.set(None);
                         }
                     />

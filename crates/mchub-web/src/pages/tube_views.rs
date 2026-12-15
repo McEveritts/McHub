@@ -5,6 +5,9 @@
 //! two channels, two searches or two videos refetches in place instead of remounting.
 
 use std::collections::{BTreeSet, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_CARD_MENU_ID: AtomicU64 = AtomicU64::new(1);
 
 use gloo_timers::callback::Timeout;
 use leptos::ev;
@@ -171,7 +174,11 @@ pub(crate) fn description_preview(text: &str) -> Option<String> {
         .collect::<Vec<_>>()
         .join("\n");
     let mut preview: String = head.chars().take(DESCRIPTION_PREVIEW_CHARS).collect();
-    preview = preview.trim_end().to_string();
+    preview = preview
+        .trim_end()
+        .trim_end_matches(['.', ',', ';', ':'])
+        .trim_end()
+        .to_string();
     preview.push('…');
     Some(preview)
 }
@@ -320,9 +327,48 @@ fn channel_tab_label(tab: &str) -> &'static str {
 
 fn verified_badge() -> impl IntoView {
     view! {
-        <span role="img" aria-label="Verified" title="Verified">
-            <Icon name=IconName::CheckCircle />
+        <span class="mh-tube-verified" role="img" aria-label="Verified" title="Verified">
+            <Icon name=IconName::CheckCircle class="af-icon--sm" />
         </span>
+    }
+}
+
+fn channel_initials(name: &str) -> String {
+    let letters: String = name
+        .split_whitespace()
+        .filter_map(|w| w.chars().next())
+        .take(2)
+        .collect();
+    if letters.is_empty() {
+        "YT".to_string()
+    } else {
+        letters.to_uppercase()
+    }
+}
+
+/// Formats an ISO date prefix (`YYYY-MM-DD`) as `"Dec 15, 2026"` for Watch metadata.
+fn fmt_upload_date(raw: &str) -> String {
+    let date = raw.trim().split('T').next().unwrap_or("");
+    let mut parts = date.split('-');
+    let (Some(y), Some(m), Some(d)) = (parts.next(), parts.next(), parts.next()) else {
+        return raw.trim().to_string();
+    };
+    let Ok(year) = y.parse::<u32>() else {
+        return raw.trim().to_string();
+    };
+    let Ok(month) = m.parse::<usize>() else {
+        return raw.trim().to_string();
+    };
+    let Ok(day) = d.parse::<u32>() else {
+        return raw.trim().to_string();
+    };
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    if (1..=12).contains(&month) && (1..=31).contains(&day) {
+        format!("{} {day}, {year}", MONTHS[month - 1])
+    } else {
+        raw.trim().to_string()
     }
 }
 
@@ -640,7 +686,12 @@ impl From<&TubeVideoSummary> for ChannelRef {
 }
 
 #[component]
-fn SubscribeButton(channel: ChannelRef, subscribed: bool) -> impl IntoView {
+fn SubscribeButton(
+    channel: ChannelRef,
+    subscribed: bool,
+    #[prop(optional)] regular: bool,
+    #[prop(optional)] on_change: Option<Callback<bool>>,
+) -> impl IntoView {
     let tube = tube();
     let state = RwSignal::new(subscribed);
     let busy = RwSignal::new(false);
@@ -681,6 +732,9 @@ fn SubscribeButton(channel: ChannelRef, subscribed: bool) -> impl IntoView {
                             format!("Unsubscribed from {}", ch.name)
                         },
                     );
+                    if let Some(cb) = on_change {
+                        cb.run(now);
+                    }
                 }
                 Err(err) => tube.toast(
                     "bad",
@@ -692,12 +746,11 @@ fn SubscribeButton(channel: ChannelRef, subscribed: bool) -> impl IntoView {
     view! {
         <button
             type="button"
-            class=move || {
-                if state.get() {
-                    "af-v2-btn af-v2-btn--sm"
-                } else {
-                    "af-v2-btn af-v2-btn--sm af-v2-btn-primary"
-                }
+            class=move || match (regular, state.get()) {
+                (true, true) => "af-v2-btn",
+                (true, false) => "af-v2-btn af-v2-btn-primary",
+                (false, true) => "af-v2-btn af-v2-btn--sm",
+                (false, false) => "af-v2-btn af-v2-btn--sm af-v2-btn-primary",
             }
             aria-pressed=move || state.get().to_string()
             disabled=move || busy.get()
@@ -705,9 +758,9 @@ fn SubscribeButton(channel: ChannelRef, subscribed: bool) -> impl IntoView {
         >
             {move || {
                 if state.get() {
-                    view! { <Icon name=IconName::BellRing /> }
+                    view! { <Icon name=IconName::Check class="af-icon--sm" /> }
                 } else {
-                    view! { <Icon name=IconName::Bell /> }
+                    view! { <Icon name=IconName::Bell class="af-icon--sm" /> }
                 }
             }}
             {move || if state.get() { "Subscribed" } else { "Subscribe" }}
@@ -721,7 +774,24 @@ fn card_badge(video: &TubeVideoSummary) -> Option<AnyView> {
             Some(view! { <span class="mh-tube-live-badge">"LIVE"</span> }.into_any())
         }
         TubeVideoKind::Upcoming => {
-            Some(view! { <span class="mh-tube-duration">"Upcoming"</span> }.into_any())
+            Some(view! { <span class="mh-tube-upcoming-badge">"Upcoming"</span> }.into_any())
+        }
+        TubeVideoKind::Short => {
+            let dur = video
+                .duration_secs
+                .filter(|d| *d > 0)
+                .map(|d| fmt_clock(d as f64));
+            Some(
+                view! {
+                    <span class="mh-tube-duration">
+                        {match dur {
+                            Some(t) => format!("Short · {t}"),
+                            None => "Short".to_string(),
+                        }}
+                    </span>
+                }
+                .into_any(),
+            )
         }
         _ => video.duration_secs.filter(|d| *d > 0).map(|d| {
             view! { <span class="mh-tube-duration">{fmt_clock(d as f64)}</span> }.into_any()
@@ -786,86 +856,72 @@ fn video_card_body(
     let queue_item = TubeQueueItem::from(&video);
     let in_wl = RwSignal::new(false);
     let wl_busy = RwSignal::new(false);
-    let wl_video = video.clone();
-    let play_href = href.clone();
-    let label = format!("Play {}", video.title);
+    let menu_key = format!(
+        "{}-{}",
+        video.video_id,
+        NEXT_CARD_MENU_ID.fetch_add(1, Ordering::Relaxed)
+    );
+    let menu_key_check = menu_key.clone();
+    let card_menu_open = Memo::new(move |_| {
+        tube.open_card_menu
+            .with(|cur| cur.as_deref() == Some(menu_key_check.as_str()))
+    });
+    let menu_key_toggle = menu_key;
+    let on_watch_later = Callback::new({
+        let wl_video = video.clone();
+        move |()| toggle_builtin_flag(tube, "watch_later", wl_video.clone(), in_wl, wl_busy)
+    });
+    let on_enqueue = Callback::new(move |()| {
+        let _ = tube.enqueue(queue_item.clone());
+    });
+    let avatar_url = video
+        .channel_avatar_url
+        .clone()
+        .filter(|u| !u.trim().is_empty());
+    let inline_avatar_url = avatar_url.clone();
+    let avatar_initials = channel_initials(&video.channel_name);
+    let inline_avatar_initials = avatar_initials.clone();
+    let avatar_href = channel_href.clone();
+    let avatar_name = video.channel_name.clone();
     view! {
         <article
             class="mh-tube-card"
             class:mh-tube-card--watched=move || dimmed.get()
             data-kind=kind
         >
-            <a
-                class="mh-tube-thumb"
-                href=href.clone()
-                tabindex="-1"
-                aria-hidden="true"
-                on:click=go(app, href.clone())
-            >
-                <img
-                    class="mh-tube-thumb-img"
-                    src=move || thumb.get()
-                    alt=""
-                    loading="lazy"
-                    decoding="async"
-                />
-                {badge}
-                {move || {
-                    progress
-                        .get()
-                        .filter(|f| *f > 0.01)
-                        .map(|f| {
-                            view! {
-                                <span class="mh-tube-card-progress">
-                                    <span
-                                        class="mh-tube-card-progress-fill"
-                                        style:width=format!("{:.1}%", f * 100.0)
-                                    ></span>
-                                </span>
-                            }
-                        })
-                }}
-            </a>
-            <div class="mh-tube-card-body">
-                <a class="mh-tube-card-title" href=href.clone() on:click=go(app, href)>
-                    {move || title.get()}
+            <div class="mh-tube-thumb-wrap">
+                <a
+                    class="mh-tube-thumb"
+                    href=href.clone()
+                    tabindex="-1"
+                    aria-hidden="true"
+                    on:click=go(app, href.clone())
+                >
+                    <img
+                        class="mh-tube-thumb-img"
+                        src=move || thumb.get()
+                        alt=""
+                        loading="lazy"
+                        decoding="async"
+                    />
+                    {badge}
+                    {move || {
+                        progress
+                            .get()
+                            .filter(|f| *f > 0.01)
+                            .map(|f| {
+                                view! {
+                                    <span class="mh-tube-card-progress">
+                                        <span
+                                            class="mh-tube-card-progress-fill"
+                                            style:width=format!("{:.1}%", f * 100.0)
+                                        ></span>
+                                    </span>
+                                }
+                            })
+                    }}
                 </a>
-                <div class="mh-tube-card-meta">
-                    <a href=channel_href.clone() on:click=go(app, channel_href)>
-                        {video.channel_name.clone()}
-                    </a>
-                    {video.channel_verified.then(verified_badge)}
-                </div>
-                {(!meta.is_empty()).then(|| view! { <div class="mh-tube-card-meta">{meta}</div> })}
-                {video
-                    .is_members_only
-                    .then(|| view! { <span class="af-v2-chip af-v2-chip--xs">"Members only"</span> })}
-                <div class="mh-tube-actions">
-                    {(!compact)
-                        .then(|| {
-                            view! {
-                                <button
-                                    type="button"
-                                    class="af-v2-icon-btn"
-                                    aria-label=label
-                                    title="Play"
-                                    on:click=move |_| app.navigate(&play_href)
-                                >
-                                    <Icon name=IconName::Play />
-                                </button>
-                            }
-                        })}
-                    <button
-                        type="button"
-                        class="af-v2-icon-btn"
-                        aria-label="Add to queue"
-                        title="Add to queue"
-                        on:click=move |_| {
-                            let _ = tube.enqueue(queue_item.clone());
-                        }
-                    >
-                        <Icon name=IconName::ListVideo />
-                    </button>
+                <div class="mh-tube-thumb-actions">
                     <button
                         type="button"
                         class="af-v2-icon-btn"
@@ -873,12 +929,125 @@ fn video_card_body(
                         title="Watch later"
                         aria-pressed=move || in_wl.get().to_string()
                         disabled=move || wl_busy.get()
+                        on:click=move |_| on_watch_later.run(())
+                    >
+                        <Icon name=IconName::Clock class="af-icon--sm" />
+                    </button>
+                    <button
+                        type="button"
+                        class="af-v2-icon-btn"
+                        aria-label="Add to queue"
+                        title="Add to queue"
+                        on:click=move |_| on_enqueue.run(())
+                    >
+                        <Icon name=IconName::ListVideo class="af-icon--sm" />
+                    </button>
+                </div>
+            </div>
+            <div class="mh-tube-card-row">
+                {(!compact).then(|| {
+                    view! {
+                        <a
+                            class="mh-tube-card-avatar"
+                            href=avatar_href.clone()
+                            tabindex="-1"
+                            aria-hidden="true"
+                            title=avatar_name
+                            on:click=go(app, avatar_href)
+                        >
+                            {match avatar_url {
+                                Some(url) => view! {
+                                    <img src=url alt="" loading="lazy" decoding="async" />
+                                }
+                                .into_any(),
+                                None => view! { <span>{avatar_initials}</span> }.into_any(),
+                            }}
+                        </a>
+                    }
+                })}
+                <div class="mh-tube-card-body">
+                    <a class="mh-tube-card-title" href=href.clone() on:click=go(app, href)>
+                        {move || title.get()}
+                    </a>
+                    <div class="mh-tube-card-meta mh-tube-card-channel">
+                        {(!compact).then(|| {
+                            view! {
+                                <span class="mh-tube-list-avatar" aria-hidden="true">
+                                    {match inline_avatar_url {
+                                        Some(url) => view! {
+                                            <img src=url alt="" loading="lazy" decoding="async" />
+                                        }
+                                        .into_any(),
+                                        None => view! { <span>{inline_avatar_initials}</span> }.into_any(),
+                                    }}
+                                </span>
+                            }
+                        })}
+                        <a href=channel_href.clone() on:click=go(app, channel_href)>
+                            {video.channel_name.clone()}
+                        </a>
+                        {video.channel_verified.then(verified_badge)}
+                    </div>
+                    {(!meta.is_empty()).then(|| view! { <div class="mh-tube-card-meta">{meta}</div> })}
+                    {video
+                        .is_members_only
+                        .then(|| view! { <span class="af-v2-chip af-v2-chip--xs">"Members only"</span> })}
+                </div>
+                <div class="mh-tube-card-more" data-tube-card-menu="">
+                    <button
+                        type="button"
+                        class="af-v2-icon-btn"
+                        data-variant="ghost"
+                        aria-label="Video actions"
+                        aria-haspopup="menu"
+                        aria-expanded=move || card_menu_open.get().to_string()
                         on:click=move |_| {
-                            toggle_builtin_flag(tube, "watch_later", wl_video.clone(), in_wl, wl_busy)
+                            if card_menu_open.get_untracked() {
+                                tube.open_card_menu.set(None);
+                            } else {
+                                tube.open_card_menu.set(Some(menu_key_toggle.clone()));
+                            }
                         }
                     >
-                        <Icon name=IconName::Clock />
+                        <Icon name=IconName::MoreHorizontal />
                     </button>
+                    <Show when=move || card_menu_open.get()>
+                        <div class="mh-menu mh-tube-card-popover" role="menu">
+                            <button
+                                type="button"
+                                class="mh-menu-item"
+                                role="menuitem"
+                                disabled=move || wl_busy.get()
+                                on:click=move |_| {
+                                    tube.open_card_menu.set(None);
+                                    on_watch_later.run(());
+                                }
+                            >
+                                <Icon name=IconName::Clock class="af-icon--sm" />
+                                <span>
+                                    {move || {
+                                        if in_wl.get() {
+                                            "Remove from Watch later"
+                                        } else {
+                                            "Watch later"
+                                        }
+                                    }}
+                                </span>
+                            </button>
+                            <button
+                                type="button"
+                                class="mh-menu-item"
+                                role="menuitem"
+                                on:click=move |_| {
+                                    tube.open_card_menu.set(None);
+                                    on_enqueue.run(());
+                                }
+                            >
+                                <Icon name=IconName::ListVideo class="af-icon--sm" />
+                                <span>"Add to queue"</span>
+                            </button>
+                        </div>
+                    </Show>
                 </div>
             </div>
         </article>
@@ -923,51 +1092,85 @@ fn ChannelCard(channel: TubeChannelSummary) -> impl IntoView {
                     .description_snippet
                     .clone()
                     .filter(|d| !d.trim().is_empty())
-                    .map(|d| view! { <div class="mh-tube-card-meta">{d}</div> })}
-                <div class="mh-tube-actions">
-                    <SubscribeButton channel=cref subscribed=channel.subscribed />
-                </div>
+                    .map(|d| view! { <div class="mh-tube-card-meta mh-tube-channel-snippet">{d}</div> })}
+            </div>
+            <div class="mh-tube-actions mh-tube-channel-card-cta">
+                <SubscribeButton channel=cref subscribed=channel.subscribed />
             </div>
         </article>
     }
 }
 
 #[component]
-fn RemotePlaylistCard(playlist: TubeRemotePlaylistSummary) -> impl IntoView {
+fn RemotePlaylistCard(
+    playlist: TubeRemotePlaylistSummary,
+    #[prop(optional)] on_remove: Option<Callback<()>>,
+) -> impl IntoView {
     let app = crate::app();
     let href = tube_playlist_href(&playlist.playlist_id);
-    let meta = meta_line([
+    let mut meta = meta_line([
         playlist.channel_name.clone(),
         playlist.video_count.map(video_count_text),
     ]);
+    if meta.is_empty() {
+        meta = "YouTube playlist".to_string();
+    }
     view! {
         <article class="mh-tube-card" data-kind="playlist">
-            <a
-                class="mh-tube-thumb"
-                href=href.clone()
-                tabindex="-1"
-                aria-hidden="true"
-                on:click=go(app, href.clone())
-            >
-                {playlist
-                    .thumbnail_url
-                    .clone()
-                    .filter(|u| !u.trim().is_empty())
-                    .map(|url| {
-                        view! {
+            <div class="mh-tube-thumb-wrap">
+                <a
+                    class="mh-tube-thumb mh-tube-playlist-thumb"
+                    href=href.clone()
+                    tabindex="-1"
+                    aria-hidden="true"
+                    on:click=go(app, href.clone())
+                >
+                    {match playlist
+                        .thumbnail_url
+                        .clone()
+                        .filter(|u| !u.trim().is_empty())
+                    {
+                        Some(url) => view! {
                             <img class="mh-tube-thumb-img" src=url alt="" loading="lazy" decoding="async" />
                         }
+                        .into_any(),
+                        None => view! {
+                            <span class="mh-tube-thumb-empty" aria-hidden="true">
+                                <Icon name=IconName::ListVideo />
+                            </span>
+                        }
+                        .into_any(),
+                    }}
+                    {playlist.video_count.filter(|n| *n > 0).map(|n| {
+                        view! {
+                            <span class="mh-tube-duration">
+                                <Icon name=IconName::ListVideo />
+                                {format!(" {}", fmt_count(n))}
+                            </span>
+                        }
                     })}
-                <span class="mh-tube-duration">
-                    <Icon name=IconName::ListVideo />
-                    {playlist.video_count.map(|n| format!(" {}", fmt_count(n)))}
-                </span>
-            </a>
+                </a>
+                {on_remove.map(|cb| {
+                    view! {
+                        <div class="mh-tube-thumb-actions">
+                            <button
+                                type="button"
+                                class="af-v2-icon-btn"
+                                aria-label="Remove saved playlist"
+                                title="Remove saved playlist"
+                                on:click=move |_| cb.run(())
+                            >
+                                <Icon name=IconName::Trash2 class="af-icon--sm" />
+                            </button>
+                        </div>
+                    }
+                })}
+            </div>
             <div class="mh-tube-card-body">
                 <a class="mh-tube-card-title" href=href.clone() on:click=go(app, href)>
                     {playlist.title.clone()}
                 </a>
-                {(!meta.is_empty()).then(|| view! { <div class="mh-tube-card-meta">{meta}</div> })}
+                <div class="mh-tube-card-meta">{meta}</div>
             </div>
         </article>
     }
@@ -1215,7 +1418,7 @@ pub(crate) fn FeedView(view: Memo<TubeView>) -> impl IntoView {
         untrack(|| fetch(false));
     });
 
-    let refresh = move |_| {
+    let do_refresh = Callback::new(move |()| {
         if refreshing.get_untracked() {
             return;
         }
@@ -1230,7 +1433,7 @@ pub(crate) fn FeedView(view: Memo<TubeView>) -> impl IntoView {
                 Err(err) => tube.toast("bad", format!("Couldn't refresh: {}", err.message)),
             }
         });
-    };
+    });
 
     let select_group = move |id: Option<String>| {
         app.navigate(&TubeView::Feed { group_id: id }.to_href());
@@ -1253,13 +1456,13 @@ pub(crate) fn FeedView(view: Memo<TubeView>) -> impl IntoView {
                                 .as_deref()
                                 .map(|t| format!("Last checked {}", fmt_relative_time(t)));
                             view! {
-                                <span class="af-v2-chip af-v2-chip--sm" data-tone=tone title=title>
+                                <span class="af-v2-chip af-v2-chip--sm mh-tube-feed-status" data-tone=tone title=title>
                                     {label}
                                 </span>
                             }
                         })
                 }}
-                <div class="af-v2-seg" role="group" aria-label="Layout">
+                <div class="af-v2-seg mh-tube-layout-toggle" role="group" aria-label="Layout">
                     <button
                         type="button"
                         class="af-v2-seg-btn"
@@ -1285,70 +1488,82 @@ pub(crate) fn FeedView(view: Memo<TubeView>) -> impl IntoView {
                 </div>
                 <button
                     type="button"
-                    class="af-v2-btn af-v2-btn--sm"
+                    class="af-v2-btn"
                     disabled=move || refreshing.get()
-                    on:click=refresh
+                    on:click=move |_| do_refresh.run(())
                 >
                     <Icon name=IconName::RefreshCw />
                     {move || if refreshing.get() { "Refreshing…" } else { "Refresh" }}
                 </button>
             </div>
         </header>
-        {move || {
-            groups
-                .get()
-                .and_then(Result::ok)
-                .filter(|g| !g.is_empty())
-                .map(|list| {
-                    view! {
-                        <nav class="mh-tube-group-bar" aria-label="Channel groups">
+        <div class="mh-tube-filter-bar">
+            {move || {
+                groups
+                    .get()
+                    .and_then(Result::ok)
+                    .filter(|g| !g.is_empty())
+                    .map(|list| {
+                        view! {
+                            <nav class="mh-tube-group-bar" aria-label="Channel groups">
+                                <button
+                                    type="button"
+                                    aria-pressed=move || group.with(Option::is_none).to_string()
+                                    on:click=move |_| select_group(None)
+                                >
+                                    "All channels"
+                                </button>
+                                {list
+                                    .into_iter()
+                                    .map(|g| {
+                                        let id = g.id.clone();
+                                        let pick = g.id.clone();
+                                        view! {
+                                            <button
+                                                type="button"
+                                                aria-pressed=move || {
+                                                    (group.with(|cur| cur.as_deref() == Some(id.as_str())))
+                                                        .to_string()
+                                                }
+                                                on:click=move |_| select_group(Some(pick.clone()))
+                                            >
+                                                {g.name}
+                                            </button>
+                                        }
+                                    })
+                                    .collect_view()}
+                            </nav>
+                        }
+                    })
+            }}
+            <div class="af-v2-seg" role="group" aria-label="Video types">
+                {FEED_KINDS
+                    .iter()
+                    .map(|&(value, label)| {
+                        view! {
                             <button
                                 type="button"
-                                aria-pressed=move || group.with(Option::is_none).to_string()
-                                on:click=move |_| select_group(None)
+                                class="af-v2-seg-btn"
+                                class:af-v2-seg-btn--active=move || kinds.with(|k| k == value)
+                                aria-pressed=move || kinds.with(|k| k == value).to_string()
+                                on:click=move |_| set_if_changed(kinds, value.to_string())
                             >
-                                "All channels"
+                                {label}
                             </button>
-                            {list
-                                .into_iter()
-                                .map(|g| {
-                                    let id = g.id.clone();
-                                    let pick = g.id.clone();
-                                    view! {
-                                        <button
-                                            type="button"
-                                            aria-pressed=move || {
-                                                (group.with(|cur| cur.as_deref() == Some(id.as_str())))
-                                                    .to_string()
-                                            }
-                                            on:click=move |_| select_group(Some(pick.clone()))
-                                        >
-                                            {g.name}
-                                        </button>
-                                    }
-                                })
-                                .collect_view()}
-                        </nav>
-                    }
-                })
-        }}
-        <div class="af-v2-seg" role="group" aria-label="Video types">
-            {FEED_KINDS
-                .iter()
-                .map(|&(value, label)| {
-                    view! {
-                        <button
-                            type="button"
-                            class="af-v2-seg-btn"
-                            class:af-v2-seg-btn--active=move || kinds.with(|k| k == value)
-                            aria-pressed=move || kinds.with(|k| k == value).to_string()
-                            on:click=move |_| set_if_changed(kinds, value.to_string())
-                        >
-                            {label}
-                        </button>
-                    }
-                })
-                .collect_view()}
+                        }
+                    })
+                    .collect_view()}
+            </div>
+            <button
+                type="button"
+                class="af-v2-icon-btn mh-tube-feed-refresh-m"
+                aria-label="Refresh subscriptions"
+                title="Refresh subscriptions"
+                disabled=move || refreshing.get()
+                on:click=move |_| do_refresh.run(())
+            >
+                <Icon name=IconName::RefreshCw />
+            </button>
         </div>
         {move || {
             let hidden = filtered_out.get();
@@ -1490,7 +1705,8 @@ fn WatchInfo(watch: TubeWatchResponse) -> impl IntoView {
         views_text(video.views),
         watch
             .upload_date
-            .clone()
+            .as_deref()
+            .map(fmt_upload_date)
             .or_else(|| video.published_text.clone()),
     ]);
     let like_count = watch.like_count;
@@ -1508,7 +1724,7 @@ fn WatchInfo(watch: TubeWatchResponse) -> impl IntoView {
     let archive_video = video.clone();
     let copy_id = video.video_id.clone();
 
-    let share = move |_| {
+    let share = Callback::new(move |_: web_sys::MouseEvent| {
         app.open_discuss_with_media_ref(MediaRef {
             item_id: Some(share_video.video_id.clone()),
             title: share_video.title.clone(),
@@ -1517,8 +1733,8 @@ fn WatchInfo(watch: TubeWatchResponse) -> impl IntoView {
             year: None,
             tmdb_id: None,
         });
-    };
-    let report = move |_| {
+    });
+    let report = Callback::new(move |_: web_sys::MouseEvent| {
         app.open_issue_for_title(
             MediaKind::YouTube,
             Some(report_video.video_id.clone()),
@@ -1528,7 +1744,7 @@ fn WatchInfo(watch: TubeWatchResponse) -> impl IntoView {
                 report_video.channel_name, report_video.video_id
             )),
         );
-    };
+    });
     let archive = Callback::new(move |_: web_sys::MouseEvent| {
         if archive_busy.get_untracked() {
             return;
@@ -1554,7 +1770,7 @@ fn WatchInfo(watch: TubeWatchResponse) -> impl IntoView {
             }
         });
     });
-    let copy_link = move |_| {
+    let copy_link = Callback::new(move |_: web_sys::MouseEvent| {
         let id = copy_id.clone();
         spawn_local(async move {
             let url = format!("https://www.youtube.com/watch?v={id}");
@@ -1564,14 +1780,28 @@ fn WatchInfo(watch: TubeWatchResponse) -> impl IntoView {
                 tube.toast("bad", "Couldn't copy the link");
             }
         });
-    };
-    let party = move |_| {
-        if tube.party.with_untracked(Option::is_some) {
-            tube.party_open.set(true);
-        } else {
-            tube.party_create(false);
+    });
+    let party = Callback::new(move |_: web_sys::MouseEvent| {
+        tube.queue_open.set(false);
+        tube.party_open.set(true);
+    });
+
+    let more_open = RwSignal::new(false);
+    let more_outside = window_event_listener(ev::pointerdown, move |ev| {
+        if more_open.try_get_untracked() == Some(true) && !event_within(&ev, "[data-tube-more]") {
+            more_open.set(false);
         }
-    };
+    });
+    let more_escape = window_event_listener(ev::keydown, move |ev| {
+        if ev.key() == "Escape" && more_open.try_get_untracked() == Some(true) {
+            ev.prevent_default();
+            more_open.set(false);
+        }
+    });
+    on_cleanup(move || {
+        more_outside.remove();
+        more_escape.remove();
+    });
 
     let main = view! {
         <div class="mh-tube-watch-main">
@@ -1608,43 +1838,54 @@ fn WatchInfo(watch: TubeWatchResponse) -> impl IntoView {
                 <SubscribeButton channel=ChannelRef::from(&video) subscribed=watch.subscribed />
             </div>
             <div class="mh-tube-actions">
-                <button
-                    type="button"
-                    class="af-v2-btn af-v2-btn--sm"
-                    aria-pressed=move || liked.get().to_string()
-                    disabled=move || like_busy.get()
-                    on:click=move |_| {
-                        toggle_builtin_flag(tube, "liked", like_video.clone(), liked, like_busy)
-                    }
-                >
-                    <Icon name=IconName::ThumbsUp />
+                <div class="mh-tube-vote-pill">
+                    <button
+                        type="button"
+                        class="af-v2-btn af-v2-btn--sm"
+                        aria-pressed=move || liked.get().to_string()
+                        disabled=move || like_busy.get()
+                        on:click=move |_| {
+                            toggle_builtin_flag(tube, "liked", like_video.clone(), liked, like_busy)
+                        }
+                    >
+                        <Icon name=IconName::ThumbsUp />
+                        {move || {
+                            let base = like_count.unwrap_or(0);
+                            let shown = if liked.get() && !watch.liked {
+                                base + 1
+                            } else if !liked.get() && watch.liked {
+                                base.saturating_sub(1)
+                            } else {
+                                base
+                            };
+                            if like_count.is_some() { fmt_count(shown) } else { "Like".to_string() }
+                        }}
+                    </button>
                     {move || {
-                        let base = like_count.unwrap_or(0);
-                        let shown = if liked.get() && !watch.liked {
-                            base + 1
-                        } else if !liked.get() && watch.liked {
-                            base.saturating_sub(1)
-                        } else {
-                            base
-                        };
-                        if like_count.is_some() { fmt_count(shown) } else { "Like".to_string() }
+                        (show_dislikes.get())
+                            .then_some(dislike_count)
+                            .flatten()
+                            .map(|n| {
+                                let formatted = fmt_count(n);
+                                let aria = format!("{formatted} dislikes");
+                                view! {
+                                    <span
+                                        class="mh-tube-dislike-count"
+                                        title="Estimated dislikes (Return YouTube Dislike)"
+                                        aria-label=aria
+                                    >
+                                        <Icon name=IconName::ThumbsDown class="af-icon--sm" />
+                                        {formatted}
+                                    </span>
+                                }
+                            })
                     }}
-                </button>
-                {move || {
-                    (show_dislikes.get())
-                        .then_some(dislike_count)
-                        .flatten()
-                        .map(|n| {
-                            view! {
-                                <span class="af-v2-chip af-v2-chip--sm" title="Estimated dislikes (Return YouTube Dislike)">
-                                    {format!("{} dislikes", fmt_count(n))}
-                                </span>
-                            }
-                        })
-                }}
+                </div>
                 <button
                     type="button"
                     class="af-v2-btn af-v2-btn--sm"
+                    aria-label="Watch later"
+                    title="Watch later"
                     aria-pressed=move || in_wl.get().to_string()
                     disabled=move || wl_busy.get()
                     on:click=move |_| {
@@ -1652,47 +1893,128 @@ fn WatchInfo(watch: TubeWatchResponse) -> impl IntoView {
                     }
                 >
                     <Icon name=IconName::Clock />
-                    "Watch later"
+                    <span class="mh-tube-wl-label">"Watch later"</span>
                 </button>
                 <SaveToPlaylist video=video.clone() playlist_ids=playlist_ids />
                 <button
                     type="button"
                     class="af-v2-btn af-v2-btn--sm"
+                    aria-label="Add to queue"
+                    title="Add to queue"
                     on:click=move |_| {
                         let _ = tube.enqueue(queue_item.clone());
                     }
                 >
                     <Icon name=IconName::ListVideo />
-                    "Add to queue"
+                    <span class="mh-tube-queue-full">"Add to queue"</span>
+                    <span class="mh-tube-queue-short" aria-hidden="true">"Queue"</span>
                 </button>
-                <button type="button" class="af-v2-btn af-v2-btn--sm" on:click=share>
+                <button
+                    type="button"
+                    class="af-v2-btn af-v2-btn--sm mh-tube-share-inline"
+                    on:click=move |ev| share.run(ev)
+                >
                     <Icon name=IconName::Send />
                     "Share to chat"
                 </button>
-                <button type="button" class="af-v2-btn af-v2-btn--sm" on:click=party>
-                    <Icon name=IconName::Users />
-                    {move || if tube.party.with(Option::is_some) { "Party" } else { "Watch party" }}
-                </button>
-                <Show when=move || {
-                    app.session
-                        .with(|s| s.as_ref().is_some_and(|s| s.user.is_admin))
-                }>
+                <div class="mh-pop-wrap" data-tube-more="">
                     <button
                         type="button"
                         class="af-v2-btn af-v2-btn--sm"
-                        disabled=move || archive_busy.get()
-                        on:click=move |ev| archive.run(ev)
+                        aria-haspopup="menu"
+                        aria-expanded=move || more_open.get().to_string()
+                        aria-label="More actions"
+                        title="More actions"
+                        on:click=move |_| more_open.update(|v| *v = !*v)
                     >
-                        <Icon name=IconName::HardDrive />
-                        "Save to Jellyfin"
+                        <Icon name=IconName::MoreHorizontal />
                     </button>
-                </Show>
-                <button type="button" class="af-v2-icon-btn" aria-label="Copy link" title="Copy link" on:click=copy_link>
-                    <Icon name=IconName::Link />
-                </button>
-                <button type="button" class="af-v2-icon-btn" aria-label="Report a problem" title="Report a problem" on:click=report>
-                    <Icon name=IconName::Flag />
-                </button>
+                    <Show when=move || more_open.get()>
+                        <div
+                            class="mh-tube-sheet-scrim"
+                            aria-hidden="true"
+                            on:click=move |_| more_open.set(false)
+                        ></div>
+                        <div class="mh-menu mh-menu--up mh-tube-more-menu" role="menu" aria-label="More actions">
+                            <button
+                                type="button"
+                                class="mh-menu-item mh-tube-share-sheet"
+                                role="menuitem"
+                                on:click=move |ev| {
+                                    more_open.set(false);
+                                    share.run(ev);
+                                }
+                            >
+                                <span class="mh-tube-menu-item-label">
+                                    <Icon name=IconName::Send class="af-icon--sm" />
+                                    "Share to chat"
+                                </span>
+                            </button>
+                            <button
+                                type="button"
+                                class="mh-menu-item"
+                                role="menuitem"
+                                on:click=move |ev| {
+                                    more_open.set(false);
+                                    party.run(ev);
+                                }
+                            >
+                                <span class="mh-tube-menu-item-label">
+                                    <Icon name=IconName::Users class="af-icon--sm" />
+                                    {move || if tube.party.with(Option::is_some) { "Open watch party" } else { "Watch party" }}
+                                </span>
+                            </button>
+                            <Show when=move || {
+                                app.session
+                                    .with(|s| s.as_ref().is_some_and(|s| s.user.is_admin))
+                            }>
+                                <button
+                                    type="button"
+                                    class="mh-menu-item"
+                                    role="menuitem"
+                                    disabled=move || archive_busy.get()
+                                    on:click=move |ev| {
+                                        more_open.set(false);
+                                        archive.run(ev);
+                                    }
+                                >
+                                    <span class="mh-tube-menu-item-label">
+                                        <Icon name=IconName::HardDrive class="af-icon--sm" />
+                                        "Save to Jellyfin"
+                                    </span>
+                                </button>
+                            </Show>
+                            <button
+                                type="button"
+                                class="mh-menu-item"
+                                role="menuitem"
+                                on:click=move |ev| {
+                                    more_open.set(false);
+                                    copy_link.run(ev);
+                                }
+                            >
+                                <span class="mh-tube-menu-item-label">
+                                    <Icon name=IconName::Link class="af-icon--sm" />
+                                    "Copy link"
+                                </span>
+                            </button>
+                            <button
+                                type="button"
+                                class="mh-menu-item"
+                                role="menuitem"
+                                on:click=move |ev| {
+                                    more_open.set(false);
+                                    report.run(ev);
+                                }
+                            >
+                                <span class="mh-tube-menu-item-label">
+                                    <Icon name=IconName::Flag class="af-icon--sm" />
+                                    "Report a problem"
+                                </span>
+                            </button>
+                        </div>
+                    </Show>
+                </div>
             </div>
             {(!description.is_empty())
                 .then(|| {
@@ -1700,7 +2022,7 @@ fn WatchInfo(watch: TubeWatchResponse) -> impl IntoView {
                     let short = preview.clone();
                     let collapsible = short.is_some();
                     view! {
-                        <section class="af-v2-panel af-v2-panel--pad" aria-label="Description">
+                        <section class="af-v2-panel af-v2-panel--pad mh-tube-desc" aria-label="Description">
                             <p class="mh-tube-card-meta" style:white-space="pre-line">
                                 {move || {
                                     match (&short, expanded.get()) {
@@ -1747,10 +2069,14 @@ fn WatchInfo(watch: TubeWatchResponse) -> impl IntoView {
                                 <button
                                     type="button"
                                     class="af-v2-btn af-v2-btn--xs"
-                                    on:click=move |_| tube.queue_open.set(true)
+                                    aria-pressed=move || tube.queue_open.get().to_string()
+                                    on:click=move |_| {
+                                        tube.party_open.set(false);
+                                        tube.queue_open.update(|o| *o = !*o);
+                                    }
                                 >
                                     <Icon name=IconName::ListVideo />
-                                    "Show queue"
+                                    {move || if tube.queue_open.get() { "Hide queue" } else { "Show queue" }}
                                 </button>
                             </div>
                         }
@@ -1899,7 +2225,15 @@ fn SaveToPlaylist(video: TubeVideoSummary, playlist_ids: RwSignal<Vec<String>>) 
             open.set(false);
         }
     });
-    on_cleanup(move || outside.remove());
+    let save_escape = window_event_listener(ev::keydown, move |ev| {
+        if ev.key() == "Escape" && open.try_get_untracked() == Some(true) {
+            open.set(false);
+        }
+    });
+    on_cleanup(move || {
+        outside.remove();
+        save_escape.remove();
+    });
 
     view! {
         <div class="mh-pop-wrap" data-tube-save="">
@@ -1921,15 +2255,14 @@ fn SaveToPlaylist(video: TubeVideoSummary, playlist_ids: RwSignal<Vec<String>>) 
             </button>
             <Show when=move || open.get()>
                 <div
+                    class="mh-tube-sheet-scrim"
+                    aria-hidden="true"
+                    on:click=move |_| open.set(false)
+                ></div>
+                <div
                     class="mh-popover"
                     role="menu"
                     aria-label="Save to playlist"
-                    on:keydown=move |ev: web_sys::KeyboardEvent| {
-                        if ev.key() == "Escape" {
-                            ev.stop_propagation();
-                            open.set(false);
-                        }
-                    }
                 >
                     {move || match playlists.get() {
                         None => view! { <p class="af-v2-hint">"Loading playlists…"</p> }.into_any(),
@@ -2486,8 +2819,13 @@ pub(crate) fn ChannelView(view: Memo<TubeView>) -> impl IntoView {
 
     let header = Memo::new(move |_| {
         detail.with(|d| {
-            d.as_ref()
-                .map(|d| (d.channel.clone(), d.banner_url.clone()))
+            d.as_ref().map(|d| {
+                (
+                    d.channel.clone(),
+                    d.banner_url.clone(),
+                    d.description.clone(),
+                )
+            })
         })
     });
     let about = Memo::new(move |_| {
@@ -2499,7 +2837,7 @@ pub(crate) fn ChannelView(view: Memo<TubeView>) -> impl IntoView {
     });
 
     view! {
-        {move || header.get().map(|(channel, banner)| channel_header(tube, channel, banner))}
+        {move || header.get().map(|(channel, banner, desc)| channel_header(tube, channel, banner, desc))}
         {move || {
             (header.with(Option::is_none) && pager.loading.get())
                 .then(|| {
@@ -2586,11 +2924,18 @@ fn channel_header(
     tube: TubeUiContext,
     channel: TubeChannelSummary,
     banner: Option<String>,
+    description: String,
 ) -> impl IntoView {
     let meta = meta_line([
         channel.handle.clone(),
         channel.subscriber_count_text.clone(),
     ]);
+    let bio = description
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .map(|l| l.trim().to_string())
+        .or_else(|| channel.description_snippet.clone())
+        .filter(|s| !s.trim().is_empty());
     let cref = ChannelRef::from(&channel);
     let channel_id = channel.channel_id.clone();
     let block_id = channel.channel_id.clone();
@@ -2631,14 +2976,15 @@ fn channel_header(
                 .filter(|u| !u.trim().is_empty())
                 .map(|url| view! { <img src=url alt="" loading="lazy" decoding="async" /> })}
             <div class="af-v2-page-head-copy">
-                <h1>{channel.name.clone()} {channel.verified.then(verified_badge)}</h1>
+                <h1>{channel.name.clone()}{channel.verified.then(verified_badge)}</h1>
                 {(!meta.is_empty()).then(|| view! { <p class="af-v2-hint">{meta}</p> })}
+                {bio.map(|text| view! { <p class="af-v2-hint mh-tube-channel-bio">{text}</p> })}
             </div>
             <div class="mh-tube-actions">
-                <SubscribeButton channel=cref subscribed=channel.subscribed />
+                <SubscribeButton channel=cref subscribed=channel.subscribed regular=true />
                 <button
                     type="button"
-                    class="af-v2-btn af-v2-btn--sm"
+                    class="af-v2-btn"
                     aria-pressed=move || blocked.get().to_string()
                     title="Hide this channel's videos from your feed and search"
                     on:click=toggle_block
@@ -2865,7 +3211,7 @@ fn LocalPlaylistView(id: Memo<String>) -> impl IntoView {
                             <div class="af-v2-toolbar">
                                 <button
                                     type="button"
-                                    class="af-v2-btn af-v2-btn--sm af-v2-btn-primary"
+                                    class="af-v2-btn-primary"
                                     disabled=count == 0
                                     on:click=play_all
                                 >
@@ -2877,7 +3223,7 @@ fn LocalPlaylistView(id: Memo<String>) -> impl IntoView {
                                         view! {
                                             <button
                                                 type="button"
-                                                class="af-v2-btn af-v2-btn--sm"
+                                                class="af-v2-btn"
                                                 on:click=move |_| renaming.set(true)
                                             >
                                                 <Icon name=IconName::Pencil />
@@ -2885,7 +3231,7 @@ fn LocalPlaylistView(id: Memo<String>) -> impl IntoView {
                                             </button>
                                             <button
                                                 type="button"
-                                                class="af-v2-btn af-v2-btn--sm"
+                                                class="af-v2-btn"
                                                 data-tone="bad"
                                                 on:click=move |_| deleting.set(true)
                                             >
@@ -3278,7 +3624,7 @@ fn RemotePlaylistView(id: Memo<String>) -> impl IntoView {
             <div class="af-v2-toolbar">
                 <button
                     type="button"
-                    class="af-v2-btn af-v2-btn--sm af-v2-btn-primary"
+                    class="af-v2-btn-primary"
                     disabled=move || pager.is_empty_now()
                     on:click=play_all
                 >
@@ -3287,7 +3633,7 @@ fn RemotePlaylistView(id: Memo<String>) -> impl IntoView {
                 </button>
                 <button
                     type="button"
-                    class="af-v2-btn af-v2-btn--sm"
+                    class="af-v2-btn"
                     aria-pressed=move || saved.get().to_string()
                     disabled=move || save_busy.get() || header.with(Option::is_none)
                     on:click=toggle_saved
@@ -3457,7 +3803,7 @@ pub(crate) fn HistoryView() -> impl IntoView {
             <div class="af-v2-toolbar">
                 <button
                     type="button"
-                    class="af-v2-btn af-v2-btn--sm"
+                    class="af-v2-btn"
                     aria-pressed=move || paused.get().to_string()
                     disabled=move || pause_busy.get()
                     on:click=toggle_pause
@@ -3473,7 +3819,7 @@ pub(crate) fn HistoryView() -> impl IntoView {
                 </button>
                 <button
                     type="button"
-                    class="af-v2-btn af-v2-btn--sm"
+                    class="af-v2-btn"
                     data-tone="bad"
                     disabled=move || pager.is_empty_now()
                     on:click=move |_| clearing.set(true)
@@ -3490,30 +3836,33 @@ pub(crate) fn HistoryView() -> impl IntoView {
                 body="New videos aren't added to your history or used to resume playback."
             />
         </Show>
-        <div class="mh-tube-search-row">
+        <div class="mh-tube-search-row mh-tube-history-search">
             <label class="af-sr-only" for="mh-tube-history-search">
                 "Search your history"
             </label>
-            <input
-                id="mh-tube-history-search"
-                class="af-v2-input"
-                type="search"
-                placeholder="Search your history"
-                autocomplete="off"
-                maxlength="200"
-                prop:value=move || search.get()
-                on:input=move |ev| {
-                    let value = event_target_value(&ev);
-                    search.set(value.clone());
-                    let handle = Timeout::new(HISTORY_SEARCH_DEBOUNCE_MS, move || {
-                        let next = value.trim().to_string();
-                        if query.try_get_untracked().is_some_and(|q| q != next) {
-                            query.set(next);
-                        }
-                    });
-                    timer.set_value(Some(handle));
-                }
-            />
+            <div class="af-v2-search mh-tube-search-field">
+                <Icon name=IconName::Search class="af-icon--sm mh-tube-search-icon" />
+                <input
+                    id="mh-tube-history-search"
+                    class="af-v2-input"
+                    type="search"
+                    placeholder="Search your history"
+                    autocomplete="off"
+                    maxlength="200"
+                    prop:value=move || search.get()
+                    on:input=move |ev| {
+                        let value = event_target_value(&ev);
+                        search.set(value.clone());
+                        let handle = Timeout::new(HISTORY_SEARCH_DEBOUNCE_MS, move || {
+                            let next = value.trim().to_string();
+                            if query.try_get_untracked().is_some_and(|q| q != next) {
+                                query.set(next);
+                            }
+                        });
+                        timer.set_value(Some(handle));
+                    }
+                />
+            </div>
         </div>
         {move || (pager.loading.get() && pager.is_empty_now()).then(|| grid_skeleton(4))}
         {move || {
@@ -3590,8 +3939,8 @@ fn history_row(
         String::new()
     };
     let meta = meta_line([
-        Some(format!("Watched {}", fmt_relative_time(&item.watched_at))),
         Some(progress_text),
+        Some(fmt_relative_time(&item.watched_at)),
     ]);
     let queue_item = TubeQueueItem::from(&item);
     let remove_id = item.video_id.clone();
@@ -3692,25 +4041,36 @@ fn local_playlist_card(app: AppContext, playlist: TubePlaylistSummary) -> impl I
     view! {
         <article class="mh-tube-card" data-kind=playlist.kind.as_str()>
             <a
-                class="mh-tube-thumb"
+                class="mh-tube-thumb mh-tube-playlist-thumb"
                 href=href.clone()
                 tabindex="-1"
                 aria-hidden="true"
                 on:click=go(app, href.clone())
             >
-                {playlist
+                {match playlist
                     .cover_thumbnail_url
                     .clone()
                     .filter(|u| !u.trim().is_empty())
-                    .map(|url| {
-                        view! {
-                            <img class="mh-tube-thumb-img" src=url alt="" loading="lazy" decoding="async" />
-                        }
-                    })}
-                <span class="mh-tube-duration">
-                    <Icon name=icon />
-                    {format!(" {}", fmt_count(count))}
-                </span>
+                {
+                    Some(url) => view! {
+                        <img class="mh-tube-thumb-img" src=url alt="" loading="lazy" decoding="async" />
+                    }
+                    .into_any(),
+                    None => view! {
+                        <span class="mh-tube-thumb-empty" aria-hidden="true">
+                            <Icon name=icon />
+                        </span>
+                    }
+                    .into_any(),
+                }}
+                {(count > 0).then(|| {
+                    view! {
+                        <span class="mh-tube-duration">
+                            <Icon name=icon />
+                            {format!(" {}", fmt_count(count))}
+                        </span>
+                    }
+                })}
             </a>
             <div class="mh-tube-card-body">
                 <a class="mh-tube-card-title" href=href.clone() on:click=go(app, href)>
@@ -3805,24 +4165,6 @@ pub(crate) fn LibraryView() -> impl IntoView {
                 list.retain(|c| c.channel_id != channel_id);
             }
         });
-        spawn_local(async move {
-            let result = api_delete::<serde_json::Value>(&format!(
-                "{API}/subscriptions/{}",
-                encode_uri_component(&channel_id)
-            ))
-            .await;
-            match result {
-                Ok(_) => tube.toast("ok", "Unsubscribed"),
-                Err(err) => {
-                    tube.toast("bad", format!("Couldn't unsubscribe: {}", err.message));
-                    load_list(
-                        subs,
-                        format!("{API}/subscriptions"),
-                        &["subscriptions", "items", "channels"],
-                    );
-                }
-            }
-        });
     });
 
     let confirm_delete_group = Callback::new(move |_| {
@@ -3878,7 +4220,7 @@ pub(crate) fn LibraryView() -> impl IntoView {
             <div class="af-v2-toolbar">
                 <button
                     type="button"
-                    class="af-v2-btn af-v2-btn--sm af-v2-btn-primary"
+                    class="af-v2-btn-primary"
                     on:click=move |_| creating.set(true)
                 >
                     <Icon name=IconName::Plus />
@@ -3887,7 +4229,7 @@ pub(crate) fn LibraryView() -> impl IntoView {
             </div>
         </header>
 
-        <section aria-labelledby="mh-tube-lib-playlists">
+        <section class="mh-tube-lib-section" aria-labelledby="mh-tube-lib-playlists">
             <h2 id="mh-tube-lib-playlists" class="af-v2-section-title">
                 "Your playlists"
             </h2>
@@ -3913,7 +4255,7 @@ pub(crate) fn LibraryView() -> impl IntoView {
             }}
         </section>
 
-        <section aria-labelledby="mh-tube-lib-saved">
+        <section class="mh-tube-lib-section" aria-labelledby="mh-tube-lib-saved">
             <h2 id="mh-tube-lib-saved" class="af-v2-section-title">
                 "Saved from YouTube"
             </h2>
@@ -3935,21 +4277,8 @@ pub(crate) fn LibraryView() -> impl IntoView {
                                 .into_iter()
                                 .map(|p| {
                                     let id = p.playlist_id.clone();
-                                    view! {
-                                        <div class="mh-tube-card-body">
-                                            <RemotePlaylistCard playlist=p />
-                                            <div class="mh-tube-actions">
-                                                <button
-                                                    type="button"
-                                                    class="af-v2-btn af-v2-btn--xs"
-                                                    on:click=move |_| remove_remote.run(id.clone())
-                                                >
-                                                    <Icon name=IconName::Trash2 />
-                                                    "Remove"
-                                                </button>
-                                            </div>
-                                        </div>
-                                    }
+                                    let on_remove = Callback::new(move |()| remove_remote.run(id.clone()));
+                                    view! { <RemotePlaylistCard playlist=p on_remove=on_remove /> }
                                 })
                                 .collect_view()}
                         </div>
@@ -3959,14 +4288,17 @@ pub(crate) fn LibraryView() -> impl IntoView {
             }}
         </section>
 
-        <section aria-labelledby="mh-tube-lib-groups">
-            <div class="af-v2-toolbar">
-                <h2 id="mh-tube-lib-groups" class="af-v2-section-title">
-                    "Channel groups"
-                </h2>
+        <section class="mh-tube-lib-section" aria-labelledby="mh-tube-lib-groups">
+            <div class="af-v2-section-head">
+                <div class="mh-tube-settings-head">
+                    <h2 id="mh-tube-lib-groups" class="af-v2-section-title">
+                        "Channel groups"
+                    </h2>
+                    <p class="af-v2-hint">"Groups filter your subscriptions feed, like folders."</p>
+                </div>
                 <button
                     type="button"
-                    class="af-v2-btn af-v2-btn--sm"
+                    class="af-v2-btn"
                     disabled=move || !subs.with(|s| matches!(s, Some(Ok(_))))
                     on:click=move |_| group_dialog.set(Some(None))
                 >
@@ -3974,7 +4306,6 @@ pub(crate) fn LibraryView() -> impl IntoView {
                     "New group"
                 </button>
             </div>
-            <p class="af-v2-hint">"Groups filter your subscriptions feed, like folders."</p>
             {move || match groups.get() {
                 None => view! { <p class="af-v2-hint">"Loading groups…"</p> }.into_any(),
                 Some(Err(message)) => section_error(message).into_any(),
@@ -4034,7 +4365,7 @@ pub(crate) fn LibraryView() -> impl IntoView {
             }}
         </section>
 
-        <section aria-labelledby="mh-tube-lib-subs">
+        <section class="mh-tube-lib-section" aria-labelledby="mh-tube-lib-subs">
             <h2 id="mh-tube-lib-subs" class="af-v2-section-title">
                 "Subscriptions"
                 {move || {
@@ -4095,7 +4426,7 @@ pub(crate) fn LibraryView() -> impl IntoView {
             }}
         </section>
 
-        <section aria-labelledby="mh-tube-lib-archive">
+        <section class="mh-tube-lib-section" aria-labelledby="mh-tube-lib-archive">
             <h2 id="mh-tube-lib-archive" class="af-v2-section-title">
                 "Saved to Jellyfin"
             </h2>
@@ -4104,9 +4435,11 @@ pub(crate) fn LibraryView() -> impl IntoView {
                 Some(Err(message)) => section_error(message).into_any(),
                 Some(Ok(list)) if list.is_empty() => {
                     view! {
-                        <p class="af-v2-hint">
-                            "Use “Save to Jellyfin” on a video to keep a copy in your media library."
-                        </p>
+                        <div class="mh-tube-lib-empty">
+                            <p class="af-v2-hint">
+                                "Use “Save to Jellyfin” on a video to keep a copy in your media library."
+                            </p>
+                        </div>
                     }
                         .into_any()
                 }
@@ -4208,6 +4541,18 @@ fn subscription_row(
 ) -> impl IntoView {
     let href = tube_channel_href(&channel.channel_id);
     let id = channel.channel_id.clone();
+    let cref = ChannelRef {
+        channel_id: channel.channel_id.clone(),
+        name: channel.name.clone(),
+        handle: channel.handle.clone(),
+        avatar_url: channel.avatar_url.clone(),
+        verified: channel.verified,
+    };
+    let on_change = Callback::new(move |now: bool| {
+        if !now {
+            on_unsubscribe.run(id.clone());
+        }
+    });
     let meta = meta_line([
         channel.handle.clone(),
         channel
@@ -4236,13 +4581,7 @@ fn subscription_row(
                     </a>
                     {(!meta.is_empty()).then(|| view! { <div class="mh-tube-card-meta">{meta}</div> })}
                 </div>
-                <button
-                    type="button"
-                    class="af-v2-btn af-v2-btn--xs"
-                    on:click=move |_| on_unsubscribe.run(id.clone())
-                >
-                    "Unsubscribe"
-                </button>
+                <SubscribeButton channel=cref subscribed=true on_change=on_change />
             </div>
         </article>
     }
@@ -4407,11 +4746,13 @@ fn settings_panel(
     body: impl IntoView,
 ) -> impl IntoView {
     view! {
-        <section class="af-v2-panel af-v2-panel--pad" aria-labelledby=id>
-            <h2 id=id class="af-v2-section-title">
-                {title}
-            </h2>
-            {(!hint.is_empty()).then(|| view! { <p class="af-v2-hint">{hint}</p> })}
+        <section class="af-v2-panel af-v2-panel--pad mh-tube-settings-card" aria-labelledby=id>
+            <div class="mh-tube-settings-head">
+                <h2 id=id class="af-v2-section-title">
+                    {title}
+                </h2>
+                {(!hint.is_empty()).then(|| view! { <p class="af-v2-hint">{hint}</p> })}
+            </div>
             {body}
         </section>
     }
@@ -4593,7 +4934,12 @@ fn PlaybackSettings() -> impl IntoView {
             />
         </label>
     };
-    settings_panel("mh-tube-set-playback", "Playback", "", body)
+    settings_panel(
+        "mh-tube-set-playback",
+        "Playback",
+        "Default quality, codec, autoplay and captions across devices.",
+        body,
+    )
 }
 
 #[component]
@@ -4737,7 +5083,10 @@ fn SponsorBlockSettings() -> impl IntoView {
                 });
                 view! {
                     <label class="af-v2-field">
-                        <span class="af-v2-label">{category_label(category)}</span>
+                        <span class="af-v2-label mh-tube-sb-label">
+                            <span class="mh-tube-sb-swatch" data-sb-cat=category aria-hidden="true"></span>
+                            <span>{category_label(category)}</span>
+                        </span>
                         <select
                             class="af-v2-select"
                             disabled=move || !enabled.get()

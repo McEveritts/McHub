@@ -133,11 +133,12 @@ fn parse_css_rules(css_no_comments: &str, out: &mut Vec<CssRule>) {
                 let body: String = chars[body_start..body_end].iter().collect();
 
                 if selector.starts_with('@') {
-                    // Recurse into @media / @supports / @layer blocks, skip @keyframes / @font-face declarations
+                    // Recurse into @media / @supports / @layer / @container blocks, skip @keyframes / @font-face declarations
                     let lower_sel = selector.to_ascii_lowercase();
                     if lower_sel.starts_with("@media")
                         || lower_sel.starts_with("@supports")
                         || lower_sel.starts_with("@layer")
+                        || lower_sel.starts_with("@container")
                     {
                         parse_css_rules(&body, out);
                     }
@@ -831,5 +832,172 @@ fn service_worker_bypasses_api_requests() {
     assert!(
         code.contains("addEventListener(\"fetch\"") || code.contains("addEventListener('fetch'"),
         "public/sw.js must register its `/api/` bypass in a fetch handler"
+    );
+}
+
+#[test]
+fn light_tube_player_frame_mirrors_all_theme_tokens() {
+    use std::collections::BTreeMap;
+
+    fn collapse_ws(s: &str) -> String {
+        s.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    fn selector_list_has(selector_list: &str, target: &str) -> bool {
+        selector_list
+            .split(',')
+            .map(collapse_ws)
+            .any(|s| s == target)
+    }
+
+    let css = strip_css_comments(&read_mchub_css());
+    let mut rules = Vec::new();
+    parse_css_rules(&css, &mut rules);
+
+    let mut dark = BTreeMap::new();
+    let mut light = BTreeMap::new();
+    let mut explicit_frame = BTreeMap::new();
+    let mut explicit_stage = BTreeMap::new();
+    let mut prehydration_frame = BTreeMap::new();
+    let mut prehydration_stage = BTreeMap::new();
+    let mut has_dark_switch_restore = false;
+    let mut dark_sheet_scrim = None;
+    let mut light_sheet_scrim = None;
+    let mut prehydration_sheet_scrim = None;
+    let mut prehydration_backdrop_scrim = None;
+
+    for rule in &rules {
+        if selector_list_has(&rule.selector, ":root") {
+            for (prop, val) in &rule.declarations {
+                if prop.starts_with("--af-") {
+                    dark.insert(prop.clone(), val.clone());
+                } else if prop == "--mh-tube-sheet-scrim" {
+                    dark_sheet_scrim = Some(val.clone());
+                }
+            }
+        }
+        if selector_list_has(&rule.selector, r#"html[data-theme="light"]"#) {
+            for (prop, val) in &rule.declarations {
+                if prop.starts_with("--af-") {
+                    light.insert(prop.clone(), val.clone());
+                } else if prop == "--mh-tube-sheet-scrim" {
+                    light_sheet_scrim = Some(val.clone());
+                }
+            }
+        }
+        if selector_list_has(
+            &rule.selector,
+            r#"html:not([data-theme="dark"]):not([data-theme="light"])"#,
+        ) {
+            for (prop, val) in &rule.declarations {
+                if prop == "--mh-tube-sheet-scrim" {
+                    prehydration_sheet_scrim = Some(val.clone());
+                } else if prop == "--af-backdrop-scrim" {
+                    prehydration_backdrop_scrim = Some(val.clone());
+                }
+            }
+        }
+        for (target, map) in [
+            (
+                r#"html[data-theme="light"] .mh-tube-player-frame"#,
+                &mut explicit_frame,
+            ),
+            (
+                r#"html[data-theme="light"] .mh-tube-stage"#,
+                &mut explicit_stage,
+            ),
+            (
+                r#"html:not([data-theme="dark"]):not([data-theme="light"]) .mh-tube-player-frame"#,
+                &mut prehydration_frame,
+            ),
+            (
+                r#"html:not([data-theme="dark"]):not([data-theme="light"]) .mh-tube-stage"#,
+                &mut prehydration_stage,
+            ),
+        ] {
+            if selector_list_has(&rule.selector, target) {
+                for (prop, val) in &rule.declarations {
+                    if prop.starts_with("--af-") {
+                        map.insert(prop.clone(), val.clone());
+                    }
+                }
+            }
+        }
+        let norm_full = collapse_ws(&rule.selector);
+        if norm_full
+            == r#"html[data-theme="light"] :is(.mh-tube-player-frame, .mh-tube-stage) .mh-switch:not(.mh-switch--on)"#
+            && rule
+                .declarations
+                .iter()
+                .any(|(p, v)| p == "background-color" && v == "#343e52")
+        {
+            has_dark_switch_restore = true;
+        }
+    }
+
+    for (label, map) in [
+        (
+            "html[data-theme=\"light\"] .mh-tube-player-frame",
+            &explicit_frame,
+        ),
+        ("html[data-theme=\"light\"] .mh-tube-stage", &explicit_stage),
+        (
+            "prefers-color-scheme: light .mh-tube-player-frame",
+            &prehydration_frame,
+        ),
+        (
+            "prefers-color-scheme: light .mh-tube-stage",
+            &prehydration_stage,
+        ),
+    ] {
+        let mut missing = Vec::new();
+        let mut mismatched = Vec::new();
+        for (prop, dark_val) in &dark {
+            if light.get(prop) != Some(dark_val) {
+                match map.get(prop) {
+                    None => missing.push(prop.clone()),
+                    Some(frame_val) if frame_val != dark_val => {
+                        mismatched.push((prop.clone(), frame_val.clone(), dark_val.clone()));
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        assert!(
+            missing.is_empty() && mismatched.is_empty(),
+            "{label} must mirror every theme-differing --af-* token to its exact :root dark value:\n  missing: {missing:?}\n  mismatched: {mismatched:?}"
+        );
+    }
+
+    assert!(
+        has_dark_switch_restore,
+        "light-theme player frame must restore the dark off-state .mh-switch track (#343e52)"
+    );
+    assert!(
+        dark_sheet_scrim.is_some(),
+        ":root must declare --mh-tube-sheet-scrim"
+    );
+    assert!(
+        light_sheet_scrim.is_some(),
+        "html[data-theme=\"light\"] must declare --mh-tube-sheet-scrim"
+    );
+    assert!(
+        prehydration_sheet_scrim.is_some(),
+        "prefers-color-scheme: light must declare --mh-tube-sheet-scrim"
+    );
+    assert_eq!(
+        dark_sheet_scrim.as_deref(),
+        dark.get("--af-backdrop-scrim").map(String::as_str),
+        ":root --mh-tube-sheet-scrim must match :root --af-backdrop-scrim"
+    );
+    assert_eq!(
+        light_sheet_scrim.as_deref(),
+        light.get("--af-backdrop-scrim").map(String::as_str),
+        "html[data-theme=\"light\"] --mh-tube-sheet-scrim must match light --af-backdrop-scrim"
+    );
+    assert_eq!(
+        prehydration_sheet_scrim.as_deref(),
+        prehydration_backdrop_scrim.as_deref(),
+        "prefers-color-scheme: light --mh-tube-sheet-scrim must match --af-backdrop-scrim"
     );
 }

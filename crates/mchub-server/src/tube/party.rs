@@ -149,6 +149,9 @@ impl TubePartyHub {
         }
         let mut rooms = self.lock();
         Self::prune_locked(&mut rooms, Instant::now());
+        // Reclaim any empty rooms this user previously left before checking caps,
+        // so starting → leaving → starting a fresh party never self-locks during the rejoin TTL.
+        rooms.retain(|_, r| !(r.state.host_user_id == host.id && r.state.participants.is_empty()));
         if rooms.len() >= TUBE_PARTY_MAX_ROOMS {
             return Err(ApiError::ServiceUnavailable(
                 "Too many active watch parties; try again later".into(),
@@ -156,7 +159,7 @@ impl TubePartyHub {
         }
         let hosted = rooms
             .values()
-            .filter(|r| r.state.host_user_id == host.id)
+            .filter(|r| r.state.host_user_id == host.id && !r.state.participants.is_empty())
             .count();
         if hosted >= TUBE_PARTY_MAX_HOSTED_PER_USER {
             return Err(ApiError::TooManyRequests(format!(
@@ -647,6 +650,17 @@ mod tests {
             hub.create_room(&user("one-more"), &create_req()),
             Err(ApiError::ServiceUnavailable(_))
         ));
+    }
+
+    #[test]
+    fn create_and_leave_three_times_succeeds() {
+        let hub = TubePartyHub::new();
+        for _ in 0..3 {
+            let room = hub
+                .create_room(&user("host"), &create_req())
+                .expect("starting a new party after leaving previous empty rooms must succeed");
+            assert!(hub.leave_room(&room.code, "host").is_some());
+        }
     }
 
     #[test]
