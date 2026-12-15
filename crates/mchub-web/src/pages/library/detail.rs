@@ -20,7 +20,7 @@ use super::{
 use crate::api::{
     api_delete, api_put, format_runtime, get_json_cancellable, initials, RequestCanceler,
 };
-use crate::components::{Callout, Chip, EmptyState};
+use crate::components::{is_youtube_url, Callout, Chip, EmptyState};
 use crate::icons::{Icon, IconName};
 
 fn sort_seasons(mut list: Vec<SeasonEntry>) -> Vec<SeasonEntry> {
@@ -170,14 +170,6 @@ fn set_document_title(title: &str) {
     if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
         doc.set_title(title);
     }
-}
-
-fn is_youtube_url(url: &str) -> bool {
-    let lower = url.to_ascii_lowercase();
-    lower.starts_with("https://www.youtube.com/")
-        || lower.starts_with("https://youtube.com/")
-        || lower.starts_with("https://youtu.be/")
-        || lower.starts_with("https://m.youtube.com/")
 }
 
 fn scroll_to_top() {
@@ -402,16 +394,6 @@ fn EpisodeRow(
                         })}
                         <span>{ep_title}</span>
                     </h3>
-                    {is_played.then(|| view! {
-                        <span
-                            class="mh-episode-watched-mark"
-                            role="img"
-                            title="Watched"
-                            aria-label="Watched"
-                        >
-                            <Icon name=IconName::CheckCircle class="af-icon--sm" />
-                        </span>
-                    })}
                     {is_missing.then(|| view! {
                         <Chip tone="bad" xs=true>"Not available"</Chip>
                     })}
@@ -469,7 +451,6 @@ fn EpisodeRow(
                         <button
                             type="button"
                             class="af-v2-btn af-v2-btn--sm mh-episode-watched-btn"
-                            data-variant=if is_played { "default" } else { "ghost" }
                             data-tone=is_played.then_some("ok")
                             aria-pressed=is_played.to_string()
                             aria-label=toggle_aria
@@ -481,12 +462,8 @@ fn EpisodeRow(
                                 }
                             }
                         >
-                            {if is_played {
-                                view! { <Icon name=IconName::CheckCircle class="af-icon--sm" /> }.into_any()
-                            } else {
-                                view! { <Icon name=IconName::Check class="af-icon--sm" /> }.into_any()
-                            }}
-                            <span>"Watched"</span>
+                            // One check glyph in both states; the watched tint carries the state.
+                            <Icon name=IconName::Check class="af-icon--sm" />
                         </button>
                     }
                 })}
@@ -1420,6 +1397,16 @@ pub fn TitleDetailView(
                                 .is_some()
                     })
                     .count();
+                // One way to watch the trailer: a trailer on the media server
+                // replaces the external links (YouTube etc.) for the same film.
+                let safe_trailers: Vec<TitleTrailer> = if local_trailer_count > 0 {
+                    safe_trailers
+                        .into_iter()
+                        .filter(|t| t.local_item_id.as_deref().is_some_and(is_safe_media_id))
+                        .collect()
+                } else {
+                    safe_trailers
+                };
                 let mut local_trailer_idx = 0usize;
                 let mut remote_trailer_idx = 0usize;
 
@@ -1477,8 +1464,10 @@ pub fn TitleDetailView(
                                         {year_label.map(|yr| view! {
                                             <span class="mh-title-meta-item">{yr}</span>
                                         })}
+                                        // The certificate is a fact like the rest of the row: plain text
+                                        // between dots, since a faint chip fill moved its label away from them.
                                         {official_rating.map(|r| view! {
-                                            <Chip small=true>{r}</Chip>
+                                            <span class="mh-title-meta-item mh-title-cert">{r}</span>
                                         })}
                                         {community_rating.map(|r| view! {
                                             <span
@@ -1498,28 +1487,33 @@ pub fn TitleDetailView(
                                         {season_count_label.map(|sc| view! {
                                             <span class="mh-title-meta-item">{sc}</span>
                                         })}
-                                        {runtime_text.map(|rt| view! {
-                                            <span class="mh-title-meta-item">{rt}</span>
-                                        })}
-                                        {show_ends_at.then(|| {
-                                            view! {
-                                                <span class="mh-title-meta-item mh-title-ends-at">
-                                                    <Icon name=IconName::Timer class="af-icon--sm" />
-                                                    <span>
-                                                        {move || {
-                                                            let _ = clock_tick.get();
-                                                            let resume_ticks = play_resume_ticks_sig.get();
-                                                            remaining_runtime_minutes(
-                                                                runtime_mins_raw,
-                                                                runtime_ticks_raw,
-                                                                resume_ticks,
-                                                            )
-                                                            .and_then(format_ends_at)
-                                                            .unwrap_or_default()
-                                                        }}
-                                                    </span>
-                                                </span>
-                                            }
+                                        // Runtime and end time wrap as one unit, so "Ends at" never sits alone on a line.
+                                        {(runtime_text.is_some() || show_ends_at).then(move || view! {
+                                            <span class="mh-title-meta-group">
+                                                {runtime_text.map(|rt| view! {
+                                                    <span class="mh-title-meta-item">{rt}</span>
+                                                })}
+                                                {show_ends_at.then(|| {
+                                                    view! {
+                                                        <span class="mh-title-meta-item mh-title-ends-at">
+                                                            <Icon name=IconName::Timer class="af-icon--sm" />
+                                                            <span>
+                                                                {move || {
+                                                                    let _ = clock_tick.get();
+                                                                    let resume_ticks = play_resume_ticks_sig.get();
+                                                                    remaining_runtime_minutes(
+                                                                        runtime_mins_raw,
+                                                                        runtime_ticks_raw,
+                                                                        resume_ticks,
+                                                                    )
+                                                                    .and_then(format_ends_at)
+                                                                    .unwrap_or_default()
+                                                                }}
+                                                            </span>
+                                                        </span>
+                                                    }
+                                                })}
+                                            </span>
                                         })}
                                     </div>
 
@@ -1570,63 +1564,6 @@ pub fn TitleDetailView(
                                                 }
                                             })
                                         }}
-
-                                        <button
-                                            type="button"
-                                            class="af-v2-btn mh-title-action-btn"
-                                            data-tone=move || is_favorite.get().then_some("bad")
-                                            aria-pressed=move || is_favorite.get().to_string()
-                                            aria-disabled=move || fav_busy.get().to_string()
-                                            on:click=toggle_favorite
-                                        >
-                                            {move || if is_favorite.get() {
-                                                view! {
-                                                    <Icon
-                                                        name=IconName::Heart
-                                                        class="af-icon--sm af-icon--filled"
-                                                    />
-                                                }
-                                                .into_any()
-                                            } else {
-                                                view! {
-                                                    <Icon name=IconName::Heart class="af-icon--sm" />
-                                                }
-                                                .into_any()
-                                            }}
-                                            <span>"Favorite"</span>
-                                        </button>
-
-                                        {(!collection_mode).then(|| {
-                                            view! {
-                                                <button
-                                                    type="button"
-                                                    class="af-v2-btn mh-title-action-btn"
-                                                    data-tone=move || is_played.get().then_some("ok")
-                                                    aria-pressed=move || is_played.get().to_string()
-                                                    aria-disabled=move || played_busy.get().to_string()
-                                                    on:click=toggle_played
-                                                >
-                                                    {move || if is_played.get() {
-                                                        view! {
-                                                            <Icon
-                                                                name=IconName::CheckCircle
-                                                                class="af-icon--sm"
-                                                            />
-                                                        }
-                                                        .into_any()
-                                                    } else {
-                                                        view! {
-                                                            <Icon
-                                                                name=IconName::Check
-                                                                class="af-icon--sm"
-                                                            />
-                                                        }
-                                                        .into_any()
-                                                    }}
-                                                    <span>"Watched"</span>
-                                                </button>
-                                            }
-                                        })}
 
                                         {play_item.clone().map(|initial_pid| {
                                             let title_tv = title_for_tv.clone();
@@ -1695,8 +1632,13 @@ pub fn TitleDetailView(
                                                     .and_then(safe_remote_trailer_url)
                                                 {
                                                     remote_trailer_idx += 1;
+                                                    // Every trailer button carries the film icon; one
+                                                    // that leaves for another site adds a trailing
+                                                    // arrow, and a YouTube one names it ("YouTube
+                                                    // trailer"), so it never reads as the in-app
+                                                    // "Watch trailer" with an extra glyph.
                                                     let base = if is_youtube_url(remote_url) {
-                                                        "Trailer on YouTube"
+                                                        "YouTube trailer"
                                                     } else {
                                                         "Watch trailer"
                                                     };
@@ -1705,8 +1647,9 @@ pub fn TitleDetailView(
                                                     } else {
                                                         base.to_string()
                                                     };
+                                                    let aria = format!("{label} (opens in a new tab)");
                                                     let title_attr = if raw_name.is_empty() {
-                                                        label.clone()
+                                                        aria.clone()
                                                     } else {
                                                         raw_name
                                                     };
@@ -1716,14 +1659,16 @@ pub fn TitleDetailView(
                                                             class="af-v2-btn mh-title-action-btn"
                                                             href=href
                                                             title=title_attr
+                                                            aria-label=aria
                                                             target="_blank"
                                                             rel="noopener noreferrer"
                                                         >
+                                                            <Icon name=IconName::Film class="af-icon--sm" />
+                                                            <span>{label}</span>
                                                             <Icon
                                                                 name=IconName::ExternalLink
-                                                                class="af-icon--sm"
+                                                                class="af-icon--sm mh-btn-external"
                                                             />
-                                                            <span>{label}</span>
                                                         </a>
                                                     }
                                                     .into_any()
@@ -1732,6 +1677,66 @@ pub fn TitleDetailView(
                                                 }
                                             })
                                             .collect_view()}
+
+                                        // Library-state toggles trail the play / trailer actions as
+                                        // compact icon buttons; the tint and aria-pressed carry state.
+                                        <div class="mh-title-toggles">
+                                            <button
+                                                type="button"
+                                                class="af-v2-btn mh-title-action-btn mh-title-toggle-btn"
+                                                data-tone=move || is_favorite.get().then_some("bad")
+                                                aria-pressed=move || is_favorite.get().to_string()
+                                                aria-disabled=move || fav_busy.get().to_string()
+                                                aria-label="Favorite"
+                                                title=move || {
+                                                    if is_favorite.get() {
+                                                        "In your favorites — select to remove"
+                                                    } else {
+                                                        "Add to favorites"
+                                                    }
+                                                }
+                                                on:click=toggle_favorite
+                                            >
+                                                {move || if is_favorite.get() {
+                                                    view! {
+                                                        <Icon
+                                                            name=IconName::Heart
+                                                            class="af-icon--sm af-icon--filled"
+                                                        />
+                                                    }
+                                                    .into_any()
+                                                } else {
+                                                    view! {
+                                                        <Icon name=IconName::Heart class="af-icon--sm" />
+                                                    }
+                                                    .into_any()
+                                                }}
+                                            </button>
+
+                                            {(!collection_mode).then(|| {
+                                                view! {
+                                                    <button
+                                                        type="button"
+                                                        class="af-v2-btn mh-title-action-btn mh-title-toggle-btn"
+                                                        data-tone=move || is_played.get().then_some("ok")
+                                                        aria-pressed=move || is_played.get().to_string()
+                                                        aria-disabled=move || played_busy.get().to_string()
+                                                        aria-label="Watched"
+                                                        title=move || {
+                                                            if is_played.get() {
+                                                                "Watched — select to mark unwatched"
+                                                            } else {
+                                                                "Mark as watched"
+                                                            }
+                                                        }
+                                                        on:click=toggle_played
+                                                    >
+                                                        // Same glyph either way; the ok tint marks watched.
+                                                        <Icon name=IconName::Check class="af-icon--sm" />
+                                                    </button>
+                                                }
+                                            })}
+                                        </div>
 
                                         {jf_url.map(|url| view! {
                                             <a
@@ -1782,23 +1787,7 @@ pub fn TitleDetailView(
                                                             aria-disabled=is_busy.to_string()
                                                             on:click=toggle_season_played
                                                         >
-                                                            {if all_watched {
-                                                                view! {
-                                                                    <Icon
-                                                                        name=IconName::CheckCircle
-                                                                        class="af-icon--sm"
-                                                                    />
-                                                                }
-                                                                .into_any()
-                                                            } else {
-                                                                view! {
-                                                                    <Icon
-                                                                        name=IconName::Check
-                                                                        class="af-icon--sm"
-                                                                    />
-                                                                }
-                                                                .into_any()
-                                                            }}
+                                                            <Icon name=IconName::Check class="af-icon--sm" />
                                                             <span>
                                                                 {if all_watched {
                                                                     "Mark season unwatched"
@@ -1891,8 +1880,7 @@ pub fn TitleDetailView(
                                                                                 class="mh-season-badge"
                                                                                 title=badge_title
                                                                             >
-                                                                                {n}
-                                                                                <span class="af-sr-only">" unwatched"</span>
+                                                                                {format!("{n} left")}
                                                                             </span>
                                                                         }
                                                                         .into_any()

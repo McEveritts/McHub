@@ -50,32 +50,41 @@ fn DiscoverShelf(
     let prev_aria = format!("Scroll {title} left");
     let next_aria = format!("Scroll {title} right");
     let deduped = dedup_titles(items);
+    // As on Home: arrows only exist while the rail overflows, and the direction
+    // with nothing left to reveal is disabled.
+    let can_prev = RwSignal::new(false);
+    let can_next = RwSignal::new(false);
+    crate::pages::home::watch_rail_overflow(rail_id, can_prev, can_next);
 
     view! {
         <section class="mh-req-section">
             <div class="mh-req-shelf-head">
                 <h2 class="mh-req-shelf-title">{title}</h2>
                 <div class="mh-req-shelf-actions">
-                    <div class="mh-rail-nav">
-                        <button
-                            type="button"
-                            class="af-v2-icon-btn af-v2-icon-btn--sm mh-rail-btn"
-                            data-variant="ghost"
-                            aria-label=prev_aria
-                            on:click=move |_| scroll_rail_by(rail_id, -1.0)
-                        >
-                            <Icon name=IconName::ChevronLeft class="af-icon--sm" />
-                        </button>
-                        <button
-                            type="button"
-                            class="af-v2-icon-btn af-v2-icon-btn--sm mh-rail-btn"
-                            data-variant="ghost"
-                            aria-label=next_aria
-                            on:click=move |_| scroll_rail_by(rail_id, 1.0)
-                        >
-                            <Icon name=IconName::ChevronRight class="af-icon--sm" />
-                        </button>
-                    </div>
+                    <Show when=move || can_prev.get() || can_next.get()>
+                        <div class="mh-rail-nav">
+                            <button
+                                type="button"
+                                class="af-v2-icon-btn af-v2-icon-btn--sm mh-rail-btn"
+                                data-variant="ghost"
+                                aria-label=prev_aria.clone()
+                                disabled=move || !can_prev.get()
+                                on:click=move |_| scroll_rail_by(rail_id, -1.0)
+                            >
+                                <Icon name=IconName::ChevronLeft class="af-icon--sm" />
+                            </button>
+                            <button
+                                type="button"
+                                class="af-v2-icon-btn af-v2-icon-btn--sm mh-rail-btn"
+                                data-variant="ghost"
+                                aria-label=next_aria.clone()
+                                disabled=move || !can_next.get()
+                                on:click=move |_| scroll_rail_by(rail_id, 1.0)
+                            >
+                                <Icon name=IconName::ChevronRight class="af-icon--sm" />
+                            </button>
+                        </div>
+                    </Show>
                     <button
                         type="button"
                         class="af-v2-btn af-v2-btn--sm"

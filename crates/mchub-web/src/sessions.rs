@@ -224,12 +224,12 @@ pub fn SessionsModal(open: RwSignal<bool>) -> impl IntoView {
                             <button
                                 id=SESSIONS_CLOSE_ID
                                 type="button"
-                                class="af-v2-icon-btn af-v2-icon-btn--sm"
+                                class="af-v2-icon-btn"
                                 data-variant="ghost"
                                 aria-label="Close Signed-in sessions"
                                 on:click=move |_| open.set(false)
                             >
-                                <Icon name=IconName::X class="af-icon--sm" />
+                                <Icon name=IconName::X class="af-icon" />
                             </button>
                         </div>
                     </div>

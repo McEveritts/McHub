@@ -87,7 +87,7 @@ impl OpsTab {
             OpsTab::Pulse => IconName::Activity,
             OpsTab::Insights => IconName::BarChart2,
             OpsTab::Channels => IconName::Hash,
-            OpsTab::Moderation => IconName::VolumeX,
+            OpsTab::Moderation => IconName::Flag,
             OpsTab::Backups => IconName::Database,
             OpsTab::Updates => IconName::Download,
         }
@@ -1491,6 +1491,18 @@ pub fn AdminOpsDrawer(
                                                     .unwrap_or_default()
                                             })
                                         });
+                                        // Free capacity reads ok, every tuner busy reads warn, and no
+                                        // live feed at all stays the quiet idle grey.
+                                        let tuner_tone = Signal::derive(move || {
+                                            pulse_data.with(|p| {
+                                                match p.as_ref().map(|d| (d.active_tuners, d.total_tuners)) {
+                                                    Some((Some(a), Some(t))) if t > 0 && a >= t => "warn",
+                                                    Some((Some(_), _)) => "ok",
+                                                    _ => "idle",
+                                                }
+                                                .to_string()
+                                            })
+                                        });
                                         let transcode_tone = Signal::derive(move || {
                                             pulse_data.with(|p| {
                                                 if p.as_ref().is_some_and(|d| d.transcode_count > 0) {
@@ -1503,20 +1515,12 @@ pub fn AdminOpsDrawer(
                                         let active_meta = Signal::derive(move || {
                                             pulse_data.with(|p| match p {
                                                 Some(d) => {
-                                                    let mut parts = Vec::new();
+                                                    // One short line like the other tiles; McHub web
+                                                    // player handles have their own section below.
                                                     if d.paused_streams > 0 {
-                                                        parts.push(format!("{} paused", d.paused_streams));
-                                                    }
-                                                    if d.native_player.active_handles > 0 {
-                                                        parts.push(format!(
-                                                            "{} McHub web",
-                                                            d.native_player.active_handles
-                                                        ));
-                                                    }
-                                                    if parts.is_empty() {
-                                                        "Playing now".to_string()
+                                                        format!("{} paused", d.paused_streams)
                                                     } else {
-                                                        parts.join(" · ")
+                                                        "Playing now".to_string()
                                                     }
                                                 }
                                                 None => String::new(),
@@ -1544,7 +1548,7 @@ pub fn AdminOpsDrawer(
                                                 <KpiTile label="Active streams" value=active_s meta=active_meta tone="accent" dot=true />
                                                 <KpiTile label="Direct Play" value=direct_s meta=direct_meta tone="ok" dot=true />
                                                 <KpiTile label="Transcoding" value=trans_s meta=trans_meta tone=transcode_tone dot=true />
-                                                <KpiTile label="Live TV tuners" value=tuner_s meta=tuner_caption />
+                                                <KpiTile label="Live TV tuners" value=tuner_s meta=tuner_caption tone=tuner_tone dot=true />
                                             </div>
 
                                             {move || match pulse_empty_state.get() {
@@ -1616,8 +1620,8 @@ pub fn AdminOpsDrawer(
                                                                                             view! {
                                                                                                 <>
                                                                                                     <Chip tone=method_tone xs=true>{method_label}</Chip>
-                                                                                                    {is_live.then(|| view! { <Chip tone="accent" xs=true>"Live TV"</Chip> })}
-                                                                                                    {is_paused.then(|| view! { <Chip tone="warn" xs=true>"Paused"</Chip> })}
+                                                                                                    {is_live.then(|| view! { <Chip tone="neutral" xs=true>"Live TV"</Chip> })}
+                                                                                                    {is_paused.then(|| view! { <Chip tone="neutral" xs=true>"Paused"</Chip> })}
                                                                                                     {subtitle_burn_in.then(|| view! { <Chip tone="bad" xs=true>"Sub burn-in"</Chip> })}
                                                                                                 </>
                                                                                             }
@@ -1705,7 +1709,7 @@ pub fn AdminOpsDrawer(
                                                 .into_any(),
                                             }}
 
-                                            <section class="mh-ops-card" aria-labelledby="ops-native-player-title">
+                                            <section class="mh-ops-card mh-ops-card--native" aria-labelledby="ops-native-player-title">
                                                 <div class="af-sr-only" role="status" aria-live="polite">
                                                     {move || pulse_action_status.get().unwrap_or_default()}
                                                 </div>
@@ -1818,8 +1822,8 @@ pub fn AdminOpsDrawer(
                                                                                                     view! {
                                                                                                         <>
                                                                                                             <Chip tone=method_tone xs=true>{method_label}</Chip>
-                                                                                                            {is_live.then(|| view! { <Chip tone="accent" xs=true>"Live TV"</Chip> })}
-                                                                                                            {is_paused.then(|| view! { <Chip tone="warn" xs=true>"Paused"</Chip> })}
+                                                                                                            {is_live.then(|| view! { <Chip tone="neutral" xs=true>"Live TV"</Chip> })}
+                                                                                                            {is_paused.then(|| view! { <Chip tone="neutral" xs=true>"Paused"</Chip> })}
                                                                                                             {subtitle_burn_in.then(|| view! { <Chip tone="bad" xs=true>"Sub burn-in"</Chip> })}
                                                                                                             {is_demo.then(|| view! { <Chip tone="neutral" xs=true>"Demo"</Chip> })}
                                                                                                         </>

@@ -798,7 +798,10 @@ pub(crate) fn build_demo_guide(hours: u32) -> EpgGuideResponse {
                 id: spec.id.to_string(),
                 name: spec.name.to_string(),
                 number: Some(spec.number.to_string()),
-                image_url: Some(format!("/api/hub/media/image/{}?max_width=160", spec.id)),
+                image_url: Some(format!(
+                    "/api/hub/media/image/{}?max_width=160&kind=logo",
+                    spec.id
+                )),
                 programs,
             }
         })

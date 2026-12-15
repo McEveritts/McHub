@@ -130,29 +130,33 @@ pub fn RequestPosterCard(title: RequestableTitle) -> impl IntoView {
                     }
                     .into_any(),
                 }}
-                {(show_std_badge || show_4k_badge).then(|| view! {
-                    <div class="mh-req-card-badges">
-                        {show_std_badge.then(|| view! {
-                            <Chip tone=avail.tone() xs=true>{avail.label()}</Chip>
-                        })}
-                        {show_4k_badge.then(|| view! {
-                            <Chip tone=avail_4k.tone() xs=true>
-                                {availability_4k_short_label(avail_4k)}
-                            </Chip>
-                        })}
+                {rating.map(|r| view! {
+                    <span class="mh-lib-rating-tag" title=format!("Rated {r:.1} out of 10 on TMDB")>
+                        <Icon name=IconName::Star class="af-icon--sm" />
+                        <span class="af-sr-only">"Rated "</span>
+                        <span>{format!("{r:.1}")}</span>
+                    </span>
+                })}
+                {show_std_badge.then(|| view! {
+                    <div class="mh-req-card-badges" class:mh-req-card-badges--rated=rating.is_some()>
+                        <Chip tone=avail.tone() xs=true>{avail.label()}</Chip>
                     </div>
                 })}
             </div>
             <div class="mh-req-card-body">
                 <div class="mh-req-card-title" title=title_attr>{title_text}</div>
+                // 4K rides the meta line as one neutral quality tag (its state is
+                // announced and shown on the title page), keeping the artwork clear:
+                // the top corners carry one status and the rating.
                 <div class="mh-req-card-sub">
                     <span>{sub_text}</span>
-                    {rating.map(|r| view! {
-                        <span class="mh-req-card-rating">
-                            <span class="af-sr-only">"Rated "</span>
-                            <Icon name=IconName::Star class="af-icon--sm" />
-                            <span>{format!("{r:.1}")}</span>
-                        </span>
+                    {show_4k_badge.then(|| view! {
+                        <Chip tone="neutral" xs=true class="mh-req-card-quality">
+                            "4K"
+                            <span class="af-sr-only">
+                                {availability_4k_full_label(avail_4k).trim_start_matches("4K")}
+                            </span>
+                        </Chip>
                     })}
                 </div>
             </div>

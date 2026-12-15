@@ -18,14 +18,56 @@ use crate::components::{Callout, Chip, Dot, EmptyState};
 use crate::dialog::trap_tab_in_element;
 use crate::icons::{Icon, IconName};
 
-const PX_PER_MINUTE: f64 = 5.0;
+/// 7.5px a minute: a half-hour block (221px) holds a typical title on one
+/// line and its LIVE/NEW badge and times on the line under it, and an on-air
+/// one still has room for both after the now guide well into its slot. Four
+/// half hours fill a 1440px window's timeline exactly, as five 180px ones did.
+const PX_PER_MINUTE: f64 = 7.5;
 const SLOT_MINUTES: f64 = 30.0;
 const SLOT_PX: f64 = SLOT_MINUTES * PX_PER_MINUTE;
 const MIN_BLOCK_PX: f64 = 28.0;
-const BLOCK_GAP_PX: f64 = 3.0;
+/// The gutter between neighbouring blocks, split evenly at both ends of each
+/// block: a now guide on a half-hour boundary then runs in the gutter rather
+/// than over the next block's border, and every edge stays on a whole pixel.
+const BLOCK_GAP_PX: f64 = 4.0;
+/// How far a block on the window's start edge sits inside the timeline. The
+/// timeline starts at the channel divider, where the now guide stands at :00
+/// and :30, so the first column keeps the same 8px clear of it as any block
+/// keeps inside a panel edge.
+const EDGE_INSET_PX: f64 = 8.0;
+/// While now is this close to the window's start (and the grid is scrolled to
+/// it), the now guide takes the channel divider's place instead of running a
+/// pixel or two beside it: the divider gives way and the guide, its stem and
+/// the pill's flag are drawn 1px inside the timeline so all 2px show.
+const NOW_ON_DIVIDER_PX: f64 = 1.0;
 const CLOCK_TICK_MS: u32 = 30_000;
 const GRID_SCROLL_ID: &str = "mh-epg-grid-scroll";
 const DETAIL_CLOSE_ID: &str = "epg-detail-close";
+/// Ruler geometry for keeping tick labels clear of the now pill (the current
+/// time, as calendars mark it), which shares their band: the pill's width, a
+/// tick label's inset and width, and the extra width a day badge adds.
+const NOW_PILL_PX: f64 = 48.0;
+const NOW_PILL_EDGE_PX: f64 = 24.0;
+const TICK_LABEL_INSET_PX: f64 = 8.0;
+const TICK_LABEL_PX: f64 = 36.0;
+const TICK_DAY_BADGE_PX: f64 = 46.0;
+const TICK_CLEARANCE_PX: f64 = 6.0;
+/// Within this distance of a tick the now guide stands in for the tick's own
+/// line, which would otherwise show beside the pill's stem.
+const TICK_LINE_MERGE_PX: f64 = 3.0;
+/// An on-air block is crossed by the now guide (2px, drawn over the blocks).
+/// Its copy's text keeps this clearance from the line (room for a hanging
+/// chevron between them), and sits after the line while at least
+/// `NOW_COPY_MIN_PX` of copy room is left there.
+const NOW_COPY_GAP_PX: f64 = 16.0;
+const NOW_COPY_MIN_PX: f64 = 64.0;
+/// A block's copy starts this far in from its edge: 1px border + 10px padding.
+const BLOCK_COPY_INSET_PX: f64 = 11.0;
+/// A programme that began before the window hangs its chevron in a gutter this
+/// wide at the head of its copy (`.mh-epg-prog--clip-left` padding), so the
+/// title and the meta line under it keep one left edge, the same as every
+/// other block's copy.
+const CONT_GUTTER_PX: f64 = 13.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EpgCategory {
@@ -127,6 +169,8 @@ struct FilteredChannel {
 struct BlockGeometry {
     left_px: f64,
     width_px: f64,
+    /// Began before the window, so the block squares its start edge: it runs on
+    /// from under the channel column (its title opens with a chevron too).
     clipped_left: bool,
     clipped_right: bool,
 }
@@ -341,15 +385,57 @@ fn compute_block_geometry(
     if vis_end <= vis_start {
         return None;
     }
-    let left_px = ((vis_start - window_start_ms) / 60_000.0) * PX_PER_MINUTE;
-    let raw_width_px = ((vis_end - vis_start) / 60_000.0) * PX_PER_MINUTE;
-    let width_px = (raw_width_px - BLOCK_GAP_PX).max(MIN_BLOCK_PX);
+    // A block on the window's start edge stands EDGE_INSET_PX clear of it: the
+    // now guide runs on that edge (the channel divider) at :00 and :30, so the
+    // block never presses against it.
+    let start_inset = if vis_start <= window_start_ms {
+        EDGE_INSET_PX
+    } else {
+        BLOCK_GAP_PX / 2.0
+    };
+    // Both edges land on whole pixels (a quarter hour is 112.5px), so no block
+    // edge is drawn soft.
+    let left_px =
+        (((vis_start - window_start_ms) / 60_000.0) * PX_PER_MINUTE + start_inset).round();
+    let right_px =
+        (((vis_end - window_start_ms) / 60_000.0) * PX_PER_MINUTE - BLOCK_GAP_PX / 2.0).round();
+    let width_px = (right_px - left_px).max(MIN_BLOCK_PX);
     Some(BlockGeometry {
         left_px,
         width_px,
         clipped_left: prog_start_ms < window_start_ms,
         clipped_right: prog_end_ms > window_end_ms,
     })
+}
+
+/// Where an on-air block's copy goes so the now guide never crosses it, as
+/// `(margin_left, max_width)` in px: after the line while the rest of the block
+/// has room for a title, otherwise in the elapsed part before the line.
+/// `lead_px` is the gutter the copy opens with before its text (the hanging
+/// chevron's): the text, not the gutter, keeps the clearance from the line.
+fn now_copy_offsets(
+    now_px: f64,
+    left_px: f64,
+    width_px: f64,
+    lead_px: f64,
+) -> (Option<f64>, Option<f64>) {
+    let into = now_px - left_px;
+    if into <= 1.0 || into >= width_px {
+        return (None, None);
+    }
+    let after_room = width_px - into - 1.0 - NOW_COPY_GAP_PX - BLOCK_COPY_INSET_PX;
+    // The copy box is border-box: its max width counts the gutter, so the text
+    // room before the line is that width less the gutter.
+    let before_box = into - 1.0 - NOW_COPY_GAP_PX - BLOCK_COPY_INSET_PX;
+    let before_room = before_box - lead_px;
+    if after_room >= NOW_COPY_MIN_PX || after_room >= before_room {
+        (
+            Some((into + 1.0 + NOW_COPY_GAP_PX - BLOCK_COPY_INSET_PX - lead_px).max(0.0)),
+            None,
+        )
+    } else {
+        (None, Some(before_box.max(0.0)))
+    }
 }
 
 fn compute_airing_progress(now_ms: f64, start_ms: f64, end_ms: f64) -> Option<f64> {
@@ -388,6 +474,55 @@ fn format_local_day_label_ms(ms: f64) -> String {
     fmt_day_separator(&iso)
 }
 
+/// Where the now pill sits on the ruler: centred on now, or hanging from it like
+/// a flag within `NOW_PILL_EDGE_PX` of either end of the window.
+fn now_pill_span(now_px: f64, timeline_width_px: f64) -> (f64, f64) {
+    if now_px < NOW_PILL_EDGE_PX {
+        (now_px, now_px + NOW_PILL_PX)
+    } else if now_px > timeline_width_px - NOW_PILL_EDGE_PX {
+        (now_px - NOW_PILL_PX, now_px)
+    } else {
+        (now_px - NOW_PILL_PX / 2.0, now_px + NOW_PILL_PX / 2.0)
+    }
+}
+
+/// Where the now guide, the pill's stem and its flag are drawn, in px from the
+/// window's start, and whether the channel divider gives way to them: at now,
+/// or 1px inside the timeline while now is the window's first moment and the
+/// grid is scrolled to it (`NOW_ON_DIVIDER_PX`).
+fn now_guide_draw_px(now_px: f64, grid_scrolled: bool) -> (f64, bool) {
+    if now_px < NOW_ON_DIVIDER_PX && !grid_scrolled {
+        (1.0, true)
+    } else {
+        (now_px, false)
+    }
+}
+
+/// True when a tick's label would sit under the now pill, so it steps aside
+/// (the pill shows the current time in its place).
+fn tick_label_under_now_pill(
+    tick_px: f64,
+    has_day_badge: bool,
+    now_px: f64,
+    timeline_width_px: f64,
+) -> bool {
+    let badge_px = if has_day_badge {
+        TICK_DAY_BADGE_PX
+    } else {
+        0.0
+    };
+    let label_start = tick_px + TICK_LABEL_INSET_PX;
+    let label_end = label_start + TICK_LABEL_PX + badge_px;
+    let (pill_start, pill_end) = now_pill_span(now_px, timeline_width_px);
+    pill_start < label_end + TICK_CLEARANCE_PX && pill_end + TICK_CLEARANCE_PX > label_start
+}
+
+/// True when the now guide falls on a tick: the tick's line gives way to the
+/// guide and the pill's stem instead of running beside them.
+fn tick_line_under_now(tick_px: f64, now_px: f64) -> bool {
+    (now_px - tick_px).abs() < TICK_LINE_MERGE_PX
+}
+
 fn scroll_grid_to_now(window_start_ms: f64, window_end_ms: f64, now_ms: f64) {
     let Some(el) = web_sys::window()
         .and_then(|w| w.document())
@@ -403,6 +538,65 @@ fn scroll_grid_to_now(window_start_ms: f64, window_end_ms: f64, now_ms: f64) {
         (now_px - SLOT_PX).max(0.0).round() as i32
     };
     el.set_scroll_left(target);
+}
+
+/// Programmes running past the scroller's right edge end their copy with an
+/// ellipsis at that edge instead of being sliced mid-glyph, and (when there is
+/// room for copy) mark the block `data-runs-on` so its title line ends with a
+/// chevron there. All rects are read before any width is written, so one pass
+/// costs a single layout.
+fn fit_edge_copy() {
+    let Some(scroller) = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.get_element_by_id(GRID_SCROLL_ID))
+    else {
+        return;
+    };
+    let frame = scroller.get_bounding_client_rect();
+    let edge =
+        frame.left() + f64::from(scroller.client_left()) + f64::from(scroller.client_width());
+    let Ok(copies) = scroller.query_selector_all(".mh-epg-prog-content") else {
+        return;
+    };
+    let mut fits: Vec<(web_sys::HtmlElement, web_sys::Element, Option<f64>)> = Vec::new();
+    for i in 0..copies.length() {
+        let Some(copy) = copies
+            .item(i)
+            .and_then(|n| n.dyn_into::<web_sys::HtmlElement>().ok())
+        else {
+            continue;
+        };
+        let Some(block) = copy.parent_element() else {
+            continue;
+        };
+        let block_rect = block.get_bounding_client_rect();
+        // Under 48px there is no room for a word: the sliver stays blank.
+        let room = (block_rect.right() > edge + 0.5 && block_rect.left() < edge).then(|| {
+            let px = edge - copy.get_bounding_client_rect().left() - 8.0;
+            if px < 48.0 {
+                0.0
+            } else {
+                px
+            }
+        });
+        fits.push((copy, block, room));
+    }
+    for (copy, block, room) in fits {
+        let style = copy.style();
+        match room {
+            Some(px) => {
+                let _ = style.set_property("--mh-epg-copy-max", &format!("{px:.0}px"));
+            }
+            None => {
+                let _ = style.remove_property("--mh-epg-copy-max");
+            }
+        }
+        if room.is_some_and(|px| px > 0.0) {
+            let _ = block.set_attribute("data-runs-on", "true");
+        } else {
+            let _ = block.remove_attribute("data-runs-on");
+        }
+    }
 }
 
 #[component]
@@ -778,6 +972,9 @@ pub fn EpgPage() -> impl IntoView {
     let search_query = RwSignal::new(String::new());
     let category = RwSignal::new(EpgCategory::All);
     let now_ms = RwSignal::new(js_sys::Date::now());
+    // True once the desktop grid is scrolled sideways: the now guide then no
+    // longer stands at the channel divider (see now_guide_draw_px).
+    let grid_scrolled = RwSignal::new(false);
     let agenda_epoch = RwSignal::new(0u64);
     let selected = RwSignal::new(None::<SelectedProgram>);
     let has_auto_scrolled = StoredValue::new(false);
@@ -879,6 +1076,28 @@ pub fn EpgPage() -> impl IntoView {
         category.get() != EpgCategory::All || !search_query.get().trim().is_empty()
     });
 
+    // Re-fit edge copy at most once a frame: after the grid scrolls, resizes,
+    // or renders a new set of rows.
+    let fit_queued = StoredValue::new(false);
+    let queue_fit = move || {
+        if fit_queued.try_get_value().unwrap_or(true) {
+            return;
+        }
+        fit_queued.set_value(true);
+        request_animation_frame(move || {
+            let _ = fit_queued.try_set_value(false);
+            fit_edge_copy();
+        });
+    };
+    crate::dialog::use_debounced_resize(120, queue_fit);
+    Effect::new(move |_| {
+        filtered_channels.track();
+        spawn_local(async move {
+            TimeoutFuture::new(0).await;
+            queue_fit();
+        });
+    });
+
     // Derived signature of currently airing program IDs per channel so mobile cards
     // roll over cleanly when a show starts/ends without rebuilding on every 30s clock tick.
     let active_airing_key = Memo::new(move |_| {
@@ -946,9 +1165,6 @@ pub fn EpgPage() -> impl IntoView {
                                         </span>
                                         <span class="mh-epg-meta-sep" aria-hidden="true">"·"</span>
                                         <span class="mh-epg-meta-range">{range_copy}</span>
-                                        {g.demo_mode.then(|| view! {
-                                            <Chip tone="accent" xs=true>"Demo guide"</Chip>
-                                        })}
                                         {move || {
                                             last_refreshed.get().map(|stamp| view! {
                                                 <>
@@ -959,6 +1175,13 @@ pub fn EpgPage() -> impl IntoView {
                                                 </>
                                             })
                                         }}
+                                        // The demo chip closes the line, set apart by a gap
+                                        // rather than wedged between two separators.
+                                        {g.demo_mode.then(|| view! {
+                                            <span class="mh-epg-meta-chip">
+                                                <Chip tone="neutral" xs=true>"Demo guide"</Chip>
+                                            </span>
+                                        })}
                                     </div>
                                 }
                             })
@@ -966,32 +1189,34 @@ pub fn EpgPage() -> impl IntoView {
                     }}
                 </div>
 
+                // Refresh leads, as on Home and Help & Fixes; Jump to now is the
+                // page's one neutral filled action.
                 <div class="af-v2-page-actions mh-epg-head-actions">
                     <button
                         type="button"
-                        class="af-v2-btn"
-                        data-tone="accent"
-                        on:click=jump_to_now
-                    >
-                        <Icon name=IconName::Clock class="af-icon--sm" />
-                        <span>"Jump to now"</span>
-                    </button>
-                    <button
-                        type="button"
-                        class="af-v2-btn mh-epg-refresh-btn"
+                        class="af-v2-btn af-v2-page-refresh mh-epg-refresh-btn"
                         data-variant="ghost"
+                        title="Refresh"
                         disabled=move || refreshing.get()
                         on:click=move |_| fetch_guide(hours.get_untracked(), true)
                     >
                         <span class=move || if refreshing.get() { "mh-icon-spin" } else { "" }>
                             <Icon name=IconName::RefreshCw class="af-icon--sm" />
                         </span>
-                        <span>"Refresh"</span>
+                        <span class="af-v2-page-refresh-label">"Refresh"</span>
+                    </button>
+                    <button
+                        type="button"
+                        class="af-v2-btn mh-epg-jump-btn"
+                        on:click=jump_to_now
+                    >
+                        <Icon name=IconName::Clock class="af-icon--sm" />
+                        <span>"Jump to now"</span>
                     </button>
                 </div>
             </header>
 
-            <div class="af-v2-panel mh-epg-toolbar" role="region" aria-label="TV guide controls">
+            <div class="af-v2-panel af-v2-panel--toolbar mh-epg-toolbar" role="region" aria-label="TV guide controls">
                 <div class="mh-epg-toolbar-top">
                     <div class="af-v2-seg mh-epg-window-seg" role="group" aria-label="Guide duration">
                         {EPG_ALLOWED_BUCKETS
@@ -1049,6 +1274,57 @@ pub fn EpgPage() -> impl IntoView {
                             </button>
                         </Show>
                     </div>
+                </div>
+
+                // Phones swap the duration segments and the seven category chips
+                // for two selects on one row (the Help & Fixes filter pattern).
+                <div class="mh-epg-phone-filters">
+                    <select
+                        class="af-v2-select"
+                        aria-label="Filter by category"
+                        prop:value=move || category.get().label()
+                        on:change=move |ev| {
+                            let value = event_target_value(&ev);
+                            if let Some(cat) = EpgCategory::ALL.into_iter().find(|c| c.label() == value) {
+                                category.set(cat);
+                            }
+                        }
+                    >
+                        {EpgCategory::ALL
+                            .into_iter()
+                            .map(|cat| {
+                                let text = if cat == EpgCategory::All { "All programs" } else { cat.label() };
+                                view! {
+                                    <option value=cat.label() selected=move || category.get() == cat>
+                                        {text}
+                                    </option>
+                                }
+                            })
+                            .collect_view()}
+                    </select>
+                    <select
+                        class="af-v2-select"
+                        aria-label="Guide duration"
+                        prop:value=move || hours.get().to_string()
+                        on:change=move |ev| {
+                            if let Ok(bucket) = event_target_value(&ev).parse::<u32>() {
+                                if EPG_ALLOWED_BUCKETS.contains(&bucket) && hours.get_untracked() != bucket {
+                                    hours.set(bucket);
+                                }
+                            }
+                        }
+                    >
+                        {EPG_ALLOWED_BUCKETS
+                            .into_iter()
+                            .map(|bucket| {
+                                view! {
+                                    <option value=bucket.to_string() selected=move || hours.get() == bucket>
+                                        {format!("{bucket} hours")}
+                                    </option>
+                                }
+                            })
+                            .collect_view()}
+                    </select>
                 </div>
 
                 <div class="mh-epg-filters" role="group" aria-label="Filter by category">
@@ -1226,8 +1502,27 @@ pub fn EpgPage() -> impl IntoView {
                 view! {
                     <>
                         <div class="af-v2-panel mh-epg-desktop" role="region" aria-label="TV timetable">
-                            <div id=GRID_SCROLL_ID class="mh-epg-grid-scroll af-v2-scroll">
-                                <div class="mh-epg-grid-inner">
+                            <div
+                                id=GRID_SCROLL_ID
+                                class="mh-epg-grid-scroll af-v2-scroll"
+                                on:scroll=move |ev| {
+                                    let scrolled = event_target::<web_sys::Element>(&ev).scroll_left() > 0;
+                                    if grid_scrolled.get_untracked() != scrolled {
+                                        grid_scrolled.set(scrolled);
+                                    }
+                                    queue_fit();
+                                }
+                            >
+                                <div class=move || {
+                                    let now = now_ms.get();
+                                    let now_px = ((now - window_start_ms) / 60_000.0) * PX_PER_MINUTE;
+                                    let in_window = now >= window_start_ms && now <= window_end_ms;
+                                    if in_window && now_guide_draw_px(now_px, grid_scrolled.get()).1 {
+                                        "mh-epg-grid-inner mh-epg-grid-inner--now-on-divider"
+                                    } else {
+                                        "mh-epg-grid-inner"
+                                    }
+                                }>
                                     <div class="mh-epg-ruler-row">
                                         <div class="mh-epg-corner">
                                             <span class="mh-epg-corner-label">"Channels"</span>
@@ -1240,9 +1535,29 @@ pub fn EpgPage() -> impl IntoView {
                                             {ticks
                                                 .into_iter()
                                                 .map(|(left_px, clock, day_badge)| {
+                                                    let has_day_badge = day_badge.is_some();
+                                                    let tick_class = move || {
+                                                        let now = now_ms.get();
+                                                        let in_window = now >= window_start_ms && now <= window_end_ms;
+                                                        let now_px = ((now - window_start_ms) / 60_000.0) * PX_PER_MINUTE;
+                                                        let under = in_window
+                                                            && tick_label_under_now_pill(
+                                                                left_px,
+                                                                has_day_badge,
+                                                                now_px,
+                                                                timeline_width_px,
+                                                            );
+                                                        let at_now = in_window && tick_line_under_now(left_px, now_px);
+                                                        match (under, at_now) {
+                                                            (true, true) => "mh-epg-tick mh-epg-tick--under-now mh-epg-tick--at-now",
+                                                            (true, false) => "mh-epg-tick mh-epg-tick--under-now",
+                                                            (false, true) => "mh-epg-tick mh-epg-tick--at-now",
+                                                            (false, false) => "mh-epg-tick",
+                                                        }
+                                                    };
                                                     view! {
                                                         <div
-                                                            class="mh-epg-tick"
+                                                            class=tick_class
                                                             style:left=format!("{left_px:.1}px")
                                                             style:width=format!("{SLOT_PX:.0}px")
                                                         >
@@ -1257,14 +1572,31 @@ pub fn EpgPage() -> impl IntoView {
                                             {move || {
                                                 let now = now_ms.get();
                                                 if now >= window_start_ms && now <= window_end_ms {
-                                                    let left_px = (((now - window_start_ms) / 60_000.0) * PX_PER_MINUTE).max(22.0);
+                                                    let (left_px, on_divider) = now_guide_draw_px(
+                                                        ((now - window_start_ms) / 60_000.0) * PX_PER_MINUTE,
+                                                        grid_scrolled.get(),
+                                                    );
+                                                    // On the channel divider the pill centres on the guide
+                                                    // like a playhead, over the column's edge. Near either
+                                                    // end of the window otherwise it hangs from its tick
+                                                    // instead of centring on it, so the stem always marks
+                                                    // the true time.
+                                                    let class = if on_divider {
+                                                        "mh-epg-now-pill mh-epg-now-pill--on-divider"
+                                                    } else if left_px < NOW_PILL_EDGE_PX {
+                                                        "mh-epg-now-pill mh-epg-now-pill--start"
+                                                    } else if left_px > timeline_width_px - NOW_PILL_EDGE_PX {
+                                                        "mh-epg-now-pill mh-epg-now-pill--end"
+                                                    } else {
+                                                        "mh-epg-now-pill"
+                                                    };
                                                     Some(view! {
                                                         <div
-                                                            class="mh-epg-now-pill"
+                                                            class=class
                                                             style:left=format!("{left_px:.1}px")
                                                             aria-hidden="true"
                                                         >
-                                                            "Now"
+                                                            {format_local_hhmm_ms(now)}
                                                         </div>
                                                     })
                                                 } else {
@@ -1336,6 +1668,24 @@ pub fn EpgPage() -> impl IntoView {
                                                         class="mh-epg-track"
                                                         style:width=format!("{timeline_width_px:.0}px")
                                                     >
+                                                        // The now guide runs unbroken over the blocks; an
+                                                        // on-air block keeps its copy clear of it.
+                                                        {move || {
+                                                            let now = now_ms.get();
+                                                            (now >= window_start_ms && now <= window_end_ms).then(|| {
+                                                                let (line_px, _) = now_guide_draw_px(
+                                                                    ((now - window_start_ms) / 60_000.0) * PX_PER_MINUTE,
+                                                                    grid_scrolled.get(),
+                                                                );
+                                                                view! {
+                                                                    <div
+                                                                        class="mh-epg-now-line"
+                                                                        style:left=format!("{line_px:.1}px")
+                                                                        aria-hidden="true"
+                                                                    ></div>
+                                                                }
+                                                            })
+                                                        }}
                                                         {no_programs.then(|| view! {
                                                             <div class="mh-epg-track-empty">
                                                                 "Nothing listed for these hours."
@@ -1347,6 +1697,9 @@ pub fn EpgPage() -> impl IntoView {
                                                             .filter_map(|prog| {
                                                                 let p_start = iso_to_ms(&prog.start_at)?;
                                                                 let p_end = iso_to_ms(&prog.end_at)?;
+                                                                // Begun before the window: a chevron before the
+                                                                // title says it runs on from earlier.
+                                                                let began_earlier = p_start < window_start_ms;
                                                                 let geom = compute_block_geometry(
                                                                     window_start_ms,
                                                                     window_end_ms,
@@ -1363,28 +1716,41 @@ pub fn EpgPage() -> impl IntoView {
                                                                     fmt_short_time(&prog.start_at),
                                                                     fmt_short_time(&prog.end_at)
                                                                 );
-                                                                let sub_copy = prog
+                                                                // Every block has one shape: the title on one line, and
+                                                                // under it the LIVE/NEW badge, the times, then the episode
+                                                                // name (or category). The meta line shows whole segments
+                                                                // only: one that does not fit wraps out of view rather
+                                                                // than ending as a stub.
+                                                                let meta_seg = prog
                                                                     .episode_title
                                                                     .as_deref()
                                                                     .map(str::trim)
                                                                     .filter(|s| !s.is_empty())
-                                                                    .map(|ep| format!("{time_span} · {ep}"))
-                                                                    .unwrap_or_else(|| {
-                                                                        match prog.category.as_deref() {
-                                                                            Some(cat) if !cat.is_empty() => {
-                                                                                format!("{time_span} · {cat}")
-                                                                            }
-                                                                            _ => time_span.clone(),
-                                                                        }
-                                                                    });
-                                                                let show_badge = geom.width_px >= 200.0 && (prog.is_live || prog.is_new);
+                                                                    .or_else(|| {
+                                                                        prog.category
+                                                                            .as_deref()
+                                                                            .map(str::trim)
+                                                                            .filter(|s| !s.is_empty())
+                                                                    })
+                                                                    .map(|seg| format!("·\u{a0}{seg}"));
+                                                                let sub_time = time_span.clone();
                                                                 let show_sub = geom.width_px >= 90.0;
                                                                 let aria_title = prog.title.clone();
                                                                 let aria_ep = prog.episode_title.clone();
                                                                 let aria_ch = ch_meta.name.clone();
-                                                                let aria_time = time_span.clone();
+                                                                let aria_time = time_span;
                                                                 let is_live = prog.is_live;
                                                                 let is_new = prog.is_new;
+                                                                let copy_offsets = move || {
+                                                                    let now = now_ms.get();
+                                                                    if now < p_start || now >= p_end {
+                                                                        return (None, None);
+                                                                    }
+                                                                    let now_px = ((now - window_start_ms) / 60_000.0)
+                                                                        * PX_PER_MINUTE;
+                                                                    let lead = if began_earlier { CONT_GUTTER_PX } else { 0.0 };
+                                                                    now_copy_offsets(now_px, geom.left_px, geom.width_px, lead)
+                                                                };
 
                                                                 Some(view! {
                                                                     <button
@@ -1435,68 +1801,63 @@ pub fn EpgPage() -> impl IntoView {
                                                                             }));
                                                                         }
                                                                     >
-                                                                        <span class="mh-epg-prog-content">
-                                                                            <span class="mh-epg-prog-top">
-                                                                                <span class="mh-epg-prog-title">
-                                                                                    {prog.title.clone()}
-                                                                                </span>
-                                                                                {show_badge.then(|| view! {
-                                                                                    <span class="mh-epg-prog-badges">
-                                                                                        {if is_live {
-                                                                                            view! {
-                                                                                                <span class="mh-epg-badge mh-epg-badge--live">
-                                                                                                    <Dot tone="bad" />
-                                                                                                    "LIVE"
-                                                                                                </span>
-                                                                                            }.into_any()
-                                                                                        } else {
-                                                                                            view! {
-                                                                                                <span class="mh-epg-badge mh-epg-badge--new">
-                                                                                                    "NEW"
-                                                                                                </span>
-                                                                                            }.into_any()
-                                                                                        }}
-                                                                                    </span>
-                                                                                })}
+                                                                        <span
+                                                                            class="mh-epg-prog-content"
+                                                                            style:margin-left=move || {
+                                                                                copy_offsets()
+                                                                                    .0
+                                                                                    .map(|px| format!("{px:.1}px"))
+                                                                                    .unwrap_or_default()
+                                                                            }
+                                                                            style:max-width=move || {
+                                                                                copy_offsets()
+                                                                                    .1
+                                                                                    .map(|px| format!("{px:.1}px"))
+                                                                                    .unwrap_or_default()
+                                                                            }
+                                                                        >
+                                                                            {began_earlier.then(|| view! {
+                                                                                <Icon
+                                                                                    name=IconName::ChevronLeft
+                                                                                    class="mh-epg-prog-cont"
+                                                                                />
+                                                                            })}
+                                                                            <span class="mh-epg-prog-title">
+                                                                                {prog.title.clone()}
                                                                             </span>
+                                                                            <Icon
+                                                                                name=IconName::ChevronRight
+                                                                                class="mh-epg-prog-more"
+                                                                            />
                                                                             {show_sub.then(|| view! {
-                                                                                <span class="mh-epg-prog-sub">{sub_copy}</span>
+                                                                                <span class="mh-epg-prog-sub">
+                                                                                    {if is_live {
+                                                                                        Some(view! {
+                                                                                            <span class="mh-epg-badge mh-epg-badge--live">
+                                                                                                <Dot tone="bad" />
+                                                                                                "LIVE"
+                                                                                            </span>
+                                                                                        }.into_any())
+                                                                                    } else if is_new {
+                                                                                        Some(view! {
+                                                                                            <span class="mh-epg-badge mh-epg-badge--new">
+                                                                                                "NEW"
+                                                                                            </span>
+                                                                                        }.into_any())
+                                                                                    } else {
+                                                                                        None
+                                                                                    }}
+                                                                                    <span class="mh-epg-prog-seg">{sub_time}</span>
+                                                                                    {meta_seg.map(|seg| view! {
+                                                                                        <span class="mh-epg-prog-seg">{seg}</span>
+                                                                                    })}
+                                                                                </span>
                                                                             })}
                                                                         </span>
-                                                                        {move || {
-                                                                            compute_airing_progress(now_ms.get(), p_start, p_end)
-                                                                                .map(|pct| view! {
-                                                                                    <span
-                                                                                        class="mh-epg-prog-bar"
-                                                                                        aria-hidden="true"
-                                                                                    >
-                                                                                        <span
-                                                                                            class="mh-epg-prog-bar-fill"
-                                                                                            style:width=format!("{pct:.1}%")
-                                                                                        ></span>
-                                                                                    </span>
-                                                                                })
-                                                                        }}
                                                                     </button>
                                                                 })
                                                             })
                                                             .collect_view()}
-
-                                                        {move || {
-                                                            let now = now_ms.get();
-                                                            if now >= window_start_ms && now <= window_end_ms {
-                                                                let left_px = ((now - window_start_ms) / 60_000.0) * PX_PER_MINUTE;
-                                                                Some(view! {
-                                                                    <span
-                                                                        class="mh-epg-now-line"
-                                                                        style:left=format!("{left_px:.1}px")
-                                                                        aria-hidden="true"
-                                                                    ></span>
-                                                                })
-                                                            } else {
-                                                                None
-                                                            }
-                                                        }}
                                                     </div>
                                                 </div>
                                             }
@@ -1580,7 +1941,8 @@ pub fn EpgPage() -> impl IntoView {
                                                         let nav_href = watch_href.clone();
                                                         view! {
                                                             <a
-                                                                class="af-v2-btn-primary af-v2-btn-primary--sm mh-epg-card-watch"
+                                                                class="af-v2-btn af-v2-btn--sm mh-epg-card-watch"
+                                                                data-tone="accent"
                                                                 href=watch_href
                                                                 aria-label=watch_aria
                                                                 on:click=move |ev| {
@@ -1653,7 +2015,7 @@ pub fn EpgPage() -> impl IntoView {
                                                                 {(prog.is_live || prog.is_new).then(|| view! {
                                                                     <span class="mh-epg-card-slot-badges">
                                                                         {if prog.is_live {
-                                                                            view! { <Chip tone="bad" xs=true>"LIVE"</Chip> }.into_any()
+                                                                            view! { <Chip tone="bad" xs=true class="mh-epg-live-chip"><Dot tone="bad" />"LIVE"</Chip> }.into_any()
                                                                         } else {
                                                                             view! { <Chip tone="accent" xs=true>"NEW"</Chip> }.into_any()
                                                                         }}
@@ -1731,7 +2093,7 @@ pub fn EpgPage() -> impl IntoView {
                                                             </span>
                                                             <span class="mh-epg-card-row-tail">
                                                                 {if prog.is_live {
-                                                                    Some(view! { <Chip tone="bad" xs=true>"LIVE"</Chip> }.into_any())
+                                                                    Some(view! { <Chip tone="bad" xs=true class="mh-epg-live-chip"><Dot tone="bad" />"LIVE"</Chip> }.into_any())
                                                                 } else if prog.is_new {
                                                                     Some(view! { <Chip tone="accent" xs=true>"NEW"</Chip> }.into_any())
                                                                 } else {
@@ -1779,7 +2141,7 @@ pub fn EpgPage() -> impl IntoView {
                                                                                 </span>
                                                                                 <span class="mh-epg-card-row-tail">
                                                                                     {if prog.is_live {
-                                                                                        Some(view! { <Chip tone="bad" xs=true>"LIVE"</Chip> }.into_any())
+                                                                                        Some(view! { <Chip tone="bad" xs=true class="mh-epg-live-chip"><Dot tone="bad" />"LIVE"</Chip> }.into_any())
                                                                                     } else if prog.is_new {
                                                                                         Some(view! { <Chip tone="accent" xs=true>"NEW"</Chip> }.into_any())
                                                                                     } else {
@@ -1836,6 +2198,45 @@ mod tests {
     }
 
     #[test]
+    fn now_copy_moves_after_the_line_while_there_is_room() {
+        // 300px block, line 34px in: copy starts NOW_COPY_GAP_PX past the line's right edge.
+        let (margin, max) = now_copy_offsets(34.0, 0.0, 300.0, 0.0);
+        assert_eq!(max, None);
+        let margin = margin.expect("copy moves after the line");
+        assert!((BLOCK_COPY_INSET_PX + margin - (34.0 + 1.0 + NOW_COPY_GAP_PX)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn now_copy_text_keeps_its_place_behind_a_hanging_chevron() {
+        // The gutter opens the copy box earlier; the text lands where it would
+        // without one, so titles in the first column share one left edge.
+        let (plain, _) = now_copy_offsets(34.0, 0.0, 300.0, 0.0);
+        let (hung, _) = now_copy_offsets(34.0, 0.0, 300.0, CONT_GUTTER_PX);
+        let plain = plain.expect("copy moves after the line");
+        let hung = hung.expect("copy moves after the line");
+        assert!((hung + CONT_GUTTER_PX - plain).abs() < 1e-9);
+        // Before the line the box keeps its width; the gutter comes out of the text.
+        let (_, max) = now_copy_offsets(120.0, 0.0, 147.0, CONT_GUTTER_PX);
+        let max = max.expect("copy ends before the line");
+        assert!(BLOCK_COPY_INSET_PX + max <= 120.0 - 1.0 - NOW_COPY_GAP_PX + 1e-9);
+    }
+
+    #[test]
+    fn now_copy_stays_before_the_line_when_the_block_is_nearly_over() {
+        // 147px block, line 120px in: only the elapsed part has room.
+        let (margin, max) = now_copy_offsets(120.0, 0.0, 147.0, 0.0);
+        assert_eq!(margin, None);
+        let max = max.expect("copy ends before the line");
+        assert!(BLOCK_COPY_INSET_PX + max <= 120.0 - 1.0 - NOW_COPY_GAP_PX + 1e-9);
+    }
+
+    #[test]
+    fn now_copy_is_untouched_when_the_line_is_on_the_border() {
+        assert_eq!(now_copy_offsets(0.5, 0.0, 147.0, 0.0), (None, None));
+        assert_eq!(now_copy_offsets(200.0, 0.0, 147.0, 0.0), (None, None));
+    }
+
+    #[test]
     fn block_geometry_clamps_partially_overlapping_programs() {
         let win_start = 1_000_000.0 * 60.0;
         let win_end = win_start + 6.0 * 3_600_000.0;
@@ -1848,10 +2249,33 @@ mod tests {
         )
         .expect("overlapping program produces geometry");
 
-        assert_eq!(geom.left_px, 0.0);
-        assert_eq!(geom.width_px, 60.0 * PX_PER_MINUTE - BLOCK_GAP_PX);
+        assert_eq!(geom.left_px, EDGE_INSET_PX);
+        assert_eq!(
+            geom.width_px,
+            60.0 * PX_PER_MINUTE - EDGE_INSET_PX - BLOCK_GAP_PX / 2.0
+        );
         assert!(geom.clipped_left);
         assert!(!geom.clipped_right);
+
+        // Later blocks split the gutter with their neighbours as before.
+        let later = compute_block_geometry(
+            win_start,
+            win_end,
+            win_start + 30.0 * 60_000.0,
+            win_start + 60.0 * 60_000.0,
+        )
+        .expect("later program produces geometry");
+        assert_eq!(later.left_px, 30.0 * PX_PER_MINUTE + BLOCK_GAP_PX / 2.0);
+        assert_eq!(later.width_px, 30.0 * PX_PER_MINUTE - BLOCK_GAP_PX);
+        assert!(!later.clipped_left);
+
+        // A block starting with the window stands as far inside it, but keeps
+        // its rounded corners: only one that began earlier squares that edge.
+        let at_edge =
+            compute_block_geometry(win_start, win_end, win_start, win_start + 30.0 * 60_000.0)
+                .expect("program on the start edge produces geometry");
+        assert_eq!(at_edge.left_px, EDGE_INSET_PX);
+        assert!(!at_edge.clipped_left);
 
         assert!(
             compute_block_geometry(win_start, win_end, win_end, win_end + 30.0 * 60_000.0)
@@ -1907,5 +2331,63 @@ mod tests {
         assert_eq!(compute_airing_progress(100.0, 200.0, 300.0), None);
         assert_eq!(compute_airing_progress(300.0, 200.0, 300.0), None);
         assert_eq!(compute_airing_progress(250.0, 200.0, 300.0), Some(50.0));
+    }
+
+    #[test]
+    fn now_pill_steps_tick_labels_aside_only_where_they_meet() {
+        let width = 1800.0;
+        // Three minutes into the window the flag pill covers the first label.
+        assert!(tick_label_under_now_pill(
+            0.0,
+            false,
+            3.0 * PX_PER_MINUTE,
+            width
+        ));
+        // A quarter past, the centred pill sits between two labels.
+        assert!(!tick_label_under_now_pill(0.0, false, SLOT_PX / 2.0, width));
+        assert!(!tick_label_under_now_pill(
+            SLOT_PX,
+            false,
+            SLOT_PX / 2.0,
+            width
+        ));
+        // Just before the next half hour it reaches that tick's label.
+        assert!(tick_label_under_now_pill(
+            SLOT_PX,
+            false,
+            SLOT_PX - 10.0,
+            width
+        ));
+        // A day badge widens the label it belongs to.
+        assert!(!tick_label_under_now_pill(
+            SLOT_PX,
+            false,
+            SLOT_PX + 100.0,
+            width
+        ));
+        assert!(tick_label_under_now_pill(
+            SLOT_PX,
+            true,
+            SLOT_PX + 100.0,
+            width
+        ));
+    }
+
+    #[test]
+    fn tick_line_gives_way_only_where_the_now_guide_meets_it() {
+        assert!(tick_line_under_now(0.0, 0.4));
+        assert!(tick_line_under_now(SLOT_PX, SLOT_PX - 2.0));
+        assert!(!tick_line_under_now(0.0, 18.0));
+        assert!(!tick_line_under_now(SLOT_PX, SLOT_PX + 6.0));
+    }
+
+    #[test]
+    fn now_guide_stands_in_for_the_divider_only_at_the_window_start() {
+        assert_eq!(now_guide_draw_px(0.0, false), (1.0, true));
+        assert_eq!(now_guide_draw_px(0.6, false), (1.0, true));
+        assert_eq!(now_guide_draw_px(1.0, false), (1.0, false));
+        assert_eq!(now_guide_draw_px(42.0, false), (42.0, false));
+        // Scrolled sideways, the guide is under the channel column: the divider stays.
+        assert_eq!(now_guide_draw_px(0.0, true), (0.0, false));
     }
 }

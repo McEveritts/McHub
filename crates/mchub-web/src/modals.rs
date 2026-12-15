@@ -180,7 +180,7 @@ pub fn QuickConnectModal() -> impl IntoView {
         if cleaned.len() != 6 {
             result_msg.set(Some((
                 "bad".to_string(),
-                "Enter the 6-digit code displayed on your TV screen.".to_string(),
+                "Enter the 6‑digit code displayed on your TV screen.".to_string(),
             )));
             return;
         }
@@ -240,17 +240,17 @@ pub fn QuickConnectModal() -> impl IntoView {
                                 "Connect a TV"
                             </h2>
                             <p class="mh-dialog-sub">
-                                "Enter the 6-digit code shown on your TV screen."
+                                "Enter the 6‑digit code shown on your TV screen."
                             </p>
                         </div>
                         <button
                             type="button"
-                            class="af-v2-icon-btn af-v2-icon-btn--sm"
+                            class="af-v2-icon-btn"
                             data-variant="ghost"
                             aria-label="Close Connect a TV"
                             on:click=move |_| ctx.quick_connect_open.set(false)
                         >
-                            <Icon name=IconName::X class="af-icon--sm" />
+                            <Icon name=IconName::X class="af-icon" />
                         </button>
                     </div>
 
@@ -316,15 +316,15 @@ pub fn QuickConnectModal() -> impl IntoView {
                             >
                                 "Cancel"
                             </button>
+                            // Stays enabled while the code is incomplete: the dialog
+                            // keeps a visible primary, and submitting explains what
+                            // is missing (see `submit`) instead of a silent grey button.
                             <button
                                 type="submit"
                                 class="af-v2-btn-primary"
                                 disabled=move || {
                                     submitting.get()
                                         || status_info.get().is_some_and(|st| !st.enabled)
-                                        || code.with(|c| {
-                                            c.chars().filter(|ch| ch.is_ascii_digit()).count() < 6
-                                        })
                                 }
                             >
                                 <Icon name=IconName::Tv class="af-icon--sm" />
@@ -494,12 +494,12 @@ pub fn AnnouncementModal() -> impl IntoView {
                         </div>
                         <button
                             type="button"
-                            class="af-v2-icon-btn af-v2-icon-btn--sm"
+                            class="af-v2-icon-btn"
                             data-variant="ghost"
                             aria-label="Close announcements"
                             on:click=move |_| ctx.announcement_modal_open.set(false)
                         >
-                            <Icon name=IconName::X class="af-icon--sm" />
+                            <Icon name=IconName::X class="af-icon" />
                         </button>
                     </div>
 
@@ -853,6 +853,16 @@ pub fn AnnouncementBanner(
     let expanded = RwSignal::new(false);
     let last_ann_id = RwSignal::new(String::new());
     let alerted_ids = RwSignal::new(std::collections::HashSet::<String>::new());
+    // With a mouse the scroller reserves a scrollbar gutter, which an inline
+    // banner cannot paint: there the banner is pinned above the scroller so
+    // its fill runs to the window edge, like the top bar's.
+    let fine_pointer = web_sys::window()
+        .and_then(|w| {
+            w.match_media("(hover: hover) and (pointer: fine)")
+                .ok()
+                .flatten()
+        })
+        .is_some_and(|m| m.matches());
     let is_admin = Memo::new(move |_| {
         ctx.session
             .with(|s| s.as_ref().is_some_and(|x| x.user.is_admin))
@@ -912,7 +922,7 @@ pub fn AnnouncementBanner(
 
             visible.and_then(|ann| {
                 let is_critical = ann.tone == AnnouncementTone::Bad;
-                let should_pin = is_critical || route_full_bleed;
+                let should_pin = is_critical || route_full_bleed || fine_pointer;
                 if pinned_only && !should_pin {
                     return None;
                 }

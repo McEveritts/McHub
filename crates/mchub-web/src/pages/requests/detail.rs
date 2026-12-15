@@ -7,8 +7,8 @@ use mchub_models::{
 };
 use wasm_bindgen_futures::spawn_local;
 
-use crate::api::{format_runtime, get_json_cancellable, RequestCanceler};
-use crate::components::{Callout, Chip, EmptyState};
+use crate::api::{format_runtime, get_json_cancellable, initials, RequestCanceler};
+use crate::components::{is_youtube_url, Callout, Chip, EmptyState};
 use crate::icons::{Icon, IconName};
 
 use super::cards::{availability_4k_full_label, media_kind_icon, DetailSkeleton};
@@ -18,6 +18,7 @@ use super::{
     RequestModalTarget,
 };
 
+/// Same cast tile as the Library title page: photo (or initials) over name/role.
 #[component]
 fn CastCard(member: RequestCastMember) -> impl IntoView {
     let img_failed = RwSignal::new(false);
@@ -25,15 +26,16 @@ fn CastCard(member: RequestCastMember) -> impl IntoView {
     let name = member.name.clone();
     let name_attr = name.clone();
     let alt_name = name.clone();
+    let fallback_initials = initials(&name);
     let character = member.character.filter(|c| !c.trim().is_empty());
 
     view! {
-        <div class="mh-req-cast-card">
-            <div class="mh-req-cast-photo">
+        <article class="mh-cast-card">
+            <div class="mh-cast-photo">
                 {move || match (&profile_url, img_failed.get()) {
                     (Some(url), false) => view! {
                         <img
-                            class="mh-req-poster-img"
+                            class="mh-cast-img"
                             src=url.clone()
                             alt=alt_name.clone()
                             loading="lazy"
@@ -42,19 +44,21 @@ fn CastCard(member: RequestCastMember) -> impl IntoView {
                     }
                     .into_any(),
                     _ => view! {
-                        <div class="mh-req-poster-fallback">
-                            <Icon name=IconName::Users class="af-icon" />
-                        </div>
+                        <span class="mh-cast-initials" aria-hidden="true">
+                            {fallback_initials.clone()}
+                        </span>
                     }
                     .into_any(),
                 }}
             </div>
-            <div class="mh-req-cast-name" title=name_attr>{name}</div>
-            {character.map(|role| {
-                let role_attr = role.clone();
-                view! { <div class="mh-req-cast-role" title=role_attr>{role}</div> }
-            })}
-        </div>
+            <div class="mh-cast-copy">
+                <div class="mh-cast-name" title=name_attr>{name}</div>
+                {character.map(|role| {
+                    let role_attr = role.clone();
+                    view! { <div class="mh-cast-role" title=role_attr>{role}</div> }
+                })}
+            </div>
+        </article>
     }
 }
 
@@ -132,7 +136,7 @@ pub fn TitleDetailView(
             <div class="mh-req-back-row">
                 <button
                     type="button"
-                    class="af-v2-btn af-v2-btn--sm"
+                    class="af-v2-btn af-v2-btn--sm mh-title-back-btn"
                     data-variant="ghost"
                     on:click=move |_| ctx.navigate("/requests")
                 >
@@ -216,39 +220,37 @@ pub fn TitleDetailView(
                 let tagline = d.tagline.clone().filter(|t| !t.trim().is_empty());
                 let overview = (!d.overview.trim().is_empty()).then(|| d.overview.clone());
 
-                let mut meta_items: Vec<String> = vec![kind_label.to_string()];
-                if let Some(year) = d.year {
-                    meta_items.push(year.to_string());
-                }
-                if let Some(mins) = d.runtime_mins {
-                    let rt = format_runtime(mins);
-                    if !rt.is_empty() {
-                        meta_items.push(rt);
-                    }
-                }
-                if let Some(rating) = d
+                // Same meta row as the library title page: separate items,
+                // the content rating as a small chip, then the star score.
+                let meta_year = d.year.map(|year| year.to_string());
+                let meta_content_rating = d
                     .content_rating
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                {
-                    meta_items.push(rating.to_string());
-                }
-                if let Some(seasons) = d.number_of_seasons.filter(|&n| n > 0) {
-                    meta_items.push(if seasons == 1 {
-                        "1 season".to_string()
-                    } else {
-                        format!("{seasons} seasons")
-                    });
-                }
-                if let Some(status_txt) = d
+                    .map(str::to_string);
+                let meta_seasons =
+                    d.number_of_seasons
+                        .filter(|&n| n > 0)
+                        .map(|seasons| {
+                            if seasons == 1 {
+                                "1 season".to_string()
+                            } else {
+                                format!("{seasons} seasons")
+                            }
+                        });
+                let meta_runtime = d
+                    .runtime_mins
+                    .map(format_runtime)
+                    .filter(|rt| !rt.is_empty());
+                // "Released" is the expected state for a requestable title, so only the
+                // informative production states ("In Production", "Planned", …) are shown.
+                let meta_status = d
                     .status_text
                     .as_deref()
                     .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    meta_items.push(status_txt.to_string());
-                }
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("released"))
+                    .map(str::to_string);
                 let score = d.vote_average.filter(|&v| v > 0.0);
 
                 let avail = d.availability;
@@ -359,35 +361,49 @@ pub fn TitleDetailView(
                             </div>
 
                             <div class="mh-req-detail-info">
-                                <h2 class="mh-req-detail-title">{d.title.clone()}</h2>
-
-                                {tagline.map(|t| view! {
-                                    <p class="mh-req-detail-tagline">{t}</p>
-                                })}
+                                <div class="mh-title-eyebrow">{kind_label}</div>
+                                <h1 class="mh-req-detail-title">{d.title.clone()}</h1>
 
                                 <div class="mh-req-detail-meta">
-                                    <span>{meta_items.join(" · ")}</span>
+                                    {meta_year.map(|yr| view! {
+                                        <span class="mh-title-meta-item">{yr}</span>
+                                    })}
+                                    {meta_content_rating.map(|r| view! {
+                                        <span class="mh-title-meta-item mh-title-cert">{r}</span>
+                                    })}
                                     {score.map(|r| view! {
-                                        <span class="mh-req-card-rating">
-                                            <span class="af-sr-only">"TMDB rating "</span>
+                                        <span
+                                            class="mh-title-meta-item mh-title-rating"
+                                            title=format!("Rated {r:.1} out of 10 on TMDB")
+                                        >
                                             <Icon name=IconName::Star class="af-icon--sm" />
+                                            <span class="af-sr-only">"TMDB rating "</span>
                                             <span>{format!("{r:.1}")}</span>
                                         </span>
                                     })}
+                                    {meta_seasons.map(|sc| view! {
+                                        <span class="mh-title-meta-item">{sc}</span>
+                                    })}
+                                    {meta_runtime.map(|rt| view! {
+                                        <span class="mh-title-meta-item">{rt}</span>
+                                    })}
+                                    {meta_status.map(|st| view! {
+                                        <span class="mh-title-meta-item">{st}</span>
+                                    })}
+                                    // Availability closes the facts row instead of taking a row of its own.
+                                    {(show_std_chip || show_4k_chip).then(|| view! {
+                                        <span class="mh-req-detail-badges">
+                                            {show_std_chip.then(|| view! {
+                                                <Chip small=true tone=avail.tone()>{avail.label()}</Chip>
+                                            })}
+                                            {show_4k_chip.then(|| view! {
+                                                <Chip small=true tone=avail_4k.tone()>
+                                                    {availability_4k_full_label(avail_4k)}
+                                                </Chip>
+                                            })}
+                                        </span>
+                                    })}
                                 </div>
-
-                                {(show_std_chip || show_4k_chip).then(|| view! {
-                                    <div class="mh-req-detail-badges">
-                                        {show_std_chip.then(|| view! {
-                                            <Chip tone=avail.tone()>{avail.label()}</Chip>
-                                        })}
-                                        {show_4k_chip.then(|| view! {
-                                            <Chip tone=avail_4k.tone()>
-                                                {availability_4k_full_label(avail_4k)}
-                                            </Chip>
-                                        })}
-                                    </div>
-                                })}
 
                                 {(!genres.is_empty()).then(|| view! {
                                     <div class="mh-req-genres">
@@ -398,11 +414,19 @@ pub fn TitleDetailView(
                                     </div>
                                 })}
 
+                                {tagline.map(|t| view! {
+                                    <p class="mh-req-detail-tagline">{t}</p>
+                                })}
+
+                                {overview.map(|ov| view! {
+                                    <p class="mh-req-detail-overview">{ov}</p>
+                                })}
+
                                 <div class="mh-req-detail-actions">
                                     {watch_item_id.clone().map(|id| view! {
                                         <button
                                             type="button"
-                                            class="af-v2-btn-primary"
+                                            class="af-v2-btn-primary mh-title-play-btn"
                                             on:click=move |_| ctx.open_watch(&id)
                                         >
                                             <Icon name=IconName::Play class="af-icon--sm" />
@@ -413,7 +437,7 @@ pub fn TitleDetailView(
                                     {is_blocklisted.then(|| view! {
                                         <button
                                             type="button"
-                                            class="af-v2-btn"
+                                            class="af-v2-btn mh-title-action-btn"
                                             disabled=true
                                         >
                                             <Icon name=IconName::Ban class="af-icon--sm" />
@@ -423,9 +447,9 @@ pub fn TitleDetailView(
 
                                     {can_req_std.then(|| {
                                         let cls = if !has_watch {
-                                            "af-v2-btn-primary"
+                                            "af-v2-btn-primary mh-title-play-btn"
                                         } else {
-                                            "af-v2-btn"
+                                            "af-v2-btn mh-title-action-btn"
                                         };
                                         let target_detail = detail_for_std.clone();
                                         view! {
@@ -447,9 +471,9 @@ pub fn TitleDetailView(
 
                                     {can_req_4k.then(|| {
                                         let cls = if !has_watch && !can_req_std {
-                                            "af-v2-btn-primary"
+                                            "af-v2-btn-primary mh-title-play-btn"
                                         } else {
-                                            "af-v2-btn"
+                                            "af-v2-btn mh-title-action-btn"
                                         };
                                         let target_detail = detail_for_4k.clone();
                                         view! {
@@ -469,66 +493,83 @@ pub fn TitleDetailView(
                                         }
                                     })}
 
-                                    <button
-                                        type="button"
-                                        class="af-v2-btn"
-                                        data-variant="ghost"
-                                        on:click=move |_| {
-                                            ctx.open_discuss_with_media_ref(MediaRef {
-                                                item_id: chat_watch_id.clone(),
-                                                title: chat_title.clone(),
-                                                kind: chat_kind,
-                                                subtitle: None,
-                                                year: chat_year,
-                                                tmdb_id: Some(chat_tmdb_id),
-                                            });
-                                        }
-                                    >
-                                        <Icon name=IconName::MessageSquare class="af-icon--sm" />
-                                        <span>"Chat about this"</span>
-                                    </button>
-
-                                    {can_report.then(|| {
-                                        let r_id = issue_watch_id.clone();
-                                        let r_title = issue_title.clone();
-                                        let r_detail = issue_detail.clone();
+                                    // Same trailer button as a library title: film icon,
+                                    // with a trailing arrow because it opens another site,
+                                    // and "YouTube trailer" when that site is YouTube.
+                                    {trailer_url.map(|url| {
+                                        let label = if is_youtube_url(&url) {
+                                            "YouTube trailer"
+                                        } else {
+                                            "Watch trailer"
+                                        };
+                                        let aria = format!("{label} (opens in a new tab)");
                                         view! {
-                                            <button
-                                                type="button"
-                                                class="af-v2-btn"
-                                                data-variant="ghost"
-                                                on:click=move |_| {
-                                                    ctx.open_issue_for_title(
-                                                        issue_kind,
-                                                        r_id.clone(),
-                                                        r_title.clone(),
-                                                        r_detail.clone(),
-                                                    );
-                                                }
+                                            <a
+                                                class="af-v2-btn mh-title-action-btn"
+                                                href=url
+                                                title=aria.clone()
+                                                aria-label=aria
+                                                target="_blank"
+                                                rel="noopener noreferrer"
                                             >
-                                                <Icon name=IconName::CircleAlert class="af-icon--sm" />
-                                                <span>"Report a problem"</span>
-                                            </button>
+                                                <Icon name=IconName::Film class="af-icon--sm" />
+                                                <span>{label}</span>
+                                                <Icon
+                                                    name=IconName::ExternalLink
+                                                    class="af-icon--sm mh-btn-external"
+                                                />
+                                            </a>
                                         }
                                     })}
 
-                                    {trailer_url.map(|url| view! {
-                                        <a
-                                            class="af-v2-btn"
-                                            data-variant="ghost"
-                                            href=url
-                                            target="_blank"
-                                            rel="noopener noreferrer"
+                                    // As on a library title, the quieter actions trail as square
+                                    // icon buttons, so the row stays one primary and filled
+                                    // secondaries with no third button weight.
+                                    <div class="mh-title-toggles">
+                                        <button
+                                            type="button"
+                                            class="af-v2-btn mh-title-action-btn mh-title-toggle-btn"
+                                            aria-label="Chat about this"
+                                            title="Chat about this"
+                                            on:click=move |_| {
+                                                ctx.open_discuss_with_media_ref(MediaRef {
+                                                    item_id: chat_watch_id.clone(),
+                                                    title: chat_title.clone(),
+                                                    kind: chat_kind,
+                                                    subtitle: None,
+                                                    year: chat_year,
+                                                    tmdb_id: Some(chat_tmdb_id),
+                                                });
+                                            }
                                         >
-                                            <Icon name=IconName::ExternalLink class="af-icon--sm" />
-                                            <span>"Watch trailer"</span>
-                                        </a>
-                                    })}
-                                </div>
+                                            <Icon name=IconName::MessageSquare class="af-icon--sm" />
+                                        </button>
 
-                                {overview.map(|ov| view! {
-                                    <p class="mh-req-detail-overview">{ov}</p>
-                                })}
+                                        {can_report.then(|| {
+                                            let r_id = issue_watch_id.clone();
+                                            let r_title = issue_title.clone();
+                                            let r_detail = issue_detail.clone();
+                                            view! {
+                                                <button
+                                                    type="button"
+                                                    class="af-v2-btn mh-title-action-btn mh-title-toggle-btn"
+                                                    aria-label="Report a problem"
+                                                    title="Report a problem"
+                                                    on:click=move |_| {
+                                                        ctx.open_issue_for_title(
+                                                            issue_kind,
+                                                            r_id.clone(),
+                                                            r_title.clone(),
+                                                            r_detail.clone(),
+                                                        );
+                                                    }
+                                                >
+                                                    <Icon name=IconName::TriangleAlert class="af-icon--sm" />
+                                                </button>
+                                            }
+                                        })}
+                                    </div>
+                                </div>
                             </div>
                         </div>
                     </div>
@@ -632,7 +673,7 @@ pub fn TitleDetailView(
                             <div class="mh-req-shelf-head">
                                 <h3 class="mh-req-shelf-title">"Cast"</h3>
                             </div>
-                            <div class="mh-req-cast-rail">
+                            <div class="mh-cast-strip">
                                 {cast_members
                                     .into_iter()
                                     .map(|member| view! { <CastCard member=member /> })

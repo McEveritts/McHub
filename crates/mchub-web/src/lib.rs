@@ -121,20 +121,6 @@ impl Route {
         }
     }
 
-    pub fn subtitle(self) -> &'static str {
-        match self {
-            Route::Home => "Continue watching, library search, and live TV",
-            Route::Requests => "Ask for movies and TV shows",
-            Route::Library => "Browse movies, shows, collections, and favorites",
-            Route::Epg => "Live TV timetable and upcoming broadcasts",
-            Route::Discuss => "Show talk and community channels",
-            Route::Issues => "Report playback problems and track fixes",
-            Route::Guide => "Connect your TV, phone, or computer",
-            Route::Login => "Sign in with your media account",
-            Route::Watch => "Play movies, shows, and live TV in McHub",
-        }
-    }
-
     pub fn is_full_bleed(self) -> bool {
         matches!(self, Route::Discuss | Route::Watch)
     }
