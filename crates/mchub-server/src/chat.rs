@@ -2112,6 +2112,50 @@ async fn handle_ws(state: Arc<AppState>, mut auth: AuthUser, mut socket: WebSock
                                     }
                                 }
                             }
+                            Ok(WsClientEvent::TubeProgress {
+                                video_id,
+                                position_secs,
+                                duration_secs,
+                                title,
+                                channel_id,
+                                channel_name,
+                                device_id,
+                            }) => {
+                                if mchub_models::is_valid_yt_video_id(&video_id) {
+                                    let pos = position_secs.max(0) as f64;
+                                    let dur = duration_secs.max(0) as f64;
+                                    let completed = dur > 0.0
+                                        && (pos / dur >= 0.90 || (dur - pos) <= 30.0);
+                                    let db = state.db.clone();
+                                    let uid_c = uid.clone();
+                                    let vid_c = video_id.clone();
+                                    let dev_c = device_id.clone();
+                                    let _ = tokio::task::spawn_blocking(move || {
+                                        let _ = db.upsert_tube_watch_progress(
+                                            &uid_c,
+                                            &vid_c,
+                                            pos,
+                                            dur,
+                                            completed,
+                                            title.as_deref(),
+                                            channel_id.as_deref(),
+                                            channel_name.as_deref(),
+                                            &dev_c,
+                                        );
+                                    })
+                                    .await;
+                                    state.chat.send_to_user(
+                                        &uid,
+                                        WsServerEvent::TubeProgressUpdated {
+                                            video_id,
+                                            position_secs: position_secs.max(0),
+                                            duration_secs: duration_secs.max(0),
+                                            completed,
+                                            origin_device_id: device_id,
+                                        },
+                                    );
+                                }
+                            }
                             Err(_) => {
                                 if send_ws_event(
                                     &mut socket,

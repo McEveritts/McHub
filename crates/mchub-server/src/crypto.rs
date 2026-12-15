@@ -28,6 +28,7 @@ const TAG_LEN: usize = 16;
 pub struct Crypto {
     cipher: Arc<Aes256Gcm>,
     legacy_ciphers: Vec<Arc<Aes256Gcm>>,
+    signing_key: Arc<Zeroizing<[u8; 32]>>,
     passphrase_salt_hex: Option<String>,
 }
 
@@ -115,9 +116,15 @@ impl Crypto {
     ) -> Self {
         let cipher = build_cipher(key);
         let legacy_ciphers = legacy_keys.iter().map(|lk| build_cipher(lk)).collect();
+        let mut signing_hasher = Sha256::new();
+        signing_hasher.update(b"mchub-deterministic-signing-subkey-v1:");
+        signing_hasher.update(key);
+        let mut signing_raw = [0u8; 32];
+        signing_raw.copy_from_slice(&signing_hasher.finalize());
         Self {
             cipher,
             legacy_ciphers,
+            signing_key: Arc::new(Zeroizing::new(signing_raw)),
             passphrase_salt_hex,
         }
     }
@@ -195,6 +202,38 @@ impl Crypto {
         hasher.update(token_hash.as_bytes());
         let digest = hasher.finalize();
         hex::encode(&digest[..16])
+    }
+
+    /// Computes a deterministic 128-bit keyed MAC (32 lowercase hex chars) using a
+    /// domain-separated SHA-256 HMAC subkey derived from the server master key.
+    /// Used for cookie-free signed proxy URLs (such as YouTube thumbnails/avatars).
+    pub fn sign_deterministic_hex(&self, domain: &str, payload: &str) -> String {
+        let mut inner = [0x36u8; 64];
+        let mut outer = [0x5cu8; 64];
+        for (i, &b) in self.signing_key.iter().enumerate() {
+            inner[i] ^= b;
+            outer[i] ^= b;
+        }
+        let mut ih = Sha256::new();
+        ih.update(inner);
+        ih.update(domain.as_bytes());
+        ih.update(b":");
+        ih.update(payload.as_bytes());
+        let inner_digest = ih.finalize();
+
+        let mut oh = Sha256::new();
+        oh.update(outer);
+        oh.update(inner_digest);
+        let mac = oh.finalize();
+        hex::encode(&mac[..16])
+    }
+
+    /// Constant-time verification of a `sign_deterministic_hex` signature.
+    pub fn verify_deterministic_hex(&self, domain: &str, payload: &str, sig_hex: &str) -> bool {
+        use subtle::ConstantTimeEq;
+        let expected = self.sign_deterministic_hex(domain, payload);
+        expected.len() == sig_hex.len()
+            && bool::from(expected.as_bytes().ct_eq(sig_hex.as_bytes()))
     }
 }
 

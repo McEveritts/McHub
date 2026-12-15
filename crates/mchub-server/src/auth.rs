@@ -667,9 +667,25 @@ async fn login_handler(
     }
 
     let seerr = build_seerr_status(&state.config, &session_record);
+    let tube_allowed = {
+        let db = state.db.clone();
+        let uid = user.id.clone();
+        tokio::task::spawn_blocking(move || db.is_user_tube_enabled(&uid))
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or(true)
+    };
+    let tube = mchub_models::TubeStatus {
+        enabled: state.config.tube.enabled,
+        allowed: state.config.tube.enabled && tube_allowed,
+        demo_mode: state.config.demo_mode,
+        max_height: state.config.tube.max_height,
+    };
     let payload = SessionResponse {
         user,
         seerr,
+        tube,
         demo_mode: state.config.demo_mode && state.config.jellyfin_url.is_none(),
         jellyfin_public_url: state
             .config
@@ -780,9 +796,25 @@ async fn me_handler(State(state): State<Arc<AppState>>, mut auth: AuthUser) -> A
     crate::jellyfin::revalidate_session(&state, &mut auth, false).await?;
 
     let seerr = build_seerr_status(&state.config, &auth.session);
+    let tube_allowed = {
+        let db = state.db.clone();
+        let uid = auth.session.user.id.clone();
+        tokio::task::spawn_blocking(move || db.is_user_tube_enabled(&uid))
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or(true)
+    };
+    let tube = mchub_models::TubeStatus {
+        enabled: state.config.tube.enabled,
+        allowed: state.config.tube.enabled && tube_allowed,
+        demo_mode: state.config.demo_mode,
+        max_height: state.config.tube.max_height,
+    };
     let payload = SessionResponse {
         user: auth.session.user,
         seerr,
+        tube,
         demo_mode: state.config.demo_mode && state.config.jellyfin_url.is_none(),
         jellyfin_public_url: state
             .config

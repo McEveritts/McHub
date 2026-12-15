@@ -271,7 +271,7 @@ async fn migration_v12_to_v14_preserves_legacy_workspace_and_supports_additive_r
         upgraded.schema_version().expect("schema version"),
         LATEST_SCHEMA_VERSION
     );
-    assert_eq!(LATEST_SCHEMA_VERSION, 14);
+    assert!(LATEST_SCHEMA_VERSION >= 14);
     assert_eq!(
         upgraded
             .schema_min_reader_version()

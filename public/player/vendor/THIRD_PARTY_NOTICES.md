@@ -43,6 +43,12 @@ directory and is never required to build or run McHub.
   - The inline worker body returned by `createWorkerScript()` in `dist/ts/worker.js` is extracted verbatim to `libbitsub-1.13.3/libbitsub-worker.js`, and `initializeWorker()` instantiates it via `new Worker(new URL('./libbitsub-worker.js', import.meta.url).href, { type: 'module' })` instead of a `blob:` URL so McHub's strict `worker-src 'self'` CSP stays intact with zero violations.
   - Relative `../../pkg/` and `../../pkg-compat/` dynamic import and asset URLs in `dist/ts/wasm.js` are rewritten to `./pkg/` and `./pkg-compat/` alongside `libbitsub.mjs`.
 
+### shaka-player 5.3.8
+- **License:** Apache-2.0 (`shaka-player-5.3.8/LICENSE`)
+- **Upstream:** https://github.com/shaka-project/shaka-player/tree/v5.3.8
+- **Tarball:** https://registry.npmjs.org/shaka-player/-/shaka-player-5.3.8.tgz
+- **Notes:** `dist/shaka-player.compiled.js` (core player without Shaka UI, using native `NativeTextDisplayer` captions) copied verbatim for lazy-loaded DASH/ManagedMediaSource playback in McHub's native YouTube frontend.
+
 ## File Inventory
 
 | File | Bytes | SHA-256 |
@@ -71,3 +77,5 @@ directory and is never required to build or run McHub.
 | `libbitsub-1.13.3/pkg/libbitsub.js` | 39756 | `3030591b1de77b062b8792cc9070163d7e0d255d18a222502da621abf5b40462` |
 | `libbitsub-1.13.3/pkg-compat/libbitsub_bg.wasm` | 164082 | `63acef67e96539dadd02315de054e654e8a06186744361c8d64654c4cd332331` |
 | `libbitsub-1.13.3/pkg-compat/libbitsub.js` | 42756 | `87ba5afae09cbd43647e26a8276176b0fe50499549909153e9b4a364851dc163` |
+| `shaka-player-5.3.8/shaka-player.compiled.js` | 894600 | `df0bcfdc9775be4c886fef2015e9fe0e94df244073d166785b19ac92dd524ac0` |
+| `shaka-player-5.3.8/LICENSE` | 14924 | `20ce2eba547fd0a8c4023511c003eabe510982a335cccd4e270f1f55ffbd2250` |

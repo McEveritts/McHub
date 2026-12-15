@@ -1,0 +1,1116 @@
+//! Shared data transfer objects, preference schemas, and validators for McHub's
+//! native self-contained Rust YouTube frontend & engine (`/api/hub/tube/*`).
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+pub const TUBE_MAX_SUBSCRIPTIONS: usize = 2_000;
+pub const TUBE_MAX_HISTORY_ITEMS: usize = 20_000;
+pub const TUBE_MAX_BLOCKED_CHANNELS: usize = 1_000;
+pub const TUBE_MAX_KEYWORD_FILTERS: usize = 200;
+pub const TUBE_MAX_REGEX_FILTERS: usize = 50;
+pub const TUBE_MAX_REGEX_CHARS: usize = 200;
+pub const TUBE_MAX_PREFS_BYTES: usize = 32 * 1024;
+pub const TUBE_MAX_PLAYLIST_TITLE_CHARS: usize = 120;
+pub const TUBE_MAX_PLAYLIST_DESC_CHARS: usize = 500;
+pub const TUBE_MAX_GROUP_NAME_CHARS: usize = 60;
+pub const TUBE_MAX_IMPORT_BATCH_ITEMS: usize = 1_000;
+pub const TUBE_PARTY_CODE_LEN: usize = 6;
+
+pub const SPONSORBLOCK_CATEGORIES: [&str; 10] = [
+    "sponsor",
+    "selfpromo",
+    "interaction",
+    "intro",
+    "outro",
+    "preview",
+    "music_offtopic",
+    "filler",
+    "poi_highlight",
+    "exclusive_access",
+];
+
+pub fn is_valid_yt_video_id(id: &str) -> bool {
+    id.len() == 11
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+pub fn is_valid_yt_channel_id(id: &str) -> bool {
+    id.len() == 24
+        && id.starts_with("UC")
+        && id[2..]
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+pub fn is_valid_yt_playlist_id(id: &str) -> bool {
+    (10..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+pub fn is_valid_yt_handle(raw: &str) -> bool {
+    let Some(rest) = raw.strip_prefix('@') else {
+        return false;
+    };
+    (3..=60).contains(&rest.len())
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+pub fn is_safe_tube_party_code(code: &str) -> bool {
+    code.len() == TUBE_PARTY_CODE_LEN
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TubeStatus {
+    /// Server-wide feature enabled flag (`TUBE_ENABLED`).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Per-user access flag (`users.tube_enabled`, default true).
+    #[serde(default)]
+    pub allowed: bool,
+    /// True when serving built-in demo YouTube fixtures.
+    #[serde(default)]
+    pub demo_mode: bool,
+    /// Configured quality cap (`0` = Auto / uncapped).
+    #[serde(default)]
+    pub max_height: u16,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TubeAccessUpdateRequest {
+    pub enabled: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum TubeVideoKind {
+    #[default]
+    Video,
+    Short,
+    Live,
+    Upcoming,
+    #[serde(other)]
+    Unknown,
+}
+
+impl TubeVideoKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Video => "video",
+            Self::Short => "short",
+            Self::Live => "live",
+            Self::Upcoming => "upcoming",
+            Self::Unknown => "video",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "short" | "shorts" => Self::Short,
+            "live" => Self::Live,
+            "upcoming" | "premiere" => Self::Upcoming,
+            _ => Self::Video,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct TubeVideoSummary {
+    pub video_id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dearrow_title: Option<String>,
+    pub channel_id: String,
+    pub channel_name: String,
+    #[serde(default)]
+    pub channel_verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_avatar_url: Option<String>,
+    pub thumbnail_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dearrow_thumbnail_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub views: Option<u64>,
+    #[serde(default)]
+    pub kind: TubeVideoKind,
+    #[serde(default)]
+    pub is_members_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watched_secs: Option<f64>,
+    #[serde(default)]
+    pub completed: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TubeChannelSummary {
+    pub channel_id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_url: Option<String>,
+    #[serde(default)]
+    pub verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscriber_count_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description_snippet: Option<String>,
+    #[serde(default)]
+    pub subscribed: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct TubeChannelDetail {
+    pub channel: TubeChannelSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub banner_url: Option<String>,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub tab: String,
+    #[serde(default)]
+    pub videos: Vec<TubeVideoSummary>,
+    #[serde(default)]
+    pub playlists: Vec<TubeRemotePlaylistSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct TubeChapter {
+    pub title: String,
+    pub start_secs: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail_url: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TubeCaptionTrack {
+    pub lang: String,
+    pub label: String,
+    #[serde(default)]
+    pub is_auto: bool,
+    pub vtt_url: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct TubeStoryboardSpec {
+    pub frame_width: u32,
+    pub frame_height: u32,
+    pub cols: u32,
+    pub rows: u32,
+    pub interval_secs: f64,
+    #[serde(default)]
+    pub sheet_urls: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TubeAudioTrackOption {
+    pub id: String,
+    pub lang: String,
+    pub label: String,
+    #[serde(default)]
+    pub is_original: bool,
+    #[serde(default)]
+    pub is_drc: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TubeQualityOption {
+    pub height: u16,
+    pub fps: u16,
+    pub codec: String,
+    pub label: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum SponsorAction {
+    AutoSkip,
+    #[default]
+    ManualPrompt,
+    Mute,
+    ShowOnly,
+    Off,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct SponsorSegment {
+    pub uuid: String,
+    pub category: String,
+    pub action_type: String,
+    pub start_secs: f64,
+    pub end_secs: f64,
+    #[serde(default)]
+    pub video_duration: f64,
+    #[serde(default)]
+    pub votes: i64,
+    #[serde(default)]
+    pub locked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SponsorVoteRequest {
+    pub uuid: String,
+    /// `1` = upvote, `0` = downvote, `20` = undo.
+    pub vote_type: i32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct SponsorSubmitRequest {
+    pub video_id: String,
+    pub start_secs: f64,
+    pub end_secs: f64,
+    pub category: String,
+    #[serde(default = "default_skip_action_type")]
+    pub action_type: String,
+    pub video_duration: f64,
+}
+
+fn default_skip_action_type() -> String {
+    "skip".to_string()
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct TubeWatchResponse {
+    pub video: TubeVideoSummary,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub like_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dislike_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload_date: Option<String>,
+    #[serde(default)]
+    pub is_live: bool,
+    #[serde(default)]
+    pub is_made_for_kids: bool,
+    #[serde(default)]
+    pub client_used: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mpd_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hls_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progressive_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_only_url: Option<String>,
+    pub expires_at: String,
+    #[serde(default)]
+    pub audio_tracks: Vec<TubeAudioTrackOption>,
+    #[serde(default)]
+    pub qualities: Vec<TubeQualityOption>,
+    #[serde(default)]
+    pub chapters: Vec<TubeChapter>,
+    #[serde(default)]
+    pub captions: Vec<TubeCaptionTrack>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storyboard: Option<TubeStoryboardSpec>,
+    #[serde(default)]
+    pub sponsor_segments: Vec<SponsorSegment>,
+    #[serde(default)]
+    pub ssai_suspected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_secs: Option<f64>,
+    #[serde(default)]
+    pub related: Vec<TubeVideoSummary>,
+    #[serde(default)]
+    pub subscribed: bool,
+    #[serde(default)]
+    pub in_watch_later: bool,
+    #[serde(default)]
+    pub liked: bool,
+    #[serde(default)]
+    pub playlist_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TubeComment {
+    pub id: String,
+    pub author: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_channel_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_avatar_url: Option<String>,
+    #[serde(default)]
+    pub is_channel_owner: bool,
+    #[serde(default)]
+    pub is_pinned: bool,
+    #[serde(default)]
+    pub is_hearted: bool,
+    pub text: String,
+    #[serde(default)]
+    pub published_text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub like_count_text: Option<String>,
+    #[serde(default)]
+    pub reply_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replies_cursor: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TubeCommentsResponse {
+    pub video_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_count_text: Option<String>,
+    #[serde(default)]
+    pub comments: Vec<TubeComment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TubeRemotePlaylistSummary {
+    pub playlist_id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_count: Option<u64>,
+    #[serde(default)]
+    pub saved: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "item_type", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
+pub enum TubeSearchItem {
+    Video(TubeVideoSummary),
+    Channel(TubeChannelSummary),
+    Playlist(TubeRemotePlaylistSummary),
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct TubeSearchResponse {
+    pub query: String,
+    #[serde(default)]
+    pub filter: String,
+    #[serde(default)]
+    pub items: Vec<TubeSearchItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+    #[serde(default)]
+    pub filtered_out: usize,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TubeSuggestionsResponse {
+    pub query: String,
+    #[serde(default)]
+    pub suggestions: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TubeResolveResponse {
+    pub target_path: String,
+    pub kind: String,
+    pub id: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TubeFeedHealth {
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub rss_breaker_open: bool,
+    #[serde(default)]
+    pub stale_channels: usize,
+    #[serde(default)]
+    pub total_channels: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_poll_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct TubeFeedResponse {
+    #[serde(default)]
+    pub items: Vec<TubeVideoSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+    #[serde(default)]
+    pub health: TubeFeedHealth,
+    #[serde(default)]
+    pub filtered_out: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TubeSubscriptionItem {
+    pub channel_id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_url: Option<String>,
+    #[serde(default)]
+    pub verified: bool,
+    #[serde(default)]
+    pub notify: bool,
+    #[serde(default)]
+    pub group_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_upload_at: Option<String>,
+    pub subscribed_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TubeSubscribeRequest {
+    pub channel_id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub handle: Option<String>,
+    #[serde(default)]
+    pub avatar_url: Option<String>,
+    #[serde(default)]
+    pub verified: Option<bool>,
+    #[serde(default)]
+    pub notify: Option<bool>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TubeChannelGroup {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub sort_order: i32,
+    #[serde(default)]
+    pub channel_ids: Vec<String>,
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TubeChannelGroupRequest {
+    pub name: String,
+    #[serde(default)]
+    pub channel_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct TubeWatchHistoryItem {
+    pub video_id: String,
+    pub title: String,
+    pub channel_id: String,
+    pub channel_name: String,
+    pub thumbnail_url: String,
+    pub position_secs: f64,
+    pub duration_secs: f64,
+    #[serde(default)]
+    pub completed: bool,
+    pub watched_at: String,
+    #[serde(default)]
+    pub updated_by_device_id: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct TubeHistoryResponse {
+    #[serde(default)]
+    pub items: Vec<TubeWatchHistoryItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+    #[serde(default)]
+    pub paused: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct TubeProgressRequest {
+    pub video_id: String,
+    pub position_secs: f64,
+    pub duration_secs: f64,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub channel_id: Option<String>,
+    #[serde(default)]
+    pub channel_name: Option<String>,
+    #[serde(default)]
+    pub device_id: Option<String>,
+    #[serde(default)]
+    pub completed: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum TubePlaylistKind {
+    #[default]
+    User,
+    WatchLater,
+    Liked,
+    #[serde(other)]
+    Unknown,
+}
+
+impl TubePlaylistKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::WatchLater => "watch_later",
+            Self::Liked => "liked",
+            Self::Unknown => "user",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "watch_later" => Self::WatchLater,
+            "liked" => Self::Liked,
+            _ => Self::User,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TubePlaylistSummary {
+    pub id: String,
+    pub kind: TubePlaylistKind,
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    pub item_count: i64,
+    pub revision: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_video_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_thumbnail_url: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TubePlaylistItem {
+    pub video_id: String,
+    pub sort_key: i64,
+    pub title: String,
+    pub channel_id: String,
+    pub channel_name: String,
+    pub thumbnail_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_secs: Option<u64>,
+    pub added_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TubePlaylistDetail {
+    pub playlist: TubePlaylistSummary,
+    #[serde(default)]
+    pub items: Vec<TubePlaylistItem>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TubeCreatePlaylistRequest {
+    pub title: String,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TubeUpdatePlaylistRequest {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TubePlaylistItemAddRequest {
+    pub video_id: String,
+    pub title: String,
+    pub channel_id: String,
+    pub channel_name: String,
+    #[serde(default)]
+    pub duration_secs: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TubePlaylistItemReorderRequest {
+    pub video_id: String,
+    pub new_index: usize,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct TubeRemotePlaylistDetail {
+    pub playlist: TubeRemotePlaylistSummary,
+    #[serde(default)]
+    pub items: Vec<TubeVideoSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TubeQualityPref {
+    #[default]
+    Auto,
+    MaxHeight(u16),
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TubeCodecPref {
+    #[default]
+    Auto,
+    H264,
+    Vp9,
+    Av1,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TubeWatchedMode {
+    #[default]
+    Show,
+    Dim,
+    Hide,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TubeLayoutMode {
+    #[default]
+    Grid,
+    List,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct TubeSponsorBlockPrefs {
+    pub enabled: bool,
+    pub categories: BTreeMap<String, SponsorAction>,
+    pub min_segment_secs: f64,
+    pub undo_toast: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<String>,
+}
+
+impl Default for TubeSponsorBlockPrefs {
+    fn default() -> Self {
+        let mut categories = BTreeMap::new();
+        categories.insert("sponsor".to_string(), SponsorAction::AutoSkip);
+        categories.insert("selfpromo".to_string(), SponsorAction::ShowOnly);
+        categories.insert("interaction".to_string(), SponsorAction::ShowOnly);
+        categories.insert("exclusive_access".to_string(), SponsorAction::ShowOnly);
+        categories.insert("intro".to_string(), SponsorAction::ManualPrompt);
+        categories.insert("outro".to_string(), SponsorAction::ManualPrompt);
+        categories.insert("preview".to_string(), SponsorAction::ManualPrompt);
+        categories.insert("filler".to_string(), SponsorAction::ManualPrompt);
+        categories.insert("poi_highlight".to_string(), SponsorAction::ShowOnly);
+        categories.insert("music_offtopic".to_string(), SponsorAction::Off);
+        Self {
+            enabled: true,
+            categories,
+            min_segment_secs: 1.0,
+            undo_toast: true,
+            user_id: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct TubeFilterPrefs {
+    pub hide_shorts: bool,
+    pub hide_live: bool,
+    pub hide_upcoming: bool,
+    pub hide_members_only: bool,
+    pub watched: TubeWatchedMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_secs: Option<u64>,
+    #[serde(default)]
+    pub blocked_channels: Vec<String>,
+    #[serde(default)]
+    pub keywords: Vec<String>,
+    #[serde(default)]
+    pub regex: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct TubeDeArrowPrefs {
+    pub titles: bool,
+    pub thumbnails: bool,
+    pub return_dislikes: bool,
+}
+
+impl Default for TubeDeArrowPrefs {
+    fn default() -> Self {
+        Self {
+            titles: false,
+            thumbnails: false,
+            return_dislikes: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct TubePrefs {
+    pub version: u32,
+    pub autoplay: bool,
+    pub quality: TubeQualityPref,
+    pub codec: TubeCodecPref,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_lang: Option<String>,
+    pub captions_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub captions_lang: Option<String>,
+    pub captions_allow_auto: bool,
+    pub resume_enabled: bool,
+    pub history_paused: bool,
+    pub sponsorblock: TubeSponsorBlockPrefs,
+    pub filters: TubeFilterPrefs,
+    pub dearrow: TubeDeArrowPrefs,
+    pub layout: TubeLayoutMode,
+}
+
+impl Default for TubePrefs {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            autoplay: true,
+            quality: TubeQualityPref::Auto,
+            codec: TubeCodecPref::Auto,
+            audio_lang: None,
+            captions_enabled: false,
+            captions_lang: None,
+            captions_allow_auto: true,
+            resume_enabled: true,
+            history_paused: false,
+            sponsorblock: TubeSponsorBlockPrefs::default(),
+            filters: TubeFilterPrefs::default(),
+            dearrow: TubeDeArrowPrefs::default(),
+            layout: TubeLayoutMode::Grid,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct TubePrefsEnvelope {
+    pub prefs: TubePrefs,
+    pub revision: i64,
+    pub updated_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TubeImportChannelEntry {
+    pub channel_id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub handle: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TubeImportSubscriptionsRequest {
+    pub channels: Vec<TubeImportChannelEntry>,
+    #[serde(default)]
+    pub batch_index: usize,
+    #[serde(default = "default_one")]
+    pub total_batches: usize,
+}
+
+fn default_one() -> usize {
+    1
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TubeImportHistoryEntry {
+    pub video_id: String,
+    pub title: String,
+    #[serde(default)]
+    pub channel_id: Option<String>,
+    #[serde(default)]
+    pub channel_name: Option<String>,
+    pub watched_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TubeImportHistoryRequest {
+    pub items: Vec<TubeImportHistoryEntry>,
+    #[serde(default)]
+    pub batch_index: usize,
+    #[serde(default = "default_one")]
+    pub total_batches: usize,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TubeImportResult {
+    pub imported: usize,
+    pub skipped: usize,
+    pub total_count: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct TubeExportPayload {
+    pub exported_at: String,
+    pub version: u32,
+    #[serde(default)]
+    pub subscriptions: Vec<TubeSubscriptionItem>,
+    #[serde(default)]
+    pub groups: Vec<TubeChannelGroup>,
+    #[serde(default)]
+    pub playlists: Vec<TubePlaylistDetail>,
+    #[serde(default)]
+    pub history: Vec<TubeWatchHistoryItem>,
+    #[serde(default)]
+    pub prefs: TubePrefs,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TubePartyParticipant {
+    pub user_id: String,
+    pub username: String,
+    pub display_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_url: Option<String>,
+    #[serde(default)]
+    pub is_host: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct TubePartyRoomState {
+    pub code: String,
+    pub host_user_id: String,
+    pub video_id: String,
+    pub video_title: String,
+    #[serde(default)]
+    pub channel_name: String,
+    #[serde(default)]
+    pub is_paused: bool,
+    #[serde(default)]
+    pub position_secs: f64,
+    #[serde(default = "default_playback_rate")]
+    pub playback_rate: f64,
+    #[serde(default)]
+    pub shared_controls: bool,
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub updated_at_ms: i64,
+    #[serde(default)]
+    pub participants: Vec<TubePartyParticipant>,
+}
+
+fn default_playback_rate() -> f64 {
+    1.0
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct TubePartyCreateRequest {
+    pub video_id: String,
+    #[serde(default)]
+    pub video_title: Option<String>,
+    #[serde(default)]
+    pub channel_name: Option<String>,
+    #[serde(default)]
+    pub position_secs: Option<f64>,
+    #[serde(default)]
+    pub shared_controls: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TubePartyControlAction {
+    #[default]
+    Play,
+    Pause,
+    Seek,
+    ChangeVideo,
+    SetRate,
+    ToggleSharedControls,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct TubePartyControlRequest {
+    pub action: TubePartyControlAction,
+    #[serde(default)]
+    pub position_secs: Option<f64>,
+    #[serde(default)]
+    pub playback_rate: Option<f64>,
+    #[serde(default)]
+    pub video_id: Option<String>,
+    #[serde(default)]
+    pub video_title: Option<String>,
+    #[serde(default)]
+    pub channel_name: Option<String>,
+    #[serde(default)]
+    pub shared_controls: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TubeArchiveStatus {
+    #[default]
+    Queued,
+    Running,
+    Completed,
+    Failed,
+    #[serde(other)]
+    Unknown,
+}
+
+impl TubeArchiveStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Unknown => "queued",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "running" => Self::Running,
+            "completed" => Self::Completed,
+            "failed" => Self::Failed,
+            _ => Self::Queued,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TubeArchiveJob {
+    pub id: String,
+    pub user_id: String,
+    pub video_id: String,
+    pub title: String,
+    pub channel_name: String,
+    pub status: TubeArchiveStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_path: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TubeArchiveRequest {
+    pub video_id: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub channel_name: Option<String>,
+    #[serde(default)]
+    pub audio_only: Option<bool>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TubeClientHealthEntry {
+    pub client: String,
+    pub healthy: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backoff_until: Option<String>,
+    #[serde(default)]
+    pub consecutive_failures: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TubeAdminHealthResponse {
+    pub enabled: bool,
+    pub demo_mode: bool,
+    pub pot_configured: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pot_healthy: Option<bool>,
+    pub jsc_mode: String,
+    pub active_streams: usize,
+    pub cached_players: usize,
+    pub cached_channels: i64,
+    pub cached_videos: i64,
+    pub rss_breaker_open: bool,
+    #[serde(default)]
+    pub clients: Vec<TubeClientHealthEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_canary_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_canary_ok: Option<bool>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TubeAdminUserRow {
+    pub user_id: String,
+    pub username: String,
+    pub display_name: String,
+    pub is_admin: bool,
+    pub tube_enabled: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_youtube_ids_and_handles() {
+        assert!(is_valid_yt_video_id("dQw4w9WgXcQ"));
+        assert!(!is_valid_yt_video_id("short"));
+        assert!(!is_valid_yt_video_id("dQw4w9WgXc/"));
+        assert!(is_valid_yt_channel_id("UC_x5XG1OV2P6uZZ5FSM9Ttw"));
+        assert!(!is_valid_yt_channel_id("PL_x5XG1OV2P6uZZ5FSM9Ttw"));
+        assert!(is_valid_yt_playlist_id("PL590L5WQmH8dsxxjXuVgJ6"));
+        assert!(is_valid_yt_handle("@john.doe_1"));
+        assert!(!is_valid_yt_handle("john.doe"));
+    }
+
+    #[test]
+    fn prefs_deserialization_survives_unknown_variants_and_categories() {
+        let json = r#"{
+            "quality": "future_8k",
+            "codec": "vvc",
+            "sponsorblock": {
+                "enabled": true,
+                "categories": {
+                    "sponsor": "auto_skip",
+                    "brand_new_cat": "future_action"
+                }
+            }
+        }"#;
+        let prefs: TubePrefs = serde_json::from_str(json).expect("deserialize future prefs");
+        assert_eq!(prefs.quality, TubeQualityPref::Unknown);
+        assert_eq!(prefs.codec, TubeCodecPref::Unknown);
+        assert_eq!(
+            prefs.sponsorblock.categories.get("brand_new_cat"),
+            Some(&SponsorAction::Unknown)
+        );
+    }
+}
