@@ -8,6 +8,8 @@ services:
     # image: ghcr.io/mceveritts/mchub:latest
     container_name: mchub
     restart: unless-stopped
+    depends_on:
+      - pot-provider
     env_file:
       - .env
     environment:
@@ -15,6 +17,11 @@ services:
       MCHUB_BIND: "0.0.0.0:8080"
       MCHUB_DATA_DIR: "/data"
       MCHUB_DIST_DIR: "/app/dist"
+      # Wire the companion PO-token provider on the internal Compose network by default so
+      # YouTube BotGuard checks have proof-of-origin tokens (`mweb` fallback). Set
+      # `TUBE_POT_PROVIDER_URL=` (explicitly empty) in `.env` to disable.
+      TUBE_POT_PROVIDER_URL: "${TUBE_POT_PROVIDER_URL-http://pot-provider:4416}"
+      TUBE_POT_ALLOW_REMOTE: "${TUBE_POT_ALLOW_REMOTE-true}"
     ports:
       # Bound to loopback by default: put a TLS-terminating reverse proxy (Caddy or Nginx,
       # see deploy/Caddyfile.example and deploy/nginx.conf.example) in front of 127.0.0.1:8080,
@@ -31,6 +38,18 @@ services:
     security_opt:
       - no-new-privileges:true
     # Health checks inherit the image's built-in HEALTHCHECK so older tags stay compatible.
+
+  # Companion YouTube Proof-of-Origin (PO) token provider (bgutil-ytdlp-pot-provider).
+  # Kept strictly on the private Compose network (no published host port) so only McHub can reach it.
+  pot-provider:
+    image: brainicism/bgutil-ytdlp-pot-provider:latest
+    container_name: mchub-pot-provider
+    init: true
+    restart: unless-stopped
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
 
 volumes:
   mchub_data:

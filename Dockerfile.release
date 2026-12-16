@@ -30,7 +30,7 @@ ENV MCHUB_BIND=0.0.0.0:8080 \
     MCHUB_DIST_DIR=/app/dist \
     MCHUB_UPDATE_MODE=container \
     MCHUB_BUILD_CHANNEL=${MCHUB_BUILD_CHANNEL} \
-    RUST_LOG=mchub_server=info,tower_http=info
+    RUST_LOG=mchub_server=info,mchub_youtube=info,tower_http=info
 
 VOLUME ["/data"]
 EXPOSE 8080

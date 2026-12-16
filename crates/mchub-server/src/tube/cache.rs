@@ -196,6 +196,8 @@ impl ClientHealthRow {
                 .filter(|until| *until > now)
                 .and_then(unix_to_iso),
             consecutive_failures: self.consecutive_failures,
+            trips: 0,
+            role: None,
             last_error: self.last_error.clone(),
         }
     }
@@ -373,6 +375,13 @@ pub struct CachePruneStats {
 // Adaptive scheduling
 // ---------------------------------------------------------------------------------------------
 
+/// Subscription count threshold above which background feed intervals scale up
+/// smoothly so large imported lists (e.g. 2,000+ channels) stay polite to
+/// YouTube while small/medium subscription lists keep full speed.
+pub const FEED_SCALE_THRESHOLD_CHANNELS: usize = 150;
+/// Age threshold after which an inactive channel is treated as dormant (24h max).
+const POLL_DORMANT_AGE_SECS: i64 = 30 * 86_400;
+
 /// Adaptive feed poll interval: uploads `<24h` old poll every 15m, `<7d` every 60m, else 360m
 /// (unknown upload age = 60m). Failures back off exponentially (×2 per failure, max 24h) and
 /// `jitter_unit ∈ [-1, 1]` spreads the result by ±10%.
@@ -383,15 +392,55 @@ pub fn adaptive_poll_interval_secs_with_base(
     jitter_unit: f64,
     warm_secs: i64,
 ) -> i64 {
+    adaptive_poll_interval_secs_scaled(
+        last_upload_at,
+        now,
+        poll_failures,
+        jitter_unit,
+        warm_secs,
+        0,
+    )
+}
+
+/// Fleet-aware adaptive feed poll interval. When `active_channels` exceeds
+/// [`FEED_SCALE_THRESHOLD_CHANNELS`], intervals scale gently by `sqrt(N / 150)`
+/// (capped at `4×`, max 24h) and dormant channels (`> 30d` since last upload)
+/// settle to 24h so large subscription lists never trigger continuous InnerTube
+/// scraping. Normal subscription counts (`<= 150`) keep the exact unscaled cadence.
+pub fn adaptive_poll_interval_secs_scaled(
+    last_upload_at: Option<i64>,
+    now: i64,
+    poll_failures: u32,
+    jitter_unit: f64,
+    warm_secs: i64,
+    active_channels: usize,
+) -> i64 {
     let warm = warm_secs.clamp(15 * 60, 12 * 3_600);
     let hot = (warm / 4).max(POLL_HOT_SECS).min(warm);
     let cold = warm.saturating_mul(6).min(POLL_MAX_BACKOFF_SECS);
-    let base = match last_upload_at {
+    let dormant = if active_channels > FEED_SCALE_THRESHOLD_CHANNELS {
+        POLL_MAX_BACKOFF_SECS
+    } else if active_channels > 0 {
+        warm.saturating_mul(12).min(POLL_MAX_BACKOFF_SECS)
+    } else {
+        cold
+    };
+    let raw_base = match last_upload_at {
         Some(at) if now - at < 86_400 => hot,
         Some(at) if now - at < 7 * 86_400 => warm,
+        Some(at) if now - at > POLL_DORMANT_AGE_SECS => dormant,
         Some(_) => cold,
         None => warm,
     };
+    let scale = if active_channels > FEED_SCALE_THRESHOLD_CHANNELS {
+        ((active_channels as f64) / (FEED_SCALE_THRESHOLD_CHANNELS as f64))
+            .sqrt()
+            .clamp(1.0, 4.0)
+    } else {
+        1.0
+    };
+    let base = ((raw_base as f64) * scale).round() as i64;
+    let base = base.clamp(60, POLL_MAX_BACKOFF_SECS);
     let backoff = if poll_failures == 0 {
         base
     } else {
@@ -857,7 +906,18 @@ impl TubeCache {
         etag: Option<&str>,
         now: i64,
     ) -> ApiResult<i64> {
-        let next = self.reschedule_channel(channel_id, true, now)?;
+        self.record_rss_success_scaled(channel_id, etag, now, 0)
+    }
+
+    /// Fleet-aware variant of [`Self::record_rss_success`].
+    pub fn record_rss_success_scaled(
+        &self,
+        channel_id: &str,
+        etag: Option<&str>,
+        now: i64,
+        active_channels: usize,
+    ) -> ApiResult<i64> {
+        let next = self.reschedule_channel_scaled(channel_id, true, now, active_channels)?;
         let conn = self.conn()?;
         conn.execute(
             "INSERT INTO rss_cache (channel_id, etag, last_polled_at, next_poll_at, poll_failures, last_error)
@@ -875,7 +935,18 @@ impl TubeCache {
 
     /// Records a failed RSS fetch, bumps failure counters and reschedules with backoff.
     pub fn record_rss_failure(&self, channel_id: &str, error: &str, now: i64) -> ApiResult<i64> {
-        let next = self.reschedule_channel(channel_id, false, now)?;
+        self.record_rss_failure_scaled(channel_id, error, now, 0)
+    }
+
+    /// Fleet-aware variant of [`Self::record_rss_failure`].
+    pub fn record_rss_failure_scaled(
+        &self,
+        channel_id: &str,
+        error: &str,
+        now: i64,
+        active_channels: usize,
+    ) -> ApiResult<i64> {
+        let next = self.reschedule_channel_scaled(channel_id, false, now, active_channels)?;
         let conn = self.conn()?;
         conn.execute(
             "INSERT INTO rss_cache (channel_id, etag, last_polled_at, next_poll_at, poll_failures, last_error)
@@ -1043,6 +1114,17 @@ impl TubeCache {
 
     /// Computes and stores the channel's next adaptive poll time after a poll attempt.
     pub fn reschedule_channel(&self, channel_id: &str, success: bool, now: i64) -> ApiResult<i64> {
+        self.reschedule_channel_scaled(channel_id, success, now, 0)
+    }
+
+    /// Fleet-aware variant of [`Self::reschedule_channel`].
+    pub fn reschedule_channel_scaled(
+        &self,
+        channel_id: &str,
+        success: bool,
+        now: i64,
+        active_channels: usize,
+    ) -> ApiResult<i64> {
         let mut conn = self.conn()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute(
@@ -1061,12 +1143,13 @@ impl TubeCache {
             u32::try_from(failures.saturating_add(1)).unwrap_or(u32::MAX)
         };
         let next = now
-            + adaptive_poll_interval_secs_with_base(
+            + adaptive_poll_interval_secs_scaled(
                 last_upload,
                 now,
                 failures,
                 jitter_unit_for(channel_id, now),
                 self.warm_poll_secs,
+                active_channels,
             );
         tx.execute(
             "UPDATE tube_channels SET next_poll_at = ?2, poll_failures = ?3, updated_at = ?4
@@ -1952,6 +2035,33 @@ mod tests {
         );
         assert_eq!(adaptive_poll_interval_secs(Some(now), now, 0, 1.0), 990);
         assert_eq!(adaptive_poll_interval_secs(Some(now), now, 0, -1.0), 810);
+
+        // Fleet scaling preserves speed for <=150 channels and scales gently for large lists.
+        assert_eq!(
+            adaptive_poll_interval_secs_scaled(Some(now - 3_600), now, 0, 0.0, POLL_WARM_SECS, 80),
+            15 * 60
+        );
+        let large_hot = adaptive_poll_interval_secs_scaled(
+            Some(now - 3_600),
+            now,
+            0,
+            0.0,
+            POLL_WARM_SECS,
+            2_266,
+        );
+        assert!(
+            (45 * 60..=60 * 60).contains(&large_hot),
+            "hot interval for 2266 channels should stay ~1h: {large_hot}s"
+        );
+        let large_dormant = adaptive_poll_interval_secs_scaled(
+            Some(now - 60 * 86_400),
+            now,
+            0,
+            0.0,
+            POLL_WARM_SECS,
+            2_266,
+        );
+        assert_eq!(large_dormant, POLL_MAX_BACKOFF_SECS);
         let j = jitter_unit_for("UCabc", 42);
         assert!((-1.0..=1.0).contains(&j));
     }

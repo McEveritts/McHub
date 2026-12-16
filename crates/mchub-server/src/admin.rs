@@ -82,6 +82,7 @@ pub fn api_router() -> Router<Arc<AppState>> {
         .route("/channels/{slug}", patch(update_admin_channel))
         .route("/tube/health", get(get_tube_health))
         .route("/tube/canary", post(run_tube_canary))
+        .route("/tube/reset", post(reset_tube_breakers))
         .route("/tube/users", get(list_tube_users))
         .route("/tube/users/{user_id}", patch(update_tube_user_access))
         .nest("/updates", crate::updater::api_router())
@@ -824,13 +825,17 @@ async fn reorder_admin_channels(
 // Tube (native YouTube) administration
 // =============================================================================================
 
-/// `GET /api/hub/admin/tube/health`: engine, cache and stream health snapshot.
-async fn get_tube_health(
-    State(state): State<Arc<AppState>>,
-    mut auth: AuthUser,
-) -> ApiResult<Json<TubeAdminHealthResponse>> {
-    require_admin_revalidated(&state, &mut auth).await?;
+async fn build_tube_health(
+    state: &Arc<AppState>,
+    refresh_pot: bool,
+) -> ApiResult<TubeAdminHealthResponse> {
     let tube = &state.tube;
+    if refresh_pot && state.config.tube.enabled && !state.config.demo_mode {
+        let _ = tube
+            .engine
+            .pot_health_cached(std::time::Duration::from_secs(60))
+            .await;
+    }
     let engine = tube.engine.health();
     let cache = tube.cache.clone();
     let (cached_channels, cached_videos, cached_clients) =
@@ -849,21 +854,80 @@ async fn get_tube_health(
     } else {
         engine.clients.clone()
     };
-    Ok(Json(TubeAdminHealthResponse {
+    let last_canary = engine.last_canary.as_ref();
+    Ok(TubeAdminHealthResponse {
         enabled: state.config.tube.enabled,
         demo_mode: state.config.demo_mode,
         pot_configured: engine.pot_configured,
         pot_healthy: engine.pot_healthy,
-        jsc_mode: engine.jsc_mode.clone(),
+        pot_last_error: engine.pot_last_error,
+        jsc_mode: engine.jsc_mode,
         active_streams: tube.stream_guard.active_count(),
         cached_players: engine.cached_players,
+        cached_preprocessed_players: engine.cached_preprocessed_players,
         cached_channels,
         cached_videos,
         rss_breaker_open: tube.rss_breaker_open(),
+        rss_breaker_until: tube.rss_breaker_until_iso(),
+        feed_poll_paused_reason: tube.feed_poll_paused_reason().map(str::to_string),
         clients,
-        last_canary_at: engine.last_canary.as_ref().map(|c| c.checked_at.clone()),
-        last_canary_ok: engine.last_canary.as_ref().map(|c| c.ok),
-    }))
+        egress_family: Some(engine.egress_family),
+        player_id: engine.player_id,
+        visitor_data_age_secs: engine.visitor_data_age_secs,
+        last_canary_at: last_canary.map(|c| c.checked_at.clone()),
+        last_canary_ok: last_canary.map(|c| c.ok),
+        last_canary_error: last_canary.and_then(|c| c.error.clone()),
+        last_canary_client: last_canary.and_then(|c| c.client_used.clone()),
+        last_canary_latency_ms: last_canary.map(|c| c.latency_ms),
+    })
+}
+
+/// `GET /api/hub/admin/tube/health`: engine, cache and stream health snapshot.
+async fn get_tube_health(
+    State(state): State<Arc<AppState>>,
+    mut auth: AuthUser,
+) -> ApiResult<Json<TubeAdminHealthResponse>> {
+    require_admin_revalidated(&state, &mut auth).await?;
+    Ok(Json(build_tube_health(&state, true).await?))
+}
+
+/// `POST /api/hub/admin/tube/reset`: clears all InnerTube client & RSS circuit breakers.
+async fn reset_tube_breakers(
+    State(state): State<Arc<AppState>>,
+    mut auth: AuthUser,
+    headers: HeaderMap,
+    remote: auth::OptionalConnectInfo,
+) -> ApiResult<Json<TubeAdminHealthResponse>> {
+    require_admin_revalidated(&state, &mut auth).await?;
+    auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
+    if !state.config.tube.enabled {
+        return Err(ApiError::with_code(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "tube_disabled",
+            "YouTube is disabled on this server",
+        ));
+    }
+    let cleared_clients = state.tube.engine.reset_client_breakers();
+    let cleared_rss = state.tube.reset_rss_breaker();
+    let summary = format!(
+        "Reset YouTube cooldowns ({cleared_clients} client{}, RSS breaker {})",
+        if cleared_clients == 1 { "" } else { "s" },
+        if cleared_rss { "cleared" } else { "unchanged" }
+    );
+    let db = state.db.clone();
+    let actor = auth.session.user.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = db.record_audit(
+            Some(&actor),
+            "tube_breakers_reset",
+            "tube",
+            "breakers",
+            &summary,
+            None,
+        );
+    })
+    .await;
+    Ok(Json(build_tube_health(&state, true).await?))
 }
 
 /// `POST /api/hub/admin/tube/canary`: runs an end-to-end extraction + media probe.

@@ -196,6 +196,8 @@ pub struct EngineHealth {
     pub pot_configured: bool,
     /// Last observed PO-token provider health (`None` = never checked).
     pub pot_healthy: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pot_last_error: Option<String>,
     pub cached_players: usize,
     pub cached_watches: usize,
     pub cached_preprocessed_players: usize,
@@ -254,6 +256,8 @@ struct EngineInner {
     pot: Option<PotClient>,
     /// 0 = unknown, 1 = healthy, 2 = failing.
     pot_health: AtomicU8,
+    pot_last_error: Mutex<Option<String>>,
+    pot_checked_at: Mutex<Option<Instant>>,
     players: TtlCache<(String, String), Arc<ExtractedPlayer>>,
     watches: TtlCache<String, Arc<ExtractedWatch>>,
     handles: TtlCache<String, String>,
@@ -471,6 +475,8 @@ impl YouTubeEngine {
                 jsc,
                 pot,
                 pot_health: AtomicU8::new(0),
+                pot_last_error: Mutex::new(None),
+                pot_checked_at: Mutex::new(None),
                 watch_flight: SingleFlight::new(),
                 player_flight: SingleFlight::new(),
                 player_js: tokio::sync::Mutex::new(PlayerJsCache::default()),
@@ -892,19 +898,78 @@ impl YouTubeEngine {
         Err(crate::error::most_severe(errors))
     }
 
-    /// Ping the PO-token provider (updates the cached health flag).
+    /// Ping the PO-token provider (updates the cached health flag and error).
     pub async fn pot_health(&self) -> Option<bool> {
         let pot = self.inner.pot.as_ref()?;
-        let ok = pot.ping().await.is_ok();
-        self.inner.set_pot_health(ok);
+        let outcome = tokio::time::timeout(Duration::from_secs(4), pot.ping()).await;
+        let ok = match outcome {
+            Ok(Ok(_)) => {
+                self.inner.record_pot_status(true, None);
+                true
+            }
+            Ok(Err(err)) => {
+                self.inner.record_pot_status(false, Some(err.to_string()));
+                false
+            }
+            Err(_) => {
+                self.inner
+                    .record_pot_status(false, Some("PO-token provider ping timed out".into()));
+                false
+            }
+        };
         Some(ok)
+    }
+
+    /// Cached PO-token provider health; re-pings only when never checked or
+    /// older than `max_age`.
+    pub async fn pot_health_cached(&self, max_age: Duration) -> Option<bool> {
+        self.inner.pot.as_ref()?;
+        let fresh = self
+            .inner
+            .pot_checked_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|at| at.elapsed() < max_age);
+        if fresh {
+            return match self.inner.pot_health.load(Ordering::Relaxed) {
+                1 => Some(true),
+                2 => Some(false),
+                _ => None,
+            };
+        }
+        self.pot_health().await
+    }
+
+    /// True when the configured player chain is under upstream bot-check /
+    /// rate-limit pressure (or every player client is cooling down).
+    pub fn player_under_pressure(&self) -> bool {
+        let registry = self.inner.registry();
+        let chain = registry.player_chain(&self.inner.config.clients, self.inner.pot.is_some());
+        let keys: Vec<&str> = chain.iter().map(|p| p.key.as_str()).collect();
+        self.inner.gate.has_active_pressure(&keys)
+    }
+
+    /// Clear every client's circuit breaker cooldown and failure counters.
+    /// Returns how many clients had active cooldown/error state cleared.
+    pub fn reset_client_breakers(&self) -> usize {
+        self.inner.gate.reset_breakers()
     }
 
     /// Point-in-time health snapshot (no network I/O).
     pub fn health(&self) -> EngineHealth {
         let inner = &self.inner;
+        let registry = inner.registry();
+        let mut clients = inner.gate.health_snapshot();
+        for entry in &mut clients {
+            if let Some(profile) = registry.get(&entry.client) {
+                entry.role = Some(match profile.role {
+                    ClientRole::Player => "player".to_string(),
+                    ClientRole::Metadata => "metadata".to_string(),
+                });
+            }
+        }
         EngineHealth {
-            clients: inner.gate.health_snapshot(),
+            clients,
             jsc_mode: inner.config.jsc_mode.as_str().to_string(),
             pot_configured: inner.pot.is_some(),
             pot_healthy: match inner.pot_health.load(Ordering::Relaxed) {
@@ -912,13 +977,18 @@ impl YouTubeEngine {
                 2 => Some(false),
                 _ => None,
             },
+            pot_last_error: inner
+                .pot_last_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
             cached_players: inner.players.len(),
             cached_watches: inner.watches.len(),
             cached_preprocessed_players: inner.jsc.cached_players(),
             visitor_data_age_secs: inner.visitor.age_secs(Utc::now()),
             egress_family: inner.config.egress_family.as_str().to_string(),
             foreground_waiters: inner.gate.foreground_waiters(),
-            registry_revision: inner.registry().revision().to_string(),
+            registry_revision: registry.revision().to_string(),
             player_id: inner
                 .player_js
                 .try_lock()
@@ -933,30 +1003,52 @@ impl YouTubeEngine {
     }
 
     /// End-to-end self test: fresh extraction of the canary video plus a 1 KiB
-    /// media range read. Failures are reported in the returned report.
+    /// media range read. When all player clients are cooling down, probes a
+    /// single candidate client so admins see the live upstream status (and
+    /// immediately heal that client if upstream has recovered).
     pub async fn run_canary(&self) -> Result<CanaryReport, YouTubeError> {
         let started = Instant::now();
         let video_id = self.inner.config.canary_video_id.clone();
         validate_video_id(&video_id)?;
+        if self.inner.pot.is_some() {
+            let _ = self.pot_health().await;
+        }
         let mut report = CanaryReport {
             checked_at: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
             video_id: video_id.clone(),
             ..Default::default()
         };
-        match self
-            .extract_watch_with(&video_id, true, Lane::Foreground)
-            .await
-        {
-            Ok(watch) => {
-                report.client_used = Some(watch.player.client_used.clone());
-                report.formats = watch.player.formats.len();
-                let probe = watch
-                    .selection
+        let probed = match self.inner.available_player_chain(&video_id) {
+            Ok(_) => self
+                .extract_watch_with(&video_id, true, Lane::Foreground)
+                .await
+                .map(|watch| (watch.player, watch.selection, watch.client_profile)),
+            Err(YouTubeError::RateLimited(_)) => match self.inner.canary_cooldown_probe_client() {
+                Some(profile) => self
+                    .inner
+                    .extract_single_client(&video_id, &profile, Lane::Foreground)
+                    .await
+                    .map(|player| {
+                        let selection =
+                            select_formats(&player.formats, self.inner.config.max_height);
+                        ((*player).clone(), selection, profile)
+                    }),
+                None => Err(YouTubeError::RateLimited(
+                    "all player clients are cooling down after upstream errors".into(),
+                )),
+            },
+            Err(err) => Err(err),
+        };
+        match probed {
+            Ok((player, selection, client_profile)) => {
+                report.client_used = Some(player.client_used.clone());
+                report.formats = player.formats.len();
+                let probe = selection
                     .audio
                     .iter()
                     .min_by_key(|f| f.bitrate)
-                    .or(watch.selection.progressive.as_ref())
-                    .or(watch.selection.video.last());
+                    .or(selection.progressive.as_ref())
+                    .or(selection.video.last());
                 match probe {
                     Some(format) => {
                         let source = DirectRangeStreamSource::default();
@@ -965,12 +1057,7 @@ impl YouTubeEngine {
                             end_inclusive: Some(1023),
                         };
                         match source
-                            .fetch_range(
-                                &self.inner.media_http,
-                                format,
-                                &watch.client_profile,
-                                range,
-                            )
+                            .fetch_range(&self.inner.media_http, format, &client_profile, range)
                             .await
                         {
                             Ok(resp)
@@ -1117,9 +1204,17 @@ impl EngineInner {
         }
     }
 
-    fn set_pot_health(&self, ok: bool) {
+    fn record_pot_status(&self, ok: bool, error: Option<String>) {
         self.pot_health
             .store(if ok { 1 } else { 2 }, Ordering::Relaxed);
+        *self
+            .pot_last_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = if ok { None } else { error };
+        *self
+            .pot_checked_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
     }
 
     fn note_client_error(&self, client: &str, err: &YouTubeError) {
@@ -1302,7 +1397,10 @@ impl EngineInner {
                 })?;
                 let ctx = profile.context_json(self.api.hl(), self.api.gl(), Some(&visitor));
                 let gvs = pot.get_pot(&visitor, Some(&ctx)).await;
-                self.set_pot_health(gvs.is_ok());
+                match &gvs {
+                    Ok(_) => self.record_pot_status(true, None),
+                    Err(e) => self.record_pot_status(false, Some(e.to_string())),
+                }
                 let player = pot
                     .get_pot(video_id, Some(&ctx))
                     .await
@@ -1408,12 +1506,12 @@ impl EngineInner {
         }
     }
 
-    /// Run the client fallback chain.
-    async fn extract_chain(
+    /// Available player clients for `video_id` in fallback order, or an
+    /// immediate `InvalidInput` / `RateLimited` error when none can be tried.
+    fn available_player_chain(
         &self,
         video_id: &str,
-        lane: Lane,
-    ) -> Result<(Arc<ExtractedPlayer>, ClientProfile), YouTubeError> {
+    ) -> Result<(Vec<ClientProfile>, usize), YouTubeError> {
         let registry = self.registry();
         let chain = registry.player_chain(&self.config.clients, self.pot.is_some());
         if chain.is_empty() {
@@ -1435,11 +1533,56 @@ impl EngineInner {
                 "all player clients are cooling down after upstream errors".into(),
             ));
         }
+        Ok((available, chain.len()))
+    }
+
+    /// Pick a single candidate client for an explicit admin canary probe while
+    /// all player clients are cooling down: prefer a healthy PO-token client
+    /// first, otherwise the client whose cooldown expires soonest.
+    fn canary_cooldown_probe_client(&self) -> Option<ClientProfile> {
+        let registry = self.registry();
+        let chain = registry.player_chain(&self.config.clients, self.pot.is_some());
+        if self.pot.is_some() && self.pot_health.load(Ordering::Relaxed) == 1 {
+            if let Some(pot_client) = chain.iter().find(|p| p.needs_pot) {
+                return Some(pot_client.clone());
+            }
+        }
+        let keys: Vec<&str> = chain.iter().map(|p| p.key.as_str()).collect();
+        if let Some(key) = self.gate.earliest_open_client(&keys) {
+            if let Some(profile) = chain.into_iter().find(|p| p.key == key) {
+                return Some(profile);
+            }
+        }
+        registry
+            .player_chain(&self.config.clients, self.pot.is_some())
+            .into_iter()
+            .next()
+    }
+
+    /// Run the client fallback chain.
+    async fn extract_chain(
+        &self,
+        video_id: &str,
+        lane: Lane,
+    ) -> Result<(Arc<ExtractedPlayer>, ClientProfile), YouTubeError> {
+        let (available, chain_len) = self.available_player_chain(video_id)?;
         let mut errors = Vec::new();
         let mut made_for_kids = false;
+        // Stop cascading across remaining anonymous (non-POT) clients once two
+        // distinct non-POT clients hit IP-level bot-checks / 429s in one call,
+        // while still letting any available PO-token client attempt recovery.
+        let mut non_pot_pressure_hits = 0usize;
         // First progressive-only result, served only if no client yields DASH.
         let mut degraded: Option<(ExtractedPlayer, ClientProfile)> = None;
         for (idx, profile) in available.iter().enumerate() {
+            if !profile.needs_pot && non_pot_pressure_hits >= 2 {
+                tracing::debug!(
+                    client = %profile.key,
+                    video_id,
+                    "skipping remaining non-POT player client after consecutive bot/rate-limit errors"
+                );
+                continue;
+            }
             match self.extract_player_for(video_id, profile, lane).await {
                 Ok(mut player) => {
                     self.gate.record_success(&profile.key);
@@ -1451,7 +1594,7 @@ impl EngineInner {
                         }
                         continue;
                     }
-                    if idx > 0 || available.len() < chain.len() {
+                    if idx > 0 || available.len() < chain_len {
                         append_note(
                             &mut player.quality_note,
                             format!("Served via fallback client {}", profile.key),
@@ -1463,7 +1606,19 @@ impl EngineInner {
                     ));
                 }
                 Err(err) => {
-                    tracing::debug!(client = %profile.key, video_id, error = %err, "player client failed");
+                    if err.is_bot_or_rate_limit() {
+                        tracing::warn!(
+                            client = %profile.key,
+                            video_id,
+                            error = %err,
+                            "player client hit upstream rate-limit or bot-check"
+                        );
+                        if !profile.needs_pot {
+                            non_pot_pressure_hits += 1;
+                        }
+                    } else {
+                        tracing::debug!(client = %profile.key, video_id, error = %err, "player client failed");
+                    }
                     if is_made_for_kids_reason(&err) {
                         made_for_kids = true;
                     }
@@ -1517,6 +1672,9 @@ impl EngineInner {
         video_id: &str,
         lane: Lane,
     ) -> Result<ExtractedWatch, YouTubeError> {
+        // Short-circuit before firing `/next` when no player client can run so
+        // retries during cooldown do not generate wasted upstream traffic.
+        self.available_player_chain(video_id)?;
         let (player_res, next_res) = tokio::join!(
             self.extract_chain(video_id, lane),
             self.fetch_next(video_id, lane)
@@ -1755,5 +1913,44 @@ mod tests {
         assert_eq!(player.description, "desc");
         assert_eq!(player.related.len(), 1, "self-reference removed");
         assert_eq!(player.video.published_text.as_deref(), Some("Oct 25, 2009"));
+    }
+
+    #[tokio::test]
+    async fn build_watch_short_circuits_when_all_player_clients_cooling_down() {
+        let engine = offline_engine();
+        for key in ["visionos", "ios_producer", "tv_samsung", "tv_downgraded"] {
+            engine.gate().record_failure(key, "bot check", true);
+        }
+        assert!(engine.player_under_pressure());
+        // Metadata (`web`) is still healthy, yet `extract_watch` fails
+        // immediately without invoking `/next`.
+        assert!(engine.gate().is_available("web"));
+        let err = engine
+            .extract_watch("dQw4w9WgXcQ", false)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, YouTubeError::RateLimited(_)), "{err:?}");
+        // Roles are populated in health snapshots.
+        let health = engine.health();
+        assert_eq!(
+            health
+                .clients
+                .iter()
+                .find(|c| c.client == "web")
+                .and_then(|c| c.role.as_deref()),
+            Some("metadata")
+        );
+        assert_eq!(
+            health
+                .clients
+                .iter()
+                .find(|c| c.client == "visionos")
+                .and_then(|c| c.role.as_deref()),
+            Some("player")
+        );
+        // Resetting breakers clears pressure and restores availability.
+        assert_eq!(engine.reset_client_breakers(), 4);
+        assert!(!engine.player_under_pressure());
+        assert!(engine.gate().is_available("visionos"));
     }
 }

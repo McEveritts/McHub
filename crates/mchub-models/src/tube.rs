@@ -1042,6 +1042,10 @@ pub struct TubeClientHealthEntry {
     pub backoff_until: Option<String>,
     #[serde(default)]
     pub consecutive_failures: u32,
+    #[serde(default)]
+    pub trips: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
 }
@@ -1053,18 +1057,38 @@ pub struct TubeAdminHealthResponse {
     pub pot_configured: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pot_healthy: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pot_last_error: Option<String>,
     pub jsc_mode: String,
     pub active_streams: usize,
     pub cached_players: usize,
+    #[serde(default)]
+    pub cached_preprocessed_players: usize,
     pub cached_channels: i64,
     pub cached_videos: i64,
     pub rss_breaker_open: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rss_breaker_until: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feed_poll_paused_reason: Option<String>,
     #[serde(default)]
     pub clients: Vec<TubeClientHealthEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_family: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub player_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visitor_data_age_secs: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_canary_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_canary_ok: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_canary_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_canary_client: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_canary_latency_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

@@ -20,6 +20,11 @@ const SW_JS_DATA_URL: &str = "https://www.youtube.com/sw.js_data";
 const HOMEPAGE_URL: &str = "https://www.youtube.com/?hl=en&persist_hl=1";
 const MAX_BOOTSTRAP_BODY: usize = 4 * 1024 * 1024;
 
+/// Minimum age before a bot-check flag triggers another `visitor_id` bootstrap,
+/// preventing a single failing fallback chain from hammering `/visitor_id`
+/// multiple times per second.
+pub const BOT_ROTATE_COOLDOWN_SECS: i64 = 30;
+
 /// Point-in-time view of the visitor session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VisitorSnapshot {
@@ -121,11 +126,21 @@ impl VisitorSessionManager {
             .map(|s| (now - s.updated_at).num_seconds().max(0))
     }
 
-    /// True when missing, flagged by a bot check, or older than the rotation window.
+    /// True when missing, older than the rotation window, or flagged by a bot
+    /// check after [`BOT_ROTATE_COOLDOWN_SECS`] has elapsed since the last mint.
     pub fn needs_rotation(&self, now: DateTime<Utc>) -> bool {
         let state = self.state.read().unwrap_or_else(|e| e.into_inner());
         match (&state.visitor_data, state.updated_at) {
-            (Some(_), Some(at)) => state.flagged || now - at >= self.rotate_after,
+            (Some(_), Some(at)) => {
+                let age = now - at;
+                if age >= self.rotate_after {
+                    true
+                } else if state.flagged {
+                    age >= ChronoDuration::seconds(BOT_ROTATE_COOLDOWN_SECS)
+                } else {
+                    false
+                }
+            }
             _ => true,
         }
     }
@@ -347,6 +362,11 @@ mod tests {
         assert_eq!(mgr.age_secs(now), Some(3600));
         mgr.mark_bot_check();
         assert!(mgr.needs_rotation(now));
+        // Freshly minted visitorData throttles back-to-back bot-check rotations.
+        assert!(mgr.seed_visitor_data("CgtWaXNpdG9yMTIz", now - ChronoDuration::seconds(5)));
+        mgr.mark_bot_check();
+        assert!(!mgr.needs_rotation(now));
+        assert!(mgr.needs_rotation(now + ChronoDuration::seconds(BOT_ROTATE_COOLDOWN_SECS)));
         assert!(mgr.seed_visitor_data("CgtWaXNpdG9yMTIz", now - ChronoDuration::hours(25)));
         assert!(mgr.needs_rotation(now));
     }
