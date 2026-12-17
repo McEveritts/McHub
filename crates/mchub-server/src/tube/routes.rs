@@ -28,15 +28,18 @@ use mchub_models::{
     is_valid_yt_channel_id, is_valid_yt_handle, is_valid_yt_playlist_id, is_valid_yt_video_id,
     SponsorSubmitRequest, SponsorVoteRequest, TubeArchiveJob, TubeArchiveRequest,
     TubeChannelDetail, TubeChannelGroup, TubeChannelGroupRequest, TubeChannelSummary,
-    TubeCommentsResponse, TubeCreatePlaylistRequest, TubeExportPayload, TubeFeedHealth,
-    TubeFeedResponse, TubeHistoryResponse, TubeImportHistoryRequest, TubeImportResult,
-    TubeImportSubscriptionsRequest, TubePartyControlRequest, TubePartyCreateRequest,
-    TubePartyRoomState, TubePlaylistDetail, TubePlaylistItemAddRequest,
-    TubePlaylistItemReorderRequest, TubePlaylistKind, TubePlaylistSummary, TubePrefs,
-    TubePrefsEnvelope, TubeProgressRequest, TubeRemotePlaylistDetail, TubeRemotePlaylistSummary,
-    TubeResolveResponse, TubeSearchItem, TubeSearchResponse, TubeSubscribeRequest,
-    TubeSubscriptionItem, TubeSuggestionsResponse, TubeUpdatePlaylistRequest, TubeVideoKind,
-    TubeVideoSummary, TubeWatchResponse, WsServerEvent, TUBE_MAX_PREFS_BYTES,
+    TubeCommentsResponse, TubeCreatePlaylistRequest, TubeDeleteAllSubscriptionsResult,
+    TubeExportPayload, TubeFeedHealth, TubeFeedResponse, TubeHistoryResponse,
+    TubeImportHistoryRequest, TubeImportResult, TubeImportSubscriptionsRequest,
+    TubePartyControlRequest, TubePartyCreateRequest, TubePartyRoomState, TubePlaylistDetail,
+    TubePlaylistItemAddRequest, TubePlaylistItemReorderRequest, TubePlaylistKind,
+    TubePlaylistSummary, TubePrefs, TubePrefsEnvelope, TubeProgressRequest,
+    TubeRemotePlaylistDetail, TubeRemotePlaylistSummary, TubeResolveResponse, TubeSearchItem,
+    TubeSearchResponse, TubeSubscribeRequest, TubeSubscriptionBulkRequest,
+    TubeSubscriptionBulkResult, TubeSubscriptionItem, TubeSubscriptionRestoreRequest,
+    TubeSubscriptionRestoreResult, TubeSubscriptionSnapshot, TubeSuggestionsResponse,
+    TubeUpdatePlaylistRequest, TubeVideoKind, TubeVideoSummary, TubeWatchResponse, WsServerEvent,
+    TUBE_MAX_PREFS_BYTES, TUBE_MAX_SUBSCRIPTIONS,
 };
 use mchub_youtube::innertube::browse::{resolve_url_locally, LocalResolve};
 use mchub_youtube::MpdTextTrack;
@@ -80,7 +83,19 @@ pub fn api_router() -> Router<Arc<AppState>> {
         .route("/resolve", get(resolve_handler))
         .route("/feed", get(feed_handler))
         .route("/feed/refresh", post(feed_refresh_handler))
-        .route("/subscriptions", get(list_subscriptions_handler))
+        .route(
+            "/subscriptions",
+            get(list_subscriptions_handler).delete(delete_all_subscriptions_handler),
+        )
+        .route(
+            "/subscriptions/snapshot",
+            get(subscriptions_snapshot_handler),
+        )
+        .route("/subscriptions/bulk", post(bulk_subscriptions_handler))
+        .route(
+            "/subscriptions/restore",
+            post(restore_subscriptions_handler),
+        )
         .route(
             "/subscriptions/{channel_id}",
             put(subscribe_handler).delete(unsubscribe_handler),
@@ -195,7 +210,12 @@ fn clean_cursor(cursor: Option<String>) -> ApiResult<Option<String>> {
 }
 
 fn is_truthy(raw: Option<&str>) -> bool {
-    raw.is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"))
+    raw.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
 }
 
 fn private_prefs(mut env: TubePrefsEnvelope) -> TubePrefsEnvelope {
@@ -228,6 +248,19 @@ fn sign_channel(crypto: &crate::crypto::Crypto, channel: &mut TubeChannelSummary
         .avatar_url
         .as_deref()
         .and_then(|u| proxied_img_url(crypto, u));
+}
+
+fn sign_subscription(crypto: &crate::crypto::Crypto, item: &mut TubeSubscriptionItem) {
+    item.avatar_url = item
+        .avatar_url
+        .as_deref()
+        .and_then(|u| proxied_img_url(crypto, u));
+}
+
+fn broadcast_subscriptions_changed(state: &AppState, user_id: &str) {
+    state
+        .chat
+        .send_to_user(user_id, WsServerEvent::TubeSubscriptionsChanged);
 }
 
 fn sign_remote_playlist(crypto: &crate::crypto::Crypto, playlist: &mut TubeRemotePlaylistSummary) {
@@ -1203,6 +1236,83 @@ async fn feed_refresh_handler(
 // Subscriptions & groups
 // =============================================================================================
 
+/// Enriches authoritative subscription items with best-effort metadata from `tube-cache.sqlite`
+/// (and built-in demo fixtures in demo mode), signs `avatar_url` once, and re-sorts
+/// deterministically by `(display_name().to_lowercase(), channel_id)`.
+///
+/// Cache failures never fail the caller; instead `enrichment_degraded` is returned as `true`.
+fn enrich_and_sign_subscriptions(
+    crypto: &crate::crypto::Crypto,
+    demo_mode: bool,
+    mut items: Vec<TubeSubscriptionItem>,
+    cached_result: ApiResult<HashMap<String, super::cache::CachedChannel>>,
+) -> (Vec<TubeSubscriptionItem>, bool) {
+    let (cached, degraded) = match cached_result {
+        Ok(map) => (map, false),
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "Tube channel cache unavailable while listing subscriptions"
+            );
+            (HashMap::new(), true)
+        }
+    };
+    let demo_map: HashMap<String, TubeChannelSummary> = if demo_mode && !items.is_empty() {
+        demo::demo_channels(crypto)
+            .into_iter()
+            .map(|ch| (ch.channel_id.clone(), ch))
+            .collect()
+    } else {
+        HashMap::new()
+    };
+    for item in &mut items {
+        if let Some(ch) = cached.get(&item.channel_id) {
+            if item.name.trim().is_empty() && !ch.name.trim().is_empty() {
+                item.name = ch.name.clone();
+            }
+            if item.handle.as_deref().is_none_or(|h| h.trim().is_empty()) {
+                item.handle = ch
+                    .handle
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|h| !h.is_empty())
+                    .map(str::to_string);
+            }
+            item.verified |= ch.verified;
+            if item
+                .avatar_url
+                .as_deref()
+                .is_none_or(|u| u.trim().is_empty())
+                && ch.avatar_url.is_some()
+            {
+                item.avatar_url = ch.avatar_url.clone();
+            }
+            if item.last_upload_at.is_none() {
+                item.last_upload_at = ch.last_upload_at.and_then(unix_to_iso);
+            }
+        }
+        if let Some(d) = demo_map.get(&item.channel_id) {
+            if item.name.trim().is_empty() && !d.name.trim().is_empty() {
+                item.name = d.name.clone();
+            }
+            if item.handle.as_deref().is_none_or(|h| h.trim().is_empty()) {
+                item.handle = d.handle.clone();
+            }
+            if item
+                .avatar_url
+                .as_deref()
+                .is_none_or(|u| u.trim().is_empty())
+            {
+                item.avatar_url = d.avatar_url.clone();
+            }
+            item.verified |= d.verified;
+        }
+        sign_subscription(crypto, item);
+    }
+    items.sort_by_cached_key(|item| (item.display_name().to_lowercase(), item.channel_id.clone()));
+    (items, degraded)
+}
+
 async fn list_subscriptions_handler(
     State(state): AppStateRef,
     auth: TubeAuthUser,
@@ -1210,34 +1320,126 @@ async fn list_subscriptions_handler(
     let st = Arc::clone(&state);
     let uid = auth.user_id.clone();
     let items = blocking(move || {
-        let mut items = st.tube.account.list_subscriptions(&uid)?;
+        let items = st.tube.account.list_subscriptions(&uid)?;
         let ids: Vec<String> = items.iter().map(|s| s.channel_id.clone()).collect();
         let cached = if ids.is_empty() {
-            HashMap::new()
+            Ok(HashMap::new())
         } else {
-            st.tube.cache.get_channels(&ids)?
+            st.tube.cache.get_channels(&ids)
         };
-        for item in &mut items {
-            if let Some(ch) = cached.get(&item.channel_id) {
-                if item.last_upload_at.is_none() {
-                    item.last_upload_at = ch.last_upload_at.and_then(unix_to_iso);
-                }
-                if item.avatar_url.is_none() {
-                    item.avatar_url = ch.avatar_url.clone();
-                }
-                if item.name.trim().is_empty() && !ch.name.trim().is_empty() {
-                    item.name = ch.name.clone();
-                }
-            }
-            item.avatar_url = item
-                .avatar_url
-                .as_deref()
-                .and_then(|u| proxied_img_url(&st.crypto, u));
-        }
+        let (items, _degraded) =
+            enrich_and_sign_subscriptions(&st.crypto, st.config.demo_mode, items, cached);
         Ok(items)
     })
     .await?;
     Ok(Json(items))
+}
+
+async fn subscriptions_snapshot_handler(
+    State(state): AppStateRef,
+    auth: TubeAuthUser,
+) -> ApiResult<Json<TubeSubscriptionSnapshot>> {
+    let st = Arc::clone(&state);
+    let uid = auth.user_id.clone();
+    let snapshot = blocking(move || {
+        let (items, groups) = st.tube.account.get_subscriptions_snapshot(&uid)?;
+        let ids: Vec<String> = items.iter().map(|s| s.channel_id.clone()).collect();
+        let cached = if ids.is_empty() {
+            Ok(HashMap::new())
+        } else {
+            st.tube.cache.get_channels(&ids)
+        };
+        let (items, enrichment_degraded) =
+            enrich_and_sign_subscriptions(&st.crypto, st.config.demo_mode, items, cached);
+        let total = items.len();
+        Ok(TubeSubscriptionSnapshot {
+            items,
+            groups,
+            total,
+            limit: TUBE_MAX_SUBSCRIPTIONS,
+            enrichment_degraded,
+            generated_at: super::now_iso(),
+        })
+    })
+    .await?;
+    Ok(Json(snapshot))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct DeleteAllSubscriptionsQuery {
+    #[serde(default)]
+    confirm: Option<usize>,
+    #[serde(default)]
+    delete_groups: Option<String>,
+}
+
+async fn delete_all_subscriptions_handler(
+    State(state): AppStateRef,
+    auth: TubeAuthUser,
+    Query(query): Query<DeleteAllSubscriptionsQuery>,
+) -> ApiResult<Json<TubeDeleteAllSubscriptionsResult>> {
+    let expected_count = query
+        .confirm
+        .ok_or_else(|| ApiError::BadRequest("confirm query parameter is required".into()))?;
+    let delete_groups = is_truthy(query.delete_groups.as_deref());
+    let st = Arc::clone(&state);
+    let uid = auth.user_id.clone();
+    let mut result = blocking(move || {
+        st.tube
+            .account
+            .delete_all_subscriptions(&uid, expected_count, delete_groups)
+    })
+    .await?;
+    for item in &mut result.removed {
+        sign_subscription(&state.crypto, item);
+    }
+    if !result.removed.is_empty() || result.groups_deleted > 0 {
+        broadcast_subscriptions_changed(&state, &auth.user_id);
+    }
+    Ok(Json(result))
+}
+
+async fn bulk_subscriptions_handler(
+    State(state): AppStateRef,
+    auth: TubeAuthUser,
+    Json(req): Json<TubeSubscriptionBulkRequest>,
+) -> ApiResult<Json<TubeSubscriptionBulkResult>> {
+    let st = Arc::clone(&state);
+    let uid = auth.user_id.clone();
+    let mut result = blocking(move || st.tube.account.bulk_subscriptions(&uid, &req)).await?;
+    for item in &mut result.removed {
+        sign_subscription(&state.crypto, item);
+    }
+    if result.affected > 0 {
+        broadcast_subscriptions_changed(&state, &auth.user_id);
+    }
+    Ok(Json(result))
+}
+
+async fn restore_subscriptions_handler(
+    State(state): AppStateRef,
+    auth: TubeAuthUser,
+    Json(req): Json<TubeSubscriptionRestoreRequest>,
+) -> ApiResult<Json<TubeSubscriptionRestoreResult>> {
+    let st = Arc::clone(&state);
+    let uid = auth.user_id.clone();
+    let (result, restored_ids) = blocking(move || {
+        let (result, restored_ids) = st.tube.account.restore_subscriptions(&uid, &req)?;
+        if !restored_ids.is_empty() {
+            if let Err(err) = st.tube.cache.ensure_channels(&restored_ids, now_unix()) {
+                tracing::warn!(
+                    error = %err,
+                    "Failed to register restored Tube channels in cache"
+                );
+            }
+        }
+        Ok((result, restored_ids))
+    })
+    .await?;
+    if result.imported > 0 || !restored_ids.is_empty() {
+        broadcast_subscriptions_changed(&state, &auth.user_id);
+    }
+    Ok(Json(result))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1308,11 +1510,9 @@ async fn subscribe_handler(
         Ok(item)
     })
     .await?;
-    item.avatar_url = item
-        .avatar_url
-        .as_deref()
-        .and_then(|u| proxied_img_url(&state.crypto, u));
+    sign_subscription(&state.crypto, &mut item);
     feed::spawn_channel_poll(&state, &channel_id);
+    broadcast_subscriptions_changed(&state, &auth.user_id);
     Ok(Json(item))
 }
 
@@ -1325,6 +1525,9 @@ async fn unsubscribe_handler(
     let st = Arc::clone(&state);
     let uid = auth.user_id.clone();
     let removed = blocking(move || st.tube.account.unsubscribe(&uid, &channel_id)).await?;
+    if removed {
+        broadcast_subscriptions_changed(&state, &auth.user_id);
+    }
     Ok(Json(json!({ "removed": removed })))
 }
 
@@ -1347,6 +1550,7 @@ async fn create_group_handler(
     let st = Arc::clone(&state);
     let uid = auth.user_id.clone();
     let group = blocking(move || st.tube.account.create_group(&uid, &req)).await?;
+    broadcast_subscriptions_changed(&state, &auth.user_id);
     Ok((StatusCode::CREATED, Json(group)))
 }
 
@@ -1358,9 +1562,9 @@ async fn update_group_handler(
 ) -> ApiResult<Json<TubeChannelGroup>> {
     let st = Arc::clone(&state);
     let uid = auth.user_id.clone();
-    Ok(Json(
-        blocking(move || st.tube.account.update_group(&uid, &group_id, &req)).await?,
-    ))
+    let group = blocking(move || st.tube.account.update_group(&uid, &group_id, &req)).await?;
+    broadcast_subscriptions_changed(&state, &auth.user_id);
+    Ok(Json(group))
 }
 
 async fn delete_group_handler(
@@ -1371,6 +1575,9 @@ async fn delete_group_handler(
     let st = Arc::clone(&state);
     let uid = auth.user_id.clone();
     let removed = blocking(move || st.tube.account.delete_group(&uid, &group_id)).await?;
+    if removed {
+        broadcast_subscriptions_changed(&state, &auth.user_id);
+    }
     Ok(Json(json!({ "removed": removed })))
 }
 
@@ -1763,7 +1970,22 @@ async fn import_subscriptions_handler(
     let total = req.total_batches.max(done);
     let st = Arc::clone(&state);
     let uid = auth.user_id.clone();
-    let result = blocking(move || st.tube.account.import_subscriptions_batch(&uid, &req)).await?;
+    let result = blocking(move || {
+        let (result, valid_ids) = st
+            .tube
+            .account
+            .import_subscriptions_batch_with_ids(&uid, &req)?;
+        if !valid_ids.is_empty() {
+            if let Err(err) = st.tube.cache.ensure_channels(&valid_ids, now_unix()) {
+                tracing::warn!(
+                    error = %err,
+                    "Failed to register imported Tube channels in cache"
+                );
+            }
+        }
+        Ok(result)
+    })
+    .await?;
     state.chat.send_to_user(
         &auth.user_id,
         WsServerEvent::TubeImportProgress {
@@ -1772,6 +1994,9 @@ async fn import_subscriptions_handler(
             total,
         },
     );
+    if done >= total {
+        broadcast_subscriptions_changed(&state, &auth.user_id);
+    }
     Ok(Json(result))
 }
 
@@ -2107,5 +2332,122 @@ mod tests {
         assert!(kinds.contains(&TubeVideoKind::Video) && kinds.contains(&TubeVideoKind::Short));
         assert!(parse_kinds(Some(" , ")).is_none());
         assert!(parse_kinds(None).is_none());
+    }
+
+    #[test]
+    fn enrich_and_sign_subscriptions_tolerates_cache_failure() {
+        let crypto = crate::tube::test_crypto();
+        let items = vec![
+            TubeSubscriptionItem {
+                channel_id: "UCbbbbbbbbbbbbbbbbbbbbbb".into(),
+                name: "".into(),
+                handle: Some("@beta".into()),
+                avatar_url: Some("https://yt3.ggpht.com/beta=s88".into()),
+                verified: false,
+                notify: false,
+                group_ids: vec!["g1".into()],
+                last_upload_at: None,
+                subscribed_at: "2026-01-01T00:00:00.000Z".into(),
+            },
+            TubeSubscriptionItem {
+                channel_id: "UCaaaaaaaaaaaaaaaaaaaaaa".into(),
+                name: "Alpha".into(),
+                handle: None,
+                avatar_url: Some("https://yt3.ggpht.com/alpha=s88".into()),
+                verified: true,
+                notify: true,
+                group_ids: vec![],
+                last_upload_at: None,
+                subscribed_at: "2026-01-02T00:00:00.000Z".into(),
+            },
+        ];
+
+        let (out, degraded) = enrich_and_sign_subscriptions(
+            &crypto,
+            false,
+            items,
+            Err(ApiError::Internal("tube cache sqlite busy".into())),
+        );
+        assert!(degraded, "cache error must mark enrichment_degraded = true");
+        assert_eq!(out.len(), 2);
+        // '@beta' (64) sorts before 'alpha' (97)
+        assert_eq!(out[0].channel_id, "UCbbbbbbbbbbbbbbbbbbbbbb");
+        assert_eq!(out[1].channel_id, "UCaaaaaaaaaaaaaaaaaaaaaa");
+        for item in &out {
+            assert!(
+                item.avatar_url
+                    .as_deref()
+                    .unwrap()
+                    .starts_with("/api/hub/tube/img/r/"),
+                "avatar_url must be signed once even when cache is degraded"
+            );
+        }
+    }
+
+    #[test]
+    fn enrich_and_sign_subscriptions_merges_cache_and_demo_and_resorts() {
+        let crypto = crate::tube::test_crypto();
+        let mut cache_map = HashMap::new();
+        cache_map.insert(
+            "UCzzzzzzzzzzzzzzzzzzzzzz".to_string(),
+            super::super::cache::CachedChannel {
+                channel_id: "UCzzzzzzzzzzzzzzzzzzzzzz".into(),
+                name: "AAA Cached".into(),
+                handle: Some("@aaacached".into()),
+                avatar_url: Some("https://yt3.ggpht.com/cached=s88".into()),
+                verified: true,
+                last_upload_at: Some(1_700_000_000),
+                ..Default::default()
+            },
+        );
+        let items = vec![
+            TubeSubscriptionItem {
+                channel_id: "UCzzzzzzzzzzzzzzzzzzzzzz".into(),
+                name: "  ".into(),
+                handle: None,
+                avatar_url: None,
+                verified: false,
+                notify: false,
+                group_ids: vec![],
+                last_upload_at: None,
+                subscribed_at: "2026-01-01T00:00:00.000Z".into(),
+            },
+            TubeSubscriptionItem {
+                channel_id: "UCmcDemoAuroraLabs000001".into(),
+                name: "".into(),
+                handle: None,
+                avatar_url: None,
+                verified: false,
+                notify: false,
+                group_ids: vec![],
+                last_upload_at: None,
+                subscribed_at: "2026-01-01T00:00:00.000Z".into(),
+            },
+        ];
+
+        let (out, degraded) = enrich_and_sign_subscriptions(&crypto, true, items, Ok(cache_map));
+        assert!(!degraded);
+        assert_eq!(out.len(), 2);
+        // After enrichment: "AAA Cached" < "Aurora Labs"
+        assert_eq!(out[0].channel_id, "UCzzzzzzzzzzzzzzzzzzzzzz");
+        assert_eq!(out[0].name, "AAA Cached");
+        assert_eq!(out[0].handle.as_deref(), Some("@aaacached"));
+        assert!(out[0].verified);
+        assert!(out[0]
+            .avatar_url
+            .as_deref()
+            .unwrap()
+            .starts_with("/api/hub/tube/img/r/"));
+        assert_eq!(out[0].last_upload_at, unix_to_iso(1_700_000_000));
+
+        assert_eq!(out[1].channel_id, "UCmcDemoAuroraLabs000001");
+        assert_eq!(out[1].name, "Aurora Labs");
+        assert_eq!(out[1].handle.as_deref(), Some("@auroralabs"));
+        assert!(out[1].verified);
+        assert!(out[1]
+            .avatar_url
+            .as_deref()
+            .unwrap()
+            .starts_with("/api/hub/tube/img/dav/"));
     }
 }

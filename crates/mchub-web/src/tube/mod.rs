@@ -6,6 +6,7 @@
 //! - [`queue`]: play queue, "still watching?" guard, per-device `localStorage` prefs.
 //! - [`importer`]: Takeout / NewPipe / Piped import parsers and byte-budgeted upload batches.
 //! - [`routing`]: `/youtube/*` + YouTube-shaped URL routing (never claims Jellyfin `/watch/{id}`).
+//! - [`subscriptions`]: pure subscription filtering, sorting, grouping, date parsing, and restore batching.
 
 pub mod bridge;
 pub mod importer;
@@ -14,6 +15,7 @@ pub mod queue;
 pub mod routing;
 pub mod sponsorblock;
 pub mod state;
+pub mod subscriptions;
 
 pub use routing::{is_youtube_path, parse_tube_view, TubeView};
 pub use state::{provide_tube_context, tube_ctx, TubePlayerMode, TubeUiContext};

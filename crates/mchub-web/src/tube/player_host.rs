@@ -2593,6 +2593,19 @@ pub(crate) fn TubeDialog(
 ) -> impl IntoView {
     let dialog_ref = NodeRef::<leptos::html::Div>::new();
     let pressed = StoredValue::new(false);
+    let return_focus = StoredValue::new_local(
+        web_sys::window()
+            .and_then(|w| w.document())
+            .and_then(|d| d.active_element())
+            .and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok()),
+    );
+    on_cleanup(move || {
+        if let Some(Some(el)) = return_focus.try_get_value() {
+            if el.is_connected() && el.get_bounding_client_rect().width() > 0.0 {
+                let _ = el.focus();
+            }
+        }
+    });
     Effect::new(move |done: Option<bool>| {
         if done == Some(true) {
             return true;

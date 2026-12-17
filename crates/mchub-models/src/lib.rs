@@ -1561,6 +1561,7 @@ pub enum WsServerEvent {
         revision: u64,
         room_json: String,
     },
+    TubeSubscriptionsChanged,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
