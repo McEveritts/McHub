@@ -2797,7 +2797,10 @@ mod tests {
         assert_eq!(Route::from_path("/@john.doe/videos"), Route::Tube);
         assert_eq!(Route::from_path("/shorts/dQw4w9WgXcQ"), Route::Tube);
         assert_eq!(Route::from_path("/feed/subscriptions"), Route::Tube);
+        assert_eq!(Route::from_path("/feed/channels"), Route::Tube);
         assert_eq!(Route::from_path("/youtube"), Route::Tube);
+        assert_eq!(Route::from_path("/youtube/channels"), Route::Tube);
+        assert_eq!(Route::from_path("/youtube/subscriptions"), Route::Tube);
         assert_eq!(Route::from_path("/youtube/settings"), Route::Tube);
         assert_eq!(
             Route::from_path("/channel/UC_x5XG1OV2P6uZZ5FSM9Ttw"),
@@ -2827,6 +2830,10 @@ mod tests {
             "YouTube — McHub"
         );
         assert_eq!(
+            page_title_for_route(Some(true), "/youtube/channels"),
+            "YouTube — McHub"
+        );
+        assert_eq!(
             page_title_for_route(Some(false), "/feed/subscriptions"),
             "Sign in — McHub"
         );
@@ -2850,6 +2857,10 @@ mod tests {
         assert_eq!(
             canonical_sync_path("/feed/subscriptions", Route::Tube),
             "/feed/subscriptions"
+        );
+        assert_eq!(
+            canonical_sync_path("/youtube/channels", Route::Tube),
+            "/youtube/channels"
         );
         assert_eq!(
             canonical_sync_path("/watch?v=dQw4w9WgXcQ", Route::Tube),

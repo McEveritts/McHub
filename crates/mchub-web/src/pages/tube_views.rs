@@ -20,10 +20,11 @@ use mchub_models::{
     TubePlaylistItem, TubePlaylistItemAddRequest, TubePlaylistItemReorderRequest, TubePlaylistKind,
     TubePlaylistSummary, TubePrefs, TubePrefsEnvelope, TubeQualityPref, TubeRemotePlaylistDetail,
     TubeRemotePlaylistSummary, TubeSearchItem, TubeSearchResponse, TubeSubscriptionItem,
-    TubeUpdatePlaylistRequest, TubeVideoKind, TubeVideoSummary, TubeWatchHistoryItem,
-    TubeWatchResponse, TubeWatchedMode, SPONSORBLOCK_CATEGORIES, TUBE_MAX_BLOCKED_CHANNELS,
-    TUBE_MAX_GROUP_NAME_CHARS, TUBE_MAX_KEYWORD_FILTERS, TUBE_MAX_PLAYLIST_DESC_CHARS,
-    TUBE_MAX_PLAYLIST_TITLE_CHARS, TUBE_MAX_REGEX_CHARS, TUBE_MAX_REGEX_FILTERS,
+    TubeSubscriptionSnapshot, TubeUpdatePlaylistRequest, TubeVideoKind, TubeVideoSummary,
+    TubeWatchHistoryItem, TubeWatchResponse, TubeWatchedMode, SPONSORBLOCK_CATEGORIES,
+    TUBE_MAX_BLOCKED_CHANNELS, TUBE_MAX_GROUP_NAME_CHARS, TUBE_MAX_KEYWORD_FILTERS,
+    TUBE_MAX_PLAYLIST_DESC_CHARS, TUBE_MAX_PLAYLIST_TITLE_CHARS, TUBE_MAX_REGEX_CHARS,
+    TUBE_MAX_REGEX_FILTERS,
 };
 use serde::de::DeserializeOwned;
 use wasm_bindgen::JsCast;
@@ -47,7 +48,7 @@ use crate::tube::routing::{
 };
 use crate::tube::sponsorblock::category_label;
 use crate::tube::state::{
-    api_get_list, fmt_clock, fmt_count, provide_tube_context, set_if_changed,
+    api_get_list, api_get_list_strict, fmt_clock, fmt_count, provide_tube_context, set_if_changed,
     toggle_builtin_playlist, tube_ctx, TubeLoadState, TubeUiContext, PLAYBACK_RATES,
     QUALITY_HEIGHTS,
 };
@@ -57,7 +58,6 @@ const API: &str = "/api/hub/tube";
 const DESCRIPTION_PREVIEW_CHARS: usize = 300;
 const DESCRIPTION_PREVIEW_LINES: usize = 4;
 const MAX_IMPORT_FILE_BYTES: f64 = 64.0 * 1024.0 * 1024.0;
-const SUBSCRIPTIONS_PREVIEW: usize = 24;
 const HISTORY_SEARCH_DEBOUNCE_MS: u32 = 300;
 const DATA_SAVER_HEIGHTS: [u16; 6] = [1080, 720, 480, 360, 240, 144];
 
@@ -75,7 +75,7 @@ pub(crate) fn is_plain_click(ev: &web_sys::MouseEvent) -> bool {
 }
 
 /// Click handler for in-app links: plain clicks route client-side.
-fn go(app: AppContext, href: String) -> impl Fn(web_sys::MouseEvent) + Clone + 'static {
+pub(crate) fn go(app: AppContext, href: String) -> impl Fn(web_sys::MouseEvent) + Clone + 'static {
     move |ev| {
         if is_plain_click(&ev) {
             ev.prevent_default();
@@ -325,7 +325,7 @@ fn channel_tab_label(tab: &str) -> &'static str {
     }
 }
 
-fn verified_badge() -> impl IntoView {
+pub(crate) fn verified_badge() -> impl IntoView {
     view! {
         <span class="mh-tube-verified" role="img" aria-label="Verified" title="Verified">
             <Icon name=IconName::CheckCircle class="af-icon--sm" />
@@ -333,7 +333,7 @@ fn verified_badge() -> impl IntoView {
     }
 }
 
-fn channel_initials(name: &str) -> String {
+pub(crate) fn channel_initials(name: &str) -> String {
     let letters: String = name
         .split_whitespace()
         .filter_map(|w| w.chars().next())
@@ -1227,7 +1227,7 @@ fn pref_switch(
 }
 
 #[component]
-fn ConfirmDialog(
+pub(crate) fn ConfirmDialog(
     #[prop(into)] title: String,
     #[prop(into)] title_id: String,
     #[prop(into)] body: String,
@@ -1375,7 +1375,26 @@ pub(crate) fn FeedView(view: Memo<TubeView>) -> impl IntoView {
     let refreshing = RwSignal::new(false);
     let layout = Memo::new(move |_| tube.prefs.with(|e| e.prefs.layout));
 
-    load_list(groups, format!("{API}/groups"), &["groups", "items"]);
+    let load_groups = move || {
+        spawn_local(async move {
+            let result = api_get_list_strict::<TubeChannelGroup>(
+                &format!("{API}/groups"),
+                &["groups", "items"],
+            )
+            .await
+            .map_err(|e| e.message);
+            let _ = groups.try_set(Some(result));
+        });
+    };
+    load_groups();
+
+    Effect::new(move |prev: Option<u64>| {
+        let rev = tube.subscriptions_revision.get();
+        if prev.is_some() && prev != Some(rev) {
+            untrack(load_groups);
+        }
+        rev
+    });
 
     let fetch = move |append: bool| {
         let (seq, cursor) = if append {
@@ -1486,6 +1505,16 @@ pub(crate) fn FeedView(view: Memo<TubeView>) -> impl IntoView {
                         <Icon name=IconName::ListOrdered />
                     </button>
                 </div>
+                <a
+                    class="af-v2-btn"
+                    href=TubeView::Subscriptions.to_href()
+                    aria-label="Manage channels"
+                    title="Manage channels"
+                    on:click=go(app, TubeView::Subscriptions.to_href())
+                >
+                    <Icon name=IconName::Layers />
+                    <span class="mh-tube-subs-btn-label">"Manage channels"</span>
+                </a>
                 <button
                     type="button"
                     class="af-v2-btn"
@@ -1532,6 +1561,13 @@ pub(crate) fn FeedView(view: Memo<TubeView>) -> impl IntoView {
                                         }
                                     })
                                     .collect_view()}
+                                <a
+                                    href=TubeView::Subscriptions.to_href()
+                                    on:click=go(app, TubeView::Subscriptions.to_href())
+                                >
+                                    <Icon name=IconName::SlidersHorizontal class="af-icon--sm" />
+                                    "Manage"
+                                </a>
                             </nav>
                         }
                     })
@@ -1589,14 +1625,23 @@ pub(crate) fn FeedView(view: Memo<TubeView>) -> impl IntoView {
             empty
                 .then(|| {
                     let no_subs = health.with(|h| h.as_ref().is_some_and(|h| h.total_channels == 0));
+                    let channels_href = TubeView::Subscriptions.to_href();
                     let settings = TubeView::Settings.to_href();
                     if no_subs {
                         view! {
                             <EmptyState
                                 icon=IconName::TvMinimalPlay
                                 title="No subscriptions yet"
-                                hint="Search for channels and subscribe, or import your subscriptions from Google Takeout, NewPipe or Piped."
+                                hint="Add a channel, search YouTube, or import your subscriptions from Google Takeout, NewPipe or Piped."
                             >
+                                <a
+                                    class="af-v2-btn af-v2-btn--sm af-v2-btn-primary"
+                                    href=channels_href.clone()
+                                    on:click=go(app, channels_href)
+                                >
+                                    <Icon name=IconName::Layers class="af-icon--sm" />
+                                    "Manage channels"
+                                </a>
                                 <a class="af-v2-btn af-v2-btn--sm" href=settings.clone() on:click=go(app, settings)>
                                     "Import subscriptions"
                                 </a>
@@ -4099,7 +4144,7 @@ fn archive_label(status: TubeArchiveStatus) -> &'static str {
     }
 }
 
-fn section_error(message: String) -> impl IntoView {
+pub(crate) fn section_error(message: String) -> impl IntoView {
     view! { <Callout tone="bad" title="Couldn't load this section" body=message /> }
 }
 
@@ -4109,14 +4154,9 @@ pub(crate) fn LibraryView() -> impl IntoView {
     let tube = tube();
     let playlists = RwSignal::new(None::<Result<Vec<TubePlaylistSummary>, String>>);
     let remote = RwSignal::new(None::<Result<Vec<TubeRemotePlaylistSummary>, String>>);
-    let groups = RwSignal::new(None::<Result<Vec<TubeChannelGroup>, String>>);
-    let subs = RwSignal::new(None::<Result<Vec<TubeSubscriptionItem>, String>>);
+    let sub_summary = RwSignal::new(None::<Result<(usize, usize), String>>);
     let archive = RwSignal::new(None::<Result<Vec<TubeArchiveJob>, String>>);
     let creating = RwSignal::new(false);
-    let group_dialog = RwSignal::new(None::<Option<TubeChannelGroup>>);
-    let deleting_group = RwSignal::new(None::<TubeChannelGroup>);
-    let group_busy = RwSignal::new(false);
-    let show_all_subs = RwSignal::new(false);
 
     load_list(
         playlists,
@@ -4128,13 +4168,14 @@ pub(crate) fn LibraryView() -> impl IntoView {
         format!("{API}/remote-playlists"),
         &["playlists", "items"],
     );
-    load_list(groups, format!("{API}/groups"), &["groups", "items"]);
-    load_list(
-        subs,
-        format!("{API}/subscriptions"),
-        &["subscriptions", "items", "channels"],
-    );
     load_list(archive, format!("{API}/archive"), &["jobs", "items"]);
+    spawn_local(async move {
+        let result = api_get::<TubeSubscriptionSnapshot>(&format!("{API}/subscriptions/snapshot"))
+            .await
+            .map(|snap| (snap.total, snap.groups.len()))
+            .map_err(|e| e.message);
+        let _ = sub_summary.try_set(Some(result));
+    });
 
     let remove_remote = Callback::new(move |playlist_id: String| {
         remote.update(|r| {
@@ -4159,63 +4200,13 @@ pub(crate) fn LibraryView() -> impl IntoView {
         });
     });
 
-    let unsubscribe = Callback::new(move |channel_id: String| {
-        subs.update(|s| {
-            if let Some(Ok(list)) = s {
-                list.retain(|c| c.channel_id != channel_id);
-            }
-        });
-    });
-
-    let confirm_delete_group = Callback::new(move |_| {
-        let Some(group) = deleting_group.get_untracked() else {
-            return;
-        };
-        if group_busy.get_untracked() {
-            return;
-        }
-        group_busy.set(true);
-        spawn_local(async move {
-            let result = api_delete::<serde_json::Value>(&format!(
-                "{API}/groups/{}",
-                encode_uri_component(&group.id)
-            ))
-            .await;
-            let _ = group_busy.try_set(false);
-            match result {
-                Ok(_) => {
-                    let _ = deleting_group.try_set(None);
-                    let _ = groups.try_update(|g| {
-                        if let Some(Ok(list)) = g {
-                            list.retain(|x| x.id != group.id);
-                        }
-                    });
-                    tube.toast("ok", format!("Deleted {}", group.name));
-                }
-                Err(err) => {
-                    tube.toast("bad", format!("Couldn't delete the group: {}", err.message))
-                }
-            }
-        });
-    });
-
-    let on_group_saved = Callback::new(move |saved: TubeChannelGroup| {
-        group_dialog.set(None);
-        groups.update(|g| {
-            if let Some(Ok(list)) = g {
-                match list.iter_mut().find(|x| x.id == saved.id) {
-                    Some(existing) => *existing = saved.clone(),
-                    None => list.push(saved.clone()),
-                }
-            }
-        });
-    });
+    let channels_href = TubeView::Subscriptions.to_href();
 
     view! {
         <header class="af-v2-page-head">
             <div class="af-v2-page-head-copy">
                 <h1 class="af-v2-page-title">"Playlists & library"</h1>
-                <p class="af-v2-lede">"Your playlists, saved playlists, channel groups and subscriptions."</p>
+                <p class="af-v2-lede">"Your playlists, saved YouTube playlists and videos saved to Jellyfin."</p>
             </div>
             <div class="af-v2-toolbar">
                 <button
@@ -4228,6 +4219,64 @@ pub(crate) fn LibraryView() -> impl IntoView {
                 </button>
             </div>
         </header>
+
+        <section class="mh-tube-lib-section" aria-labelledby="mh-tube-lib-subs-link">
+            <div class="af-v2-panel af-v2-panel--pad mh-tube-lib-subs-card">
+                <div class="mh-tube-settings-head">
+                    <h2 id="mh-tube-lib-subs-link" class="af-v2-section-title">
+                        "Subscriptions & channel groups"
+                    </h2>
+                    <p class="af-v2-hint">
+                        {move || match sub_summary.get() {
+                            None => "View all subscribed channels, organize groups or bulk-unsubscribe.".to_string(),
+                            Some(Err(_)) => "Open the channels manager to view and organize your subscriptions.".to_string(),
+                            Some(Ok((0, 0))) => "No subscribed channels yet.".to_string(),
+                            Some(Ok((channels, groups))) => {
+                                let fmt_n = |n: usize| {
+                                    let raw = n.to_string();
+                                    let len = raw.len();
+                                    if len <= 3 {
+                                        return raw;
+                                    }
+                                    let mut out = String::with_capacity(len + (len - 1) / 3);
+                                    for (idx, ch) in raw.chars().enumerate() {
+                                        if idx > 0 && (len - idx).is_multiple_of(3) {
+                                            out.push(',');
+                                        }
+                                        out.push(ch);
+                                    }
+                                    out
+                                };
+                                let ch_label = if channels == 1 {
+                                    "1 channel".to_string()
+                                } else {
+                                    format!("{} channels", fmt_n(channels))
+                                };
+                                if groups == 0 {
+                                    ch_label
+                                } else {
+                                    let grp_label = if groups == 1 {
+                                        "1 group".to_string()
+                                    } else {
+                                        format!("{} groups", fmt_n(groups))
+                                    };
+                                    format!("{ch_label} · {grp_label}")
+                                }
+                            }
+                        }}
+                    </p>
+                </div>
+                <a
+                    class="af-v2-btn af-v2-btn--sm"
+                    href=channels_href.clone()
+                    on:click=go(app, channels_href)
+                >
+                    <Icon name=IconName::Layers class="af-icon--sm" />
+                    "Manage"
+                    <Icon name=IconName::ChevronRight class="af-icon--sm" />
+                </a>
+            </div>
+        </section>
 
         <section class="mh-tube-lib-section" aria-labelledby="mh-tube-lib-playlists">
             <h2 id="mh-tube-lib-playlists" class="af-v2-section-title">
@@ -4282,144 +4331,6 @@ pub(crate) fn LibraryView() -> impl IntoView {
                                 })
                                 .collect_view()}
                         </div>
-                    }
-                        .into_any()
-                }
-            }}
-        </section>
-
-        <section class="mh-tube-lib-section" aria-labelledby="mh-tube-lib-groups">
-            <div class="af-v2-section-head">
-                <div class="mh-tube-settings-head">
-                    <h2 id="mh-tube-lib-groups" class="af-v2-section-title">
-                        "Channel groups"
-                    </h2>
-                    <p class="af-v2-hint">"Groups filter your subscriptions feed, like folders."</p>
-                </div>
-                <button
-                    type="button"
-                    class="af-v2-btn"
-                    disabled=move || !subs.with(|s| matches!(s, Some(Ok(_))))
-                    on:click=move |_| group_dialog.set(Some(None))
-                >
-                    <Icon name=IconName::Plus />
-                    "New group"
-                </button>
-            </div>
-            {move || match groups.get() {
-                None => view! { <p class="af-v2-hint">"Loading groups…"</p> }.into_any(),
-                Some(Err(message)) => section_error(message).into_any(),
-                Some(Ok(list)) if list.is_empty() => ().into_any(),
-                Some(Ok(list)) => {
-                    view! {
-                        <ul class="mh-tube-list">
-                            {list
-                                .into_iter()
-                                .map(|g| {
-                                    let feed = TubeView::Feed {
-                                        group_id: Some(g.id.clone()),
-                                    }
-                                        .to_href();
-                                    let edit = g.clone();
-                                    let delete = g.clone();
-                                    let count = g.channel_ids.len();
-                                    view! {
-                                        <li class="af-v2-toolbar">
-                                            <a class="mh-tube-card-title" href=feed.clone() on:click=go(app, feed)>
-                                                {g.name.clone()}
-                                            </a>
-                                            <span class="af-v2-hint">
-                                                {if count == 1 {
-                                                    "1 channel".to_string()
-                                                } else {
-                                                    format!("{count} channels")
-                                                }}
-                                            </span>
-                                            <button
-                                                type="button"
-                                                class="af-v2-icon-btn"
-                                                aria-label=format!("Edit {}", g.name)
-                                                title="Edit"
-                                                disabled=move || !subs.with(|s| matches!(s, Some(Ok(_))))
-                                                on:click=move |_| group_dialog.set(Some(Some(edit.clone())))
-                                            >
-                                                <Icon name=IconName::Pencil />
-                                            </button>
-                                            <button
-                                                type="button"
-                                                class="af-v2-icon-btn"
-                                                aria-label=format!("Delete {}", g.name)
-                                                title="Delete"
-                                                on:click=move |_| deleting_group.set(Some(delete.clone()))
-                                            >
-                                                <Icon name=IconName::Trash2 />
-                                            </button>
-                                        </li>
-                                    }
-                                })
-                                .collect_view()}
-                        </ul>
-                    }
-                        .into_any()
-                }
-            }}
-        </section>
-
-        <section class="mh-tube-lib-section" aria-labelledby="mh-tube-lib-subs">
-            <h2 id="mh-tube-lib-subs" class="af-v2-section-title">
-                "Subscriptions"
-                {move || {
-                    subs.with(|s| match s {
-                        Some(Ok(list)) => Some(view! { <span class="af-v2-hint">{list.len()}</span> }),
-                        _ => None,
-                    })
-                }}
-            </h2>
-            {move || match subs.get() {
-                None => view! { <p class="af-v2-hint">"Loading subscriptions…"</p> }.into_any(),
-                Some(Err(message)) => section_error(message).into_any(),
-                Some(Ok(list)) if list.is_empty() => {
-                    let settings = TubeView::Settings.to_href();
-                    view! {
-                        <p class="af-v2-hint">
-                            "You aren't subscribed to any channels yet. "
-                            <a href=settings.clone() on:click=go(app, settings)>
-                                "Import subscriptions"
-                            </a>
-                        </p>
-                    }
-                        .into_any()
-                }
-                Some(Ok(mut list)) => {
-                    list.sort_by_key(|c| c.name.to_lowercase());
-                    let total = list.len();
-                    let limit = if show_all_subs.get() { total } else { SUBSCRIPTIONS_PREVIEW };
-                    view! {
-                        <div class="mh-tube-comments">
-                            {list
-                                .into_iter()
-                                .take(limit)
-                                .map(|c| subscription_row(app, c, unsubscribe))
-                                .collect_view()}
-                        </div>
-                        {(total > SUBSCRIPTIONS_PREVIEW)
-                            .then(|| {
-                                view! {
-                                    <button
-                                        type="button"
-                                        class="af-v2-btn af-v2-btn--sm"
-                                        on:click=move |_| show_all_subs.update(|v| *v = !*v)
-                                    >
-                                        {move || {
-                                            if show_all_subs.get() {
-                                                "Show fewer".to_string()
-                                            } else {
-                                                format!("Show all {total}")
-                                            }
-                                        }}
-                                    </button>
-                                }
-                            })}
                     }
                         .into_any()
                 }
@@ -4495,102 +4406,14 @@ pub(crate) fn LibraryView() -> impl IntoView {
                 })
             />
         </Show>
-        {move || {
-            group_dialog
-                .get()
-                .map(|existing| {
-                    let channels = subs
-                        .with_untracked(|s| match s {
-                            Some(Ok(list)) => list.clone(),
-                            _ => Vec::new(),
-                        });
-                    view! {
-                        <GroupDialog
-                            group=existing
-                            subs=channels
-                            on_close=Callback::new(move |_| group_dialog.set(None))
-                            on_saved=on_group_saved
-                        />
-                    }
-                })
-        }}
-        {move || {
-            deleting_group
-                .get()
-                .map(|group| {
-                    view! {
-                        <ConfirmDialog
-                            title=format!("Delete “{}”?", group.name)
-                            title_id="mh-tube-delete-group-title"
-                            body="The group is removed. You stay subscribed to its channels."
-                            confirm_label="Delete group"
-                            busy=group_busy
-                            on_confirm=confirm_delete_group
-                            on_close=Callback::new(move |_| deleting_group.set(None))
-                        />
-                    }
-                })
-        }}
-    }
-}
-
-fn subscription_row(
-    app: AppContext,
-    channel: TubeSubscriptionItem,
-    on_unsubscribe: Callback<String>,
-) -> impl IntoView {
-    let href = tube_channel_href(&channel.channel_id);
-    let id = channel.channel_id.clone();
-    let cref = ChannelRef {
-        channel_id: channel.channel_id.clone(),
-        name: channel.name.clone(),
-        handle: channel.handle.clone(),
-        avatar_url: channel.avatar_url.clone(),
-        verified: channel.verified,
-    };
-    let on_change = Callback::new(move |now: bool| {
-        if !now {
-            on_unsubscribe.run(id.clone());
-        }
-    });
-    let meta = meta_line([
-        channel.handle.clone(),
-        channel
-            .last_upload_at
-            .as_deref()
-            .map(|t| format!("Last upload {}", fmt_relative_time(t))),
-    ]);
-    view! {
-        <article>
-            {match channel.avatar_url.clone().filter(|u| !u.trim().is_empty()) {
-                Some(url) => view! { <img src=url alt="" loading="lazy" decoding="async" /> }.into_any(),
-                None => {
-                    view! {
-                        <span class="af-v2-avatar af-v2-avatar--sm" aria-hidden="true">
-                            {initials(&channel.name)}
-                        </span>
-                    }
-                        .into_any()
-                }
-            }}
-            <div class="af-v2-toolbar">
-                <div class="mh-tube-card-body">
-                    <a class="mh-tube-card-title" href=href.clone() on:click=go(app, href)>
-                        {channel.name.clone()}
-                        {channel.verified.then(verified_badge)}
-                    </a>
-                    {(!meta.is_empty()).then(|| view! { <div class="mh-tube-card-meta">{meta}</div> })}
-                </div>
-                <SubscribeButton channel=cref subscribed=true on_change=on_change />
-            </div>
-        </article>
     }
 }
 
 #[component]
-fn GroupDialog(
+pub(crate) fn GroupDialog(
     group: Option<TubeChannelGroup>,
     subs: Vec<TubeSubscriptionItem>,
+    #[prop(optional)] initial_channel_ids: Option<Vec<String>>,
     on_close: Callback<()>,
     on_saved: Callback<TubeChannelGroup>,
 ) -> impl IntoView {
@@ -4602,17 +4425,24 @@ fn GroupDialog(
         "New channel group"
     };
     let name = RwSignal::new(group.as_ref().map(|g| g.name.clone()).unwrap_or_default());
-    let selected = RwSignal::new(
-        group
-            .as_ref()
-            .map(|g| g.channel_ids.iter().cloned().collect::<BTreeSet<String>>())
-            .unwrap_or_default(),
-    );
+    let initial_selected: BTreeSet<String> = match group.as_ref() {
+        Some(g) => g.channel_ids.iter().cloned().collect(),
+        None => initial_channel_ids
+            .unwrap_or_default()
+            .into_iter()
+            .collect(),
+    };
+    let selected = RwSignal::new(initial_selected);
     let filter = RwSignal::new(String::new());
     let busy = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
     let mut sorted = subs;
-    sorted.sort_by_key(|c| c.name.to_lowercase());
+    sorted.sort_by(|a, b| {
+        a.display_name()
+            .to_lowercase()
+            .cmp(&b.display_name().to_lowercase())
+            .then_with(|| a.channel_id.cmp(&b.channel_id))
+    });
     let channels = StoredValue::new(sorted);
 
     let submit = move |ev: web_sys::SubmitEvent| {
@@ -4690,14 +4520,23 @@ fn GroupDialog(
                             channels
                                 .with_value(|list| {
                                     list.iter()
-                                        .filter(|c| needle.is_empty() || c.name.to_lowercase().contains(&needle))
+                                        .filter(|c| {
+                                            needle.is_empty()
+                                                || c.display_name().to_lowercase().contains(&needle)
+                                                || c.handle
+                                                    .as_deref()
+                                                    .is_some_and(|h| h.to_lowercase().contains(&needle))
+                                                || c.channel_id.to_lowercase().contains(&needle)
+                                        })
                                         .map(|c| {
                                             let id = c.channel_id.clone();
                                             let toggle_id = c.channel_id.clone();
+                                            let label = c.display_name().to_string();
                                             view! {
                                                 <label class="mh-menu-item">
                                                     <input
                                                         type="checkbox"
+                                                        class="mh-tube-subs-check"
                                                         prop:checked=move || selected.with(|s| s.contains(&id))
                                                         on:change=move |_| {
                                                             selected
@@ -4708,7 +4547,7 @@ fn GroupDialog(
                                                                 })
                                                         }
                                                     />
-                                                    <span>{c.name.clone()}</span>
+                                                    <span>{label}</span>
                                                 </label>
                                             }
                                         })
@@ -5433,6 +5272,7 @@ async fn run_import(
 
 #[component]
 fn ImportExportSettings() -> impl IntoView {
+    let app = crate::app();
     let tube = tube();
     let parsed = StoredValue::new(None::<TubeImportParsed>);
     let summary = RwSignal::new(None::<String>);
@@ -5581,11 +5421,19 @@ fn ImportExportSettings() -> impl IntoView {
                 href="/api/hub/tube/export"
                 download="mchub-youtube-export.json"
             >
-                <Icon name=IconName::Download />
+                <Icon name=IconName::Download class="af-icon--sm" />
                 "Export as JSON"
             </a>
-            <span class="af-v2-hint">"Subscriptions, groups, playlists, history and settings."</span>
+            <a
+                class="af-v2-btn af-v2-btn--sm"
+                href=TubeView::Subscriptions.to_href()
+                on:click=go(app, TubeView::Subscriptions.to_href())
+            >
+                <Icon name=IconName::Layers class="af-icon--sm" />
+                "Manage subscriptions"
+            </a>
         </div>
+        <p class="af-v2-hint">"Exports include subscriptions, groups, playlists, history and settings."</p>
     };
     settings_panel(
         "mh-tube-set-import",

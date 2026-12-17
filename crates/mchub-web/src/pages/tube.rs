@@ -17,6 +17,7 @@ use wasm_bindgen_futures::spawn_local;
 use crate::api::{api_get, encode_uri_component};
 use crate::components::{Callout, EmptyState};
 use crate::icons::{Icon, IconName};
+use crate::pages::tube_subscriptions::SubscriptionsView;
 use crate::pages::tube_views::{
     is_plain_click, load_playlist_queue, ChannelView, FeedView, HistoryView, LibraryView,
     PlaylistView, SearchView, SettingsView, WatchDetails,
@@ -36,6 +37,7 @@ const MAX_SUGGESTIONS: usize = 10;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TubeViewKind {
     Feed,
+    Subscriptions,
     Watch,
     Search,
     Channel,
@@ -51,6 +53,7 @@ impl TubeViewKind {
     pub(crate) fn of(view: &TubeView) -> Self {
         match view {
             TubeView::Feed { .. } => Self::Feed,
+            TubeView::Subscriptions => Self::Subscriptions,
             TubeView::Watch { .. } => Self::Watch,
             TubeView::Search { .. } => Self::Search,
             TubeView::Channel { .. } => Self::Channel,
@@ -66,6 +69,7 @@ impl TubeViewKind {
     fn as_str(self) -> &'static str {
         match self {
             Self::Feed => "feed",
+            Self::Subscriptions => "subscriptions",
             Self::Watch => "watch",
             Self::Search => "search",
             Self::Channel => "channel",
@@ -289,6 +293,7 @@ pub fn TubePage() -> impl IntoView {
                         </Show>
                         {move || match kind.get() {
                             TubeViewKind::Feed => view! { <FeedView view=view /> }.into_any(),
+                            TubeViewKind::Subscriptions => view! { <SubscriptionsView /> }.into_any(),
                             TubeViewKind::Watch => view! { <WatchDetails view=view /> }.into_any(),
                             TubeViewKind::Search => view! { <SearchView view=view /> }.into_any(),
                             TubeViewKind::Channel => view! { <ChannelView view=view /> }.into_any(),
@@ -363,6 +368,7 @@ fn HandoffBar(tube: TubeUiContext) -> impl IntoView {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NavSection {
     Feed,
+    Subscriptions,
     History,
     Playlists,
     Settings,
@@ -371,6 +377,7 @@ enum NavSection {
 fn nav_section(view: &TubeView) -> Option<NavSection> {
     match view {
         TubeView::Feed { .. } => Some(NavSection::Feed),
+        TubeView::Subscriptions => Some(NavSection::Subscriptions),
         TubeView::History => Some(NavSection::History),
         TubeView::Playlists | TubeView::Playlist { .. } => Some(NavSection::Playlists),
         TubeView::Settings => Some(NavSection::Settings),
@@ -411,9 +418,16 @@ fn TubeSubnav(app: AppContext, view: Memo<TubeView>) -> impl IntoView {
             {link(
                 NavSection::Feed,
                 TUBE_BASE_PATH.to_string(),
-                "Subscriptions",
+                "Feed",
                 None,
                 IconName::TvMinimalPlay,
+            )}
+            {link(
+                NavSection::Subscriptions,
+                TubeView::Subscriptions.to_href(),
+                "Channels",
+                None,
+                IconName::Layers,
             )}
             {link(
                 NavSection::History,
@@ -908,6 +922,14 @@ mod tests {
             TubeViewKind::of(&parse_tube_view("/youtube/settings")),
             TubeViewKind::Settings
         );
+        assert_eq!(
+            TubeViewKind::of(&parse_tube_view("/youtube/channels")),
+            TubeViewKind::Subscriptions
+        );
+        assert_eq!(
+            TubeViewKind::of(&parse_tube_view("/feed/channels")),
+            TubeViewKind::Subscriptions
+        );
     }
 
     #[test]
@@ -922,6 +944,10 @@ mod tests {
         assert_eq!(
             tube_page_title(&TubeView::History),
             "History · YouTube — McHub"
+        );
+        assert_eq!(
+            tube_page_title(&TubeView::Subscriptions),
+            "Channels · YouTube — McHub"
         );
     }
 
@@ -943,6 +969,7 @@ mod tests {
     #[test]
     fn sub_nav_marks_the_active_section() {
         assert!(nav_section(&TubeView::History) == Some(NavSection::History));
+        assert!(nav_section(&TubeView::Subscriptions) == Some(NavSection::Subscriptions));
         assert!(
             nav_section(&TubeView::Playlist {
                 playlist_id: "PL123".into()

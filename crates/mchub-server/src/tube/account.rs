@@ -10,20 +10,23 @@ use super::{
 use crate::crypto::Crypto;
 use crate::db::{Db, FORMER_MEMBER_USER_ID, SYSTEM_BOT_USER_ID};
 use crate::error::{ApiError, ApiResult};
+use axum::http::StatusCode;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
 use mchub_models::{
     SponsorAction, TubeAdminUserRow, TubeChannelGroup, TubeChannelGroupRequest, TubeCodecPref,
-    TubeCreatePlaylistRequest, TubeExportPayload, TubeHistoryResponse, TubeImportHistoryRequest,
-    TubeImportResult, TubeImportSubscriptionsRequest, TubeLayoutMode, TubePlaylistDetail,
-    TubePlaylistItem, TubePlaylistItemAddRequest, TubePlaylistItemReorderRequest, TubePlaylistKind,
+    TubeCreatePlaylistRequest, TubeDeleteAllSubscriptionsResult, TubeExportPayload,
+    TubeHistoryResponse, TubeImportHistoryRequest, TubeImportResult,
+    TubeImportSubscriptionsRequest, TubeLayoutMode, TubePlaylistDetail, TubePlaylistItem,
+    TubePlaylistItemAddRequest, TubePlaylistItemReorderRequest, TubePlaylistKind,
     TubePlaylistSummary, TubePrefs, TubePrefsEnvelope, TubeProgressRequest, TubeQualityPref,
-    TubeRemotePlaylistSummary, TubeSubscribeRequest, TubeSubscriptionItem,
-    TubeUpdatePlaylistRequest, TubeWatchHistoryItem, TubeWatchedMode, SPONSORBLOCK_CATEGORIES,
-    TUBE_MAX_GROUP_NAME_CHARS, TUBE_MAX_HISTORY_ITEMS, TUBE_MAX_IMPORT_BATCH_ITEMS,
-    TUBE_MAX_PLAYLIST_DESC_CHARS, TUBE_MAX_PLAYLIST_TITLE_CHARS, TUBE_MAX_PREFS_BYTES,
-    TUBE_MAX_SUBSCRIPTIONS,
+    TubeRemotePlaylistSummary, TubeSubscribeRequest, TubeSubscriptionBulkAction,
+    TubeSubscriptionBulkRequest, TubeSubscriptionBulkResult, TubeSubscriptionItem,
+    TubeSubscriptionRestoreRequest, TubeSubscriptionRestoreResult, TubeUpdatePlaylistRequest,
+    TubeWatchHistoryItem, TubeWatchedMode, SPONSORBLOCK_CATEGORIES, TUBE_MAX_GROUP_NAME_CHARS,
+    TUBE_MAX_HISTORY_ITEMS, TUBE_MAX_IMPORT_BATCH_ITEMS, TUBE_MAX_PLAYLIST_DESC_CHARS,
+    TUBE_MAX_PLAYLIST_TITLE_CHARS, TUBE_MAX_PREFS_BYTES, TUBE_MAX_SUBSCRIPTIONS,
 };
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::collections::{HashMap, HashSet};
@@ -261,53 +264,55 @@ impl TubeAccountStore {
         self.query_subscriptions(&conn, user_id, None)
     }
 
+    /// Reads subscriptions and channel groups inside a single read transaction so both lists
+    /// reflect a consistent snapshot.
+    pub fn get_subscriptions_snapshot(
+        &self,
+        user_id: &str,
+    ) -> ApiResult<(Vec<TubeSubscriptionItem>, Vec<TubeChannelGroup>)> {
+        let mut conn = self.db.conn()?;
+        let tx = conn.transaction()?;
+        let items = self.query_subscriptions(&tx, user_id, None)?;
+        let groups = query_groups(&tx, user_id, None)?;
+        tx.commit()?;
+        Ok((items, groups))
+    }
+
     fn query_subscriptions(
         &self,
         conn: &Connection,
         user_id: &str,
         only_channel: Option<&str>,
     ) -> ApiResult<Vec<TubeSubscriptionItem>> {
-        let mut stmt = conn.prepare_cached(
-            "SELECT s.channel_id, s.channel_name, s.channel_handle, s.channel_avatar_url,
-                    s.verified, s.notify, s.created_at,
-                    (SELECT json_group_array(m.group_id)
-                     FROM tube_channel_group_members m
-                     JOIN tube_channel_groups g ON g.id = m.group_id
-                     WHERE g.user_id = s.user_id AND m.channel_id = s.channel_id)
-             FROM tube_subscriptions s
+        let mut stmt = conn.prepare_cached(&format!(
+            "{SUBSCRIPTION_SELECT}
              WHERE s.user_id = ?1 AND (?2 IS NULL OR s.channel_id = ?2)
-             ORDER BY s.channel_name COLLATE NOCASE ASC, s.channel_id ASC",
-        )?;
-        let rows = stmt.query_map(params![user_id, only_channel], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Option<String>>(2)?,
-                r.get::<_, Option<String>>(3)?,
-                r.get::<_, i64>(4)? != 0,
-                r.get::<_, i64>(5)? != 0,
-                r.get::<_, String>(6)?,
-                r.get::<_, Option<String>>(7)?,
-            ))
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (channel_id, name, handle, avatar, verified, notify, created_at, groups) = row?;
-            out.push(TubeSubscriptionItem {
-                channel_id,
-                name,
-                handle,
-                avatar_url: avatar
-                    .as_deref()
-                    .and_then(|raw| proxied_img_url(&self.crypto, raw)),
-                verified,
-                notify,
-                group_ids: parse_json_ids(groups),
-                last_upload_at: None,
-                subscribed_at: created_at,
-            });
+             {SUBSCRIPTION_ORDER}"
+        ))?;
+        let rows = stmt.query_map(params![user_id, only_channel], map_subscription_row)?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    fn query_subscriptions_in(
+        &self,
+        conn: &Connection,
+        user_id: &str,
+        channel_ids: &[String],
+    ) -> ApiResult<Vec<TubeSubscriptionItem>> {
+        if channel_ids.is_empty() {
+            return Ok(Vec::new());
         }
-        Ok(out)
+        let mut stmt = conn.prepare_cached(&format!(
+            "{SUBSCRIPTION_SELECT}
+             WHERE s.user_id = ?1
+               AND s.channel_id IN (SELECT value FROM json_each(?2))
+             {SUBSCRIPTION_ORDER}"
+        ))?;
+        let rows = stmt.query_map(
+            params![user_id, json_ids(channel_ids)?],
+            map_subscription_row,
+        )?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
     /// Subscribes (or refreshes metadata of an existing subscription), enforcing
@@ -330,17 +335,10 @@ impl TubeAccountStore {
         let mut conn = self.db.conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let exists = subscription_exists(&tx, user_id, channel_id)?;
-        if !exists {
-            let count: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM tube_subscriptions WHERE user_id = ?1",
-                params![user_id],
-                |r| r.get(0),
-            )?;
-            if to_usize(count) >= TUBE_MAX_SUBSCRIPTIONS {
-                return Err(ApiError::UnprocessableEntity(format!(
-                    "Subscription limit reached ({TUBE_MAX_SUBSCRIPTIONS} channels)"
-                )));
-            }
+        if !exists && subscription_count(&tx, user_id)? >= TUBE_MAX_SUBSCRIPTIONS {
+            return Err(ApiError::UnprocessableEntity(format!(
+                "Subscription limit reached ({TUBE_MAX_SUBSCRIPTIONS} channels)"
+            )));
         }
         tx.execute(
             "INSERT INTO tube_subscriptions (
@@ -378,7 +376,7 @@ impl TubeAccountStore {
     /// Removes a subscription and the channel's membership in the user's groups.
     pub fn unsubscribe(&self, user_id: &str, channel_id: &str) -> ApiResult<bool> {
         let mut conn = self.db.conn()?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let removed = tx.execute(
             "DELETE FROM tube_subscriptions WHERE user_id = ?1 AND channel_id = ?2",
             params![user_id, channel_id],
@@ -391,6 +389,239 @@ impl TubeAccountStore {
         )?;
         tx.commit()?;
         Ok(removed > 0)
+    }
+
+    /// Applies an atomic bulk mutation (`unsubscribe`, `add_to_group`, `remove_from_group`)
+    /// across validated channel ids and returns authoritative post-mutation counts and groups.
+    pub fn bulk_subscriptions(
+        &self,
+        user_id: &str,
+        req: &TubeSubscriptionBulkRequest,
+    ) -> ApiResult<TubeSubscriptionBulkResult> {
+        if req.channel_ids.is_empty() {
+            return Err(ApiError::BadRequest(
+                "At least one channel id is required".into(),
+            ));
+        }
+        if req.channel_ids.len() > TUBE_MAX_SUBSCRIPTIONS {
+            return Err(ApiError::BadRequest(format!(
+                "Bulk operations are limited to {TUBE_MAX_SUBSCRIPTIONS} channels"
+            )));
+        }
+        let mut seen = HashSet::with_capacity(req.channel_ids.len());
+        let mut deduped = Vec::with_capacity(req.channel_ids.len());
+        for raw in &req.channel_ids {
+            let id = raw.trim();
+            require_channel_id(id)?;
+            if seen.insert(id.to_string()) {
+                deduped.push(id.to_string());
+            }
+        }
+        let ids_json = json_ids(&deduped)?;
+
+        let mut conn = self.db.conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (affected, missing, removed) = match &req.action {
+            TubeSubscriptionBulkAction::Unsubscribe => {
+                let removed = self.query_subscriptions_in(&tx, user_id, &deduped)?;
+                tx.execute(
+                    "DELETE FROM tube_channel_group_members
+                     WHERE group_id IN (SELECT id FROM tube_channel_groups WHERE user_id = ?1)
+                       AND channel_id IN (SELECT value FROM json_each(?2))",
+                    params![user_id, ids_json],
+                )?;
+                tx.execute(
+                    "DELETE FROM tube_subscriptions
+                     WHERE user_id = ?1
+                       AND channel_id IN (SELECT value FROM json_each(?2))",
+                    params![user_id, ids_json],
+                )?;
+                let affected = removed.len();
+                let missing = deduped.len().saturating_sub(affected);
+                (affected, missing, removed)
+            }
+            TubeSubscriptionBulkAction::AddToGroup { group_id } => {
+                require_owned_group(&tx, user_id, group_id)?;
+                let affected = tx.execute(
+                    "INSERT OR IGNORE INTO tube_channel_group_members (group_id, channel_id)
+                     SELECT ?1, s.channel_id
+                     FROM tube_subscriptions s
+                     WHERE s.user_id = ?2
+                       AND s.channel_id IN (SELECT value FROM json_each(?3))",
+                    params![group_id, user_id, ids_json],
+                )?;
+                let missing = deduped.len().saturating_sub(affected);
+                (affected, missing, Vec::new())
+            }
+            TubeSubscriptionBulkAction::RemoveFromGroup { group_id } => {
+                require_owned_group(&tx, user_id, group_id)?;
+                let affected = tx.execute(
+                    "DELETE FROM tube_channel_group_members
+                     WHERE group_id = ?1
+                       AND channel_id IN (SELECT value FROM json_each(?2))",
+                    params![group_id, ids_json],
+                )?;
+                let missing = deduped.len().saturating_sub(affected);
+                (affected, missing, Vec::new())
+            }
+        };
+        let groups = query_groups(&tx, user_id, None)?;
+        let total = subscription_count(&tx, user_id)?;
+        tx.commit()?;
+        Ok(TubeSubscriptionBulkResult {
+            affected,
+            missing,
+            removed,
+            groups,
+            total,
+        })
+    }
+
+    /// Removes all subscriptions for `user_id` after verifying the caller's expected count
+    /// (returning `409 Conflict` with code `subscription_count_changed` on mismatch).
+    pub fn delete_all_subscriptions(
+        &self,
+        user_id: &str,
+        expected_count: usize,
+        delete_groups: bool,
+    ) -> ApiResult<TubeDeleteAllSubscriptionsResult> {
+        let mut conn = self.db.conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let count = subscription_count(&tx, user_id)?;
+        if count != expected_count {
+            return Err(ApiError::with_code(
+                StatusCode::CONFLICT,
+                "subscription_count_changed",
+                "Your subscriptions changed — review the current list and try again",
+            ));
+        }
+        let removed = self.query_subscriptions(&tx, user_id, None)?;
+        tx.execute(
+            "DELETE FROM tube_channel_group_members
+             WHERE group_id IN (SELECT id FROM tube_channel_groups WHERE user_id = ?1)",
+            params![user_id],
+        )?;
+        tx.execute(
+            "DELETE FROM tube_subscriptions WHERE user_id = ?1",
+            params![user_id],
+        )?;
+        let groups_deleted = if delete_groups {
+            tx.execute(
+                "DELETE FROM tube_channel_groups WHERE user_id = ?1",
+                params![user_id],
+            )?
+        } else {
+            0
+        };
+        let groups = query_groups(&tx, user_id, None)?;
+        tx.commit()?;
+        Ok(TubeDeleteAllSubscriptionsResult {
+            removed,
+            groups_deleted,
+            groups,
+        })
+    }
+
+    /// Restores previously removed subscriptions (including original timestamps, metadata,
+    /// normalized avatars, and memberships for groups still owned by the user). Returns the
+    /// restore summary alongside the deduplicated list of valid restored/existing channel ids
+    /// so callers can register them in the channel cache outside the account transaction.
+    pub fn restore_subscriptions(
+        &self,
+        user_id: &str,
+        req: &TubeSubscriptionRestoreRequest,
+    ) -> ApiResult<(TubeSubscriptionRestoreResult, Vec<String>)> {
+        if req.items.len() > TUBE_MAX_SUBSCRIPTIONS {
+            return Err(ApiError::PayloadTooLarge(format!(
+                "Restore requests are limited to {TUBE_MAX_SUBSCRIPTIONS} channels"
+            )));
+        }
+        let mut conn = self.db.conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut total = subscription_count(&tx, user_id)?;
+        let owned_groups: HashSet<String> = {
+            let mut stmt =
+                tx.prepare_cached("SELECT id FROM tube_channel_groups WHERE user_id = ?1")?;
+            let rows = stmt.query_map(params![user_id], |r| r.get::<_, String>(0))?;
+            rows.collect::<Result<HashSet<_>, _>>()?
+        };
+        let mut imported = 0usize;
+        let mut skipped = 0usize;
+        let mut restored_ids = Vec::new();
+        let mut seen_restored = HashSet::new();
+        {
+            let mut insert_sub = tx.prepare_cached(
+                "INSERT OR IGNORE INTO tube_subscriptions (
+                     user_id, channel_id, channel_name, channel_handle, channel_avatar_url,
+                     verified, notify, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )?;
+            let mut insert_member = tx.prepare_cached(
+                "INSERT OR IGNORE INTO tube_channel_group_members (group_id, channel_id)
+                 VALUES (?1, ?2)",
+            )?;
+            for item in &req.items {
+                let channel_id = item.channel_id.trim();
+                if !mchub_models::is_valid_yt_channel_id(channel_id) {
+                    skipped += 1;
+                    continue;
+                }
+                if subscription_exists(&tx, user_id, channel_id)? {
+                    skipped += 1;
+                    if seen_restored.insert(channel_id.to_string()) {
+                        restored_ids.push(channel_id.to_string());
+                    }
+                } else {
+                    if total >= TUBE_MAX_SUBSCRIPTIONS {
+                        skipped += 1;
+                        continue;
+                    }
+                    let name = clean_text(&item.name, MAX_CHANNEL_NAME_CHARS);
+                    let handle = clean_handle(item.handle.as_deref());
+                    let avatar = item
+                        .avatar_url
+                        .as_deref()
+                        .and_then(normalize_stored_img_url);
+                    let created_at =
+                        canonical_timestamp(&item.subscribed_at).unwrap_or_else(now_iso);
+                    let inserted = insert_sub.execute(params![
+                        user_id,
+                        channel_id,
+                        name,
+                        handle,
+                        avatar,
+                        i64::from(item.verified),
+                        i64::from(item.notify),
+                        created_at,
+                    ])?;
+                    if inserted > 0 {
+                        imported += 1;
+                        total += 1;
+                        if seen_restored.insert(channel_id.to_string()) {
+                            restored_ids.push(channel_id.to_string());
+                        }
+                    } else {
+                        skipped += 1;
+                    }
+                }
+                for gid in &item.group_ids {
+                    if owned_groups.contains(gid) {
+                        insert_member.execute(params![gid, channel_id])?;
+                    }
+                }
+            }
+        }
+        let groups = query_groups(&tx, user_id, None)?;
+        tx.commit()?;
+        Ok((
+            TubeSubscriptionRestoreResult {
+                imported,
+                skipped,
+                total_count: total,
+                groups,
+            },
+            restored_ids,
+        ))
     }
 
     pub fn is_subscribed(&self, user_id: &str, channel_id: &str) -> ApiResult<bool> {
@@ -1326,6 +1557,19 @@ impl TubeAccountStore {
         user_id: &str,
         req: &TubeImportSubscriptionsRequest,
     ) -> ApiResult<TubeImportResult> {
+        self.import_subscriptions_batch_with_ids(user_id, req)
+            .map(|(result, _)| result)
+    }
+
+    /// Imports a batch of subscriptions, backfilling empty names/handles on existing entries
+    /// without double-counting them as `imported`, and returns the deduplicated list of valid
+    /// subscribed channel ids touched by the batch so callers can register them in the cache
+    /// after commit.
+    pub fn import_subscriptions_batch_with_ids(
+        &self,
+        user_id: &str,
+        req: &TubeImportSubscriptionsRequest,
+    ) -> ApiResult<(TubeImportResult, Vec<String>)> {
         if req.channels.len() > TUBE_MAX_IMPORT_BATCH_ITEMS {
             return Err(ApiError::PayloadTooLarge(format!(
                 "Import batches are limited to {TUBE_MAX_IMPORT_BATCH_ITEMS} channels"
@@ -1333,12 +1577,10 @@ impl TubeAccountStore {
         }
         let mut conn = self.db.conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut total: usize = to_usize(tx.query_row(
-            "SELECT COUNT(*) FROM tube_subscriptions WHERE user_id = ?1",
-            params![user_id],
-            |r| r.get(0),
-        )?);
+        let mut total = subscription_count(&tx, user_id)?;
         let mut result = TubeImportResult::default();
+        let mut valid_ids = Vec::new();
+        let mut seen_ids = HashSet::new();
         let now = now_iso();
         {
             let mut insert = tx.prepare_cached(
@@ -1346,11 +1588,17 @@ impl TubeAccountStore {
                      user_id, channel_id, channel_name, channel_handle, verified, notify, created_at
                  ) VALUES (?1, ?2, ?3, ?4, 0, 0, ?5)",
             )?;
+            let mut backfill = tx.prepare_cached(
+                "UPDATE tube_subscriptions
+                 SET channel_name = CASE WHEN TRIM(channel_name) = '' AND ?3 <> ''
+                                         THEN ?3
+                                         ELSE channel_name END,
+                     channel_handle = COALESCE(NULLIF(TRIM(channel_handle), ''), ?4)
+                 WHERE user_id = ?1 AND channel_id = ?2",
+            )?;
             for entry in &req.channels {
                 let channel_id = entry.channel_id.trim();
-                if !mchub_models::is_valid_yt_channel_id(channel_id)
-                    || total >= TUBE_MAX_SUBSCRIPTIONS
-                {
+                if !mchub_models::is_valid_yt_channel_id(channel_id) {
                     result.skipped += 1;
                     continue;
                 }
@@ -1360,9 +1608,26 @@ impl TubeAccountStore {
                     .map(|n| clean_text(n, MAX_CHANNEL_NAME_CHARS))
                     .unwrap_or_default();
                 let handle = clean_handle(entry.handle.as_deref());
+                if subscription_exists(&tx, user_id, channel_id)? {
+                    if !name.is_empty() || handle.is_some() {
+                        backfill.execute(params![user_id, channel_id, name, handle])?;
+                    }
+                    result.skipped += 1;
+                    if seen_ids.insert(channel_id.to_string()) {
+                        valid_ids.push(channel_id.to_string());
+                    }
+                    continue;
+                }
+                if total >= TUBE_MAX_SUBSCRIPTIONS {
+                    result.skipped += 1;
+                    continue;
+                }
                 if insert.execute(params![user_id, channel_id, name, handle, now])? > 0 {
                     result.imported += 1;
                     total += 1;
+                    if seen_ids.insert(channel_id.to_string()) {
+                        valid_ids.push(channel_id.to_string());
+                    }
                 } else {
                     result.skipped += 1;
                 }
@@ -1370,7 +1635,7 @@ impl TubeAccountStore {
         }
         tx.commit()?;
         result.total_count = total;
-        Ok(result)
+        Ok((result, valid_ids))
     }
 
     /// Imports watched history (e.g. Google Takeout). Imported entries count as completed.
@@ -1503,6 +1768,32 @@ impl TubeAccountStore {
     }
 }
 
+const SUBSCRIPTION_SELECT: &str =
+    "SELECT s.channel_id, s.channel_name, s.channel_handle, s.channel_avatar_url,
+            s.verified, s.notify, s.created_at,
+            (SELECT json_group_array(m.group_id ORDER BY g.sort_order ASC, g.created_at ASC, m.group_id ASC)
+             FROM tube_channel_group_members m
+             JOIN tube_channel_groups g ON g.id = m.group_id
+             WHERE g.user_id = s.user_id AND m.channel_id = s.channel_id)
+     FROM tube_subscriptions s";
+
+const SUBSCRIPTION_ORDER: &str =
+    "ORDER BY COALESCE(NULLIF(TRIM(s.channel_name), ''), NULLIF(TRIM(s.channel_handle), ''), s.channel_id) COLLATE NOCASE ASC, s.channel_id ASC";
+
+fn map_subscription_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TubeSubscriptionItem> {
+    Ok(TubeSubscriptionItem {
+        channel_id: r.get(0)?,
+        name: r.get(1)?,
+        handle: r.get(2)?,
+        avatar_url: r.get(3)?,
+        verified: r.get::<_, i64>(4)? != 0,
+        notify: r.get::<_, i64>(5)? != 0,
+        subscribed_at: r.get(6)?,
+        group_ids: parse_json_ids(r.get(7)?),
+        last_upload_at: None,
+    })
+}
+
 const HISTORY_SELECT: &str = "SELECT video_id, title, channel_id, channel_name, position_secs,
     duration_secs, completed, watched_at, updated_by_device_id FROM tube_watch";
 
@@ -1521,6 +1812,31 @@ fn subscription_exists(conn: &Connection, user_id: &str, channel_id: &str) -> Ap
         )
         .optional()?
         .is_some())
+}
+
+fn subscription_count(conn: &Connection, user_id: &str) -> ApiResult<usize> {
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM tube_subscriptions WHERE user_id = ?1",
+        params![user_id],
+        |r| r.get(0),
+    )?;
+    Ok(to_usize(count))
+}
+
+fn require_owned_group(conn: &Connection, user_id: &str, group_id: &str) -> ApiResult<()> {
+    let owned = conn
+        .query_row(
+            "SELECT 1 FROM tube_channel_groups WHERE id = ?1 AND user_id = ?2",
+            params![group_id, user_id],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if owned {
+        Ok(())
+    } else {
+        Err(ApiError::NotFound("Channel group not found".into()))
+    }
 }
 
 fn validate_group_name(raw: &str) -> ApiResult<String> {
@@ -1804,14 +2120,17 @@ mod tests {
         assert_eq!(item.name, "Alpha");
         assert_eq!(item.handle.as_deref(), Some("@alpha"));
         assert!(item.verified);
-        assert!(item
-            .avatar_url
-            .as_deref()
-            .unwrap()
-            .starts_with("/api/hub/tube/img/r/"));
+        assert_eq!(
+            item.avatar_url.as_deref(),
+            Some("https://yt3.ggpht.com/abc=s88"),
+            "account store returns normalized stored avatar url without proxying"
+        );
         // Re-subscribing with a signed proxy URL round-trips back to the upstream URL.
+        let signed = proxied_img_url(&crate::tube::test_crypto(), "https://yt3.ggpht.com/abc=s88")
+            .expect("signed avatar");
+        assert!(signed.starts_with("/api/hub/tube/img/r/"));
         let mut again = sub(CH_A, "");
-        again.avatar_url = item.avatar_url.clone();
+        again.avatar_url = Some(signed);
         let again = store.subscribe("u1", &again).unwrap();
         assert_eq!(again.name, "Alpha", "empty name keeps stored value");
         assert_eq!(again.avatar_url, item.avatar_url);
@@ -2224,5 +2543,275 @@ mod tests {
         assert!(!store
             .set_user_tube_access(SYSTEM_BOT_USER_ID, false)
             .unwrap());
+    }
+
+    #[test]
+    fn subscriptions_ordering_bulk_delete_all_restore_and_import_backfill() {
+        let (_dir, store) = setup();
+        const CH_C: &str = "UCcccccccccccccccccccccc";
+        const CH_D: &str = "UCdddddddddddddddddddddd";
+
+        // Ordering fallback: name -> handle -> channel_id (case-insensitive).
+        store
+            .subscribe(
+                "u1",
+                &TubeSubscribeRequest {
+                    channel_id: CH_C.into(),
+                    name: Some("   ".into()),
+                    handle: Some("@zeta".into()),
+                    avatar_url: None,
+                    verified: None,
+                    notify: None,
+                },
+            )
+            .unwrap();
+        store.subscribe("u1", &sub(CH_B, "beta")).unwrap();
+        store
+            .subscribe(
+                "u1",
+                &TubeSubscribeRequest {
+                    channel_id: CH_A.into(),
+                    name: None,
+                    handle: None,
+                    avatar_url: None,
+                    verified: None,
+                    notify: None,
+                },
+            )
+            .unwrap();
+        let (items, groups) = store.get_subscriptions_snapshot("u1").unwrap();
+        assert!(groups.is_empty());
+        let ordered_ids: Vec<&str> = items.iter().map(|i| i.channel_id.as_str()).collect();
+        // '@' (64) < 'b' (98) < 'u' (117)
+        assert_eq!(ordered_ids, vec![CH_C, CH_B, CH_A]);
+
+        // Re-import backfills missing name & handle without double-counting `imported`.
+        let (backfill_res, valid_ids) = store
+            .import_subscriptions_batch_with_ids(
+                "u1",
+                &TubeImportSubscriptionsRequest {
+                    channels: vec![
+                        TubeImportChannelEntry {
+                            channel_id: CH_A.into(),
+                            name: Some("Alpha Backfilled".into()),
+                            handle: Some("alpha_backfilled".into()),
+                        },
+                        TubeImportChannelEntry {
+                            channel_id: CH_B.into(),
+                            name: Some("Should Not Overwrite".into()),
+                            handle: Some("should_not_overwrite".into()),
+                        },
+                        TubeImportChannelEntry {
+                            channel_id: CH_D.into(),
+                            name: Some("Delta".into()),
+                            handle: Some("@delta".into()),
+                        },
+                        TubeImportChannelEntry {
+                            channel_id: "invalid".into(),
+                            name: Some("Nope".into()),
+                            handle: None,
+                        },
+                    ],
+                    batch_index: 0,
+                    total_batches: 1,
+                },
+            )
+            .unwrap();
+        assert_eq!(backfill_res.imported, 1);
+        assert_eq!(backfill_res.skipped, 3);
+        assert_eq!(backfill_res.total_count, 4);
+        assert_eq!(valid_ids, vec![CH_A, CH_B, CH_D]);
+
+        let subs = store.list_subscriptions("u1").unwrap();
+        let a = subs.iter().find(|s| s.channel_id == CH_A).unwrap();
+        assert_eq!(a.name, "Alpha Backfilled");
+        assert_eq!(a.handle.as_deref(), Some("@alpha_backfilled"));
+        let b = subs.iter().find(|s| s.channel_id == CH_B).unwrap();
+        assert_eq!(b.name, "beta", "existing name must not be overwritten");
+        assert_eq!(
+            b.handle.as_deref(),
+            Some("@alpha"),
+            "existing handle must not be overwritten"
+        );
+
+        // Groups + bulk validation & cross-user ownership.
+        let g1 = store
+            .create_group(
+                "u1",
+                &TubeChannelGroupRequest {
+                    name: "Tech".into(),
+                    channel_ids: vec![],
+                },
+            )
+            .unwrap();
+        let g_u2 = store
+            .create_group(
+                "u2",
+                &TubeChannelGroupRequest {
+                    name: "Bob Group".into(),
+                    channel_ids: vec![],
+                },
+            )
+            .unwrap();
+        store.subscribe("u2", &sub(CH_A, "Bob Alpha")).unwrap();
+
+        assert!(matches!(
+            store.bulk_subscriptions(
+                "u1",
+                &TubeSubscriptionBulkRequest {
+                    action: TubeSubscriptionBulkAction::Unsubscribe,
+                    channel_ids: vec![],
+                },
+            ),
+            Err(ApiError::BadRequest(_))
+        ));
+        assert!(matches!(
+            store.bulk_subscriptions(
+                "u1",
+                &TubeSubscriptionBulkRequest {
+                    action: TubeSubscriptionBulkAction::AddToGroup {
+                        group_id: g_u2.id.clone(),
+                    },
+                    channel_ids: vec![CH_A.into()],
+                },
+            ),
+            Err(ApiError::NotFound(_))
+        ));
+
+        // AddToGroup ignores unsubscribed channels and deduplicates input.
+        const UNSUB: &str = "UCeeeeeeeeeeeeeeeeeeeeee";
+        let added = store
+            .bulk_subscriptions(
+                "u1",
+                &TubeSubscriptionBulkRequest {
+                    action: TubeSubscriptionBulkAction::AddToGroup {
+                        group_id: g1.id.clone(),
+                    },
+                    channel_ids: vec![CH_A.into(), CH_A.into(), CH_B.into(), UNSUB.into()],
+                },
+            )
+            .unwrap();
+        assert_eq!(added.affected, 2);
+        assert_eq!(added.missing, 1);
+        assert_eq!(added.total, 4);
+        assert_eq!(added.groups[0].channel_ids, vec![CH_A, CH_B]);
+
+        // Bulk unsubscribe captures group_ids before deleting memberships.
+        let unsub = store
+            .bulk_subscriptions(
+                "u1",
+                &TubeSubscriptionBulkRequest {
+                    action: TubeSubscriptionBulkAction::Unsubscribe,
+                    channel_ids: vec![CH_B.into(), UNSUB.into()],
+                },
+            )
+            .unwrap();
+        assert_eq!(unsub.affected, 1);
+        assert_eq!(unsub.missing, 1);
+        assert_eq!(unsub.total, 3);
+        assert_eq!(unsub.removed.len(), 1);
+        assert_eq!(unsub.removed[0].channel_id, CH_B);
+        assert_eq!(unsub.removed[0].group_ids, vec![g1.id.clone()]);
+        assert_eq!(unsub.groups[0].channel_ids, vec![CH_A]);
+
+        // RemoveFromGroup.
+        let rm_grp = store
+            .bulk_subscriptions(
+                "u1",
+                &TubeSubscriptionBulkRequest {
+                    action: TubeSubscriptionBulkAction::RemoveFromGroup {
+                        group_id: g1.id.clone(),
+                    },
+                    channel_ids: vec![CH_A.into(), CH_C.into()],
+                },
+            )
+            .unwrap();
+        assert_eq!(rm_grp.affected, 1);
+        assert_eq!(rm_grp.missing, 1);
+        assert!(rm_grp.groups[0].channel_ids.is_empty());
+
+        // Restore CH_B with a signed proxy avatar and a foreign/deleted group id mixed in.
+        let mut to_restore = unsub.removed[0].clone();
+        to_restore.avatar_url =
+            proxied_img_url(&crate::tube::test_crypto(), "https://yt3.ggpht.com/abc=s88");
+        to_restore.group_ids.push(g_u2.id.clone());
+        to_restore.group_ids.push("deleted-group-id".into());
+        let (restored, restored_ids) = store
+            .restore_subscriptions(
+                "u1",
+                &TubeSubscriptionRestoreRequest {
+                    items: vec![to_restore.clone()],
+                },
+            )
+            .unwrap();
+        assert_eq!(restored.imported, 1);
+        assert_eq!(restored.skipped, 0);
+        assert_eq!(restored.total_count, 4);
+        assert_eq!(restored_ids, vec![CH_B]);
+        assert_eq!(restored.groups[0].channel_ids, vec![CH_B]);
+        let restored_b = store
+            .list_subscriptions("u1")
+            .unwrap()
+            .into_iter()
+            .find(|s| s.channel_id == CH_B)
+            .unwrap();
+        assert_eq!(restored_b.subscribed_at, to_restore.subscribed_at);
+        assert_eq!(
+            restored_b.avatar_url.as_deref(),
+            Some("https://yt3.ggpht.com/abc=s88")
+        );
+        assert_eq!(restored_b.group_ids, vec![g1.id.clone()]);
+
+        // Delete all: stale expected count -> 409 subscription_count_changed.
+        let err = store.delete_all_subscriptions("u1", 99, false).unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::CONFLICT);
+        assert_eq!(err.code(), "subscription_count_changed");
+
+        // Delete all keeping groups.
+        let deleted = store.delete_all_subscriptions("u1", 4, false).unwrap();
+        assert_eq!(deleted.removed.len(), 4);
+        assert_eq!(deleted.groups_deleted, 0);
+        assert_eq!(deleted.groups.len(), 1);
+        assert!(deleted.groups[0].channel_ids.is_empty());
+        assert_eq!(
+            deleted
+                .removed
+                .iter()
+                .find(|s| s.channel_id == CH_B)
+                .unwrap()
+                .group_ids,
+            vec![g1.id.clone()]
+        );
+        // u2 was untouched.
+        assert_eq!(store.list_subscriptions("u2").unwrap().len(), 1);
+
+        // Restore all, then delete all WITH delete_groups=true.
+        let (restored_all, _) = store
+            .restore_subscriptions(
+                "u1",
+                &TubeSubscriptionRestoreRequest {
+                    items: deleted.removed,
+                },
+            )
+            .unwrap();
+        assert_eq!(restored_all.imported, 4);
+        assert_eq!(restored_all.groups[0].channel_ids, vec![CH_B]);
+
+        let wiped = store.delete_all_subscriptions("u1", 4, true).unwrap();
+        assert_eq!(wiped.removed.len(), 4);
+        assert_eq!(wiped.groups_deleted, 1);
+        assert!(wiped.groups.is_empty());
+
+        // Restoring after groups were deleted cleanly ignores missing group ids.
+        let (after_wipe, _) = store
+            .restore_subscriptions(
+                "u1",
+                &TubeSubscriptionRestoreRequest {
+                    items: wiped.removed,
+                },
+            )
+            .unwrap();
+        assert_eq!(after_wipe.imported, 4);
+        assert!(after_wipe.groups.is_empty());
     }
 }
