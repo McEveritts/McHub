@@ -2231,16 +2231,20 @@ mod tests {
         );
 
         let chunk = vec![7u8; 20 * 1024];
+        let set_age = |key: &str, secs: u64| {
+            std::fs::File::options()
+                .write(true)
+                .open(cache.path_for(key))
+                .unwrap()
+                .set_modified(SystemTime::now() - Duration::from_secs(secs))
+                .unwrap();
+        };
         cache.put_blocking("first", &chunk).unwrap();
-        let old = SystemTime::now() - Duration::from_secs(600);
-        std::fs::File::options()
-            .write(true)
-            .open(cache.path_for("first"))
-            .unwrap()
-            .set_modified(old)
-            .unwrap();
+        set_age("first", 600);
         cache.put_blocking("second", &chunk).unwrap();
+        set_age("second", 300);
         cache.put_blocking("third", &chunk).unwrap();
+        set_age("third", 120);
         assert_eq!(cache.get_blocking("second").as_deref(), Some(&chunk[..]));
         cache.put_blocking("fourth", &chunk).unwrap();
         assert!(cache.total_bytes() <= cache.max_bytes());
