@@ -20,9 +20,10 @@ use gloo_timers::callback::{Interval, Timeout};
 use leptos::prelude::*;
 use mchub_models::{
     is_safe_tube_party_code, is_valid_yt_video_id, SponsorSegment, SponsorSubmitRequest,
-    SponsorVoteRequest, TubeCaptionTrack, TubePartyControlAction, TubePartyControlRequest,
-    TubePartyCreateRequest, TubePartyRoomState, TubePrefs, TubePrefsEnvelope, TubeProgressRequest,
-    TubeQualityPref, TubeVideoSummary, TubeWatchResponse, WsClientEvent, WsServerEvent,
+    SponsorVoteRequest, TubeAudioTrackOption, TubeCaptionTrack, TubePartyControlAction,
+    TubePartyControlRequest, TubePartyCreateRequest, TubePartyRoomState, TubePrefs,
+    TubePrefsEnvelope, TubeProgressRequest, TubeQualityPref, TubeVideoSummary, TubeWatchResponse,
+    WsClientEvent, WsServerEvent,
 };
 use serde::de::DeserializeOwned;
 use wasm_bindgen_futures::spawn_local;
@@ -297,6 +298,157 @@ pub fn preferred_caption<'a>(
         .copied()
 }
 
+/// True when a BCP-47 / ISO-639 language tag refers to English (`en`, `en-US`, `en_GB`, `eng`).
+pub fn is_english_lang(lang: &str) -> bool {
+    let primary = lang.trim().split(['-', '_']).next().unwrap_or_default();
+    primary.eq_ignore_ascii_case("en") || primary.eq_ignore_ascii_case("eng")
+}
+
+fn norm_lang_tag(raw: &str) -> String {
+    raw.trim().to_ascii_lowercase().replace('_', "-")
+}
+
+fn primary_lang_subtag(raw: &str) -> &str {
+    raw.trim().split(['-', '_']).next().unwrap_or_default()
+}
+
+fn is_descriptive_audio_track(t: &TubeAudioTrackOption) -> bool {
+    t.label.to_ascii_lowercase().contains("descriptive")
+        || t.id.to_ascii_lowercase().contains("descriptive")
+}
+
+fn is_auto_dub_track(t: &TubeAudioTrackOption) -> bool {
+    t.label.to_ascii_lowercase().contains("auto-dubbed")
+}
+
+/// Human-readable label for a row in the player's Audio track menu, avoiding duplicate
+/// "(original)" or "stable volume" suffixes when YouTube already embeds them in `displayName`.
+pub fn audio_track_menu_label(track: &TubeAudioTrackOption) -> String {
+    let mut label = track.label.trim().to_string();
+    if label.is_empty() {
+        label = track.lang.trim().to_string();
+    }
+    let lower = label.to_ascii_lowercase();
+    if track.is_original && !lower.contains("original") {
+        label.push_str(" (original)");
+    }
+    if track.is_drc && !lower.contains("stable volume") {
+        label.push_str(" · stable volume");
+    }
+    label
+}
+
+/// Default audio track to select for a video given the user's optional `prefs.audio_lang`.
+/// When `pref_lang` is set and present on the video, that language wins (preferring normal,
+/// non-DRC, original tracks). Otherwise English is preferred (normal, non-DRC, original before
+/// dubbed), falling back to the original/first track only when no English track exists.
+pub fn preferred_audio_track<'a>(
+    tracks: &'a [TubeAudioTrackOption],
+    pref_lang: Option<&str>,
+) -> Option<&'a TubeAudioTrackOption> {
+    if tracks.is_empty() {
+        return None;
+    }
+    let pick_for_lang = |wanted_raw: &str| -> Option<&'a TubeAudioTrackOption> {
+        let wanted = norm_lang_tag(wanted_raw);
+        if wanted.is_empty() {
+            return None;
+        }
+        let has_region = wanted.contains('-');
+        let wanted_primary = primary_lang_subtag(&wanted).to_string();
+        let wanted_is_en = is_english_lang(&wanted);
+        let lang_eq = |t: &TubeAudioTrackOption| norm_lang_tag(&t.lang) == wanted;
+        let lang_near = |t: &TubeAudioTrackOption| {
+            let p = primary_lang_subtag(&t.lang);
+            p.eq_ignore_ascii_case(&wanted_primary) || (wanted_is_en && is_english_lang(&t.lang))
+        };
+        tracks
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| lang_near(t))
+            .max_by_key(|(idx, t)| {
+                (
+                    !is_descriptive_audio_track(t),
+                    !t.is_drc,
+                    has_region && lang_eq(t),
+                    t.is_original,
+                    lang_eq(t),
+                    !is_auto_dub_track(t),
+                    std::cmp::Reverse(*idx),
+                )
+            })
+            .map(|(_, t)| t)
+    };
+
+    if let Some(wanted) = pref_lang.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(found) = pick_for_lang(wanted) {
+            return Some(found);
+        }
+    }
+    if let Some(en) = pick_for_lang("en") {
+        return Some(en);
+    }
+    tracks
+        .iter()
+        .enumerate()
+        .max_by_key(|(idx, t)| {
+            (
+                !is_descriptive_audio_track(t),
+                !t.is_drc,
+                t.is_original,
+                !is_auto_dub_track(t),
+                std::cmp::Reverse(*idx),
+            )
+        })
+        .map(|(_, t)| t)
+}
+
+/// Maps Shaka's active variant back to the matching [`TubeAudioTrackOption`] in the watch bundle.
+pub fn match_audio_track_for_variant<'a>(
+    tracks: &'a [TubeAudioTrackOption],
+    variant: &ShakaVariantInfo,
+) -> Option<&'a TubeAudioTrackOption> {
+    if tracks.is_empty() {
+        return None;
+    }
+    let v_lang = norm_lang_tag(&variant.language);
+    let v_primary = primary_lang_subtag(&v_lang);
+    let v_label = variant.label.trim().to_ascii_lowercase();
+    let v_is_main = variant
+        .audio_roles
+        .iter()
+        .any(|r| r.eq_ignore_ascii_case("main"));
+
+    let label_eq = |t: &TubeAudioTrackOption| {
+        !v_label.is_empty() && t.label.trim().to_ascii_lowercase() == v_label
+    };
+    let lang_eq = |t: &TubeAudioTrackOption| {
+        !v_lang.is_empty() && v_lang != "und" && norm_lang_tag(&t.lang) == v_lang
+    };
+    let lang_near = |t: &TubeAudioTrackOption| {
+        !v_primary.is_empty()
+            && v_primary != "und"
+            && primary_lang_subtag(&t.lang).eq_ignore_ascii_case(v_primary)
+    };
+
+    tracks
+        .iter()
+        .find(|t| lang_eq(t) && label_eq(t))
+        .or_else(|| tracks.iter().find(|t| lang_near(t) && label_eq(t)))
+        .or_else(|| tracks.iter().find(|t| label_eq(t)))
+        .or_else(|| {
+            if v_is_main {
+                tracks.iter().find(|t| lang_eq(t) && !t.is_drc)
+            } else {
+                None
+            }
+        })
+        .or_else(|| tracks.iter().find(|t| lang_eq(t) && !t.is_drc))
+        .or_else(|| tracks.iter().find(|t| lang_eq(t)))
+        .or_else(|| tracks.iter().find(|t| lang_near(t) && !t.is_drc))
+        .or_else(|| tracks.iter().find(|t| lang_near(t)))
+}
+
 /// Player dock mode for `path` given whether a YouTube video is loaded.
 pub(crate) fn mode_for_path(path: &str, has_video: bool) -> TubePlayerMode {
     let on_watch = is_youtube_path(path)
@@ -449,6 +601,7 @@ pub struct TubeUiContext {
     pub abr_auto: RwSignal<bool>,
     pub caption_lang: RwSignal<Option<String>>,
     pub audio_lang: RwSignal<Option<String>>,
+    pub audio_track_id: RwSignal<Option<String>>,
 
     // SponsorBlock
     pub sb_markers: RwSignal<Vec<SeekbarMarker>>,
@@ -1070,12 +1223,17 @@ impl TubeUiContext {
         }
     }
 
-    pub fn select_audio_lang(&self, lang: String) {
+    pub fn select_audio_track(&self, track: TubeAudioTrackOption) {
         self.touch();
         if let Some(shaka) = self.shaka_player() {
-            if shaka.select_audio_lang(&lang) {
-                self.audio_lang.set(Some(lang));
-                self.variants.set(shaka.variants());
+            if shaka.select_audio_track(&track.lang, Some(&track.label)) {
+                self.audio_track_id.set(Some(track.id));
+                self.audio_lang.set(Some(track.lang));
+                let variants = shaka.variants();
+                if let Some(active) = variants.iter().find(|v| v.active).cloned() {
+                    self.active_variant.set(Some(active));
+                }
+                self.variants.set(variants);
                 return;
             }
         }
@@ -1083,7 +1241,57 @@ impl TubeUiContext {
             .watch
             .with_untracked(|w| w.as_ref().is_some_and(|w| w.client_used == "demo"));
         if is_demo {
-            self.audio_lang.set(Some(lang));
+            self.audio_track_id.set(Some(track.id));
+            self.audio_lang.set(Some(track.lang));
+        }
+    }
+
+    pub fn select_audio_lang(&self, lang: String) {
+        let track = self.watch.with_untracked(|w| {
+            w.as_ref()
+                .and_then(|w| preferred_audio_track(&w.audio_tracks, Some(&lang)))
+                .cloned()
+        });
+        match track {
+            Some(track) => self.select_audio_track(track),
+            None => {
+                self.touch();
+                if let Some(shaka) = self.shaka_player() {
+                    if shaka.select_audio_lang(&lang) {
+                        self.audio_track_id.set(None);
+                        self.audio_lang.set(Some(lang));
+                        self.variants.set(shaka.variants());
+                        return;
+                    }
+                }
+                let is_demo = self
+                    .watch
+                    .with_untracked(|w| w.as_ref().is_some_and(|w| w.client_used == "demo"));
+                if is_demo {
+                    self.audio_track_id.set(None);
+                    self.audio_lang.set(Some(lang));
+                }
+            }
+        }
+    }
+
+    pub(crate) fn sync_active_audio_from_variant(&self, variant: Option<&ShakaVariantInfo>) {
+        let Some(variant) = variant else {
+            return;
+        };
+        let matched = self.watch.try_with_untracked(|w| {
+            w.as_ref()
+                .and_then(|w| match_audio_track_for_variant(&w.audio_tracks, variant))
+                .cloned()
+        });
+        if let Some(Some(track)) = matched {
+            set_if_changed(self.audio_track_id, Some(track.id));
+            set_if_changed(self.audio_lang, Some(track.lang));
+        } else {
+            let lang = variant.language.trim();
+            if !lang.is_empty() && !lang.eq_ignore_ascii_case("und") {
+                set_if_changed(self.audio_lang, Some(lang.to_string()));
+            }
         }
     }
 
@@ -1166,6 +1374,7 @@ impl TubeUiContext {
         self.abr_auto.set(true);
         self.caption_lang.set(None);
         self.audio_lang.set(None);
+        self.audio_track_id.set(None);
         self.sb_markers.set(Vec::new());
         self.sb_prompt.set(None);
         self.sb_toast.set(None);
@@ -2286,6 +2495,7 @@ pub fn provide_tube_context() -> TubeUiContext {
         abr_auto: RwSignal::new(true),
         caption_lang: RwSignal::new(None),
         audio_lang: RwSignal::new(None),
+        audio_track_id: RwSignal::new(None),
         sb_markers: RwSignal::new(Vec::new()),
         sb_prompt: RwSignal::new(None),
         sb_toast: RwSignal::new(None),
@@ -2452,6 +2662,153 @@ mod tests {
         prefs.captions_lang = Some("fr".into());
         assert_eq!(preferred_caption(&tracks, &prefs).unwrap().lang, "de");
         assert!(preferred_caption(&[caption("en", true)], &prefs).is_none());
+    }
+
+    fn audio_opt(
+        id: &str,
+        lang: &str,
+        label: &str,
+        is_original: bool,
+        is_drc: bool,
+    ) -> TubeAudioTrackOption {
+        TubeAudioTrackOption {
+            id: id.into(),
+            lang: lang.into(),
+            label: label.into(),
+            is_original,
+            is_drc,
+        }
+    }
+
+    #[test]
+    fn preferred_audio_track_defaults_to_english_while_respecting_explicit_pref() {
+        let tracks = vec![
+            audio_opt("ar.3", "ar", "Arabic", false, false),
+            audio_opt("de.3", "de", "German", false, false),
+            audio_opt(
+                "en-US.2",
+                "en-US",
+                "English (United States) descriptive",
+                false,
+                false,
+            ),
+            audio_opt(
+                "en-US.4.drc",
+                "en-US",
+                "English (United States) original (stable volume)",
+                true,
+                true,
+            ),
+            audio_opt(
+                "en-US.4",
+                "en-US",
+                "English (United States) original",
+                true,
+                false,
+            ),
+            audio_opt("es.3", "es", "Spanish", false, false),
+        ];
+        // Unset pref defaults to standard non-DRC English.
+        assert_eq!(preferred_audio_track(&tracks, None).unwrap().id, "en-US.4");
+        // Explicit Spanish pref selects Spanish.
+        assert_eq!(
+            preferred_audio_track(&tracks, Some("es")).unwrap().id,
+            "es.3"
+        );
+        // Unavailable explicit pref falls back to English (not Arabic).
+        assert_eq!(
+            preferred_audio_track(&tracks, Some("fr")).unwrap().id,
+            "en-US.4"
+        );
+
+        // Non-English original with English dub defaults to English dub when pref is unset.
+        let dubbed = vec![
+            audio_opt("ar.3", "ar", "Arabic", false, false),
+            audio_opt("es.4", "es", "Spanish original", true, false),
+            audio_opt("en.3", "en", "English", false, false),
+        ];
+        assert_eq!(preferred_audio_track(&dubbed, None).unwrap().id, "en.3");
+        assert_eq!(
+            preferred_audio_track(&dubbed, Some("es")).unwrap().id,
+            "es.4"
+        );
+
+        // Video with no English track falls back to the original non-DRC track, not Arabic.
+        let no_en = vec![
+            audio_opt("ar.3", "ar", "Arabic", false, false),
+            audio_opt(
+                "ja.4.drc",
+                "ja",
+                "Japanese original (stable volume)",
+                true,
+                true,
+            ),
+            audio_opt("ja.4", "ja", "Japanese original", true, false),
+        ];
+        assert_eq!(preferred_audio_track(&no_en, None).unwrap().id, "ja.4");
+    }
+
+    #[test]
+    fn match_audio_track_distinguishes_drc_and_menu_labels_avoid_duplicates() {
+        let tracks = vec![
+            audio_opt(
+                "en-US.4",
+                "en-US",
+                "English (United States) original",
+                true,
+                false,
+            ),
+            audio_opt(
+                "en-US.4.drc",
+                "en-US",
+                "English (United States) original (stable volume)",
+                true,
+                true,
+            ),
+            audio_opt("es.3", "es", "Spanish", false, false),
+        ];
+        let drc_variant = ShakaVariantInfo {
+            id: 2,
+            height: 1080,
+            language: "en-US".into(),
+            label: "English (United States) original (stable volume)".into(),
+            audio_roles: vec!["alternate".into()],
+            active: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            match_audio_track_for_variant(&tracks, &drc_variant)
+                .unwrap()
+                .id,
+            "en-US.4.drc"
+        );
+        let main_variant = ShakaVariantInfo {
+            id: 1,
+            height: 1080,
+            language: "en-US".into(),
+            label: "English (United States) original".into(),
+            audio_roles: vec!["main".into()],
+            active: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            match_audio_track_for_variant(&tracks, &main_variant)
+                .unwrap()
+                .id,
+            "en-US.4"
+        );
+        assert_eq!(
+            audio_track_menu_label(&tracks[0]),
+            "English (United States) original"
+        );
+        assert_eq!(
+            audio_track_menu_label(&tracks[1]),
+            "English (United States) original (stable volume)"
+        );
+        assert_eq!(
+            audio_track_menu_label(&audio_opt("en.orig", "en", "English", true, false)),
+            "English (original)"
+        );
     }
 
     #[test]

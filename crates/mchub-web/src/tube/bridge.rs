@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use web_sys::{HtmlElement, HtmlVideoElement};
 
 /// Must match `API_VERSION` exported by `js/tube-bridge.js`.
-pub const TUBE_BRIDGE_API_VERSION: u32 = 1;
+pub const TUBE_BRIDGE_API_VERSION: u32 = 2;
 
 /// Shaka `shaka.util.Error.Severity.CRITICAL`.
 pub const SHAKA_SEVERITY_CRITICAL: u8 = 2;
@@ -36,12 +36,21 @@ pub struct ShakaVariantInfo {
     /// Bits per second.
     pub bandwidth: f64,
     pub language: String,
+    pub label: String,
+    pub audio_roles: Vec<String>,
     pub active: bool,
 }
 
 impl ShakaVariantInfo {
     pub fn is_audio_only(&self) -> bool {
         self.height == 0
+    }
+
+    /// True when two variants share the same audio rendition (language, label and roles).
+    pub fn same_audio_track(&self, other: &Self) -> bool {
+        self.language.eq_ignore_ascii_case(&other.language)
+            && self.label.eq_ignore_ascii_case(&other.label)
+            && self.audio_roles == other.audio_roles
     }
 
     /// Rounded frame rate, only when above 30 fps (`1080p60`).
@@ -196,11 +205,34 @@ pub fn parse_text_tracks_json(raw: &str) -> Vec<ShakaTextTrackInfo> {
 }
 
 /// Collapses Shaka's variant list (one entry per audio x video pairing) into a quality menu:
-/// one entry per `height` + high-frame-rate bucket, preferring the active variant and otherwise
-/// the highest bandwidth. Audio-only variants are excluded. Sorted best-first.
+/// one entry per `height` + high-frame-rate bucket, scoped to the active audio track so changing
+/// resolution never switches the audio language, preferring the active variant and otherwise the
+/// highest bandwidth. Audio-only variants are excluded. Sorted best-first.
 pub fn quality_ladder(variants: &[ShakaVariantInfo]) -> Vec<ShakaVariantInfo> {
+    let video_variants: Vec<&ShakaVariantInfo> =
+        variants.iter().filter(|v| !v.is_audio_only()).collect();
+    let active_audio = video_variants
+        .iter()
+        .copied()
+        .find(|v| v.active)
+        .or_else(|| variants.iter().find(|v| v.active));
+    let scoped: Vec<&ShakaVariantInfo> = match active_audio {
+        Some(active) => {
+            let matching: Vec<&ShakaVariantInfo> = video_variants
+                .iter()
+                .copied()
+                .filter(|v| v.same_audio_track(active))
+                .collect();
+            if matching.is_empty() {
+                video_variants
+            } else {
+                matching
+            }
+        }
+        None => video_variants,
+    };
     let mut ladder: Vec<ShakaVariantInfo> = Vec::new();
-    for v in variants.iter().filter(|v| !v.is_audio_only()) {
+    for v in scoped {
         let key = (v.height, v.high_frame_rate());
         match ladder
             .iter_mut()
@@ -288,6 +320,7 @@ mod ffi {
             max_height: u32,
             preferred_codec: &str,
             preferred_audio_lang: &str,
+            preferred_audio_label: &str,
         ) -> Promise;
 
         #[wasm_bindgen(js_name = unloadShaka)]
@@ -303,7 +336,7 @@ mod ffi {
         pub fn set_shaka_abr(player: &JsValue, enabled: bool, max_height: u32);
 
         #[wasm_bindgen(js_name = selectShakaAudioLang)]
-        pub fn select_shaka_audio_lang(player: &JsValue, lang: &str) -> bool;
+        pub fn select_shaka_audio_lang(player: &JsValue, lang: &str, label: &str) -> bool;
 
         #[wasm_bindgen(js_name = listShakaTextTracksJson)]
         pub fn list_shaka_text_tracks_json(player: &JsValue) -> String;
@@ -471,7 +504,7 @@ impl ShakaPlayer {
     }
 
     /// Loads a manifest (unloading the previous one first). `max_height == 0` means uncapped;
-    /// `preferred_audio_lang == None` keeps Shaka's default (original) track.
+    /// `preferred_audio_lang == None` defaults to English when available, else the manifest's `main` track.
     pub async fn load(
         &self,
         manifest_url: &str,
@@ -479,6 +512,7 @@ impl ShakaPlayer {
         max_height: u16,
         preferred_codec: TubeCodecPref,
         preferred_audio_lang: Option<&str>,
+        preferred_audio_label: Option<&str>,
     ) -> Result<(), String> {
         #[cfg(target_arch = "wasm32")]
         {
@@ -489,6 +523,7 @@ impl ShakaPlayer {
                 u32::from(max_height),
                 codec_pref_token(preferred_codec),
                 preferred_audio_lang.unwrap_or(""),
+                preferred_audio_label.unwrap_or(""),
             ))
             .await
         }
@@ -500,6 +535,7 @@ impl ShakaPlayer {
                 max_height,
                 preferred_codec,
                 preferred_audio_lang,
+                preferred_audio_label,
             );
             Err("Shaka Player is only available in the browser".to_string())
         }
@@ -548,16 +584,20 @@ impl ShakaPlayer {
         }
     }
 
-    pub fn select_audio_lang(&self, lang: &str) -> bool {
+    pub fn select_audio_track(&self, lang: &str, label: Option<&str>) -> bool {
         #[cfg(target_arch = "wasm32")]
         {
-            ffi::select_shaka_audio_lang(&self.handle, lang)
+            ffi::select_shaka_audio_lang(&self.handle, lang, label.unwrap_or(""))
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let _ = lang;
+            let _ = (lang, label);
             false
         }
+    }
+
+    pub fn select_audio_lang(&self, lang: &str) -> bool {
+        self.select_audio_track(lang, None)
     }
 
     pub fn text_tracks(&self) -> Vec<ShakaTextTrackInfo> {
@@ -842,6 +882,8 @@ mod tests {
             audio_codec: "mp4a.40.2".into(),
             bandwidth: bw,
             language: "en".into(),
+            label: "English".into(),
+            audio_roles: vec!["main".into()],
             active,
         }
     }
@@ -902,6 +944,30 @@ mod tests {
         // Active variant wins over a higher-bandwidth sibling; otherwise highest bandwidth.
         assert_eq!(ladder[1].id, 4);
         assert_eq!(ladder[2].id, 2);
+    }
+
+    #[test]
+    fn quality_ladder_keeps_active_audio_track_when_other_lang_has_higher_bitrate() {
+        let mut ar_720 = variant(10, 720, 30.0, 2_800_000.0, false);
+        ar_720.language = "ar".into();
+        ar_720.label = "Arabic".into();
+        ar_720.audio_roles = vec!["alternate".into()];
+
+        let en_720 = variant(11, 720, 30.0, 2_500_000.0, false);
+        let en_1080_active = variant(12, 1080, 30.0, 4_000_000.0, true);
+
+        let mut en_drc_720 = variant(13, 720, 30.0, 2_600_000.0, false);
+        en_drc_720.label = "English (stable volume)".into();
+        en_drc_720.audio_roles = vec!["alternate".into()];
+
+        let ladder = quality_ladder(&[ar_720, en_720, en_1080_active, en_drc_720]);
+        assert_eq!(ladder.len(), 2);
+        assert_eq!(ladder[0].id, 12);
+        assert_eq!(
+            ladder[1].id, 11,
+            "720p must keep English non-DRC, not Arabic or DRC"
+        );
+        assert_eq!(ladder[1].language, "en");
     }
 
     #[test]

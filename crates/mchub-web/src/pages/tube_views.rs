@@ -4908,7 +4908,7 @@ fn PlaybackSettings() -> impl IntoView {
                 class="af-v2-input"
                 type="text"
                 maxlength="16"
-                placeholder="Original"
+                placeholder="English (default)"
                 autocomplete="off"
                 prop:value=move || tube.prefs.with(|e| e.prefs.audio_lang.clone().unwrap_or_default())
                 on:change=move |ev| {
@@ -4916,7 +4916,7 @@ fn PlaybackSettings() -> impl IntoView {
                     tube.update_prefs(|p| p.audio_lang = lang);
                 }
             />
-            <span class="af-v2-hint">"A language code like en or es. Leave empty for the original audio."</span>
+            <span class="af-v2-hint">"A language code like en or es. Leave empty to default to English when available (otherwise the original audio)."</span>
         </label>
         <label class="af-v2-field">
             <span class="af-v2-label">"Caption language"</span>

@@ -7,7 +7,7 @@
 // NativeTextDisplayer: captions are native <video> TextTrack/VTTCue cues (styled via `video::cue`)
 // that keep rendering in iPhone native fullscreen and Picture-in-Picture.
 
-export const API_VERSION = 1;
+export const API_VERSION = 2;
 
 const SHAKA_URL = "/player/vendor/shaka-player-5.3.8/shaka-player.compiled.js";
 const REEXTRACT_HEADER = "x-tube-reextract";
@@ -133,6 +133,8 @@ function toVariantInfo(t) {
     audioCodec: String(t.audioCodec || ""),
     bandwidth: Number(t.bandwidth || 0),
     language: String(t.language || ""),
+    label: String(t.label || ""),
+    audioRoles: Array.isArray(t.audioRoles) ? t.audioRoles.map(String) : [],
     active: Boolean(t.active),
   };
 }
@@ -172,9 +174,53 @@ function normLang(raw) {
   return String(raw || "").trim().toLowerCase().replace(/_/g, "-");
 }
 
+function normLabel(raw) {
+  return String(raw || "").trim().toLowerCase();
+}
+
+function isEnglishLang(raw) {
+  const base = normLang(raw).split("-")[0];
+  return base === "en" || base === "eng";
+}
+
 function langMatches(candidate, wanted) {
   const c = normLang(candidate);
   return c === wanted || c.split("-")[0] === wanted.split("-")[0];
+}
+
+// Ordered Shaka `preferredAudio` priority list.
+// Never passes an empty `{language: "", role: "", label: ""}` entry because Shaka
+// matches that against every track and stops before checking `primary` / `main`.
+// Order: requested (lang + label) -> requested lang (main, then any) ->
+// English (main, then any) -> manifest `main` track fallback.
+function buildPreferredAudio(preferredAudioLang, preferredAudioLabel) {
+  const lang = normLang(preferredAudioLang);
+  const label = String(preferredAudioLabel || "").trim();
+  const list = [];
+  const push = (language, role, lbl, channelCount) => {
+    list.push({ language, role, label: lbl, channelCount, codec: "" });
+  };
+  if (lang && label) {
+    push(lang, "", label, 2);
+    push(lang, "", label, 0);
+  }
+  if (lang) {
+    push(lang, "main", "", 2);
+    push(lang, "main", "", 0);
+    push(lang, "", "", 2);
+    push(lang, "", "", 0);
+  }
+  if (!lang || !isEnglishLang(lang)) {
+    push("en", "main", "", 2);
+    push("en", "main", "", 0);
+  }
+  push("", "main", "", 2);
+  push("", "main", "", 0);
+  if (!lang || !isEnglishLang(lang)) {
+    push("en", "", "", 2);
+    push("en", "", "", 0);
+  }
+  return list;
 }
 
 export function apiVersion() {
@@ -238,7 +284,7 @@ export async function attachShaka(video, onError, onBuffering, onVariantChanged,
   return player;
 }
 
-export async function loadShaka(player, manifestUrl, startSec, maxHeight, preferredCodec, preferredAudioLang) {
+export async function loadShaka(player, manifestUrl, startSec, maxHeight, preferredCodec, preferredAudioLang, preferredAudioLabel) {
   const state = playerState.get(player);
   if (state) {
     state.expiredFired = false;
@@ -250,11 +296,10 @@ export async function loadShaka(player, manifestUrl, startSec, maxHeight, prefer
   } catch {
     /* load() unloads again on its own */
   }
-  const lang = normLang(preferredAudioLang);
   const codecs = codecPrefixes(preferredCodec);
   player.configure({
     abr: { enabled: true, restrictions: { maxHeight: heightCap(maxHeight) } },
-    preferredAudio: [{ language: lang, role: "", label: "", channelCount: 2, codec: "" }],
+    preferredAudio: buildPreferredAudio(preferredAudioLang, preferredAudioLabel),
     preferredVideo: (codecs.length ? codecs : [""]).map((codec) => ({
       label: "", role: "", language: "", codec, hdrLevel: "AUTO", layout: "",
     })),
@@ -315,21 +360,67 @@ export function setShakaAbr(player, enabled, maxHeight) {
   }
 }
 
-export function selectShakaAudioLang(player, lang) {
-  const wanted = normLang(lang);
-  if (!wanted) {
+export function selectShakaAudioLang(player, lang, label) {
+  const wantedLang = normLang(lang);
+  const wantedLabel = normLabel(label);
+  if (!wantedLang && !wantedLabel) {
     return false;
   }
   try {
     const tracks = player.getAudioTracks();
-    if (tracks.some((t) => t.active && normLang(t.language) === wanted)) {
-      return true;
-    }
-    const track = tracks.find((t) => normLang(t.language) === wanted) ?? tracks.find((t) => langMatches(t.language, wanted));
-    if (!track) {
+    if (!tracks.length) {
       return false;
     }
-    player.selectAudioTrack(track);
+    const active = tracks.find((t) => t.active) || null;
+    const activeCodec = active?.codecs || "";
+    const pickBest = (candidates) => {
+      if (!candidates.length) {
+        return null;
+      }
+      if (activeCodec) {
+        const sameCodec = candidates.find((t) => t.codecs === activeCodec);
+        if (sameCodec) {
+          return sameCodec;
+        }
+      }
+      return candidates[0];
+    };
+    const isMain = (t) => Array.isArray(t.roles) && t.roles.includes("main");
+    const labelEq = (t) => Boolean(wantedLabel) && normLabel(t.label) === wantedLabel;
+    const exactLang = (t) => Boolean(wantedLang) && normLang(t.language) === wantedLang;
+    const nearLang = (t) => Boolean(wantedLang) && langMatches(t.language, wantedLang);
+
+    const tiers = wantedLabel
+      ? [
+          tracks.filter((t) => exactLang(t) && labelEq(t)),
+          tracks.filter((t) => nearLang(t) && labelEq(t)),
+          tracks.filter((t) => labelEq(t)),
+          tracks.filter((t) => exactLang(t) && isMain(t)),
+          tracks.filter((t) => exactLang(t)),
+          tracks.filter((t) => nearLang(t) && isMain(t)),
+          tracks.filter((t) => nearLang(t)),
+        ]
+      : [
+          tracks.filter((t) => exactLang(t) && isMain(t)),
+          tracks.filter((t) => exactLang(t)),
+          tracks.filter((t) => nearLang(t) && isMain(t)),
+          tracks.filter((t) => nearLang(t)),
+        ];
+
+    let chosen = null;
+    for (const tier of tiers) {
+      chosen = pickBest(tier);
+      if (chosen) {
+        break;
+      }
+    }
+    if (!chosen) {
+      return false;
+    }
+    if (chosen.active) {
+      return true;
+    }
+    player.selectAudioTrack(chosen);
     return true;
   } catch {
     return false;
