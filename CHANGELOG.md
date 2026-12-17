@@ -4,6 +4,22 @@ All notable changes to **McHub** are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-17
+
+Release `0.2.3` hardens the Native YouTube engine against upstream rate-limiting and bot checks, wires up Proof-of-Origin (PO) token provisioning out of the box, fixes multi-audio YouTube track selection so English is the default track across DASH, HLS, and Shaka, fixes Live TV Guide category filtering across channel tags and full program genres, and updates core Rust dependencies. There are no SQLite schema changes (the schema stays at v15, `MIN_READER_SCHEMA_VERSION = 10`), so upgrading from `0.2.2` runs no migrations.
+
+### Added
+- **Bundled PO-token provider (`bgutil-ytdlp-pot-provider`)**: `docker-compose.yml` now includes an internal-only `pot-provider` sidecar wired via `TUBE_POT_PROVIDER_URL` and `TUBE_POT_ALLOW_REMOTE` (opt-out with an explicit empty value in `.env`), paired with a bare-metal `deploy/bgutil-pot-provider.service` unit bound to `127.0.0.1:4416`, `.env.example` / `docs/OPERATIONS.md` documentation, and a non-blocking startup `pot_health()` check.
+- **YouTube Engine Observability & Breaker Reset**: Admin Operations → Pulse → YouTube Engine now surfaces inline diagnostic rows (`pot_last_error`, `rss_breaker_until`, `feed_poll_paused_reason`, last canary error/client/latency, egress family, decoded-script count, cached stream count, visitor-data age, and per-client trip counts/roles) alongside a **Reset cooldowns** button (`POST /api/hub/admin/tube/reset`, admin-revalidated, CSRF-protected, audit-logged). `/metrics` emits 10 `mchub_tube_*` Prometheus gauges and separates `/api/hub/tube/s` stream routes from short-request latency histograms, and default `RUST_LOG` enables `mchub_youtube=info`.
+
+### Fixed
+- **YouTube circuit-breaker lockouts on large channel fleets**: Adaptive RSS polling intervals (`15m / 60m / 6h`) stay unscaled for fleets `<= 150` channels and scale smoothly via `sqrt(N / 150)` (capped at `4x`) plus a `24h` dormant tier (`> 30d` idle); InnerTube `browse` fallback batches are isolated and throttled, background feed polling pauses under active bot/429 pressure, `build_watch` short-circuits before `/next` when all player clients are cooling down, non-POT client cascades stop after 2 `BotCheck`/`RateLimited` hits while still allowing PO-token clients (`mweb`), `BotCheck` visitor-data rotations are debounced (`30s`), and `run_canary` can probe recovery during full cooldown.
+- **Default English YouTube audio across DASH, HLS, and Shaka**: Ranked English non-descriptive, non-DRC audio tracks first (`original > manual dub > auto-dub`, falling back to original/default when no English track exists), emitted the winning `Role="main"` `AdaptationSet` first in synthesized DASH MPDs, promoted the best English rendition to `DEFAULT=YES,AUTOSELECT=YES` in rewritten HLS playlists, replaced wildcard `preferredAudio` in `tube-bridge.js` (`API_VERSION = 2`) with an ordered priority list, matched same-language tracks (including `stable volume` DRC) by `(language, label)`, scoped the quality ladder to the active audio track, and de-duplicated player audio menu labels.
+- **Live TV Guide category filtering**: Requests `Fields=Tags,Genres` on Jellyfin `/LiveTv/Channels` and `Fields=Overview,Genres` on `/LiveTv/Programs`, preserves full channel tags (including M3U `group-title` values) and program genres, guards nullable fields against explicit JSON `null`, and applies word-boundary category matchers across channel tags/names and full program genres so Sports/Movies/News/Kids filters keep matching channels and programs visible without substring false positives.
+
+### Changed
+- **Dependency updates**: Bumped `tokio` (`1.54.1` → `1.54.2`), `rustls` (`0.23.48` → `0.23.49`), `chrono` (`0.4.45` → `0.4.46`), and dev-dependency `blake2` (`0.10.6` → `0.11.0`).
+
 ## [0.2.2] - 2026-12-15
 
 Release `0.2.2` introduces McHub's self-contained **Native YouTube** frontend (`/youtube/*`), server extraction engine (`mchub-youtube`), persistent Shaka 5.3.8 theater & mini player, SponsorBlock integration, synchronized Watch Party rooms, and Admin Pulse YouTube Engine diagnostics — all built with zero third-party iframes under AetherFlow UI v2's flat-surface contract. SQLite upgrades automatically from schema v14 (`0.2.1`) to v15 (`MIN_READER_SCHEMA_VERSION = 10`) after writing a `pre-migration-v14-to-v15-*` backup; the migration is purely additive so `0.2.1` can still open the database if you roll back.

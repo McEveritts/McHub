@@ -30,6 +30,7 @@ struct DemoChannelSpec {
     slug: &'static str,
     name: &'static str,
     number: &'static str,
+    tags: &'static [&'static str],
     /// Minutes before `window_start` where the first slot begins (0 or 30) so some channels
     /// show an already-in-progress broadcast with a realistic airing progress bar.
     lead_in_mins: i64,
@@ -696,6 +697,7 @@ const DEMO_CHANNELS: &[DemoChannelSpec] = &[
         slug: "cbs",
         name: "CBS Local HD",
         number: "4.1",
+        tags: &["Local TV"],
         lead_in_mins: 30,
         slots: CBS_SLOTS,
     },
@@ -704,6 +706,7 @@ const DEMO_CHANNELS: &[DemoChannelSpec] = &[
         slug: "cinema",
         name: "Cinema Prime HD",
         number: "12.1",
+        tags: &["Movies"],
         lead_in_mins: 30,
         slots: CINEMA_SLOTS,
     },
@@ -712,6 +715,7 @@ const DEMO_CHANNELS: &[DemoChannelSpec] = &[
         slug: "kids",
         name: "Family & Kids HD",
         number: "24.1",
+        tags: &["Kids & Family"],
         lead_in_mins: 0,
         slots: KIDS_SLOTS,
     },
@@ -720,6 +724,7 @@ const DEMO_CHANNELS: &[DemoChannelSpec] = &[
         slug: "drama",
         name: "Prestige Drama HD",
         number: "108",
+        tags: &["Entertainment"],
         lead_in_mins: 0,
         slots: DRAMA_SLOTS,
     },
@@ -728,6 +733,7 @@ const DEMO_CHANNELS: &[DemoChannelSpec] = &[
         slug: "espn",
         name: "ESPN HD",
         number: "206",
+        tags: &["National Sports"],
         lead_in_mins: 30,
         slots: ESPN_SLOTS,
     },
@@ -736,6 +742,7 @@ const DEMO_CHANNELS: &[DemoChannelSpec] = &[
         slug: "nbcsn",
         name: "NBC Sports",
         number: "220",
+        tags: &["Regional Sports"],
         lead_in_mins: 0,
         slots: NBCSN_SLOTS,
     },
@@ -744,6 +751,7 @@ const DEMO_CHANNELS: &[DemoChannelSpec] = &[
         slug: "bbc",
         name: "BBC World News",
         number: "312",
+        tags: &["News & Weather"],
         lead_in_mins: 0,
         slots: BBC_SLOTS,
     },
@@ -752,6 +760,7 @@ const DEMO_CHANNELS: &[DemoChannelSpec] = &[
         slug: "nova",
         name: "Nova Discovery HD",
         number: "404",
+        tags: &["Documentaries"],
         lead_in_mins: 30,
         slots: DOC_SLOTS,
     },
@@ -787,6 +796,7 @@ pub(crate) fn build_demo_guide(hours: u32) -> EpgGuideResponse {
                         is_news: slot.is_news,
                         is_kids: slot.is_kids,
                         category: Some(slot.category.to_string()),
+                        genres: vec![slot.category.to_string()],
                         official_rating: Some(slot.official_rating.to_string()),
                     });
                 }
@@ -802,6 +812,7 @@ pub(crate) fn build_demo_guide(hours: u32) -> EpgGuideResponse {
                     "/api/hub/media/image/{}?max_width=160&kind=logo",
                     spec.id
                 )),
+                tags: spec.tags.iter().map(|t| (*t).to_string()).collect(),
                 programs,
             }
         })

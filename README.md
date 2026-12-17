@@ -33,7 +33,7 @@ Under the hood, McHub ships as a single Rust binary (Axum + SQLite WAL) paired w
 
 ## Features
 
-Highlights as of **v0.2.2** (adds the self-contained **Native YouTube** frontend & engine with persistent Shaka 5.3.8 player, SponsorBlock, Watch Party, and Admin Pulse YouTube Engine diagnostics):
+Highlights as of **v0.2.3** (hardens Native YouTube circuit breakers & PO-token provisioning with Admin Pulse diagnostics, defaults YouTube multi-audio tracks to English across DASH/HLS/Shaka, and fixes TV Guide category filtering across channel tags and full program genres):
 
 ### Watch & Browse
 - **Native YouTube (`/youtube/*`)** — Self-contained Rust InnerTube engine and Leptos frontend with subscriptions, channel groups, search, playlists, watch history, SponsorBlock seekbar markers & auto-skip, synchronized Watch Party rooms, persistent theater-to-mini playback (Shaka 5.3.8), and Admin Pulse diagnostics — zero third-party iframes.
@@ -87,7 +87,7 @@ All screenshots below are captured from McHub `v0.2.1` in built-in Demo Mode (`M
 
 ### Option 1: Docker Compose (Recommended)
 
-Prebuilt multi-arch images (`linux/amd64`, `linux/arm64`) are published to GitHub Container Registry at **`ghcr.io/mceveritts/mchub`** (`latest`, `0.2.2`, and `nightly`).
+Prebuilt multi-arch images (`linux/amd64`, `linux/arm64`) are published to GitHub Container Registry at **`ghcr.io/mceveritts/mchub`** (`latest`, `0.2.3`, and `nightly`).
 
 1. Copy [`.env.example`](.env.example) to `.env` and configure `MCHUB_PUBLIC_URL`, `JELLYFIN_URL`, and optional integrations (`JELLYSEERR_URL`, `JELLYFIN_API_KEY`, `SONARR_URL`, `RADARR_URL`):
    ```bash

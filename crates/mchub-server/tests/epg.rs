@@ -90,11 +90,46 @@ struct MockEpgState {
     channels_hits: usize,
     programs_hits: usize,
     auth_headers: Vec<String>,
+    channel_fields_seen: Vec<Option<String>>,
+    program_fields_seen: Vec<Option<String>>,
     program_channel_batches: Vec<Vec<String>>,
     query_leaks: Vec<String>,
     fail_channels_status: Option<StatusCode>,
     channels_payload: Vec<serde_json::Value>,
     programs_payload: Vec<serde_json::Value>,
+}
+
+fn fields_include(q: &HashMap<String, String>, field: &str) -> bool {
+    q.get("Fields").is_some_and(|raw| {
+        raw.split(',')
+            .any(|part| part.trim().eq_ignore_ascii_case(field))
+    })
+}
+
+/// Mirrors Jellyfin's `DtoService`: `Tags` and `Genres` are only serialized when requested in `Fields`.
+fn filter_dto_fields(
+    mut item: serde_json::Value,
+    q: &HashMap<String, String>,
+) -> serde_json::Value {
+    let want_tags = fields_include(q, "Tags");
+    let want_genres = fields_include(q, "Genres");
+    if let Some(obj) = item.as_object_mut() {
+        if !want_tags {
+            obj.remove("Tags");
+        }
+        if !want_genres {
+            obj.remove("Genres");
+        }
+        if let Some(cur) = obj
+            .get_mut("CurrentProgram")
+            .and_then(|v| v.as_object_mut())
+        {
+            if !want_genres {
+                cur.remove("Genres");
+            }
+        }
+    }
+    item
 }
 
 fn record_auth(state: &Arc<Mutex<MockEpgState>>, headers: &HeaderMap, uri: &Uri) {
@@ -167,13 +202,17 @@ async fn spawn_mock_jellyfin(initial: MockEpgState) -> (String, Arc<Mutex<MockEp
                     let (fail, items) = {
                         let mut guard = st.lock().unwrap();
                         guard.channels_hits += 1;
+                        guard.channel_fields_seen.push(q.get("Fields").cloned());
                         (guard.fail_channels_status, guard.channels_payload.clone())
                     };
                     if let Some(code) = fail {
                         return code.into_response();
                     }
                     let total = items.len();
-                    let page = page_items(items, &q);
+                    let page: Vec<serde_json::Value> = page_items(items, &q)
+                        .into_iter()
+                        .map(|item| filter_dto_fields(item, &q))
+                        .collect();
                     Json(serde_json::json!({ "Items": page, "TotalRecordCount": total }))
                         .into_response()
                 },
@@ -202,6 +241,7 @@ async fn spawn_mock_jellyfin(initial: MockEpgState) -> (String, Arc<Mutex<MockEp
                     let items: Vec<serde_json::Value> = {
                         let mut guard = st.lock().unwrap();
                         guard.programs_hits += 1;
+                        guard.program_fields_seen.push(q.get("Fields").cloned());
                         guard.program_channel_batches.push(requested.clone());
                         guard
                             .programs_payload
@@ -215,7 +255,11 @@ async fn spawn_mock_jellyfin(initial: MockEpgState) -> (String, Arc<Mutex<MockEp
                             .cloned()
                             .collect()
                     };
-                    Json(serde_json::json!({ "Items": page_items(items, &q) })).into_response()
+                    let page: Vec<serde_json::Value> = page_items(items, &q)
+                        .into_iter()
+                        .map(|item| filter_dto_fields(item, &q))
+                        .collect();
+                    Json(serde_json::json!({ "Items": page })).into_response()
                 },
             ),
         )
@@ -933,4 +977,127 @@ async fn epg_rate_limit_enforced() {
         .await
         .unwrap();
     assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn epg_mock_jellyfin_requests_channel_tags_and_program_genres() {
+    let aligned = aligned_half_hour_now();
+    let channels_payload = vec![
+        serde_json::json!({
+            "Id": "ch-espn",
+            "Name": "US: ESPN HD",
+            "ChannelNumber": "136",
+            "Tags": ["National Sports", "national sports", "  "],
+            "Genres": ["Sports"]
+        }),
+        serde_json::json!({
+            "Id": "ch-f1",
+            "Name": "F1 TV",
+            "ChannelNumber": "159",
+            "Tags": ["National Sports"]
+        }),
+        serde_json::json!({
+            "Id": "ch-ca",
+            "Name": "NBC Sports California",
+            "ChannelNumber": "122",
+            "Tags": ["Regional Sports"],
+            "Genres": null
+        }),
+    ];
+    let programs_payload = vec![
+        serde_json::json!({
+            "Id": "prog-espn",
+            "ChannelId": "ch-espn",
+            "Name": "SportsCenter",
+            "StartDate": iso(aligned),
+            "EndDate": iso(aligned + ChronoDuration::hours(1)),
+            "IsSports": null,
+            "Genres": null
+        }),
+        serde_json::json!({
+            "Id": "prog-f1",
+            "ChannelId": "ch-f1",
+            "Name": "[F1] Formula 1 Racing",
+            "StartDate": iso(aligned),
+            "EndDate": iso(aligned + ChronoDuration::hours(2)),
+            "Genres": ["Auto racing"]
+        }),
+        serde_json::json!({
+            "Id": "prog-ca-talk",
+            "ChannelId": "ch-ca",
+            "Name": "Postgame Live",
+            "StartDate": iso(aligned),
+            "EndDate": iso(aligned + ChronoDuration::hours(1)),
+            "Genres": ["Series", "Sports talk", "Table tennis"]
+        }),
+        serde_json::json!({
+            "Id": "prog-ca-other",
+            "ChannelId": "ch-ca",
+            "Name": "Bathroom Makeover",
+            "StartDate": iso(aligned + ChronoDuration::hours(1)),
+            "EndDate": iso(aligned + ChronoDuration::hours(2)),
+            "Genres": ["House/garden", "Consumer"]
+        }),
+    ];
+
+    let (jf_url, rec) = spawn_mock_jellyfin(MockEpgState {
+        channels_payload,
+        programs_payload,
+        ..Default::default()
+    })
+    .await;
+    let hub = spawn_hub(false, Some(jf_url), None).await;
+    let client = reqwest::Client::new();
+    let cookie = login_cookie(&hub, &client, "alice", "pw").await;
+
+    let resp = client
+        .get(hub.url("/api/hub/epg/guide?hours=6"))
+        .header(header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let guide: EpgGuideResponse = resp.json().await.unwrap();
+    assert!(guide.jellyfin_error.is_none());
+    assert_eq!(guide.channels.len(), 3);
+
+    // Channel tags (M3U group-title) and genres are fetched, trimmed, and case-insensitively deduped.
+    let ca = guide.channels.iter().find(|c| c.id == "ch-ca").unwrap();
+    assert_eq!(ca.tags, vec!["Regional Sports"]);
+    assert_eq!(ca.programs.len(), 2);
+    assert!(
+        ca.programs[0].is_sports,
+        "secondary Sports talk / Table tennis genres must flip is_sports"
+    );
+    assert_eq!(
+        ca.programs[0].genres,
+        vec!["Series", "Sports talk", "Table tennis"]
+    );
+    assert_eq!(ca.programs[0].category.as_deref(), Some("Series"));
+    assert!(!ca.programs[1].is_sports);
+
+    let espn = guide.channels.iter().find(|c| c.id == "ch-espn").unwrap();
+    assert_eq!(espn.tags, vec!["National Sports", "Sports"]);
+    assert_eq!(espn.programs.len(), 1);
+    assert!(!espn.programs[0].is_sports);
+    assert!(espn.programs[0].genres.is_empty());
+
+    let f1 = guide.channels.iter().find(|c| c.id == "ch-f1").unwrap();
+    assert_eq!(f1.tags, vec!["National Sports"]);
+    assert_eq!(f1.programs.len(), 1);
+    assert!(
+        f1.programs[0].is_sports,
+        "Auto racing genre must flip is_sports even when Jellyfin IsSports is unset"
+    );
+    assert_eq!(f1.programs[0].genres, vec!["Auto racing"]);
+
+    let st = rec.lock().unwrap();
+    assert!(st
+        .channel_fields_seen
+        .iter()
+        .all(|f| f.as_deref() == Some("Tags,Genres")));
+    assert!(st
+        .program_fields_seen
+        .iter()
+        .all(|f| f.as_deref() == Some("Overview,Genres")));
 }
