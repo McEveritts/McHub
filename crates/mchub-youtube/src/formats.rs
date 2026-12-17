@@ -359,12 +359,63 @@ impl MediaFormat {
         "und".to_string()
     }
 
-    /// Group key for audio tracks (`id` of the audio track, else language).
+    /// Group key for audio tracks (`id` of the audio track, else language + role suffix).
     pub fn audio_track_key(&self) -> String {
         match &self.audio_track {
             Some(t) if !t.id.is_empty() => t.id.clone(),
-            _ => self.language(),
+            _ => {
+                let lang = self.language();
+                if self.is_descriptive_audio() {
+                    format!("{lang}.descriptive")
+                } else {
+                    lang
+                }
+            }
         }
+    }
+
+    /// Whether this audio stream is an audio-description (visually impaired) track.
+    pub fn is_descriptive_audio(&self) -> bool {
+        if let Some(track) = &self.audio_track {
+            if track
+                .track_type
+                .as_deref()
+                .is_some_and(|t| t.to_ascii_uppercase().contains("DESCRIPTIVE"))
+                || track
+                    .display_name
+                    .to_ascii_lowercase()
+                    .contains("descriptive")
+            {
+                return true;
+            }
+        }
+        self.xtags.as_deref().is_some_and(|x| {
+            decode_xtags(x)
+                .iter()
+                .any(|(k, v)| k == "acont" && v.eq_ignore_ascii_case("descriptive"))
+        })
+    }
+
+    /// Whether this audio stream is an auto-generated dub (`DUBBED_AUTO` / `acont=dubbed-auto`).
+    pub fn is_auto_dubbed_audio(&self) -> bool {
+        if let Some(track) = &self.audio_track {
+            if track
+                .track_type
+                .as_deref()
+                .is_some_and(|t| t.eq_ignore_ascii_case("DUBBED_AUTO"))
+                || track
+                    .display_name
+                    .to_ascii_lowercase()
+                    .contains("auto-dubbed")
+            {
+                return true;
+            }
+        }
+        self.xtags.as_deref().is_some_and(|x| {
+            decode_xtags(x)
+                .iter()
+                .any(|(k, v)| k == "acont" && v.eq_ignore_ascii_case("dubbed-auto"))
+        })
     }
 
     /// Whether this audio stream is the original (not dubbed / auto-translated) track.
@@ -392,6 +443,63 @@ impl MediaFormat {
         } else {
             self.average_bitrate.unwrap_or(1)
         }
+    }
+}
+
+/// True when a BCP-47 / ISO-639 language tag refers to English (`en`, `en-US`, `en_GB`, `eng`).
+pub fn is_english_lang(lang: &str) -> bool {
+    let primary = lang.trim().split(['-', '_']).next().unwrap_or_default();
+    primary.eq_ignore_ascii_case("en") || primary.eq_ignore_ascii_case("eng")
+}
+
+/// Priority rank for choosing the default audio track (English first, then original/default):
+/// 1. Standard (non-descriptive) English track
+/// 2. Normal audio before audio-description
+/// 3. Standard dynamic range before DRC ("stable volume")
+/// 4. Original track before dubbed
+/// 5. Manual dub before auto-dub
+/// 6. Upstream `audioIsDefault` flag
+fn audio_default_rank(f: &MediaFormat) -> (bool, bool, bool, bool, bool, bool) {
+    let is_en = is_english_lang(&f.language());
+    let is_desc = f.is_descriptive_audio();
+    let is_orig = f.is_original_audio();
+    let is_auto_dub = f.is_auto_dubbed_audio();
+    let is_def = f.audio_track.as_ref().is_some_and(|t| t.is_default);
+    (
+        is_en && !is_desc,
+        !is_desc,
+        !f.is_drc,
+        is_orig,
+        !is_auto_dub,
+        is_def,
+    )
+}
+
+fn preferred_main_audio_key<'a>(
+    audio: impl IntoIterator<Item = &'a MediaFormat>,
+) -> Option<(String, bool)> {
+    audio
+        .into_iter()
+        .max_by(|a, b| {
+            audio_default_rank(a)
+                .cmp(&audio_default_rank(b))
+                .then_with(|| a.bandwidth().cmp(&b.bandwidth()))
+                .then_with(|| b.audio_track_key().cmp(&a.audio_track_key()))
+        })
+        .map(|f| (f.audio_track_key(), f.is_drc))
+}
+
+fn format_audio_label(f: &MediaFormat, is_drc: bool) -> String {
+    let base = f
+        .audio_track
+        .as_ref()
+        .map(|t| t.display_name.clone())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| f.language());
+    if is_drc && !base.to_ascii_lowercase().contains("stable volume") {
+        format!("{base} (stable volume)")
+    } else {
+        base
     }
 }
 
@@ -536,17 +644,7 @@ impl FormatSelection {
             if out.iter().any(|t| t.id == id) {
                 continue;
             }
-            let name = f
-                .audio_track
-                .as_ref()
-                .map(|t| t.display_name.clone())
-                .filter(|n| !n.is_empty())
-                .unwrap_or_else(|| f.language());
-            let label = if f.is_drc {
-                format!("{name} (stable volume)")
-            } else {
-                name
-            };
+            let label = format_audio_label(f, f.is_drc);
             out.push(TubeAudioTrackOption {
                 id,
                 lang: f.language(),
@@ -616,11 +714,20 @@ pub fn select_formats(formats: &[MediaFormat], max_height: u16) -> FormatSelecti
         f.is_drc = f.is_drc || xtags_is_drc(f.xtags.as_deref());
         audio.push(f);
     }
+    let main_audio_key = preferred_main_audio_key(audio.iter());
     audio.sort_by(|a, b| {
-        b.is_original_audio()
-            .cmp(&a.is_original_audio())
-            .then(a.is_drc.cmp(&b.is_drc))
-            .then(b.bandwidth().cmp(&a.bandwidth()))
+        let a_main = main_audio_key
+            .as_ref()
+            .is_some_and(|(k, drc)| a.audio_track_key() == *k && a.is_drc == *drc);
+        let b_main = main_audio_key
+            .as_ref()
+            .is_some_and(|(k, drc)| b.audio_track_key() == *k && b.is_drc == *drc);
+        b_main
+            .cmp(&a_main)
+            .then_with(|| a.is_drc.cmp(&b.is_drc))
+            .then_with(|| audio_default_rank(b).cmp(&audio_default_rank(a)))
+            .then_with(|| b.bandwidth().cmp(&a.bandwidth()))
+            .then_with(|| a.audio_track_key().cmp(&b.audio_track_key()))
     });
     selection.audio = audio;
 
@@ -630,29 +737,36 @@ pub fn select_formats(formats: &[MediaFormat], max_height: u16) -> FormatSelecti
         .collect();
     selection.progressive = progressive
         .iter()
-        .find(|f| f.itag == 18)
+        .copied()
+        .filter(|f| f.itag == 18)
+        .max_by(|a, b| audio_default_rank(a).cmp(&audio_default_rank(b)))
         .or_else(|| {
-            progressive
-                .iter()
-                .min_by_key(|f| f.quality_height().unwrap_or(u32::MAX))
+            progressive.iter().copied().min_by(|a, b| {
+                a.quality_height()
+                    .unwrap_or(u32::MAX)
+                    .cmp(&b.quality_height().unwrap_or(u32::MAX))
+                    .then_with(|| audio_default_rank(b).cmp(&audio_default_rank(a)))
+            })
         })
-        .map(|f| (*f).clone());
+        .cloned();
 
-    let m4a: Vec<&MediaFormat> = formats
+    let m4a: Vec<MediaFormat> = formats
         .iter()
         .filter(|f| f.itag == 140 && f.kind == FormatKind::AudioOnly)
+        .map(|f| {
+            let mut f = f.clone();
+            f.is_drc = f.is_drc || xtags_is_drc(f.xtags.as_deref());
+            f
+        })
         .collect();
     selection.audio_only_m4a = m4a
         .iter()
-        .copied()
-        .filter(|f| !f.is_drc && !xtags_is_drc(f.xtags.as_deref()))
-        .max_by_key(|f| {
-            (
-                f.is_original_audio(),
-                f.audio_track.as_ref().is_some_and(|t| t.is_default),
-            )
+        .max_by(|a, b| {
+            audio_default_rank(a)
+                .cmp(&audio_default_rank(b))
+                .then_with(|| a.bandwidth().cmp(&b.bandwidth()))
+                .then_with(|| b.audio_track_key().cmp(&a.audio_track_key()))
         })
-        .or_else(|| m4a.first().copied())
         .cloned();
     selection
 }
@@ -784,8 +898,12 @@ fn write_mpd(
             .or_default()
             .push(f);
     }
+    let valid_audio: Vec<&MediaFormat> = audio
+        .iter()
+        .filter(|f| f.has_valid_segment_base())
+        .collect();
     let mut audio_groups: BTreeMap<AudioGroupKey, Vec<&MediaFormat>> = BTreeMap::new();
-    for f in audio.iter().filter(|f| f.has_valid_segment_base()) {
+    for f in &valid_audio {
         audio_groups
             .entry(AudioGroupKey {
                 track: f.audio_track_key(),
@@ -793,26 +911,31 @@ fn write_mpd(
                 drc: f.is_drc,
             })
             .or_default()
-            .push(f);
+            .push(*f);
     }
-    // Which track is "main": the original track, else the default, else the first.
-    let has_original = audio.iter().any(|f| f.is_original_audio());
-    let has_default = audio
-        .iter()
-        .any(|f| f.audio_track.as_ref().is_some_and(|t| t.is_default));
-    let first_track = audio.first().map(MediaFormat::audio_track_key);
-    let is_main_track = |f: &MediaFormat| -> bool {
-        if f.is_drc {
-            return false;
-        }
-        if has_original {
-            f.is_original_audio()
-        } else if has_default {
-            f.audio_track.as_ref().is_some_and(|t| t.is_default)
-        } else {
-            first_track.as_deref() == Some(f.audio_track_key().as_str())
-        }
+    // Which track is "main": standard English first, else original/default non-DRC,
+    // else best available track. Emit main AdaptationSet(s) FIRST in the Period so
+    // players that pick the first audio set (or lack an explicit language preference)
+    // never land on an alphabetically earlier dub like Arabic or German.
+    let main_key = preferred_main_audio_key(valid_audio.iter().copied());
+    let is_main_group = |key: &AudioGroupKey| -> bool {
+        main_key
+            .as_ref()
+            .is_some_and(|(track, drc)| key.track == *track && key.drc == *drc)
     };
+    let mut ordered_audio_groups: Vec<(AudioGroupKey, Vec<&MediaFormat>)> =
+        audio_groups.into_iter().collect();
+    ordered_audio_groups.sort_by(|(ka, ra), (kb, rb)| {
+        let a_main = is_main_group(ka);
+        let b_main = is_main_group(kb);
+        let a_rank = ra.iter().map(|f| audio_default_rank(f)).max();
+        let b_rank = rb.iter().map(|f| audio_default_rank(f)).max();
+        b_main
+            .cmp(&a_main)
+            .then_with(|| ka.drc.cmp(&kb.drc))
+            .then_with(|| b_rank.cmp(&a_rank))
+            .then_with(|| ka.cmp(kb))
+    });
 
     w.create_element("MPD")
         .with_attribute(("xmlns", "urn:mpeg:dash:schema:mpd:2011"))
@@ -874,18 +997,12 @@ fn write_mpd(
                             })?;
                     }
 
-                    for (key, mut reps) in audio_groups {
+                    for (key, mut reps) in ordered_audio_groups {
                         reps.sort_by_key(|f| std::cmp::Reverse(f.bandwidth()));
                         let Some(first) = reps.first().copied() else { continue };
                         let lang = first.language();
-                        let role = if is_main_track(first) { "main" } else { "alternate" };
-                        let base_label = first
-                            .audio_track
-                            .as_ref()
-                            .map(|t| t.display_name.clone())
-                            .filter(|n| !n.is_empty())
-                            .unwrap_or_else(|| lang.clone());
-                        let label = if key.drc { format!("{base_label} (stable volume)") } else { base_label };
+                        let role = if is_main_group(&key) { "main" } else { "alternate" };
+                        let label = format_audio_label(first, key.drc);
                         let id = set_id.to_string();
                         set_id += 1;
                         w.create_element("AdaptationSet")
@@ -1020,9 +1137,154 @@ pub fn rewrite_hls_playlist(
             }
         }
     }
+    prefer_english_hls_audio_defaults(&mut out);
     let mut joined = out.join("\n");
     joined.push('\n');
     joined
+}
+
+/// Split an HLS attribute list (`KEY=VAL,KEY2="a,b"`) while respecting quoted values.
+fn split_hls_attrs(attrs: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut in_quotes = false;
+    for (i, ch) in attrs.char_indices() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            ',' if !in_quotes => {
+                parts.push(&attrs[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if start <= attrs.len() {
+        parts.push(&attrs[start..]);
+    }
+    parts
+}
+
+fn hls_attr<'a>(attrs: &'a [&'a str], key: &str) -> Option<&'a str> {
+    attrs.iter().find_map(|part| {
+        let (k, v) = part.split_once('=')?;
+        if k.trim().eq_ignore_ascii_case(key) {
+            Some(v.trim().trim_matches('"'))
+        } else {
+            None
+        }
+    })
+}
+
+fn set_hls_media_default(line: &str, is_default: bool) -> String {
+    let Some(rest) = line.strip_prefix("#EXT-X-MEDIA:") else {
+        return line.to_string();
+    };
+    let mut parts: Vec<String> = split_hls_attrs(rest)
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let default_val = if is_default {
+        "DEFAULT=YES"
+    } else {
+        "DEFAULT=NO"
+    };
+    let mut saw_default = false;
+    let mut saw_autoselect = false;
+    for part in &mut parts {
+        if let Some((k, _)) = part.split_once('=') {
+            if k.trim().eq_ignore_ascii_case("DEFAULT") {
+                *part = default_val.to_string();
+                saw_default = true;
+            } else if k.trim().eq_ignore_ascii_case("AUTOSELECT") {
+                if is_default {
+                    *part = "AUTOSELECT=YES".to_string();
+                }
+                saw_autoselect = true;
+            }
+        }
+    }
+    if !saw_default {
+        parts.push(default_val.to_string());
+    }
+    if is_default && !saw_autoselect {
+        parts.push("AUTOSELECT=YES".to_string());
+    }
+    format!("#EXT-X-MEDIA:{}", parts.join(","))
+}
+
+struct HlsAudioEntry {
+    line_idx: usize,
+    lang: String,
+    name: String,
+    is_desc: bool,
+    is_default: bool,
+}
+
+/// For multi-audio HLS master playlists that declare `LANGUAGE="..."`, promote
+/// the best non-descriptive English audio rendition in each `GROUP-ID` to
+/// `DEFAULT=YES` (and demote other renditions in that group to `DEFAULT=NO`).
+fn prefer_english_hls_audio_defaults(lines: &mut [String]) {
+    let mut groups: BTreeMap<String, Vec<HlsAudioEntry>> = BTreeMap::new();
+    for (idx, line) in lines.iter().enumerate() {
+        let Some(rest) = line.strip_prefix("#EXT-X-MEDIA:") else {
+            continue;
+        };
+        let attrs = split_hls_attrs(rest);
+        if !hls_attr(&attrs, "TYPE").is_some_and(|t| t.eq_ignore_ascii_case("AUDIO")) {
+            continue;
+        }
+        let Some(group_id) = hls_attr(&attrs, "GROUP-ID").filter(|g| !g.is_empty()) else {
+            continue;
+        };
+        let Some(lang) = hls_attr(&attrs, "LANGUAGE").filter(|l| !l.is_empty()) else {
+            continue;
+        };
+        let name = hls_attr(&attrs, "NAME").unwrap_or_default().to_string();
+        let characteristics = hls_attr(&attrs, "CHARACTERISTICS").unwrap_or_default();
+        let is_desc = characteristics.contains("describes-video")
+            || name.to_ascii_lowercase().contains("descriptive");
+        let is_default = hls_attr(&attrs, "DEFAULT").is_some_and(|v| v.eq_ignore_ascii_case("YES"));
+        groups
+            .entry(group_id.to_string())
+            .or_default()
+            .push(HlsAudioEntry {
+                line_idx: idx,
+                lang: lang.to_string(),
+                name,
+                is_desc,
+                is_default,
+            });
+    }
+
+    for (_group_id, entries) in groups {
+        if entries.len() < 2 {
+            continue;
+        }
+        let winner = entries
+            .iter()
+            .filter(|e| is_english_lang(&e.lang) && !e.is_desc)
+            .max_by_key(|e| {
+                let lower = e.name.to_ascii_lowercase();
+                let is_drc = lower.contains("stable volume") || lower.contains("drc");
+                let is_orig = lower.contains("original");
+                let is_auto = lower.contains("auto-dubbed");
+                (
+                    !is_drc,
+                    is_orig,
+                    !is_auto,
+                    e.is_default,
+                    std::cmp::Reverse(e.line_idx),
+                )
+            })
+            .map(|e| e.line_idx);
+        let Some(winner_idx) = winner else {
+            continue;
+        };
+        for entry in entries {
+            lines[entry.line_idx] =
+                set_hls_media_default(&lines[entry.line_idx], entry.line_idx == winner_idx);
+        }
+    }
 }
 
 fn rewrite_uri_attributes(tag: &str, resolve: &dyn Fn(&str) -> Option<String>) -> Option<String> {
@@ -1668,5 +1930,223 @@ mod tests {
         assert_eq!(classify_media_status(416), MediaStatus::RangeNotSatisfiable);
         assert_eq!(f.url_expiry(), Some(1_900_000_000));
         assert_eq!(f.xtags_hash(), "0");
+    }
+
+    #[test]
+    fn english_is_default_and_first_in_mpd_even_with_earlier_alphabetical_dubs() {
+        let mut en_desc = audio(
+            140,
+            "mp4a.40.2",
+            "audio/mp4",
+            Some(("en-US.2", "English (United States) descriptive", false)),
+            Some("lang=en-US:acont=descriptive"),
+        );
+        en_desc.audio_track.as_mut().unwrap().track_type = Some("DESCRIPTIVE".into());
+
+        let mut en_drc = audio(
+            251,
+            "opus",
+            "audio/webm",
+            Some(("en-US.4", "English (United States) original", true)),
+            Some("lang=en-US:acont=original:drc=1"),
+        );
+        en_drc.is_drc = true;
+        en_drc.bitrate = 160_000; // higher bitrate than plain en-US
+
+        let formats = vec![
+            video(137, 1080, "avc1.640028", "video/mp4"),
+            audio(
+                140,
+                "mp4a.40.2",
+                "audio/mp4",
+                Some(("ar.3", "Arabic", false)),
+                Some("lang=ar:acont=dubbed"),
+            ),
+            audio(
+                140,
+                "mp4a.40.2",
+                "audio/mp4",
+                Some(("de.3", "German", false)),
+                Some("lang=de:acont=dubbed"),
+            ),
+            en_desc,
+            en_drc,
+            audio(
+                140,
+                "mp4a.40.2",
+                "audio/mp4",
+                Some(("en-US.4", "English (United States) original", true)),
+                Some("lang=en-US:acont=original"),
+            ),
+            audio(
+                251,
+                "opus",
+                "audio/webm",
+                Some(("en-US.4", "English (United States) original", true)),
+                Some("lang=en-US:acont=original"),
+            ),
+            audio(
+                140,
+                "mp4a.40.2",
+                "audio/mp4",
+                Some(("es.3", "Spanish", false)),
+                Some("lang=es:acont=dubbed"),
+            ),
+        ];
+
+        let sel = select_formats(&formats, 0);
+        assert_eq!(sel.audio[0].language(), "en-US");
+        assert!(!sel.audio[0].is_drc);
+        assert!(!sel.audio[0].is_descriptive_audio());
+        assert_eq!(sel.audio_only_m4a.as_ref().unwrap().language(), "en-US");
+        assert!(!sel.audio_only_m4a.as_ref().unwrap().is_drc);
+
+        let tracks = sel.audio_tracks();
+        assert_eq!(tracks[0].id, "en-US.4");
+        assert_eq!(tracks[0].lang, "en-US");
+        assert!(!tracks[0].is_drc);
+        // Every other track remains selectable.
+        for lang in ["ar", "de", "es"] {
+            assert!(
+                tracks.iter().any(|t| t.lang == lang),
+                "missing {lang}: {tracks:?}"
+            );
+        }
+        assert!(tracks.iter().any(|t| t.id == "en-US.4.drc" && t.is_drc));
+        assert!(tracks.iter().any(|t| t.id == "en-US.2"));
+
+        let mpd = synthesize_dash_mpd(120.0, &sel.video, &sel.audio, &[], |f| {
+            format!("/s/{}", f.representation_id())
+        });
+        // The first audio AdaptationSet in the MPD must be English main, not Arabic.
+        let first_audio_pos = mpd
+            .find(r#"contentType="audio""#)
+            .expect("audio AdaptationSet present");
+        let after_first = &mpd[first_audio_pos..];
+        let first_end = after_first
+            .find("</AdaptationSet>")
+            .expect("closing AdaptationSet");
+        let first_block = &after_first[..first_end];
+        assert!(
+            first_block.contains(r#"lang="en-US""#),
+            "first audio set must be English:\n{first_block}"
+        );
+        assert!(
+            first_block.contains(r#"value="main""#),
+            "first audio set must have Role=main:\n{first_block}"
+        );
+        assert!(
+            !first_block.contains("stable volume"),
+            "first audio set must not be DRC:\n{first_block}"
+        );
+        // Arabic and German remain present as alternates after English.
+        let ar_pos = mpd.find(r#"lang="ar""#).expect("Arabic present");
+        assert!(
+            first_audio_pos < ar_pos,
+            "English must precede Arabic in MPD"
+        );
+    }
+
+    #[test]
+    fn english_dub_is_default_over_non_english_original_and_falls_back_when_no_english() {
+        // Case 1: Spanish original + English dub + Arabic dub -> English dub defaults, Spanish stays selectable.
+        let formats = vec![
+            video(137, 1080, "avc1.640028", "video/mp4"),
+            audio(
+                140,
+                "mp4a.40.2",
+                "audio/mp4",
+                Some(("ar.3", "Arabic", false)),
+                Some("lang=ar:acont=dubbed"),
+            ),
+            audio(
+                140,
+                "mp4a.40.2",
+                "audio/mp4",
+                Some(("es.4", "Spanish original", true)),
+                Some("lang=es:acont=original"),
+            ),
+            audio(
+                140,
+                "mp4a.40.2",
+                "audio/mp4",
+                Some(("en.3", "English", false)),
+                Some("lang=en:acont=dubbed"),
+            ),
+        ];
+        let sel = select_formats(&formats, 0);
+        assert_eq!(sel.audio[0].language(), "en");
+        assert_eq!(sel.audio_only_m4a.as_ref().unwrap().language(), "en");
+        let tracks = sel.audio_tracks();
+        assert_eq!(tracks[0].lang, "en");
+        assert!(tracks.iter().any(|t| t.lang == "es" && t.is_original));
+        assert!(tracks.iter().any(|t| t.lang == "ar"));
+
+        let mpd = synthesize_dash_mpd(90.0, &sel.video, &sel.audio, &[], |f| {
+            format!("/s/{}", f.representation_id())
+        });
+        let first_audio = &mpd[mpd.find(r#"contentType="audio""#).unwrap()..];
+        let first_block = &first_audio[..first_audio.find("</AdaptationSet>").unwrap()];
+        assert!(first_block.contains(r#"lang="en""#), "{first_block}");
+        assert!(first_block.contains(r#"value="main""#), "{first_block}");
+
+        // Case 2: No English track (Japanese original + Arabic dub) -> Japanese original wins, not Arabic.
+        let no_en = vec![
+            video(137, 1080, "avc1.640028", "video/mp4"),
+            audio(
+                140,
+                "mp4a.40.2",
+                "audio/mp4",
+                Some(("ar.3", "Arabic", false)),
+                Some("lang=ar:acont=dubbed"),
+            ),
+            audio(
+                140,
+                "mp4a.40.2",
+                "audio/mp4",
+                Some(("ja.4", "Japanese original", true)),
+                Some("lang=ja:acont=original"),
+            ),
+        ];
+        let sel_no_en = select_formats(&no_en, 0);
+        assert_eq!(sel_no_en.audio[0].language(), "ja");
+        assert_eq!(sel_no_en.audio_only_m4a.as_ref().unwrap().language(), "ja");
+        let mpd_no_en = synthesize_dash_mpd(90.0, &sel_no_en.video, &sel_no_en.audio, &[], |f| {
+            format!("/s/{}", f.representation_id())
+        });
+        let first_audio = &mpd_no_en[mpd_no_en.find(r#"contentType="audio""#).unwrap()..];
+        let first_block = &first_audio[..first_audio.find("</AdaptationSet>").unwrap()];
+        assert!(first_block.contains(r#"lang="ja""#), "{first_block}");
+        assert!(first_block.contains(r#"value="main""#), "{first_block}");
+    }
+
+    #[test]
+    fn hls_multi_audio_promotes_english_to_default() {
+        let base =
+            Url::parse("https://manifest.googlevideo.com/api/manifest/hls_variant/id/x/index.m3u8")
+                .unwrap();
+        let master = "\
+#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"234\",NAME=\"Arabic\",LANGUAGE=\"ar\",DEFAULT=YES,AUTOSELECT=YES,URI=\"https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/234/ar/index.m3u8\"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"234\",NAME=\"English, Original\",LANGUAGE=\"en-US\",DEFAULT=NO,AUTOSELECT=YES,URI=\"https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/234/en/index.m3u8\"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"234\",NAME=\"English (descriptive)\",LANGUAGE=\"en-US\",CHARACTERISTICS=\"public.accessibility.describes-video\",DEFAULT=NO,AUTOSELECT=NO,URI=\"https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/234/en-desc/index.m3u8\"
+#EXT-X-STREAM-INF:BANDWIDTH=1000,AUDIO=\"234\"
+https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/95/index.m3u8
+";
+        let out = rewrite_hls_playlist(master, &base, |abs| Some(format!("/hls?u={abs}")));
+        let media_lines: Vec<&str> = out
+            .lines()
+            .filter(|l| l.starts_with("#EXT-X-MEDIA:"))
+            .collect();
+        assert_eq!(media_lines.len(), 3);
+        assert!(
+            media_lines[0].contains("LANGUAGE=\"ar\"") && media_lines[0].contains("DEFAULT=NO")
+        );
+        assert!(
+            media_lines[1].contains("LANGUAGE=\"en-US\"")
+                && media_lines[1].contains("DEFAULT=YES")
+                && media_lines[1].contains("AUTOSELECT=YES")
+        );
+        assert!(media_lines[2].contains("DEFAULT=NO"));
     }
 }

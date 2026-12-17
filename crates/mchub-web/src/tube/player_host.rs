@@ -32,8 +32,9 @@ use crate::tube::bridge::{
 use crate::tube::routing::TUBE_BASE_PATH;
 use crate::tube::sponsorblock::category_label;
 use crate::tube::state::{
-    fmt_clock, full_label_text, preferred_caption, provide_tube_context, tube_ctx, ShakaSlot,
-    TubeLoadState, TubeMediaTarget, TubePlayerMode, TubeUiContext, PLAYBACK_RATES,
+    audio_track_menu_label, fmt_clock, full_label_text, preferred_audio_track, preferred_caption,
+    provide_tube_context, tube_ctx, ShakaSlot, TubeLoadState, TubeMediaTarget, TubePlayerMode,
+    TubeUiContext, PLAYBACK_RATES,
 };
 use crate::AppContext;
 
@@ -210,6 +211,7 @@ async fn ensure_shaka(tube: TubeUiContext, video: &HtmlVideoElement) -> Option<R
         }),
         on_buffering: Box::new(move |buffering| tube.on_buffering(buffering)),
         on_variant_changed: Box::new(move |variant| {
+            tube.sync_active_audio_from_variant(variant.as_ref());
             let _ = tube.active_variant.try_set(variant);
             if let Some(player) = tube.shaka_player() {
                 let _ = tube.variants.try_set(player.variants());
@@ -295,6 +297,7 @@ async fn load_media(tube: TubeUiContext, epoch: u64) {
     tube.abr_auto.set(true);
     tube.caption_lang.set(None);
     tube.audio_lang.set(None);
+    tube.audio_track_id.set(None);
 
     if audio_only {
         if let Some(url) = non_empty(&bundle.audio_only_url) {
@@ -342,6 +345,12 @@ async fn load_media(tube: TubeUiContext, epoch: u64) {
     let (codec, audio_lang) = tube
         .prefs
         .with_untracked(|e| (e.prefs.codec, e.prefs.audio_lang.clone()));
+    let desired_audio = preferred_audio_track(&bundle.audio_tracks, audio_lang.as_deref()).cloned();
+    let shaka_audio_lang = desired_audio
+        .as_ref()
+        .map(|t| t.lang.as_str())
+        .or_else(|| audio_lang.as_deref().filter(|l| !l.trim().is_empty()));
+    let shaka_audio_label = desired_audio.as_ref().map(|t| t.label.as_str());
     let candidates: Vec<String> = [
         non_empty(&bundle.mpd_url),
         non_empty(&bundle.hls_url),
@@ -355,7 +364,14 @@ async fn load_media(tube: TubeUiContext, epoch: u64) {
     if let Some(player) = shaka.as_ref() {
         for url in &candidates {
             match player
-                .load(url, start, max_height, codec, audio_lang.as_deref())
+                .load(
+                    url,
+                    start,
+                    max_height,
+                    codec,
+                    shaka_audio_lang,
+                    shaka_audio_label,
+                )
                 .await
             {
                 Ok(()) => {
@@ -419,6 +435,8 @@ async fn load_media(tube: TubeUiContext, epoch: u64) {
                     audio_codec: "mp4a.40.2".to_string(),
                     bandwidth: f64::from(q.height) * 4_000.0,
                     language: "en".to_string(),
+                    label: "English".to_string(),
+                    audio_roles: vec!["main".to_string()],
                     active: q.height == 360,
                 })
                 .collect();
@@ -434,16 +452,30 @@ async fn load_media(tube: TubeUiContext, epoch: u64) {
 
     let Some(player) = shaka.filter(|_| via_shaka) else {
         seed_demo_variants();
+        if let Some(track) = desired_audio {
+            tube.audio_track_id.set(Some(track.id));
+            tube.audio_lang.set(Some(track.lang));
+        }
         return;
     };
     let variants = player.variants();
+    let active_variant = variants.iter().find(|v| v.active).cloned();
     if variants.iter().any(|v| !v.is_audio_only()) {
         tube.variants.set(variants);
     } else {
         seed_demo_variants();
     }
-    if let Some(lang) = audio_lang.filter(|l| !l.trim().is_empty()) {
-        tube.audio_lang.set(Some(lang));
+    if active_variant.is_some() {
+        tube.sync_active_audio_from_variant(active_variant.as_ref());
+        tube.active_variant.set(active_variant);
+    }
+    if tube.audio_track_id.with_untracked(Option::is_none) {
+        if let Some(track) = desired_audio {
+            tube.audio_track_id.set(Some(track.id));
+            tube.audio_lang.set(Some(track.lang));
+        } else if let Some(lang) = audio_lang.filter(|l| !l.trim().is_empty()) {
+            tube.audio_lang.set(Some(lang));
+        }
     }
     let prefs = tube.prefs.with_untracked(|e| e.prefs.clone());
     let preferred = preferred_caption(&bundle.captions, &prefs).cloned();
@@ -1751,38 +1783,52 @@ fn PlayerControls(
                             which=PlayerMenu::Audio
                             icon=IconName::Globe
                             label=Signal::derive(move || {
-                                match tube.audio_lang.get() {
-                                    Some(lang) => format!("Audio track: {lang}"),
-                                    None => "Audio track: original".to_string(),
+                                let active_id = tube.audio_track_id.get();
+                                let active_label = tube.watch.with(|w| {
+                                    let w = w.as_ref()?;
+                                    let track = active_id
+                                        .as_deref()
+                                        .and_then(|id| w.audio_tracks.iter().find(|t| t.id == id))
+                                        .or_else(|| {
+                                            let pref_lang =
+                                                tube.prefs.with(|e| e.prefs.audio_lang.clone());
+                                            preferred_audio_track(
+                                                &w.audio_tracks,
+                                                pref_lang.as_deref(),
+                                            )
+                                        })?;
+                                    Some(audio_track_menu_label(track))
+                                });
+                                match active_label.or_else(|| tube.audio_lang.get()) {
+                                    Some(name) => format!("Audio track: {name}"),
+                                    None => "Audio track: English".to_string(),
                                 }
                             })
                             disabled=Signal::derive(audio_only_target)
                         >
                             {move || {
-                                tube.watch
-                                    .with(|w| w.as_ref().map(|w| w.audio_tracks.clone()).unwrap_or_default())
+                                let tracks = tube.watch
+                                    .with(|w| w.as_ref().map(|w| w.audio_tracks.clone()).unwrap_or_default());
+                                let pref_lang = tube.prefs.with(|e| e.prefs.audio_lang.clone());
+                                let default_id = preferred_audio_track(&tracks, pref_lang.as_deref())
+                                    .map(|t| t.id.clone());
+                                tracks
                                     .into_iter()
                                     .map(|t| {
-                                        let lang = t.lang.clone();
-                                        let lang_for_check = t.lang.clone();
-                                        let is_original = t.is_original;
-                                        let mut label = t.label.clone();
-                                        if t.is_original {
-                                            label.push_str(" (original)");
-                                        }
-                                        if t.is_drc {
-                                            label.push_str(" · stable volume");
-                                        }
+                                        let id_for_check = t.id.clone();
+                                        let default_id = default_id.clone();
+                                        let label = audio_track_menu_label(&t);
+                                        let track_for_select = t.clone();
                                         view! {
                                             <MenuItem
                                                 label=label
                                                 checked=Signal::derive(move || {
-                                                    match tube.audio_lang.get() {
-                                                        Some(cur) => cur == lang_for_check,
-                                                        None => is_original,
+                                                    match tube.audio_track_id.get() {
+                                                        Some(cur) => cur == id_for_check,
+                                                        None => default_id.as_deref() == Some(id_for_check.as_str()),
                                                     }
                                                 })
-                                                on_select=Callback::new(move |_| tube.select_audio_lang(lang.clone()))
+                                                on_select=Callback::new(move |_| tube.select_audio_track(track_for_select.clone()))
                                                 menu=menu
                                             />
                                         }
@@ -1985,31 +2031,29 @@ fn PlayerControls(
                             "Audio track"
                         </span>
                         {move || {
-                            tube.watch
-                                .with(|w| w.as_ref().map(|w| w.audio_tracks.clone()).unwrap_or_default())
+                            let tracks = tube.watch
+                                .with(|w| w.as_ref().map(|w| w.audio_tracks.clone()).unwrap_or_default());
+                            let pref_lang = tube.prefs.with(|e| e.prefs.audio_lang.clone());
+                            let default_id = preferred_audio_track(&tracks, pref_lang.as_deref())
+                                .map(|t| t.id.clone());
+                            tracks
                                 .into_iter()
                                 .map(|t| {
-                                    let lang = t.lang.clone();
-                                    let lang_for_check = t.lang.clone();
-                                    let is_original = t.is_original;
-                                    let mut label = t.label.clone();
-                                    if t.is_original {
-                                        label.push_str(" (original)");
-                                    }
-                                    if t.is_drc {
-                                        label.push_str(" · stable volume");
-                                    }
+                                    let id_for_check = t.id.clone();
+                                    let default_id = default_id.clone();
+                                    let label = audio_track_menu_label(&t);
+                                    let track_for_select = t.clone();
                                     view! {
                                         <MenuItem
                                             label=label
                                             extra_class="mh-tube-menu-laptop-only"
                                             checked=Signal::derive(move || {
-                                                match tube.audio_lang.get() {
-                                                    Some(cur) => cur == lang_for_check,
-                                                    None => is_original,
+                                                match tube.audio_track_id.get() {
+                                                    Some(cur) => cur == id_for_check,
+                                                    None => default_id.as_deref() == Some(id_for_check.as_str()),
                                                 }
                                             })
-                                            on_select=Callback::new(move |_| tube.select_audio_lang(lang.clone()))
+                                            on_select=Callback::new(move |_| tube.select_audio_track(track_for_select.clone()))
                                             menu=menu
                                         />
                                     }
