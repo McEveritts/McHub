@@ -31,7 +31,7 @@ async fn run_server() -> anyhow::Result<()> {
     dotenvy::dotenv().ok();
 
     let env_filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("mchub_server=info,tower_http=info"));
+        .unwrap_or_else(|_| EnvFilter::new("mchub_server=info,mchub_youtube=info,tower_http=info"));
     let log_format = std::env::var("MCHUB_LOG_FORMAT")
         .ok()
         .map(|v| v.trim().to_ascii_lowercase())
@@ -75,6 +75,33 @@ async fn run_server() -> anyhow::Result<()> {
         Ok(Ok(_)) => {}
         Ok(Err(err)) => tracing::warn!(error = %err, "Failed to reconcile Tube archive jobs"),
         Err(err) => tracing::warn!(error = %err, "Tube archive reconcile task failed"),
+    }
+
+    if state.config.tube.enabled
+        && !state.config.demo_mode
+        && state.config.tube.pot_provider_url.is_some()
+    {
+        let pot_state = state.clone();
+        tokio::spawn(async move {
+            match pot_state.tube.engine.pot_health().await {
+                Some(true) => {
+                    tracing::info!("YouTube PO-token provider ping succeeded");
+                }
+                Some(false) => {
+                    let err = pot_state
+                        .tube
+                        .engine
+                        .health()
+                        .pot_last_error
+                        .unwrap_or_else(|| "unreachable".to_string());
+                    tracing::warn!(
+                        error = %err,
+                        "YouTube PO-token provider ping failed on startup; playback will use non-POT clients until reachable"
+                    );
+                }
+                None => {}
+            }
+        });
     }
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);

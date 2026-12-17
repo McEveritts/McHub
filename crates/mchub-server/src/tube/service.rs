@@ -441,6 +441,7 @@ pub struct RssBreakerState {
     samples: VecDeque<(Instant, bool)>,
     consecutive_failed_channels: HashSet<String>,
     open_until: Option<Instant>,
+    open_until_wall: Option<DateTime<Utc>>,
     trips: u32,
 }
 
@@ -449,8 +450,27 @@ impl RssBreakerState {
         self.open_until.is_some_and(|until| now < until)
     }
 
+    pub fn open_until_iso(&self, now: Instant) -> Option<String> {
+        if self.is_open(now) {
+            self.open_until_wall
+                .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        } else {
+            None
+        }
+    }
+
     pub fn trips(&self) -> u32 {
         self.trips
+    }
+
+    /// Clears the RSS breaker immediately. Returns `true` if it was open.
+    pub fn reset(&mut self, now: Instant) -> bool {
+        let was_open = self.is_open(now);
+        self.samples.clear();
+        self.consecutive_failed_channels.clear();
+        self.open_until = None;
+        self.open_until_wall = None;
+        was_open
     }
 
     /// Records one RSS poll result; returns `true` when this result tripped the breaker open.
@@ -482,6 +502,11 @@ impl RssBreakerState {
                 && error_rate > RSS_BREAKER_ERROR_RATE);
         if trip {
             self.open_until = Some(now + RSS_BREAKER_OPEN_FOR);
+            self.open_until_wall = Some(
+                Utc::now()
+                    + chrono::Duration::from_std(RSS_BREAKER_OPEN_FOR)
+                        .unwrap_or_else(|_| chrono::Duration::minutes(45)),
+            );
             self.trips = self.trips.saturating_add(1);
             self.samples.clear();
             self.consecutive_failed_channels.clear();
@@ -749,6 +774,30 @@ impl TubeService {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .is_open(Instant::now())
+    }
+
+    pub fn rss_breaker_until_iso(&self) -> Option<String> {
+        self.rss_breaker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .open_until_iso(Instant::now())
+    }
+
+    /// Resets the cross-channel RSS breaker. Returns `true` if it was open.
+    pub fn reset_rss_breaker(&self) -> bool {
+        self.rss_breaker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reset(Instant::now())
+    }
+
+    /// Human-readable reason when background feed polling is paused to protect playback.
+    pub fn feed_poll_paused_reason(&self) -> Option<&'static str> {
+        if self.engine.player_under_pressure() {
+            Some("Paused while player clients recover from upstream rate-limits or bot checks")
+        } else {
+            None
+        }
     }
 
     /// Records an RSS poll outcome; returns `true` when it tripped the breaker open.

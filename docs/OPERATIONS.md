@@ -11,6 +11,7 @@ For a quick overview and Docker Compose quick start, see [`README.md`](../README
 - [Configuration Reference](#configuration-reference)
   - [Core Server, Security & Sessions](#core-server-security--sessions)
   - [Upstream Media Services](#upstream-media-services)
+  - [Native YouTube Engine & PO-Token Provider](#native-youtube-engine--po-token-provider)
   - [Inbound Webhooks](#inbound-webhooks)
   - [Outbound Admin Alert Webhooks](#outbound-admin-alert-webhooks)
   - [Rate Limits](#rate-limits)
@@ -88,7 +89,7 @@ McHub reads environment variables from the process environment and an optional `
 | `MCHUB_TRUSTED_PROXIES` | Comma-separated IPv4/IPv6 addresses or CIDRs trusted as reverse proxies when `MCHUB_TRUST_PROXY=true`. | `127.0.0.0/8,::1/128` | No |
 | `MCHUB_DEMO_MODE` | Opt-in mock mode without live Jellyfin/Seerr (`alex`/`demo`, `sam`/`demo`, `admin`/`admin`). Keep `false` in production. | `false` | No |
 | `MCHUB_DEMO_ALLOW_PUBLIC` | Allows `MCHUB_DEMO_MODE=true` on a non-loopback `MCHUB_BIND` (logs a warning). Leave `false` in production. | `false` | No |
-| `RUST_LOG` | `tracing_subscriber` log filter expression. | `mchub_server=info,tower_http=info` | No |
+| `RUST_LOG` | `tracing_subscriber` log filter expression. | `mchub_server=info,mchub_youtube=info,tower_http=info` | No |
 | `MCHUB_LOG_FORMAT` | Server log output format: `compact`, `pretty`, or `json`. See request-ID behavior below. | `compact` | No |
 | `MCHUB_METRICS_ENABLED` | Enable the Prometheus scrape endpoint at `GET /metrics` (`404` when `false`). See access rules below. | `false` | No |
 | `MCHUB_METRICS_TOKEN` | Optional Bearer token (minimum `32` chars, constant-time SHA-256 comparison) protecting `GET /metrics`. | — (loopback only) | **Yes** |
@@ -119,6 +120,28 @@ McHub reads environment variables from the process environment and an optional `
 | `SONARR_API_KEY` | Sonarr API key (required with `SONARR_URL`). | — | **Yes** |
 | `RADARR_URL` | Optional Radarr base URL for the Home "Coming soon" movie calendar strip. | — | No |
 | `RADARR_API_KEY` | Radarr API key (required with `RADARR_URL`). | — | **Yes** |
+
+### Native YouTube Engine & PO-Token Provider
+
+McHub includes a self-contained Rust YouTube engine (`mchub-youtube`) with embedded QuickJS-ng (`yt-dlp/ejs`) challenge solving, fleet-aware background feed polling (automatically throttling InnerTube `browse` fallbacks during RSS outages and pausing background polls whenever player clients are under upstream rate-limit/bot-check pressure), and optional Proof-of-Origin (PO) token minting via [`bgutil-ytdlp-pot-provider`](https://github.com/Brainicism/bgutil-ytdlp-pot-provider).
+
+- **Docker Compose (default):** [`docker-compose.yml`](../docker-compose.yml) runs `brainicism/bgutil-ytdlp-pot-provider` as an internal-only `pot-provider` sidecar (no published host port) and wires `TUBE_POT_PROVIDER_URL=http://pot-provider:4416` + `TUBE_POT_ALLOW_REMOTE=true` automatically. Set `TUBE_POT_PROVIDER_URL=` (empty) in `.env` if you want to disable it.
+- **Bare-metal / `systemd`:** Install [`deploy/bgutil-pot-provider.service`](../deploy/bgutil-pot-provider.service) (bound strictly to `127.0.0.1:4416`) and set `TUBE_POT_PROVIDER_URL=http://127.0.0.1:4416` in `/etc/mchub/mchub.env`.
+- **Diagnostics & recovery:** Open **Admin Operations → Pulse → YouTube Engine** (or scrape `GET /api/hub/admin/tube/health` and `/metrics`) to inspect PO-token health, per-client circuit breaker errors/cooldowns, canary results, and trigger **Run live canary** or **Reset cooldowns**.
+
+| Variable | Description | Default | Secret |
+| :--- | :--- | :--- | :--- |
+| `TUBE_ENABLED` | Enable the native YouTube frontend and `/api/hub/tube/*` API. | `true` | No |
+| `TUBE_MAX_HEIGHT` | Server-side max video resolution height in pixels (`0` = uncapped ABR). | `0` | No |
+| `TUBE_EGRESS_FAMILY` | Outbound IP family for YouTube/googlevideo traffic: `ipv4`, `ipv6`, or `any`. | `ipv4` | No |
+| `TUBE_CLIENTS` | Comma-separated InnerTube player fallback chain (`mweb` appends automatically when a PO-token provider is configured). | `visionos,ios_producer,tv_simply,tv_downgraded` | No |
+| `TUBE_CLIENTS_OVERRIDE_FILE` | Optional JSON override file hot-reloaded without restarting. | — | No |
+| `TUBE_JSC` | Embedded QuickJS-ng EJS solver mode: `subprocess`, `inprocess`, or `off`. | `subprocess` | No |
+| `TUBE_POT_PROVIDER_URL` | `bgutil-ytdlp-pot-provider` HTTP base URL (`127.0.0.1` / `::1` unless `TUBE_POT_ALLOW_REMOTE=true`). | — (Docker Compose: `http://pot-provider:4416`) | No |
+| `TUBE_POT_ALLOW_REMOTE` | Allow non-loopback `TUBE_POT_PROVIDER_URL` (e.g. Docker Compose internal service name). | `false` (Docker Compose: `true`) | No |
+| `TUBE_INNERTUBE_RPS` | Foreground InnerTube token-bucket rate (`0.1..=20.0`). | `2.0` | No |
+| `TUBE_BACKGROUND_RPS` | Background feed-poller token-bucket rate (`0.05..=5.0`). | `0.2` | No |
+| `TUBE_FEED_POLL_MINUTES` | Base warm channel poll cadence in minutes (`15..=720`; auto-scales gently above 150 active channels). | `60` | No |
 
 ### Inbound Webhooks
 

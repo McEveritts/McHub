@@ -122,6 +122,7 @@ struct BreakerState {
     trips: u32,
     open_until: Option<Instant>,
     open_until_wall: Option<DateTime<Utc>>,
+    tripped_by_pressure: bool,
     last_error: Option<String>,
 }
 
@@ -267,6 +268,8 @@ impl PolitenessGate {
         state.trips = 0;
         state.open_until = None;
         state.open_until_wall = None;
+        state.tripped_by_pressure = false;
+        state.last_error = None;
     }
 
     /// Record a failure. Bot checks / 429s trip the breaker immediately;
@@ -275,7 +278,8 @@ impl PolitenessGate {
         let mut map = self.breakers.lock().unwrap_or_else(|e| e.into_inner());
         let state = map.entry(client.to_string()).or_default();
         state.consecutive_failures = state.consecutive_failures.saturating_add(1);
-        state.last_error = Some(truncate(err, 300));
+        let truncated = truncate(err, 300);
+        state.last_error = Some(truncated.clone());
         if is_bot_or_429 || state.consecutive_failures >= BREAKER_FAILURE_THRESHOLD {
             let backoff = jittered(breaker_backoff(state.trips));
             state.trips = state.trips.saturating_add(1);
@@ -284,12 +288,16 @@ impl PolitenessGate {
                 Utc::now()
                     + chrono::Duration::from_std(backoff).unwrap_or(chrono::Duration::minutes(64)),
             );
+            state.tripped_by_pressure = is_bot_or_429;
             if !is_bot_or_429 {
                 state.consecutive_failures = 0;
             }
             tracing::warn!(
                 client,
                 backoff_secs = backoff.as_secs(),
+                trips = state.trips,
+                is_bot_or_429,
+                error = %truncated,
                 "tube client circuit breaker opened"
             );
         }
@@ -302,6 +310,72 @@ impl PolitenessGate {
             Some(until) => Instant::now() >= until,
             None => true,
         }
+    }
+
+    /// True when the listed player clients are experiencing upstream bot-check /
+    /// rate-limit pressure (any listed client has an active bot/429 breaker, or
+    /// every listed client is currently cooling down). Background tasks yield
+    /// while this is true so foreground playback can recover.
+    pub fn has_active_pressure(&self, clients: &[&str]) -> bool {
+        if clients.is_empty() {
+            return false;
+        }
+        let now = Instant::now();
+        let map = self.breakers.lock().unwrap_or_else(|e| e.into_inner());
+        let mut all_open = true;
+        for &client in clients {
+            let Some(state) = map.get(client) else {
+                all_open = false;
+                continue;
+            };
+            let open = state.open_until.is_some_and(|until| until > now);
+            if open && state.tripped_by_pressure {
+                return true;
+            }
+            if !open {
+                all_open = false;
+            }
+        }
+        all_open
+    }
+
+    /// Among `clients` with an open breaker, returns the one whose cooldown
+    /// expires soonest (used for a single-client admin canary probe).
+    pub fn earliest_open_client(&self, clients: &[&str]) -> Option<String> {
+        let now = Instant::now();
+        let map = self.breakers.lock().unwrap_or_else(|e| e.into_inner());
+        clients
+            .iter()
+            .filter_map(|&client| {
+                let until = map.get(client)?.open_until.filter(|u| *u > now)?;
+                Some((until, client))
+            })
+            .min_by_key(|(until, _)| *until)
+            .map(|(_, client)| client.to_string())
+    }
+
+    /// Clear every client's breaker cooldown and failure counters (keeps
+    /// registered client keys intact). Returns how many clients were reset.
+    pub fn reset_breakers(&self) -> usize {
+        let now = Instant::now();
+        let mut map = self.breakers.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cleared = 0usize;
+        for state in map.values_mut() {
+            let had_state = state.open_until.is_some_and(|u| u > now)
+                || state.consecutive_failures > 0
+                || state.trips > 0
+                || state.last_error.is_some();
+            if had_state {
+                cleared += 1;
+            }
+            state.consecutive_failures = 0;
+            state.trips = 0;
+            state.open_until = None;
+            state.open_until_wall = None;
+            state.tripped_by_pressure = false;
+            state.last_error = None;
+        }
+        cleared
     }
 
     pub fn health_snapshot(&self) -> Vec<TubeClientHealthEntry> {
@@ -321,6 +395,8 @@ impl PolitenessGate {
                         None
                     },
                     consecutive_failures: state.consecutive_failures,
+                    trips: state.trips,
+                    role: None,
                     last_error: state.last_error.clone(),
                 }
             })
@@ -524,13 +600,48 @@ mod tests {
         gate.record_success("tv_samsung");
         assert!(gate.is_available("tv_samsung"));
         let snap = gate.health_snapshot();
-        assert!(
-            snap.iter()
-                .find(|e| e.client == "tv_samsung")
-                .unwrap()
-                .healthy
-        );
+        let tv_ok = snap.iter().find(|e| e.client == "tv_samsung").unwrap();
+        assert!(tv_ok.healthy);
+        assert_eq!(tv_ok.trips, 0);
+        assert!(tv_ok.last_error.is_none());
         assert_eq!(snap.len(), 2);
+    }
+
+    #[test]
+    fn pressure_detection_and_breaker_reset() {
+        let gate = PolitenessGate::new(2.0, 0.2);
+        gate.register_client("visionos");
+        gate.register_client("ios_producer");
+        assert!(!gate.has_active_pressure(&["visionos", "ios_producer"]));
+
+        // One ordinary (non-pressure) trip while another client stays available is not pressure.
+        for _ in 0..BREAKER_FAILURE_THRESHOLD {
+            gate.record_failure("visionos", "timeout", false);
+        }
+        assert!(!gate.is_available("visionos"));
+        assert!(!gate.has_active_pressure(&["visionos", "ios_producer"]));
+
+        // Once every listed player client is open, pressure is active.
+        for _ in 0..BREAKER_FAILURE_THRESHOLD {
+            gate.record_failure("ios_producer", "timeout", false);
+        }
+        assert!(gate.has_active_pressure(&["visionos", "ios_producer"]));
+        assert!(gate
+            .earliest_open_client(&["visionos", "ios_producer"])
+            .is_some());
+
+        // Reset clears all breakers while keeping client registrations.
+        assert_eq!(gate.reset_breakers(), 2);
+        assert!(gate.is_available("visionos"));
+        assert!(gate.is_available("ios_producer"));
+        assert!(!gate.has_active_pressure(&["visionos", "ios_producer"]));
+        assert_eq!(gate.health_snapshot().len(), 2);
+
+        // A single bot-check / 429 trip immediately counts as active pressure.
+        gate.record_failure("visionos", "bot check", true);
+        assert!(gate.has_active_pressure(&["visionos", "ios_producer"]));
+        assert_eq!(gate.reset_breakers(), 1);
+        assert!(!gate.has_active_pressure(&["visionos", "ios_producer"]));
     }
 
     #[tokio::test]

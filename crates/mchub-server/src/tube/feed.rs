@@ -20,16 +20,22 @@ use tokio::sync::watch;
 pub const FEED_TICK: Duration = Duration::from_secs(60);
 /// Delay before the first background tick after startup.
 pub const FEED_STARTUP_DELAY: Duration = Duration::from_secs(20);
-/// Channels polled per background tick.
+/// Channels polled per background tick when RSS is healthy.
 pub const FEED_CHANNELS_PER_TICK: usize = 8;
-/// Channels polled by an explicit `POST /feed/refresh`.
+/// Channels polled per background tick when RSS is open and falling back to InnerTube `browse`.
+pub const FEED_BROWSE_FALLBACK_CHANNELS_PER_TICK: usize = 2;
+/// Channels polled by an explicit `POST /feed/refresh` when RSS is healthy.
 pub const FEED_REFRESH_MAX_CHANNELS: usize = 10;
+/// Channels polled by an explicit `POST /feed/refresh` while falling back to InnerTube `browse`.
+pub const FEED_REFRESH_BROWSE_MAX_CHANNELS: usize = 4;
 /// A channel counts as active when some subscriber used Tube within this many days.
 pub const FEED_ACTIVE_DAYS: i64 = 14;
 /// Cache / party pruning cadence, in ticks.
 const PRUNE_EVERY_TICKS: u64 = 15;
-/// Concurrent channel polls inside one tick / refresh.
+/// Concurrent channel polls inside one RSS tick / refresh.
 const POLL_CONCURRENCY: usize = 3;
+/// Concurrency when falling back to InnerTube `browse` (kept sequential to avoid bursts).
+const BROWSE_FALLBACK_CONCURRENCY: usize = 1;
 
 /// Approximate unix time from YouTube relative text (`"3 days ago"`, `"Streamed 1 year ago"`).
 pub fn approx_published_from_text(text: &str, now: i64) -> Option<i64> {
@@ -122,6 +128,15 @@ fn browse_videos_to_cached(
 /// Polls one channel: RSS unless the breaker is open, else (or when RSS trips it) an
 /// InnerTube channel browse. Updates the feed cache; returns `true` on success.
 pub async fn poll_channel(state: &Arc<AppState>, channel_id: &str, lane: Lane) -> bool {
+    poll_channel_scaled(state, channel_id, lane, 0).await
+}
+
+async fn poll_channel_scaled(
+    state: &Arc<AppState>,
+    channel_id: &str,
+    lane: Lane,
+    active_channels: usize,
+) -> bool {
     let tube = &state.tube;
     let use_rss = !tube.rss_breaker_open();
     if use_rss {
@@ -149,7 +164,7 @@ pub async fn poll_channel(state: &Arc<AppState>, channel_id: &str, lane: Lane) -
                         )?;
                     }
                     cache.upsert_videos(&videos, now)?;
-                    cache.record_rss_success(&ch, None, now)?;
+                    cache.record_rss_success_scaled(&ch, None, now, active_channels)?;
                     Ok(())
                 })
                 .await;
@@ -170,26 +185,45 @@ pub async fn poll_channel(state: &Arc<AppState>, channel_id: &str, lane: Lane) -
                 if tripped {
                     tracing::warn!("Tube RSS circuit breaker opened; falling back to InnerTube");
                 } else {
-                    record_failure(state, channel_id, &err.to_string()).await;
+                    record_failure(state, channel_id, &err.to_string(), active_channels).await;
                     return false;
                 }
             }
         }
     }
-    poll_channel_browse(state, channel_id, lane).await
+    if lane == Lane::Background && tube.engine.player_under_pressure() {
+        return false;
+    }
+    poll_channel_browse(state, channel_id, lane, active_channels).await
 }
 
-async fn record_failure(state: &Arc<AppState>, channel_id: &str, error: &str) {
+async fn record_failure(
+    state: &Arc<AppState>,
+    channel_id: &str,
+    error: &str,
+    active_channels: usize,
+) {
     let st = Arc::clone(state);
     let ch = channel_id.to_string();
     let error = error.to_string();
     let now = now_unix();
-    if let Err(err) = blocking(move || st.tube.cache.record_rss_failure(&ch, &error, now)).await {
+    if let Err(err) = blocking(move || {
+        st.tube
+            .cache
+            .record_rss_failure_scaled(&ch, &error, now, active_channels)
+    })
+    .await
+    {
         tracing::debug!(error = %err, "Failed to record feed poll failure");
     }
 }
 
-async fn poll_channel_browse(state: &Arc<AppState>, channel_id: &str, lane: Lane) -> bool {
+async fn poll_channel_browse(
+    state: &Arc<AppState>,
+    channel_id: &str,
+    lane: Lane,
+    active_channels: usize,
+) -> bool {
     let detail = match state
         .tube
         .engine
@@ -198,7 +232,7 @@ async fn poll_channel_browse(state: &Arc<AppState>, channel_id: &str, lane: Lane
     {
         Ok(detail) => detail,
         Err(err) => {
-            record_failure(state, channel_id, &err.to_string()).await;
+            record_failure(state, channel_id, &err.to_string(), active_channels).await;
             return false;
         }
     };
@@ -231,7 +265,7 @@ async fn poll_channel_browse(state: &Arc<AppState>, channel_id: &str, lane: Lane
             now,
         )?;
         cache.upsert_videos(&videos, now)?;
-        cache.record_rss_success(&ch, None, now)?;
+        cache.record_rss_success_scaled(&ch, None, now, active_channels)?;
         Ok(())
     })
     .await;
@@ -244,16 +278,68 @@ async fn poll_channel_browse(state: &Arc<AppState>, channel_id: &str, lane: Lane
     }
 }
 
-async fn poll_many(state: &Arc<AppState>, channel_ids: Vec<String>, lane: Lane) -> usize {
+async fn poll_many(
+    state: &Arc<AppState>,
+    channel_ids: Vec<String>,
+    lane: Lane,
+    active_channels: usize,
+) -> usize {
+    let started_with_rss = !state.tube.rss_breaker_open();
+    let concurrency = if started_with_rss {
+        POLL_CONCURRENCY
+    } else {
+        BROWSE_FALLBACK_CONCURRENCY
+    };
+    if concurrency <= 1 {
+        let mut ok = 0usize;
+        for ch in channel_ids {
+            if lane == Lane::Background
+                && (state.tube.is_shutting_down() || state.tube.engine.player_under_pressure())
+            {
+                break;
+            }
+            if poll_channel_scaled(state, &ch, lane, active_channels).await {
+                ok += 1;
+            }
+        }
+        return ok;
+    }
     futures::stream::iter(channel_ids)
         .map(|ch| {
             let st = Arc::clone(state);
-            async move { poll_channel(&st, &ch, lane).await }
+            async move {
+                // If RSS tripped open mid-tick during a background batch, avoid converting
+                // the rest of the 8-channel RSS batch into a burst of InnerTube browse calls.
+                if lane == Lane::Background
+                    && (st.tube.is_shutting_down()
+                        || st.tube.engine.player_under_pressure()
+                        || (started_with_rss && st.tube.rss_breaker_open()))
+                {
+                    return false;
+                }
+                poll_channel_scaled(&st, &ch, lane, active_channels).await
+            }
         })
-        .buffer_unordered(POLL_CONCURRENCY)
+        .buffer_unordered(concurrency)
         .filter(|ok| futures::future::ready(*ok))
         .count()
         .await
+}
+
+fn background_batch_limit(rss_breaker_open: bool) -> usize {
+    if rss_breaker_open {
+        FEED_BROWSE_FALLBACK_CHANNELS_PER_TICK
+    } else {
+        FEED_CHANNELS_PER_TICK
+    }
+}
+
+fn manual_refresh_limit(rss_breaker_open: bool) -> usize {
+    if rss_breaker_open {
+        FEED_REFRESH_BROWSE_MAX_CHANNELS
+    } else {
+        FEED_REFRESH_MAX_CHANNELS
+    }
 }
 
 async fn background_tick(state: &Arc<AppState>, tick: u64) {
@@ -275,21 +361,31 @@ async fn background_tick(state: &Arc<AppState>, tick: u64) {
     if !state.config.tube.enabled || state.config.demo_mode || tube.is_shutting_down() {
         return;
     }
+    // Yield completely while player clients are recovering from upstream
+    // bot-checks or 429s so background traffic never extends an IP cooldown.
+    if tube.engine.player_under_pressure() {
+        tracing::debug!("Skipping background Tube feed tick while player clients are cooling down");
+        return;
+    }
+    let batch_limit = background_batch_limit(tube.rss_breaker_open());
     let st = Arc::clone(state);
     let due = blocking(move || {
         let active = st
             .tube
             .account
             .list_all_active_channel_ids(FEED_ACTIVE_DAYS)?;
+        let active_count = active.len();
         if active.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0usize));
         }
-        st.tube
+        let due = st
+            .tube
             .cache
-            .due_channels(&active, now_unix(), FEED_CHANNELS_PER_TICK)
+            .due_channels(&active, now_unix(), batch_limit)?;
+        Ok((due, active_count))
     })
     .await;
-    let due = match due {
+    let (due, active_count) = match due {
         Ok(due) => due,
         Err(err) => {
             tracing::warn!(error = %err, "Failed to list due Tube channels");
@@ -300,8 +396,8 @@ async fn background_tick(state: &Arc<AppState>, tick: u64) {
         return;
     }
     let total = due.len();
-    let ok = poll_many(state, due, Lane::Background).await;
-    tracing::debug!(polled = total, ok, "Tube feed tick");
+    let ok = poll_many(state, due, Lane::Background, active_count).await;
+    tracing::debug!(polled = total, ok, active_count, "Tube feed tick");
 }
 
 /// Runs the background feed scheduler until `shutdown_rx` turns `true`.
@@ -341,30 +437,34 @@ pub async fn refresh_user_feed(state: &Arc<AppState>, user_id: &str) -> ApiResul
     if state.config.demo_mode {
         return Ok(0);
     }
+    let refresh_limit = manual_refresh_limit(state.tube.rss_breaker_open());
     let st = Arc::clone(state);
     let uid = user_id.to_string();
-    let due = blocking(move || {
+    let (due, total_subs) = blocking(move || {
         let ids = st.tube.account.list_subscribed_channel_ids(&uid)?;
+        let total_subs = ids.len();
         if ids.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0usize));
         }
         let now = now_unix();
         st.tube.cache.ensure_channels(&ids, now)?;
         // Treat every subscribed channel as due; most overdue first.
-        st.tube
-            .cache
-            .due_channels(&ids, i64::MAX, FEED_REFRESH_MAX_CHANNELS)
+        let due = st.tube.cache.due_channels(&ids, i64::MAX, refresh_limit)?;
+        Ok((due, total_subs))
     })
     .await?;
     if due.is_empty() {
         return Ok(0);
     }
-    Ok(poll_many(state, due, Lane::Foreground).await)
+    Ok(poll_many(state, due, Lane::Foreground, total_subs).await)
 }
 
 /// Polls a single (newly subscribed) channel in the background.
 pub fn spawn_channel_poll(state: &Arc<AppState>, channel_id: &str) {
-    if state.config.demo_mode || !state.config.tube.enabled {
+    if state.config.demo_mode
+        || !state.config.tube.enabled
+        || state.tube.engine.player_under_pressure()
+    {
         return;
     }
     let st = Arc::clone(state);
@@ -377,6 +477,19 @@ pub fn spawn_channel_poll(state: &Arc<AppState>, channel_id: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_limits_throttle_browse_fallback_only() {
+        assert_eq!(background_batch_limit(false), FEED_CHANNELS_PER_TICK);
+        assert_eq!(
+            background_batch_limit(true),
+            FEED_BROWSE_FALLBACK_CHANNELS_PER_TICK
+        );
+        assert!(background_batch_limit(true) < background_batch_limit(false));
+        assert_eq!(manual_refresh_limit(false), FEED_REFRESH_MAX_CHANNELS);
+        assert_eq!(manual_refresh_limit(true), FEED_REFRESH_BROWSE_MAX_CHANNELS);
+        assert!(manual_refresh_limit(true) < manual_refresh_limit(false));
+    }
 
     #[test]
     fn approximates_relative_published_text() {

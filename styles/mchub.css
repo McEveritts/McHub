@@ -27149,7 +27149,16 @@ html[data-theme="light"] .mh-tube-settings-card :is(.af-v2-input, .af-v2-select)
 .mh-tube-engine-facts .af-v2-fact-value {
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
   min-height: 22px;
+}
+
+.mh-tube-engine-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 
 .mh-tube-engine-facts-wide {
@@ -27158,10 +27167,72 @@ html[data-theme="light"] .mh-tube-settings-card :is(.af-v2-input, .af-v2-select)
   border-top: 1px solid var(--af-v2-border-subtle);
 }
 
+.mh-tube-engine-facts-wide > .af-v2-fact-label {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.mh-tube-engine-meta {
+  color: var(--af-fg-muted);
+  font-size: var(--af-ts-xs);
+  font-weight: 400;
+}
+
+.mh-tube-engine-facts .af-v2-fact-value.mh-tube-engine-clients-col {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+  width: 100%;
+}
+
 .mh-tube-engine-clients {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+}
+
+.mh-tube-engine-diag {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+}
+
+.mh-tube-engine-diag-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 6px 9px;
+  border: 1px solid var(--af-v2-border-subtle);
+  border-radius: var(--af-radius-sm);
+  background-color: var(--af-v2-surface-1);
+  font-size: var(--af-ts-xs);
+  line-height: 1.4;
+}
+
+.mh-tube-engine-diag-row--warn {
+  border-color: var(--af-v2-warn-hairline);
+  background-color: var(--af-v2-warn-surface);
+  color: var(--af-v2-warn-fg);
+}
+
+.mh-tube-engine-diag-row--bad {
+  border-color: var(--af-v2-bad-hairline);
+  background-color: var(--af-v2-bad-soft);
+  color: var(--af-v2-bad-fg);
+}
+
+.mh-tube-engine-diag-key {
+  flex: 0 0 auto;
+  font-weight: 600;
+}
+
+.mh-tube-engine-diag-msg {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 @media (max-width: 720px) {

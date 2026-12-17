@@ -342,12 +342,13 @@ async fn tube_auth_gating_admin_toggle_and_logout_eviction() {
         StatusCode::UNAUTHORIZED
     );
 
-    // Admin health + canary + users.
+    // Admin health + canary + reset + users.
     let health: Value = admin.get_json("/api/hub/admin/tube/health").await;
     assert_eq!(health["enabled"], true);
     assert_eq!(health["demo_mode"], true);
     assert_eq!(health["active_streams"], 0);
     assert_eq!(health["rss_breaker_open"], false);
+    assert_eq!(health["egress_family"], "ipv4");
     let canary: Value = admin
         .send_json(
             Method::POST,
@@ -357,9 +358,25 @@ async fn tube_auth_gating_admin_toggle_and_logout_eviction() {
         )
         .await;
     assert_eq!(canary["ok"], true);
+    let reset: Value = admin
+        .send_json(
+            Method::POST,
+            "/api/hub/admin/tube/reset",
+            None,
+            StatusCode::OK,
+        )
+        .await;
+    assert_eq!(reset["enabled"], true);
+    assert_eq!(reset["rss_breaker_open"], false);
     let sam = User::login(&srv, "sam", "demo").await;
     assert_eq!(
         sam.get("/api/hub/admin/tube/health").await.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        sam.send(Method::POST, "/api/hub/admin/tube/reset", None)
+            .await
+            .status(),
         StatusCode::FORBIDDEN
     );
 }

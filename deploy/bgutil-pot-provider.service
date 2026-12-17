@@ -1,0 +1,36 @@
+# Optional companion systemd service for the YouTube Proof-of-Origin (PO) token provider
+# (Brainicism/bgutil-ytdlp-pot-provider) on bare-metal Linux hosts running McHub via systemd.
+#
+# Docker Compose users already get this sidecar automatically in `docker-compose.yml`.
+#
+# Quick install (bare-metal systemd + Docker):
+#   1. Install this unit:
+#        sudo install -m 0644 deploy/bgutil-pot-provider.service /etc/systemd/system/bgutil-pot-provider.service
+#        sudo systemctl daemon-reload
+#        sudo systemctl enable --now bgutil-pot-provider
+#   2. Point McHub at the loopback provider in `/etc/mchub/mchub.env`:
+#        TUBE_POT_PROVIDER_URL=http://127.0.0.1:4416
+#   3. Restart McHub (`sudo systemctl restart mchub`) and verify PO token shows
+#      `Healthy` in Admin Operations -> Pulse -> YouTube Engine.
+
+[Unit]
+Description=YouTube PO-Token Provider (bgutil-ytdlp-pot-provider) for McHub
+Documentation=https://github.com/Brainicism/bgutil-ytdlp-pot-provider
+After=docker.service network-online.target
+Requires=docker.service
+
+[Service]
+Type=simple
+Restart=always
+RestartSec=5s
+ExecStartPre=-/usr/bin/docker rm -f mchub-pot-provider
+ExecStart=/usr/bin/docker run --rm --init \
+  --name mchub-pot-provider \
+  -p 127.0.0.1:4416:4416 \
+  --cap-drop=ALL \
+  --security-opt=no-new-privileges:true \
+  brainicism/bgutil-ytdlp-pot-provider:latest
+ExecStop=/usr/bin/docker stop mchub-pot-provider
+
+[Install]
+WantedBy=multi-user.target

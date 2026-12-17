@@ -26,6 +26,7 @@ use uuid::Uuid;
 
 pub const REQUEST_ID_HEADER: &str = "x-request-id";
 pub const ROUTE_MEDIA_STREAM: &str = "/api/hub/media/:id/stream";
+pub const ROUTE_TUBE_STREAM: &str = "/api/hub/tube/s";
 
 pub const S3_BACKUP_OUTCOME_UPLOADED: &str = "uploaded";
 pub const S3_BACKUP_OUTCOME_FAILED: &str = "failed";
@@ -61,7 +62,7 @@ const DURATION_BUCKET_BOUNDS: [(u128, &str); 11] = [
     (10_000_000_000, "10"),
 ];
 
-const ROUTE_PREFIXES: [&str; 21] = [
+const ROUTE_PREFIXES: [&str; 22] = [
     "/api/hub/health",
     "/api/hub/ready",
     "/api/hub/config",
@@ -70,6 +71,7 @@ const ROUTE_PREFIXES: [&str; 21] = [
     "/api/hub/library",
     "/api/hub/seerr",
     "/api/hub/requests",
+    "/api/hub/tube",
     "/api/hub/chat",
     "/api/hub/ws",
     "/api/hub/sync",
@@ -92,7 +94,7 @@ const METRIC_METHODS: [&str; 8] = [
     "DELETE", "GET", "HEAD", "OPTIONS", "OTHER", "PATCH", "POST", "PUT",
 ];
 
-const METRIC_ROUTES: [&str; 23] = [
+const METRIC_ROUTES: [&str; 25] = [
     "/api/hub/account",
     "/api/hub/admin",
     "/api/hub/announcements",
@@ -112,6 +114,8 @@ const METRIC_ROUTES: [&str; 23] = [
     "/api/hub/seerr",
     "/api/hub/sync",
     "/api/hub/syncplay",
+    "/api/hub/tube",
+    "/api/hub/tube/s",
     "/api/hub/webhooks",
     "/api/hub/ws",
     "/metrics",
@@ -156,10 +160,12 @@ fn route_to_idx(route: &str) -> usize {
         "/api/hub/seerr" => 16,
         "/api/hub/sync" => 17,
         "/api/hub/syncplay" => 18,
-        "/api/hub/webhooks" => 19,
-        "/api/hub/ws" => 20,
-        "/metrics" => 21,
-        _ => 22, // static
+        "/api/hub/tube" => 19,
+        "/api/hub/tube/s" => 20,
+        "/api/hub/webhooks" => 21,
+        "/api/hub/ws" => 22,
+        "/metrics" => 23,
+        _ => 24, // static
     }
 }
 
@@ -217,18 +223,25 @@ fn is_media_stream_proxy_path(path: &str) -> bool {
     !item_id.is_empty() && (after_id == "stream" || after_id.starts_with("stream/"))
 }
 
+fn is_tube_stream_proxy_path(path: &str) -> bool {
+    matches_route_prefix(path, "/api/hub/tube/s") || matches_route_prefix(path, "/api/hub/tube/hls")
+}
+
 /// Returns `true` for long-lived media stream proxy route labels that must be excluded
 /// from the short-request HTTP latency histogram.
 pub fn is_long_lived_stream_route(route: &str) -> bool {
-    route == ROUTE_MEDIA_STREAM
+    route == ROUTE_MEDIA_STREAM || route == ROUTE_TUBE_STREAM
 }
 
 /// Maps a raw HTTP URI path onto a fixed, low-cardinality route label.
-/// Long-lived media stream proxy paths (`/api/hub/media/{id}/stream/...`) are separated
-/// from fast `/api/hub/media` JSON API routes under [`ROUTE_MEDIA_STREAM`].
+/// Long-lived media stream proxy paths (`/api/hub/media/{id}/stream/...` and
+/// `/api/hub/tube/{s,hls}/...`) are separated from fast JSON API routes.
 pub fn classify_http_route(path: &str) -> &'static str {
     if is_media_stream_proxy_path(path) {
         return ROUTE_MEDIA_STREAM;
+    }
+    if is_tube_stream_proxy_path(path) {
+        return ROUTE_TUBE_STREAM;
     }
     for prefix in ROUTE_PREFIXES {
         if matches_route_prefix(path, prefix) {
@@ -360,6 +373,21 @@ impl Drop for InFlightGuard {
     }
 }
 
+/// Point-in-time snapshot of native YouTube Engine operational health for Prometheus.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TubeMetricsSnapshot {
+    pub active_streams: usize,
+    pub cached_players: usize,
+    pub cached_preprocessed_players: usize,
+    pub clients_healthy: usize,
+    pub clients_cooling_down: usize,
+    pub rss_breaker_open: bool,
+    pub player_under_pressure: bool,
+    pub pot_configured: bool,
+    pub pot_healthy: Option<bool>,
+    pub last_canary_ok: Option<bool>,
+}
+
 impl Metrics {
     pub fn new() -> Self {
         let requests: Vec<AtomicU64> = (0..REQUEST_COUNTER_SLOTS)
@@ -481,6 +509,16 @@ impl Metrics {
         ws_active: usize,
         outbox: Option<&AlertOutboxHealth>,
         player: Option<&PlayerActiveMetricsSnapshot>,
+    ) -> String {
+        self.render_prometheus_full(ws_active, outbox, player, None)
+    }
+
+    pub fn render_prometheus_full(
+        &self,
+        ws_active: usize,
+        outbox: Option<&AlertOutboxHealth>,
+        player: Option<&PlayerActiveMetricsSnapshot>,
+        tube: Option<&TubeMetricsSnapshot>,
     ) -> String {
         let mut out = String::with_capacity(1024);
 
@@ -687,6 +725,102 @@ impl Metrics {
             self.webpush_skipped.load(Ordering::Relaxed)
         );
 
+        if let Some(tube) = tube {
+            let _ = writeln!(
+                out,
+                "# HELP mchub_tube_active_streams Number of currently active proxied YouTube streams."
+            );
+            let _ = writeln!(out, "# TYPE mchub_tube_active_streams gauge");
+            let _ = writeln!(out, "mchub_tube_active_streams {}", tube.active_streams);
+
+            let _ = writeln!(
+                out,
+                "# HELP mchub_tube_cached_players Cached extracted YouTube player payloads in memory."
+            );
+            let _ = writeln!(out, "# TYPE mchub_tube_cached_players gauge");
+            let _ = writeln!(out, "mchub_tube_cached_players {}", tube.cached_players);
+
+            let _ = writeln!(
+                out,
+                "# HELP mchub_tube_preprocessed_players Cached preprocessed YouTube player JS scripts."
+            );
+            let _ = writeln!(out, "# TYPE mchub_tube_preprocessed_players gauge");
+            let _ = writeln!(
+                out,
+                "mchub_tube_preprocessed_players {}",
+                tube.cached_preprocessed_players
+            );
+
+            let _ = writeln!(
+                out,
+                "# HELP mchub_tube_clients_healthy Number of InnerTube clients currently available."
+            );
+            let _ = writeln!(out, "# TYPE mchub_tube_clients_healthy gauge");
+            let _ = writeln!(out, "mchub_tube_clients_healthy {}", tube.clients_healthy);
+
+            let _ = writeln!(
+                out,
+                "# HELP mchub_tube_clients_cooling_down Number of InnerTube clients with open circuit breakers."
+            );
+            let _ = writeln!(out, "# TYPE mchub_tube_clients_cooling_down gauge");
+            let _ = writeln!(
+                out,
+                "mchub_tube_clients_cooling_down {}",
+                tube.clients_cooling_down
+            );
+
+            let _ = writeln!(
+                out,
+                "# HELP mchub_tube_rss_breaker_open Whether the YouTube channel RSS circuit breaker is open (1) or closed (0)."
+            );
+            let _ = writeln!(out, "# TYPE mchub_tube_rss_breaker_open gauge");
+            let _ = writeln!(
+                out,
+                "mchub_tube_rss_breaker_open {}",
+                u8::from(tube.rss_breaker_open)
+            );
+
+            let _ = writeln!(
+                out,
+                "# HELP mchub_tube_player_pressure Whether background feed polling is paused due to player rate-limit/bot pressure (1) or normal (0)."
+            );
+            let _ = writeln!(out, "# TYPE mchub_tube_player_pressure gauge");
+            let _ = writeln!(
+                out,
+                "mchub_tube_player_pressure {}",
+                u8::from(tube.player_under_pressure)
+            );
+
+            let _ = writeln!(
+                out,
+                "# HELP mchub_tube_pot_configured Whether a YouTube PO-token provider is configured (1) or not (0)."
+            );
+            let _ = writeln!(out, "# TYPE mchub_tube_pot_configured gauge");
+            let _ = writeln!(
+                out,
+                "mchub_tube_pot_configured {}",
+                u8::from(tube.pot_configured)
+            );
+
+            if let Some(pot_ok) = tube.pot_healthy {
+                let _ = writeln!(
+                    out,
+                    "# HELP mchub_tube_pot_healthy Last observed YouTube PO-token provider health (1 = healthy, 0 = failing)."
+                );
+                let _ = writeln!(out, "# TYPE mchub_tube_pot_healthy gauge");
+                let _ = writeln!(out, "mchub_tube_pot_healthy {}", u8::from(pot_ok));
+            }
+
+            if let Some(canary_ok) = tube.last_canary_ok {
+                let _ = writeln!(
+                    out,
+                    "# HELP mchub_tube_canary_ok Outcome of the most recent YouTube live canary (1 = passed, 0 = failed)."
+                );
+                let _ = writeln!(out, "# TYPE mchub_tube_canary_ok gauge");
+                let _ = writeln!(out, "mchub_tube_canary_ok {}", u8::from(canary_ok));
+            }
+        }
+
         out
     }
 }
@@ -856,15 +990,35 @@ pub async fn metrics_handler(
 
     let ws_active = state.chat.active_connection_count();
     let player_snapshot = state.player.active_metrics_snapshot();
+    let tube_snapshot = state.config.tube.enabled.then(|| {
+        let h = state.tube.engine.health();
+        let clients_healthy = h.clients.iter().filter(|c| c.healthy).count();
+        let clients_cooling_down = h.clients.len().saturating_sub(clients_healthy);
+        TubeMetricsSnapshot {
+            active_streams: state.tube.stream_guard.active_count(),
+            cached_players: h.cached_players,
+            cached_preprocessed_players: h.cached_preprocessed_players,
+            clients_healthy,
+            clients_cooling_down,
+            rss_breaker_open: state.tube.rss_breaker_open(),
+            player_under_pressure: state.tube.engine.player_under_pressure(),
+            pot_configured: h.pot_configured,
+            pot_healthy: h.pot_healthy,
+            last_canary_ok: h.last_canary.as_ref().map(|c| c.ok),
+        }
+    });
     let db = state.db.clone();
     let outbox = tokio::task::spawn_blocking(move || db.alert_outbox_health())
         .await
         .ok()
         .and_then(Result::ok);
 
-    let body = state
-        .metrics
-        .render_prometheus(ws_active, outbox.as_ref(), Some(&player_snapshot));
+    let body = state.metrics.render_prometheus_full(
+        ws_active,
+        outbox.as_ref(),
+        Some(&player_snapshot),
+        tube_snapshot.as_ref(),
+    );
     (
         StatusCode::OK,
         [
@@ -1391,10 +1545,11 @@ mod tests {
     #[test]
     fn every_classified_route_owns_one_request_counter_slot() {
         let mut seen = std::collections::HashSet::new();
-        for route in ROUTE_PREFIXES
-            .iter()
-            .copied()
-            .chain([ROUTE_MEDIA_STREAM, "static"])
+        for route in
+            ROUTE_PREFIXES
+                .iter()
+                .copied()
+                .chain([ROUTE_MEDIA_STREAM, ROUTE_TUBE_STREAM, "static"])
         {
             let idx = route_to_idx(route);
             assert_eq!(
@@ -1604,6 +1759,39 @@ mod tests {
         assert!(!text.contains("item-id-deadbeef"));
         assert!(!text.contains("arbitrary-untrusted-label"));
         assert!(!text.contains("unexpected-outcome"));
+
+        let tube_snap = TubeMetricsSnapshot {
+            active_streams: 2,
+            cached_players: 6,
+            cached_preprocessed_players: 1,
+            clients_healthy: 2,
+            clients_cooling_down: 3,
+            rss_breaker_open: true,
+            player_under_pressure: true,
+            pot_configured: true,
+            pot_healthy: Some(true),
+            last_canary_ok: Some(false),
+        };
+        let tube_text = metrics.render_prometheus_full(0, None, None, Some(&tube_snap));
+        assert!(tube_text.contains("mchub_tube_active_streams 2\n"));
+        assert!(tube_text.contains("mchub_tube_cached_players 6\n"));
+        assert!(tube_text.contains("mchub_tube_preprocessed_players 1\n"));
+        assert!(tube_text.contains("mchub_tube_clients_healthy 2\n"));
+        assert!(tube_text.contains("mchub_tube_clients_cooling_down 3\n"));
+        assert!(tube_text.contains("mchub_tube_rss_breaker_open 1\n"));
+        assert!(tube_text.contains("mchub_tube_player_pressure 1\n"));
+        assert!(tube_text.contains("mchub_tube_pot_configured 1\n"));
+        assert!(tube_text.contains("mchub_tube_pot_healthy 1\n"));
+        assert!(tube_text.contains("mchub_tube_canary_ok 0\n"));
+        assert_eq!(
+            classify_http_route("/api/hub/tube/watch/abc"),
+            "/api/hub/tube"
+        );
+        assert_eq!(
+            classify_http_route("/api/hub/tube/s/sealed-token"),
+            ROUTE_TUBE_STREAM
+        );
+        assert!(is_long_lived_stream_route(ROUTE_TUBE_STREAM));
     }
 
     #[test]
