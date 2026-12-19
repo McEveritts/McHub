@@ -479,6 +479,99 @@ pub struct TubeSubscriptionItem {
     pub subscribed_at: String,
 }
 
+impl TubeSubscriptionItem {
+    /// Human-readable label: trimmed non-empty `name`, else trimmed non-empty `handle`, else
+    /// `channel_id`. Used for consistent sorting and UI labels.
+    pub fn display_name(&self) -> &str {
+        let name = self.name.trim();
+        if !name.is_empty() {
+            return name;
+        }
+        if let Some(handle) = self
+            .handle
+            .as_deref()
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+        {
+            return handle;
+        }
+        self.channel_id.as_str()
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TubeSubscriptionSnapshot {
+    #[serde(default)]
+    pub items: Vec<TubeSubscriptionItem>,
+    #[serde(default)]
+    pub groups: Vec<TubeChannelGroup>,
+    #[serde(default)]
+    pub total: usize,
+    #[serde(default)]
+    pub limit: usize,
+    #[serde(default)]
+    pub enrichment_degraded: bool,
+    #[serde(default)]
+    pub generated_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TubeSubscriptionBulkAction {
+    Unsubscribe,
+    AddToGroup { group_id: String },
+    RemoveFromGroup { group_id: String },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TubeSubscriptionBulkRequest {
+    pub action: TubeSubscriptionBulkAction,
+    #[serde(default)]
+    pub channel_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TubeSubscriptionBulkResult {
+    #[serde(default)]
+    pub affected: usize,
+    #[serde(default)]
+    pub missing: usize,
+    #[serde(default)]
+    pub removed: Vec<TubeSubscriptionItem>,
+    #[serde(default)]
+    pub groups: Vec<TubeChannelGroup>,
+    #[serde(default)]
+    pub total: usize,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TubeDeleteAllSubscriptionsResult {
+    #[serde(default)]
+    pub removed: Vec<TubeSubscriptionItem>,
+    #[serde(default)]
+    pub groups_deleted: usize,
+    #[serde(default)]
+    pub groups: Vec<TubeChannelGroup>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TubeSubscriptionRestoreRequest {
+    #[serde(default)]
+    pub items: Vec<TubeSubscriptionItem>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TubeSubscriptionRestoreResult {
+    #[serde(default)]
+    pub imported: usize,
+    #[serde(default)]
+    pub skipped: usize,
+    #[serde(default)]
+    pub total_count: usize,
+    #[serde(default)]
+    pub groups: Vec<TubeChannelGroup>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TubeSubscribeRequest {
     pub channel_id: String,
@@ -1136,5 +1229,53 @@ mod tests {
             prefs.sponsorblock.categories.get("brand_new_cat"),
             Some(&SponsorAction::Unknown)
         );
+    }
+
+    #[test]
+    fn subscription_display_name_falls_back_cleanly() {
+        let mut item = TubeSubscriptionItem {
+            channel_id: "UC_x5XG1OV2P6uZZ5FSM9Ttw".into(),
+            name: "  Aurora Labs  ".into(),
+            handle: Some("@auroralabs".into()),
+            avatar_url: None,
+            verified: false,
+            notify: false,
+            group_ids: vec![],
+            last_upload_at: None,
+            subscribed_at: "2026-01-01T00:00:00.000Z".into(),
+        };
+        assert_eq!(item.display_name(), "Aurora Labs");
+        item.name = "   ".into();
+        assert_eq!(item.display_name(), "@auroralabs");
+        item.handle = Some("  ".into());
+        assert_eq!(item.display_name(), "UC_x5XG1OV2P6uZZ5FSM9Ttw");
+    }
+
+    #[test]
+    fn subscription_bulk_and_snapshot_models_round_trip() {
+        let req = TubeSubscriptionBulkRequest {
+            action: TubeSubscriptionBulkAction::AddToGroup {
+                group_id: "grp-1".into(),
+            },
+            channel_ids: vec!["UC_x5XG1OV2P6uZZ5FSM9Ttw".into()],
+        };
+        let json = serde_json::to_string(&req).expect("serialize bulk req");
+        assert!(json.contains("\"type\":\"add_to_group\""));
+        let decoded: TubeSubscriptionBulkRequest =
+            serde_json::from_str(&json).expect("deserialize bulk req");
+        assert_eq!(decoded, req);
+
+        let snap = TubeSubscriptionSnapshot {
+            items: vec![],
+            groups: vec![],
+            total: 0,
+            limit: TUBE_MAX_SUBSCRIPTIONS,
+            enrichment_degraded: true,
+            generated_at: "2026-12-17T00:00:00.000Z".into(),
+        };
+        let snap_json = serde_json::to_string(&snap).expect("serialize snapshot");
+        let snap_back: TubeSubscriptionSnapshot =
+            serde_json::from_str(&snap_json).expect("deserialize snapshot");
+        assert_eq!(snap_back, snap);
     }
 }

@@ -485,6 +485,57 @@ pub fn list_from_json<T: DeserializeOwned>(value: serde_json::Value, keys: &[&st
         .collect()
 }
 
+/// Accepts a bare JSON array or an object wrapping one under any of `keys`, returning an error if
+/// the payload is not an array / expected object or if any element fails to deserialize.
+pub fn list_from_json_strict<T: DeserializeOwned>(
+    value: serde_json::Value,
+    keys: &[&str],
+) -> Result<Vec<T>, String> {
+    let items = match value {
+        serde_json::Value::Array(items) => items,
+        serde_json::Value::Object(mut map) => {
+            let mut bad_key: Option<&str> = None;
+            let mut found = None;
+            for k in keys {
+                if let Some(v) = map.remove(*k) {
+                    match v {
+                        serde_json::Value::Array(items) => {
+                            found = Some(items);
+                            break;
+                        }
+                        _ => {
+                            bad_key.get_or_insert(*k);
+                        }
+                    }
+                }
+            }
+            match found {
+                Some(items) => items,
+                None => {
+                    if let Some(k) = bad_key {
+                        return Err(format!("Expected JSON array under key '{k}'"));
+                    }
+                    if keys.is_empty() {
+                        return Err("Expected a JSON array".to_string());
+                    }
+                    return Err(format!(
+                        "Expected a JSON array under one of: {}",
+                        keys.join(", ")
+                    ));
+                }
+            }
+        }
+        _ => return Err("Expected a JSON array or object envelope".to_string()),
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for (idx, item) in items.into_iter().enumerate() {
+        let parsed = serde_json::from_value::<T>(item)
+            .map_err(|err| format!("Invalid item at index {idx}: {err}"))?;
+        out.push(parsed);
+    }
+    Ok(out)
+}
+
 /// A boolean answer: a bare `true` / `false`, or the first boolean field among `keys`.
 pub fn bool_from_json(value: &serde_json::Value, keys: &[&str]) -> Option<bool> {
     match value {
@@ -510,6 +561,21 @@ pub(crate) async fn api_get_list<T: DeserializeOwned>(
 ) -> Result<Vec<T>, ApiErr> {
     let value = api_get::<serde_json::Value>(path).await?;
     Ok(list_from_json(value, keys))
+}
+
+/// `GET` a list endpoint tolerant of `[...]` and `{ "<key>": [...] }` envelopes, failing if the
+/// envelope is unexpected or any row fails to deserialize.
+#[allow(dead_code)]
+pub(crate) async fn api_get_list_strict<T: DeserializeOwned>(
+    path: &str,
+    keys: &[&str],
+) -> Result<Vec<T>, ApiErr> {
+    let value = api_get::<serde_json::Value>(path).await?;
+    list_from_json_strict(value, keys).map_err(|err| ApiErr {
+        status: 200,
+        code: "decode_error".to_string(),
+        message: format!("Failed to parse server response: {err}"),
+    })
 }
 
 /// `POST /api/hub/tube/playlists/builtin/{kind}/toggle`; returns the new membership when the
@@ -626,6 +692,8 @@ pub struct TubeUiContext {
     // Progress & sync
     pub progress_marks: RwSignal<HashMap<String, TubeProgressMark>>,
     pub import_progress: RwSignal<Option<(String, usize, usize)>>,
+    /// Monotonic counter bumped whenever subscriptions or channel groups change over WS.
+    pub subscriptions_revision: RwSignal<u64>,
     /// Last non-watch path (where "minimize" returns to).
     pub return_path: RwSignal<String>,
 
@@ -745,6 +813,16 @@ impl TubeUiContext {
                 let _ = self
                     .import_progress
                     .try_set(Some((kind.clone(), *done, *total)));
+                if kind == "subscriptions" && *done >= *total {
+                    let _ = self
+                        .subscriptions_revision
+                        .try_update(|v| *v = v.wrapping_add(1));
+                }
+            }
+            WsServerEvent::TubeSubscriptionsChanged => {
+                let _ = self
+                    .subscriptions_revision
+                    .try_update(|v| *v = v.wrapping_add(1));
             }
             WsServerEvent::TubePartyUpdated {
                 code,
@@ -2512,6 +2590,7 @@ pub fn provide_tube_context() -> TubeUiContext {
         open_card_menu: RwSignal::new(None),
         progress_marks: RwSignal::new(HashMap::new()),
         import_progress: RwSignal::new(None),
+        subscriptions_revision: RwSignal::new(0),
         return_path: RwSignal::new("/youtube".to_string()),
         app: use_context::<AppContext>(),
         sb_engine: StoredValue::new(SponsorBlockEngine::new()),
@@ -2832,6 +2911,67 @@ mod tests {
             bool_from_json(&serde_json::json!({"x": 1}), &["added"]),
             None
         );
+    }
+
+    #[test]
+    fn json_list_strict_rejects_bad_envelopes_and_rows() {
+        let valid_bare = serde_json::json!([
+            {"id": "a", "name": "A", "created_at": "2024-01-01T00:00:00Z"},
+            {"id": "b", "name": "B", "created_at": "2024-01-02T00:00:00Z"}
+        ]);
+        let parsed: Vec<mchub_models::TubeChannelGroup> =
+            list_from_json_strict(valid_bare, &["groups"]).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].id, "a");
+        assert_eq!(parsed[1].id, "b");
+
+        let valid_wrapped = serde_json::json!({
+            "groups": [{"id": "g1", "name": "Tech", "created_at": "2024-01-01T00:00:00Z"}]
+        });
+        let parsed: Vec<mchub_models::TubeChannelGroup> =
+            list_from_json_strict(valid_wrapped, &["items", "groups"]).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].id, "g1");
+
+        let empty: Vec<mchub_models::TubeChannelGroup> =
+            list_from_json_strict(serde_json::json!([]), &["groups"]).unwrap();
+        assert!(empty.is_empty());
+
+        // Malformed row fails instead of silently dropping it.
+        let partial_bad = serde_json::json!([
+            {"id": "a", "name": "A", "created_at": "x"},
+            {"bad": 1}
+        ]);
+        let err = list_from_json_strict::<mchub_models::TubeChannelGroup>(partial_bad, &["groups"])
+            .unwrap_err();
+        assert!(err.contains("index 1"), "unexpected error: {err}");
+
+        // Wrong envelope key fails.
+        assert!(list_from_json_strict::<mchub_models::TubeChannelGroup>(
+            serde_json::json!({"other": []}),
+            &["groups"]
+        )
+        .is_err());
+
+        // Expected key with non-array value fails.
+        let err = list_from_json_strict::<mchub_models::TubeChannelGroup>(
+            serde_json::json!({"groups": "not-an-array"}),
+            &["groups"],
+        )
+        .unwrap_err();
+        assert!(err.contains("groups"), "unexpected error: {err}");
+
+        // Non-array / non-object payload fails.
+        assert!(list_from_json_strict::<mchub_models::TubeChannelGroup>(
+            serde_json::json!(null),
+            &["groups"]
+        )
+        .is_err());
+        assert!(list_from_json_strict::<mchub_models::TubeChannelGroup>(
+            serde_json::json!(42),
+            &["groups"]
+        )
+        .is_err());
     }
 
     #[test]

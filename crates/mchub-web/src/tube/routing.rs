@@ -26,6 +26,8 @@ const MAX_GROUP_ID_CHARS: usize = 64;
 pub enum TubeView {
     /// `/youtube`, `/youtube/feed`, `/feed/subscriptions` (`?group=` selects a channel group).
     Feed { group_id: Option<String> },
+    /// `/youtube/channels`, `/youtube/subscriptions`, `/feed/channels`.
+    Subscriptions,
     /// `/youtube/watch?v=`, `/watch?v=`, `/shorts/{id}` (`t`/`start`, `list`, `party`).
     Watch {
         video_id: String,
@@ -61,6 +63,7 @@ impl TubeView {
             Self::Feed {
                 group_id: Some(group),
             } => format!("{TUBE_BASE_PATH}?group={}", encode_uri_component(group)),
+            Self::Subscriptions => format!("{TUBE_BASE_PATH}/channels"),
             Self::Watch {
                 video_id,
                 start_secs,
@@ -114,6 +117,7 @@ impl TubeView {
     pub fn title(&self) -> &'static str {
         match self {
             Self::Feed { .. } => "Subscriptions",
+            Self::Subscriptions => "Channels",
             Self::Watch { is_short: true, .. } => "Shorts",
             Self::Watch { .. } => "Watch",
             Self::Search { .. } => "Search",
@@ -393,6 +397,7 @@ fn match_segments(segs: &[&str], prefixed: bool, q: &Query, fragment: &str) -> O
         [] if prefixed => Some(share_view(q).unwrap_or_else(|| feed_view(q))),
         [] => None,
         ["feed"] if prefixed => Some(feed_view(q)),
+        ["feed", "channels"] => Some(TubeView::Subscriptions),
         ["feed", "history"] => Some(TubeView::History),
         ["feed", "playlists"] | ["feed", "library"] => Some(TubeView::Playlists),
         ["feed", ..] => Some(feed_view(q)),
@@ -414,6 +419,7 @@ fn match_segments(segs: &[&str], prefixed: bool, q: &Query, fragment: &str) -> O
         ["playlist", id] if prefixed && is_valid_yt_playlist_id(id) => Some(TubeView::Playlist {
             playlist_id: id.to_string(),
         }),
+        ["channels"] | ["subscriptions"] if prefixed => Some(TubeView::Subscriptions),
         ["history"] if prefixed => Some(TubeView::History),
         ["playlists"] if prefixed => Some(TubeView::Playlists),
         ["settings"] if prefixed => Some(TubeView::Settings),
@@ -659,9 +665,15 @@ mod tests {
         for path in [
             "/youtube",
             "/youtube/",
+            "/youtube/channels",
+            "/youtube/channels/",
+            "/youtube/subscriptions",
+            "/youtube/subscriptions/",
             "/youtube/settings",
             "/youtube?share_url=https%3A%2F%2Fyoutu.be%2FdQw4w9WgXcQ",
             "/feed/subscriptions",
+            "/feed/channels",
+            "/feed/channels/",
             "/feed/history",
             "/shorts/dQw4w9WgXcQ",
             "/@mkbhd",
@@ -980,6 +992,7 @@ mod tests {
             TubeView::Feed {
                 group_id: Some("g-1".into()),
             },
+            TubeView::Subscriptions,
             watch(VID),
             TubeView::Watch {
                 video_id: VID.into(),
@@ -1026,6 +1039,43 @@ mod tests {
             assert_eq!(parse_tube_view(&href), view, "round trip via {href}");
             assert!(!view.title().is_empty());
         }
+    }
+
+    #[test]
+    fn parses_subscriptions_manager_routes() {
+        for path in [
+            "/youtube/channels",
+            "/youtube/channels/",
+            "/youtube/subscriptions",
+            "/youtube/subscriptions/",
+            "/feed/channels",
+            "/feed/channels/",
+        ] {
+            assert!(is_youtube_path(path), "{path} should be a Tube path");
+            assert_eq!(
+                parse_tube_view(path),
+                TubeView::Subscriptions,
+                "{path} should route to Subscriptions"
+            );
+        }
+        assert_eq!(TubeView::Subscriptions.to_href(), "/youtube/channels");
+        assert_eq!(TubeView::Subscriptions.title(), "Channels");
+        assert_eq!(
+            parse_tube_view(&TubeView::Subscriptions.to_href()),
+            TubeView::Subscriptions
+        );
+        // Preserves existing feed and channel handle routes.
+        assert_eq!(
+            parse_tube_view("/feed/subscriptions"),
+            TubeView::Feed { group_id: None }
+        );
+        assert_eq!(
+            parse_tube_view("/youtube/channel/@channels"),
+            TubeView::Channel {
+                id_or_handle: "@channels".into(),
+                tab: "videos".into(),
+            }
+        );
     }
 
     #[test]

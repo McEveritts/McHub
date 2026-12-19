@@ -1001,3 +1001,81 @@ fn light_tube_player_frame_mirrors_all_theme_tokens() {
         "prefers-color-scheme: light --mh-tube-sheet-scrim must match --af-backdrop-scrim"
     );
 }
+
+/// Every `prefix*` CSS class name referenced via `class="..."` or `class:foo=` in `source`.
+fn html_class_tokens_with_prefix(source: &str, prefix: &str) -> BTreeSet<String> {
+    let is_ident_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
+    let bytes = source.as_bytes();
+    let mut tokens = BTreeSet::new();
+
+    // Scan `class="..."` attributes (ignoring `id="..."`, `title_id="..."`, etc.).
+    let mut i = 0usize;
+    while let Some(pos) = source[i..].find("class=") {
+        let attr_start = i + pos;
+        let preceded_by_ident = attr_start > 0 && is_ident_byte(bytes[attr_start - 1]);
+        let after_eq = attr_start + "class=".len();
+        if !preceded_by_ident && after_eq < bytes.len() && bytes[after_eq] == b'"' {
+            let mut end = after_eq + 1;
+            while end < bytes.len() && bytes[end] != b'"' {
+                if bytes[end] == b'\\' && end + 1 < bytes.len() {
+                    end += 2;
+                    continue;
+                }
+                end += 1;
+            }
+            for tok in source[after_eq + 1..end].split_whitespace() {
+                if tok.starts_with(prefix) && tok.bytes().all(is_ident_byte) {
+                    tokens.insert(tok.to_string());
+                }
+            }
+            i = (end + 1).min(bytes.len());
+        } else {
+            i = after_eq;
+        }
+    }
+
+    // Also scan Leptos conditional `class:foo-bar=` attributes.
+    let mut j = 0usize;
+    while let Some(pos) = source[j..].find("class:") {
+        let attr_start = j + pos;
+        let preceded_by_ident = attr_start > 0 && is_ident_byte(bytes[attr_start - 1]);
+        let name_start = attr_start + "class:".len();
+        let mut name_end = name_start;
+        while name_end < bytes.len() && is_ident_byte(bytes[name_end]) {
+            name_end += 1;
+        }
+        if !preceded_by_ident && name_end < bytes.len() && bytes[name_end] == b'=' {
+            let tok = &source[name_start..name_end];
+            if tok.starts_with(prefix) {
+                tokens.insert(tok.to_string());
+            }
+        }
+        j = name_end.max(name_start);
+    }
+
+    tokens
+}
+
+#[test]
+fn tube_subscriptions_classes_exist_in_css() {
+    let css = strip_css_comments(&read_mchub_css());
+    let pages = web_manifest_dir().join("src/pages");
+    let mut used = BTreeSet::new();
+    for file in ["tube_subscriptions.rs", "tube_views.rs", "tube.rs"] {
+        let src =
+            fs::read_to_string(pages.join(file)).unwrap_or_else(|e| panic!("read {file}: {e}"));
+        used.extend(html_class_tokens_with_prefix(&src, "mh-tube-"));
+    }
+    assert!(
+        !used.is_empty(),
+        "expected `mh-tube-*` classes in Tube pages"
+    );
+    let missing: Vec<&String> = used
+        .iter()
+        .filter(|cls| !css.contains(&format!(".{cls}")))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "Tube pages reference `mh-tube-*` classes missing from styles/mchub.css: {missing:?}"
+    );
+}

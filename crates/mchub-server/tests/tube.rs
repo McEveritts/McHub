@@ -7,11 +7,12 @@ use axum::http::{header, HeaderValue};
 use futures::{SinkExt, StreamExt};
 use mchub_models::{
     LoginRequest, TubeArchiveJob, TubeArchiveStatus, TubeChannelDetail, TubeChannelGroup,
-    TubeCommentsResponse, TubeFeedResponse, TubeHistoryResponse, TubeImportResult,
-    TubePartyRoomState, TubePlaylistDetail, TubePlaylistSummary, TubePrefsEnvelope,
-    TubeRemotePlaylistDetail, TubeRemotePlaylistSummary, TubeResolveResponse, TubeSearchResponse,
-    TubeSubscriptionItem, TubeSuggestionsResponse, TubeVideoKind, TubeWatchHistoryItem,
-    TubeWatchResponse, WsServerEvent,
+    TubeCommentsResponse, TubeDeleteAllSubscriptionsResult, TubeFeedResponse, TubeHistoryResponse,
+    TubeImportResult, TubePartyRoomState, TubePlaylistDetail, TubePlaylistSummary,
+    TubePrefsEnvelope, TubeRemotePlaylistDetail, TubeRemotePlaylistSummary, TubeResolveResponse,
+    TubeSearchResponse, TubeSubscriptionBulkResult, TubeSubscriptionItem,
+    TubeSubscriptionRestoreResult, TubeSubscriptionSnapshot, TubeSuggestionsResponse,
+    TubeVideoKind, TubeWatchHistoryItem, TubeWatchResponse, WsServerEvent, TUBE_MAX_SUBSCRIPTIONS,
 };
 use mchub_server::{build_router, config::Config, state::AppState};
 use reqwest::{Method, StatusCode};
@@ -28,6 +29,7 @@ const AURORA_VIDEO: &str = "mcdAurora01";
 struct TestServer {
     addr: SocketAddr,
     origin: String,
+    state: std::sync::Arc<AppState>,
     _temp: tempfile::TempDir,
 }
 
@@ -62,7 +64,7 @@ async fn spawn_demo_server() -> TestServer {
 
     let state = AppState::new(config).expect("init AppState");
     state.db.seed_demo_data().expect("seed demo data");
-    let router = build_router(state);
+    let router = build_router(std::sync::Arc::clone(&state));
     tokio::spawn(async move {
         axum::serve(
             listener,
@@ -75,6 +77,7 @@ async fn spawn_demo_server() -> TestServer {
     TestServer {
         addr,
         origin,
+        state,
         _temp: temp,
     }
 }
@@ -1283,4 +1286,540 @@ async fn tube_library_sync_parties_and_archive() {
             .status(),
         StatusCode::NOT_FOUND
     );
+}
+
+// =============================================================================================
+// Subscriptions Manager: snapshot, bulk actions, delete-all, restore, import backfill, WS sync
+// =============================================================================================
+
+#[tokio::test]
+async fn tube_subscriptions_manager_snapshot_bulk_delete_all_restore_and_ws() {
+    let srv = spawn_demo_server().await;
+    let alex = User::login(&srv, "alex", "demo").await;
+    let sam = User::login(&srv, "sam", "demo").await;
+    let mut alex_ws = connect_ws(&alex).await;
+
+    const CUSTOM_HANDLE_ONLY: &str = "UCcustomHandleOnly000001";
+    const CUSTOM_ID_ONLY: &str = "UCcustomIdOnly0000000002";
+    const CUSTOM_NAMED: &str = "UCcustomNamedChannel0003";
+    const UNSUBSCRIBED_CH: &str = "UCnotSubscribedChan00004";
+    const IMPORT_BACKFILL_CH: &str = "UCimportBackfillChan0005";
+
+    // Subscribe to three custom channels + one demo channel to test display_name fallback sorting
+    // and single-proxied avatars.
+    let sub_named: TubeSubscriptionItem = alex
+        .send_json(
+            Method::PUT,
+            &format!("/api/hub/tube/subscriptions/{CUSTOM_NAMED}"),
+            Some(json!({
+                "name": "Beta Channel",
+                "handle": "@betachan",
+                "avatar_url": "https://yt3.ggpht.com/beta-avatar=s88",
+                "verified": true,
+            })),
+            StatusCode::OK,
+        )
+        .await;
+    assert!(
+        sub_named
+            .avatar_url
+            .as_deref()
+            .unwrap()
+            .starts_with("/api/hub/tube/img/r/"),
+        "API response should proxy remote avatar once: {:?}",
+        sub_named.avatar_url
+    );
+    wait_for_ws_event(&mut alex_ws, |ev| {
+        matches!(ev, WsServerEvent::TubeSubscriptionsChanged)
+    })
+    .await;
+
+    let _: TubeSubscriptionItem = alex
+        .send_json(
+            Method::PUT,
+            &format!("/api/hub/tube/subscriptions/{CUSTOM_HANDLE_ONLY}"),
+            Some(json!({ "name": "   ", "handle": "@alpha_handle" })),
+            StatusCode::OK,
+        )
+        .await;
+    wait_for_ws_event(&mut alex_ws, |ev| {
+        matches!(ev, WsServerEvent::TubeSubscriptionsChanged)
+    })
+    .await;
+
+    let _: TubeSubscriptionItem = alex
+        .send_json(
+            Method::PUT,
+            &format!("/api/hub/tube/subscriptions/{CUSTOM_ID_ONLY}"),
+            Some(json!({})),
+            StatusCode::OK,
+        )
+        .await;
+    wait_for_ws_event(&mut alex_ws, |ev| {
+        matches!(ev, WsServerEvent::TubeSubscriptionsChanged)
+    })
+    .await;
+
+    // Sam has their own subscription & group to verify strict cross-user isolation.
+    let _: TubeSubscriptionItem = sam
+        .send_json(
+            Method::PUT,
+            &format!("/api/hub/tube/subscriptions/{AURORA_CHANNEL}"),
+            None,
+            StatusCode::OK,
+        )
+        .await;
+    let sam_group: TubeChannelGroup = sam
+        .send_json(
+            Method::POST,
+            "/api/hub/tube/groups",
+            Some(json!({ "name": "Sam Group", "channel_ids": [AURORA_CHANNEL] })),
+            StatusCode::CREATED,
+        )
+        .await;
+
+    // Alex creates a group and updates it -> WS event on both.
+    let alex_group: TubeChannelGroup = alex
+        .send_json(
+            Method::POST,
+            "/api/hub/tube/groups",
+            Some(json!({ "name": "Favorites", "channel_ids": [CUSTOM_NAMED] })),
+            StatusCode::CREATED,
+        )
+        .await;
+    wait_for_ws_event(&mut alex_ws, |ev| {
+        matches!(ev, WsServerEvent::TubeSubscriptionsChanged)
+    })
+    .await;
+
+    let _: TubeChannelGroup = alex
+        .send_json(
+            Method::PUT,
+            &format!("/api/hub/tube/groups/{}", alex_group.id),
+            Some(json!({ "name": "Top Picks", "channel_ids": [CUSTOM_NAMED] })),
+            StatusCode::OK,
+        )
+        .await;
+    wait_for_ws_event(&mut alex_ws, |ev| {
+        matches!(ev, WsServerEvent::TubeSubscriptionsChanged)
+    })
+    .await;
+
+    // ---- Snapshot shape, limit, consistency, display_name fallback sorting -------------------
+    let snap: TubeSubscriptionSnapshot =
+        alex.get_json("/api/hub/tube/subscriptions/snapshot").await;
+    assert_eq!(snap.total, 3);
+    assert_eq!(snap.items.len(), 3);
+    assert_eq!(snap.limit, TUBE_MAX_SUBSCRIPTIONS);
+    assert!(!snap.enrichment_degraded);
+    assert!(!snap.generated_at.is_empty());
+    assert_eq!(snap.groups.len(), 1);
+    assert_eq!(snap.groups[0].name, "Top Picks");
+    assert_eq!(snap.groups[0].channel_ids, vec![CUSTOM_NAMED]);
+
+    let ordered_ids: Vec<&str> = snap.items.iter().map(|i| i.channel_id.as_str()).collect();
+    // display_name(): "@alpha_handle" ('@'=64) < "Beta Channel" ('b'=98) < "UCcustomIdOnly..." ('u'=117)
+    assert_eq!(
+        ordered_ids,
+        vec![CUSTOM_HANDLE_ONLY, CUSTOM_NAMED, CUSTOM_ID_ONLY]
+    );
+    let named_item = snap
+        .items
+        .iter()
+        .find(|i| i.channel_id == CUSTOM_NAMED)
+        .unwrap();
+    assert_eq!(named_item.group_ids, vec![alex_group.id.clone()]);
+    assert!(named_item
+        .avatar_url
+        .as_deref()
+        .unwrap()
+        .starts_with("/api/hub/tube/img/r/"));
+
+    // ---- Bulk validation & cross-user ownership checks ---------------------------------------
+    assert_eq!(
+        alex.send(
+            Method::POST,
+            "/api/hub/tube/subscriptions/bulk",
+            Some(json!({ "action": { "type": "unsubscribe" }, "channel_ids": [] })),
+        )
+        .await
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        alex.send(
+            Method::POST,
+            "/api/hub/tube/subscriptions/bulk",
+            Some(json!({ "action": { "type": "unsubscribe" }, "channel_ids": ["bad-id"] })),
+        )
+        .await
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    // Sam cannot modify Alex's group (404).
+    assert_eq!(
+        sam.send(
+            Method::POST,
+            "/api/hub/tube/subscriptions/bulk",
+            Some(json!({
+                "action": { "type": "add_to_group", "group_id": alex_group.id },
+                "channel_ids": [AURORA_CHANNEL],
+            })),
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        sam.send(
+            Method::POST,
+            "/api/hub/tube/subscriptions/bulk",
+            Some(json!({
+                "action": { "type": "remove_from_group", "group_id": alex_group.id },
+                "channel_ids": [CUSTOM_NAMED],
+            })),
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    // ---- Bulk add_to_group: ignores unsubscribed channels (counted in missing) ---------------
+    let bulk_add: TubeSubscriptionBulkResult = alex
+        .send_json(
+            Method::POST,
+            "/api/hub/tube/subscriptions/bulk",
+            Some(json!({
+                "action": { "type": "add_to_group", "group_id": alex_group.id },
+                "channel_ids": [CUSTOM_HANDLE_ONLY, UNSUBSCRIBED_CH],
+            })),
+            StatusCode::OK,
+        )
+        .await;
+    assert_eq!(bulk_add.affected, 1);
+    assert_eq!(bulk_add.missing, 1);
+    assert_eq!(bulk_add.total, 3);
+    assert_eq!(
+        bulk_add.groups[0].channel_ids,
+        vec![CUSTOM_HANDLE_ONLY, CUSTOM_NAMED]
+    );
+    wait_for_ws_event(&mut alex_ws, |ev| {
+        matches!(ev, WsServerEvent::TubeSubscriptionsChanged)
+    })
+    .await;
+
+    // ---- Bulk remove_from_group --------------------------------------------------------------
+    let bulk_rm: TubeSubscriptionBulkResult = alex
+        .send_json(
+            Method::POST,
+            "/api/hub/tube/subscriptions/bulk",
+            Some(json!({
+                "action": { "type": "remove_from_group", "group_id": alex_group.id },
+                "channel_ids": [CUSTOM_HANDLE_ONLY, CUSTOM_ID_ONLY],
+            })),
+            StatusCode::OK,
+        )
+        .await;
+    assert_eq!(bulk_rm.affected, 1);
+    assert_eq!(bulk_rm.missing, 1);
+    assert_eq!(bulk_rm.groups[0].channel_ids, vec![CUSTOM_NAMED]);
+    wait_for_ws_event(&mut alex_ws, |ev| {
+        matches!(ev, WsServerEvent::TubeSubscriptionsChanged)
+    })
+    .await;
+
+    // ---- Bulk unsubscribe captures group_ids before delete + round-trip restore --------------
+    let bulk_unsub: TubeSubscriptionBulkResult = alex
+        .send_json(
+            Method::POST,
+            "/api/hub/tube/subscriptions/bulk",
+            Some(json!({
+                "action": { "type": "unsubscribe" },
+                "channel_ids": [CUSTOM_NAMED, UNSUBSCRIBED_CH],
+            })),
+            StatusCode::OK,
+        )
+        .await;
+    assert_eq!(bulk_unsub.affected, 1);
+    assert_eq!(bulk_unsub.missing, 1);
+    assert_eq!(bulk_unsub.total, 2);
+    assert_eq!(bulk_unsub.removed.len(), 1);
+    assert_eq!(bulk_unsub.removed[0].channel_id, CUSTOM_NAMED);
+    assert_eq!(bulk_unsub.removed[0].group_ids, vec![alex_group.id.clone()]);
+    assert!(bulk_unsub.removed[0]
+        .avatar_url
+        .as_deref()
+        .unwrap()
+        .starts_with("/api/hub/tube/img/r/"));
+    assert!(bulk_unsub.groups[0].channel_ids.is_empty());
+    wait_for_ws_event(&mut alex_ws, |ev| {
+        matches!(ev, WsServerEvent::TubeSubscriptionsChanged)
+    })
+    .await;
+
+    // Undo via POST /subscriptions/restore: preserves subscribed_at, metadata, avatar, group_ids,
+    // and ignores foreign group_ids.
+    let mut restore_item = bulk_unsub.removed[0].clone();
+    restore_item.group_ids.push(sam_group.id.clone());
+    let restored: TubeSubscriptionRestoreResult = alex
+        .send_json(
+            Method::POST,
+            "/api/hub/tube/subscriptions/restore",
+            Some(json!({ "items": [restore_item] })),
+            StatusCode::OK,
+        )
+        .await;
+    assert_eq!(restored.imported, 1);
+    assert_eq!(restored.skipped, 0);
+    assert_eq!(restored.total_count, 3);
+    assert_eq!(restored.groups[0].channel_ids, vec![CUSTOM_NAMED]);
+    wait_for_ws_event(&mut alex_ws, |ev| {
+        matches!(ev, WsServerEvent::TubeSubscriptionsChanged)
+    })
+    .await;
+
+    let snap_after_restore: TubeSubscriptionSnapshot =
+        alex.get_json("/api/hub/tube/subscriptions/snapshot").await;
+    let restored_named = snap_after_restore
+        .items
+        .iter()
+        .find(|i| i.channel_id == CUSTOM_NAMED)
+        .unwrap();
+    assert_eq!(
+        restored_named.subscribed_at,
+        bulk_unsub.removed[0].subscribed_at
+    );
+    assert_eq!(restored_named.avatar_url, bulk_unsub.removed[0].avatar_url);
+    assert_eq!(restored_named.group_ids, vec![alex_group.id.clone()]);
+    assert!(restored_named.verified);
+    assert!(
+        srv.state
+            .tube
+            .cache
+            .get_channel(CUSTOM_NAMED)
+            .unwrap()
+            .is_some(),
+        "restore should ensure channel exists in tube-cache.sqlite"
+    );
+
+    // ---- DELETE /subscriptions (delete-all) guards & modes -----------------------------------
+    // Missing confirm -> 400.
+    assert_eq!(
+        alex.send(Method::DELETE, "/api/hub/tube/subscriptions", None)
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    // Stale confirm -> 409 with code `subscription_count_changed`.
+    let stale_resp = alex
+        .send(
+            Method::DELETE,
+            "/api/hub/tube/subscriptions?confirm=2",
+            None,
+        )
+        .await;
+    assert_eq!(stale_resp.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        error_code(&stale_resp.text().await.unwrap()),
+        "subscription_count_changed"
+    );
+
+    // Matching confirm with delete_groups=false keeps groups (emptied) & returns prior group_ids.
+    let deleted_keep: TubeDeleteAllSubscriptionsResult = alex
+        .send_json(
+            Method::DELETE,
+            "/api/hub/tube/subscriptions?confirm=3&delete_groups=false",
+            None,
+            StatusCode::OK,
+        )
+        .await;
+    assert_eq!(deleted_keep.removed.len(), 3);
+    assert_eq!(deleted_keep.groups_deleted, 0);
+    assert_eq!(deleted_keep.groups.len(), 1);
+    assert!(deleted_keep.groups[0].channel_ids.is_empty());
+    assert_eq!(
+        deleted_keep
+            .removed
+            .iter()
+            .find(|i| i.channel_id == CUSTOM_NAMED)
+            .unwrap()
+            .group_ids,
+        vec![alex_group.id.clone()]
+    );
+    wait_for_ws_event(&mut alex_ws, |ev| {
+        matches!(ev, WsServerEvent::TubeSubscriptionsChanged)
+    })
+    .await;
+
+    // Sam's subscriptions and groups remain completely untouched.
+    let sam_snap: TubeSubscriptionSnapshot =
+        sam.get_json("/api/hub/tube/subscriptions/snapshot").await;
+    assert_eq!(sam_snap.total, 1);
+    assert_eq!(sam_snap.groups.len(), 1);
+    assert_eq!(sam_snap.groups[0].channel_ids, vec![AURORA_CHANNEL]);
+
+    // Restore all 3, then delete all WITH delete_groups=true.
+    let restored_keep: TubeSubscriptionRestoreResult = alex
+        .send_json(
+            Method::POST,
+            "/api/hub/tube/subscriptions/restore",
+            Some(json!({ "items": deleted_keep.removed })),
+            StatusCode::OK,
+        )
+        .await;
+    assert_eq!(restored_keep.imported, 3);
+    assert_eq!(restored_keep.groups[0].channel_ids, vec![CUSTOM_NAMED]);
+    wait_for_ws_event(&mut alex_ws, |ev| {
+        matches!(ev, WsServerEvent::TubeSubscriptionsChanged)
+    })
+    .await;
+
+    let deleted_all: TubeDeleteAllSubscriptionsResult = alex
+        .send_json(
+            Method::DELETE,
+            "/api/hub/tube/subscriptions?confirm=3&delete_groups=true",
+            None,
+            StatusCode::OK,
+        )
+        .await;
+    assert_eq!(deleted_all.removed.len(), 3);
+    assert_eq!(deleted_all.groups_deleted, 1);
+    assert!(deleted_all.groups.is_empty());
+    wait_for_ws_event(&mut alex_ws, |ev| {
+        matches!(ev, WsServerEvent::TubeSubscriptionsChanged)
+    })
+    .await;
+
+    // Restoring after groups were deleted cleanly skips missing groups without error.
+    let restored_after_wipe: TubeSubscriptionRestoreResult = alex
+        .send_json(
+            Method::POST,
+            "/api/hub/tube/subscriptions/restore",
+            Some(json!({ "items": deleted_all.removed })),
+            StatusCode::OK,
+        )
+        .await;
+    assert_eq!(restored_after_wipe.imported, 3);
+    assert!(restored_after_wipe.groups.is_empty());
+    wait_for_ws_event(&mut alex_ws, |ev| {
+        matches!(ev, WsServerEvent::TubeSubscriptionsChanged)
+    })
+    .await;
+
+    // ---- Import backfill + cache registration + WS event on last batch -----------------------
+    let first_import: TubeImportResult = alex
+        .send_json(
+            Method::POST,
+            "/api/hub/tube/import/subscriptions",
+            Some(json!({
+                "channels": [{ "channel_id": IMPORT_BACKFILL_CH }],
+                "batch_index": 0,
+                "total_batches": 1,
+            })),
+            StatusCode::OK,
+        )
+        .await;
+    assert_eq!(first_import.imported, 1);
+    assert_eq!(first_import.skipped, 0);
+    assert!(
+        srv.state
+            .tube
+            .cache
+            .get_channel(IMPORT_BACKFILL_CH)
+            .unwrap()
+            .is_some(),
+        "import should register valid channels in tube-cache.sqlite"
+    );
+    wait_for_ws_event(&mut alex_ws, |ev| {
+        matches!(ev, WsServerEvent::TubeSubscriptionsChanged)
+    })
+    .await;
+
+    // Re-import backfills empty name & missing handle without double-counting `imported`.
+    let reimport: TubeImportResult = alex
+        .send_json(
+            Method::POST,
+            "/api/hub/tube/import/subscriptions",
+            Some(json!({
+                "channels": [
+                    {
+                        "channel_id": IMPORT_BACKFILL_CH,
+                        "name": "Backfilled Studio",
+                        "handle": "@backfilledstudio",
+                    },
+                    {
+                        "channel_id": CUSTOM_NAMED,
+                        "name": "Ignored Overwrite",
+                        "handle": "@ignored",
+                    }
+                ],
+                "batch_index": 0,
+                "total_batches": 1,
+            })),
+            StatusCode::OK,
+        )
+        .await;
+    assert_eq!(reimport.imported, 0);
+    assert_eq!(reimport.skipped, 2);
+    wait_for_ws_event(&mut alex_ws, |ev| {
+        matches!(ev, WsServerEvent::TubeSubscriptionsChanged)
+    })
+    .await;
+
+    let final_snap: TubeSubscriptionSnapshot =
+        alex.get_json("/api/hub/tube/subscriptions/snapshot").await;
+    let backfilled = final_snap
+        .items
+        .iter()
+        .find(|i| i.channel_id == IMPORT_BACKFILL_CH)
+        .unwrap();
+    assert_eq!(backfilled.name, "Backfilled Studio");
+    assert_eq!(backfilled.handle.as_deref(), Some("@backfilledstudio"));
+    let untouched = final_snap
+        .items
+        .iter()
+        .find(|i| i.channel_id == CUSTOM_NAMED)
+        .unwrap();
+    assert_eq!(untouched.name, "Beta Channel");
+    assert_eq!(untouched.handle.as_deref(), Some("@betachan"));
+
+    // Single unsubscribe and group delete also emit TubeSubscriptionsChanged.
+    let g_del: TubeChannelGroup = alex
+        .send_json(
+            Method::POST,
+            "/api/hub/tube/groups",
+            Some(json!({ "name": "Temp Group", "channel_ids": [IMPORT_BACKFILL_CH] })),
+            StatusCode::CREATED,
+        )
+        .await;
+    wait_for_ws_event(&mut alex_ws, |ev| {
+        matches!(ev, WsServerEvent::TubeSubscriptionsChanged)
+    })
+    .await;
+
+    let _: Value = alex
+        .send_json(
+            Method::DELETE,
+            &format!("/api/hub/tube/subscriptions/{IMPORT_BACKFILL_CH}"),
+            None,
+            StatusCode::OK,
+        )
+        .await;
+    wait_for_ws_event(&mut alex_ws, |ev| {
+        matches!(ev, WsServerEvent::TubeSubscriptionsChanged)
+    })
+    .await;
+
+    let _: Value = alex
+        .send_json(
+            Method::DELETE,
+            &format!("/api/hub/tube/groups/{}", g_del.id),
+            None,
+            StatusCode::OK,
+        )
+        .await;
+    wait_for_ws_event(&mut alex_ws, |ev| {
+        matches!(ev, WsServerEvent::TubeSubscriptionsChanged)
+    })
+    .await;
 }
