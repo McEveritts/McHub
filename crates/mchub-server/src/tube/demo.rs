@@ -130,6 +130,243 @@ const CHANNELS: &[DemoChannel] = &[
     },
 ];
 
+/// Unlisted channel used to serve Demo Mode trailer URLs from `requests/demo.rs` and
+/// `library/demo.rs` without polluting `CHANNELS`, `VIDEOS`, feed, or search fixtures.
+const TRAILER_CHANNEL_IDX: usize = usize::MAX;
+const TRAILER_CHANNEL: DemoChannel = DemoChannel {
+    id: "UCmcDemoTrailers00000008",
+    name: "McHub Trailers",
+    handle: "@mchubtrailers",
+    subscribers: "1.8M subscribers",
+    verified: true,
+    hue: 220,
+    description: "Official theatrical trailers and previews for demo library and request titles.",
+};
+
+const TRAILER_VIDEOS: &[DemoVideo] = &[
+    DemoVideo {
+        id: "Way9Dexny3w",
+        channel: TRAILER_CHANNEL_IDX,
+        title: "Dune: Part Two — Official Trailer",
+        dearrow_title: None,
+        duration_secs: 185,
+        age_minutes: 90 * 1_440,
+        views: 24_000_000,
+        kind: TubeVideoKind::Video,
+        members_only: false,
+        max_height: 2160,
+        tags: "dune part two official trailer sci-fi",
+    },
+    DemoVideo {
+        id: "67vbA5ZJdKQ",
+        channel: TRAILER_CHANNEL_IDX,
+        title: "The Wild Robot — Official Trailer",
+        dearrow_title: None,
+        duration_secs: 168,
+        age_minutes: 120 * 1_440,
+        views: 15_200_000,
+        kind: TubeVideoKind::Video,
+        members_only: false,
+        max_height: 2160,
+        tags: "the wild robot official trailer animation",
+    },
+    DemoVideo {
+        id: "zSWdZVtXT7E",
+        channel: TRAILER_CHANNEL_IDX,
+        title: "Interstellar — Official Trailer",
+        dearrow_title: None,
+        duration_secs: 174,
+        age_minutes: 200 * 1_440,
+        views: 31_500_000,
+        kind: TubeVideoKind::Video,
+        members_only: false,
+        max_height: 2160,
+        tags: "interstellar official trailer sci-fi",
+    },
+    DemoVideo {
+        id: "JX9jasdi3ic",
+        channel: TRAILER_CHANNEL_IDX,
+        title: "Conclave — Official Trailer",
+        dearrow_title: None,
+        duration_secs: 156,
+        age_minutes: 150 * 1_440,
+        views: 8_400_000,
+        kind: TubeVideoKind::Video,
+        members_only: false,
+        max_height: 1080,
+        tags: "conclave official trailer thriller",
+    },
+    DemoVideo {
+        id: "tFMo3UJ4B4g",
+        channel: TRAILER_CHANNEL_IDX,
+        title: "Arrival — Official Trailer",
+        dearrow_title: None,
+        duration_secs: 161,
+        age_minutes: 240 * 1_440,
+        views: 18_700_000,
+        kind: TubeVideoKind::Video,
+        members_only: false,
+        max_height: 1080,
+        tags: "arrival official trailer sci-fi",
+    },
+    DemoVideo {
+        id: "gCcx85zbxz4",
+        channel: TRAILER_CHANNEL_IDX,
+        title: "Blade Runner 2049 — Official Trailer",
+        dearrow_title: None,
+        duration_secs: 172,
+        age_minutes: 260 * 1_440,
+        views: 22_100_000,
+        kind: TubeVideoKind::Video,
+        members_only: false,
+        max_height: 2160,
+        tags: "blade runner 2049 official trailer sci-fi",
+    },
+    DemoVideo {
+        id: "osYpGSz_0i4",
+        channel: TRAILER_CHANNEL_IDX,
+        title: "Mickey 17 — Official Trailer",
+        dearrow_title: None,
+        duration_secs: 149,
+        age_minutes: 60 * 1_440,
+        views: 11_300_000,
+        kind: TubeVideoKind::Video,
+        members_only: false,
+        max_height: 2160,
+        tags: "mickey 17 official trailer sci-fi",
+    },
+    DemoVideo {
+        id: "rUSdPQGNWjE",
+        channel: TRAILER_CHANNEL_IDX,
+        title: "The Gorge — Official Trailer",
+        dearrow_title: None,
+        duration_secs: 158,
+        age_minutes: 75 * 1_440,
+        views: 9_600_000,
+        kind: TubeVideoKind::Video,
+        members_only: false,
+        max_height: 1080,
+        tags: "the gorge official trailer action",
+    },
+    DemoVideo {
+        id: "bKGxHflevuk",
+        channel: TRAILER_CHANNEL_IDX,
+        title: "Sinners — Official Trailer",
+        dearrow_title: None,
+        duration_secs: 152,
+        age_minutes: 45 * 1_440,
+        views: 14_800_000,
+        kind: TubeVideoKind::Video,
+        members_only: false,
+        max_height: 2160,
+        tags: "sinners official trailer drama",
+    },
+    DemoVideo {
+        id: "mcvLKldPM08",
+        channel: TRAILER_CHANNEL_IDX,
+        title: "28 Years Later — Official Trailer",
+        dearrow_title: None,
+        duration_secs: 138,
+        age_minutes: 30 * 1_440,
+        views: 19_400_000,
+        kind: TubeVideoKind::Video,
+        members_only: false,
+        max_height: 2160,
+        tags: "28 years later official trailer horror",
+    },
+    DemoVideo {
+        id: "xEQP4VVuyrY",
+        channel: TRAILER_CHANNEL_IDX,
+        title: "Severance — Official Trailer",
+        dearrow_title: None,
+        duration_secs: 164,
+        age_minutes: 180 * 1_440,
+        views: 12_900_000,
+        kind: TubeVideoKind::Video,
+        members_only: false,
+        max_height: 2160,
+        tags: "severance official trailer series",
+    },
+    DemoVideo {
+        id: "_UXKlYvLGJY",
+        channel: TRAILER_CHANNEL_IDX,
+        title: "Severance — Season 2 Trailer",
+        dearrow_title: None,
+        duration_secs: 151,
+        age_minutes: 40 * 1_440,
+        views: 10_500_000,
+        kind: TubeVideoKind::Video,
+        members_only: false,
+        max_height: 2160,
+        tags: "severance season 2 trailer series",
+    },
+    DemoVideo {
+        id: "8ZYhuvIv1pA",
+        channel: TRAILER_CHANNEL_IDX,
+        title: "Silo — Official Trailer",
+        dearrow_title: None,
+        duration_secs: 147,
+        age_minutes: 140 * 1_440,
+        views: 7_800_000,
+        kind: TubeVideoKind::Video,
+        members_only: false,
+        max_height: 1080,
+        tags: "silo official trailer series",
+    },
+    DemoVideo {
+        id: "cKOegEuCcfw",
+        channel: TRAILER_CHANNEL_IDX,
+        title: "Andor — Official Trailer",
+        dearrow_title: None,
+        duration_secs: 162,
+        age_minutes: 170 * 1_440,
+        views: 16_100_000,
+        kind: TubeVideoKind::Video,
+        members_only: false,
+        max_height: 2160,
+        tags: "andor official trailer series",
+    },
+    DemoVideo {
+        id: "yAN5uspO_hk",
+        channel: TRAILER_CHANNEL_IDX,
+        title: "Shogun — Official Trailer",
+        dearrow_title: None,
+        duration_secs: 155,
+        age_minutes: 130 * 1_440,
+        views: 13_400_000,
+        kind: TubeVideoKind::Video,
+        members_only: false,
+        max_height: 2160,
+        tags: "shogun official trailer series",
+    },
+    DemoVideo {
+        id: "O9ZJChzPn0U",
+        channel: TRAILER_CHANNEL_IDX,
+        title: "Slow Horses — Official Trailer",
+        dearrow_title: None,
+        duration_secs: 143,
+        age_minutes: 160 * 1_440,
+        views: 6_200_000,
+        kind: TubeVideoKind::Video,
+        members_only: false,
+        max_height: 1080,
+        tags: "slow horses official trailer series",
+    },
+    DemoVideo {
+        id: "V-mugKDQDlg",
+        channel: TRAILER_CHANNEL_IDX,
+        title: "Fallout — Official Trailer",
+        dearrow_title: None,
+        duration_secs: 179,
+        age_minutes: 110 * 1_440,
+        views: 21_700_000,
+        kind: TubeVideoKind::Video,
+        members_only: false,
+        max_height: 2160,
+        tags: "fallout official trailer series",
+    },
+];
+
 const VIDEOS: &[DemoVideo] = &[
     DemoVideo {
         id: "mcdAurora01",
@@ -465,11 +702,18 @@ const DEMO_CHAPTERS: &[(&str, f64)] = &[
 ];
 
 fn channel_for(video: &DemoVideo) -> &'static DemoChannel {
-    &CHANNELS[video.channel]
+    if video.channel == TRAILER_CHANNEL_IDX {
+        &TRAILER_CHANNEL
+    } else {
+        &CHANNELS[video.channel]
+    }
 }
 
 fn find_video(video_id: &str) -> Option<&'static DemoVideo> {
-    VIDEOS.iter().find(|v| v.id == video_id)
+    VIDEOS
+        .iter()
+        .find(|v| v.id == video_id)
+        .or_else(|| TRAILER_VIDEOS.iter().find(|v| v.id == video_id))
 }
 
 fn find_channel(channel_id: &str) -> Option<(usize, &'static DemoChannel)> {
@@ -477,6 +721,9 @@ fn find_channel(channel_id: &str) -> Option<(usize, &'static DemoChannel)> {
         .iter()
         .enumerate()
         .find(|(_, c)| c.id == channel_id)
+        .or_else(|| {
+            (TRAILER_CHANNEL.id == channel_id).then_some((TRAILER_CHANNEL_IDX, &TRAILER_CHANNEL))
+        })
 }
 
 pub fn is_demo_video(video_id: &str) -> bool {
@@ -597,6 +844,12 @@ pub fn demo_channel_by_handle(crypto: &Crypto, handle: &str) -> Option<TubeChann
     CHANNELS
         .iter()
         .find(|c| c.handle.eq_ignore_ascii_case(&wanted))
+        .or_else(|| {
+            TRAILER_CHANNEL
+                .handle
+                .eq_ignore_ascii_case(&wanted)
+                .then_some(&TRAILER_CHANNEL)
+        })
         .map(|c| channel_summary(crypto, c))
 }
 
@@ -658,8 +911,13 @@ pub fn demo_channel_detail(
     let videos = if tab == "playlists" {
         Vec::new()
     } else {
-        sorted_newest(
+        let source = if idx == TRAILER_CHANNEL_IDX {
+            TRAILER_VIDEOS
+        } else {
             VIDEOS
+        };
+        sorted_newest(
+            source
                 .iter()
                 .filter(|v| v.channel == idx)
                 .filter(|v| match tab {
@@ -671,7 +929,7 @@ pub fn demo_channel_detail(
                 .collect(),
         )
     };
-    let playlists = if tab == "playlists" {
+    let playlists = if tab == "playlists" && idx != TRAILER_CHANNEL_IDX {
         PLAYLISTS
             .iter()
             .filter(|p| p.channel == idx)
@@ -889,6 +1147,17 @@ fn qualities_for(max_height: u16) -> Vec<TubeQualityOption> {
 }
 
 fn related_for(crypto: &Crypto, video: &DemoVideo, now: i64) -> Vec<TubeVideoSummary> {
+    let seed = stable_hash(video.id);
+    if video.channel == TRAILER_CHANNEL_IDX {
+        let mut trailers: Vec<&DemoVideo> =
+            TRAILER_VIDEOS.iter().filter(|v| v.id != video.id).collect();
+        trailers.sort_by_key(|v| stable_hash(v.id) ^ seed);
+        return trailers
+            .into_iter()
+            .take(10)
+            .map(|v| video_summary(crypto, v, now))
+            .collect();
+    }
     let same = VIDEOS
         .iter()
         .filter(|v| v.id != video.id && v.channel == video.channel);
@@ -896,7 +1165,6 @@ fn related_for(crypto: &Crypto, video: &DemoVideo, now: i64) -> Vec<TubeVideoSum
         .iter()
         .filter(|v| v.channel != video.channel && v.kind != TubeVideoKind::Upcoming)
         .collect();
-    let seed = stable_hash(video.id);
     others.sort_by_key(|v| stable_hash(v.id) ^ seed);
     same.chain(others)
         .take(10)
@@ -1445,5 +1713,44 @@ mod tests {
             demo_dearrow_title("mcdPixelF01")
         );
         assert_eq!(row.dislike_count, Some(demo_dislike_count("mcdPixelF01")));
+    }
+
+    #[test]
+    fn unlisted_demo_trailers_play_without_polluting_catalog() {
+        let c = crypto();
+        assert!(mchub_models::is_valid_yt_channel_id(TRAILER_CHANNEL.id));
+        assert!(mchub_models::is_valid_yt_handle(TRAILER_CHANNEL.handle));
+        assert_eq!(demo_videos(&c).len(), VIDEOS.len());
+        assert_eq!(demo_channels(&c).len(), CHANNELS.len());
+        assert!(demo_watch(&c, "dQw4w9WgXcQ").is_none());
+
+        assert!(demo_channel_by_handle(&c, TRAILER_CHANNEL.handle).is_some());
+        let ch = demo_channel_detail(&c, TRAILER_CHANNEL.id, "videos").unwrap();
+        assert_eq!(ch.videos.len(), TRAILER_VIDEOS.len());
+        assert!(demo_channel_detail(&c, TRAILER_CHANNEL.id, "playlists")
+            .unwrap()
+            .playlists
+            .is_empty());
+        assert!(demo_image_svg(IMG_KIND_DEMO_AVATAR, TRAILER_CHANNEL.id).is_some());
+        assert!(demo_image_svg(IMG_KIND_DEMO_BANNER, TRAILER_CHANNEL.id).is_some());
+
+        for trailer in TRAILER_VIDEOS {
+            assert!(
+                mchub_models::is_valid_yt_video_id(trailer.id),
+                "invalid trailer video id: {}",
+                trailer.id
+            );
+            let watch = demo_watch(&c, trailer.id)
+                .unwrap_or_else(|| panic!("missing demo watch for {}", trailer.id));
+            assert_eq!(watch.video.channel_id, TRAILER_CHANNEL.id);
+            assert!(watch.progressive_url.is_some());
+            assert!(!watch.related.is_empty());
+            assert!(watch
+                .related
+                .iter()
+                .all(|v| v.channel_id == TRAILER_CHANNEL.id && v.video_id != trailer.id));
+            assert!(demo_media_asset(trailer.id, None).is_some());
+            assert!(demo_image_svg(IMG_KIND_VIDEO, trailer.id).is_some());
+        }
     }
 }

@@ -205,14 +205,111 @@ pub fn KpiTile(
     }
 }
 
-/// Whether `url` is a YouTube page, so an external trailer link can name where
-/// it goes ("YouTube trailer") rather than looking like the in-app one.
+/// Whether `url` points to a YouTube host over HTTP(S) with a non-empty path.
 pub(crate) fn is_youtube_url(url: &str) -> bool {
-    let lower = url.to_ascii_lowercase();
-    lower.starts_with("https://www.youtube.com/")
-        || lower.starts_with("https://youtube.com/")
-        || lower.starts_with("https://youtu.be/")
-        || lower.starts_with("https://m.youtube.com/")
+    if url.is_empty()
+        || url
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        || url.chars().any(char::is_whitespace)
+    {
+        return false;
+    }
+    let without_scheme = if url.len() >= 8 && url[..8].eq_ignore_ascii_case("https://") {
+        &url[8..]
+    } else if url.len() >= 7 && url[..7].eq_ignore_ascii_case("http://") {
+        &url[7..]
+    } else {
+        return false;
+    };
+    let Some((authority, rest)) = without_scheme.split_once('/') else {
+        return false;
+    };
+    if rest.is_empty() || authority.contains('@') {
+        return false;
+    }
+    matches!(
+        authority.to_ascii_lowercase().as_str(),
+        "youtube.com"
+            | "www.youtube.com"
+            | "m.youtube.com"
+            | "music.youtube.com"
+            | "youtu.be"
+            | "youtube-nocookie.com"
+            | "www.youtube-nocookie.com"
+    )
+}
+
+/// Where a remote trailer URL should open.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RemoteTrailerTarget {
+    /// Opens inside McHub's native YouTube player (`/youtube/watch?v=...` or `/youtube/shorts/...`).
+    NativeTube { href: String },
+    /// Opens an external URL in a new browser tab (`is_youtube` preserves the
+    /// "YouTube trailer" label when native YouTube is unavailable or the URL
+    /// is not a single playable video).
+    External { href: String, is_youtube: bool },
+}
+
+/// Converts a single YouTube video or Short URL into McHub's canonical in-app
+/// `/youtube/watch?v=...` (or `/youtube/shorts/...`) path.
+///
+/// Drops any `list=` or `party=` query parameters so a trailer opens cleanly as
+/// a single video rather than replacing the queue or joining a watch party.
+pub(crate) fn native_youtube_trailer_href(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed.contains(|c: char| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(
+                    c,
+                    '<' | '>' | '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '\\' | '`'
+                )
+        })
+        || !is_youtube_url(trimmed)
+    {
+        return None;
+    }
+    match crate::tube::routing::youtube_url_to_view(trimmed)? {
+        crate::tube::TubeView::Watch {
+            video_id,
+            start_secs,
+            is_short,
+            ..
+        } => Some(
+            crate::tube::TubeView::Watch {
+                video_id,
+                start_secs,
+                playlist_id: None,
+                party_code: None,
+                is_short,
+            }
+            .to_href(),
+        ),
+        _ => None,
+    }
+}
+
+/// Resolves a validated remote trailer URL to McHub's native YouTube player when
+/// native YouTube is enabled and allowed for the current account and the URL
+/// points to a playable YouTube video/Short; otherwise falls back to an external
+/// new-tab link.
+pub(crate) fn resolve_remote_trailer_target(
+    url: &str,
+    tube_available: bool,
+) -> RemoteTrailerTarget {
+    let trimmed = url.trim();
+    let is_yt = is_youtube_url(trimmed);
+    if tube_available && is_yt {
+        if let Some(href) = native_youtube_trailer_href(trimmed) {
+            return RemoteTrailerTarget::NativeTube { href };
+        }
+    }
+    RemoteTrailerTarget::External {
+        href: trimmed.to_string(),
+        is_youtube: is_yt,
+    }
 }
 
 /// Whether a `MediaKind` can open inside McHub's native `/watch/{id}` player.
@@ -953,5 +1050,128 @@ mod tests {
             tmdb_id: None,
         };
         assert_eq!(format_media_tag_title(&plain), "News");
+    }
+
+    #[test]
+    fn is_youtube_url_accepts_known_hosts_and_rejects_spoofs() {
+        for ok in [
+            "https://youtube.com/watch?v=Way9Dexny3w",
+            "https://www.youtube.com/watch?v=Way9Dexny3w",
+            "https://m.youtube.com/watch?v=Way9Dexny3w",
+            "https://music.youtube.com/watch?v=Way9Dexny3w",
+            "https://youtu.be/Way9Dexny3w",
+            "https://youtube-nocookie.com/embed/Way9Dexny3w",
+            "https://www.youtube-nocookie.com/embed/Way9Dexny3w",
+            "HTTPS://WWW.YOUTUBE.COM/watch?v=Way9Dexny3w",
+            "http://www.youtube.com/watch?v=Way9Dexny3w",
+        ] {
+            assert!(is_youtube_url(ok), "expected YouTube URL: {ok}");
+        }
+
+        for bad in [
+            "https://www.youtube.com/",
+            "https://vimeo.com/123456",
+            "https://evil-youtube.com/watch?v=Way9Dexny3w",
+            "https://www.youtube.com.evil.com/watch?v=Way9Dexny3w",
+            "https://youtube.com@evil.com/watch?v=Way9Dexny3w",
+            "https://www.youtube.com:8080/watch?v=Way9Dexny3w",
+            "javascript:alert(1)",
+            "https://www.youtube.com/watch?v=Way9Dexny3w extra",
+            "https://www.youtube.com/watch?v=Way9Dexny3w\n",
+        ] {
+            assert!(!is_youtube_url(bad), "expected non-YouTube URL: {bad}");
+        }
+    }
+
+    #[test]
+    fn resolve_remote_trailer_target_prefers_native_tube_when_available() {
+        assert_eq!(
+            resolve_remote_trailer_target("https://www.youtube.com/watch?v=Way9Dexny3w", true),
+            RemoteTrailerTarget::NativeTube {
+                href: "/youtube/watch?v=Way9Dexny3w".to_string(),
+            }
+        );
+        assert_eq!(
+            resolve_remote_trailer_target("https://youtu.be/Way9Dexny3w?t=45", true),
+            RemoteTrailerTarget::NativeTube {
+                href: "/youtube/watch?v=Way9Dexny3w&t=45".to_string(),
+            }
+        );
+        assert_eq!(
+            resolve_remote_trailer_target(
+                "https://m.youtube.com/watch?v=Way9Dexny3w&list=PL590L5WQmH8dsxxjXuVgJ6&party=AB12CD",
+                true
+            ),
+            RemoteTrailerTarget::NativeTube {
+                href: "/youtube/watch?v=Way9Dexny3w".to_string(),
+            }
+        );
+        assert_eq!(
+            resolve_remote_trailer_target("https://www.youtube.com/embed/Way9Dexny3w", true),
+            RemoteTrailerTarget::NativeTube {
+                href: "/youtube/watch?v=Way9Dexny3w".to_string(),
+            }
+        );
+        assert_eq!(
+            resolve_remote_trailer_target(
+                "https://www.youtube-nocookie.com/embed/Way9Dexny3w",
+                true
+            ),
+            RemoteTrailerTarget::NativeTube {
+                href: "/youtube/watch?v=Way9Dexny3w".to_string(),
+            }
+        );
+        assert_eq!(
+            resolve_remote_trailer_target("https://www.youtube.com/shorts/Way9Dexny3w", true),
+            RemoteTrailerTarget::NativeTube {
+                href: "/youtube/shorts/Way9Dexny3w".to_string(),
+            }
+        );
+        assert_eq!(
+            resolve_remote_trailer_target("https://vimeo.com/123456", true),
+            RemoteTrailerTarget::External {
+                href: "https://vimeo.com/123456".to_string(),
+                is_youtube: false,
+            }
+        );
+        assert_eq!(
+            resolve_remote_trailer_target("https://www.youtube.com/@WarnerBros", true),
+            RemoteTrailerTarget::External {
+                href: "https://www.youtube.com/@WarnerBros".to_string(),
+                is_youtube: true,
+            }
+        );
+        assert_eq!(
+            resolve_remote_trailer_target("https://www.youtube.com/watch?v=short", true),
+            RemoteTrailerTarget::External {
+                href: "https://www.youtube.com/watch?v=short".to_string(),
+                is_youtube: true,
+            }
+        );
+        assert_eq!(
+            resolve_remote_trailer_target(
+                "https://www.youtube.com/(https://youtu.be/Way9Dexny3w)",
+                true
+            ),
+            RemoteTrailerTarget::External {
+                href: "https://www.youtube.com/(https://youtu.be/Way9Dexny3w)".to_string(),
+                is_youtube: true,
+            }
+        );
+
+        assert_eq!(
+            resolve_remote_trailer_target("https://www.youtube.com/watch?v=Way9Dexny3w", false),
+            RemoteTrailerTarget::External {
+                href: "https://www.youtube.com/watch?v=Way9Dexny3w".to_string(),
+                is_youtube: true,
+            }
+        );
+        assert_eq!(
+            resolve_remote_trailer_target("https://vimeo.com/123456", false),
+            RemoteTrailerTarget::External {
+                href: "https://vimeo.com/123456".to_string(),
+                is_youtube: false,
+            }
+        );
     }
 }
