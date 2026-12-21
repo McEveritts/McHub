@@ -2199,7 +2199,6 @@ fn PlayerControls(
                     <Icon name=IconName::ListVideo />
                 </button>
                 <Show when=move || tube.party.with(Option::is_some)>
-                    <span class="mh-tube-ctrl-sep mh-tube-ctrl--desktop" aria-hidden="true"></span>
                     <button
                         type="button"
                         class="af-v2-icon-btn mh-tube-ctrl--desktop mh-tube-has-dot"

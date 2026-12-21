@@ -25301,7 +25301,7 @@ video.mh-tube-video::cue {
 /* Container-responsive 4-tier control bar (Speed, Quality & Audio track live inside
    Settings submenus at every width; Watch party joins the bar only while a party is active):
    - Wide desktop (>870px fine, >910px Large text, >980px touch): Prev, Play, Next, ±10s,
-     Mute, Volume, Time | Captions, Settings | Up next [| Watch party] | Wide, Mini, Fullscreen.
+     Mute, Volume, Time | Captions, Settings | Up next [+ Watch party] | Wide, Mini, Fullscreen.
    - Laptop (711–870px fine, or <=910px Large text): hides ±10s while keeping Prev/Next,
      Volume slider, Up next, active Watch party & Wide player directly on the bar.
    - Tablet (521–710px fine, 521–980px touch): hides Prev/Next, active Watch party & Wide
