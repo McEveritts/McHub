@@ -96,7 +96,9 @@ pub enum IconName {
     Settings,
     ListVideo,
     Bookmark,
+    PictureInPicture,
     PictureInPicture2,
+    RectangleHorizontal,
     Airplay,
     Maximize2,
     Minimize2,
@@ -122,7 +124,7 @@ pub enum IconName {
 
 impl IconName {
     /// Complete list of icons for design-system contract checks.
-    pub const ALL: [IconName; 110] = [
+    pub const ALL: [IconName; 112] = [
         IconName::Home,
         IconName::Compass,
         IconName::MessageSquare,
@@ -211,7 +213,9 @@ impl IconName {
         IconName::Settings,
         IconName::ListVideo,
         IconName::Bookmark,
+        IconName::PictureInPicture,
         IconName::PictureInPicture2,
+        IconName::RectangleHorizontal,
         IconName::Airplay,
         IconName::Maximize2,
         IconName::Minimize2,
@@ -609,9 +613,19 @@ impl IconName {
                 "m16 12 5 3-5 3v-6Z",
             ],
             IconName::Bookmark => &["m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"],
+            IconName::PictureInPicture => &[
+                "M2 10h6V4",
+                "m2 4 6 6",
+                "M21 10V7a2 2 0 0 0-2-2h-7",
+                "M3 14v2a2 2 0 0 0 2 2h3",
+                "M13 14h8a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1h-8a1 1 0 0 1-1-1v-5a1 1 0 0 1 1-1z",
+            ],
             IconName::PictureInPicture2 => &[
                 "M21 9V6a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2v10c0 1.1.9 2 2 2h4",
                 "M14 13h6a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2h-6a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2z",
+            ],
+            IconName::RectangleHorizontal => &[
+                "M4 6h16a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2z",
             ],
             IconName::Airplay => &[
                 "M5 17H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-1",
@@ -788,6 +802,18 @@ mod tests {
                 );
             }
             assert!(!icon.paths().is_empty());
+        }
+    }
+
+    #[test]
+    fn all_icons_have_paths_and_are_unique() {
+        let mut seen = std::collections::HashSet::new();
+        for icon in IconName::ALL {
+            assert!(
+                seen.insert(icon),
+                "duplicate icon in IconName::ALL: {icon:?}"
+            );
+            assert!(!icon.paths().is_empty(), "empty paths for {icon:?}");
         }
     }
 }
