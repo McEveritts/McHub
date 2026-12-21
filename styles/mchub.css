@@ -25212,12 +25212,6 @@ video.mh-tube-video::cue {
   flex-shrink: 0;
 }
 
-.mh-tube-ctrl-group {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-}
-
 .mh-tube-ctrl-sep {
   display: inline-block;
   width: 1px;
@@ -25304,14 +25298,16 @@ video.mh-tube-video::cue {
   min-width: 4px;
 }
 
-/* Container-responsive 4-tier control bar:
-   - Wide desktop (>870px fine, >910px Large text, >980px touch): full 16 controls.
-   - Laptop (711–870px fine, or <=910px Large text): hides ±10s, Speed, Quality & Audio into
-     Settings while keeping Prev/Next, Volume slider, Watch Party & Wide player directly on the bar.
-   - Tablet (521–710px fine, 521–980px touch): hides Prev/Next, Party & Wide; mouse windows still
-     keep the Volume slider, and >=1024px viewports expose Wide player inside Settings.
-   - Mobile (<=520px): Play, Time, Captions, Settings, Mini, Fullscreen; Queue moves into Settings. */
-.mh-tube-menu > .mh-popover .mh-tube-menu-laptop-only,
+/* Container-responsive 4-tier control bar (Speed, Quality & Audio track live inside
+   Settings submenus at every width; Watch party joins the bar only while a party is active):
+   - Wide desktop (>870px fine, >910px Large text, >980px touch): Prev, Play, Next, ±10s,
+     Mute, Volume, Time | Captions, Settings | Up next [| Watch party] | Wide, Mini, Fullscreen.
+   - Laptop (711–870px fine, or <=910px Large text): hides ±10s while keeping Prev/Next,
+     Volume slider, Up next, active Watch party & Wide player directly on the bar.
+   - Tablet (521–710px fine, 521–980px touch): hides Prev/Next, active Watch party & Wide
+     (Prev/Next move into Settings, the live party dot moves onto Settings, and >=1024px
+     viewports expose Wide player inside Settings); mouse windows still keep Volume & Up next.
+   - Mobile (<=520px): Play, Time, Captions, Settings, Mini, Fullscreen; Up next moves into Settings. */
 .mh-tube-menu > .mh-popover .mh-tube-menu-tablet-only,
 .mh-tube-menu > .mh-popover .mh-tube-menu-wide-only,
 .mh-tube-menu > .mh-popover .mh-tube-menu-mobile-only {
@@ -25323,20 +25319,12 @@ video.mh-tube-video::cue {
   .mh-tube-controls-row .mh-tube-ctrl--wide {
     display: none;
   }
-
-  .mh-tube-menu > .mh-popover .mh-tube-menu-laptop-only {
-    display: flex;
-  }
 }
 
 @container tube (max-width: 910px) {
   html[data-text-size="large"] .mh-tube-controls-row > .mh-tube-ctrl--wide,
   html[data-text-size="large"] .mh-tube-controls-row .mh-tube-ctrl--wide {
     display: none;
-  }
-
-  html[data-text-size="large"] .mh-tube-menu > .mh-popover .mh-tube-menu-laptop-only {
-    display: flex;
   }
 }
 
@@ -25487,42 +25475,58 @@ video.mh-tube-video::cue {
   min-width: 0;
 }
 
+.mh-tube-menu-item-label > .af-icon,
+.mh-tube-menu > .mh-popover .mh-menu-item > .af-icon {
+  flex-shrink: 0;
+}
+
+.mh-tube-menu-item-label > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mh-tube-menu-nav > .mh-tube-menu-item-label {
+  flex-shrink: 0;
+}
+
+.mh-tube-menu-val {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  flex: 0 1 auto;
+  color: var(--af-fg-muted);
+  font-size: var(--af-ts-xs);
+  font-weight: 400;
+}
+
+.mh-tube-menu-nav:hover:not(:disabled) .mh-tube-menu-val,
+.mh-tube-menu-nav:focus-visible .mh-tube-menu-val {
+  color: var(--af-fg-secondary);
+}
+
+.mh-tube-menu-val-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mh-tube-menu-val > .af-icon {
+  flex-shrink: 0;
+}
+
+.mh-tube-menu > .mh-popover .mh-tube-menu-back {
+  justify-content: flex-start;
+  padding-left: 6px;
+  color: var(--af-fg-primary);
+  font-weight: 600;
+}
+
 .mh-tube-menu-sep {
   height: 1px;
   margin: 4px 6px;
   background-color: var(--af-v2-border-subtle);
-}
-
-.mh-tube-menu-speed {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 4px 8px 6px;
-}
-
-.mh-tube-menu-speed-label {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  color: var(--af-fg-muted);
-  font-size: var(--af-ts-xs);
-  font-weight: 500;
-}
-
-.mh-tube-menu-group-label {
-  padding: 4px 8px 2px;
-}
-
-.mh-tube-menu-speed .af-v2-seg {
-  display: flex;
-  width: 100%;
-}
-
-.mh-tube-menu-speed .af-v2-seg > .af-v2-seg-btn {
-  flex: 1 1 0;
-  min-height: 28px;
-  padding: 0 6px;
-  font-size: var(--af-ts-xs);
 }
 
 .mh-tube-controls-row time,
@@ -28618,8 +28622,8 @@ html[data-theme="light"] .mh-tube-settings-card :is(.af-v2-input, .af-v2-select)
     height: 44px;
   }
 
-  /* 44px touch buttons make the full 16-control desktop bar wider (~882–980px);
-     collapse wide + desktop-only controls into Settings below 980px frame width so portrait
+  /* 44px touch buttons make the desktop bar wider; collapse wide (±10s) and desktop-only
+     controls (Prev/Next, active Watch party, Wide player) below 980px frame width so portrait
      tablets (820/834px), landscape tablets (1024×768/1180×820), and landscape phones
      never clip Fullscreen or Mini. */
   @container tube (max-width: 980px) {
@@ -28630,7 +28634,6 @@ html[data-theme="light"] .mh-tube-settings-card :is(.af-v2-input, .af-v2-select)
       display: none;
     }
 
-    .mh-tube-menu > .mh-popover .mh-tube-menu-laptop-only,
     .mh-tube-menu > .mh-popover .mh-tube-menu-tablet-only {
       display: flex;
     }
@@ -28657,7 +28660,7 @@ html[data-theme="light"] .mh-tube-settings-card :is(.af-v2-input, .af-v2-select)
   }
 
   /* Short landscape viewports (e.g. 844×390 landscape phone): slightly compact menu rows
-     so the Speed section visibly peeks into the 157px stage-clamped popover as a clear scroll cue. */
+     so more Settings items fit comfortably inside the stage-clamped popover. */
   @media (max-height: 480px) and (min-width: 600px) {
     .mh-tube-menu > .mh-popover .mh-menu-item {
       min-height: 36px;
@@ -28704,10 +28707,6 @@ html[data-theme="light"] .mh-tube-settings-card :is(.af-v2-input, .af-v2-select)
   .mh-tube-party-panel {
     bottom: 89px;
     max-height: calc(100% - 101px);
-  }
-
-  .mh-tube-menu-speed .af-v2-seg > .af-v2-seg-btn {
-    min-height: 36px;
   }
 
   .mh-tube-queue-drawer .mh-tube-actions > .af-v2-icon-btn {

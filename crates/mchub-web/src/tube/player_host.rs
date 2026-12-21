@@ -15,7 +15,8 @@ use gloo_events::EventListener;
 use leptos::ev;
 use leptos::prelude::*;
 use mchub_models::{
-    SponsorSubmitRequest, TubeStoryboardSpec, TubeWatchResponse, SPONSORBLOCK_CATEGORIES,
+    SponsorSubmitRequest, TubeAudioTrackOption, TubeStoryboardSpec, TubeWatchResponse,
+    SPONSORBLOCK_CATEGORIES,
 };
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
@@ -44,12 +45,115 @@ const MAX_CAPTION_TRACKS: usize = 24;
 const CONTROLS_IDLE_MS: u32 = 3_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PlayerMenu {
+enum TubeSettingsView {
+    Root,
     Speed,
     Quality,
-    Captions,
     Audio,
-    Settings,
+}
+
+impl TubeSettingsView {
+    fn aria_label(self) -> &'static str {
+        match self {
+            Self::Root => "Settings",
+            Self::Speed => "Playback speed",
+            Self::Quality => "Quality",
+            Self::Audio => "Audio track",
+        }
+    }
+
+    fn root_row_selector(self) -> Option<&'static str> {
+        match self {
+            Self::Root => None,
+            Self::Speed => Some("[data-tube-submenu='speed']"),
+            Self::Quality => Some("[data-tube-submenu='quality']"),
+            Self::Audio => Some("[data-tube-submenu='audio']"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlayerMenu {
+    Captions,
+    Settings(TubeSettingsView),
+}
+
+impl PlayerMenu {
+    fn matches_anchor(self, anchor: Self) -> bool {
+        matches!(
+            (self, anchor),
+            (Self::Captions, Self::Captions) | (Self::Settings(_), Self::Settings(_))
+        )
+    }
+
+    /// Next menu state on Escape: submenus return to Settings root; root and Captions close.
+    fn escape_next(self) -> Option<Self> {
+        match self {
+            Self::Settings(
+                TubeSettingsView::Speed | TubeSettingsView::Quality | TubeSettingsView::Audio,
+            ) => Some(Self::Settings(TubeSettingsView::Root)),
+            Self::Captions | Self::Settings(TubeSettingsView::Root) => None,
+        }
+    }
+}
+
+fn speed_value_label(rate: f64) -> String {
+    if (rate - 1.0).abs() < 0.001 {
+        "Normal".to_string()
+    } else {
+        format!("{rate}×")
+    }
+}
+
+fn quality_value_label(abr_auto: bool, active_quality: Option<&str>) -> String {
+    let current = active_quality.map(str::trim).filter(|q| !q.is_empty());
+    if abr_auto {
+        match current {
+            Some(q) => format!("Auto ({q})"),
+            None => "Auto".to_string(),
+        }
+    } else {
+        match current {
+            Some(q) => q.to_string(),
+            None => "Auto".to_string(),
+        }
+    }
+}
+
+fn quality_option_label(variant: &ShakaVariantInfo) -> String {
+    let codec = variant.codec_family();
+    if codec.is_empty() {
+        variant.quality_label()
+    } else {
+        format!("{} · {codec}", variant.quality_label())
+    }
+}
+
+fn audio_track_value_label(
+    tracks: &[TubeAudioTrackOption],
+    active_id: Option<&str>,
+    pref_lang: Option<&str>,
+    fallback_lang: Option<&str>,
+) -> String {
+    let active_track = active_id
+        .and_then(|id| tracks.iter().find(|t| t.id == id))
+        .or_else(|| preferred_audio_track(tracks, pref_lang));
+    if let Some(track) = active_track {
+        return audio_track_menu_label(track);
+    }
+    fallback_lang
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| "English".to_string())
+}
+
+fn settings_button_label(party_active: bool) -> &'static str {
+    if party_active {
+        "Settings (watch party active)"
+    } else {
+        "Settings"
+    }
 }
 
 /// Keyboard shortcuts (YouTube-compatible).
@@ -624,9 +728,26 @@ fn handle_shortcut(
         return;
     }
     if ev.key() == "Escape" {
-        if menu.get_untracked().is_some() {
-            menu.set(None);
+        if let Some(current) = menu.get_untracked() {
             ev.prevent_default();
+            if !ev.repeat() {
+                let next = current.escape_next();
+                let return_trigger = next
+                    .is_none()
+                    .then(|| {
+                        web_sys::window()
+                            .and_then(|w| w.document())
+                            .and_then(|d| d.active_element())
+                            .and_then(|el| el.closest("[data-tube-menu]").ok().flatten())
+                            .and_then(|wrap| wrap.query_selector(":scope > button").ok().flatten())
+                            .and_then(|btn| btn.dyn_into::<web_sys::HtmlElement>().ok())
+                    })
+                    .flatten();
+                menu.set(next);
+                if let Some(btn) = return_trigger {
+                    let _ = btn.focus();
+                }
+            }
             return;
         }
         if tube.queue_open.get_untracked() || tube.party_open.get_untracked() {
@@ -1399,11 +1520,15 @@ fn MenuButton(
     which: PlayerMenu,
     icon: IconName,
     #[prop(into)] label: Signal<String>,
+    #[prop(optional, into)] popover_label: Option<Signal<String>>,
     #[prop(into)] disabled: Signal<bool>,
     #[prop(optional)] active_dot: Option<Signal<bool>>,
+    #[prop(optional)] popover_ref: Option<NodeRef<leptos::html::Div>>,
     children: ChildrenFn,
 ) -> impl IntoView {
-    let open = move || menu.get() == Some(which);
+    let open = move || menu.get().is_some_and(|m| m.matches_anchor(which));
+    let popover_aria = move || popover_label.map_or_else(|| label.get(), |l| l.get());
+    let popover_node = popover_ref.unwrap_or_default();
     let tube_opt = use_context::<TubeUiContext>();
     view! {
         <div class="mh-tube-menu" data-tube-menu>
@@ -1416,7 +1541,9 @@ fn MenuButton(
                 title=move || label.get()
                 disabled=move || disabled.get()
                 on:click=move |_| {
-                    let opening = menu.get_untracked() != Some(which);
+                    let opening = !menu
+                        .get_untracked()
+                        .is_some_and(|m| m.matches_anchor(which));
                     if opening {
                         if let Some(t) = tube_opt {
                             t.queue_open.set(false);
@@ -1441,11 +1568,70 @@ fn MenuButton(
                     aria-hidden="true"
                     on:click=move |_| menu.set(None)
                 ></div>
-                <div class="mh-popover" role="menu" aria-label=move || label.get()>
+                <div
+                    node_ref=popover_node
+                    class="mh-popover"
+                    role="menu"
+                    aria-label=popover_aria
+                >
                     {children()}
                 </div>
             </Show>
         </div>
+    }
+}
+
+#[component]
+fn MenuNavItem(
+    label: &'static str,
+    icon: IconName,
+    submenu_key: &'static str,
+    #[prop(into)] value: Signal<String>,
+    on_open: Callback<()>,
+    #[prop(optional)] disabled: Option<Signal<bool>>,
+) -> impl IntoView {
+    let is_disabled = move || disabled.is_some_and(|d| d.get());
+    view! {
+        <button
+            type="button"
+            class="mh-menu-item mh-tube-menu-nav"
+            role="menuitem"
+            aria-haspopup="menu"
+            data-tube-submenu=submenu_key
+            disabled=is_disabled
+            on:click=move |_| {
+                if !is_disabled() {
+                    on_open.run(());
+                }
+            }
+        >
+            <span class="mh-tube-menu-item-label">
+                <Icon name=icon class="af-icon--sm" />
+                <span>{label}</span>
+            </span>
+            <span class="mh-tube-menu-val">
+                <span class="mh-tube-menu-val-text">{move || value.get()}</span>
+                <Icon name=IconName::ChevronRight class="af-icon--sm" />
+            </span>
+        </button>
+    }
+}
+
+#[component]
+fn SubmenuHeader(title: &'static str, on_back: Callback<()>) -> impl IntoView {
+    view! {
+        <button
+            type="button"
+            class="mh-menu-item mh-tube-menu-back"
+            role="menuitem"
+            data-tube-submenu-back="true"
+            aria-label=format!("Back to Settings from {title}")
+            on:click=move |_| on_back.run(())
+        >
+            <Icon name=IconName::ChevronLeft class="af-icon--sm" />
+            <span>{title}</span>
+        </button>
+        <div class="mh-tube-menu-sep" role="separator"></div>
     }
 }
 
@@ -1523,27 +1709,102 @@ fn PlayerControls(
         !audio_only_target() && tube.variants.with(|v| v.iter().any(|v| !v.is_audio_only()))
     };
     let ladder = move || quality_ladder(&tube.variants.get());
+    let settings_popover_ref = NodeRef::<leptos::html::Div>::new();
+    let focus_timer = StoredValue::new_local(None::<gloo_timers::callback::Timeout>);
+    on_cleanup(move || {
+        let _ = focus_timer.try_update_value(|t| *t = None);
+    });
+    // Move focus to the back button on drill-in, and return focus to the opening root row on Back.
+    Effect::new(move |prev: Option<Option<PlayerMenu>>| {
+        let cur = menu.get();
+        let prev = prev.flatten();
+        let focus_target: Option<(&'static str, bool)> = match (prev, cur) {
+            (
+                Some(PlayerMenu::Settings(TubeSettingsView::Root)),
+                Some(PlayerMenu::Settings(
+                    TubeSettingsView::Speed | TubeSettingsView::Quality | TubeSettingsView::Audio,
+                )),
+            ) => Some(("[data-tube-submenu-back]", true)),
+            (
+                Some(PlayerMenu::Settings(from)),
+                Some(PlayerMenu::Settings(TubeSettingsView::Root)),
+            ) if from != TubeSettingsView::Root => from.root_row_selector().map(|s| (s, false)),
+            _ => None,
+        };
+        if let Some((selector, scroll_top)) = focus_target {
+            let timer = gloo_timers::callback::Timeout::new(0, move || {
+                if let Some(pop) = settings_popover_ref.try_get_untracked().flatten() {
+                    if scroll_top {
+                        pop.set_scroll_top(0);
+                    }
+                    let target = pop
+                        .query_selector(selector)
+                        .ok()
+                        .flatten()
+                        .filter(|el| !el.has_attribute("disabled"))
+                        .or_else(|| {
+                            pop.query_selector(
+                                "[role='menuitem']:not(:disabled), [role='menuitemcheckbox']:not(:disabled)",
+                            )
+                            .ok()
+                            .flatten()
+                        });
+                    if let Some(html) =
+                        target.and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok())
+                    {
+                        let _ = html.focus();
+                    }
+                }
+            });
+            let _ = focus_timer.try_set_value(Some(timer));
+        } else {
+            let _ = focus_timer.try_update_value(|t| *t = None);
+        }
+        cur
+    });
+    // Step back to Settings root if an open Quality/Audio submenu becomes unavailable mid-session.
+    Effect::new(move |_| match menu.get() {
+        Some(PlayerMenu::Settings(TubeSettingsView::Quality)) if !has_video_variants() => {
+            menu.set(Some(PlayerMenu::Settings(TubeSettingsView::Root)));
+        }
+        Some(PlayerMenu::Settings(TubeSettingsView::Audio)) if !has_audio_tracks() => {
+            menu.set(Some(PlayerMenu::Settings(TubeSettingsView::Root)));
+        }
+        _ => {}
+    });
     let fullscreen = move |_| {
         let host = host_ref
             .get_untracked()
             .map(|el| el.unchecked_into::<web_sys::HtmlElement>());
         toggle_fullscreen(tube, host);
     };
-    let quality_label = Signal::derive(move || {
-        let current = tube
-            .active_variant
-            .get()
-            .map(|v| v.quality_label())
-            .unwrap_or_default();
-        if tube.abr_auto.get() {
-            if current.is_empty() {
-                "Quality: Auto".to_string()
-            } else {
-                format!("Quality: Auto ({current})")
-            }
-        } else {
-            format!("Quality: {current}")
-        }
+    let speed_value =
+        Signal::derive(move || speed_value_label(tube.device_prefs.with(|p| p.playback_rate)));
+    let quality_value = Signal::derive(move || {
+        let current = tube.active_variant.get().map(|v| v.quality_label());
+        quality_value_label(tube.abr_auto.get(), current.as_deref())
+    });
+    let audio_value = Signal::derive(move || {
+        let active_id = tube.audio_track_id.get();
+        let pref_lang = tube.prefs.with(|e| e.prefs.audio_lang.clone());
+        let fallback_lang = tube.audio_lang.get();
+        tube.watch.with(|w| {
+            let tracks = w.as_ref().map(|w| w.audio_tracks.as_slice()).unwrap_or(&[]);
+            audio_track_value_label(
+                tracks,
+                active_id.as_deref(),
+                pref_lang.as_deref(),
+                fallback_lang.as_deref(),
+            )
+        })
+    });
+    let settings_view = move || match menu.get() {
+        Some(PlayerMenu::Settings(view)) => view,
+        _ => TubeSettingsView::Root,
+    };
+    let settings_popover_label = Signal::derive(move || settings_view().aria_label().to_string());
+    let back_to_root = Callback::new(move |()| {
+        menu.set(Some(PlayerMenu::Settings(TubeSettingsView::Root)));
     });
 
     view! {
@@ -1650,41 +1911,6 @@ fn PlayerControls(
                     }}
                 </span>
                 <span class="mh-tube-controls-spacer"></span>
-                <span class="mh-tube-ctrl-group mh-tube-ctrl--wide">
-                    <MenuButton
-                        menu=menu
-                        which=PlayerMenu::Speed
-                        icon=IconName::Gauge
-                        label=Signal::derive(move || {
-                            format!("Speed: {}×", tube.device_prefs.with(|p| p.playback_rate))
-                        })
-                        disabled=Signal::derive(|| false)
-                    >
-                        {move || {
-                            PLAYBACK_RATES
-                                .iter()
-                                .map(|rate| {
-                                    let rate = *rate;
-                                    let label = if (rate - 1.0).abs() < f64::EPSILON {
-                                        "Normal".to_string()
-                                    } else {
-                                        format!("{rate}×")
-                                    };
-                                    view! {
-                                        <MenuItem
-                                            label=label
-                                            checked=Signal::derive(move || {
-                                                (tube.device_prefs.with(|p| p.playback_rate) - rate).abs() < 0.001
-                                            })
-                                            on_select=Callback::new(move |_| tube.set_rate(rate))
-                                            menu=menu
-                                        />
-                                    }
-                                })
-                                .collect_view()
-                        }}
-                    </MenuButton>
-                </span>
                 <MenuButton
                     menu=menu
                     which=PlayerMenu::Captions
@@ -1729,15 +1955,165 @@ fn PlayerControls(
                             .collect_view()
                     }}
                 </MenuButton>
-                <Show when=has_video_variants>
-                    <span class="mh-tube-ctrl-group mh-tube-ctrl--wide">
-                        <MenuButton
-                            menu=menu
-                            which=PlayerMenu::Quality
-                            icon=IconName::SlidersHorizontal
-                            label=quality_label
-                            disabled=Signal::derive(audio_only_target)
-                        >
+                <MenuButton
+                    menu=menu
+                    which=PlayerMenu::Settings(TubeSettingsView::Root)
+                    icon=IconName::Settings
+                    label=Signal::derive(move || {
+                        settings_button_label(tube.party.with(Option::is_some)).to_string()
+                    })
+                    popover_label=settings_popover_label
+                    disabled=Signal::derive(|| false)
+                    active_dot=Signal::derive(move || tube.party.with(Option::is_some))
+                    popover_ref=settings_popover_ref
+                >
+                    {move || match settings_view() {
+                        TubeSettingsView::Root => view! {
+                            <MenuNavItem
+                                label="Playback speed"
+                                icon=IconName::Gauge
+                                submenu_key="speed"
+                                value=speed_value
+                                on_open=Callback::new(move |()| {
+                                    menu.set(Some(PlayerMenu::Settings(TubeSettingsView::Speed)));
+                                })
+                            />
+                            <Show when=has_video_variants>
+                                <MenuNavItem
+                                    label="Quality"
+                                    icon=IconName::SlidersHorizontal
+                                    submenu_key="quality"
+                                    value=quality_value
+                                    disabled=Signal::derive(audio_only_target)
+                                    on_open=Callback::new(move |()| {
+                                        menu.set(Some(PlayerMenu::Settings(TubeSettingsView::Quality)));
+                                    })
+                                />
+                            </Show>
+                            <Show when=has_audio_tracks>
+                                <MenuNavItem
+                                    label="Audio track"
+                                    icon=IconName::Globe
+                                    submenu_key="audio"
+                                    value=audio_value
+                                    disabled=Signal::derive(audio_only_target)
+                                    on_open=Callback::new(move |()| {
+                                        menu.set(Some(PlayerMenu::Settings(TubeSettingsView::Audio)));
+                                    })
+                                />
+                            </Show>
+                            <div class="mh-tube-menu-sep" role="separator"></div>
+                            <MenuItem
+                                label="Audio only"
+                                icon=IconName::AudioLines
+                                role="menuitemcheckbox"
+                                checked=Signal::derive(move || tube.device_prefs.with(|p| p.audio_only))
+                                on_select=Callback::new(move |_| {
+                                    let next = !tube.device_prefs.with_untracked(|p| p.audio_only);
+                                    tube.set_audio_only(next);
+                                })
+                                menu=menu
+                            />
+                            <MenuItem
+                                label="Picture-in-Picture"
+                                icon=IconName::PictureInPicture2
+                                role="menuitemcheckbox"
+                                checked=Signal::derive(move || tube.in_pip.get())
+                                on_select=Callback::new(move |_| toggle_pip(tube))
+                                menu=menu
+                            />
+                            <MenuItem
+                                label="Watch party"
+                                icon=IconName::Users
+                                role="menuitemcheckbox"
+                                checked=Signal::derive(move || tube.party_open.get())
+                                on_select=Callback::new(move |_| {
+                                    tube.queue_open.set(false);
+                                    tube.party_open.update(|o| *o = !*o);
+                                })
+                                menu=menu
+                            />
+                            <MenuItem
+                                label="Up next queue"
+                                icon=IconName::ListVideo
+                                extra_class="mh-tube-menu-mobile-only"
+                                role="menuitemcheckbox"
+                                checked=Signal::derive(move || tube.queue_open.get())
+                                on_select=Callback::new(move |_| {
+                                    tube.party_open.set(false);
+                                    tube.queue_open.update(|o| *o = !*o);
+                                })
+                                menu=menu
+                            />
+                            <MenuItem
+                                label="Wide player"
+                                icon=IconName::RectangleHorizontal
+                                extra_class="mh-tube-menu-wide-only"
+                                role="menuitemcheckbox"
+                                checked=Signal::derive(move || tube.device_prefs.with(|p| p.theater_mode))
+                                on_select=Callback::new(move |_| {
+                                    let wide = tube.device_prefs.with_untracked(|p| p.theater_mode);
+                                    tube.set_wide(!wide);
+                                })
+                                menu=menu
+                            />
+                            <div class="mh-tube-menu-sep mh-tube-menu-tablet-only" role="separator"></div>
+                            <MenuItem
+                                label="Previous video"
+                                icon=IconName::SkipBack
+                                extra_class="mh-tube-menu-tablet-only"
+                                role="menuitem"
+                                checked=Signal::derive(|| false)
+                                on_select=Callback::new(move |_| tube.prev())
+                                menu=menu
+                            />
+                            <MenuItem
+                                label="Next video"
+                                icon=IconName::SkipForward
+                                extra_class="mh-tube-menu-tablet-only"
+                                role="menuitem"
+                                checked=Signal::derive(|| false)
+                                disabled=Signal::derive(move || !tube.has_next())
+                                on_select=Callback::new(move |_| tube.next())
+                                menu=menu
+                            />
+                            <div class="mh-tube-menu-sep" role="separator"></div>
+                            <MenuItem
+                                label="Submit SponsorBlock segment"
+                                icon=IconName::Flag
+                                role="menuitem"
+                                checked=Signal::derive(|| false)
+                                on_select=Callback::new(move |_| {
+                                    tube.pause();
+                                    tube.sb_submit_open.set(true);
+                                })
+                                menu=menu
+                            />
+                        }
+                        .into_any(),
+                        TubeSettingsView::Speed => view! {
+                            <SubmenuHeader title="Playback speed" on_back=back_to_root />
+                            {PLAYBACK_RATES
+                                .iter()
+                                .map(|rate| {
+                                    let rate = *rate;
+                                    let label = speed_value_label(rate);
+                                    view! {
+                                        <MenuItem
+                                            label=label
+                                            checked=Signal::derive(move || {
+                                                (tube.device_prefs.with(|p| p.playback_rate) - rate).abs() < 0.001
+                                            })
+                                            on_select=Callback::new(move |_| tube.set_rate(rate))
+                                            menu=menu
+                                        />
+                                    }
+                                })
+                                .collect_view()}
+                        }
+                        .into_any(),
+                        TubeSettingsView::Quality => view! {
+                            <SubmenuHeader title="Quality" on_back=back_to_root />
                             <MenuItem
                                 label="Auto"
                                 checked=Signal::derive(move || tube.abr_auto.get())
@@ -1749,12 +2125,7 @@ fn PlayerControls(
                                     .into_iter()
                                     .map(|v| {
                                         let id = v.id;
-                                        let codec = v.codec_family();
-                                        let label = if codec.is_empty() {
-                                            v.quality_label()
-                                        } else {
-                                            format!("{} · {codec}", v.quality_label())
-                                        };
+                                        let label = quality_option_label(&v);
                                         let (h, fps) = (v.height, v.high_frame_rate());
                                         view! {
                                             <MenuItem
@@ -1773,39 +2144,10 @@ fn PlayerControls(
                                     })
                                     .collect_view()
                             }}
-                        </MenuButton>
-                    </span>
-                </Show>
-                <Show when=has_audio_tracks>
-                    <span class="mh-tube-ctrl-group mh-tube-ctrl--wide">
-                        <MenuButton
-                            menu=menu
-                            which=PlayerMenu::Audio
-                            icon=IconName::Globe
-                            label=Signal::derive(move || {
-                                let active_id = tube.audio_track_id.get();
-                                let active_label = tube.watch.with(|w| {
-                                    let w = w.as_ref()?;
-                                    let track = active_id
-                                        .as_deref()
-                                        .and_then(|id| w.audio_tracks.iter().find(|t| t.id == id))
-                                        .or_else(|| {
-                                            let pref_lang =
-                                                tube.prefs.with(|e| e.prefs.audio_lang.clone());
-                                            preferred_audio_track(
-                                                &w.audio_tracks,
-                                                pref_lang.as_deref(),
-                                            )
-                                        })?;
-                                    Some(audio_track_menu_label(track))
-                                });
-                                match active_label.or_else(|| tube.audio_lang.get()) {
-                                    Some(name) => format!("Audio track: {name}"),
-                                    None => "Audio track: English".to_string(),
-                                }
-                            })
-                            disabled=Signal::derive(audio_only_target)
-                        >
+                        }
+                        .into_any(),
+                        TubeSettingsView::Audio => view! {
+                            <SubmenuHeader title="Audio track" on_back=back_to_root />
                             {move || {
                                 let tracks = tube.watch
                                     .with(|w| w.as_ref().map(|w| w.audio_tracks.clone()).unwrap_or_default());
@@ -1835,9 +2177,10 @@ fn PlayerControls(
                                     })
                                     .collect_view()
                             }}
-                        </MenuButton>
-                    </span>
-                </Show>
+                        }
+                        .into_any(),
+                    }}
+                </MenuButton>
                 <span class="mh-tube-ctrl-sep mh-tube-ctrl--desktop" aria-hidden="true"></span>
                 <button
                     type="button"
@@ -1855,245 +2198,29 @@ fn PlayerControls(
                 >
                     <Icon name=IconName::ListVideo />
                 </button>
-                <button
-                    type="button"
-                    class="af-v2-icon-btn mh-tube-ctrl--desktop mh-tube-has-dot"
-                    aria-pressed=move || tube.party_open.get().to_string()
-                    aria-label=move || {
-                        tube.party
-                            .with(|p| p.as_ref().map(|r| format!("Watch party {}", r.code)))
-                            .unwrap_or_else(|| "Watch party".to_string())
-                    }
-                    title="Watch party"
-                    data-active=move || tube.party.with(Option::is_some).to_string()
-                    on:click=move |_| {
-                        menu.set(None);
-                        tube.queue_open.set(false);
-                        tube.party_open.update(|o| *o = !*o);
-                    }
-                >
-                    <Icon name=IconName::Users />
-                    <Show when=move || tube.party.with(Option::is_some)>
-                        <span class="mh-tube-live-dot" aria-hidden="true"></span>
-                    </Show>
-                </button>
-                <MenuButton
-                    menu=menu
-                    which=PlayerMenu::Settings
-                    icon=IconName::Settings
-                    label=Signal::derive(move || {
-                        if tube.party.with(Option::is_some) {
-                            "More player options (watch party active)".to_string()
-                        } else {
-                            "More player options".to_string()
+                <Show when=move || tube.party.with(Option::is_some)>
+                    <span class="mh-tube-ctrl-sep mh-tube-ctrl--desktop" aria-hidden="true"></span>
+                    <button
+                        type="button"
+                        class="af-v2-icon-btn mh-tube-ctrl--desktop mh-tube-has-dot"
+                        aria-pressed=move || tube.party_open.get().to_string()
+                        aria-label=move || {
+                            tube.party
+                                .with(|p| p.as_ref().map(|r| format!("Watch party {}", r.code)))
+                                .unwrap_or_else(|| "Watch party".to_string())
                         }
-                    })
-                    disabled=Signal::derive(|| false)
-                    active_dot=Signal::derive(move || tube.party.with(Option::is_some))
-                >
-                    <MenuItem
-                        label="Audio only"
-                        icon=IconName::AudioLines
-                        role="menuitemcheckbox"
-                        checked=Signal::derive(move || tube.device_prefs.with(|p| p.audio_only))
-                        on_select=Callback::new(move |_| {
-                            let next = !tube.device_prefs.with_untracked(|p| p.audio_only);
-                            tube.set_audio_only(next);
-                        })
-                        menu=menu
-                    />
-                    <MenuItem
-                        label="Picture-in-Picture"
-                        icon=IconName::PictureInPicture2
-                        role="menuitemcheckbox"
-                        checked=Signal::derive(move || tube.in_pip.get())
-                        on_select=Callback::new(move |_| toggle_pip(tube))
-                        menu=menu
-                    />
-                    <MenuItem
-                        label="Up next queue"
-                        icon=IconName::ListVideo
-                        extra_class="mh-tube-menu-mobile-only"
-                        role="menuitemcheckbox"
-                        checked=Signal::derive(move || tube.queue_open.get())
-                        on_select=Callback::new(move |_| {
-                            tube.party_open.set(false);
-                            tube.queue_open.update(|o| *o = !*o);
-                        })
-                        menu=menu
-                    />
-                    <MenuItem
-                        label="Wide player"
-                        icon=IconName::Monitor
-                        extra_class="mh-tube-menu-wide-only"
-                        role="menuitemcheckbox"
-                        checked=Signal::derive(move || tube.device_prefs.with(|p| p.theater_mode))
-                        on_select=Callback::new(move |_| {
-                            let wide = tube.device_prefs.with_untracked(|p| p.theater_mode);
-                            tube.set_wide(!wide);
-                        })
-                        menu=menu
-                    />
-                    <MenuItem
-                        label="Watch party"
-                        icon=IconName::Users
-                        extra_class="mh-tube-menu-tablet-only"
-                        role="menuitemcheckbox"
-                        checked=Signal::derive(move || tube.party_open.get())
-                        on_select=Callback::new(move |_| {
+                        title="Watch party"
+                        data-active="true"
+                        on:click=move |_| {
+                            menu.set(None);
                             tube.queue_open.set(false);
                             tube.party_open.update(|o| *o = !*o);
-                        })
-                        menu=menu
-                    />
-                    <div class="mh-tube-menu-sep mh-tube-menu-laptop-only" role="separator"></div>
-                    <div class="mh-tube-menu-speed mh-tube-menu-laptop-only">
-                        <span class="mh-tube-menu-speed-label">
-                            <Icon name=IconName::Gauge class="af-icon--sm" />
-                            "Speed"
-                        </span>
-                        <div class="af-v2-seg" role="group" aria-label="Playback speed">
-                            {[1.0_f64, 1.25, 1.5, 2.0]
-                                .into_iter()
-                                .map(|rate| {
-                                    let text = if (rate - 1.0).abs() < f64::EPSILON {
-                                        "1×".to_string()
-                                    } else {
-                                        format!("{rate}×")
-                                    };
-                                    view! {
-                                        <button
-                                            type="button"
-                                            class="af-v2-seg-btn"
-                                            class:af-v2-seg-btn--active=move || {
-                                                (tube.device_prefs.with(|p| p.playback_rate) - rate).abs() < 0.001
-                                            }
-                                            aria-pressed=move || {
-                                                ((tube.device_prefs.with(|p| p.playback_rate) - rate).abs() < 0.001).to_string()
-                                            }
-                                            on:click=move |_| tube.set_rate(rate)
-                                        >
-                                            {text}
-                                        </button>
-                                    }
-                                })
-                                .collect_view()}
-                        </div>
-                    </div>
-                    <Show when=has_video_variants>
-                        <div class="mh-tube-menu-sep mh-tube-menu-laptop-only" role="separator"></div>
-                        <span class="mh-tube-menu-speed-label mh-tube-menu-laptop-only mh-tube-menu-group-label">
-                            <Icon name=IconName::SlidersHorizontal class="af-icon--sm" />
-                            "Quality"
-                        </span>
-                        <MenuItem
-                            label="Auto"
-                            extra_class="mh-tube-menu-laptop-only"
-                            checked=Signal::derive(move || tube.abr_auto.get())
-                            on_select=Callback::new(move |_| tube.select_quality(None))
-                            menu=menu
-                        />
-                        {move || {
-                            ladder()
-                                .into_iter()
-                                .map(|v| {
-                                    let id = v.id;
-                                    let codec = v.codec_family();
-                                    let label = if codec.is_empty() {
-                                        v.quality_label()
-                                    } else {
-                                        format!("{} · {codec}", v.quality_label())
-                                    };
-                                    let (h, fps) = (v.height, v.high_frame_rate());
-                                    view! {
-                                        <MenuItem
-                                            label=label
-                                            extra_class="mh-tube-menu-laptop-only"
-                                            checked=Signal::derive(move || {
-                                                !tube.abr_auto.get()
-                                                    && tube
-                                                        .active_variant
-                                                        .get()
-                                                        .is_some_and(|a| a.height == h && a.high_frame_rate() == fps)
-                                            })
-                                            on_select=Callback::new(move |_| tube.select_quality(Some(id)))
-                                            menu=menu
-                                        />
-                                    }
-                                })
-                                .collect_view()
-                        }}
-                    </Show>
-                    <Show when=has_audio_tracks>
-                        <div class="mh-tube-menu-sep mh-tube-menu-laptop-only" role="separator"></div>
-                        <span class="mh-tube-menu-speed-label mh-tube-menu-laptop-only mh-tube-menu-group-label">
-                            <Icon name=IconName::Globe class="af-icon--sm" />
-                            "Audio track"
-                        </span>
-                        {move || {
-                            let tracks = tube.watch
-                                .with(|w| w.as_ref().map(|w| w.audio_tracks.clone()).unwrap_or_default());
-                            let pref_lang = tube.prefs.with(|e| e.prefs.audio_lang.clone());
-                            let default_id = preferred_audio_track(&tracks, pref_lang.as_deref())
-                                .map(|t| t.id.clone());
-                            tracks
-                                .into_iter()
-                                .map(|t| {
-                                    let id_for_check = t.id.clone();
-                                    let default_id = default_id.clone();
-                                    let label = audio_track_menu_label(&t);
-                                    let track_for_select = t.clone();
-                                    view! {
-                                        <MenuItem
-                                            label=label
-                                            extra_class="mh-tube-menu-laptop-only"
-                                            checked=Signal::derive(move || {
-                                                match tube.audio_track_id.get() {
-                                                    Some(cur) => cur == id_for_check,
-                                                    None => default_id.as_deref() == Some(id_for_check.as_str()),
-                                                }
-                                            })
-                                            on_select=Callback::new(move |_| tube.select_audio_track(track_for_select.clone()))
-                                            menu=menu
-                                        />
-                                    }
-                                })
-                                .collect_view()
-                        }}
-                    </Show>
-                    <div class="mh-tube-menu-sep mh-tube-menu-tablet-only" role="separator"></div>
-                    <MenuItem
-                        label="Previous video"
-                        icon=IconName::SkipBack
-                        extra_class="mh-tube-menu-tablet-only"
-                        role="menuitem"
-                        checked=Signal::derive(|| false)
-                        on_select=Callback::new(move |_| tube.prev())
-                        menu=menu
-                    />
-                    <MenuItem
-                        label="Next video"
-                        icon=IconName::SkipForward
-                        extra_class="mh-tube-menu-tablet-only"
-                        role="menuitem"
-                        checked=Signal::derive(|| false)
-                        disabled=Signal::derive(move || !tube.has_next())
-                        on_select=Callback::new(move |_| tube.next())
-                        menu=menu
-                    />
-                    <div class="mh-tube-menu-sep" role="separator"></div>
-                    <MenuItem
-                        label="Submit SponsorBlock segment"
-                        icon=IconName::Flag
-                        role="menuitem"
-                        checked=Signal::derive(|| false)
-                        on_select=Callback::new(move |_| {
-                            tube.pause();
-                            tube.sb_submit_open.set(true);
-                        })
-                        menu=menu
-                    />
-                </MenuButton>
+                        }
+                    >
+                        <Icon name=IconName::Users />
+                        <span class="mh-tube-live-dot" aria-hidden="true"></span>
+                    </button>
+                </Show>
                 <span class="mh-tube-ctrl-sep mh-tube-ctrl--desktop" aria-hidden="true"></span>
                 <button
                     type="button"
@@ -2106,7 +2233,7 @@ fn PlayerControls(
                         tube.set_wide(!wide);
                     }
                 >
-                    <Icon name=IconName::Monitor />
+                    <Icon name=IconName::RectangleHorizontal />
                 </button>
                 <button
                     type="button"
@@ -2115,7 +2242,7 @@ fn PlayerControls(
                     title="Mini player (i)"
                     on:click=move |_| tube.minimize()
                 >
-                    <Icon name=IconName::Minimize2 />
+                    <Icon name=IconName::PictureInPicture />
                 </button>
                 <button
                     type="button"
@@ -2890,5 +3017,110 @@ mod tests {
     fn css_urls_are_quoted() {
         assert_eq!(css_url("/a.jpg?sig=1"), "url(\"/a.jpg?sig=1\")");
         assert_eq!(css_url("/a\"b"), "url(\"/a\\\"b\")");
+    }
+
+    #[test]
+    fn settings_menu_anchor_matching_and_escape_navigation() {
+        let root = PlayerMenu::Settings(TubeSettingsView::Root);
+        let speed = PlayerMenu::Settings(TubeSettingsView::Speed);
+        let quality = PlayerMenu::Settings(TubeSettingsView::Quality);
+        let audio = PlayerMenu::Settings(TubeSettingsView::Audio);
+
+        for view in [root, speed, quality, audio] {
+            assert!(view.matches_anchor(root));
+            assert!(!view.matches_anchor(PlayerMenu::Captions));
+        }
+        assert!(PlayerMenu::Captions.matches_anchor(PlayerMenu::Captions));
+        assert!(!PlayerMenu::Captions.matches_anchor(root));
+
+        assert_eq!(speed.escape_next(), Some(root));
+        assert_eq!(quality.escape_next(), Some(root));
+        assert_eq!(audio.escape_next(), Some(root));
+        assert_eq!(root.escape_next(), None);
+        assert_eq!(PlayerMenu::Captions.escape_next(), None);
+
+        assert_eq!(TubeSettingsView::Root.aria_label(), "Settings");
+        assert_eq!(TubeSettingsView::Speed.aria_label(), "Playback speed");
+        assert_eq!(TubeSettingsView::Quality.aria_label(), "Quality");
+        assert_eq!(TubeSettingsView::Audio.aria_label(), "Audio track");
+
+        assert_eq!(TubeSettingsView::Root.root_row_selector(), None);
+        assert_eq!(
+            TubeSettingsView::Speed.root_row_selector(),
+            Some("[data-tube-submenu='speed']")
+        );
+        assert_eq!(
+            TubeSettingsView::Quality.root_row_selector(),
+            Some("[data-tube-submenu='quality']")
+        );
+        assert_eq!(
+            TubeSettingsView::Audio.root_row_selector(),
+            Some("[data-tube-submenu='audio']")
+        );
+    }
+
+    #[test]
+    fn settings_value_labels_format_speed_quality_and_audio() {
+        assert_eq!(speed_value_label(1.0), "Normal");
+        assert_eq!(speed_value_label(0.5), "0.5×");
+        assert_eq!(speed_value_label(1.25), "1.25×");
+        assert_eq!(speed_value_label(1.5), "1.5×");
+        assert_eq!(speed_value_label(2.0), "2×");
+
+        assert_eq!(quality_value_label(true, Some("1080p")), "Auto (1080p)");
+        assert_eq!(quality_value_label(true, Some("1080p60")), "Auto (1080p60)");
+        assert_eq!(quality_value_label(true, None), "Auto");
+        assert_eq!(quality_value_label(true, Some("  ")), "Auto");
+        assert_eq!(quality_value_label(false, Some("720p")), "720p");
+        assert_eq!(quality_value_label(false, None), "Auto");
+
+        let vp9_4k = ShakaVariantInfo {
+            height: 2160,
+            frame_rate: 60.0,
+            video_codec: "vp9".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(quality_option_label(&vp9_4k), "2160p60 · VP9");
+        let unknown_720 = ShakaVariantInfo {
+            height: 720,
+            frame_rate: 30.0,
+            video_codec: String::new(),
+            ..Default::default()
+        };
+        assert_eq!(quality_option_label(&unknown_720), "720p");
+
+        let tracks = vec![
+            TubeAudioTrackOption {
+                id: "en.original".to_string(),
+                lang: "en".to_string(),
+                label: "English".to_string(),
+                is_original: true,
+                is_drc: false,
+            },
+            TubeAudioTrackOption {
+                id: "es.dub".to_string(),
+                lang: "es".to_string(),
+                label: "Spanish".to_string(),
+                is_original: false,
+                is_drc: false,
+            },
+        ];
+        assert_eq!(
+            audio_track_value_label(&tracks, Some("es.dub"), None, None),
+            "Spanish"
+        );
+        assert_eq!(
+            audio_track_value_label(&tracks, None, None, None),
+            "English (original)"
+        );
+        assert_eq!(
+            audio_track_value_label(&tracks, None, Some("es"), None),
+            "Spanish"
+        );
+        assert_eq!(audio_track_value_label(&[], None, None, Some("fr")), "fr");
+        assert_eq!(audio_track_value_label(&[], None, None, None), "English");
+
+        assert_eq!(settings_button_label(false), "Settings");
+        assert_eq!(settings_button_label(true), "Settings (watch party active)");
     }
 }
