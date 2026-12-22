@@ -2,7 +2,7 @@
 
 use super::parse::{
     badge_styles, best_thumbnail, browse_id_of, collect_items, find_all, find_continuation_token,
-    find_key, handle_of, parse_count, text, text_at,
+    find_key, handle_of, is_artist_badged, parse_count, text, text_at,
 };
 use crate::error::YouTubeError;
 use mchub_models::{
@@ -132,6 +132,7 @@ pub fn parse_channel_header(json: &Value) -> (TubeChannelSummary, Option<String>
         channel.verified = badge_styles(c4, "badges")
             .iter()
             .any(|b| b.contains("VERIFIED"));
+        channel.is_artist = is_artist_badged(c4, "badges");
     }
     if let Some(page) = json.pointer("/header/pageHeaderRenderer") {
         let vm = page.pointer("/content/pageHeaderViewModel");
@@ -172,6 +173,10 @@ pub fn parse_channel_header(json: &Value) -> (TubeChannelSummary, Option<String>
             if title_attachments.contains("check_circle") || title_attachments.contains("verified")
             {
                 channel.verified = true;
+            }
+            // Official artists carry a music note where other verified channels have a tick.
+            if title_attachments.contains("audio_badge") {
+                channel.is_artist = true;
             }
         }
     }
@@ -687,6 +692,39 @@ mod tests {
             &json!({"endpoint": {"urlEndpoint": {"url": "https://x"}}})
         )
         .is_err());
+    }
+
+    #[test]
+    fn channel_header_artist_badges() {
+        fn page_header(image: Option<&str>) -> Value {
+            let mut title = json!({"content": "Paper Lanterns"});
+            if let Some(image) = image {
+                title["attachmentRuns"] = json!([{"element": {"type": {"imageType": {"image": {
+                    "sources": [{"clientResource": {"imageName": image}}]
+                }}}}}]);
+            }
+            json!({"header": {"pageHeaderRenderer": {"content": {"pageHeaderViewModel": {
+                "title": {"dynamicTextViewModel": {"text": title}}
+            }}}}})
+        }
+        let channel = |json: &Value| parse_channel_header(json).0;
+
+        assert!(channel(&page_header(Some("AUDIO_BADGE"))).is_artist);
+        let ticked = channel(&page_header(Some("CHECK_CIRCLE_FILLED")));
+        assert!(ticked.verified && !ticked.is_artist);
+        let plain = channel(&page_header(None));
+        assert!(!plain.verified && !plain.is_artist);
+
+        let legacy = |style: &str| {
+            json!({"header": {"c4TabbedHeaderRenderer": {
+                "title": "Paper Lanterns",
+                "badges": [{"metadataBadgeRenderer": {"style": style}}]
+            }}})
+        };
+        let artist = channel(&legacy("BADGE_STYLE_TYPE_VERIFIED_ARTIST"));
+        assert!(artist.verified && artist.is_artist);
+        let ticked = channel(&legacy("BADGE_STYLE_TYPE_VERIFIED"));
+        assert!(ticked.verified && !ticked.is_artist);
     }
 
     #[test]
