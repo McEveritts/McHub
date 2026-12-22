@@ -42,7 +42,7 @@ const PLAYER_JS_KEEP: i64 = 4;
 const JSC_RESULT_MAX_AGE_SECS: i64 = 30 * 86_400;
 const BRANDING_PRUNE_AGE_SECS: i64 = 7 * 86_400;
 
-const CACHE_TABLES: [&str; 10] = [
+const CACHE_TABLES: [&str; 11] = [
     "visitor_session",
     "player_cache",
     "player_js",
@@ -53,6 +53,7 @@ const CACHE_TABLES: [&str; 10] = [
     "tube_channels",
     "tube_videos",
     "tube_branding_cache",
+    "tube_channel_kinds",
 ];
 
 const CACHE_SCHEMA: &str = "
@@ -143,6 +144,13 @@ CREATE TABLE IF NOT EXISTS tube_branding_cache (
     dearrow_fetched_at INTEGER,
     dislikes_fetched_at INTEGER
 );
+CREATE TABLE IF NOT EXISTS tube_channel_kinds (
+    channel_id TEXT PRIMARY KEY,
+    kind TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at INTEGER NOT NULL DEFAULT 0,
+    checked_at INTEGER
+) WITHOUT ROWID;
 ";
 
 #[derive(Debug)]

@@ -14,9 +14,10 @@ use crate::crypto::Crypto;
 use crate::error::ApiResult;
 use mchub_models::{
     SponsorSegment, TubeAudioTrackOption, TubeCaptionTrack, TubeChannelDetail, TubeChannelSummary,
-    TubeChapter, TubeComment, TubeCommentsResponse, TubeQualityOption, TubeRemotePlaylistDetail,
-    TubeRemotePlaylistSummary, TubeSearchItem, TubeSearchResponse, TubeStoryboardSpec,
-    TubeSuggestionsResponse, TubeVideoKind, TubeVideoSummary, TubeWatchResponse,
+    TubeChapter, TubeComment, TubeCommentsResponse, TubeImportKind, TubeQualityOption,
+    TubeRemotePlaylistDetail, TubeRemotePlaylistSummary, TubeSearchItem, TubeSearchResponse,
+    TubeStoryboardSpec, TubeSuggestionsResponse, TubeVideoKind, TubeVideoSummary,
+    TubeWatchResponse,
 };
 
 pub use super::signed_img_url;
@@ -739,6 +740,24 @@ fn stable_hash(input: &str) -> u64 {
     input.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |acc, b| {
         (acc ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
     })
+}
+
+/// Demo stand-in for an official artist lookup: the catalog channels are fixed, any other id
+/// gets a stable made-up answer (about 70% artists, 28% others, 2% gone).
+pub fn demo_channel_kind(channel_id: &str) -> TubeImportKind {
+    if let Some((_, channel)) = find_channel(channel_id) {
+        return if channel.name == "Synth Garden" {
+            TubeImportKind::Artist
+        } else {
+            TubeImportKind::Other
+        };
+    }
+    // The high half: FNV's low bits barely differ between similar ids.
+    match (stable_hash(channel_id) >> 32) % 100 {
+        0..70 => TubeImportKind::Artist,
+        70..98 => TubeImportKind::Other,
+        _ => TubeImportKind::Unavailable,
+    }
 }
 
 fn format_count(n: u64) -> String {
@@ -1524,6 +1543,27 @@ mod tests {
 
     fn crypto() -> Crypto {
         crate::tube::test_crypto()
+    }
+
+    #[test]
+    fn demo_channel_kinds_are_stable_and_mostly_artists() {
+        for c in CHANNELS {
+            let expected = if c.name == "Synth Garden" {
+                TubeImportKind::Artist
+            } else {
+                TubeImportKind::Other
+            };
+            assert_eq!(demo_channel_kind(c.id), expected, "{}", c.name);
+        }
+        let mut counts = std::collections::HashMap::new();
+        for n in 0..10_000 {
+            let id = format!("UC{n:022}");
+            assert_eq!(demo_channel_kind(&id), demo_channel_kind(&id));
+            *counts.entry(demo_channel_kind(&id)).or_insert(0) += 1;
+        }
+        assert!((6_700..7_300).contains(&counts[&TubeImportKind::Artist]));
+        assert!((2_500..3_100).contains(&counts[&TubeImportKind::Other]));
+        assert!((100..300).contains(&counts[&TubeImportKind::Unavailable]));
     }
 
     #[test]
