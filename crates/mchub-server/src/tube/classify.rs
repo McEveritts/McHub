@@ -25,3 +25,8 @@ impl ImportClassifier {
 pub async fn run_import_classifier(_state: Arc<AppState>, mut shutdown_rx: watch::Receiver<bool>) {
     let _ = shutdown_rx.wait_for(|v| *v).await;
 }
+
+/// True while lookups are held back by upstream rate limits or bot checks.
+pub fn check_paused(_state: &AppState) -> bool {
+    false
+}
