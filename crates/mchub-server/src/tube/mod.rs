@@ -5,6 +5,8 @@
 //! - [`account`]: per-user state in `mchub.sqlite` (subscriptions, groups, history, playlists, prefs).
 //! - [`sponsorblock`]: privacy-preserving SponsorBlock lookups, votes and submissions.
 //! - [`dearrow`]: DeArrow titles/thumbnails and Return YouTube Dislike counts.
+//! - [`import_review`]: pending subscription import review (storage + handlers).
+//! - [`channel_kinds`] / [`classify`]: official-artist lookup results and their background worker.
 //! - [`filters`]: server-side clutter / content filter engine.
 //! - [`party`]: in-memory real-time watch parties.
 //! - [`archive`]: "Save to Jellyfin" archival jobs.
@@ -17,10 +19,13 @@
 pub mod account;
 pub mod archive;
 pub mod cache;
+pub mod channel_kinds;
+pub mod classify;
 pub mod dearrow;
 pub mod demo;
 pub mod feed;
 pub mod filters;
+pub mod import_review;
 pub mod party;
 pub mod proxy;
 pub mod routes;

@@ -555,7 +555,7 @@ impl TubeCache {
         &self.path
     }
 
-    fn conn(&self) -> ApiResult<PooledConnection<SqliteConnectionManager>> {
+    pub(super) fn conn(&self) -> ApiResult<PooledConnection<SqliteConnectionManager>> {
         self.pool.get().map_err(ApiError::from)
     }
 

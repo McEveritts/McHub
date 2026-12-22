@@ -790,6 +790,7 @@ fn channel_summary(crypto: &Crypto, channel: &DemoChannel) -> TubeChannelSummary
         handle: Some(channel.handle.to_string()),
         avatar_url: Some(signed_img_url(crypto, IMG_KIND_DEMO_AVATAR, channel.id)),
         verified: channel.verified,
+        is_artist: false,
         subscriber_count_text: Some(channel.subscribers.to_string()),
         description_snippet: Some(channel.description.to_string()),
         subscribed: false,

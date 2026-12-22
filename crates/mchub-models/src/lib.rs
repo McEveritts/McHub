@@ -1562,6 +1562,8 @@ pub enum WsServerEvent {
         room_json: String,
     },
     TubeSubscriptionsChanged,
+    /// The user's pending import review was replaced, imported, discarded, or gained lookups.
+    TubeImportReviewChanged,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]

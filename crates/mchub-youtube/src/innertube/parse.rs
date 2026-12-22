@@ -688,6 +688,7 @@ pub fn parse_channel_renderer(v: &Value) -> Option<TubeChannelSummary> {
         handle,
         avatar_url: v.get("thumbnail").and_then(best_thumbnail),
         verified: is_verified(v),
+        is_artist: false,
         subscriber_count_text,
         description_snippet: v.get("descriptionSnippet").and_then(text),
         subscribed: false,
