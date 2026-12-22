@@ -1834,8 +1834,8 @@ async fn tube_subscriptions_manager_snapshot_bulk_delete_all_restore_and_ws() {
 // Subscription import review
 // =============================================================================================
 //
-// Nothing here runs the classifier, so every non-Topic channel stays unchecked. Grouping by
-// lookup result is covered by the unit tests in `tube/import_review.rs`.
+// Only `tube_import_review_runs_with_the_background_classifier` runs the classifier; in the
+// other tests every non-Topic channel stays unchecked.
 
 const ALEX_ID: &str = "demo-alex";
 const REVIEW: &str = "/api/hub/tube/import/review";
@@ -2098,6 +2098,91 @@ async fn tube_import_review_selection_and_partial_import() {
     assert_eq!(done.still_checking, 0);
     assert_eq!(pending_review(&alex).await, None);
     assert_eq!(review_rows_stored(&srv, ALEX_ID), (0, 0));
+}
+
+#[tokio::test]
+async fn tube_import_review_runs_with_the_background_classifier() {
+    let srv = spawn_demo_server().await;
+    let alex = User::login(&srv, "alex", "demo").await;
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let worker = tokio::spawn(mchub_server::tube::classify::run_import_classifier(
+        std::sync::Arc::clone(&srv.state),
+        shutdown_rx,
+    ));
+    let mut ws = connect_ws(&alex).await;
+
+    // The worker is already idle, so finishing in time also proves that a new review wakes it.
+    let review = start_review(&alex, 0..40).await;
+    assert_eq!((review.status.to_check, review.status.checked), (30, 0));
+    let classified = loop {
+        wait_for_ws_event(&mut ws, |ev| {
+            matches!(ev, WsServerEvent::TubeImportReviewChanged)
+        })
+        .await;
+        let review = pending_review(&alex).await.expect("review");
+        if review.status.checked == review.status.to_check {
+            break review;
+        }
+    };
+    assert!(!classified.status.check_paused);
+    let of_kind = |kind: TubeImportKind| -> Vec<String> {
+        classified
+            .items
+            .iter()
+            .filter(|i| i.kind == kind)
+            .map(|i| i.channel_id.clone())
+            .collect()
+    };
+    assert_eq!(of_kind(TubeImportKind::Topic).len(), 10);
+    assert!(of_kind(TubeImportKind::Unchecked).is_empty());
+    let artists = of_kind(TubeImportKind::Artist);
+    let others = of_kind(TubeImportKind::Other);
+    assert!(!artists.is_empty() && !others.is_empty());
+    let ticked: Vec<String> = classified
+        .items
+        .iter()
+        .filter(|i| i.is_selected(&classified.defaults))
+        .map(|i| i.channel_id.clone())
+        .collect();
+    assert_eq!(ticked, others, "only ordinary channels start ticked");
+
+    // Ticking the artists as a group clears the override made inside it.
+    for selection in [
+        json!({ "type": "channels", "channel_ids": [artists[0]], "selected": false }),
+        json!({ "type": "group", "kind": "artist", "selected": true }),
+    ] {
+        let body = json!({ "review_id": review.review_id, "selection": selection });
+        let resp = alex.send(Method::POST, REVIEW_SELECTION, Some(body)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+    let toggled = pending_review(&alex).await.expect("review");
+    assert!(toggled
+        .items
+        .iter()
+        .filter(|i| i.kind == TubeImportKind::Artist)
+        .all(|i| i.is_selected(&toggled.defaults)));
+
+    // Nothing is left to look up, so importing closes the review.
+    let done: TubeImportReviewCommitResult = serde_json::from_value(
+        commit_review(&alex, &review.review_id, &others, StatusCode::OK).await,
+    )
+    .expect("commit result");
+    assert_eq!(done.imported, others.len());
+    assert!(done.finished);
+    let subscribed = subscribed_ids(&srv, ALEX_ID);
+    assert!(others.iter().all(|id| subscribed.contains(id)));
+    assert!(!artists.iter().any(|id| subscribed.contains(id)));
+
+    // The answers are remembered: the same file again needs no lookups.
+    let again = start_review(&alex, 0..40).await;
+    assert_eq!(again.already_subscribed, others.len());
+    assert_eq!(again.status.checked, again.status.to_check);
+
+    shutdown_tx.send(true).expect("signal shutdown");
+    tokio::time::timeout(Duration::from_secs(5), worker)
+        .await
+        .expect("worker stops promptly")
+        .expect("worker does not panic");
 }
 
 #[tokio::test]
