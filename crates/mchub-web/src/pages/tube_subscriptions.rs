@@ -23,15 +23,17 @@ use wasm_bindgen_futures::spawn_local;
 use crate::api::{api_delete, api_get, api_post, api_put, encode_uri_component, fmt_relative_time};
 use crate::components::{Callout, EmptyState};
 use crate::icons::{Icon, IconName};
+use crate::pages::tube_import::PendingImportNotice;
 use crate::pages::tube_views::{channel_initials, go, verified_badge, ConfirmDialog, GroupDialog};
 use crate::tube::player_host::TubeDialog;
 use crate::tube::routing::{tube_channel_href, TubeView};
 use crate::tube::state::{provide_tube_context, tube_ctx, TubeUiContext};
 use crate::tube::subscriptions::{
     build_group_membership_map, chunk_restore_batches, compute_filter_counts,
-    filter_and_sort_indices, format_month_year, parse_add_channel_input, ChannelInputTarget,
-    IndexedSubscription, SubscriptionFilter, SubscriptionFilterCounts, SubscriptionSort,
-    DELETE_ALL_TYPED_CONFIRM_THRESHOLD, RENDER_PAGE_STEP, RESTORE_BATCH_MAX_ITEMS,
+    filter_and_sort_indices, format_month_year, format_thousands, parse_add_channel_input, plural,
+    ChannelInputTarget, IndexedSubscription, SubscriptionFilter, SubscriptionFilterCounts,
+    SubscriptionSort, DELETE_ALL_TYPED_CONFIRM_THRESHOLD, RENDER_PAGE_STEP,
+    RESTORE_BATCH_MAX_ITEMS,
 };
 use crate::AppContext;
 
@@ -54,30 +56,6 @@ fn now_unix_secs() -> i64 {
 #[cfg(not(target_arch = "wasm32"))]
 fn now_unix_secs() -> i64 {
     0
-}
-
-fn plural(n: usize, singular: &'static str, plural_form: &'static str) -> &'static str {
-    if n == 1 {
-        singular
-    } else {
-        plural_form
-    }
-}
-
-fn format_thousands(n: usize) -> String {
-    let raw = n.to_string();
-    let len = raw.len();
-    if len <= 3 {
-        return raw;
-    }
-    let mut out = String::with_capacity(len + (len - 1) / 3);
-    for (idx, ch) in raw.chars().enumerate() {
-        if idx > 0 && (len - idx).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(ch);
-    }
-    out
 }
 
 fn input_checked(ev: &web_sys::Event) -> bool {
@@ -937,6 +915,8 @@ pub(crate) fn SubscriptionsView() -> impl IntoView {
             data-has-selection=move || has_selection.get().to_string()
         >
             {header_view}
+
+            <PendingImportNotice />
 
             <Show when=move || {
                 snapshot.with(|s| matches!(s, Some(Ok(snap)) if snap.enrichment_degraded))

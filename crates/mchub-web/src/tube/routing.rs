@@ -48,6 +48,8 @@ pub enum TubeView {
     Playlists,
     /// `/youtube/settings`.
     Settings,
+    /// `/youtube/import`: review of a pending subscription import.
+    ImportReview,
     /// `/youtube/party/{code}`.
     Party { code: String },
     /// `/youtube?share_url=` / `?share_text=` (Android share target): resolve server-side.
@@ -101,6 +103,7 @@ impl TubeView {
             Self::History => format!("{TUBE_BASE_PATH}/history"),
             Self::Playlists => format!("{TUBE_BASE_PATH}/playlists"),
             Self::Settings => format!("{TUBE_BASE_PATH}/settings"),
+            Self::ImportReview => format!("{TUBE_BASE_PATH}/import"),
             Self::Party { code } => {
                 format!("{TUBE_BASE_PATH}/party/{}", encode_uri_component(code))
             }
@@ -126,6 +129,7 @@ impl TubeView {
             Self::History => "History",
             Self::Playlists => "Playlists",
             Self::Settings => "YouTube settings",
+            Self::ImportReview => "Import subscriptions",
             Self::Party { .. } => "Watch party",
             Self::ShareResolve { .. } => "Opening link",
         }
@@ -423,6 +427,7 @@ fn match_segments(segs: &[&str], prefixed: bool, q: &Query, fragment: &str) -> O
         ["history"] if prefixed => Some(TubeView::History),
         ["playlists"] if prefixed => Some(TubeView::Playlists),
         ["settings"] if prefixed => Some(TubeView::Settings),
+        ["import"] if prefixed => Some(TubeView::ImportReview),
         ["party", code] if prefixed => {
             let code = code.to_ascii_uppercase();
             is_safe_tube_party_code(&code).then_some(TubeView::Party { code })
@@ -1026,6 +1031,7 @@ mod tests {
             TubeView::History,
             TubeView::Playlists,
             TubeView::Settings,
+            TubeView::ImportReview,
             TubeView::Party {
                 code: "XY12Z9".into(),
             },
@@ -1039,6 +1045,17 @@ mod tests {
             assert_eq!(parse_tube_view(&href), view, "round trip via {href}");
             assert!(!view.title().is_empty());
         }
+    }
+
+    #[test]
+    fn parses_import_review_route() {
+        for path in ["/youtube/import", "/youtube/import/"] {
+            assert!(is_youtube_path(path), "{path}");
+            assert_eq!(parse_tube_view(path), TubeView::ImportReview, "{path}");
+        }
+        assert_eq!(TubeView::ImportReview.to_href(), "/youtube/import");
+        assert_eq!(TubeView::ImportReview.title(), "Import subscriptions");
+        assert!(!is_youtube_path("/import"));
     }
 
     #[test]

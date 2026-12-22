@@ -28889,3 +28889,247 @@ html[data-theme="light"] .mh-tube-settings-card :is(.af-v2-input, .af-v2-select)
     outline-offset: -2px;
   }
 }
+
+/* ---- Subscription import review ------------------------------------------ */
+
+.mh-tube-import-page {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.mh-tube-import-sub {
+  margin: 0;
+  color: var(--af-fg-muted);
+  font-size: var(--af-ts-sm);
+  font-variant-numeric: tabular-nums;
+}
+
+.mh-tube-import-pending {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 8px 12px;
+  border: 1px solid var(--af-v2-accent-hairline);
+  border-radius: var(--af-radius-md);
+  background-color: var(--af-v2-accent-soft);
+  color: var(--af-fg-primary);
+  font-size: var(--af-ts-sm);
+  font-variant-numeric: tabular-nums;
+}
+
+.mh-tube-import-pending-text {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.mh-tube-import-pending > a.af-v2-btn {
+  text-decoration: none;
+}
+
+.mh-tube-import-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px 14px;
+  border: 1px solid var(--af-v2-border-subtle);
+  border-radius: var(--af-radius-lg);
+  background-color: var(--af-v2-surface-1);
+}
+
+.mh-tube-import-progress-line {
+  color: var(--af-fg-primary);
+  font-size: var(--af-ts-sm);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.mh-tube-import-bar {
+  width: 100%;
+  height: 8px;
+  accent-color: var(--af-v2-accent-strong);
+}
+
+.mh-tube-import-search > .af-v2-input {
+  width: 100%;
+}
+
+.mh-tube-import-section {
+  min-width: 0;
+  border: 1px solid var(--af-v2-border-subtle);
+  border-radius: var(--af-radius-lg);
+  background-color: var(--af-v2-surface-1);
+}
+
+.mh-tube-import-section-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 14px;
+}
+
+.mh-tube-import-section-copy {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.mh-tube-import-section-title {
+  margin: 0;
+  color: var(--af-fg-primary);
+  font-size: var(--af-ts-md);
+  font-weight: 600;
+}
+
+.mh-tube-import-count {
+  color: var(--af-fg-secondary);
+  font-size: var(--af-ts-xs);
+  font-variant-numeric: tabular-nums;
+}
+
+.mh-tube-import-check {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  cursor: pointer;
+}
+
+.mh-tube-import-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.mh-tube-import-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 14px;
+  border-top: 1px solid var(--af-v2-border-subtle);
+  /* Keeps a focused row clear of the sticky footer. */
+  scroll-margin-bottom: 120px;
+}
+
+.mh-tube-import-row:hover {
+  background-color: var(--af-row-hover);
+}
+
+.mh-tube-import-row-pick {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  min-height: 44px;
+  cursor: pointer;
+}
+
+.mh-tube-import-row-copy {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.mh-tube-import-name,
+.mh-tube-import-handle {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mh-tube-import-name {
+  color: var(--af-fg-primary);
+  font-size: var(--af-ts-sm);
+}
+
+.mh-tube-import-handle {
+  color: var(--af-fg-muted);
+  font-size: var(--af-ts-xs);
+}
+
+.mh-tube-import-row > a.af-v2-btn {
+  flex: 0 0 auto;
+  text-decoration: none;
+}
+
+.mh-tube-import-more {
+  display: flex;
+  justify-content: center;
+  padding: 10px;
+  border-top: 1px solid var(--af-v2-border-subtle);
+}
+
+.mh-tube-import-footer {
+  position: sticky;
+  bottom: var(--mh-bottom-stack, 0px);
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 0;
+  border-top: 1px solid var(--af-v2-border-subtle);
+  background-color: var(--af-bg-canvas);
+}
+
+.mh-tube-import-footer-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.mh-tube-import-slots {
+  flex: 1 1 180px;
+  color: var(--af-fg-primary);
+  font-size: var(--af-ts-sm);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.mh-tube-import-warning {
+  margin: 0;
+  color: var(--af-v2-bad-fg);
+  font-size: var(--af-ts-sm);
+}
+
+.mh-tube-import-skel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.mh-tube-import-skel-row {
+  display: block;
+  height: 56px;
+  border-radius: var(--af-radius-md);
+}
+
+@media (min-width: 600px) {
+  html:has(.mh-tube-import-footer) .af-toast-host {
+    bottom: calc(80px + env(safe-area-inset-bottom, 0px) + var(--mh-bottom-stack));
+  }
+}
+
+/* Toasts sit above the footer, which can wrap to two lines on a phone. */
+@media (max-width: 599px) {
+  html:has(.mh-tube-import-footer) {
+    --mh-subs-bulk-h: 108px;
+  }
+}
+
+@media (forced-colors: active) {
+  .mh-tube-import-section,
+  .mh-tube-import-footer,
+  .mh-tube-import-pending {
+    border: 1px solid CanvasText;
+  }
+}

@@ -414,6 +414,30 @@ pub fn filter_and_sort_indices(
     indices
 }
 
+pub fn plural(n: usize, singular: &'static str, plural_form: &'static str) -> &'static str {
+    if n == 1 {
+        singular
+    } else {
+        plural_form
+    }
+}
+
+pub fn format_thousands(n: usize) -> String {
+    let raw = n.to_string();
+    let len = raw.len();
+    if len <= 3 {
+        return raw;
+    }
+    let mut out = String::with_capacity(len + (len - 1) / 3);
+    for (idx, ch) in raw.chars().enumerate() {
+        if idx > 0 && (len - idx).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 /// Splits items into restore batches (`<= max_items.max(1)`).
 pub fn chunk_restore_batches(
     items: &[TubeSubscriptionItem],

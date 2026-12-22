@@ -17,6 +17,7 @@ use wasm_bindgen_futures::spawn_local;
 use crate::api::{api_get, encode_uri_component};
 use crate::components::{Callout, EmptyState};
 use crate::icons::{Icon, IconName};
+use crate::pages::tube_import::ImportReviewView;
 use crate::pages::tube_subscriptions::SubscriptionsView;
 use crate::pages::tube_views::{
     is_plain_click, load_playlist_queue, ChannelView, FeedView, HistoryView, LibraryView,
@@ -45,6 +46,7 @@ pub(crate) enum TubeViewKind {
     History,
     Playlists,
     Settings,
+    ImportReview,
     Party,
     ShareResolve,
 }
@@ -61,6 +63,7 @@ impl TubeViewKind {
             TubeView::History => Self::History,
             TubeView::Playlists => Self::Playlists,
             TubeView::Settings => Self::Settings,
+            TubeView::ImportReview => Self::ImportReview,
             TubeView::Party { .. } => Self::Party,
             TubeView::ShareResolve { .. } => Self::ShareResolve,
         }
@@ -77,6 +80,7 @@ impl TubeViewKind {
             Self::History => "history",
             Self::Playlists => "playlists",
             Self::Settings => "settings",
+            Self::ImportReview => "import",
             Self::Party => "party",
             Self::ShareResolve => "share",
         }
@@ -303,6 +307,9 @@ pub fn TubePage() -> impl IntoView {
                             TubeViewKind::History => view! { <HistoryView /> }.into_any(),
                             TubeViewKind::Playlists => view! { <LibraryView /> }.into_any(),
                             TubeViewKind::Settings => view! { <SettingsView /> }.into_any(),
+                            TubeViewKind::ImportReview => {
+                                view! { <ImportReviewView /> }.into_any()
+                            }
                             TubeViewKind::Party => view! { <PartyJoinView view=view /> }.into_any(),
                             TubeViewKind::ShareResolve => {
                                 view! { <ShareResolveView view=view /> }.into_any()
@@ -377,7 +384,7 @@ enum NavSection {
 fn nav_section(view: &TubeView) -> Option<NavSection> {
     match view {
         TubeView::Feed { .. } => Some(NavSection::Feed),
-        TubeView::Subscriptions => Some(NavSection::Subscriptions),
+        TubeView::Subscriptions | TubeView::ImportReview => Some(NavSection::Subscriptions),
         TubeView::History => Some(NavSection::History),
         TubeView::Playlists | TubeView::Playlist { .. } => Some(NavSection::Playlists),
         TubeView::Settings => Some(NavSection::Settings),
