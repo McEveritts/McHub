@@ -1,0 +1,29 @@
+{
+  "name": "mchub-pot-provider",
+  "version": "2.0.2",
+  "description": "Build recipe for the PO-token helper bundled with McHub releases (upstream: Brainicism/bgutil-ytdlp-pot-provider)",
+  "private": true,
+  "license": "GPL-3.0-only",
+  "type": "module",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "bundle": "node build.mjs"
+  },
+  "upstream": {
+    "repository": "https://github.com/Brainicism/bgutil-ytdlp-pot-provider.git",
+    "tag": "2.0.2",
+    "commit": "26475e9d3665b972c4aeb83b4dbaafcf64b88438"
+  },
+  "dependencies": {
+    "axios": "^1.20.0",
+    "bgutils-js": "^4.0.3",
+    "commander": "^15.0.0",
+    "express": "^5.2.1",
+    "jsdom": "^29.1.1"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}

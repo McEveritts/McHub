@@ -345,9 +345,47 @@ jobs:
           path: dist/
           retention-days: 1
 
+  pot-helper:
+    name: Build PO-token helper
+    needs: [resolve, ci]
+    if: needs.resolve.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      built: ${{ steps.build.outputs.built }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.resolve.outputs.git_sha }}
+
+      - name: Install Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: "24"
+
+      - name: Build PO-token helper
+        id: build
+        run: |
+          set -euo pipefail
+          if [[ ! -f scripts/build_pot_helper.sh ]]; then
+            echo "::notice::This version has no PO-token helper (rebuild of an older stable tag)."
+            echo "built=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          scripts/build_pot_helper.sh pot-provider
+          echo "built=true" >> "$GITHUB_OUTPUT"
+
+      - name: Upload PO-token helper
+        if: steps.build.outputs.built == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: mchub-pot-provider
+          path: pot-provider/
+          retention-days: 1
+
   build-linux:
     name: Build Linux (${{ matrix.arch }})
-    needs: [resolve, frontend]
+    needs: [resolve, frontend, pot-helper]
     runs-on: ubuntu-latest
     # Build inside Debian Bookworm (glibc 2.36) so linked binaries stay ABI-compatible
     # with Dockerfile.release (`debian:bookworm-slim`) even when ubuntu-latest runs a newer
@@ -398,6 +436,13 @@ jobs:
         with:
           name: mchub-dist
           path: dist/
+
+      - name: Download PO-token helper
+        if: needs.pot-helper.outputs.built == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: mchub-pot-provider
+          path: pot-provider/
 
       - name: Build mchub-server (${{ matrix.target }})
         env:
@@ -477,6 +522,7 @@ jobs:
           RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
           RUST_TARGET: ${{ matrix.target }}
           TARGET_ARCH: ${{ matrix.arch }}
+          HELPER_BUILT: ${{ needs.pot-helper.outputs.built }}
         run: |
           set -euo pipefail
           PKG="mchub-${RELEASE_TAG}-linux-${TARGET_ARCH}"
@@ -485,6 +531,10 @@ jobs:
           chmod 0755 "release-out/${PKG}/mchub-server"
           cp -R dist "release-out/${PKG}/dist"
           cp -R deploy "release-out/${PKG}/deploy"
+          if [[ "${HELPER_BUILT}" == "true" ]]; then
+            test -f pot-provider/run.cjs
+            cp -R pot-provider "release-out/${PKG}/pot-provider"
+          fi
           cp LICENSE README.md .env.example "release-out/${PKG}/"
           mkdir -p artifacts
           tar --sort=name --owner=0 --group=0 --numeric-owner -czf "artifacts/${PKG}.tar.gz" -C release-out "${PKG}"

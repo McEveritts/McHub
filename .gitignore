@@ -1,4 +1,5 @@
 /target/
+/helpers/pot-provider/node_modules/
 /dist/
 /data/
 /_pages/
