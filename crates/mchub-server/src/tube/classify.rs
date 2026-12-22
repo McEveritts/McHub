@@ -124,20 +124,21 @@ where
             break;
         }
         let outcome = lookup(channel_id.clone()).await;
-        if outcome == Outcome::RateLimited {
-            report.rate_limited = true;
-            break;
-        }
+        report.rate_limited = outcome == Outcome::RateLimited;
         let cache = cache.clone();
         let id = channel_id.clone();
         let written = blocking(move || match outcome {
             Outcome::Decided(kind) => cache.record_channel_kind(&id, kind, now_unix()),
-            _ => cache.record_channel_kind_failure(&id, now_unix()),
+            Outcome::Failed => cache.record_channel_kind_failure(&id, now_unix()),
+            Outcome::RateLimited => cache.defer_channel_kind_lookup(&id, now_unix()),
         })
         .await;
         if let Err(err) = written {
             tracing::warn!(error = %err, "Failed to record a Tube channel lookup");
             report.stopped = true;
+            break;
+        }
+        if report.rate_limited {
             break;
         }
         report.recorded.push(channel_id);
@@ -198,11 +199,15 @@ async fn classify_once(state: &Arc<AppState>) -> Step {
         },
     )
     .await;
-    // Before the event, so the status it prompts clients to read already says paused.
-    if report.rate_limited {
+    // A pause concerns everyone waiting. Set it before the event, so the status it prompts
+    // clients to read already says so.
+    let notify = if report.rate_limited {
         state.tube.import_classifier.pause_for(RATE_LIMIT_PAUSE);
-    }
-    for user_id in affected_users(&lookups, &report.recorded) {
+        lookups.iter().map(|l| l.user_id.as_str()).collect()
+    } else {
+        affected_users(&lookups, &report.recorded)
+    };
+    for user_id in notify {
         state
             .chat
             .send_to_user(user_id, WsServerEvent::TubeImportReviewChanged);
@@ -356,12 +361,12 @@ mod tests {
             kinds["ok"],
             ChannelKindState::Decided(TubeImportKind::Artist)
         );
-        // The failure waits out its backoff; the rate-limited channel is still due.
+        // The failure waits out its backoff and the rate-limited channel lets others go first.
         assert_eq!(
             cache
                 .due_channel_kind_lookups(&batch, now_unix(), 10)
                 .unwrap(),
-            ["limited", "later"]
+            ["later"]
         );
 
         let report = classify_batch(

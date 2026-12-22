@@ -11,13 +11,18 @@ use std::collections::{HashMap, HashSet};
 const MAX_ATTEMPTS: u32 = 5;
 const BASE_BACKOFF_SECS: i64 = 10 * 60;
 const MAX_BACKOFF_SECS: i64 = 24 * 3_600;
+/// "Gone" and "gave up" can be YouTube's fault rather than the channel's (a page McHub could not
+/// read looks the same as a missing one), so a review that still wants them asks again after this.
+const RECHECK_SECS: i64 = 7 * 86_400;
+/// How long a channel steps aside after its lookup hit a rate limit.
+const DEFER_SECS: i64 = 3_600;
 
 /// Outcome recorded for a channel. Channels absent from a result map are still to be looked up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChannelKindState {
-    /// Classified for good. Never `TubeImportKind::Unchecked`.
+    /// Classified; permanent except for `Unavailable`. Never `TubeImportKind::Unchecked`.
     Decided(TubeImportKind),
-    /// Every attempt failed; no longer looked up.
+    /// Every attempt failed; left alone for a week.
     GaveUp,
 }
 
@@ -76,7 +81,7 @@ impl TubeCache {
     }
 
     /// Up to `limit` distinct ids of `channel_ids` that should be looked up at `now`, in input
-    /// order: not decided, not given up on, and not waiting out a failure.
+    /// order: never answered and not waiting out a failure, or due a recheck.
     pub fn due_channel_kind_lookups(
         &self,
         channel_ids: &[String],
@@ -92,12 +97,15 @@ impl TubeCache {
              LEFT JOIN tube_channel_kinds k ON k.channel_id = j.value
              WHERE k.channel_id IS NULL
                 OR (k.kind IS NULL AND k.attempts < ?2 AND k.next_attempt_at <= ?3)
+                OR ((k.kind = 'unavailable' OR (k.kind IS NULL AND k.attempts >= ?2))
+                    AND k.checked_at <= ?3 - ?4)
              ORDER BY j.key",
         )?;
         let mut rows = stmt.query(params![
             serde_json::to_string(channel_ids)?,
             MAX_ATTEMPTS,
-            now
+            now,
+            RECHECK_SECS
         ])?;
         let mut seen = HashSet::new();
         let mut due = Vec::new();
@@ -111,7 +119,8 @@ impl TubeCache {
         Ok(due)
     }
 
-    /// Records a lookup's answer. The first decision stands; `Unchecked` is not one.
+    /// Records a lookup's answer. The first one stands, except that a channel recorded as
+    /// unavailable can turn out to exist. `Unchecked` is not an answer.
     pub fn record_channel_kind(
         &self,
         channel_id: &str,
@@ -125,14 +134,14 @@ impl TubeCache {
             "INSERT INTO tube_channel_kinds (channel_id, kind, checked_at) VALUES (?1, ?2, ?3)
              ON CONFLICT(channel_id) DO UPDATE SET
                  kind = excluded.kind, checked_at = excluded.checked_at
-             WHERE kind IS NULL",
+             WHERE kind IS NULL OR kind = 'unavailable'",
             params![channel_id, kind, now],
         )?;
         Ok(())
     }
 
     /// Records a failed lookup: the next one waits 10 minutes, doubling each time up to 24 h.
-    /// Never touches a decision.
+    /// Never changes a decision.
     pub fn record_channel_kind_failure(&self, channel_id: &str, now: i64) -> ApiResult<()> {
         self.conn()?.execute(
             "INSERT INTO tube_channel_kinds (channel_id, attempts, next_attempt_at, checked_at)
@@ -141,8 +150,21 @@ impl TubeCache {
                  attempts = attempts + 1,
                  next_attempt_at = ?2 + min(?3 << min(attempts, 16), ?4),
                  checked_at = ?2
-             WHERE kind IS NULL",
+             WHERE kind IS NULL OR kind = 'unavailable'",
             params![channel_id, now, BASE_BACKOFF_SECS, MAX_BACKOFF_SECS],
+        )?;
+        Ok(())
+    }
+
+    /// Lets the channels behind this one go first after a rate limit. Not counted as an
+    /// attempt, but a channel YouTube always refuses must not hold up the rest.
+    pub fn defer_channel_kind_lookup(&self, channel_id: &str, now: i64) -> ApiResult<()> {
+        self.conn()?.execute(
+            "INSERT INTO tube_channel_kinds (channel_id, next_attempt_at) VALUES (?1, ?2)
+             ON CONFLICT(channel_id) DO UPDATE SET
+                 next_attempt_at = MAX(next_attempt_at, excluded.next_attempt_at)
+             WHERE kind IS NULL",
+            params![channel_id, now + DEFER_SECS],
         )?;
         Ok(())
     }
@@ -213,7 +235,8 @@ mod tests {
             cache.get_channel_kinds(&one).unwrap()["a"],
             ChannelKindState::GaveUp
         );
-        assert!(!is_due(now + 365 * 86_400));
+        assert!(!is_due(now + RECHECK_SECS - 1));
+        assert!(is_due(now + RECHECK_SECS));
 
         // Later failures stay capped at a day.
         for _ in 0..10 {
@@ -229,6 +252,57 @@ mod tests {
             )
             .unwrap();
         assert_eq!(next, now + MAX_BACKOFF_SECS);
+    }
+
+    #[test]
+    fn unavailable_channels_are_rechecked_and_can_come_back() {
+        let (_dir, cache) = temp_cache();
+        let one = ids(&["a"]);
+        let due = |at: i64| cache.due_channel_kind_lookups(&one, at, 1).unwrap() == one;
+        cache
+            .record_channel_kind("a", TubeImportKind::Unavailable, NOW)
+            .unwrap();
+        assert!(!due(NOW + RECHECK_SECS - 1));
+        let later = NOW + RECHECK_SECS;
+        assert!(due(later));
+        // A failed recheck keeps the answer and waits another week.
+        cache.record_channel_kind_failure("a", later).unwrap();
+        assert_eq!(
+            cache.get_channel_kinds(&one).unwrap()["a"],
+            ChannelKindState::Decided(TubeImportKind::Unavailable)
+        );
+        assert!(!due(later + RECHECK_SECS - 1));
+        cache
+            .record_channel_kind("a", TubeImportKind::Artist, later + RECHECK_SECS)
+            .unwrap();
+        assert_eq!(
+            cache.get_channel_kinds(&one).unwrap()["a"],
+            ChannelKindState::Decided(TubeImportKind::Artist)
+        );
+        assert!(!due(NOW + 10 * 365 * 86_400));
+    }
+
+    #[test]
+    fn deferred_lookups_step_aside_without_using_an_attempt() {
+        let (_dir, cache) = temp_cache();
+        let two = ids(&["a", "b"]);
+        cache.defer_channel_kind_lookup("a", NOW).unwrap();
+        assert_eq!(
+            cache.due_channel_kind_lookups(&two, NOW, 2).unwrap(),
+            ids(&["b"])
+        );
+        assert_eq!(
+            cache
+                .due_channel_kind_lookups(&two, NOW + DEFER_SECS, 2)
+                .unwrap(),
+            two
+        );
+        let attempts: i64 = cache
+            .conn()
+            .unwrap()
+            .query_row("SELECT attempts FROM tube_channel_kinds", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(attempts, 0);
     }
 
     #[test]
