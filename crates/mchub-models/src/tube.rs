@@ -1341,6 +1341,12 @@ pub struct TubeAdminHealthResponse {
     pub pot_healthy: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pot_last_error: Option<String>,
+    /// The provider is the helper McHub runs itself.
+    #[serde(default)]
+    pub pot_builtin: bool,
+    /// Why the installed helper isn't running, e.g. "Needs Node.js 22.13 or newer".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pot_blocked: Option<String>,
     pub jsc_mode: String,
     pub active_streams: usize,
     pub cached_players: usize,

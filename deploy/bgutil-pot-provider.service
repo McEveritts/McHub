@@ -1,7 +1,9 @@
 # Optional companion systemd service for the YouTube Proof-of-Origin (PO) token provider
 # (Brainicism/bgutil-ytdlp-pot-provider) on bare-metal Linux hosts running McHub via systemd.
 #
-# Docker Compose users already get this sidecar automatically in `docker-compose.yml`.
+# Most installs don't need this. Release archives include the helper and McHub starts it by itself
+# when Node.js 22.13+ is installed, and Docker Compose users get it from `docker-compose.yml`.
+# Use this unit when the server has Docker but no recent Node.js.
 #
 # Quick install (bare-metal systemd + Docker):
 #   1. Install this unit:

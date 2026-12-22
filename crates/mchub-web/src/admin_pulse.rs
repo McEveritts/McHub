@@ -481,6 +481,11 @@ fn render_tube_engine_facts(h: TubeAdminHealthResponse) -> AnyView {
     let egress = h.egress_family.clone();
     let player_id = h.player_id.clone();
     let pot_title = h.pot_last_error.clone().unwrap_or_default();
+    let pot_hint = h
+        .pot_blocked
+        .clone()
+        .unwrap_or_else(|| pot_label.to_string());
+    let pot_builtin = h.pot_builtin;
     let rss_title = h
         .rss_breaker_until
         .as_deref()
@@ -503,12 +508,13 @@ fn render_tube_engine_facts(h: TubeAdminHealthResponse) -> AnyView {
                 <dt class="af-v2-fact-label">"PO token"</dt>
                 <dd class="af-v2-fact-value">
                     {if pot_tone == "neutral" {
-                        view! { <span class="af-v2-hint">{pot_label}</span> }.into_any()
+                        view! { <span class="af-v2-hint">{pot_hint}</span> }.into_any()
                     } else {
                         view! {
                             <span title=pot_title>
                                 <Chip tone=pot_tone xs=true>{pot_label}</Chip>
                             </span>
+                            {pot_builtin.then(|| view! { <span class="mh-muted">"built in"</span> })}
                         }.into_any()
                     }}
                 </dd>

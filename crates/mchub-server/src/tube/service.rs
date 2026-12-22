@@ -12,6 +12,7 @@ use super::cache::{ThumbDiskCache, TubeCache};
 use super::classify::ImportClassifier;
 use super::dearrow::BrandingClient;
 use super::party::TubePartyHub;
+use super::pot_helper::PotHelperStatus;
 use super::sponsorblock::SponsorBlockClient;
 use super::{demo, now_unix};
 use crate::auth::{extract_session_token_ref, AuthUser};
@@ -602,6 +603,7 @@ pub const TUBE_ARCHIVE_MAX_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 /// Every long-lived tube component, shared through `AppState::tube`.
 pub struct TubeService {
     pub engine: YouTubeEngine,
+    pub pot_helper: PotHelperStatus,
     pub cache: TubeCache,
     pub thumbs: ThumbDiskCache,
     pub account: TubeAccountStore,
@@ -714,7 +716,8 @@ fn wire_visitor_session(engine: &YouTubeEngine, cache: &TubeCache) {
 }
 
 impl TubeService {
-    /// Builds every component; performs no network I/O.
+    /// Builds every component; performs no network I/O. The PO-token helper is only looked up
+    /// here: `pot_helper::run_pot_helper` starts it.
     pub fn new(
         config: &Config,
         db: Db,
@@ -727,7 +730,14 @@ impl TubeService {
             .with_poll_minutes(tube_cfg.feed_poll_minutes);
         let thumbs = ThumbDiskCache::open(&config.data_dir)
             .context("Failed to open tube thumbnail cache")?;
-        let engine = build_engine(tube_cfg)?;
+        let pot_helper = PotHelperStatus::detect(config);
+        let engine = build_engine(&TubeConfig {
+            pot_provider_url: pot_helper
+                .ready()
+                .map(|h| h.url())
+                .or_else(|| tube_cfg.pot_provider_url.clone()),
+            ..tube_cfg.clone()
+        })?;
         wire_visitor_session(&engine, &cache);
         if config.demo_mode {
             if let Err(err) = demo::seed_demo_branding(&cache) {
@@ -737,6 +747,7 @@ impl TubeService {
         let (shutdown_tx, _) = watch::channel(false);
         Ok(Self {
             engine,
+            pot_helper,
             cache,
             thumbs,
             account: TubeAccountStore::new(db.clone(), crypto.clone()),

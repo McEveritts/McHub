@@ -861,6 +861,8 @@ async fn build_tube_health(
         pot_configured: engine.pot_configured,
         pot_healthy: engine.pot_healthy,
         pot_last_error: engine.pot_last_error,
+        pot_builtin: tube.pot_helper.ready().is_some(),
+        pot_blocked: tube.pot_helper.blocked_reason().map(str::to_string),
         jsc_mode: engine.jsc_mode,
         active_streams: tube.stream_guard.active_count(),
         cached_players: engine.cached_players,

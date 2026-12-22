@@ -7,6 +7,8 @@
 #        sudo install -d -m 0755 /opt/mchub
 #        sudo install -m 0755 target/release/mchub-server /opt/mchub/mchub-server
 #        sudo cp -r dist /opt/mchub/dist
+#        # Release archives only: the PO-token helper for YouTube (optional, needs Node.js 22.13+).
+#        sudo cp -r pot-provider /opt/mchub/pot-provider
 #        sudo /opt/mchub/mchub-server release adopt
 #   3. Create environment file (strictly mode 0640 owned by root:mchub):
 #        sudo install -d -m 0750 -o root -g mchub /etc/mchub
