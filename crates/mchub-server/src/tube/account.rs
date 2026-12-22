@@ -39,7 +39,7 @@ pub const TUBE_HISTORY_PAGE_MAX: usize = 100;
 /// Gap between adjacent playlist `sort_key`s.
 pub const PLAYLIST_SORT_GAP: i64 = 1024;
 const MAX_TITLE_CHARS: usize = 300;
-const MAX_CHANNEL_NAME_CHARS: usize = 200;
+pub(super) const MAX_CHANNEL_NAME_CHARS: usize = 200;
 const MAX_LANG_CHARS: usize = 16;
 
 /// Completion rule: `>= 90%` watched, or `< 30s` remaining on videos of at least two minutes
@@ -72,7 +72,7 @@ fn to_usize(n: i64) -> usize {
     usize::try_from(n).unwrap_or(0)
 }
 
-fn json_ids(values: &[String]) -> ApiResult<String> {
+pub(super) fn json_ids(values: &[String]) -> ApiResult<String> {
     Ok(serde_json::to_string(values)?)
 }
 
@@ -108,7 +108,7 @@ fn optional_channel_id(raw: Option<&str>) -> ApiResult<String> {
     }
 }
 
-fn clean_handle(raw: Option<&str>) -> Option<String> {
+pub(super) fn clean_handle(raw: Option<&str>) -> Option<String> {
     let trimmed = raw?.trim();
     let with_at = if trimmed.starts_with('@') {
         trimmed.to_string()
@@ -1814,7 +1814,7 @@ fn subscription_exists(conn: &Connection, user_id: &str, channel_id: &str) -> Ap
         .is_some())
 }
 
-fn subscription_count(conn: &Connection, user_id: &str) -> ApiResult<usize> {
+pub(super) fn subscription_count(conn: &Connection, user_id: &str) -> ApiResult<usize> {
     let count: i64 = conn.query_row(
         "SELECT COUNT(*) FROM tube_subscriptions WHERE user_id = ?1",
         params![user_id],

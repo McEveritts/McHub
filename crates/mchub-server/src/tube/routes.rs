@@ -14,7 +14,7 @@ use super::proxy::{
 };
 use super::service::{blocking, TubeAuthUser};
 use super::sponsorblock::{filter_segments, validate_submission};
-use super::{demo, feed};
+use super::{demo, feed, import_review};
 use super::{now_unix, proxied_img_url, unix_to_iso, video_thumbnail_url};
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
@@ -152,6 +152,18 @@ pub fn api_router() -> Router<Arc<AppState>> {
         .route("/prefs", get(get_prefs_handler).put(put_prefs_handler))
         .route("/import/subscriptions", post(import_subscriptions_handler))
         .route("/import/history", post(import_history_handler))
+        .route(
+            "/import/review",
+            get(import_review::get_handler)
+                .put(import_review::create_handler)
+                .delete(import_review::discard_handler),
+        )
+        .route("/import/review/status", get(import_review::status_handler))
+        .route(
+            "/import/review/selection",
+            post(import_review::selection_handler),
+        )
+        .route("/import/review/commit", post(import_review::commit_handler))
         .route("/export", get(export_handler))
         .route("/segments/{video_id}", get(segments_handler))
         .route("/sponsorblock/vote", post(sponsorblock_vote_handler))
@@ -257,7 +269,7 @@ fn sign_subscription(crypto: &crate::crypto::Crypto, item: &mut TubeSubscription
         .and_then(|u| proxied_img_url(crypto, u));
 }
 
-fn broadcast_subscriptions_changed(state: &AppState, user_id: &str) {
+pub(super) fn broadcast_subscriptions_changed(state: &AppState, user_id: &str) {
     state
         .chat
         .send_to_user(user_id, WsServerEvent::TubeSubscriptionsChanged);
