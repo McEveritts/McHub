@@ -10,6 +10,7 @@
 //! - [`filters`]: server-side clutter / content filter engine.
 //! - [`party`]: in-memory real-time watch parties.
 //! - [`archive`]: "Save to Jellyfin" archival jobs.
+//! - [`pot_helper`]: starts and supervises the PO-token helper shipped with releases.
 //! - [`demo`]: deterministic `MCHUB_DEMO_MODE` fixtures.
 //! - [`service`]: `TubeService` (engine + stores), auth cache, stream guard, RSS breaker.
 //! - [`proxy`]: sealed same-origin media / HLS / caption / image proxies.
@@ -27,6 +28,7 @@ pub mod feed;
 pub mod filters;
 pub mod import_review;
 pub mod party;
+pub mod pot_helper;
 pub mod proxy;
 pub mod routes;
 pub mod service;

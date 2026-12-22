@@ -177,6 +177,9 @@ pub struct TubeConfig {
     pub clients_override_file: Option<PathBuf>,
     pub jsc_mode: String,
     pub pot_provider_url: Option<String>,
+    /// Run the PO-token helper shipped with McHub. Off as soon as `TUBE_POT_PROVIDER_URL` is
+    /// set, even to an empty value.
+    pub pot_helper: bool,
     pub pot_allow_remote: bool,
     pub sponsorblock_api_url: String,
     pub dearrow_api_url: String,
@@ -208,6 +211,7 @@ impl Default for TubeConfig {
             clients_override_file: None,
             jsc_mode: "subprocess".to_string(),
             pot_provider_url: None,
+            pot_helper: true,
             pot_allow_remote: false,
             sponsorblock_api_url: "https://sponsor.ajay.app".to_string(),
             dearrow_api_url: "https://sponsor.ajay.app".to_string(),
@@ -251,6 +255,7 @@ impl TubeConfig {
             .filter(|v| matches!(v.as_str(), "subprocess" | "inprocess" | "off"))
             .unwrap_or(defaults.jsc_mode);
         let pot_allow_remote = parse_bool_env("TUBE_POT_ALLOW_REMOTE", defaults.pot_allow_remote);
+        let pot_helper = std::env::var_os("TUBE_POT_PROVIDER_URL").is_none();
         let pot_provider_url = match env_non_empty("TUBE_POT_PROVIDER_URL") {
             Some(raw_pot) => {
                 let pot_url = validate_http_url("TUBE_POT_PROVIDER_URL", &raw_pot)?;
@@ -308,6 +313,7 @@ impl TubeConfig {
             clients_override_file,
             jsc_mode,
             pot_provider_url,
+            pot_helper,
             pot_allow_remote,
             sponsorblock_api_url,
             dearrow_api_url,

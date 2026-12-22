@@ -1,0 +1,14 @@
+#!/bin/sh
+# Stands in for Node.js in the pot_helper tests. The helper folder is the working directory.
+case " $* " in *" -p "*) echo "24.0.0 true false"; exit 0 ;; esac
+env > env.txt
+echo run >> runs.txt
+if [ -e crash ]; then
+    echo "Error: boom" >&2
+    exit 3
+fi
+if [ -e ignore-stdin ]; then
+    exec sleep 60
+fi
+cat > /dev/null
+echo "stdin closed" > stopped.txt

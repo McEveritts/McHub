@@ -1,0 +1,3 @@
+#!/bin/sh
+# An older Node.js without the permission model.
+echo "20.20.2 false false"

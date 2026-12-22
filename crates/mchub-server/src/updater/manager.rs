@@ -22,6 +22,7 @@ use sha2::{Digest, Sha256};
 
 use crate::backup::parse_pre_migration_from_version;
 use crate::db::{LATEST_SCHEMA_VERSION, MIN_READER_SCHEMA_VERSION};
+use crate::tube::pot_helper::HELPER_DIR;
 use crate::updater::archive::{
     ensure_no_symlink_ancestors, extract_release_tarball, open_nofollow_flag, verify_elf_arch,
 };
@@ -1826,6 +1827,11 @@ fn run_adopt(
                 let flat_deploy = root_dir.join("deploy");
                 if ensure_dir_not_symlink(&flat_deploy).is_ok() {
                     copy_dir_recursive_no_symlinks(&flat_deploy, &staging_dir.join("deploy"))?;
+                }
+
+                let flat_helper = root_dir.join(HELPER_DIR);
+                if ensure_dir_not_symlink(&flat_helper).is_ok() {
+                    copy_dir_recursive_no_symlinks(&flat_helper, &staging_dir.join(HELPER_DIR))?;
                 }
 
                 let flat_manifest = root_dir.join("release-manifest.json");

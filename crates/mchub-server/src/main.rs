@@ -113,6 +113,10 @@ async fn run_server() -> anyhow::Result<()> {
         state.clone(),
         shutdown_rx.clone(),
     ));
+    let pot_helper_handle = tokio::spawn(mchub_server::tube::pot_helper::run_pot_helper(
+        state.clone(),
+        shutdown_rx.clone(),
+    ));
     let updater_state = state.clone();
     let updater_shutdown = shutdown_rx.clone();
     let updater_handle = tokio::spawn(async move {
@@ -360,7 +364,8 @@ async fn run_server() -> anyhow::Result<()> {
         backup_handle,
         updater_handle,
         tube_feed_handle,
-        tube_classifier_handle
+        tube_classifier_handle,
+        pot_helper_handle
     );
     let tube_cache = shutdown_state.tube.cache.clone();
     let _ = tokio::task::spawn_blocking(move || tube_cache.checkpoint()).await;
