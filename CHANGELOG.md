@@ -10,6 +10,9 @@ SQLite upgrades automatically from schema v15 to v16 (`MIN_READER_SCHEMA_VERSION
 - **Review a subscription import before it happens**: Importing a Google Takeout `subscriptions.csv` now opens a review instead of subscribing to everything. Channels are listed in groups with checkboxes and search, with a count against the 2,000 subscription limit. The auto-generated YouTube Music "Topic" channels and official artist channels start unticked and ordinary channels start ticked. An import that would not fit is refused as a whole, so nothing is silently dropped. The review is saved on the server: close the page, come back on any device, import what is ready and return for the rest.
 - **Official artist check**: McHub looks up each channel in the background, at a gentle pace, to see whether YouTube marks it as an official artist. A large file can take hours; progress is shown on the review, and lookups pause while YouTube is rate limiting.
 
+### Fixed
+- **Subscription changes from another device**: Open YouTube pages now refresh when your subscriptions change elsewhere. The server already sent the event, but the web app never passed it on.
+
 ## [0.2.3] - 2026-12-17
 
 Release `0.2.3` hardens the Native YouTube engine against upstream rate-limiting and bot checks, wires up Proof-of-Origin (PO) token provisioning out of the box, fixes multi-audio YouTube track selection so English is the default track across DASH, HLS, and Shaka, fixes Live TV Guide category filtering across channel tags and full program genres, and updates core Rust dependencies. There are no SQLite schema changes (the schema stays at v15, `MIN_READER_SCHEMA_VERSION = 10`), so upgrading from `0.2.2` runs no migrations.
