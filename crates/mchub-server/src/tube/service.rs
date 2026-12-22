@@ -9,6 +9,7 @@ use super::archive::{
     TUBE_ARCHIVE_MAX_GLOBAL_CONCURRENT,
 };
 use super::cache::{ThumbDiskCache, TubeCache};
+use super::classify::ImportClassifier;
 use super::dearrow::BrandingClient;
 use super::party::TubePartyHub;
 use super::sponsorblock::SponsorBlockClient;
@@ -608,6 +609,7 @@ pub struct TubeService {
     pub branding: BrandingClient,
     pub party: TubePartyHub,
     pub archive: TubeArchiveStore,
+    pub import_classifier: ImportClassifier,
     pub auth_cache: TubeAuthCache,
     pub stream_guard: TubeStreamGuard,
     pub rss_breaker: Arc<Mutex<RssBreakerState>>,
@@ -742,6 +744,7 @@ impl TubeService {
             branding: BrandingClient::from_config(http, tube_cfg, crypto),
             party: TubePartyHub::new(),
             archive: TubeArchiveStore::new(db),
+            import_classifier: ImportClassifier::default(),
             auth_cache: TubeAuthCache::new(),
             stream_guard: TubeStreamGuard::from_config(tube_cfg),
             rss_breaker: Arc::new(Mutex::new(RssBreakerState::default())),

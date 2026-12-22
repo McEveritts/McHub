@@ -1043,6 +1043,8 @@ fn connect_ws(state: Rc<RefCell<WsManagerState>>, ctx: AppContext, gen: u64, att
             WsServerEvent::TubeProgressUpdated { .. }
             | WsServerEvent::TubePrefsSynced { .. }
             | WsServerEvent::TubeImportProgress { .. }
+            | WsServerEvent::TubeSubscriptionsChanged
+            | WsServerEvent::TubeImportReviewChanged
             | WsServerEvent::TubePartyUpdated { .. } => {
                 if let Some(tube_ui) = tube_ui {
                     tube_ui.handle_ws_event(&parsed);

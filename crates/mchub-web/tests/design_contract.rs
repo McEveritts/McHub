@@ -1061,7 +1061,12 @@ fn tube_subscriptions_classes_exist_in_css() {
     let css = strip_css_comments(&read_mchub_css());
     let pages = web_manifest_dir().join("src/pages");
     let mut used = BTreeSet::new();
-    for file in ["tube_subscriptions.rs", "tube_views.rs", "tube.rs"] {
+    for file in [
+        "tube_import.rs",
+        "tube_subscriptions.rs",
+        "tube_views.rs",
+        "tube.rs",
+    ] {
         let src =
             fs::read_to_string(pages.join(file)).unwrap_or_else(|e| panic!("read {file}: {e}"));
         used.extend(html_class_tokens_with_prefix(&src, "mh-tube-"));

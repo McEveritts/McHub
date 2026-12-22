@@ -16,15 +16,16 @@ use mchub_models::{
     MediaKind, MediaRef, SponsorAction, TubeArchiveJob, TubeArchiveRequest, TubeArchiveStatus,
     TubeChannelDetail, TubeChannelGroup, TubeChannelGroupRequest, TubeChannelSummary,
     TubeCodecPref, TubeComment, TubeCommentsResponse, TubeCreatePlaylistRequest, TubeFeedHealth,
-    TubeFeedResponse, TubeHistoryResponse, TubeImportResult, TubeLayoutMode, TubePlaylistDetail,
+    TubeFeedResponse, TubeHistoryResponse, TubeImportHistoryEntry, TubeImportResult,
+    TubeImportReview, TubeImportReviewCreateRequest, TubeLayoutMode, TubePlaylistDetail,
     TubePlaylistItem, TubePlaylistItemAddRequest, TubePlaylistItemReorderRequest, TubePlaylistKind,
     TubePlaylistSummary, TubePrefs, TubePrefsEnvelope, TubeQualityPref, TubeRemotePlaylistDetail,
     TubeRemotePlaylistSummary, TubeSearchItem, TubeSearchResponse, TubeSubscriptionItem,
     TubeSubscriptionSnapshot, TubeUpdatePlaylistRequest, TubeVideoKind, TubeVideoSummary,
     TubeWatchHistoryItem, TubeWatchResponse, TubeWatchedMode, SPONSORBLOCK_CATEGORIES,
-    TUBE_MAX_BLOCKED_CHANNELS, TUBE_MAX_GROUP_NAME_CHARS, TUBE_MAX_KEYWORD_FILTERS,
-    TUBE_MAX_PLAYLIST_DESC_CHARS, TUBE_MAX_PLAYLIST_TITLE_CHARS, TUBE_MAX_REGEX_CHARS,
-    TUBE_MAX_REGEX_FILTERS,
+    TUBE_MAX_BLOCKED_CHANNELS, TUBE_MAX_GROUP_NAME_CHARS, TUBE_MAX_IMPORT_REVIEW_CHANNELS,
+    TUBE_MAX_KEYWORD_FILTERS, TUBE_MAX_PLAYLIST_DESC_CHARS, TUBE_MAX_PLAYLIST_TITLE_CHARS,
+    TUBE_MAX_REGEX_CHARS, TUBE_MAX_REGEX_FILTERS,
 };
 use serde::de::DeserializeOwned;
 use wasm_bindgen::JsCast;
@@ -36,9 +37,10 @@ use crate::api::{
 };
 use crate::components::{Callout, EmptyState};
 use crate::icons::{Icon, IconName};
+use crate::pages::tube_import::PendingImportNotice;
 use crate::tube::importer::{
-    chunk_history_batches, chunk_subscription_batches, parse_import, TubeImportData,
-    TubeImportParsed, IMPORT_MAX_BATCH_BYTES, IMPORT_MAX_BATCH_ITEMS,
+    chunk_history_batches, parse_import, TubeImportData, TubeImportParsed, IMPORT_MAX_BATCH_BYTES,
+    IMPORT_MAX_BATCH_ITEMS,
 };
 use crate::tube::player_host::TubeDialog;
 use crate::tube::queue::{normalize_data_saver_height, TubeQueueItem};
@@ -52,6 +54,7 @@ use crate::tube::state::{
     toggle_builtin_playlist, tube_ctx, TubeLoadState, TubeUiContext, PLAYBACK_RATES,
     QUALITY_HEIGHTS,
 };
+use crate::tube::subscriptions::format_thousands;
 use crate::AppContext;
 
 const API: &str = "/api/hub/tube";
@@ -300,9 +303,17 @@ pub(crate) fn import_summary(parsed: &TubeImportParsed) -> String {
         (TubeImportData::History(_), 1) => "video",
         (TubeImportData::History(_), _) => "videos",
     };
-    let mut text = format!("{}: {count} {noun} ready to import", parsed.format.label());
+    let next = match parsed.data {
+        TubeImportData::Subscriptions(_) => "review",
+        TubeImportData::History(_) => "import",
+    };
+    let mut text = format!(
+        "{}: {} {noun} ready to {next}",
+        parsed.format.label(),
+        format_thousands(count)
+    );
     if parsed.skipped > 0 {
-        text.push_str(&format!(" ({} skipped)", parsed.skipped));
+        text.push_str(&format!(" ({} skipped)", format_thousands(parsed.skipped)));
     }
     text
 }
@@ -5212,62 +5223,48 @@ fn DisplaySettings() -> impl IntoView {
     settings_panel("mh-tube-set-display", "Titles & layout", "", body)
 }
 
-async fn run_import(
+async fn run_history_import(
     tube: TubeUiContext,
-    parsed: TubeImportParsed,
+    label: String,
+    skipped: usize,
+    entries: Vec<TubeImportHistoryEntry>,
 ) -> Result<TubeImportResult, String> {
-    let label = parsed.format.label().to_string();
     let mut total = TubeImportResult {
         imported: 0,
-        skipped: parsed.skipped,
+        skipped,
         total_count: 0,
     };
-    match parsed.data {
-        TubeImportData::Subscriptions(entries) => {
-            let batches = chunk_subscription_batches(
-                &entries,
-                IMPORT_MAX_BATCH_ITEMS,
-                IMPORT_MAX_BATCH_BYTES,
-            );
-            let count = batches.len();
-            let _ = tube
-                .import_progress
-                .try_set(Some((label.clone(), 0, count)));
-            for (i, batch) in batches.into_iter().enumerate() {
-                let result =
-                    api_post::<_, TubeImportResult>(&format!("{API}/import/subscriptions"), &batch)
-                        .await
-                        .map_err(|e| e.message)?;
-                total.imported += result.imported;
-                total.skipped += result.skipped;
-                total.total_count = result.total_count;
-                let _ = tube
-                    .import_progress
-                    .try_set(Some((label.clone(), i + 1, count)));
-            }
-        }
-        TubeImportData::History(entries) => {
-            let batches =
-                chunk_history_batches(&entries, IMPORT_MAX_BATCH_ITEMS, IMPORT_MAX_BATCH_BYTES);
-            let count = batches.len();
-            let _ = tube
-                .import_progress
-                .try_set(Some((label.clone(), 0, count)));
-            for (i, batch) in batches.into_iter().enumerate() {
-                let result =
-                    api_post::<_, TubeImportResult>(&format!("{API}/import/history"), &batch)
-                        .await
-                        .map_err(|e| e.message)?;
-                total.imported += result.imported;
-                total.skipped += result.skipped;
-                total.total_count = result.total_count;
-                let _ = tube
-                    .import_progress
-                    .try_set(Some((label.clone(), i + 1, count)));
-            }
-        }
+    let batches = chunk_history_batches(&entries, IMPORT_MAX_BATCH_ITEMS, IMPORT_MAX_BATCH_BYTES);
+    let count = batches.len();
+    let _ = tube
+        .import_progress
+        .try_set(Some((label.clone(), 0, count)));
+    for (i, batch) in batches.into_iter().enumerate() {
+        let result = api_post::<_, TubeImportResult>(&format!("{API}/import/history"), &batch)
+            .await
+            .map_err(|e| e.message)?;
+        total.imported += result.imported;
+        total.skipped += result.skipped;
+        total.total_count = result.total_count;
+        let _ = tube
+            .import_progress
+            .try_set(Some((label.clone(), i + 1, count)));
     }
     Ok(total)
+}
+
+/// Why a subscriptions file can't be reviewed, if it can't.
+fn review_size_error(parsed: &TubeImportParsed) -> Option<String> {
+    matches!(parsed.data, TubeImportData::Subscriptions(_))
+        .then(|| parsed.len())
+        .filter(|&n| n > TUBE_MAX_IMPORT_REVIEW_CHANNELS)
+        .map(|n| {
+            format!(
+                "This file has {} channels. McHub can review {} at most.",
+                format_thousands(n),
+                format_thousands(TUBE_MAX_IMPORT_REVIEW_CHANNELS)
+            )
+        })
 }
 
 #[component]
@@ -5278,6 +5275,10 @@ fn ImportExportSettings() -> impl IntoView {
     let summary = RwSignal::new(None::<String>);
     let error = RwSignal::new(None::<String>);
     let reading = RwSignal::new(false);
+    // Set while a subscriptions list is on its way to the server for review.
+    let sending = RwSignal::new(false);
+    // Drives the button label; the parsed file itself is not reactive.
+    let for_review = RwSignal::new(false);
     let input_ref = NodeRef::<leptos::html::Input>::new();
     let running = Memo::new(move |_| tube.import_progress.with(Option::is_some));
 
@@ -5319,6 +5320,12 @@ fn ImportExportSettings() -> impl IntoView {
             };
             match parse_import(&text) {
                 Ok(result) => {
+                    if let Some(message) = review_size_error(&result) {
+                        let _ = error.try_set(Some(message));
+                        return;
+                    }
+                    let _ =
+                        for_review.try_set(matches!(result.data, TubeImportData::Subscriptions(_)));
                     let _ = summary.try_set(Some(import_summary(&result)));
                     let _ = parsed.try_set_value(Some(result));
                 }
@@ -5330,31 +5337,63 @@ fn ImportExportSettings() -> impl IntoView {
     };
 
     let start_import = move |_| {
-        if running.get_untracked() {
+        if running.get_untracked() || sending.get_untracked() {
             return;
         }
         let Some(data) = parsed.try_update_value(Option::take).flatten() else {
             return;
         };
+        let text = summary.get_untracked();
         summary.set(None);
-        spawn_local(async move {
-            let result = run_import(tube, data).await;
-            let _ = tube.import_progress.try_set(None);
-            match result {
-                Ok(total) => tube.toast(
-                    "ok",
-                    if total.skipped > 0 {
-                        format!("Imported {} ({} skipped)", total.imported, total.skipped)
-                    } else {
-                        format!("Imported {}", total.imported)
-                    },
-                ),
-                Err(message) => {
-                    let _ = error.try_set(Some(format!("The import stopped: {message}")));
-                }
+        error.set(None);
+        let label = data.format.label().to_string();
+        match data.data {
+            TubeImportData::Subscriptions(ref channels) => {
+                let request = TubeImportReviewCreateRequest {
+                    channels: channels.clone(),
+                };
+                sending.set(true);
+                spawn_local(async move {
+                    let result =
+                        api_put::<_, TubeImportReview>(&format!("{API}/import/review"), &request)
+                            .await;
+                    let _ = sending.try_set(false);
+                    match result {
+                        Ok(_) => {
+                            // Only follow if the user is still on this page.
+                            if summary.try_get_untracked().is_some() {
+                                app.navigate(&TubeView::ImportReview.to_href());
+                            }
+                        }
+                        Err(err) => {
+                            let _ = error.try_set(Some(err.message));
+                            let _ = parsed.try_set_value(Some(data));
+                            let _ = summary.try_set(text);
+                        }
+                    }
+                });
             }
-            reset_input();
-        });
+            TubeImportData::History(entries) => {
+                spawn_local(async move {
+                    let result = run_history_import(tube, label, data.skipped, entries).await;
+                    let _ = tube.import_progress.try_set(None);
+                    match result {
+                        Ok(total) => tube.toast(
+                            "ok",
+                            if total.skipped > 0 {
+                                format!("Imported {} ({} skipped)", total.imported, total.skipped)
+                            } else {
+                                format!("Imported {}", total.imported)
+                            },
+                        ),
+                        Err(message) => {
+                            let _ = error.try_set(Some(format!("The import stopped: {message}")));
+                        }
+                    }
+                    reset_input();
+                });
+            }
+        }
     };
 
     let cancel = move |_| {
@@ -5364,18 +5403,19 @@ fn ImportExportSettings() -> impl IntoView {
     };
 
     let body = view! {
+        <PendingImportNotice replace_hint=true />
         <label class="mh-tube-import-drop">
             <Icon name=IconName::ArrowUp />
             <span>{move || if reading.get() { "Reading the file…" } else { "Choose a file to import" }}</span>
             <span class="af-v2-hint">
-                "Google Takeout subscriptions.csv or watch-history.json, or a NewPipe or Piped export. The file is read on this device."
+                "Google Takeout subscriptions.csv or watch-history.json, or a NewPipe or Piped export. The file is read on this device. You choose which channels to keep before anything is subscribed."
             </span>
             <input
                 node_ref=input_ref
                 class="af-sr-only"
                 type="file"
                 accept=".csv,.json,text/csv,application/json"
-                disabled=move || running.get() || reading.get()
+                disabled=move || running.get() || reading.get() || sending.get()
                 on:change=on_file
             />
         </label>
@@ -5392,7 +5432,9 @@ fn ImportExportSettings() -> impl IntoView {
                                 class="af-v2-btn af-v2-btn--sm af-v2-btn-primary"
                                 on:click=start_import
                             >
-                                "Import"
+                                {move || {
+                                    if for_review.get() { "Review channels" } else { "Import" }
+                                }}
                             </button>
                             <button type="button" class="af-v2-btn af-v2-btn--sm" on:click=cancel>
                                 "Cancel"
@@ -5401,6 +5443,9 @@ fn ImportExportSettings() -> impl IntoView {
                     }
                 })
         }}
+        <Show when=move || sending.get()>
+            <p class="af-v2-hint" role="status">"Sending the list…"</p>
+        </Show>
         {move || {
             tube.import_progress
                 .get()

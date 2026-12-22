@@ -7,6 +7,7 @@ pub mod library;
 pub mod login;
 pub mod requests;
 pub mod tube;
+pub mod tube_import;
 pub mod tube_subscriptions;
 pub mod tube_views;
 pub mod watch;

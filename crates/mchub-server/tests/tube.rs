@@ -8,13 +8,19 @@ use futures::{SinkExt, StreamExt};
 use mchub_models::{
     LoginRequest, TubeArchiveJob, TubeArchiveStatus, TubeChannelDetail, TubeChannelGroup,
     TubeCommentsResponse, TubeDeleteAllSubscriptionsResult, TubeFeedResponse, TubeHistoryResponse,
-    TubeImportResult, TubePartyRoomState, TubePlaylistDetail, TubePlaylistSummary,
-    TubePrefsEnvelope, TubeRemotePlaylistDetail, TubeRemotePlaylistSummary, TubeResolveResponse,
-    TubeSearchResponse, TubeSubscriptionBulkResult, TubeSubscriptionItem,
+    TubeImportKind, TubeImportResult, TubeImportReview, TubeImportReviewCommitResult,
+    TubeImportReviewResponse, TubeImportReviewStatus, TubePartyRoomState, TubePlaylistDetail,
+    TubePlaylistSummary, TubePrefsEnvelope, TubeRemotePlaylistDetail, TubeRemotePlaylistSummary,
+    TubeResolveResponse, TubeSearchResponse, TubeSubscriptionBulkResult, TubeSubscriptionItem,
     TubeSubscriptionRestoreResult, TubeSubscriptionSnapshot, TubeSuggestionsResponse,
     TubeVideoKind, TubeWatchHistoryItem, TubeWatchResponse, WsServerEvent, TUBE_MAX_SUBSCRIPTIONS,
 };
-use mchub_server::{build_router, config::Config, state::AppState};
+use mchub_server::{
+    build_router,
+    config::Config,
+    db::{Db, LATEST_SCHEMA_VERSION},
+    state::AppState,
+};
 use reqwest::{Method, StatusCode};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
@@ -1822,4 +1828,458 @@ async fn tube_subscriptions_manager_snapshot_bulk_delete_all_restore_and_ws() {
         matches!(ev, WsServerEvent::TubeSubscriptionsChanged)
     })
     .await;
+}
+
+// =============================================================================================
+// Subscription import review
+// =============================================================================================
+//
+// Only `tube_import_review_runs_with_the_background_classifier` runs the classifier; in the
+// other tests every non-Topic channel stays unchecked.
+
+const ALEX_ID: &str = "demo-alex";
+const REVIEW: &str = "/api/hub/tube/import/review";
+const REVIEW_STATUS: &str = "/api/hub/tube/import/review/status";
+const REVIEW_SELECTION: &str = "/api/hub/tube/import/review/selection";
+const REVIEW_COMMIT: &str = "/api/hub/tube/import/review/commit";
+
+fn review_channel(n: usize) -> String {
+    format!("UCimportReview{n:010}")
+}
+
+fn review_file(numbers: std::ops::Range<usize>) -> Value {
+    let channels: Vec<Value> = numbers
+        .map(|n| {
+            let suffix = if n % 4 == 0 { " - Topic" } else { "" };
+            json!({
+                "channel_id": review_channel(n),
+                "name": format!("Channel {n}{suffix}"),
+                "handle": format!("review{n}"),
+            })
+        })
+        .collect();
+    json!({ "channels": channels })
+}
+
+async fn start_review(user: &User<'_>, numbers: std::ops::Range<usize>) -> TubeImportReview {
+    user.send_json(
+        Method::PUT,
+        REVIEW,
+        Some(review_file(numbers)),
+        StatusCode::OK,
+    )
+    .await
+}
+
+async fn pending_review(user: &User<'_>) -> Option<TubeImportReview> {
+    user.get_json::<TubeImportReviewResponse>(REVIEW)
+        .await
+        .review
+}
+
+async fn commit_review(
+    user: &User<'_>,
+    review_id: &str,
+    channel_ids: &[String],
+    expected: StatusCode,
+) -> Value {
+    user.send_json(
+        Method::POST,
+        REVIEW_COMMIT,
+        Some(json!({ "review_id": review_id, "channel_ids": channel_ids })),
+        expected,
+    )
+    .await
+}
+
+fn subscribed_ids(srv: &TestServer, user_id: &str) -> Vec<String> {
+    srv.state
+        .tube
+        .account
+        .list_subscribed_channel_ids(user_id)
+        .expect("list subscriptions")
+}
+
+fn review_rows_stored(srv: &TestServer, user_id: &str) -> (i64, i64) {
+    let conn = rusqlite::Connection::open(srv._temp.path().join("data/mchub.sqlite"))
+        .expect("open sqlite");
+    let count = |table: &str| -> i64 {
+        conn.query_row(
+            &format!("SELECT COUNT(*) FROM {table} WHERE user_id = ?1"),
+            [user_id],
+            |r| r.get(0),
+        )
+        .expect("count rows")
+    };
+    (
+        count("tube_import_reviews"),
+        count("tube_import_review_items"),
+    )
+}
+
+#[tokio::test]
+async fn tube_import_review_lifecycle_isolation_and_stale_ids() {
+    let srv = spawn_demo_server().await;
+    let alex = User::login(&srv, "alex", "demo").await;
+    let sam = User::login(&srv, "sam", "demo").await;
+    let before = subscribed_ids(&srv, ALEX_ID).len();
+
+    assert_eq!(pending_review(&alex).await, None);
+    let idle: TubeImportReviewStatus = alex.get_json(REVIEW_STATUS).await;
+    assert_eq!(idle, TubeImportReviewStatus::default());
+    let missing = alex
+        .send(
+            Method::POST,
+            REVIEW_COMMIT,
+            Some(json!({ "review_id": "nope", "channel_ids": [review_channel(0)] })),
+        )
+        .await;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        error_code(&missing.text().await.unwrap()),
+        "import_review_missing"
+    );
+    let empty_file = alex
+        .send(
+            Method::PUT,
+            REVIEW,
+            Some(json!({ "channels": [{ "channel_id": "nope" }] })),
+        )
+        .await;
+    assert_eq!(empty_file.status(), StatusCode::BAD_REQUEST);
+
+    let mut ws = connect_ws(&alex).await;
+    let first = start_review(&alex, 0..8).await;
+    wait_for_ws_event(&mut ws, |ev| {
+        matches!(ev, WsServerEvent::TubeImportReviewChanged)
+    })
+    .await;
+    assert_eq!(first.items.len(), 8);
+    assert_eq!(first.items[1].channel_id, review_channel(1));
+    assert_eq!(first.items[1].handle.as_deref(), Some("@review1"));
+    for (n, item) in first.items.iter().enumerate() {
+        let topic = n % 4 == 0;
+        assert_eq!(item.kind == TubeImportKind::Topic, topic, "item {n}");
+        assert_eq!(item.selected, None);
+        assert!(!(topic && item.is_selected(&first.defaults)));
+    }
+    assert_eq!((first.status.to_check, first.status.checked), (6, 0));
+    assert_eq!(first.subscribed_total, before);
+    assert_eq!(first.limit, TUBE_MAX_SUBSCRIPTIONS);
+
+    // Another user sees and touches nothing of it.
+    assert_eq!(pending_review(&sam).await, None);
+    let _: Value = sam
+        .send_json(Method::DELETE, REVIEW, None, StatusCode::OK)
+        .await;
+    start_review(&sam, 100..102).await;
+    let denied = commit_review(
+        &sam,
+        &first.review_id,
+        &[review_channel(1)],
+        StatusCode::CONFLICT,
+    )
+    .await;
+    assert_eq!(denied["code"], "import_review_replaced");
+    assert_eq!(pending_review(&alex).await.expect("alex").items.len(), 8);
+
+    // A new file replaces the old review; its id stops working.
+    let second = start_review(&alex, 0..4).await;
+    assert_ne!(second.review_id, first.review_id);
+    let stale = alex
+        .send(
+            Method::POST,
+            REVIEW_SELECTION,
+            Some(json!({
+                "review_id": first.review_id,
+                "selection": { "type": "group", "kind": "topic", "selected": true },
+            })),
+        )
+        .await;
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        error_code(&stale.text().await.unwrap()),
+        "import_review_replaced"
+    );
+
+    for _ in 0..2 {
+        let _: Value = alex
+            .send_json(Method::DELETE, REVIEW, None, StatusCode::OK)
+            .await;
+    }
+    assert_eq!(pending_review(&alex).await, None);
+    assert_eq!(review_rows_stored(&srv, ALEX_ID), (0, 0));
+}
+
+#[tokio::test]
+async fn tube_import_review_selection_and_partial_import() {
+    let srv = spawn_demo_server().await;
+    let alex = User::login(&srv, "alex", "demo").await;
+    let before = subscribed_ids(&srv, ALEX_ID).len();
+    let review = start_review(&alex, 0..6).await;
+    let select = |selection: Value| {
+        let body = json!({ "review_id": review.review_id, "selection": selection });
+        alex.send(Method::POST, REVIEW_SELECTION, Some(body))
+    };
+
+    let resp = select(json!({
+        "type": "channels",
+        "channel_ids": [review_channel(0), review_channel(1)],
+        "selected": false,
+    }))
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = select(json!({ "type": "group", "kind": "unavailable", "selected": true })).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let resp = select(json!({ "type": "group", "kind": "unchecked", "selected": true })).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let toggled = pending_review(&alex).await.expect("review");
+    assert!(toggled.defaults.unchecked);
+    assert_eq!(
+        toggled.items[0].selected,
+        Some(false),
+        "Topic override kept"
+    );
+    assert_eq!(toggled.items[1].selected, None, "group override cleared");
+
+    let foreign = commit_review(
+        &alex,
+        &review.review_id,
+        &[review_channel(1), review_channel(99)],
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert_eq!(foreign["code"], "bad_request");
+    commit_review(&alex, &review.review_id, &[], StatusCode::BAD_REQUEST).await;
+    assert_eq!(subscribed_ids(&srv, ALEX_ID).len(), before);
+
+    let partial: TubeImportReviewCommitResult = serde_json::from_value(
+        commit_review(
+            &alex,
+            &review.review_id,
+            &[review_channel(1), review_channel(2), review_channel(1)],
+            StatusCode::OK,
+        )
+        .await,
+    )
+    .expect("commit result");
+    assert_eq!(partial.imported, 2);
+    assert_eq!(partial.subscribed_total, before + 2);
+    assert!(!partial.finished);
+    assert_eq!(partial.still_checking, 2);
+    assert!(srv
+        .state
+        .tube
+        .cache
+        .get_channel(&review_channel(1))
+        .expect("cache read")
+        .is_some());
+
+    let open = pending_review(&alex).await.expect("review stays open");
+    assert_eq!(open.items.len(), 4);
+    assert_eq!(open.already_subscribed, 2);
+    assert_eq!((open.status.to_check, open.status.checked), (4, 2));
+    let status: TubeImportReviewStatus = alex.get_json(REVIEW_STATUS).await;
+    assert_eq!(status, open.status);
+
+    // Already-subscribed channels are skipped; importing the last lookups closes the review.
+    let done: TubeImportReviewCommitResult = serde_json::from_value(
+        commit_review(
+            &alex,
+            &review.review_id,
+            &[review_channel(1), review_channel(3), review_channel(5)],
+            StatusCode::OK,
+        )
+        .await,
+    )
+    .expect("commit result");
+    assert_eq!(done.imported, 2);
+    assert!(done.finished);
+    assert_eq!(done.still_checking, 0);
+    assert_eq!(pending_review(&alex).await, None);
+    assert_eq!(review_rows_stored(&srv, ALEX_ID), (0, 0));
+}
+
+#[tokio::test]
+async fn tube_import_review_runs_with_the_background_classifier() {
+    let srv = spawn_demo_server().await;
+    let alex = User::login(&srv, "alex", "demo").await;
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let worker = tokio::spawn(mchub_server::tube::classify::run_import_classifier(
+        std::sync::Arc::clone(&srv.state),
+        shutdown_rx,
+    ));
+    let mut ws = connect_ws(&alex).await;
+
+    // The worker is already idle, so finishing in time also proves that a new review wakes it.
+    let review = start_review(&alex, 0..40).await;
+    assert_eq!((review.status.to_check, review.status.checked), (30, 0));
+    let classified = loop {
+        wait_for_ws_event(&mut ws, |ev| {
+            matches!(ev, WsServerEvent::TubeImportReviewChanged)
+        })
+        .await;
+        let review = pending_review(&alex).await.expect("review");
+        if review.status.checked == review.status.to_check {
+            break review;
+        }
+    };
+    assert!(!classified.status.check_paused);
+    let of_kind = |kind: TubeImportKind| -> Vec<String> {
+        classified
+            .items
+            .iter()
+            .filter(|i| i.kind == kind)
+            .map(|i| i.channel_id.clone())
+            .collect()
+    };
+    assert_eq!(of_kind(TubeImportKind::Topic).len(), 10);
+    assert!(of_kind(TubeImportKind::Unchecked).is_empty());
+    let artists = of_kind(TubeImportKind::Artist);
+    let others = of_kind(TubeImportKind::Other);
+    assert!(!artists.is_empty() && !others.is_empty());
+    let ticked: Vec<String> = classified
+        .items
+        .iter()
+        .filter(|i| i.is_selected(&classified.defaults))
+        .map(|i| i.channel_id.clone())
+        .collect();
+    assert_eq!(ticked, others, "only ordinary channels start ticked");
+
+    // Ticking the artists as a group clears the override made inside it.
+    for selection in [
+        json!({ "type": "channels", "channel_ids": [artists[0]], "selected": false }),
+        json!({ "type": "group", "kind": "artist", "selected": true }),
+    ] {
+        let body = json!({ "review_id": review.review_id, "selection": selection });
+        let resp = alex.send(Method::POST, REVIEW_SELECTION, Some(body)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+    let toggled = pending_review(&alex).await.expect("review");
+    assert!(toggled
+        .items
+        .iter()
+        .filter(|i| i.kind == TubeImportKind::Artist)
+        .all(|i| i.is_selected(&toggled.defaults)));
+
+    // Nothing is left to look up, so importing closes the review.
+    let done: TubeImportReviewCommitResult = serde_json::from_value(
+        commit_review(&alex, &review.review_id, &others, StatusCode::OK).await,
+    )
+    .expect("commit result");
+    assert_eq!(done.imported, others.len());
+    assert!(done.finished);
+    let subscribed = subscribed_ids(&srv, ALEX_ID);
+    assert!(others.iter().all(|id| subscribed.contains(id)));
+    assert!(!artists.iter().any(|id| subscribed.contains(id)));
+
+    // The answers are remembered: the same file again needs no lookups.
+    let again = start_review(&alex, 0..40).await;
+    assert_eq!(again.already_subscribed, others.len());
+    assert_eq!(again.status.checked, again.status.to_check);
+
+    shutdown_tx.send(true).expect("signal shutdown");
+    tokio::time::timeout(Duration::from_secs(5), worker)
+        .await
+        .expect("worker stops promptly")
+        .expect("worker does not panic");
+}
+
+#[tokio::test]
+async fn tube_import_review_large_file_limit_and_account_deletion() {
+    let srv = spawn_demo_server().await;
+    let alex = User::login(&srv, "alex", "demo").await;
+
+    // Leave room for exactly two more subscriptions.
+    let current = subscribed_ids(&srv, ALEX_ID).len();
+    let filler: Vec<usize> = (0..TUBE_MAX_SUBSCRIPTIONS - current - 2).collect();
+    for chunk in filler.chunks(1_000) {
+        let channels: Vec<Value> = chunk
+            .iter()
+            .map(|n| json!({ "channel_id": review_channel(50_000 + n) }))
+            .collect();
+        let req = serde_json::from_value(
+            json!({ "channels": channels, "batch_index": 0, "total_batches": 1 }),
+        )
+        .expect("import request");
+        srv.state
+            .tube
+            .account
+            .import_subscriptions_batch(ALEX_ID, &req)
+            .expect("fill subscriptions");
+    }
+
+    let too_many = alex
+        .send(Method::PUT, REVIEW, Some(review_file(0..10_001)))
+        .await;
+    assert_eq!(too_many.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    let review = start_review(&alex, 0..10_000).await;
+    assert_eq!(review.items.len(), 10_000);
+
+    let wanted: Vec<String> = (1..4).map(review_channel).collect();
+    let refused = commit_review(&alex, &review.review_id, &wanted, StatusCode::CONFLICT).await;
+    assert_eq!(refused["code"], "subscription_limit");
+    assert!(refused["error"].as_str().unwrap().contains("left: 2"));
+    assert_eq!(
+        subscribed_ids(&srv, ALEX_ID).len(),
+        TUBE_MAX_SUBSCRIPTIONS - 2,
+        "nothing is imported when the selection does not fit"
+    );
+
+    assert_eq!(review_rows_stored(&srv, ALEX_ID), (1, 10_000));
+    srv.state
+        .db
+        .delete_user_mchub_data(ALEX_ID)
+        .expect("delete user");
+    assert_eq!(review_rows_stored(&srv, ALEX_ID), (0, 0));
+}
+
+#[test]
+fn tube_import_review_tables_upgrade_a_v15_database() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let db_path = temp.path().join("mchub.sqlite");
+    {
+        let db = Db::open(&db_path).expect("init db");
+        db.upsert_user("u1", "alice", "Alice", false, None)
+            .expect("user");
+        rusqlite::Connection::open(&db_path)
+            .expect("open sqlite")
+            .execute_batch(
+                "INSERT INTO tube_subscriptions (user_id, channel_id, created_at)
+                 VALUES ('u1', 'UCimportReview0000000001', '2026-01-01T00:00:00.000Z');
+                 DROP TABLE tube_import_review_items;
+                 DROP TABLE tube_import_reviews;
+                 UPDATE schema_meta SET schema_version = 15, min_reader_version = 10 WHERE id = 1;
+                 PRAGMA user_version = 15;",
+            )
+            .expect("simulate v15 database");
+    }
+
+    let upgraded = Db::open(&db_path).expect("upgrade v15 -> latest");
+    assert_eq!(
+        upgraded.schema_version().expect("version"),
+        LATEST_SCHEMA_VERSION
+    );
+    assert_eq!(
+        upgraded.schema_min_reader_version().expect("min reader"),
+        10
+    );
+    let conn = rusqlite::Connection::open(&db_path).expect("open sqlite");
+    let kept: i64 = conn
+        .query_row("SELECT COUNT(*) FROM tube_subscriptions", [], |r| r.get(0))
+        .expect("count");
+    assert_eq!(kept, 1);
+    conn.execute_batch("SELECT * FROM tube_import_reviews, tube_import_review_items")
+        .expect("new tables exist");
+    let backed_up = std::fs::read_dir(temp.path().join("backups"))
+        .expect("backups dir")
+        .filter_map(Result::ok)
+        .any(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("pre-migration-v15-to-v")
+        });
+    assert!(backed_up, "expected a pre-migration backup");
 }

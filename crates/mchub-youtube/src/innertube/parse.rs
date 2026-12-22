@@ -236,6 +236,13 @@ fn is_verified(v: &Value) -> bool {
         .any(|s| s.contains("VERIFIED"))
 }
 
+/// True when `field` holds the official artist badge.
+pub fn is_artist_badged(v: &Value, field: &str) -> bool {
+    badge_styles(v, field)
+        .iter()
+        .any(|s| s.to_ascii_uppercase().contains("VERIFIED_ARTIST"))
+}
+
 /// Renderer keys recognised as list items.
 pub const ITEM_KEYS: [&str; 15] = [
     "videoRenderer",
@@ -688,6 +695,7 @@ pub fn parse_channel_renderer(v: &Value) -> Option<TubeChannelSummary> {
         handle,
         avatar_url: v.get("thumbnail").and_then(best_thumbnail),
         verified: is_verified(v),
+        is_artist: is_artist_badged(v, "ownerBadges"),
         subscriber_count_text,
         description_snippet: v.get("descriptionSnippet").and_then(text),
         subscribed: false,
@@ -777,6 +785,20 @@ mod tests {
         assert_eq!(parse_duration_text("1:02:03"), Some(3723));
         assert_eq!(parse_duration_text("12:34"), Some(754));
         assert_eq!(parse_duration_text("LIVE"), None);
+    }
+
+    #[test]
+    fn channel_renderer_artist_badge() {
+        let channel = |style: &str| {
+            parse_channel_renderer(&json!({
+                "channelId": "UCfictionalChannel000001",
+                "title": {"simpleText": "Paper Lanterns"},
+                "ownerBadges": [{"metadataBadgeRenderer": {"style": style}}]
+            }))
+            .expect("channel")
+        };
+        assert!(channel("BADGE_STYLE_TYPE_VERIFIED_ARTIST").is_artist);
+        assert!(!channel("BADGE_STYLE_TYPE_VERIFIED").is_artist);
     }
 
     #[test]

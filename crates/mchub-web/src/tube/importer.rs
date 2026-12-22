@@ -12,7 +12,7 @@ use std::fmt;
 
 use mchub_models::{
     is_valid_yt_channel_id, is_valid_yt_handle, is_valid_yt_video_id, TubeImportChannelEntry,
-    TubeImportHistoryEntry, TubeImportHistoryRequest, TubeImportSubscriptionsRequest,
+    TubeImportHistoryEntry, TubeImportHistoryRequest,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -666,31 +666,6 @@ fn chunk_by_budget<T: Serialize + Clone>(
     batches
 }
 
-/// Splits subscriptions into upload batches (`<= max_batch_items`, `<= max_batch_bytes`;
-/// both capped at 500 items / 900 KiB) with `batch_index` / `total_batches` filled in.
-pub fn chunk_subscription_batches(
-    entries: &[TubeImportChannelEntry],
-    max_batch_items: usize,
-    max_batch_bytes: usize,
-) -> Vec<TubeImportSubscriptionsRequest> {
-    let envelope = json_len(&TubeImportSubscriptionsRequest {
-        channels: Vec::new(),
-        batch_index: usize::MAX,
-        total_batches: usize::MAX,
-    });
-    let batches = chunk_by_budget(entries, max_batch_items, max_batch_bytes, envelope);
-    let total = batches.len();
-    batches
-        .into_iter()
-        .enumerate()
-        .map(|(batch_index, channels)| TubeImportSubscriptionsRequest {
-            channels,
-            batch_index,
-            total_batches: total,
-        })
-        .collect()
-}
-
 /// Dedupes history (latest `watched_at` per video) and splits it into upload batches
 /// (`<= max_batch_items`, `<= max_batch_bytes`; both capped at 500 items / 900 KiB).
 pub fn chunk_history_batches(
@@ -980,51 +955,6 @@ mod tests {
         assert_eq!((batches[0].batch_index, batches[0].total_batches), (0, 1));
     }
 
-    fn channel(i: usize, name_len: usize) -> TubeImportChannelEntry {
-        TubeImportChannelEntry {
-            channel_id: format!("UC{:022}", i),
-            name: Some("n".repeat(name_len)),
-            handle: None,
-        }
-    }
-
-    #[test]
-    fn subscription_batches_respect_item_cap() {
-        let entries: Vec<_> = (0..1_234).map(|i| channel(i, 10)).collect();
-        let batches = chunk_subscription_batches(&entries, 500, IMPORT_MAX_BATCH_BYTES);
-        let sizes: Vec<usize> = batches.iter().map(|b| b.channels.len()).collect();
-        assert_eq!(sizes, vec![500, 500, 234]);
-        for (i, b) in batches.iter().enumerate() {
-            assert_eq!(b.batch_index, i);
-            assert_eq!(b.total_batches, 3);
-        }
-        // Oversized caps are clamped to the hard limits.
-        let clamped = chunk_subscription_batches(&entries, 5_000, usize::MAX);
-        assert!(clamped
-            .iter()
-            .all(|b| b.channels.len() <= IMPORT_MAX_BATCH_ITEMS));
-        assert!(chunk_subscription_batches(&[], 500, IMPORT_MAX_BATCH_BYTES).is_empty());
-    }
-
-    #[test]
-    fn subscription_batches_respect_byte_budget() {
-        let entries: Vec<_> = (0..200).map(|i| channel(i, 250)).collect();
-        let budget = 8 * 1024;
-        let batches = chunk_subscription_batches(&entries, 500, budget);
-        assert!(batches.len() > 1);
-        let total: usize = batches.iter().map(|b| b.channels.len()).sum();
-        assert_eq!(total, 200);
-        for b in &batches {
-            let bytes = serde_json::to_vec(b).unwrap().len();
-            assert!(bytes <= budget, "batch of {bytes} bytes exceeds {budget}");
-        }
-        // Batches are packed: adding the next entry would have overflowed.
-        let first = &batches[0];
-        let mut grown = first.clone();
-        grown.channels.push(entries[first.channels.len()].clone());
-        assert!(serde_json::to_vec(&grown).unwrap().len() > budget - 64);
-    }
-
     #[test]
     fn history_batches_respect_byte_budget_at_default_limits() {
         let entries: Vec<_> = (0..3_000)
@@ -1048,10 +978,24 @@ mod tests {
 
     #[test]
     fn oversized_single_entry_gets_its_own_batch() {
-        let entries = vec![channel(1, 10), channel(2, 4_000), channel(3, 10)];
-        let batches = chunk_subscription_batches(&entries, 500, 1_024);
-        let sizes: Vec<usize> = batches.iter().map(|b| b.channels.len()).collect();
-        assert_eq!(sizes, vec![1, 1, 1]);
+        let entries = vec![hist("aaaaaaaaaaa", "2024-01-01T00:00:00Z"); 1];
+        let mut big = hist("bbbbbbbbbbb", "2024-01-01T00:00:00Z");
+        big.title = "t".repeat(2_000);
+        let entries = [entries, vec![big]].concat();
+        let batches = chunk_history_batches(&entries, 500, 1_024);
+        let sizes: Vec<usize> = batches.iter().map(|b| b.items.len()).collect();
+        assert_eq!(sizes, [1, 1]);
+    }
+
+    #[test]
+    fn history_batches_respect_item_cap() {
+        let entries: Vec<_> = (0..1_200)
+            .map(|i| hist(&format!("v{i:010}"), "2024-01-01T00:00:00Z"))
+            .collect();
+        let batches = chunk_history_batches(&entries, 5_000, usize::MAX);
+        let sizes: Vec<usize> = batches.iter().map(|b| b.items.len()).collect();
+        assert_eq!(sizes, [500, 500, 200]);
+        assert!(chunk_history_batches(&[], 500, IMPORT_MAX_BATCH_BYTES).is_empty());
     }
 
     #[test]

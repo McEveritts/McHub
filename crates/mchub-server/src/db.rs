@@ -190,7 +190,7 @@ pub struct DeletedUserData {
     pub former_member: UserSummary,
 }
 
-pub const LATEST_SCHEMA_VERSION: i64 = 15;
+pub const LATEST_SCHEMA_VERSION: i64 = 16;
 /// Minimum binary schema version permitted to read a database written by this version.
 /// Shipped `<= v0.1.7` (schema v9) binaries do not inspect `schema_meta` and refuse any
 /// `user_version > 9`. Schema v11 is additive: bundled SQLite 3.54.1 compiles FTS5, so
@@ -200,7 +200,8 @@ pub const LATEST_SCHEMA_VERSION: i64 = 15;
 /// likewise additive: it adds the optional `seerr_user_links` table without altering existing
 /// tables. Schema v14 is also additive: it adds the nullable `player_prefs_json` column to
 /// `user_workspace_state` without altering existing columns, so v10-v13 readers/writers
-/// using explicit column lists continue operating transparently.
+/// using explicit column lists continue operating transparently. Schema v15 (Tube) and v16
+/// (Tube subscription import review) are additive too: new tables plus one defaulted column.
 pub const MIN_READER_SCHEMA_VERSION: i64 = 10;
 pub const MAX_WEB_PUSH_SUBSCRIPTIONS_PER_USER: usize = 10;
 pub const PRE_MIGRATION_RETAIN_COUNT: usize = 5;
@@ -822,6 +823,11 @@ impl Db {
                 apply_migration_tube(&tx)?;
                 tx.execute_batch("PRAGMA user_version = 15;")
                     .context("Failed to set PRAGMA user_version = 15")?;
+            }
+            if current_version < 16 {
+                apply_migration_tube_import_review(&tx)?;
+                tx.execute_batch("PRAGMA user_version = 16;")
+                    .context("Failed to set PRAGMA user_version = 16")?;
             }
 
             upsert_schema_meta(&tx)?;
@@ -8691,6 +8697,35 @@ fn apply_migration_tube(conn: &Connection) -> anyhow::Result<()> {
              ON tube_archive_jobs(user_id, created_at DESC);",
     )
     .context("Failed to create tube tables in migration v15")?;
+    Ok(())
+}
+
+fn apply_migration_tube_import_review(conn: &Connection) -> anyhow::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS tube_import_reviews (
+             user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+             review_id TEXT NOT NULL,
+             select_topic INTEGER NOT NULL,
+             select_artist INTEGER NOT NULL,
+             select_other INTEGER NOT NULL,
+             select_unchecked INTEGER NOT NULL,
+             created_at TEXT NOT NULL,
+             updated_at TEXT NOT NULL
+         );
+
+         CREATE TABLE IF NOT EXISTS tube_import_review_items (
+             user_id TEXT NOT NULL
+                 REFERENCES tube_import_reviews(user_id) ON DELETE CASCADE,
+             position INTEGER NOT NULL,
+             channel_id TEXT NOT NULL,
+             name TEXT NOT NULL DEFAULT '',
+             handle TEXT,
+             is_topic INTEGER NOT NULL DEFAULT 0,
+             selected INTEGER,
+             PRIMARY KEY (user_id, channel_id)
+         );",
+    )
+    .context("Failed to create tube import review tables in migration v16")?;
     Ok(())
 }
 

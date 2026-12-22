@@ -15,6 +15,9 @@ pub const TUBE_MAX_PLAYLIST_TITLE_CHARS: usize = 120;
 pub const TUBE_MAX_PLAYLIST_DESC_CHARS: usize = 500;
 pub const TUBE_MAX_GROUP_NAME_CHARS: usize = 60;
 pub const TUBE_MAX_IMPORT_BATCH_ITEMS: usize = 1_000;
+/// Channels one pending import review can hold (a Takeout file can far exceed
+/// [`TUBE_MAX_SUBSCRIPTIONS`]; the review is where it gets cut down).
+pub const TUBE_MAX_IMPORT_REVIEW_CHANNELS: usize = 10_000;
 pub const TUBE_PARTY_CODE_LEN: usize = 6;
 
 pub const SPONSORBLOCK_CATEGORIES: [&str; 10] = [
@@ -166,6 +169,9 @@ pub struct TubeChannelSummary {
     pub avatar_url: Option<String>,
     #[serde(default)]
     pub verified: bool,
+    /// YouTube marks this as an official artist channel (music-note badge).
+    #[serde(default)]
+    pub is_artist: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subscriber_count_text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -968,6 +974,189 @@ pub struct TubeImportResult {
     pub total_count: usize,
 }
 
+// ---------------------------------------------------------------------------
+// Subscription import review
+// ---------------------------------------------------------------------------
+
+/// True for the channels YouTube Music generates automatically (`"Example Artist - Topic"`).
+pub fn is_yt_topic_channel_name(name: &str) -> bool {
+    name.trim_end()
+        .strip_suffix(" - Topic")
+        .is_some_and(|artist| !artist.trim().is_empty())
+}
+
+/// How a channel in an import review was classified. Each kind is one group on the review page.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum TubeImportKind {
+    /// Auto-generated YouTube Music channel (see [`is_yt_topic_channel_name`]).
+    Topic,
+    /// Official artist channel.
+    Artist,
+    /// Looked up and neither of the above.
+    Other,
+    /// YouTube no longer has this channel. Never importable.
+    Unavailable,
+    /// Not looked up yet, or the lookup kept failing.
+    #[default]
+    #[serde(other)]
+    Unchecked,
+}
+
+/// Whether each group is ticked. Applies to every channel without its own override.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct TubeImportGroupDefaults {
+    pub topic: bool,
+    pub artist: bool,
+    pub other: bool,
+    pub unchecked: bool,
+}
+
+impl Default for TubeImportGroupDefaults {
+    fn default() -> Self {
+        Self {
+            topic: false,
+            artist: false,
+            other: true,
+            unchecked: false,
+        }
+    }
+}
+
+impl TubeImportGroupDefaults {
+    pub fn get(&self, kind: TubeImportKind) -> bool {
+        match kind {
+            TubeImportKind::Topic => self.topic,
+            TubeImportKind::Artist => self.artist,
+            TubeImportKind::Other => self.other,
+            TubeImportKind::Unchecked => self.unchecked,
+            TubeImportKind::Unavailable => false,
+        }
+    }
+
+    /// Sets a group's tick. Returns `false` (and changes nothing) for `Unavailable`.
+    pub fn set(&mut self, kind: TubeImportKind, selected: bool) -> bool {
+        match kind {
+            TubeImportKind::Topic => self.topic = selected,
+            TubeImportKind::Artist => self.artist = selected,
+            TubeImportKind::Other => self.other = selected,
+            TubeImportKind::Unchecked => self.unchecked = selected,
+            TubeImportKind::Unavailable => return false,
+        }
+        true
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TubeImportReviewItem {
+    pub channel_id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
+    #[serde(default)]
+    pub kind: TubeImportKind,
+    /// The user's own tick for this channel; `None` follows the group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected: Option<bool>,
+}
+
+impl TubeImportReviewItem {
+    /// Effective tick: the channel's own override, else its group's default.
+    pub fn is_selected(&self, defaults: &TubeImportGroupDefaults) -> bool {
+        self.kind != TubeImportKind::Unavailable
+            && self.selected.unwrap_or_else(|| defaults.get(self.kind))
+    }
+}
+
+/// `GET /import/review/status`: everything a "review in progress" link needs, without the list.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct TubeImportReviewStatus {
+    /// `false` when there is no pending review (every other field is then zero).
+    pub active: bool,
+    /// Channels still listed in the review (already-subscribed ones are not).
+    pub channels: usize,
+    /// Channels that need a lookup, including any imported since the review started.
+    pub to_check: usize,
+    /// How many of `to_check` are done (classified, or given up on after repeated failures).
+    pub checked: usize,
+    /// Lookups are waiting for YouTube to stop rate-limiting McHub.
+    pub check_paused: bool,
+}
+
+/// A user's pending subscription import (at most one per user).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct TubeImportReview {
+    /// Changes whenever a new file replaces the review; echoed by every mutation.
+    pub review_id: String,
+    pub created_at: String,
+    /// In file order, without channels the user is already subscribed to.
+    pub items: Vec<TubeImportReviewItem>,
+    pub defaults: TubeImportGroupDefaults,
+    pub already_subscribed: usize,
+    /// Current subscriptions and the cap ([`TUBE_MAX_SUBSCRIPTIONS`]).
+    pub subscribed_total: usize,
+    pub limit: usize,
+    pub status: TubeImportReviewStatus,
+}
+
+/// `GET /import/review`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TubeImportReviewResponse {
+    #[serde(default)]
+    pub review: Option<TubeImportReview>,
+}
+
+/// `PUT /import/review`: starts a review, replacing any pending one.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TubeImportReviewCreateRequest {
+    pub channels: Vec<TubeImportChannelEntry>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TubeImportSelection {
+    /// Ticks or unticks a whole group and drops the overrides inside it.
+    Group {
+        kind: TubeImportKind,
+        selected: bool,
+    },
+    /// Ticks or unticks individual channels.
+    Channels {
+        channel_ids: Vec<String>,
+        selected: bool,
+    },
+}
+
+/// `POST /import/review/selection`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TubeImportReviewSelectionRequest {
+    pub review_id: String,
+    pub selection: TubeImportSelection,
+}
+
+/// `POST /import/review/commit`. Carries the exact channels the user saw ticked, so lookups
+/// finishing in the background can never change what gets imported.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TubeImportReviewCommitRequest {
+    pub review_id: String,
+    pub channel_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct TubeImportReviewCommitResult {
+    pub imported: usize,
+    pub subscribed_total: usize,
+    /// `true` when nothing was left to look up, so the review was closed.
+    pub finished: bool,
+    /// Lookups still outstanding when `finished` is `false`.
+    pub still_checking: usize,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct TubeExportPayload {
     pub exported_at: String,
@@ -1277,5 +1466,59 @@ mod tests {
         let snap_back: TubeSubscriptionSnapshot =
             serde_json::from_str(&snap_json).expect("deserialize snapshot");
         assert_eq!(snap_back, snap);
+    }
+
+    #[test]
+    fn topic_channel_names_need_the_exact_suffix() {
+        assert!(is_yt_topic_channel_name("Example Artist - Topic"));
+        assert!(is_yt_topic_channel_name("One, Two & Three - Topic  "));
+        assert!(!is_yt_topic_channel_name("Hot Topic"));
+        assert!(!is_yt_topic_channel_name("Off - Topic Podcast"));
+        assert!(!is_yt_topic_channel_name(" - Topic"));
+        assert!(!is_yt_topic_channel_name(""));
+    }
+
+    #[test]
+    fn import_review_ticks_follow_the_group_until_overridden() {
+        let mut defaults = TubeImportGroupDefaults::default();
+        let mut item = TubeImportReviewItem {
+            channel_id: "UC_x5XG1OV2P6uZZ5FSM9Ttw".into(),
+            ..TubeImportReviewItem::default()
+        };
+        assert_eq!(item.kind, TubeImportKind::Unchecked);
+        assert!(!item.is_selected(&defaults));
+        item.kind = TubeImportKind::Other;
+        assert!(item.is_selected(&defaults));
+        for kind in [TubeImportKind::Topic, TubeImportKind::Artist] {
+            item.kind = kind;
+            assert!(!item.is_selected(&defaults), "{kind:?} starts unticked");
+        }
+        item.selected = Some(true);
+        assert!(item.is_selected(&defaults));
+        item.kind = TubeImportKind::Unavailable;
+        assert!(!item.is_selected(&defaults));
+        assert!(!defaults.set(TubeImportKind::Unavailable, true));
+        assert!(defaults.set(TubeImportKind::Artist, true));
+        assert!(defaults.get(TubeImportKind::Artist));
+    }
+
+    #[test]
+    fn import_review_models_tolerate_unknown_kinds_and_missing_fields() {
+        let item: TubeImportReviewItem = serde_json::from_str(
+            r#"{"channel_id":"UC_x5XG1OV2P6uZZ5FSM9Ttw","kind":"from_the_future"}"#,
+        )
+        .expect("unknown kind");
+        assert_eq!(item.kind, TubeImportKind::Unchecked);
+        let defaults: TubeImportGroupDefaults =
+            serde_json::from_str(r#"{"artist":true}"#).expect("partial defaults");
+        assert!(defaults.artist && defaults.other && !defaults.topic);
+        let selection = TubeImportSelection::Group {
+            kind: TubeImportKind::Artist,
+            selected: true,
+        };
+        assert_eq!(
+            serde_json::to_string(&selection).expect("serialize"),
+            r#"{"type":"group","kind":"artist","selected":true}"#
+        );
     }
 }

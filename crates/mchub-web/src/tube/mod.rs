@@ -4,11 +4,13 @@
 //!   native `TextTrack` captions, PiP, fullscreen, Media Session, beacons) + host no-op stubs.
 //! - [`sponsorblock`]: pure SponsorBlock decision engine (auto-skip, prompts, mute, timers).
 //! - [`queue`]: play queue, "still watching?" guard, per-device `localStorage` prefs.
+//! - [`import_review`]: pure grouping, counting and optimistic-tick logic for the import review.
 //! - [`importer`]: Takeout / NewPipe / Piped import parsers and byte-budgeted upload batches.
 //! - [`routing`]: `/youtube/*` + YouTube-shaped URL routing (never claims Jellyfin `/watch/{id}`).
 //! - [`subscriptions`]: pure subscription filtering, sorting, grouping, date parsing, and restore batching.
 
 pub mod bridge;
+pub mod import_review;
 pub mod importer;
 pub mod player_host;
 pub mod queue;

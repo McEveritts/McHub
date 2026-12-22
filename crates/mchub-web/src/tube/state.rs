@@ -694,6 +694,8 @@ pub struct TubeUiContext {
     pub import_progress: RwSignal<Option<(String, usize, usize)>>,
     /// Monotonic counter bumped whenever subscriptions or channel groups change over WS.
     pub subscriptions_revision: RwSignal<u64>,
+    /// Bumped whenever the server says the pending import review changed.
+    pub import_review_revision: RwSignal<u64>,
     /// Last non-watch path (where "minimize" returns to).
     pub return_path: RwSignal<String>,
 
@@ -822,6 +824,11 @@ impl TubeUiContext {
             WsServerEvent::TubeSubscriptionsChanged => {
                 let _ = self
                     .subscriptions_revision
+                    .try_update(|v| *v = v.wrapping_add(1));
+            }
+            WsServerEvent::TubeImportReviewChanged => {
+                let _ = self
+                    .import_review_revision
                     .try_update(|v| *v = v.wrapping_add(1));
             }
             WsServerEvent::TubePartyUpdated {
@@ -2591,6 +2598,7 @@ pub fn provide_tube_context() -> TubeUiContext {
         progress_marks: RwSignal::new(HashMap::new()),
         import_progress: RwSignal::new(None),
         subscriptions_revision: RwSignal::new(0),
+        import_review_revision: RwSignal::new(0),
         return_path: RwSignal::new("/youtube".to_string()),
         app: use_context::<AppContext>(),
         sb_engine: StoredValue::new(SponsorBlockEngine::new()),
