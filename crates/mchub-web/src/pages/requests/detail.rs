@@ -8,14 +8,16 @@ use mchub_models::{
 use wasm_bindgen_futures::spawn_local;
 
 use crate::api::{format_runtime, get_json_cancellable, initials, RequestCanceler};
-use crate::components::{is_youtube_url, Callout, Chip, EmptyState};
+use crate::components::{
+    resolve_remote_trailer_target, Callout, Chip, EmptyState, RemoteTrailerTarget,
+};
 use crate::icons::{Icon, IconName};
 
 use super::cards::{availability_4k_full_label, media_kind_icon, DetailSkeleton};
 use super::queue::RequestRow;
 use super::{
-    can_request_tier, is_safe_external_http_url, is_seerr_reconnect_err, to_mchub_media_kind,
-    RequestModalTarget,
+    can_request_tier, is_plain_primary_click, is_safe_external_http_url, is_seerr_reconnect_err,
+    to_mchub_media_kind, RequestModalTarget,
 };
 
 /// Same cast tile as the Library title page: photo (or initials) over name/role.
@@ -73,6 +75,10 @@ pub fn TitleDetailView(
     on_reconnect_needed: Callback<()>,
 ) -> impl IntoView {
     let ctx = crate::app();
+    let tube_available = Memo::new(move |_| {
+        ctx.session
+            .with(|s| s.as_ref().is_some_and(|x| x.tube.enabled && x.tube.allowed))
+    });
     let detail = RwSignal::new(None::<RequestTitleDetail>);
     let loading = RwSignal::new(true);
     let error = RwSignal::new(None::<(u16, String)>);
@@ -493,32 +499,59 @@ pub fn TitleDetailView(
                                         }
                                     })}
 
-                                    // Same trailer button as a library title: film icon,
-                                    // with a trailing arrow because it opens another site,
-                                    // and "YouTube trailer" when that site is YouTube.
+                                    // Open YouTube trailers in McHub's native YouTube player when
+                                    // available; otherwise keep the external new-tab link.
                                     {trailer_url.map(|url| {
-                                        let label = if is_youtube_url(&url) {
-                                            "YouTube trailer"
-                                        } else {
-                                            "Watch trailer"
-                                        };
-                                        let aria = format!("{label} (opens in a new tab)");
-                                        view! {
-                                            <a
-                                                class="af-v2-btn mh-title-action-btn"
-                                                href=url
-                                                title=aria.clone()
-                                                aria-label=aria
-                                                target="_blank"
-                                                rel="noopener noreferrer"
-                                            >
-                                                <Icon name=IconName::Film class="af-icon--sm" />
-                                                <span>{label}</span>
-                                                <Icon
-                                                    name=IconName::ExternalLink
-                                                    class="af-icon--sm mh-btn-external"
-                                                />
-                                            </a>
+                                        move || match resolve_remote_trailer_target(
+                                            &url,
+                                            tube_available.get(),
+                                        ) {
+                                            RemoteTrailerTarget::NativeTube { href } => {
+                                                let nav_href = href.clone();
+                                                view! {
+                                                    <a
+                                                        class="af-v2-btn mh-title-action-btn"
+                                                        href=href
+                                                        title="Watch trailer"
+                                                        on:click=move |ev| {
+                                                            if is_plain_primary_click(&ev) {
+                                                                ev.prevent_default();
+                                                                ctx.navigate(&nav_href);
+                                                            }
+                                                        }
+                                                    >
+                                                        <Icon name=IconName::Film class="af-icon--sm" />
+                                                        <span>"Watch trailer"</span>
+                                                    </a>
+                                                }
+                                                .into_any()
+                                            }
+                                            RemoteTrailerTarget::External { href, is_youtube } => {
+                                                let label = if is_youtube {
+                                                    "YouTube trailer"
+                                                } else {
+                                                    "Watch trailer"
+                                                };
+                                                let aria = format!("{label} (opens in a new tab)");
+                                                view! {
+                                                    <a
+                                                        class="af-v2-btn mh-title-action-btn"
+                                                        href=href
+                                                        title=aria.clone()
+                                                        aria-label=aria
+                                                        target="_blank"
+                                                        rel="noopener noreferrer"
+                                                    >
+                                                        <Icon name=IconName::Film class="af-icon--sm" />
+                                                        <span>{label}</span>
+                                                        <Icon
+                                                            name=IconName::ExternalLink
+                                                            class="af-icon--sm mh-btn-external"
+                                                        />
+                                                    </a>
+                                                }
+                                                .into_any()
+                                            }
                                         }
                                     })}
 
