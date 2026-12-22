@@ -621,7 +621,7 @@ fn CheckProgress(status: Memo<TubeImportReviewStatus>) -> impl IntoView {
                         if paused.get() {
                             "YouTube is limiting requests. The check will continue by itself."
                         } else {
-                            "McHub is checking which channels are official artists. It runs in the background and can take a few hours for a big file. You can close this page."
+                            "McHub is looking for official artists. Other channels appear under Channels, already selected, as they are checked. A big file can take a few hours. It runs in the background, so you can close this page."
                         }
                     }}
                 </span>

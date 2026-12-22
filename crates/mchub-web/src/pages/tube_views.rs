@@ -307,9 +307,13 @@ pub(crate) fn import_summary(parsed: &TubeImportParsed) -> String {
         TubeImportData::Subscriptions(_) => "review",
         TubeImportData::History(_) => "import",
     };
-    let mut text = format!("{}: {count} {noun} ready to {next}", parsed.format.label());
+    let mut text = format!(
+        "{}: {} {noun} ready to {next}",
+        parsed.format.label(),
+        format_thousands(count)
+    );
     if parsed.skipped > 0 {
-        text.push_str(&format!(" ({} skipped)", parsed.skipped));
+        text.push_str(&format!(" ({} skipped)", format_thousands(parsed.skipped)));
     }
     text
 }
