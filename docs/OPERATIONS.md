@@ -38,6 +38,8 @@ For a quick overview and Docker Compose quick start, see [`README.md`](../README
    sudo install -d -m 0755 /opt/mchub
    sudo install -m 0755 target/release/mchub-server /opt/mchub/mchub-server
    sudo cp -r dist /opt/mchub/dist
+   # Release archives only: the PO-token helper for YouTube (optional, needs Node.js 22.13+).
+   sudo cp -r pot-provider /opt/mchub/pot-provider
    ```
 3. Copy [`.env.example`](../.env.example) to `/etc/mchub/mchub.env` with restricted permissions so secrets are never world-readable:
    ```bash
@@ -126,7 +128,13 @@ McHub reads environment variables from the process environment and an optional `
 McHub includes a self-contained Rust YouTube engine (`mchub-youtube`) with embedded QuickJS-ng (`yt-dlp/ejs`) challenge solving, fleet-aware background feed polling (automatically throttling InnerTube `browse` fallbacks during RSS outages and pausing background polls whenever player clients are under upstream rate-limit/bot-check pressure), and optional Proof-of-Origin (PO) token minting via [`bgutil-ytdlp-pot-provider`](https://github.com/Brainicism/bgutil-ytdlp-pot-provider).
 
 - **Docker Compose (default):** [`docker-compose.yml`](../docker-compose.yml) runs `brainicism/bgutil-ytdlp-pot-provider` as an internal-only `pot-provider` sidecar (no published host port) and wires `TUBE_POT_PROVIDER_URL=http://pot-provider:4416` + `TUBE_POT_ALLOW_REMOTE=true` automatically. Set `TUBE_POT_PROVIDER_URL=` (empty) in `.env` if you want to disable it.
-- **Bare-metal / `systemd`:** Install [`deploy/bgutil-pot-provider.service`](../deploy/bgutil-pot-provider.service) (bound strictly to `127.0.0.1:4416`) and set `TUBE_POT_PROVIDER_URL=http://127.0.0.1:4416` in `/etc/mchub/mchub.env`.
+- **Linux release archives (default):** the helper ships in the archive's `pot-provider/` folder. McHub starts it on a loopback port when that folder sits next to `mchub-server` and the server has **Node.js 22.13 or newer**, restarts it if it stops, and stops it on shutdown. There is nothing to configure. **Admin Operations → Pulse → YouTube Engine** shows `Healthy · built in`, or what is missing.
+  - It runs with no access to McHub's settings, database or keys: an empty environment, no files outside its own folder, no writing, no other programs. It uses about 125–200 MB of memory.
+  - Set `TUBE_POT_PROVIDER_URL=` (empty) to turn it off, or to a URL to use your own provider instead.
+  - It connects to YouTube directly and ignores proxy settings.
+  - It is a separate program under the GPL-3.0; its licence and source are in the same folder. Build it from a checkout with `scripts/build_pot_helper.sh <folder>`.
+- **No Node.js, or source builds:** run [`deploy/bgutil-pot-provider.service`](../deploy/bgutil-pot-provider.service) (needs Docker, bound strictly to `127.0.0.1:4416`) and set `TUBE_POT_PROVIDER_URL=http://127.0.0.1:4416` in `/etc/mchub/mchub.env`.
+- **What to expect from it:** a provider adds one more player, `mweb`, as the last resort when the four normal ones fail. YouTube currently gives that player up to **360p** only. It helps videos keep playing during some bot checks, but it doesn't raise rate limits and can't get past every block.
 - **Diagnostics & recovery:** Open **Admin Operations → Pulse → YouTube Engine** (or scrape `GET /api/hub/admin/tube/health` and `/metrics`) to inspect PO-token health, per-client circuit breaker errors/cooldowns, canary results, and trigger **Run live canary** or **Reset cooldowns**.
 
 | Variable | Description | Default | Secret |
@@ -134,10 +142,10 @@ McHub includes a self-contained Rust YouTube engine (`mchub-youtube`) with embed
 | `TUBE_ENABLED` | Enable the native YouTube frontend and `/api/hub/tube/*` API. | `true` | No |
 | `TUBE_MAX_HEIGHT` | Server-side max video resolution height in pixels (`0` = uncapped ABR). | `0` | No |
 | `TUBE_EGRESS_FAMILY` | Outbound IP family for YouTube/googlevideo traffic: `ipv4`, `ipv6`, or `any`. | `ipv4` | No |
-| `TUBE_CLIENTS` | Comma-separated InnerTube player fallback chain (`mweb` appends automatically when a PO-token provider is configured). | `visionos,ios_producer,tv_simply,tv_downgraded` | No |
+| `TUBE_CLIENTS` | Comma-separated InnerTube player fallback chain (`mweb` appends automatically when a PO-token provider is in use). | `visionos,ios_producer,tv_simply,tv_downgraded` | No |
 | `TUBE_CLIENTS_OVERRIDE_FILE` | Optional JSON override file hot-reloaded without restarting. | — | No |
 | `TUBE_JSC` | Embedded QuickJS-ng EJS solver mode: `subprocess`, `inprocess`, or `off`. | `subprocess` | No |
-| `TUBE_POT_PROVIDER_URL` | `bgutil-ytdlp-pot-provider` HTTP base URL (`127.0.0.1` / `::1` unless `TUBE_POT_ALLOW_REMOTE=true`). | — (Docker Compose: `http://pot-provider:4416`) | No |
+| `TUBE_POT_PROVIDER_URL` | Your own `bgutil-ytdlp-pot-provider` base URL (`127.0.0.1` / `::1` unless `TUBE_POT_ALLOW_REMOTE=true`). Empty = no provider. | — (built-in helper; Docker Compose: `http://pot-provider:4416`) | No |
 | `TUBE_POT_ALLOW_REMOTE` | Allow non-loopback `TUBE_POT_PROVIDER_URL` (e.g. Docker Compose internal service name). | `false` (Docker Compose: `true`) | No |
 | `TUBE_INNERTUBE_RPS` | Foreground InnerTube token-bucket rate (`0.1..=20.0`). | `2.0` | No |
 | `TUBE_BACKGROUND_RPS` | Background feed-poller token-bucket rate (`0.05..=5.0`). | `0.2` | No |
