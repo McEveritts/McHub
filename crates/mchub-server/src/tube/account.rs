@@ -3,6 +3,7 @@
 //! batched imports, full export, and admin access toggles.
 
 use super::filters::CompiledTubeFilters;
+use super::signals::{forget_watch_signals, WatchedPart};
 use super::{
     clean_text, finite_non_negative, normalize_stored_img_url, now_iso, proxied_img_url,
     random_hex, video_thumbnail_url, TubeWatchedMark,
@@ -871,7 +872,8 @@ impl TubeAccountStore {
     ) -> ApiResult<Option<TubeWatchHistoryItem>> {
         let video_id = req.video_id.trim();
         require_video_id(video_id)?;
-        if self.get_prefs(user_id)?.prefs.history_paused {
+        let prefs = self.get_prefs(user_id)?.prefs;
+        if prefs.history_paused {
             return Ok(None);
         }
         let duration = finite_non_negative(req.duration_secs);
@@ -892,15 +894,19 @@ impl TubeAccountStore {
             .map(|d| clean_text(d, 128))
             .unwrap_or_default();
 
-        let existed = {
+        // `Some(finished)` when this video is already in their history. What they finished
+        // before a reset no longer counts, and neither does what an import says they did.
+        let before: Option<bool> = {
             let conn = self.db.conn()?;
             conn.query_row(
-                "SELECT 1 FROM tube_watch WHERE user_id = ?1 AND video_id = ?2",
+                "SELECT w.position_secs, w.duration_secs, NOT EXISTS (
+                     SELECT 1 FROM tube_taste_resets r WHERE r.user_id = w.user_id
+                       AND w.watched_at < strftime('%Y-%m-%dT%H:%M:%fZ', r.reset_at, 'unixepoch'))
+                 FROM tube_watch w WHERE w.user_id = ?1 AND w.video_id = ?2",
                 params![user_id, video_id],
-                |_| Ok(()),
+                |r| Ok(is_watch_completed(r.get(0)?, r.get(1)?) && r.get::<_, bool>(2)?),
             )
             .optional()?
-            .is_some()
         };
         self.db.upsert_tube_watch_progress(
             user_id,
@@ -913,8 +919,25 @@ impl TubeAccountStore {
             channel_name.as_deref(),
             &device_id,
         )?;
-        if !existed {
+        if before.is_none() {
             self.prune_history(user_id)?;
+        }
+        if prefs.personalize {
+            // Starting a finished video again clears `completed` above. Remember the best
+            // result so a rewatch is never mistaken for giving up.
+            self.note_watched(
+                user_id,
+                &WatchedPart {
+                    video_id,
+                    channel_id: &channel_id,
+                    title: title.as_deref().unwrap_or_default(),
+                    duration_secs: duration,
+                    position_secs: position,
+                    completed: completed || before == Some(true),
+                    first_report: before.is_none(),
+                },
+                super::now_unix(),
+            )?;
         }
         self.get_watch_state(user_id, video_id)
     }
@@ -930,20 +953,30 @@ impl TubeAccountStore {
         )?)
     }
 
+    /// Also forgets what "For you" learned from watching it.
     pub fn delete_history_item(&self, user_id: &str, video_id: &str) -> ApiResult<bool> {
-        let conn = self.db.conn()?;
-        Ok(conn.execute(
+        let mut conn = self.db.conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let removed = tx.execute(
             "DELETE FROM tube_watch WHERE user_id = ?1 AND video_id = ?2",
             params![user_id, video_id],
-        )? > 0)
+        )?;
+        forget_watch_signals(&tx, user_id, Some(video_id))?;
+        tx.commit()?;
+        Ok(removed > 0)
     }
 
+    /// Also forgets what "For you" learned from watching.
     pub fn clear_history(&self, user_id: &str) -> ApiResult<usize> {
-        let conn = self.db.conn()?;
-        Ok(conn.execute(
+        let mut conn = self.db.conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let removed = tx.execute(
             "DELETE FROM tube_watch WHERE user_id = ?1",
             params![user_id],
-        )?)
+        )?;
+        forget_watch_signals(&tx, user_id, None)?;
+        tx.commit()?;
+        Ok(removed)
     }
 
     pub fn set_history_paused(&self, user_id: &str, paused: bool) -> ApiResult<TubePrefsEnvelope> {

@@ -1192,6 +1192,11 @@ fn related_for(crypto: &Crypto, video: &DemoVideo, now: i64) -> Vec<TubeVideoSum
         .collect()
 }
 
+/// Related list of a demo video, empty for unknown ids.
+pub fn demo_related(crypto: &Crypto, video_id: &str) -> Vec<TubeVideoSummary> {
+    find_video(video_id).map_or_else(Vec::new, |v| related_for(crypto, v, now_unix()))
+}
+
 /// Full demo watch bundle (media served by `/api/hub/tube/demo-media/{id}[/asset]`).
 pub fn demo_watch(crypto: &Crypto, video_id: &str) -> Option<TubeWatchResponse> {
     let video = find_video(video_id)?;
@@ -1316,6 +1321,7 @@ pub fn demo_watch(crypto: &Crypto, video_id: &str) -> Option<TubeWatchResponse> 
         in_watch_later: false,
         liked: false,
         playlist_ids: Vec::new(),
+        up_next_id: None,
         video: summary,
     })
 }

@@ -350,6 +350,11 @@ pub struct TubeWatchResponse {
     pub liked: bool,
     #[serde(default)]
     pub playlist_ids: Vec<String>,
+    /// The `related` video to autoplay next, chosen for this viewer. Absent until their picks
+    /// have foreseen their choices better than YouTube's own order, which the client uses until
+    /// then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub up_next_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -891,6 +896,8 @@ pub struct TubePrefs {
     pub captions_allow_auto: bool,
     pub resume_enabled: bool,
     pub history_paused: bool,
+    /// Learn this person's taste for "For you" and autoplay. Off: nothing is recorded or used.
+    pub personalize: bool,
     pub sponsorblock: TubeSponsorBlockPrefs,
     pub filters: TubeFilterPrefs,
     pub dearrow: TubeDeArrowPrefs,
@@ -910,6 +917,7 @@ impl Default for TubePrefs {
             captions_allow_auto: true,
             resume_enabled: true,
             history_paused: false,
+            personalize: true,
             sponsorblock: TubeSponsorBlockPrefs::default(),
             filters: TubeFilterPrefs::default(),
             dearrow: TubeDeArrowPrefs::default(),
@@ -972,6 +980,110 @@ pub struct TubeImportResult {
     pub imported: usize,
     pub skipped: usize,
     pub total_count: usize,
+}
+
+// ---------------------------------------------------------------------------
+// Personal recommendations ("For you")
+// ---------------------------------------------------------------------------
+
+/// Largest accepted `POST /for-you/signals` batch.
+pub const TUBE_MAX_SIGNALS_PER_BATCH: usize = 100;
+
+/// Why a video is in "For you". The page turns this into one short line.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TubeForYouReason {
+    /// Related to a video this person watched or liked.
+    SimilarTo { title: String },
+    /// From a channel they are subscribed to.
+    Subscribed,
+    /// From a channel they are not subscribed to but keep watching.
+    WatchedChannel,
+    /// From a channel they have never watched: a deliberate try.
+    SomethingNew,
+    #[default]
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct TubeForYouItem {
+    pub video: TubeVideoSummary,
+    #[serde(default)]
+    pub reason: TubeForYouReason,
+}
+
+/// How far along the learning is for one person.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TubeTasteStage {
+    /// The person turned learning off.
+    Off,
+    /// Watch history is paused, so nothing new is learned.
+    Paused,
+    /// The person's own weights predict their choices better than the standard ones.
+    Personal,
+    /// Not there yet: ranking uses their history with the standard weights.
+    #[default]
+    #[serde(other)]
+    Starting,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct TubeForYouResponse {
+    #[serde(default)]
+    pub items: Vec<TubeForYouItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+    #[serde(default)]
+    pub stage: TubeTasteStage,
+}
+
+/// Videos several people on this server finished. Carries no names and no counts.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct TubePopularResponse {
+    #[serde(default)]
+    pub items: Vec<TubeVideoSummary>,
+}
+
+/// What McHub has learned about one person, shown in their own settings only.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TubeTasteStatus {
+    #[serde(default)]
+    pub stage: TubeTasteStage,
+    /// Videos currently used as examples.
+    #[serde(default)]
+    pub examples: usize,
+    /// True once autoplay picks have beaten YouTube's own order.
+    #[serde(default)]
+    pub up_next: bool,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TubeSignalKind {
+    /// The card was on screen long enough to be seen.
+    Shown,
+    NotInterested,
+    /// Takes back `NotInterested`.
+    UndoNotInterested,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TubeSignal {
+    pub video_id: String,
+    pub kind: TubeSignalKind,
+    /// `Shown` in the related list of this video. Absent: on the "For you" page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub beside: Option<String>,
+    /// Its place in that list, counted from 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<u16>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TubeSignalsRequest {
+    pub signals: Vec<TubeSignal>,
 }
 
 // ---------------------------------------------------------------------------

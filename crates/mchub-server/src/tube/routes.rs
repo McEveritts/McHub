@@ -13,8 +13,9 @@ use super::proxy::{
     self, caption_proxy_url, format_stream_url, hls_proxy_url, load_prefs_or_default, map_yt_error,
 };
 use super::service::{blocking, TubeAuthUser};
+use super::signals::is_learning;
 use super::sponsorblock::{filter_segments, validate_submission};
-use super::{demo, feed, import_review};
+use super::{demo, feed, for_you, import_review};
 use super::{now_unix, proxied_img_url, unix_to_iso, video_thumbnail_url};
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
@@ -83,6 +84,13 @@ pub fn api_router() -> Router<Arc<AppState>> {
         .route("/resolve", get(resolve_handler))
         .route("/feed", get(feed_handler))
         .route("/feed/refresh", post(feed_refresh_handler))
+        .route("/for-you", get(for_you::for_you_handler))
+        .route("/for-you/popular", get(for_you::popular_handler))
+        .route("/for-you/signals", post(for_you::signals_handler))
+        .route(
+            "/for-you/taste",
+            get(for_you::taste_handler).delete(for_you::reset_taste_handler),
+        )
         .route(
             "/subscriptions",
             get(list_subscriptions_handler).delete(delete_all_subscriptions_handler),
@@ -325,7 +333,7 @@ async fn prefetch_branding(state: &Arc<AppState>, prefs: &TubePrefs, ids: &[Stri
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ListMode {
+pub(super) enum ListMode {
     /// Watched annotation + DeArrow + the viewer's content filters.
     Filter,
     /// Watched annotation + DeArrow only (pages the user navigated to explicitly).
@@ -333,7 +341,7 @@ enum ListMode {
 }
 
 /// Branding, watched marks and filters for a video list. Returns `(kept, filtered_out)`.
-async fn postprocess_videos(
+pub(super) async fn postprocess_videos(
     state: &Arc<AppState>,
     user_id: &str,
     prefs: &TubePrefs,
@@ -449,6 +457,9 @@ async fn postprocess_search_items(
 struct WatchQuery {
     #[serde(default)]
     refresh: Option<String>,
+    /// Opened by autoplay or a party, not picked by this person.
+    #[serde(default)]
+    auto: Option<String>,
 }
 
 /// `/api/hub/tube/watch/{video_id}/manifest.mpd`.
@@ -464,24 +475,30 @@ async fn watch_handler(
 ) -> ApiResult<Json<TubeWatchResponse>> {
     require_video_id(&video_id)?;
     let prefs = load_prefs_or_default(&state, &auth.user_id).await;
-    let mut resp = if state.config.demo_mode {
-        demo_watch_response(&state, &prefs, &video_id)?
-    } else {
-        live_watch_response(
-            &state,
-            &auth,
-            &prefs,
-            &video_id,
-            is_truthy(query.refresh.as_deref()),
-        )
-        .await?
+    let refresh = is_truthy(query.refresh.as_deref());
+    let opened = for_you::Opened {
+        chosen: !is_truthy(query.auto.as_deref()),
+        forgets: state.tube.for_you.forgets(&auth.user_id),
     };
+    let (mut resp, tags) = if state.config.demo_mode {
+        (demo_watch_response(&state, &prefs, &video_id)?, Vec::new())
+    } else {
+        live_watch_response(&state, &auth, &prefs, &video_id, refresh).await?
+    };
+    // A refresh renews expired stream links for a video that is already open.
+    if is_learning(&prefs) && !refresh {
+        for_you::remember_opened(&state, &auth.user_id, opened, &resp, tags);
+    }
 
     // Related videos: same-origin images, DeArrow, watched marks, filters.
     let related = std::mem::take(&mut resp.related);
     let (related, _) =
         postprocess_videos(&state, &auth.user_id, &prefs, related, ListMode::Filter).await?;
-    resp.related = related;
+    (resp.related, resp.up_next_id) = if prefs.personalize {
+        for_you::personalize_related(&state, &auth.user_id, related).await
+    } else {
+        (related, None)
+    };
 
     // Viewer-specific state.
     let st = Arc::clone(&state);
@@ -540,13 +557,14 @@ fn demo_watch_response(
     Ok(resp)
 }
 
+/// The response and the tags its uploader gave the video.
 async fn live_watch_response(
     state: &Arc<AppState>,
     auth: &TubeAuthUser,
     prefs: &TubePrefs,
     video_id: &str,
     force_refresh: bool,
-) -> ApiResult<TubeWatchResponse> {
+) -> ApiResult<(TubeWatchResponse, Vec<String>)> {
     let tube = &state.tube;
     let want_branding = prefs.dearrow.titles || prefs.dearrow.thumbnails;
     let (extracted, segments, branding, dislikes) = tokio::join!(
@@ -637,7 +655,7 @@ async fn live_watch_response(
         }
     }
     resp.dislike_count = dislikes;
-    Ok(resp)
+    Ok((resp, watch.player.keywords.clone()))
 }
 
 async fn manifest_handler(
@@ -1648,7 +1666,12 @@ async fn clear_history_handler(
 ) -> ApiResult<Json<Value>> {
     let st = Arc::clone(&state);
     let uid = auth.user_id.clone();
-    let cleared = blocking(move || st.tube.account.clear_history(&uid)).await?;
+    let cleared = blocking(move || {
+        st.tube
+            .for_you
+            .forget_with(&uid, || st.tube.account.clear_history(&uid))
+    })
+    .await?;
     Ok(Json(json!({ "cleared": cleared })))
 }
 
@@ -1660,7 +1683,12 @@ async fn delete_history_item_handler(
     require_video_id(&video_id)?;
     let st = Arc::clone(&state);
     let uid = auth.user_id.clone();
-    let removed = blocking(move || st.tube.account.delete_history_item(&uid, &video_id)).await?;
+    let removed = blocking(move || {
+        st.tube.for_you.forget_with(&uid, || {
+            st.tube.account.delete_history_item(&uid, &video_id)
+        })
+    })
+    .await?;
     Ok(Json(json!({ "removed": removed })))
 }
 
@@ -1690,7 +1718,12 @@ async fn pause_history_handler(
     let st = Arc::clone(&state);
     let uid = auth.user_id.clone();
     let env = private_prefs(
-        blocking(move || st.tube.account.set_history_paused(&uid, body.paused)).await?,
+        blocking(move || {
+            st.tube.for_you.forget_with(&uid, || {
+                st.tube.account.set_history_paused(&uid, body.paused)
+            })
+        })
+        .await?,
     );
     broadcast_prefs(&state, &auth.user_id, &env);
     Ok(Json(env))
@@ -1962,13 +1995,32 @@ async fn put_prefs_handler(
         }
         other => other,
     };
+    // A client from before this setting existed must not switch learning back on.
+    let keeps_personalize = inner.get("personalize").is_none();
     let mut prefs: TubePrefs = serde_json::from_value(inner)
         .map_err(|e| ApiError::BadRequest(format!("Invalid preferences: {e}")))?;
     // The SponsorBlock submitter id is server-managed: never accept one from the client.
     prefs.sponsorblock.user_id = None;
     let st = Arc::clone(&state);
     let uid = auth.user_id.clone();
-    let env = private_prefs(blocking(move || st.tube.account.put_prefs(&uid, prefs)).await?);
+    let env = private_prefs(
+        blocking(move || {
+            let before = st.tube.account.get_prefs(&uid)?.prefs;
+            if keeps_personalize {
+                prefs.personalize = before.personalize;
+            }
+            let learning = |p: &TubePrefs| (p.personalize, p.history_paused);
+            let same = learning(&before) == learning(&prefs);
+            let put = || st.tube.account.put_prefs(&uid, prefs);
+            if !same {
+                return st.tube.for_you.forget_with(&uid, put);
+            }
+            let env = put()?;
+            st.tube.for_you.page_outdated(&uid);
+            Ok(env)
+        })
+        .await?,
+    );
     broadcast_prefs(&state, &auth.user_id, &env);
     Ok(Json(env))
 }
