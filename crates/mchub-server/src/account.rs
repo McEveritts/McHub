@@ -173,11 +173,16 @@ async fn delete_account_data(
     }];
 
     let user_id = auth.session.user.id.clone();
-    let db = state.db.clone();
+    let st = Arc::clone(&state);
     let user_id_for_db = user_id.clone();
-    let deleted = tokio::task::spawn_blocking(move || db.delete_user_mchub_data(&user_id_for_db))
-        .await
-        .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
+    let deleted = tokio::task::spawn_blocking(move || {
+        let deleted = st.db.delete_user_mchub_data(&user_id_for_db);
+        // In here so it also happens when the request is dropped halfway.
+        st.tube.for_you.forget(&user_id_for_db);
+        deleted
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("Blocking task failed: {e}")))??;
 
     // Invalidate caches and close every WebSocket for this user immediately (code 4001).
     let mut handles = state.player.drain_user(&user_id);
@@ -214,7 +219,6 @@ async fn delete_account_data(
         });
     }
     state.tube.auth_cache.evict_user(&user_id);
-    state.tube.for_you.forget(&user_id);
     state.chat.disconnect_user_sessions(&user_id);
     state.syncplay.disconnect_user(&user_id);
     state

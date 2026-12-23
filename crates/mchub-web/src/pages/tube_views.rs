@@ -812,9 +812,20 @@ fn card_badge(video: &TubeVideoSummary) -> Option<AnyView> {
     }
 }
 
+/// Where a suggestion is shown.
+#[derive(Clone, Debug, PartialEq)]
+enum Place {
+    ForYou,
+    /// In the related list of this video, counted from 0.
+    Beside(String, u16),
+    /// "Popular on this server" is the same for everyone, so passing it over is not noted.
+    Popular,
+}
+
 /// Extras for a card McHub suggested, as opposed to one the viewer went looking for.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Suggestion {
+    place: Place,
     /// One short line on why it is here.
     reason: Option<&'static str>,
     /// Names the video behind `reason`.
@@ -822,20 +833,26 @@ pub struct Suggestion {
 }
 
 impl Suggestion {
-    fn new(reason: TubeForYouReason) -> Self {
-        let line = |reason| Self {
-            reason: Some(reason),
+    fn new(place: Place) -> Self {
+        Self {
+            place,
+            reason: None,
             similar_to: None,
+        }
+    }
+
+    fn for_you(reason: TubeForYouReason) -> Self {
+        let (reason, similar_to) = match reason {
+            TubeForYouReason::SimilarTo { title } => (Some("More like"), Some(title)),
+            TubeForYouReason::Subscribed => (Some("You follow this channel"), None),
+            TubeForYouReason::WatchedChannel => (Some("You've watched this channel"), None),
+            TubeForYouReason::SomethingNew => (Some("New channel for you"), None),
+            TubeForYouReason::Other => (None, None),
         };
-        match reason {
-            TubeForYouReason::SimilarTo { title } => Self {
-                reason: Some("More like"),
-                similar_to: Some(title),
-            },
-            TubeForYouReason::Subscribed => line("You follow this channel"),
-            TubeForYouReason::WatchedChannel => line("You've watched this channel"),
-            TubeForYouReason::SomethingNew => line("New channel for you"),
-            TubeForYouReason::Other => Self::default(),
+        Self {
+            reason,
+            similar_to,
+            ..Self::new(Place::ForYou)
         }
     }
 
@@ -955,6 +972,12 @@ fn video_card_body(
         let _ = tube.enqueue(queue_item.clone());
     });
     let suggested = suggestion.is_some();
+    let place = suggestion.as_ref().map(|s| s.place.clone());
+    let noted = !matches!(place, None | Some(Place::Popular));
+    let (beside, place) = match place {
+        Some(Place::Beside(beside, place)) => (Some(beside), Some(place)),
+        _ => (None, None),
+    };
     let reason = suggestion.and_then(|s| s.text());
     // Only offered while learning is on: without it there is nothing to teach.
     let can_reject = Memo::new(move |_| suggested && tube.prefs.with(|e| e.prefs.personalize));
@@ -963,7 +986,7 @@ fn video_card_body(
         move |()| tube.set_not_interested(id.clone(), true)
     });
     let card_ref = NodeRef::<leptos::html::Article>::new();
-    if suggested {
+    if noted {
         card_ref.on_load(move |card| {
             let card: web_sys::Element = card.unchecked_into();
             seen::watch(tube, &card);
@@ -990,6 +1013,8 @@ fn video_card_body(
             class:mh-tube-card--watched=move || dimmed.get()
             data-kind=kind
             data-video-id=video.video_id.clone()
+            data-beside=beside
+            data-place=place
             node_ref=card_ref
         >
             <div class="mh-tube-thumb-wrap">
@@ -1973,7 +1998,7 @@ fn PersonalPicks(refresh: RwSignal<u32>) -> impl IntoView {
         }}
         <div class=move || layout_class(layout.get())>
             <For each=move || pager.items.get() key=|i| i.video.video_id.clone() let:item>
-                <VideoCard video=item.video suggestion=Suggestion::new(item.reason) />
+                <VideoCard video=item.video suggestion=Suggestion::for_you(item.reason) />
             </For>
         </div>
         {pager_footer(pager, more, retry)}
@@ -2026,7 +2051,7 @@ fn PopularHere(refresh: RwSignal<u32>) -> impl IntoView {
                 view! {
                     <div class=move || layout_class(layout.get())>
                         <For each=move || items.clone() key=|v| v.video_id.clone() let:video>
-                            <VideoCard video=video suggestion=Suggestion::default() />
+                            <VideoCard video=video suggestion=Suggestion::new(Place::Popular) />
                         </For>
                     </div>
                 }
@@ -2464,6 +2489,7 @@ fn WatchInfo(watch: TubeWatchResponse) -> impl IntoView {
         </div>
     };
 
+    let playing = video.video_id.clone();
     let rail = view! {
         <aside class="mh-tube-watch-rail" aria-label="Up next">
             {move || {
@@ -2506,8 +2532,10 @@ fn WatchInfo(watch: TubeWatchResponse) -> impl IntoView {
             <h2 class="af-v2-section-title">"Related"</h2>
             {related
                 .into_iter()
-                .map(|v| {
-                    view! { <VideoCard video=v compact=true suggestion=Suggestion::default() /> }
+                .zip(0..)
+                .map(|(v, place)| {
+                    let place = Place::Beside(playing.clone(), place);
+                    view! { <VideoCard video=v compact=true suggestion=Suggestion::new(place) /> }
                 })
                 .collect_view()}
         </aside>

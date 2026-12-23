@@ -457,6 +457,9 @@ async fn postprocess_search_items(
 struct WatchQuery {
     #[serde(default)]
     refresh: Option<String>,
+    /// Opened by autoplay or a party, not picked by this person.
+    #[serde(default)]
+    auto: Option<String>,
 }
 
 /// `/api/hub/tube/watch/{video_id}/manifest.mpd`.
@@ -473,6 +476,10 @@ async fn watch_handler(
     require_video_id(&video_id)?;
     let prefs = load_prefs_or_default(&state, &auth.user_id).await;
     let refresh = is_truthy(query.refresh.as_deref());
+    let opened = for_you::Opened {
+        chosen: !is_truthy(query.auto.as_deref()),
+        forgets: state.tube.for_you.forgets(&auth.user_id),
+    };
     let (mut resp, tags) = if state.config.demo_mode {
         (demo_watch_response(&state, &prefs, &video_id)?, Vec::new())
     } else {
@@ -480,7 +487,7 @@ async fn watch_handler(
     };
     // A refresh renews expired stream links for a video that is already open.
     if is_learning(&prefs) && !refresh {
-        for_you::remember_opened(&state, &auth.user_id, &resp, tags);
+        for_you::remember_opened(&state, &auth.user_id, opened, &resp, tags);
     }
 
     // Related videos: same-origin images, DeArrow, watched marks, filters.

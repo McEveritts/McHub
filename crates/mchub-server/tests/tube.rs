@@ -17,7 +17,8 @@ use mchub_models::{
     TubeTasteStage, TubeTasteStatus, TubeVideoKind, TubeVideoSummary, TubeWatchHistoryItem,
     TubeWatchResponse, WsServerEvent, TUBE_MAX_SUBSCRIPTIONS,
 };
-use mchub_server::tube::cache::FeedVideoRow;
+use mchub_server::tube::signals::ShownCard;
+use mchub_server::tube::taste::{Event, EventKind, Taste, VideoFacts};
 use mchub_server::{
     build_router,
     config::Config,
@@ -2462,49 +2463,65 @@ async fn autoplay_follows_a_proven_taste_without_holding_up_the_watch_page() {
 
     // Sixty evenings: they pass over YouTube's first suggestion and finish the second.
     let now = chrono::Utc::now().timestamp();
-    let row = |id: String, channel: &str| FeedVideoRow {
-        video_id: id,
-        channel_id: channel.to_string(),
-        channel_name: "Channel".into(),
-        title: "Untitled".into(),
-        ..FeedVideoRow::default()
+    let earlier = |channel: &str, enjoyed: f64| Event {
+        facts: VideoFacts {
+            video_id: format!("earlier {channel}"),
+            channel_id: channel.to_string(),
+            ..VideoFacts::default()
+        },
+        chosen_at: now,
+        at: now,
+        enjoyed,
+        weight: 5.0,
+        kind: EventKind::Watched,
+        offered: false,
     };
-    {
-        let conn = open_database(&srv);
-        for day in 0..60_i64 {
-            let start = now - (61 - day) * 86_400;
-            let id = |kind: &str| format!("{kind}{day:010}");
-            let videos = [
-                row(id("s"), PIXEL_CHANNEL),
-                row(id("d"), &dull),
-                row(id("l"), &liked),
-            ];
-            srv.state
-                .tube
-                .cache
-                .store_related(&id("s"), &[id("d"), id("l")], &[], &videos, now)
-                .expect("related");
-            for (video, opened, watched) in [
-                (&videos[0], start, start + 600),
-                (&videos[2], start + 610, start + 1_200),
-            ] {
-                conn.execute(
-                    "INSERT INTO tube_signals (user_id, video_id, channel_id, title, opened_at,
-                         best_fraction, best_secs, watched_at, updated_at)
-                     VALUES (?1, ?2, ?3, 'Untitled', ?4, 1.0, 600, ?5, ?5)",
-                    rusqlite::params![ALEX_ID, video.video_id, video.channel_id, opened, watched],
-                )
-                .expect("watched");
-            }
-            conn.execute(
-                "INSERT INTO tube_signals (user_id, video_id, channel_id, title, shown_count,
-                     last_shown_at, updated_at)
-                 VALUES (?1, ?2, ?3, 'Untitled', 1, ?4, ?4)",
-                rusqlite::params![ALEX_ID, videos[1].video_id, dull, start + 10],
-            )
-            .expect("passed over");
-        }
+    // What McHub thought of the two channels while showing them.
+    let taste = Taste::learn(
+        vec![earlier(&dull, 0.0), earlier(&liked, 1.0)],
+        &[],
+        &Default::default(),
+        &Default::default(),
+        now,
+    );
+    let account = &srv.state.tube.account;
+    for day in 0..60_i64 {
+        let start = now - (61 - day) * 86_400;
+        let video = |kind: &str, channel: &str| VideoFacts {
+            video_id: format!("{kind}{day:010}"),
+            channel_id: channel.to_string(),
+            title: "Untitled".into(),
+            ..VideoFacts::default()
+        };
+        let source = video("s", PIXEL_CHANNEL);
+        let cards = [video("d", &dull), video("l", &liked)];
+        let shown: Vec<ShownCard> = cards
+            .iter()
+            .enumerate()
+            .map(|(place, facts)| ShownCard {
+                facts: facts.clone(),
+                beside: source.video_id.clone(),
+                prediction: taste.predict(facts, Some(place)),
+            })
+            .collect();
+        account
+            .note_opened(ALEX_ID, &source, true, start)
+            .expect("opened");
+        account
+            .note_shown(ALEX_ID, &shown, taste.learned_at(), start + 10)
+            .expect("shown");
+        account
+            .note_opened(ALEX_ID, &cards[1], true, start + 610)
+            .expect("picked");
     }
+    // Playback reports carry the server's own clock, so finish them all here.
+    open_database(&srv)
+        .execute_batch(
+            "UPDATE tube_signals SET best_fraction = 1.0, best_secs = 600,
+                 watched_at = opened_at + 600 WHERE opened_at IS NOT NULL;
+             UPDATE tube_offers SET enjoyed = 1.0 WHERE picked_at IS NOT NULL;",
+        )
+        .expect("finished");
     srv.state.tube.for_you.forget(ALEX_ID);
 
     // The answer never waits for the learning it starts, so the pick comes with a later one.
@@ -2536,6 +2553,94 @@ async fn autoplay_follows_a_proven_taste_without_holding_up_the_watch_page() {
         .await;
     let watch: TubeWatchResponse = alex.get_json(&watch_path).await;
     assert_eq!(watch.up_next_id, None);
+}
+
+#[tokio::test]
+async fn suggestions_are_judged_by_what_was_predicted_when_they_were_shown() {
+    let srv = spawn_demo_server().await;
+    let alex = User::login(&srv, "alex", "demo").await;
+    let watch: TubeWatchResponse = alex
+        .get_json(&format!("/api/hub/tube/watch/{AURORA_VIDEO}"))
+        .await;
+    // What was opened is noted in the background.
+    for _ in 0..100 {
+        if signals_stored(&srv, ALEX_ID) > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let cards: Vec<&TubeVideoSummary> = watch
+        .related
+        .iter()
+        .filter(|v| v.kind == TubeVideoKind::Video)
+        .take(3)
+        .collect();
+    let shown: Vec<Value> = cards
+        .iter()
+        .enumerate()
+        .map(|(place, v)| {
+            json!({ "video_id": v.video_id, "kind": "shown",
+                    "beside": AURORA_VIDEO, "place": place })
+        })
+        .collect();
+    let _: Value = alex
+        .send_json(
+            Method::POST,
+            SIGNALS,
+            Some(json!({ "signals": shown })),
+            StatusCode::OK,
+        )
+        .await;
+    // (video, prediction, picked, enjoyed)
+    type Offer = (String, String, bool, Option<f64>);
+    let offers = || -> Vec<Offer> {
+        let conn = open_database(&srv);
+        let mut stmt = conn
+            .prepare(
+                "SELECT video_id, prediction, picked_at IS NOT NULL, enjoyed FROM tube_offers
+                 WHERE user_id = ?1 AND beside = ?2",
+            )
+            .expect("prepare");
+        let rows = stmt.query_map([ALEX_ID, AURORA_VIDEO], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        });
+        rows.expect("query")
+            .collect::<Result<_, _>>()
+            .expect("rows")
+    };
+    let before = offers();
+    assert_eq!(before.len(), 3);
+    assert!(before.iter().all(|o| !o.1.is_empty() && !o.2));
+    let of = |offers: &[Offer], id: &str| offers.iter().find(|o| o.0 == id).cloned();
+
+    // They pick the second; later the third starts by itself.
+    let (picked, played) = (&cards[1].video_id, &cards[2].video_id);
+    let _: Value = alex
+        .get_json(&format!("/api/hub/tube/watch/{picked}"))
+        .await;
+    let _: Value = alex
+        .get_json(&format!("/api/hub/tube/watch/{played}?auto=1"))
+        .await;
+    for _ in 0..100 {
+        let now = offers();
+        if now.len() == 2 && now.iter().any(|o| o.2) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    finish_video(&alex, picked, &cards[1].channel_id, "Picked").await;
+    let after = offers();
+    assert_eq!(after.len(), 2);
+    assert_eq!(of(&after, played), None, "neither picked nor passed over");
+    assert_eq!(
+        of(&after, &cards[0].video_id),
+        of(&before, &cards[0].video_id)
+    );
+    let was = of(&before, picked).expect("shown").1;
+    assert_eq!(
+        of(&after, picked),
+        Some((picked.clone(), was, true, Some(1.0)))
+    );
 }
 
 #[tokio::test]
@@ -2572,6 +2677,7 @@ async fn for_you_pages_without_repeats_and_validates_input() {
         json!({ "signals": too_many }),
         json!({ "signals": [{ "video_id": "../etc", "kind": "shown" }] }),
         json!({ "signals": [{ "video_id": AURORA_VIDEO, "kind": "other" }] }),
+        json!({ "signals": [{ "video_id": AURORA_VIDEO, "kind": "shown", "beside": "../etc" }] }),
         json!({}),
     ] {
         let resp = alex.send(Method::POST, SIGNALS, Some(body)).await;
@@ -2691,6 +2797,7 @@ fn tube_signal_tables_upgrade_a_v16_database() {
                  VALUES ('u1', 'mcdAurora01', 1, '2026-01-01T00:00:00.000Z');
                  DROP INDEX idx_tube_watch_finished;
                  DROP TABLE tube_signals;
+                 DROP TABLE tube_offers;
                  DROP TABLE tube_taste_resets;
                  UPDATE schema_meta SET schema_version = 16, min_reader_version = 10 WHERE id = 1;
                  PRAGMA user_version = 16;",
@@ -2711,6 +2818,6 @@ fn tube_signal_tables_upgrade_a_v16_database() {
         .query_row("SELECT COUNT(*) FROM tube_watch", [], |r| r.get(0))
         .expect("count");
     assert_eq!(kept, 1);
-    conn.execute_batch("SELECT * FROM tube_signals, tube_taste_resets")
+    conn.execute_batch("SELECT * FROM tube_signals, tube_offers, tube_taste_resets")
         .expect("new tables exist");
 }

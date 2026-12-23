@@ -351,7 +351,8 @@ pub struct TubeWatchResponse {
     #[serde(default)]
     pub playlist_ids: Vec<String>,
     /// The `related` video to autoplay next, chosen for this viewer. Absent until their picks
-    /// have beaten YouTube's own order on their past choices; the client then uses that order.
+    /// have foreseen their choices better than YouTube's own order, which the client uses until
+    /// then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub up_next_id: Option<String>,
 }
@@ -1072,6 +1073,12 @@ pub enum TubeSignalKind {
 pub struct TubeSignal {
     pub video_id: String,
     pub kind: TubeSignalKind,
+    /// `Shown` in the related list of this video. Absent: on the "For you" page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub beside: Option<String>,
+    /// Its place in that list, counted from 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<u16>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]

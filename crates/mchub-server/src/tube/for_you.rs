@@ -15,7 +15,7 @@ use super::feed::approx_published_from_text;
 use super::filters::{filter_videos, CompiledTubeFilters};
 use super::routes::{postprocess_videos, ListMode};
 use super::service::{blocking, TubeAuthUser};
-use super::signals::{is_learning, TasteHistory};
+use super::signals::{is_learning, ShownCard, TasteHistory};
 use super::taste::{Candidate, EventKind, Taste, VideoFacts};
 use super::{demo, iso_to_unix, normalize_stored_img_url, now_unix};
 use crate::error::{ApiError, ApiResult};
@@ -25,7 +25,7 @@ use axum::extract::{Query, State};
 use axum::Json;
 use mchub_models::{
     is_valid_yt_video_id, TubeForYouItem, TubeForYouResponse, TubePopularResponse, TubePrefs,
-    TubeSignalKind, TubeSignalsRequest, TubeTasteStage, TubeTasteStatus, TubeVideoKind,
+    TubeSignal, TubeSignalKind, TubeSignalsRequest, TubeTasteStage, TubeTasteStatus, TubeVideoKind,
     TubeVideoSummary, TubeWatchResponse, TUBE_MAX_SIGNALS_PER_BATCH,
 };
 use mchub_youtube::YouTubeError;
@@ -70,6 +70,8 @@ struct Page {
 struct Person {
     /// Bumped whenever results must be forgotten, so work already running cannot restore them.
     epoch: u64,
+    /// How often [`ForYouCache::forget`] was called.
+    forgets: u64,
     last_used: Option<Instant>,
     taste: Option<Arc<Taste>>,
     /// When `taste` was learned. `None`: new evidence has arrived since.
@@ -100,11 +102,18 @@ impl ForYouCache {
         let person = people.entry(user_id.to_string()).or_default();
         *person = Person {
             epoch: person.epoch + 1,
+            forgets: person.forgets + 1,
             last_used: Some(Instant::now()),
             learning: person.learning,
             backfilled: person.backfilled,
             ..Person::default()
         };
+    }
+
+    /// Changes when this person clears, resets or opts out, so work that started before can tell
+    /// that it must not record anything.
+    pub fn forgets(&self, user_id: &str) -> u64 {
+        self.lock().get(user_id).map_or(0, |person| person.forgets)
     }
 
     /// Filters changed: build a new page next time, but let the open one finish.
@@ -215,7 +224,7 @@ struct Learned {
 
 fn learn(state: &AppState, user_id: &str) -> ApiResult<Learned> {
     let now = now_unix();
-    let history = state.tube.account.taste_history(user_id)?;
+    let history = state.tube.account.taste_history(user_id, now)?;
     let known = state.tube.cache.describe_videos(&history.video_ids())?;
     let mut events = history.events(&known, now);
     add_usual_views(state, events.iter_mut().map(|e| &mut e.facts))?;
@@ -231,9 +240,19 @@ fn learn(state: &AppState, user_id: &str) -> ApiResult<Learned> {
         .filter(|(_, enjoyed, _)| *enjoyed >= 0.5)
         .map(|(_, _, id)| id.to_string())
         .collect();
-    let source_ids: Vec<String> = sources.iter().map(|(_, _, id)| id.to_string()).collect();
+    let source_ids: Vec<String> = sources
+        .iter()
+        .map(|(_, _, id)| id.to_string())
+        .filter(|id| history.knows_related(id))
+        .collect();
     let youtube = state.tube.cache.youtube_facts(&source_ids)?;
-    let taste = Taste::learn(events, &history.subscriptions, &youtube, now);
+    let taste = Taste::learn(
+        events,
+        &history.offers(),
+        &history.subscriptions,
+        &youtube,
+        now,
+    );
     Ok(Learned {
         taste,
         history,
@@ -340,21 +359,23 @@ fn without_date(mut video: TubeVideoSummary) -> TubeVideoSummary {
     video
 }
 
-/// This person's taste, from memory or worked out now.
-async fn current_taste(state: &Arc<AppState>, user_id: &str) -> ApiResult<Arc<Taste>> {
-    if let Some(taste) = state.tube.for_you.taste(user_id) {
-        return Ok(taste);
+/// This person's taste, from memory or worked out now. `None`: they turned learning off.
+fn current_taste(state: &AppState, user_id: &str) -> ApiResult<Option<Arc<Taste>>> {
+    match state.tube.for_you.taste(user_id) {
+        Some(taste) => Ok(Some(taste)),
+        None => learn_and_keep(state, user_id),
     }
-    let st = Arc::clone(state);
-    let uid = user_id.to_string();
-    blocking(move || learn_and_keep(&st, &uid)).await
 }
 
-fn learn_and_keep(state: &AppState, user_id: &str) -> ApiResult<Arc<Taste>> {
+fn learn_and_keep(state: &AppState, user_id: &str) -> ApiResult<Option<Arc<Taste>>> {
     let epoch = state.tube.for_you.begin(user_id);
+    // Read after `begin`: opting out from here on makes `keep` do nothing.
+    if !state.tube.account.get_prefs(user_id)?.prefs.personalize {
+        return Ok(None);
+    }
     let taste = Arc::new(learn(state, user_id)?.taste);
     state.tube.for_you.keep(user_id, epoch, &taste, None);
-    Ok(taste)
+    Ok(Some(taste))
 }
 
 /// Brings this person's taste up to date without anyone waiting for it.
@@ -442,12 +463,22 @@ fn upload_day(raw: &str) -> Option<i64> {
     iso_to_unix(raw).or_else(|| iso_to_unix(&format!("{}T00:00:00Z", raw.get(..10)?)))
 }
 
+/// How a video came to be opened.
+#[derive(Clone, Copy, Debug)]
+pub struct Opened {
+    /// By this person, not by autoplay or a party.
+    pub chosen: bool,
+    /// [`ForYouCache::forgets`] when the request arrived.
+    pub forgets: u64,
+}
+
 /// Notes that this person opened a video and stores what YouTube says about it: its related
 /// list and tags. Runs in the background: playback never waits for it, and a failure only
 /// costs one hint.
 pub fn remember_opened(
     state: &Arc<AppState>,
     user_id: &str,
+    opened: Opened,
     watch: &TubeWatchResponse,
     tags: Vec<String>,
 ) {
@@ -465,10 +496,15 @@ pub fn remember_opened(
     let uid = user_id.to_string();
     tokio::spawn(async move {
         let result = blocking(move || {
-            // Read again: loading the video took a while, and they may have opted out since.
-            if is_learning(&st.tube.account.get_prefs(&uid)?.prefs) {
+            // Checked again: loading the video took a while, and they may have opted out or
+            // cleared their history since.
+            if st.tube.for_you.forgets(&uid) == opened.forgets
+                && is_learning(&st.tube.account.get_prefs(&uid)?.prefs)
+            {
                 let facts = VideoFacts::from(&source);
-                st.tube.account.note_opened(&uid, &facts, now)?;
+                st.tube
+                    .account
+                    .note_opened(&uid, &facts, opened.chosen, now)?;
             }
             // An empty list usually means that part of the page failed to load. Leave it to a
             // later visit or the backfill.
@@ -530,10 +566,11 @@ pub async fn personalize_related(
         .filter(|(taste, _)| taste.report.up_next)
         .and_then(|(taste, _)| {
             let now = now_unix();
-            let playable: Vec<VideoFacts> = related
+            let playable: Vec<(usize, VideoFacts)> = related
                 .iter()
-                .filter(|v| !v.completed && v.kind != TubeVideoKind::Upcoming)
-                .map(|v| VideoFacts::from(&row_from_summary(v, now)))
+                .enumerate()
+                .filter(|(_, v)| !v.completed && v.kind != TubeVideoKind::Upcoming)
+                .map(|(place, v)| (place, VideoFacts::from(&row_from_summary(v, now))))
                 .collect();
             taste.up_next(&playable)
         });
@@ -560,11 +597,12 @@ fn spawn_backfill(state: &Arc<AppState>, user_id: &str, enjoyed: &[String]) {
     let recent: Vec<String> = enjoyed.iter().take(BACKFILL_FROM_LATEST).cloned().collect();
     let st = Arc::clone(state);
     let uid = user_id.to_string();
+    let forgets = tube.for_you.forgets(user_id);
     tokio::spawn(async move {
-        match backfill(&st, recent).await {
+        match backfill(&st, &uid, forgets, recent).await {
             Ok(0) => {}
-            Ok(stored) => {
-                tracing::debug!(stored, "Fetched related lists for earlier videos");
+            Ok(found) => {
+                tracing::debug!(found, "Fetched related lists for earlier videos");
                 st.tube.for_you.outdated(&uid);
             }
             Err(err) => tracing::debug!(error = %err, "Related list backfill stopped"),
@@ -576,33 +614,70 @@ fn spawn_backfill(state: &Arc<AppState>, user_id: &str, enjoyed: &[String]) {
     });
 }
 
-async fn backfill(state: &Arc<AppState>, recent: Vec<String>) -> ApiResult<usize> {
+/// Returns how many videos this person now has a related list for.
+async fn backfill(
+    state: &Arc<AppState>,
+    user_id: &str,
+    forgets: u64,
+    recent: Vec<String>,
+) -> ApiResult<usize> {
     let st = Arc::clone(state);
-    let missing = blocking(move || st.tube.cache.without_related(&recent)).await?;
-    let mut stored = 0;
-    for id in missing.into_iter().take(BACKFILL_PER_RUN) {
+    let uid = user_id.to_string();
+    let missing = blocking(move || {
+        let history = st.tube.account.taste_history(&uid, now_unix())?;
+        let not_stored: HashSet<String> = st
+            .tube
+            .cache
+            .without_related(&recent)?
+            .into_iter()
+            .collect();
+        // A list someone else's visit brought in takes its turn like any other, so when it
+        // starts to count says nothing about whether it was there already.
+        Ok(recent
+            .into_iter()
+            .map(|id| (not_stored.contains(&id), id))
+            .filter(|(fetch, id)| *fetch || !history.knows_related(id))
+            .take(BACKFILL_PER_RUN)
+            .collect::<Vec<_>>())
+    })
+    .await?;
+    let mut found = 0;
+    for (fetch, id) in missing {
         if state.tube.is_shutting_down() || state.tube.engine.player_under_pressure() {
             break;
         }
-        let related = match state.tube.engine.related_in_background(&id).await {
-            Ok(related) => related,
-            Err(
-                YouTubeError::BotCheck(_) | YouTubeError::RateLimited(_) | YouTubeError::Network(_),
-            ) => break,
-            // Gone or private: store an empty list so it is not asked for again.
-            Err(_) => Vec::new(),
+        let related = if fetch {
+            match state.tube.engine.related_in_background(&id).await {
+                Ok(related) => Some(related),
+                Err(
+                    YouTubeError::BotCheck(_)
+                    | YouTubeError::RateLimited(_)
+                    | YouTubeError::Network(_),
+                ) => break,
+                // Gone or private: store an empty list so it is not asked for again.
+                Err(_) => Some(Vec::new()),
+            }
+        } else {
+            None
         };
-        stored += usize::from(!related.is_empty());
+        found += usize::from(related.as_ref().is_none_or(|r| !r.is_empty()));
         let st = Arc::clone(state);
+        let uid = user_id.to_string();
         blocking(move || {
             let now = now_unix();
-            let rows: Vec<Row> = related.iter().map(|v| row_from_summary(v, now)).collect();
-            let ids: Vec<String> = rows.iter().map(|r| r.video_id.clone()).collect();
-            st.tube.cache.store_related(&id, &ids, &[], &rows, now)
+            if let Some(related) = related {
+                let rows: Vec<Row> = related.iter().map(|v| row_from_summary(v, now)).collect();
+                let ids: Vec<String> = rows.iter().map(|r| r.video_id.clone()).collect();
+                st.tube.cache.store_related(&id, &ids, &[], &rows, now)?;
+            }
+            if st.tube.for_you.forgets(&uid) == forgets {
+                st.tube.account.note_related(&uid, &id, now)?;
+            }
+            Ok(())
         })
         .await?;
     }
-    Ok(stored)
+    Ok(found)
 }
 
 /// Demo mode has no upstream: give the cache the demo catalogue and its related lists.
@@ -705,6 +780,15 @@ async fn new_page(state: &Arc<AppState>, user_id: &str, prefs: &TubePrefs) -> Ap
         let for_you = &st.tube.for_you;
         let epoch = for_you.begin(&uid);
         let id = for_you.next_page.fetch_add(1, Ordering::Relaxed);
+        // Read after `begin`, as in `learn_and_keep`.
+        if !st.tube.account.get_prefs(&uid)?.prefs.personalize {
+            let empty = Page {
+                id,
+                built: Instant::now(),
+                items: Vec::new(),
+            };
+            return Ok((Arc::new(empty), Vec::new()));
+        }
         let learned = learn(&st, &uid)?;
         let page = Arc::new(build_page(&st, &uid, &prefs, &learned, id)?);
         let taste = Arc::new(learned.taste);
@@ -799,11 +883,10 @@ pub async fn signals_handler(
             "At most {TUBE_MAX_SIGNALS_PER_BATCH} signals per request"
         )));
     }
-    if req
-        .signals
-        .iter()
-        .any(|s| !is_valid_yt_video_id(&s.video_id))
-    {
+    if req.signals.iter().any(|s| {
+        let ids = std::iter::once(&s.video_id).chain(&s.beside);
+        ids.into_iter().any(|id| !is_valid_yt_video_id(id))
+    }) {
         return Err(ApiError::BadRequest("Invalid YouTube video id".into()));
     }
     let st = Arc::clone(&state);
@@ -816,11 +899,12 @@ pub async fn signals_handler(
 
 fn record_signals(state: &AppState, user_id: &str, req: &TubeSignalsRequest) -> ApiResult<()> {
     let account = &state.tube.account;
+    let forgets = state.tube.for_you.forgets(user_id);
     let prefs = account.get_prefs(user_id)?.prefs;
     let now = now_unix();
     let ids: Vec<String> = req.signals.iter().map(|s| s.video_id.clone()).collect();
     let known = state.tube.cache.describe_videos(&ids)?;
-    let mut shown: HashMap<&str, VideoFacts> = HashMap::new();
+    let mut shown: Vec<(&TubeSignal, VideoFacts)> = Vec::new();
     let mut chose = false;
     for signal in &req.signals {
         let facts = known.get(&signal.video_id).map(VideoFacts::from);
@@ -828,7 +912,7 @@ fn record_signals(state: &AppState, user_id: &str, req: &TubeSignalsRequest) -> 
             // Only videos McHub has listed itself; details never come from the client.
             TubeSignalKind::Shown => {
                 if let Some(facts) = facts.filter(|_| is_learning(&prefs)) {
-                    shown.insert(&signal.video_id, facts);
+                    shown.push((signal, facts));
                 }
             }
             // Taking something back is always allowed.
@@ -844,8 +928,29 @@ fn record_signals(state: &AppState, user_id: &str, req: &TubeSignalsRequest) -> 
             }
         }
     }
-    let shown: Vec<VideoFacts> = shown.into_values().collect();
-    account.note_shown(user_id, &shown, now)?;
+    if !shown.is_empty() {
+        add_usual_views(state, shown.iter_mut().map(|(_, facts)| facts))?;
+        // Before `outdated` below: this is what they saw when they made up their mind.
+        if let Some(taste) = current_taste(state, user_id)? {
+            let cards: Vec<ShownCard> = shown
+                .into_iter()
+                .map(|(signal, facts)| {
+                    let place = signal
+                        .beside
+                        .as_ref()
+                        .map(|_| usize::from(signal.place.unwrap_or(0)));
+                    ShownCard {
+                        prediction: taste.predict(&facts, place),
+                        facts,
+                        beside: signal.beside.clone().unwrap_or_default(),
+                    }
+                })
+                .collect();
+            if state.tube.for_you.forgets(user_id) == forgets {
+                account.note_shown(user_id, &cards, taste.learned_at(), now)?;
+            }
+        }
+    }
     if chose {
         state.tube.for_you.outdated(user_id);
     }
@@ -877,18 +982,18 @@ pub async fn reset_taste_handler(
 }
 
 async fn taste_status(state: &Arc<AppState>, user_id: &str) -> ApiResult<TubeTasteStatus> {
-    let prefs = prefs_of(state, user_id).await?;
-    if !prefs.personalize {
-        return Ok(TubeTasteStatus {
-            stage: TubeTasteStage::Off,
-            ..TubeTasteStatus::default()
-        });
-    }
-    let taste = current_taste(state, user_id).await?;
+    let st = Arc::clone(state);
+    let uid = user_id.to_string();
+    let (prefs, taste) = blocking(move || {
+        let taste = current_taste(&st, &uid)?;
+        Ok((st.tube.account.get_prefs(&uid)?.prefs, taste))
+    })
+    .await?;
+    let report = taste.as_ref().map(|t| t.report).unwrap_or_default();
     Ok(TubeTasteStatus {
-        stage: stage(&prefs, Some(&taste)),
-        examples: taste.report.examples,
-        up_next: taste.report.up_next,
+        stage: stage(&prefs, taste.as_deref()),
+        examples: report.examples,
+        up_next: report.up_next,
     })
 }
 
@@ -899,6 +1004,7 @@ mod tests {
     fn taste() -> Arc<Taste> {
         Arc::new(Taste::learn(
             Vec::new(),
+            &[],
             &HashMap::new(),
             &Default::default(),
             1_800_000_000,

@@ -202,7 +202,8 @@ pub const LATEST_SCHEMA_VERSION: i64 = 17;
 /// `user_workspace_state` without altering existing columns, so v10-v13 readers/writers
 /// using explicit column lists continue operating transparently. Schema v15 (Tube) and v16
 /// (Tube subscription import review) are additive too: new tables plus one defaulted column.
-/// v17 only adds the `tube_signals` and `tube_taste_resets` tables and an index on `tube_watch`.
+/// v17 only adds the `tube_signals`, `tube_offers` and `tube_taste_resets` tables and an index on
+/// `tube_watch`.
 pub const MIN_READER_SCHEMA_VERSION: i64 = 10;
 pub const MAX_WEB_PUSH_SUBSCRIPTIONS_PER_USER: usize = 10;
 pub const PRE_MIGRATION_RETAIN_COUNT: usize = 5;
@@ -8754,6 +8755,7 @@ fn apply_migration_tube_signals(conn: &Connection) -> anyhow::Result<()> {
              best_secs REAL NOT NULL DEFAULT 0,
              watched_at INTEGER,
              rejected_at INTEGER,
+             related_at INTEGER,
              updated_at INTEGER NOT NULL,
              PRIMARY KEY (user_id, video_id)
          );
@@ -8761,6 +8763,20 @@ fn apply_migration_tube_signals(conn: &Connection) -> anyhow::Result<()> {
              ON tube_signals(user_id, updated_at DESC);
          CREATE INDEX IF NOT EXISTS idx_tube_signals_rejected
              ON tube_signals(user_id, rejected_at DESC) WHERE rejected_at IS NOT NULL;
+
+         CREATE TABLE IF NOT EXISTS tube_offers (
+             user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+             offered_at INTEGER NOT NULL,
+             video_id TEXT NOT NULL,
+             beside TEXT NOT NULL DEFAULT '',
+             taste INTEGER NOT NULL,
+             prediction TEXT NOT NULL,
+             picked_at INTEGER,
+             enjoyed REAL,
+             PRIMARY KEY (user_id, offered_at, video_id, beside)
+         ) WITHOUT ROWID;
+         CREATE INDEX IF NOT EXISTS idx_tube_offers_video
+             ON tube_offers(user_id, video_id, offered_at);
 
          CREATE TABLE IF NOT EXISTS tube_taste_resets (
              user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,

@@ -37,6 +37,7 @@ use crate::tube::queue::{
     TubeQueueState,
 };
 use crate::tube::routing::{is_youtube_path, parse_tube_view, tube_watch_href, TubeView};
+use crate::tube::seen;
 use crate::tube::sponsorblock::{category_label, SeekbarMarker, SponsorBlockEngine};
 use crate::AppContext;
 
@@ -707,6 +708,8 @@ pub struct TubeUiContext {
     pub queue_open: RwSignal<bool>,
     pub still_watching: RwSignal<bool>,
     pub pending_next: RwSignal<Option<TubeQueueItem>>,
+    /// The next video to open, when autoplay or a party picks it instead of this viewer.
+    unchosen: StoredValue<Option<String>>,
 
     // Watch Party
     pub party: RwSignal<Option<TubePartyRoomState>>,
@@ -1443,8 +1446,15 @@ impl TubeUiContext {
         let seq = self.next_fetch_seq();
         let ctx = *self;
         let id = video_id.to_string();
+        // What they chose from has to arrive before the choice.
+        seen::send(false);
+        let unchosen = self.unchosen.try_update_value(Option::take).flatten();
+        let auto = unchosen.as_deref() == Some(video_id);
         spawn_local(async move {
-            let path = format!("/api/hub/tube/watch/{}", encode_uri_component(&id));
+            let mut path = format!("/api/hub/tube/watch/{}", encode_uri_component(&id));
+            if auto {
+                path.push_str("?auto=1");
+            }
             let result = api_get::<TubeWatchResponse>(&path).await;
             if ctx.fetch_seq.try_get_value() != Some(seq) {
                 return;
@@ -1789,9 +1799,12 @@ impl TubeUiContext {
                 })
             })
         });
-        let Some((item, _queued)) = next else {
+        let Some((item, queued)) = next else {
             return;
         };
+        if !queued {
+            self.unchosen.set_value(Some(item.video_id.clone()));
+        }
         let now = now_ms() as u64;
         let allowed = self.guard.with_value(|g| g.can_autoplay_next(now));
         if !allowed {
@@ -1820,6 +1833,7 @@ impl TubeUiContext {
         self.touch();
         self.still_watching.set(false);
         self.pending_next.set(None);
+        self.unchosen.set_value(None);
     }
 
     fn advance_to(&self, item: TubeQueueItem) {
@@ -2192,6 +2206,8 @@ impl TubeUiContext {
                     } else {
                         TubeSignalKind::UndoNotInterested
                     },
+                    beside: None,
+                    place: None,
                 }],
             };
             if let Err(err) = api_post::<_, serde_json::Value>(SIGNALS_ENDPOINT, &req).await {
@@ -2425,6 +2441,7 @@ impl TubeUiContext {
             let paused = room.is_paused;
             let code = room.code.clone();
             self.party.set(Some(room));
+            self.unchosen.set_value(Some(id.clone()));
             if self.mode.get_untracked() == TubePlayerMode::Theater {
                 if let Some(app) = self.app {
                     let mut href = tube_watch_href(&id, Some(expected.floor() as u64), None);
@@ -2656,6 +2673,7 @@ pub fn provide_tube_context() -> TubeUiContext {
         queue_open: RwSignal::new(false),
         still_watching: RwSignal::new(false),
         pending_next: RwSignal::new(None),
+        unchosen: StoredValue::new(None),
         party: RwSignal::new(None),
         party_open: RwSignal::new(false),
         party_busy: RwSignal::new(false),
