@@ -190,7 +190,7 @@ pub struct DeletedUserData {
     pub former_member: UserSummary,
 }
 
-pub const LATEST_SCHEMA_VERSION: i64 = 16;
+pub const LATEST_SCHEMA_VERSION: i64 = 17;
 /// Minimum binary schema version permitted to read a database written by this version.
 /// Shipped `<= v0.1.7` (schema v9) binaries do not inspect `schema_meta` and refuse any
 /// `user_version > 9`. Schema v11 is additive: bundled SQLite 3.54.1 compiles FTS5, so
@@ -202,6 +202,8 @@ pub const LATEST_SCHEMA_VERSION: i64 = 16;
 /// `user_workspace_state` without altering existing columns, so v10-v13 readers/writers
 /// using explicit column lists continue operating transparently. Schema v15 (Tube) and v16
 /// (Tube subscription import review) are additive too: new tables plus one defaulted column.
+/// v17 only adds the `tube_signals`, `tube_offers` and `tube_taste_resets` tables and an index on
+/// `tube_watch`.
 pub const MIN_READER_SCHEMA_VERSION: i64 = 10;
 pub const MAX_WEB_PUSH_SUBSCRIPTIONS_PER_USER: usize = 10;
 pub const PRE_MIGRATION_RETAIN_COUNT: usize = 5;
@@ -828,6 +830,11 @@ impl Db {
                 apply_migration_tube_import_review(&tx)?;
                 tx.execute_batch("PRAGMA user_version = 16;")
                     .context("Failed to set PRAGMA user_version = 16")?;
+            }
+            if current_version < 17 {
+                apply_migration_tube_signals(&tx)?;
+                tx.execute_batch("PRAGMA user_version = 17;")
+                    .context("Failed to set PRAGMA user_version = 17")?;
             }
 
             upsert_schema_meta(&tx)?;
@@ -8726,6 +8733,60 @@ fn apply_migration_tube_import_review(conn: &Connection) -> anyhow::Result<()> {
          );",
     )
     .context("Failed to create tube import review tables in migration v16")?;
+    Ok(())
+}
+
+/// What "For you" learns from, beyond watch history and likes. Times are unix seconds.
+fn apply_migration_tube_signals(conn: &Connection) -> anyhow::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS tube_signals (
+             user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+             video_id TEXT NOT NULL,
+             channel_id TEXT NOT NULL DEFAULT '',
+             title TEXT NOT NULL DEFAULT '',
+             kind TEXT NOT NULL DEFAULT 'video',
+             duration_secs INTEGER,
+             views INTEGER,
+             published_at INTEGER,
+             shown_count INTEGER NOT NULL DEFAULT 0,
+             last_shown_at INTEGER,
+             opened_at INTEGER,
+             best_fraction REAL NOT NULL DEFAULT 0,
+             best_secs REAL NOT NULL DEFAULT 0,
+             watched_at INTEGER,
+             rejected_at INTEGER,
+             related_at INTEGER,
+             updated_at INTEGER NOT NULL,
+             PRIMARY KEY (user_id, video_id)
+         );
+         CREATE INDEX IF NOT EXISTS idx_tube_signals_user_updated
+             ON tube_signals(user_id, updated_at DESC);
+         CREATE INDEX IF NOT EXISTS idx_tube_signals_rejected
+             ON tube_signals(user_id, rejected_at DESC) WHERE rejected_at IS NOT NULL;
+
+         CREATE TABLE IF NOT EXISTS tube_offers (
+             user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+             offered_at INTEGER NOT NULL,
+             video_id TEXT NOT NULL,
+             beside TEXT NOT NULL DEFAULT '',
+             taste INTEGER NOT NULL,
+             prediction TEXT NOT NULL,
+             picked_at INTEGER,
+             enjoyed REAL,
+             PRIMARY KEY (user_id, offered_at, video_id, beside)
+         ) WITHOUT ROWID;
+         CREATE INDEX IF NOT EXISTS idx_tube_offers_video
+             ON tube_offers(user_id, video_id, offered_at);
+
+         CREATE TABLE IF NOT EXISTS tube_taste_resets (
+             user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+             reset_at INTEGER NOT NULL
+         );
+
+         CREATE INDEX IF NOT EXISTS idx_tube_watch_finished
+             ON tube_watch(watched_at) WHERE completed = 1;",
+    )
+    .context("Failed to create tube signal tables in migration v17")?;
     Ok(())
 }
 

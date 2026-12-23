@@ -4,6 +4,7 @@
 //! Every timestamp in this database is stored as INTEGER unix seconds. The whole file is
 //! disposable: an unknown schema version is dropped and recreated on open.
 
+use super::taste::YouTubeFacts;
 use super::{proxied_img_url, relative_time_text, unix_to_iso, video_thumbnail_url};
 use crate::crypto::Crypto;
 use crate::error::{ApiError, ApiResult};
@@ -42,7 +43,18 @@ const PLAYER_JS_KEEP: i64 = 4;
 const JSC_RESULT_MAX_AGE_SECS: i64 = 30 * 86_400;
 const BRANDING_PRUNE_AGE_SECS: i64 = 7 * 86_400;
 
-const CACHE_TABLES: [&str; 11] = [
+/// Related videos kept per source video.
+pub const RELATED_PER_SOURCE: usize = 30;
+const TAGS_PER_VIDEO: usize = 15;
+/// Fewest videos with a view count before a channel's usual views mean anything.
+const USUAL_VIEWS_FROM: usize = 5;
+/// A stored related list is refreshed when the video is opened again after this long.
+const RELATED_FRESH_SECS: i64 = 86_400;
+const RELATED_MAX_AGE_SECS: i64 = 120 * 86_400;
+const RELATED_MAX_SOURCES: i64 = 5_000;
+const KNOWN_MAX_VIDEOS: i64 = 60_000;
+
+const CACHE_TABLES: [&str; 14] = [
     "visitor_session",
     "player_cache",
     "player_js",
@@ -54,6 +66,9 @@ const CACHE_TABLES: [&str; 11] = [
     "tube_videos",
     "tube_branding_cache",
     "tube_channel_kinds",
+    "tube_known_videos",
+    "tube_related_sources",
+    "tube_related_edges",
 ];
 
 const CACHE_SCHEMA: &str = "
@@ -150,6 +165,35 @@ CREATE TABLE IF NOT EXISTS tube_channel_kinds (
     attempts INTEGER NOT NULL DEFAULT 0,
     next_attempt_at INTEGER NOT NULL DEFAULT 0,
     checked_at INTEGER
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS tube_known_videos (
+    video_id TEXT PRIMARY KEY,
+    channel_id TEXT NOT NULL,
+    channel_name TEXT NOT NULL DEFAULT '',
+    channel_avatar_url TEXT,
+    channel_verified INTEGER NOT NULL DEFAULT 0,
+    title TEXT NOT NULL DEFAULT '',
+    published_at INTEGER NOT NULL DEFAULT 0,
+    duration_secs INTEGER,
+    kind TEXT NOT NULL DEFAULT 'video',
+    views INTEGER,
+    is_members_only INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_tube_known_videos_channel
+    ON tube_known_videos(channel_id, published_at DESC);
+CREATE INDEX IF NOT EXISTS idx_tube_known_videos_updated ON tube_known_videos(updated_at);
+CREATE TABLE IF NOT EXISTS tube_related_sources (
+    video_id TEXT PRIMARY KEY,
+    fetched_at INTEGER NOT NULL,
+    tags TEXT NOT NULL DEFAULT ''
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_tube_related_sources_fetched ON tube_related_sources(fetched_at);
+CREATE TABLE IF NOT EXISTS tube_related_edges (
+    source_id TEXT NOT NULL,
+    rank INTEGER NOT NULL,
+    related_id TEXT NOT NULL,
+    PRIMARY KEY (source_id, rank)
 ) WITHOUT ROWID;
 ";
 
@@ -290,7 +334,7 @@ impl FeedCursor {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct FeedVideoRow {
     pub video_id: String,
     pub channel_id: String,
@@ -322,8 +366,11 @@ impl FeedVideoRow {
             thumbnail_url: video_thumbnail_url(crypto, &self.video_id),
             dearrow_thumbnail_url: None,
             duration_secs: self.duration_secs,
-            published_text: Some(relative_time_text(self.published_at, now)),
-            published_at: unix_to_iso(self.published_at),
+            published_text: (self.published_at > 0)
+                .then(|| relative_time_text(self.published_at, now)),
+            published_at: (self.published_at > 0)
+                .then(|| unix_to_iso(self.published_at))
+                .flatten(),
             views: self.views,
             kind: self.kind,
             is_members_only: self.is_members_only,
@@ -377,6 +424,7 @@ pub struct CachePruneStats {
     pub jsc_results: usize,
     pub videos: usize,
     pub branding: usize,
+    pub related_sources: usize,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1413,6 +1461,232 @@ impl TubeCache {
         Ok(removed)
     }
 
+    // ----- related lists ---------------------------------------------------------------------
+
+    /// Remembers YouTube's related list for `source_id` along with what the videos are.
+    /// `videos` may include the source itself; `related` holds ids in YouTube's order and
+    /// `tags` the source's own tags, if known. A list that is still fresh is left alone.
+    /// Holds no user data.
+    pub fn store_related(
+        &self,
+        source_id: &str,
+        related: &[String],
+        tags: &[String],
+        videos: &[FeedVideoRow],
+        now: i64,
+    ) -> ApiResult<bool> {
+        if !mchub_models::is_valid_yt_video_id(source_id) {
+            return Ok(false);
+        }
+        let tags = tags
+            .iter()
+            .map(|t| super::clean_text(t, 40))
+            .filter(|t| !t.is_empty())
+            .take(TAGS_PER_VIDEO)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if !tags.is_empty() {
+            tx.execute(
+                "UPDATE tube_related_sources SET tags = ?2 WHERE video_id = ?1 AND tags <> ?2",
+                params![source_id, tags],
+            )?;
+        }
+        let fresh = tx
+            .query_row(
+                "SELECT 1 FROM tube_related_sources WHERE video_id = ?1 AND fetched_at > ?2",
+                params![source_id, now - RELATED_FRESH_SECS],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if fresh {
+            tx.commit()?;
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT INTO tube_related_sources (video_id, fetched_at, tags) VALUES (?1, ?2, ?3)
+             ON CONFLICT(video_id) DO UPDATE SET fetched_at = excluded.fetched_at",
+            params![source_id, now, tags],
+        )?;
+        // An empty answer keeps the list we already have.
+        if !related.is_empty() {
+            tx.execute(
+                "DELETE FROM tube_related_edges WHERE source_id = ?1",
+                params![source_id],
+            )?;
+            let mut insert = tx.prepare_cached(
+                "INSERT INTO tube_related_edges (source_id, rank, related_id) VALUES (?1, ?2, ?3)",
+            )?;
+            let mut seen = std::collections::HashSet::from([source_id]);
+            let ids = related
+                .iter()
+                .filter(|id| mchub_models::is_valid_yt_video_id(id) && seen.insert(id.as_str()))
+                .take(RELATED_PER_SOURCE);
+            for (rank, id) in ids.enumerate() {
+                insert.execute(params![source_id, i64::try_from(rank).unwrap_or(0), id])?;
+            }
+        }
+        {
+            let mut upsert = tx.prepare_cached(
+                "INSERT INTO tube_known_videos (
+                     video_id, channel_id, channel_name, channel_avatar_url, channel_verified,
+                     title, published_at, duration_secs, kind, views, is_members_only, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                 ON CONFLICT(video_id) DO UPDATE SET
+                     channel_id = excluded.channel_id,
+                     channel_name = excluded.channel_name,
+                     channel_avatar_url = COALESCE(excluded.channel_avatar_url,
+                                                   tube_known_videos.channel_avatar_url),
+                     channel_verified = excluded.channel_verified,
+                     title = excluded.title,
+                     published_at = CASE WHEN tube_known_videos.published_at > 0
+                                         THEN tube_known_videos.published_at
+                                         ELSE excluded.published_at END,
+                     duration_secs = COALESCE(excluded.duration_secs,
+                                              tube_known_videos.duration_secs),
+                     kind = excluded.kind,
+                     views = COALESCE(excluded.views, tube_known_videos.views),
+                     is_members_only = excluded.is_members_only,
+                     updated_at = excluded.updated_at",
+            )?;
+            for v in videos {
+                if !mchub_models::is_valid_yt_video_id(&v.video_id)
+                    || !mchub_models::is_valid_yt_channel_id(&v.channel_id)
+                    || v.title.trim().is_empty()
+                {
+                    continue;
+                }
+                upsert.execute(params![
+                    v.video_id,
+                    v.channel_id,
+                    super::clean_text(&v.channel_name, 200),
+                    v.channel_avatar_url,
+                    i64::from(v.channel_verified),
+                    super::clean_text(&v.title, 300),
+                    v.published_at.max(0),
+                    u64_to_i64(v.duration_secs),
+                    v.kind.as_str(),
+                    u64_to_i64(v.views),
+                    i64::from(v.is_members_only),
+                    now,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// What YouTube said about `source_ids`: related lists in its own order, the channels in
+    /// them, and tags.
+    pub fn youtube_facts(&self, source_ids: &[String]) -> ApiResult<YouTubeFacts> {
+        let mut facts = YouTubeFacts::default();
+        if source_ids.is_empty() {
+            return Ok(facts);
+        }
+        let ids = json_array(source_ids)?;
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT e.source_id, e.related_id, k.channel_id
+             FROM tube_related_edges e
+             LEFT JOIN tube_known_videos k ON k.video_id = e.related_id
+             WHERE e.source_id IN (SELECT value FROM json_each(?1))
+             ORDER BY e.source_id, e.rank",
+        )?;
+        let mut rows = stmt.query(params![ids])?;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(1)?;
+            if let Some(channel) = row.get::<_, Option<String>>(2)? {
+                facts.channels.insert(id.clone(), channel);
+            }
+            facts.related.entry(row.get(0)?).or_default().push(id);
+        }
+        let mut stmt = conn.prepare_cached(
+            "SELECT video_id, tags FROM tube_related_sources
+             WHERE video_id IN (SELECT value FROM json_each(?1)) AND tags <> ''",
+        )?;
+        let mut rows = stmt.query(params![ids])?;
+        while let Some(row) = rows.next()? {
+            let tags: String = row.get(1)?;
+            facts
+                .tags
+                .insert(row.get(0)?, tags.lines().map(str::to_string).collect());
+        }
+        Ok(facts)
+    }
+
+    /// Median views of each channel's known videos. Channels with too few are left out.
+    pub fn usual_views(&self, channel_ids: &[String]) -> ApiResult<HashMap<String, u64>> {
+        if channel_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT channel_id, views FROM tube_videos
+             WHERE channel_id IN (SELECT value FROM json_each(?1)) AND views > 0
+             UNION ALL
+             SELECT channel_id, views FROM tube_known_videos
+             WHERE channel_id IN (SELECT value FROM json_each(?1)) AND views > 0
+               AND video_id NOT IN (SELECT video_id FROM tube_videos)",
+        )?;
+        let mut views: HashMap<String, Vec<u64>> = HashMap::new();
+        let mut rows = stmt.query(params![json_array(channel_ids)?])?;
+        while let Some(row) = rows.next()? {
+            let count: i64 = row.get(1)?;
+            views
+                .entry(row.get(0)?)
+                .or_default()
+                .push(count.unsigned_abs());
+        }
+        Ok(views
+            .into_iter()
+            .filter(|(_, views)| views.len() >= USUAL_VIEWS_FROM)
+            .map(|(channel, mut views)| {
+                let middle = views.len() / 2;
+                (channel, *views.select_nth_unstable(middle).1)
+            })
+            .collect())
+    }
+
+    /// Those of `source_ids` whose related list was never fetched, in the given order.
+    pub fn without_related(&self, source_ids: &[String]) -> ApiResult<Vec<String>> {
+        if source_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT value FROM json_each(?1)
+             WHERE value NOT IN (SELECT video_id FROM tube_related_sources) ORDER BY key",
+        )?;
+        let rows = stmt.query_map(params![json_array(source_ids)?], |r| r.get(0))?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// Everything the cache knows about `video_ids`, from the feed first, then related lists.
+    pub fn describe_videos(
+        &self,
+        video_ids: &[String],
+    ) -> ApiResult<HashMap<String, FeedVideoRow>> {
+        if video_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut out = HashMap::new();
+        {
+            let conn = self.conn()?;
+            let mut stmt = conn.prepare_cached(&format!(
+                "{KNOWN_SELECT} WHERE video_id IN (SELECT value FROM json_each(?1))"
+            ))?;
+            let rows = stmt.query_map(params![json_array(video_ids)?], map_feed_row)?;
+            for row in rows {
+                let row = row?;
+                out.insert(row.video_id.clone(), row);
+            }
+        }
+        out.extend(self.get_videos(video_ids)?);
+        Ok(out)
+    }
+
     pub fn count_videos(&self) -> ApiResult<i64> {
         Ok(self
             .conn()?
@@ -1525,6 +1799,23 @@ impl TubeCache {
             "DELETE FROM tube_branding_cache WHERE fetched_at < ?1",
             params![now - BRANDING_PRUNE_AGE_SECS],
         )?;
+        stats.related_sources = conn.execute(
+            "DELETE FROM tube_related_sources WHERE fetched_at < ?1 OR video_id NOT IN (
+                 SELECT video_id FROM tube_related_sources ORDER BY fetched_at DESC LIMIT ?2
+             )",
+            params![now - RELATED_MAX_AGE_SECS, RELATED_MAX_SOURCES],
+        )?;
+        conn.execute(
+            "DELETE FROM tube_related_edges
+             WHERE source_id NOT IN (SELECT video_id FROM tube_related_sources)",
+            [],
+        )?;
+        conn.execute(
+            "DELETE FROM tube_known_videos WHERE updated_at < ?1 OR video_id NOT IN (
+                 SELECT video_id FROM tube_known_videos ORDER BY updated_at DESC LIMIT ?2
+             )",
+            params![now - RELATED_MAX_AGE_SECS, KNOWN_MAX_VIDEOS],
+        )?;
         Ok(stats)
     }
 
@@ -1544,6 +1835,11 @@ const FEED_SELECT: &str = "SELECT v.video_id, v.channel_id, v.title, v.published
     COALESCE(c.name, ''), c.avatar_url, COALESCE(c.verified, 0)
     FROM tube_videos v
     LEFT JOIN tube_channels c ON c.channel_id = v.channel_id";
+
+/// Same columns as [`FEED_SELECT`].
+const KNOWN_SELECT: &str = "SELECT video_id, channel_id, title, published_at, duration_secs,
+    kind, views, is_members_only, channel_name, channel_avatar_url, channel_verified
+    FROM tube_known_videos";
 
 const BRANDING_SELECT: &str = "SELECT video_id, dearrow_title, dearrow_thumbnail_url,
     dislike_count, fetched_at, dearrow_fetched_at, dislikes_fetched_at
@@ -1912,6 +2208,99 @@ mod tests {
             is_members_only: false,
             enriched: false,
         }
+    }
+
+    fn known(n: usize, channel: &str, published_at: i64) -> FeedVideoRow {
+        FeedVideoRow {
+            video_id: vid(n),
+            channel_id: channel.to_string(),
+            title: format!("Known {n}"),
+            published_at,
+            duration_secs: Some(60),
+            kind: TubeVideoKind::Video,
+            views: Some(5),
+            is_members_only: false,
+            channel_name: "Known channel".into(),
+            channel_avatar_url: None,
+            channel_verified: false,
+        }
+    }
+
+    #[test]
+    fn related_lists_keep_order_refresh_daily_and_age_out() {
+        let (_dir, cache) = temp_cache();
+        let now = 1_800_000_000;
+        let videos: Vec<FeedVideoRow> = (0..4).map(|n| known(n, &chan(1), 100)).collect();
+        let list = vec![vid(3), vid(0), vid(2), vid(1), "bad id".to_string()];
+        let tags = vec!["Tide pools".to_string(), " \n ".to_string(), "sea".into()];
+        assert!(cache
+            .store_related(&vid(0), &list, &[], &videos, now)
+            .unwrap());
+        // The source itself and invalid ids are left out.
+        let expected = vec![vid(3), vid(2), vid(1)];
+        let facts = cache.youtube_facts(&[vid(0)]).unwrap();
+        assert_eq!(facts.related[&vid(0)], expected);
+        assert_eq!(facts.channels[&vid(3)], chan(1));
+        assert!(facts.tags.is_empty());
+
+        // Fresh lists are left alone but still gain tags; empty answers never wipe anything.
+        assert!(!cache
+            .store_related(&vid(0), &[vid(1)], &tags, &[], now + 60)
+            .unwrap());
+        let later = now + RELATED_FRESH_SECS + 1;
+        assert!(cache.store_related(&vid(0), &[], &[], &[], later).unwrap());
+        let facts = cache.youtube_facts(&[vid(0)]).unwrap();
+        assert_eq!(facts.related[&vid(0)], expected);
+        assert_eq!(facts.tags[&vid(0)], vec!["Tide pools", "sea"]);
+
+        assert_eq!(
+            cache.without_related(&[vid(9), vid(0), vid(8)]).unwrap(),
+            vec![vid(9), vid(8)]
+        );
+
+        cache.prune(later).unwrap();
+        assert_eq!(cache.describe_videos(&[vid(1)]).unwrap().len(), 1);
+        cache.prune(later + RELATED_MAX_AGE_SECS + 1).unwrap();
+        assert_eq!(
+            cache.youtube_facts(&[vid(0)]).unwrap(),
+            YouTubeFacts::default()
+        );
+        assert!(cache.describe_videos(&[vid(1)]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn usual_views_is_the_median_and_needs_enough_videos() {
+        let (_dir, cache) = temp_cache();
+        let mut videos: Vec<FeedVideoRow> = (0..5).map(|n| known(n, &chan(1), 100)).collect();
+        for (video, views) in videos.iter_mut().zip([10, 9_000_000, 30, 20, 40]) {
+            video.views = Some(views);
+        }
+        videos.push(known(9, &chan(2), 100));
+        cache
+            .store_related(&vid(8), &[vid(1)], &[], &videos, 1_000)
+            .unwrap();
+        let usual = cache.usual_views(&[chan(1), chan(2), chan(3)]).unwrap();
+        assert_eq!(usual, HashMap::from([(chan(1), 30)]));
+        assert!(cache.usual_views(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn describe_videos_prefers_the_feed_and_omits_unknown_dates() {
+        let (_dir, cache) = temp_cache();
+        cache
+            .store_related(&vid(0), &[vid(1)], &[], &[known(1, &chan(1), 0)], 1_000)
+            .unwrap();
+        let row = cache.describe_videos(&[vid(1)]).unwrap()[&vid(1)].clone();
+        let summary = row.to_summary(&crate::tube::test_crypto(), 2_000);
+        assert_eq!((summary.published_at, summary.published_text), (None, None));
+
+        cache
+            .upsert_videos(&[video(1, &chan(1), 900)], 1_000)
+            .unwrap();
+        assert_eq!(
+            cache.describe_videos(&[vid(1)]).unwrap()[&vid(1)].title,
+            "Video 1"
+        );
     }
 
     #[test]

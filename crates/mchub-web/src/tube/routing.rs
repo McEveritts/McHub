@@ -26,6 +26,8 @@ const MAX_GROUP_ID_CHARS: usize = 64;
 pub enum TubeView {
     /// `/youtube`, `/youtube/feed`, `/feed/subscriptions` (`?group=` selects a channel group).
     Feed { group_id: Option<String> },
+    /// `/youtube/for-you`, `/feed/recommended`.
+    ForYou,
     /// `/youtube/channels`, `/youtube/subscriptions`, `/feed/channels`.
     Subscriptions,
     /// `/youtube/watch?v=`, `/watch?v=`, `/shorts/{id}` (`t`/`start`, `list`, `party`).
@@ -65,6 +67,7 @@ impl TubeView {
             Self::Feed {
                 group_id: Some(group),
             } => format!("{TUBE_BASE_PATH}?group={}", encode_uri_component(group)),
+            Self::ForYou => format!("{TUBE_BASE_PATH}/for-you"),
             Self::Subscriptions => format!("{TUBE_BASE_PATH}/channels"),
             Self::Watch {
                 video_id,
@@ -120,6 +123,7 @@ impl TubeView {
     pub fn title(&self) -> &'static str {
         match self {
             Self::Feed { .. } => "Subscriptions",
+            Self::ForYou => "For you",
             Self::Subscriptions => "Channels",
             Self::Watch { is_short: true, .. } => "Shorts",
             Self::Watch { .. } => "Watch",
@@ -402,6 +406,7 @@ fn match_segments(segs: &[&str], prefixed: bool, q: &Query, fragment: &str) -> O
         [] => None,
         ["feed"] if prefixed => Some(feed_view(q)),
         ["feed", "channels"] => Some(TubeView::Subscriptions),
+        ["feed", "recommended"] => Some(TubeView::ForYou),
         ["feed", "history"] => Some(TubeView::History),
         ["feed", "playlists"] | ["feed", "library"] => Some(TubeView::Playlists),
         ["feed", ..] => Some(feed_view(q)),
@@ -424,6 +429,7 @@ fn match_segments(segs: &[&str], prefixed: bool, q: &Query, fragment: &str) -> O
             playlist_id: id.to_string(),
         }),
         ["channels"] | ["subscriptions"] if prefixed => Some(TubeView::Subscriptions),
+        ["for-you"] if prefixed => Some(TubeView::ForYou),
         ["history"] if prefixed => Some(TubeView::History),
         ["playlists"] if prefixed => Some(TubeView::Playlists),
         ["settings"] if prefixed => Some(TubeView::Settings),
@@ -997,6 +1003,7 @@ mod tests {
             TubeView::Feed {
                 group_id: Some("g-1".into()),
             },
+            TubeView::ForYou,
             TubeView::Subscriptions,
             watch(VID),
             TubeView::Watch {
@@ -1056,6 +1063,15 @@ mod tests {
         assert_eq!(TubeView::ImportReview.to_href(), "/youtube/import");
         assert_eq!(TubeView::ImportReview.title(), "Import subscriptions");
         assert!(!is_youtube_path("/import"));
+    }
+
+    #[test]
+    fn parses_for_you_routes() {
+        for path in ["/youtube/for-you", "/youtube/for-you/", "/feed/recommended"] {
+            assert!(is_youtube_path(path), "{path}");
+            assert_eq!(parse_tube_view(path), TubeView::ForYou, "{path}");
+        }
+        assert_eq!(TubeView::ForYou.to_href(), "/youtube/for-you");
     }
 
     #[test]

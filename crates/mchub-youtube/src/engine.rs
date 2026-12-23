@@ -40,7 +40,7 @@ use mchub_models::{
     is_valid_yt_channel_id, is_valid_yt_handle, is_valid_yt_playlist_id, is_valid_yt_video_id,
     TubeAudioTrackOption, TubeChannelDetail, TubeClientHealthEntry, TubeCommentsResponse,
     TubeQualityOption, TubeRemotePlaylistDetail, TubeResolveResponse, TubeSearchResponse,
-    TubeWatchResponse,
+    TubeVideoSummary, TubeWatchResponse,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -184,6 +184,7 @@ impl ExtractedWatch {
             in_watch_later: false,
             liked: false,
             playlist_ids: Vec::new(),
+            up_next_id: None,
         }
     }
 }
@@ -556,6 +557,22 @@ impl YouTubeEngine {
             })
             .await;
         result.map(|w| (*w).clone())
+    }
+
+    /// YouTube's related list for a video, without resolving its streams. Runs in the paced
+    /// background lane, so it always gives way to someone pressing play.
+    pub async fn related_in_background(
+        &self,
+        video_id: &str,
+    ) -> Result<Vec<TubeVideoSummary>, YouTubeError> {
+        validate_video_id(video_id)?;
+        let next = self.inner.fetch_next(video_id, Lane::Background).await?;
+        Ok(next
+            .related
+            .into_iter()
+            .filter(|v| v.video_id != video_id)
+            .take(MAX_RELATED)
+            .collect())
     }
 
     /// Search (optionally continuing from `cursor`).

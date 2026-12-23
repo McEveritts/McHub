@@ -13,7 +13,7 @@
 //! The persistent `<TubePlayerHost>` binds its ONE `<video>` and ONE `<audio>` element here and
 //! attaches the ONE Shaka player; everything else talks to playback through this context.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use gloo_timers::callback::{Interval, Timeout};
@@ -22,8 +22,9 @@ use mchub_models::{
     is_safe_tube_party_code, is_valid_yt_video_id, SponsorSegment, SponsorSubmitRequest,
     SponsorVoteRequest, TubeAudioTrackOption, TubeCaptionTrack, TubePartyControlAction,
     TubePartyControlRequest, TubePartyCreateRequest, TubePartyRoomState, TubePrefs,
-    TubePrefsEnvelope, TubeProgressRequest, TubeQualityPref, TubeVideoSummary, TubeWatchResponse,
-    WsClientEvent, WsServerEvent,
+    TubePrefsEnvelope, TubeProgressRequest, TubeQualityPref, TubeSignal, TubeSignalKind,
+    TubeSignalsRequest, TubeVideoKind, TubeVideoSummary, TubeWatchResponse, WsClientEvent,
+    WsServerEvent,
 };
 use serde::de::DeserializeOwned;
 use wasm_bindgen_futures::spawn_local;
@@ -36,6 +37,7 @@ use crate::tube::queue::{
     TubeQueueState,
 };
 use crate::tube::routing::{is_youtube_path, parse_tube_view, tube_watch_href, TubeView};
+use crate::tube::seen;
 use crate::tube::sponsorblock::{category_label, SeekbarMarker, SponsorBlockEngine};
 use crate::AppContext;
 
@@ -43,6 +45,8 @@ use crate::AppContext;
 pub const PROGRESS_FLUSH_INTERVAL_MS: u32 = 15_000;
 /// `POST` / beacon endpoint for watch progress.
 pub const PROGRESS_ENDPOINT: &str = "/api/hub/tube/progress";
+/// `POST` / beacon endpoint for seen suggestions and "Not interested".
+pub const SIGNALS_ENDPOINT: &str = "/api/hub/tube/for-you/signals";
 /// Playback speeds offered by the speed menu and the `<` / `>` shortcuts.
 pub const PLAYBACK_RATES: [f64; 7] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
 /// Quality caps offered in settings (`0` = Auto).
@@ -209,6 +213,28 @@ pub fn progress_completed(position_secs: f64, duration_secs: f64) -> bool {
     }
     position_secs >= duration_secs * 0.9
         || (duration_secs >= 120.0 && position_secs > 0.0 && duration_secs - position_secs < 30.0)
+}
+
+/// What autoplay plays after the current video when the queue is empty: the server's pick for
+/// this viewer when there is one, otherwise the first related video they have not finished.
+fn next_related<'a>(
+    watch: &'a TubeWatchResponse,
+    current: Option<&str>,
+    skip: &HashSet<String>,
+) -> Option<&'a TubeVideoSummary> {
+    let playable = |v: &&TubeVideoSummary| {
+        Some(v.video_id.as_str()) != current
+            && !v.completed
+            && v.kind != TubeVideoKind::Upcoming
+            && !skip.contains(&v.video_id)
+    };
+    let pick = watch.up_next_id.as_deref();
+    watch
+        .related
+        .iter()
+        .filter(playable)
+        .find(|v| Some(v.video_id.as_str()) == pick)
+        .or_else(|| watch.related.iter().find(playable))
 }
 
 /// Where a video should start given the server resume point (ignores points near either end).
@@ -682,12 +708,16 @@ pub struct TubeUiContext {
     pub queue_open: RwSignal<bool>,
     pub still_watching: RwSignal<bool>,
     pub pending_next: RwSignal<Option<TubeQueueItem>>,
+    /// The next video to open, when autoplay or a party picks it instead of this viewer.
+    unchosen: StoredValue<Option<String>>,
 
     // Watch Party
     pub party: RwSignal<Option<TubePartyRoomState>>,
     pub party_open: RwSignal<bool>,
     pub party_busy: RwSignal<bool>,
     pub open_card_menu: RwSignal<Option<String>>,
+    /// Videos marked "Not interested" since this page loaded.
+    pub not_interested: RwSignal<HashSet<String>>,
 
     // Progress & sync
     pub progress_marks: RwSignal<HashMap<String, TubeProgressMark>>,
@@ -1416,8 +1446,15 @@ impl TubeUiContext {
         let seq = self.next_fetch_seq();
         let ctx = *self;
         let id = video_id.to_string();
+        // What they chose from has to arrive before the choice.
+        seen::send(false);
+        let unchosen = self.unchosen.try_update_value(Option::take).flatten();
+        let auto = unchosen.as_deref() == Some(video_id);
         spawn_local(async move {
-            let path = format!("/api/hub/tube/watch/{}", encode_uri_component(&id));
+            let mut path = format!("/api/hub/tube/watch/{}", encode_uri_component(&id));
+            if auto {
+                path.push_str("?auto=1");
+            }
             let result = api_get::<TubeWatchResponse>(&path).await;
             if ctx.fetch_seq.try_get_value() != Some(seq) {
                 return;
@@ -1756,20 +1793,18 @@ impl TubeUiContext {
             }
             let current = self.video_id.get_untracked();
             self.watch.with_untracked(|w| {
-                w.as_ref()?
-                    .related
-                    .iter()
-                    .find(|v| {
-                        Some(&v.video_id) != current.as_ref()
-                            && !v.completed
-                            && v.kind != mchub_models::TubeVideoKind::Upcoming
-                    })
-                    .map(|v| (TubeQueueItem::from(v), false))
+                self.not_interested.with_untracked(|skip| {
+                    next_related(w.as_ref()?, current.as_deref(), skip)
+                        .map(|v| (TubeQueueItem::from(v), false))
+                })
             })
         });
-        let Some((item, _queued)) = next else {
+        let Some((item, queued)) = next else {
             return;
         };
+        if !queued {
+            self.unchosen.set_value(Some(item.video_id.clone()));
+        }
         let now = now_ms() as u64;
         let allowed = self.guard.with_value(|g| g.can_autoplay_next(now));
         if !allowed {
@@ -1798,6 +1833,7 @@ impl TubeUiContext {
         self.touch();
         self.still_watching.set(false);
         self.pending_next.set(None);
+        self.unchosen.set_value(None);
     }
 
     fn advance_to(&self, item: TubeQueueItem) {
@@ -2136,6 +2172,53 @@ impl TubeUiContext {
         });
     }
 
+    // -- Recommendations ----------------------------------------------------------------------------
+
+    /// True while McHub may record what this person does with suggestions.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn is_learning(&self) -> bool {
+        self.prefs_loaded.try_get_untracked().unwrap_or(false)
+            && self
+                .prefs
+                .try_with_untracked(|e| e.prefs.personalize && !e.prefs.history_paused)
+                .unwrap_or(false)
+    }
+
+    /// Marks a suggestion "Not interested", or takes that back.
+    pub fn set_not_interested(&self, video_id: String, rejected: bool) {
+        let apply =
+            move |ctx: TubeUiContext, id: String, on: bool| {
+                let _ = ctx.not_interested.try_update(|set| {
+                    if on {
+                        set.insert(id)
+                    } else {
+                        set.remove(&id)
+                    }
+                });
+            };
+        apply(*self, video_id.clone(), rejected);
+        let ctx = *self;
+        // What they chose from goes along: the server has to note that before the choice.
+        let mut signals = seen::take();
+        signals.push(TubeSignal {
+            video_id: video_id.clone(),
+            kind: if rejected {
+                TubeSignalKind::NotInterested
+            } else {
+                TubeSignalKind::UndoNotInterested
+            },
+            beside: None,
+            place: None,
+        });
+        spawn_local(async move {
+            let req = TubeSignalsRequest { signals };
+            if let Err(err) = api_post::<_, serde_json::Value>(SIGNALS_ENDPOINT, &req).await {
+                apply(ctx, video_id, !rejected);
+                ctx.toast("bad", format!("Couldn't save that: {}", err.message));
+            }
+        });
+    }
+
     // -- Progress -----------------------------------------------------------------------------------
 
     pub fn flush_progress(&self, reason: TubeFlushReason) {
@@ -2360,6 +2443,7 @@ impl TubeUiContext {
             let paused = room.is_paused;
             let code = room.code.clone();
             self.party.set(Some(room));
+            self.unchosen.set_value(Some(id.clone()));
             if self.mode.get_untracked() == TubePlayerMode::Theater {
                 if let Some(app) = self.app {
                     let mut href = tube_watch_href(&id, Some(expected.floor() as u64), None);
@@ -2591,10 +2675,12 @@ pub fn provide_tube_context() -> TubeUiContext {
         queue_open: RwSignal::new(false),
         still_watching: RwSignal::new(false),
         pending_next: RwSignal::new(None),
+        unchosen: StoredValue::new(None),
         party: RwSignal::new(None),
         party_open: RwSignal::new(false),
         party_busy: RwSignal::new(false),
         open_card_menu: RwSignal::new(None),
+        not_interested: RwSignal::new(HashSet::new()),
         progress_marks: RwSignal::new(HashMap::new()),
         import_progress: RwSignal::new(None),
         subscriptions_revision: RwSignal::new(0),
@@ -2630,6 +2716,38 @@ pub fn tube_ctx() -> Option<TubeUiContext> {
 mod tests {
     use super::*;
     use mchub_models::TubePartyParticipant;
+
+    #[test]
+    fn autoplay_prefers_the_servers_pick_when_it_can_play() {
+        let video = |id: &str| TubeVideoSummary {
+            video_id: id.into(),
+            ..TubeVideoSummary::default()
+        };
+        let mut watch = TubeWatchResponse {
+            related: vec![video("a"), video("b"), video("c")],
+            ..TubeWatchResponse::default()
+        };
+        let mut skip = HashSet::new();
+        let next = |w: &TubeWatchResponse, current: &str, skip: &HashSet<String>| {
+            next_related(w, Some(current), skip).map(|v| v.video_id.clone())
+        };
+        assert_eq!(next(&watch, "x", &skip).as_deref(), Some("a"));
+        assert_eq!(next(&watch, "a", &skip).as_deref(), Some("b"));
+
+        watch.up_next_id = Some("c".into());
+        assert_eq!(next(&watch, "x", &skip).as_deref(), Some("c"));
+        // A pick that was rejected, finished or is gone falls back to the usual order.
+        skip.insert("c".to_string());
+        assert_eq!(next(&watch, "x", &skip).as_deref(), Some("a"));
+        skip.clear();
+        watch.related[2].completed = true;
+        assert_eq!(next(&watch, "x", &skip).as_deref(), Some("a"));
+        watch.up_next_id = Some("gone".into());
+        watch.related[0].kind = TubeVideoKind::Upcoming;
+        assert_eq!(next(&watch, "x", &skip).as_deref(), Some("b"));
+        watch.related.clear();
+        assert_eq!(next(&watch, "x", &skip), None);
+    }
 
     fn room(position: f64, paused: bool, rate: f64, updated_at_ms: i64) -> TubePartyRoomState {
         TubePartyRoomState {

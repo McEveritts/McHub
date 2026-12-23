@@ -11,6 +11,7 @@ use super::archive::{
 use super::cache::{ThumbDiskCache, TubeCache};
 use super::classify::ImportClassifier;
 use super::dearrow::BrandingClient;
+use super::for_you::ForYouCache;
 use super::party::TubePartyHub;
 use super::pot_helper::PotHelperStatus;
 use super::sponsorblock::SponsorBlockClient;
@@ -612,6 +613,7 @@ pub struct TubeService {
     pub party: TubePartyHub,
     pub archive: TubeArchiveStore,
     pub import_classifier: ImportClassifier,
+    pub for_you: ForYouCache,
     pub auth_cache: TubeAuthCache,
     pub stream_guard: TubeStreamGuard,
     pub rss_breaker: Arc<Mutex<RssBreakerState>>,
@@ -743,6 +745,9 @@ impl TubeService {
             if let Err(err) = demo::seed_demo_branding(&cache) {
                 tracing::warn!(error = %err, "Failed to seed demo DeArrow branding");
             }
+            if let Err(err) = super::for_you::seed_demo(&cache, &crypto) {
+                tracing::warn!(error = %err, "Failed to seed demo related videos");
+            }
         }
         let (shutdown_tx, _) = watch::channel(false);
         Ok(Self {
@@ -756,6 +761,7 @@ impl TubeService {
             party: TubePartyHub::new(),
             archive: TubeArchiveStore::new(db),
             import_classifier: ImportClassifier::default(),
+            for_you: ForYouCache::default(),
             auth_cache: TubeAuthCache::new(),
             stream_guard: TubeStreamGuard::from_config(tube_cfg),
             rss_breaker: Arc::new(Mutex::new(RssBreakerState::default())),
