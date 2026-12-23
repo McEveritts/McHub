@@ -1667,9 +1667,9 @@ async fn clear_history_handler(
     let st = Arc::clone(&state);
     let uid = auth.user_id.clone();
     let cleared = blocking(move || {
-        let cleared = st.tube.account.clear_history(&uid)?;
-        st.tube.for_you.forget(&uid);
-        Ok(cleared)
+        st.tube
+            .for_you
+            .forget_with(&uid, || st.tube.account.clear_history(&uid))
     })
     .await?;
     Ok(Json(json!({ "cleared": cleared })))
@@ -1684,9 +1684,9 @@ async fn delete_history_item_handler(
     let st = Arc::clone(&state);
     let uid = auth.user_id.clone();
     let removed = blocking(move || {
-        let removed = st.tube.account.delete_history_item(&uid, &video_id)?;
-        st.tube.for_you.forget(&uid);
-        Ok(removed)
+        st.tube.for_you.forget_with(&uid, || {
+            st.tube.account.delete_history_item(&uid, &video_id)
+        })
     })
     .await?;
     Ok(Json(json!({ "removed": removed })))
@@ -1719,9 +1719,9 @@ async fn pause_history_handler(
     let uid = auth.user_id.clone();
     let env = private_prefs(
         blocking(move || {
-            let env = st.tube.account.set_history_paused(&uid, body.paused)?;
-            st.tube.for_you.forget(&uid);
-            Ok(env)
+            st.tube.for_you.forget_with(&uid, || {
+                st.tube.account.set_history_paused(&uid, body.paused)
+            })
         })
         .await?,
     );
@@ -2009,13 +2009,14 @@ async fn put_prefs_handler(
             if keeps_personalize {
                 prefs.personalize = before.personalize;
             }
-            let env = st.tube.account.put_prefs(&uid, prefs)?;
             let learning = |p: &TubePrefs| (p.personalize, p.history_paused);
-            if learning(&before) == learning(&env.prefs) {
-                st.tube.for_you.page_outdated(&uid);
-            } else {
-                st.tube.for_you.forget(&uid);
+            let same = learning(&before) == learning(&prefs);
+            let put = || st.tube.account.put_prefs(&uid, prefs);
+            if !same {
+                return st.tube.for_you.forget_with(&uid, put);
             }
+            let env = put()?;
+            st.tube.for_you.page_outdated(&uid);
             Ok(env)
         })
         .await?,

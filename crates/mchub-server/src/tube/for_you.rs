@@ -110,6 +110,16 @@ impl ForYouCache {
         };
     }
 
+    /// Runs something that makes this person's results or records obsolete: clearing, resetting,
+    /// opting out. Forgets before it, so work already running finds out before it can write
+    /// anything back, and after it, for what was read in between.
+    pub fn forget_with<T>(&self, user_id: &str, change: impl FnOnce() -> T) -> T {
+        self.forget(user_id);
+        let result = change();
+        self.forget(user_id);
+        result
+    }
+
     /// Changes when this person clears, resets or opts out, so work that started before can tell
     /// that it must not record anything.
     pub fn forgets(&self, user_id: &str) -> u64 {
@@ -245,7 +255,10 @@ fn learn(state: &AppState, user_id: &str) -> ApiResult<Learned> {
         .map(|(_, _, id)| id.to_string())
         .filter(|id| history.knows_related(id))
         .collect();
-    let youtube = state.tube.cache.youtube_facts(&source_ids)?;
+    let mut youtube = state.tube.cache.youtube_facts(&source_ids)?;
+    // A lookup in the background brings no tags, so having them would tell that someone else
+    // here opened the video.
+    youtube.tags.retain(|id, _| history.opened(id));
     let taste = Taste::learn(
         events,
         &history.offers(),
@@ -496,15 +509,13 @@ pub fn remember_opened(
     let uid = user_id.to_string();
     tokio::spawn(async move {
         let result = blocking(move || {
-            // Checked again: loading the video took a while, and they may have opted out or
-            // cleared their history since.
-            if st.tube.for_you.forgets(&uid) == opened.forgets
-                && is_learning(&st.tube.account.get_prefs(&uid)?.prefs)
-            {
+            // Loading the video took a while: they may have opted out or cleared their history.
+            if is_learning(&st.tube.account.get_prefs(&uid)?.prefs) {
                 let facts = VideoFacts::from(&source);
+                let still = || st.tube.for_you.forgets(&uid) == opened.forgets;
                 st.tube
                     .account
-                    .note_opened(&uid, &facts, opened.chosen, now)?;
+                    .note_opened(&uid, &facts, opened.chosen, now, still)?;
             }
             // An empty list usually means that part of the page failed to load. Leave it to a
             // later visit or the backfill.
@@ -601,8 +612,8 @@ fn spawn_backfill(state: &Arc<AppState>, user_id: &str, enjoyed: &[String]) {
     tokio::spawn(async move {
         match backfill(&st, &uid, forgets, recent).await {
             Ok(0) => {}
-            Ok(found) => {
-                tracing::debug!(found, "Fetched related lists for earlier videos");
+            Ok(lists) => {
+                tracing::debug!(lists, "Fetched related lists for earlier videos");
                 st.tube.for_you.outdated(&uid);
             }
             Err(err) => tracing::debug!(error = %err, "Related list backfill stopped"),
@@ -631,53 +642,49 @@ async fn backfill(
             .without_related(&recent)?
             .into_iter()
             .collect();
-        // A list someone else's visit brought in takes its turn like any other, so when it
-        // starts to count says nothing about whether it was there already.
+        // Asks YouTube even when someone else's visit already brought the list in: otherwise how
+        // soon it counts, or that it does while YouTube is refusing, would tell on them.
         Ok(recent
             .into_iter()
-            .map(|id| (not_stored.contains(&id), id))
-            .filter(|(fetch, id)| *fetch || !history.knows_related(id))
+            .filter(|id| {
+                if history.knows_related(id) {
+                    not_stored.contains(id)
+                } else {
+                    !history.looked_up(id)
+                }
+            })
             .take(BACKFILL_PER_RUN)
             .collect::<Vec<_>>())
     })
     .await?;
-    let mut found = 0;
-    for (fetch, id) in missing {
+    let mut lists = 0;
+    for id in missing {
         if state.tube.is_shutting_down() || state.tube.engine.player_under_pressure() {
             break;
         }
-        let related = if fetch {
-            match state.tube.engine.related_in_background(&id).await {
-                Ok(related) => Some(related),
-                Err(
-                    YouTubeError::BotCheck(_)
-                    | YouTubeError::RateLimited(_)
-                    | YouTubeError::Network(_),
-                ) => break,
-                // Gone or private: store an empty list so it is not asked for again.
-                Err(_) => Some(Vec::new()),
-            }
-        } else {
-            None
+        let related = match state.tube.engine.related_in_background(&id).await {
+            Ok(related) => related,
+            Err(
+                YouTubeError::BotCheck(_) | YouTubeError::RateLimited(_) | YouTubeError::Network(_),
+            ) => break,
+            // Gone or private: store an empty list so it is not asked for again.
+            Err(_) => Vec::new(),
         };
-        found += usize::from(related.as_ref().is_none_or(|r| !r.is_empty()));
+        let found = !related.is_empty();
+        lists += usize::from(found);
         let st = Arc::clone(state);
         let uid = user_id.to_string();
         blocking(move || {
             let now = now_unix();
-            if let Some(related) = related {
-                let rows: Vec<Row> = related.iter().map(|v| row_from_summary(v, now)).collect();
-                let ids: Vec<String> = rows.iter().map(|r| r.video_id.clone()).collect();
-                st.tube.cache.store_related(&id, &ids, &[], &rows, now)?;
-            }
-            if st.tube.for_you.forgets(&uid) == forgets {
-                st.tube.account.note_related(&uid, &id, now)?;
-            }
-            Ok(())
+            let rows: Vec<Row> = related.iter().map(|v| row_from_summary(v, now)).collect();
+            let ids: Vec<String> = rows.iter().map(|r| r.video_id.clone()).collect();
+            st.tube.cache.store_related(&id, &ids, &[], &rows, now)?;
+            let still = || st.tube.for_you.forgets(&uid) == forgets;
+            st.tube.account.note_related(&uid, &id, found, now, still)
         })
         .await?;
     }
-    Ok(found)
+    Ok(lists)
 }
 
 /// Demo mode has no upstream: give the cache the demo catalogue and its related lists.
@@ -905,7 +912,7 @@ fn record_signals(state: &AppState, user_id: &str, req: &TubeSignalsRequest) -> 
     let ids: Vec<String> = req.signals.iter().map(|s| s.video_id.clone()).collect();
     let known = state.tube.cache.describe_videos(&ids)?;
     let mut shown: Vec<(&TubeSignal, VideoFacts)> = Vec::new();
-    let mut chose = false;
+    let mut choices: Vec<(VideoFacts, bool)> = Vec::new();
     for signal in &req.signals {
         let facts = known.get(&signal.video_id).map(VideoFacts::from);
         match signal.kind {
@@ -922,15 +929,13 @@ fn record_signals(state: &AppState, user_id: &str, req: &TubeSignalsRequest) -> 
                     video_id: signal.video_id.clone(),
                     ..VideoFacts::default()
                 });
-                let rejected = signal.kind == TubeSignalKind::NotInterested;
-                account.set_not_interested(user_id, &facts, rejected, now)?;
-                chose = true;
+                choices.push((facts, signal.kind == TubeSignalKind::NotInterested));
             }
         }
     }
+    // What they saw comes first: the predictions must not know what they made of it.
     if !shown.is_empty() {
         add_usual_views(state, shown.iter_mut().map(|(_, facts)| facts))?;
-        // Before `outdated` below: this is what they saw when they made up their mind.
         if let Some(taste) = current_taste(state, user_id)? {
             let cards: Vec<ShownCard> = shown
                 .into_iter()
@@ -946,12 +951,14 @@ fn record_signals(state: &AppState, user_id: &str, req: &TubeSignalsRequest) -> 
                     }
                 })
                 .collect();
-            if state.tube.for_you.forgets(user_id) == forgets {
-                account.note_shown(user_id, &cards, taste.learned_at(), now)?;
-            }
+            let still = || state.tube.for_you.forgets(user_id) == forgets;
+            account.note_shown(user_id, &cards, taste.learned_at(), now, still)?;
         }
     }
-    if chose {
+    for (facts, rejected) in &choices {
+        account.set_not_interested(user_id, facts, *rejected, now)?;
+    }
+    if !choices.is_empty() {
         state.tube.for_you.outdated(user_id);
     }
     Ok(())
@@ -973,9 +980,9 @@ pub async fn reset_taste_handler(
     let st = Arc::clone(&state);
     let uid = auth.user_id.clone();
     blocking(move || {
-        st.tube.account.reset_taste(&uid, now_unix())?;
-        st.tube.for_you.forget(&uid);
-        Ok(())
+        st.tube
+            .for_you
+            .forget_with(&uid, || st.tube.account.reset_taste(&uid, now_unix()))
     })
     .await?;
     Ok(Json(taste_status(&state, &auth.user_id).await?))
@@ -1023,7 +1030,8 @@ mod tests {
     fn work_already_running_cannot_restore_what_was_forgotten() {
         let cache = ForYouCache::default();
         let epoch = cache.begin("u1");
-        cache.forget("u1");
+        let before = cache.forgets("u1");
+        cache.forget_with("u1", || assert_ne!(cache.forgets("u1"), before));
         cache.keep("u1", epoch, &taste(), Some(&page(1, 3)));
         assert!(cache.latest_taste("u1").is_none());
         assert!(cache.page("u1", None).is_none());

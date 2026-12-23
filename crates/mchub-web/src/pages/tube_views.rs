@@ -868,7 +868,7 @@ impl Suggestion {
 /// Replaces a card after "Not interested", so the choice is visible and can be undone in place.
 fn rejected_card(tube: TubeUiContext, video_id: String) -> impl IntoView {
     view! {
-        <article class="mh-tube-card mh-tube-card--gone">
+        <article class="mh-tube-card">
             <div class="mh-tube-gone" role="status">
                 <p>"You'll see less like this."</p>
                 <button

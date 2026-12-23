@@ -94,7 +94,8 @@ struct SignalRow {
     best_secs: f64,
     watched_at: Option<i64>,
     rejected_at: Option<i64>,
-    /// When its related list was looked up for this person without them opening it.
+    /// When its related list was looked up for this person without them opening it. 0: there
+    /// was none.
     related_at: Option<i64>,
 }
 
@@ -169,12 +170,30 @@ impl TasteHistory {
             .map_or(0, |s| s.shown_count)
     }
 
-    /// True when what YouTube relates to this video may be used: they opened it here, or it was
-    /// looked up for them. Otherwise having it would tell that someone else opened the video.
+    /// True when they opened this video here. Only the watch page sets this. A progress report
+    /// does not: anyone can send one for any video.
+    pub fn opened(&self, video_id: &str) -> bool {
+        self.signals
+            .get(video_id)
+            .is_some_and(|s| s.opened_at.is_some())
+    }
+
+    /// True once its related list was looked up for them, whatever came of it.
+    pub fn looked_up(&self, video_id: &str) -> bool {
+        self.signals
+            .get(video_id)
+            .is_some_and(|s| s.related_at.is_some())
+    }
+
+    /// True when what YouTube relates to this video may be used. Otherwise having it would tell
+    /// that someone else here opened the video.
     pub fn knows_related(&self, video_id: &str) -> bool {
-        self.signals.get(video_id).is_some_and(|s| {
-            s.opened_at.is_some() || s.watched_at.is_some() || s.related_at.is_some()
-        })
+        self.opened(video_id)
+            || self
+                .signals
+                .get(video_id)
+                .and_then(|s| s.related_at)
+                .is_some_and(|at| at > 0)
     }
 
     /// Suggestions they picked or passed over, oldest first.
@@ -435,11 +454,9 @@ fn mark(
     trim(conn, user_id)
 }
 
-/// The latest time a video was suggested to someone, if it can still be picked.
-const OPEN_OFFER: &str = "user_id = ?1 AND video_id = ?2 AND picked_at IS NULL AND offered_at = (
-    SELECT MAX(offered_at) FROM tube_offers
-    WHERE user_id = ?1 AND video_id = ?2 AND offered_at > ?3)";
-
+/// The `note_*` methods that finish work started earlier take `still`. It is asked once the write
+/// has the database to itself, and answers false when the person has cleared, reset or opted out
+/// since that work started.
 impl TubeAccountStore {
     /// Notes cards this person has on screen. `taste` is when the taste behind the predictions
     /// was learned. Returns how many were new sightings.
@@ -449,12 +466,16 @@ impl TubeAccountStore {
         cards: &[ShownCard],
         taste: i64,
         now: i64,
+        still: impl Fn() -> bool,
     ) -> ApiResult<usize> {
         if cards.is_empty() {
             return Ok(0);
         }
         let mut conn = self.db().conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !still() {
+            return Ok(0);
+        }
         let mut counted = 0;
         {
             let mut upsert = tx.prepare_cached(&format!(
@@ -467,8 +488,8 @@ impl TubeAccountStore {
                      last_shown_at = excluded.last_shown_at, {REFRESH_FACTS}
                  WHERE COALESCE(tube_signals.last_shown_at, 0) <= ?10"
             ))?;
-            // Leaving something they already opened says nothing, so that is not an offer. Nor is
-            // anything next to a video they have since deleted from their history.
+            // Leaving something they already opened or rejected says nothing, so that is not an
+            // offer. Nor is anything next to a video they have since deleted from their history.
             let mut offer = tx.prepare_cached(
                 "INSERT INTO tube_offers (
                      user_id, offered_at, video_id, beside, taste, prediction
@@ -479,7 +500,8 @@ impl TubeAccountStore {
                                    WHERE user_id = ?1 AND video_id = ?3)
                    AND NOT EXISTS (SELECT 1 FROM tube_signals
                                    WHERE user_id = ?1 AND video_id = ?3
-                                     AND (opened_at IS NOT NULL OR watched_at IS NOT NULL))
+                                     AND (opened_at IS NOT NULL OR watched_at IS NOT NULL
+                                          OR rejected_at IS NOT NULL))
                    AND (?4 = '' OR EXISTS (SELECT 1 FROM tube_signals
                                            WHERE user_id = ?1 AND video_id = ?4
                                              AND opened_at IS NOT NULL))",
@@ -533,15 +555,23 @@ impl TubeAccountStore {
         video: &VideoFacts,
         chosen: bool,
         now: i64,
+        still: impl Fn() -> bool,
     ) -> ApiResult<()> {
         let mut conn = self.db().conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !still() {
+            return Ok(());
+        }
         mark(&tx, user_id, video, "opened_at", now)?;
         let since = now - PASSED_OVER_AFTER_SECS;
         if chosen {
+            // They picked it where they saw it last.
             let live = video.kind == TubeVideoKind::Live;
             tx.execute(
-                &format!("UPDATE tube_offers SET picked_at = ?4, enjoyed = ?5 WHERE {OPEN_OFFER}"),
+                "UPDATE tube_offers SET picked_at = ?4, enjoyed = ?5
+                 WHERE user_id = ?1 AND video_id = ?2 AND picked_at IS NULL AND offered_at = (
+                     SELECT MAX(offered_at) FROM tube_offers
+                     WHERE user_id = ?1 AND video_id = ?2 AND offered_at > ?3)",
                 params![
                     user_id,
                     video.video_id,
@@ -551,9 +581,10 @@ impl TubeAccountStore {
                 ],
             )?;
         } else {
-            // They neither picked it nor passed it over.
+            // They neither picked it nor passed it over, wherever they saw it.
             tx.execute(
-                &format!("DELETE FROM tube_offers WHERE {OPEN_OFFER}"),
+                "DELETE FROM tube_offers WHERE user_id = ?1 AND video_id = ?2
+                     AND picked_at IS NULL AND offered_at > ?3",
                 params![user_id, video.video_id, since],
             )?;
         }
@@ -562,15 +593,28 @@ impl TubeAccountStore {
     }
 
     /// Notes that YouTube's related list for a video was looked up on this person's behalf.
-    pub fn note_related(&self, user_id: &str, video_id: &str, now: i64) -> ApiResult<()> {
-        let conn = self.db().conn()?;
-        conn.execute(
+    pub fn note_related(
+        &self,
+        user_id: &str,
+        video_id: &str,
+        found: bool,
+        now: i64,
+        still: impl Fn() -> bool,
+    ) -> ApiResult<()> {
+        let mut conn = self.db().conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !still() {
+            return Ok(());
+        }
+        tx.execute(
             "INSERT INTO tube_signals (user_id, video_id, related_at, updated_at)
-             VALUES (?1, ?2, ?3, ?3)
+             VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(user_id, video_id) DO UPDATE SET related_at = excluded.related_at",
-            params![user_id, video_id, now],
+            params![user_id, video_id, if found { now } else { 0 }, now],
         )?;
-        trim(&conn, user_id)
+        trim(&tx, user_id)?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Does nothing when the video is not in their history: it was just cleared, and must not
@@ -1000,7 +1044,13 @@ mod tests {
     }
 
     fn show(store: &TubeAccountStore, cards: &[ShownCard], now: i64) -> usize {
-        store.note_shown("u1", cards, NOW, now).unwrap()
+        store.note_shown("u1", cards, NOW, now, || true).unwrap()
+    }
+
+    fn open(store: &TubeAccountStore, video: &VideoFacts, chosen: bool, now: i64) {
+        store
+            .note_opened("u1", video, chosen, now, || true)
+            .unwrap();
     }
 
     fn history(store: &TubeAccountStore, user: &str) -> TasteHistory {
@@ -1108,7 +1158,7 @@ mod tests {
         let passed = event(&store, "u1", 1, DAY).unwrap();
         assert_eq!((passed.enjoyed, passed.kind), (0.0, EventKind::PassedOver));
 
-        store.note_opened("u1", &facts(1), true, now).unwrap();
+        open(&store, &facts(1), true, now);
         assert_eq!(history(&store, "u1").passed_over(&vid(1)), 0);
         assert_eq!(
             event(&store, "u1", 1, DAY),
@@ -1122,7 +1172,7 @@ mod tests {
         let (_dir, store) = store();
         let mut live = facts(1);
         live.kind = TubeVideoKind::Live;
-        store.note_opened("u1", &live, true, NOW).unwrap();
+        open(&store, &live, true, NOW);
         let event = event(&store, "u1", 1, 0).unwrap();
         assert_eq!((event.enjoyed, event.weight), (0.7, 0.5));
     }
@@ -1198,12 +1248,10 @@ mod tests {
         assert!(outcomes(&store, now).is_empty(), "still open");
 
         // Picked and left a third in; opened but never played; played by autoplay; left alone.
-        store.note_opened("u1", &facts(1), true, now - 600).unwrap();
+        open(&store, &facts(1), true, now - 600);
         watch(&store, "u1", 1, 210.0);
-        store.note_opened("u1", &facts(2), true, now - 500).unwrap();
-        store
-            .note_opened("u1", &facts(3), false, now - 400)
-            .unwrap();
+        open(&store, &facts(2), true, now - 500);
+        open(&store, &facts(3), false, now - 400);
         let place = String::new;
         assert_eq!(
             outcomes(&store, now + DAY),
@@ -1229,11 +1277,9 @@ mod tests {
         show(&store, &[card(1, ""), card(2, "")], now - 3 * DAY);
         let before = history(&store, "u1").offers();
         // Seen again later in another place, and picked there.
-        store
-            .note_opened("u1", &facts(9), true, now - 1_000)
-            .unwrap();
+        open(&store, &facts(9), true, now - 1_000);
         show(&store, &[card(1, &vid(9))], now - 900);
-        store.note_opened("u1", &facts(1), true, now - 600).unwrap();
+        open(&store, &facts(1), true, now - 600);
         watch(&store, "u1", 1, 600.0);
         let after = history(&store, "u1").offers();
         assert_eq!(after[..2], before[..], "both were passed over that day");
@@ -1243,7 +1289,7 @@ mod tests {
         );
 
         // Found by searching days after it was suggested: not a pick.
-        store.note_opened("u1", &facts(2), true, now - 600).unwrap();
+        open(&store, &facts(2), true, now - 600);
         watch(&store, "u1", 2, 600.0);
         assert_eq!(history(&store, "u1").offers()[1].enjoyed, None);
         assert!(!event(&store, "u1", 2, DAY).unwrap().offered);
@@ -1258,9 +1304,7 @@ mod tests {
         let now = crate::tube::now_unix();
         let offers = |store: &TubeAccountStore| history(store, "u1").offers().len();
         for n in [8, 9] {
-            store
-                .note_opened("u1", &facts(n), true, now - 2 * DAY)
-                .unwrap();
+            open(&store, &facts(n), true, now - 2 * DAY);
         }
         let cards = [card(1, ""), card(2, &vid(8)), card(3, &vid(9))];
         show(&store, &cards, now - DAY);
@@ -1296,14 +1340,69 @@ mod tests {
             total_batches: 1,
         };
         store.import_history_batch("u1", &import).unwrap();
-        assert!(!history(&store, "u1").knows_related(&vid(1)));
-        store.note_related("u1", &vid(1), now).unwrap();
-        assert!(history(&store, "u1").knows_related(&vid(1)));
+        let knows = |n| history(&store, "u1").knows_related(&vid(n));
+        assert!(!knows(1));
+        store
+            .note_related("u1", &vid(1), true, now, || true)
+            .unwrap();
+        assert!(knows(1));
         assert_eq!(event(&store, "u1", 1, 0).unwrap().kind, EventKind::Imported);
-        store.note_opened("u1", &facts(2), true, now).unwrap();
-        assert!(history(&store, "u1").knows_related(&vid(2)));
+        open(&store, &facts(2), true, now);
+        assert!(knows(2));
         show(&store, &[card(3, "")], now);
-        assert!(!history(&store, "u1").knows_related(&vid(3)));
+        assert!(!knows(3));
+        // A progress report is easy to make up, and so is nothing to go by.
+        watch(&store, "u1", 4, 600.0);
+        assert!(!knows(4));
+        // Looked up in vain: not asked for again, and never used.
+        store
+            .note_related("u1", &vid(5), false, now, || true)
+            .unwrap();
+        assert!(!knows(5));
+        assert!(history(&store, "u1").looked_up(&vid(5)));
+        assert!(!history(&store, "u1").looked_up(&vid(4)));
+    }
+
+    #[test]
+    fn work_from_before_a_reset_writes_nothing_after_it() {
+        let (_dir, store) = store();
+        let no = || false;
+        store.note_opened("u1", &facts(1), true, NOW, no).unwrap();
+        store
+            .note_shown("u1", &[card(2, "")], NOW, NOW, no)
+            .unwrap();
+        store.note_related("u1", &vid(3), true, NOW, no).unwrap();
+        assert_eq!(signal_count(&store, "u1"), 0);
+    }
+
+    #[test]
+    fn what_autoplay_played_is_no_choice_anywhere() {
+        let (_dir, store) = store();
+        let now = crate::tube::now_unix();
+        open(&store, &facts(9), true, now - 2_000);
+        show(&store, &[card(1, ""), card(2, "")], now - 1_900);
+        show(&store, &[card(1, &vid(9))], now - 900);
+        open(&store, &facts(1), false, now - 600);
+        // They reload the page, which looks like opening it themselves.
+        open(&store, &facts(1), true, now - 500);
+        assert_eq!(
+            outcomes(&store, now + DAY),
+            vec![(vid(2), String::new(), None)]
+        );
+    }
+
+    #[test]
+    fn a_rejected_card_is_not_an_offer() {
+        let (_dir, store) = store();
+        let now = crate::tube::now_unix();
+        store
+            .set_not_interested("u1", &facts(1), true, now)
+            .unwrap();
+        show(&store, &[card(1, ""), card(2, "")], now);
+        assert_eq!(
+            outcomes(&store, now + DAY),
+            vec![(vid(2), String::new(), None)]
+        );
     }
 
     #[test]
@@ -1456,7 +1555,7 @@ mod tests {
                 params![MAX_SIGNALS_PER_USER + 50, NOW],
             )
             .unwrap();
-        store.note_opened("u1", &facts(2), true, NOW + DAY).unwrap();
+        open(&store, &facts(2), true, NOW + DAY);
         assert_eq!(signal_count(&store, "u1"), MAX_SIGNALS_PER_USER + 1);
         assert_eq!(store.rejected_among("u1", &[vid(1)]).unwrap().len(), 1);
     }
@@ -1465,7 +1564,7 @@ mod tests {
     fn old_and_excess_shown_rows_are_dropped() {
         let (_dir, store) = store();
         show(&store, &[card(1, "")], NOW);
-        store.note_opened("u1", &facts(2), true, NOW).unwrap();
+        open(&store, &facts(2), true, NOW);
         let later = NOW + (SHOWN_ONLY_DAYS + 1) * DAY;
         show(&store, &[card(3, "")], later);
         let ids: HashSet<String> = history(&store, "u1").video_ids().into_iter().collect();

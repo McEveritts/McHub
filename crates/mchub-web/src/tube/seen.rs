@@ -180,38 +180,44 @@ mod live {
         });
     }
 
-    pub fn send(leaving: bool) {
+    /// Sightings that were not sent yet, to go out with something else in the same request.
+    /// Leaves room for one more signal.
+    pub fn take() -> Vec<TubeSignal> {
         let cards = WATCHER.with_borrow_mut(|watcher| {
-            let watcher = watcher.as_mut()?;
+            let Some(watcher) = watcher else {
+                return Vec::new();
+            };
             let cards = watcher
                 .sightings
-                .take(js_sys::Date::now(), TUBE_MAX_SIGNALS_PER_BATCH);
+                .take(js_sys::Date::now(), TUBE_MAX_SIGNALS_PER_BATCH - 1);
             if watcher.sightings.is_idle() {
                 watcher.timer = None;
             }
             if !watcher.tube.is_learning() {
                 watcher.sightings.discard();
-                return None;
+                return Vec::new();
             }
-            Some(cards)
+            cards
         });
-        let Some(cards) = cards.filter(|cards| !cards.is_empty()) else {
+        cards
+            .into_iter()
+            .map(|card| {
+                let (beside, place) = card.beside.unzip();
+                TubeSignal {
+                    video_id: card.video_id,
+                    kind: TubeSignalKind::Shown,
+                    beside,
+                    place,
+                }
+            })
+            .collect()
+    }
+
+    pub fn send(leaving: bool) {
+        let request = TubeSignalsRequest { signals: take() };
+        if request.signals.is_empty() {
             return;
-        };
-        let request = TubeSignalsRequest {
-            signals: cards
-                .into_iter()
-                .map(|card| {
-                    let (beside, place) = card.beside.unzip();
-                    TubeSignal {
-                        video_id: card.video_id,
-                        kind: TubeSignalKind::Shown,
-                        beside,
-                        place,
-                    }
-                })
-                .collect(),
-        };
+        }
         if leaving {
             if let Ok(json) = serde_json::to_string(&request) {
                 bridge::send_beacon_text(SIGNALS_ENDPOINT, &json);
@@ -226,13 +232,18 @@ mod live {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub use live::{send, unwatch, watch};
+pub use live::{send, take, unwatch, watch};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn watch(_tube: crate::tube::state::TubeUiContext, _card: &web_sys::Element) {}
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn unwatch(_card: &web_sys::Element) {}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn take() -> Vec<mchub_models::TubeSignal> {
+    Vec::new()
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn send(_leaving: bool) {}

@@ -2197,19 +2197,20 @@ impl TubeUiContext {
             };
         apply(*self, video_id.clone(), rejected);
         let ctx = *self;
+        // What they chose from goes along: the server has to note that before the choice.
+        let mut signals = seen::take();
+        signals.push(TubeSignal {
+            video_id: video_id.clone(),
+            kind: if rejected {
+                TubeSignalKind::NotInterested
+            } else {
+                TubeSignalKind::UndoNotInterested
+            },
+            beside: None,
+            place: None,
+        });
         spawn_local(async move {
-            let req = TubeSignalsRequest {
-                signals: vec![TubeSignal {
-                    video_id: video_id.clone(),
-                    kind: if rejected {
-                        TubeSignalKind::NotInterested
-                    } else {
-                        TubeSignalKind::UndoNotInterested
-                    },
-                    beside: None,
-                    place: None,
-                }],
-            };
+            let req = TubeSignalsRequest { signals };
             if let Err(err) = api_post::<_, serde_json::Value>(SIGNALS_ENDPOINT, &req).await {
                 apply(ctx, video_id, !rejected);
                 ctx.toast("bad", format!("Couldn't save that: {}", err.message));

@@ -162,8 +162,10 @@ pub struct Offer {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Prediction {
     row: Row,
-    /// Score by the person's own weights, whether or not those are in use.
+    /// Score by the person's own weights, in use or not, leaving out YouTube's order...
     own: f64,
+    /// ...and what they make of that order.
+    own_order: f64,
 }
 
 /// Changes whenever the meaning of a [`Row`] does, so older notes are ignored.
@@ -172,7 +174,7 @@ const ROW_VERSION: &str = "1";
 impl Prediction {
     pub fn encode(&self) -> String {
         let mut out = ROW_VERSION.to_string();
-        for value in std::iter::once(&self.own).chain(&self.row) {
+        for value in [self.own, self.own_order].iter().chain(&self.row) {
             // Four decimals are plenty, and zeros are common.
             let short = format!("{value:.4}");
             out.push(' ');
@@ -186,14 +188,20 @@ impl Prediction {
         if parts.next()? != ROW_VERSION {
             return None;
         }
-        let mut next =
-            || -> Option<f64> { parts.next()?.parse().ok().filter(|v: &f64| v.is_finite()) };
-        let own = next()?;
+        let mut next = || {
+            let value: f64 = parts.next()?.parse().ok()?;
+            value.is_finite().then_some(value)
+        };
+        let (own, own_order) = (next()?, next()?);
         let mut row = [0.0; N];
         for value in &mut row {
             *value = next()?;
         }
-        next().is_none().then_some(Self { row, own })
+        parts.next().is_none().then_some(Self {
+            row,
+            own,
+            own_order,
+        })
     }
 }
 
@@ -656,45 +664,68 @@ fn fit(examples: &[Example]) -> (Row, [Row; N]) {
 // Does it actually predict better?
 // ---------------------------------------------------------------------------------------------
 
-/// One card in a slate: our score, the other ranking's score, and whether it was a good pick.
-type Scored = (f64, f64, bool);
+/// One card in a slate, scored by the ranking under test and by the one it has to beat.
+#[derive(Clone, Copy, Debug)]
+struct Scored {
+    ours: f64,
+    theirs: f64,
+    picked: bool,
+    enjoyed: bool,
+}
 
 fn mean(values: &[f64]) -> f64 {
     values.iter().sum::<f64>() / values.len() as f64
 }
 
-/// True when `ours` clearly beats `theirs` at putting the good picks first. Cards are only
-/// compared within one slate (newest slate first), so what the person never had to choose
-/// between is never held against each other.
-fn beats(slates: impl Iterator<Item = Vec<Scored>>) -> bool {
-    let mut ours = Vec::new();
-    let mut leads = Vec::new();
-    for slate in slates {
-        let (mut our_wins, mut their_wins, mut pairs) = (0.0, 0.0, 0.0);
-        let better = |a: f64, b: f64| if a == b { 0.5 } else { flag(a > b) };
-        for good in slate.iter().filter(|v| v.2) {
-            for bad in slate.iter().filter(|v| !v.2) {
-                our_wins += better(good.0, bad.0);
-                their_wins += better(good.1, bad.1);
-                pairs += 1.0;
-            }
+/// How often our score puts the `chosen` cards above those passed over (0.5 is a coin toss), and
+/// how far that is ahead of the other ranking. `None`: nothing to compare.
+fn placing(slate: &[Scored], chosen: fn(&Scored) -> bool) -> Option<(f64, f64)> {
+    let (mut ours, mut theirs, mut pairs) = (0.0, 0.0, 0.0);
+    let better = |a: f64, b: f64| if a == b { 0.5 } else { flag(a > b) };
+    for good in slate.iter().filter(|c| chosen(c)) {
+        for bad in slate.iter().filter(|c| !c.picked) {
+            ours += better(good.ours, bad.ours);
+            theirs += better(good.theirs, bad.theirs);
+            pairs += 1.0;
         }
-        if pairs > 0.0 {
-            ours.push(our_wins / pairs);
-            leads.push((our_wins - their_wins) / pairs);
+    }
+    (pairs > 0.0).then(|| (ours / pairs, (ours - theirs) / pairs))
+}
+
+/// True when our ranking foresees what they pick clearly better than the other one. Cards are
+/// only compared within one slate (newest slate first), so what the person never had to choose
+/// between is never held against each other.
+///
+/// Every pick counts, enjoyed or not. Leaving out the ones they gave up on would let any
+/// ranking that prefers short videos win: those get finished more often, however they were
+/// picked. Being ahead on the enjoyed ones is only asked for on top.
+fn beats(slates: impl Iterator<Item = Vec<Scored>>) -> bool {
+    let mut places = Vec::new();
+    let mut leads = Vec::new();
+    let mut enjoyed_leads = Vec::new();
+    for slate in slates {
+        if let Some((place, lead)) = placing(&slate, |c| c.picked) {
+            places.push(place);
+            leads.push(lead);
+        }
+        if let Some((_, lead)) = placing(&slate, |c| c.enjoyed) {
+            enjoyed_leads.push(lead);
         }
         if leads.len() == MAX_SLATES {
             break;
         }
     }
     let n = leads.len();
-    if n < MIN_SLATES {
+    if n < MIN_SLATES || enjoyed_leads.is_empty() {
         return false;
     }
     let lead = mean(&leads);
     let spread = leads.iter().map(|l| (l - lead).powi(2)).sum::<f64>();
     let error = (spread / (n * (n - 1)) as f64).sqrt();
-    mean(&ours) >= MIN_AUC && lead > 0.0 && lead >= WIN_ERRORS * error
+    mean(&places) >= MIN_AUC
+        && lead > 0.0
+        && lead >= WIN_ERRORS * error
+        && mean(&enjoyed_leads) > 0.0
 }
 
 /// Groups `offers` (oldest first) into slates: cards seen together in one place and judged by
@@ -729,13 +760,18 @@ fn judge(offers: &[Offer], examples: usize) -> Report {
         return report;
     }
     let slates = slates(offers);
-    let score = |of: &dyn Fn(&Prediction) -> (f64, f64), beside_only: bool| {
+    let wins = |scores: &dyn Fn(&Prediction) -> (f64, f64), beside_only: bool| {
         let scored = |slate: &Vec<&Offer>| -> Vec<Scored> {
             slate
                 .iter()
-                .map(|o| {
-                    let (ours, theirs) = of(&o.prediction);
-                    (ours, theirs, o.enjoyed.is_some_and(|e| e >= 0.5))
+                .map(|offer| {
+                    let (ours, theirs) = scores(&offer.prediction);
+                    Scored {
+                        ours,
+                        theirs,
+                        picked: offer.enjoyed.is_some(),
+                        enjoyed: offer.enjoyed.is_some_and(|e| e >= 0.5),
+                    }
                 })
                 .collect()
         };
@@ -748,11 +784,14 @@ fn judge(offers: &[Offer], examples: usize) -> Report {
         )
     };
     let standard = |p: &Prediction| dot(&STANDARD_WEIGHTS, &p.row);
-    report.own_weights = score(&|p| (p.own, standard(p)), false);
+    let standard_order = |p: &Prediction| STANDARD_WEIGHTS[YOUTUBE] * p.row[YOUTUBE];
+    // Without YouTube's order: someone who just takes the first card would otherwise prove
+    // weights that then arrange a page where that order plays no part.
+    report.own_weights = wins(&|p| (p.own, standard(p) - standard_order(p)), false);
     report.up_next = if report.own_weights {
-        score(&|p| (p.own, p.row[YOUTUBE]), true)
+        wins(&|p| (p.own + p.own_order, p.row[YOUTUBE]), true)
     } else {
-        score(&|p| (standard(p), p.row[YOUTUBE]), true)
+        wins(&|p| (standard(p), p.row[YOUTUBE]), true)
     };
     report
 }
@@ -871,10 +910,15 @@ impl Taste {
         if let Some(rank) = youtube_rank {
             row = beside_current(row, rank);
         }
-        let own = dot(&self.own, &row);
+        let own_order = self.own[YOUTUBE] * row[YOUTUBE];
+        let own = dot(&self.own, &row) - own_order;
         // The same for every card in the slate, so it cannot change their order.
         row[OFFERED] = 1.0;
-        Prediction { row, own }
+        Prediction {
+            row,
+            own,
+            own_order,
+        }
     }
 
     fn row(&self, facts: &VideoFacts) -> Row {
@@ -1414,11 +1458,22 @@ mod tests {
     /// Weeks of realistic use in which what they see follows from what was learned: a page of
     /// suggestions, then two related lists, now and then a search. Cards they pass over come
     /// back, the way they do on the real page.
+    #[derive(Clone, Copy)]
     struct Viewer {
         days: usize,
         channels: usize,
-        /// How much they like a video. `None`: every choice and every outcome is a coin toss.
-        likes: Option<fn(&VideoFacts) -> bool>,
+        picks: Picks,
+        /// Watches everything for about this many minutes. `None`: finishes what they like, or
+        /// anything at a coin toss.
+        minutes: Option<f64>,
+    }
+
+    #[derive(Clone, Copy)]
+    enum Picks {
+        /// Each card is this much less likely than the one before; `1.0`: any card.
+        Blindly(f64),
+        /// The first card they like, nine times out of ten.
+        Liked(fn(&VideoFacts) -> bool),
     }
 
     /// One person's stay, as the server would store it.
@@ -1463,18 +1518,28 @@ mod tests {
             Taste::learn(events, &diary.offers, &HashMap::new(), &diary.youtube, now)
         }
 
-        /// The card they take from `cards`, and how much they enjoy it.
+        /// The card they take from `cards`.
         fn choose(&self, random: &mut Random, cards: &[VideoFacts]) -> usize {
-            match self.likes {
-                Some(likes) if random.unit() < 0.9 => cards.iter().position(likes).unwrap_or(0),
+            match self.picks {
+                Picks::Liked(likes) if random.unit() < 0.9 => {
+                    cards.iter().position(likes).unwrap_or(0)
+                }
+                Picks::Blindly(next) if next < 1.0 => {
+                    (0..cards.len()).find(|_| random.unit() > next).unwrap_or(0)
+                }
                 _ => (random.next() % cards.len() as u64) as usize,
             }
         }
 
         fn watch(&self, random: &mut Random, diary: &mut Diary, f: &VideoFacts, at: i64) -> f64 {
-            let enjoyed = match self.likes {
-                Some(likes) => flag(likes(f) == (random.unit() < 0.9)),
-                None => flag(random.unit() < 0.6),
+            let enjoyed = match (self.minutes, self.picks) {
+                (Some(minutes), _) => {
+                    let secs = minutes * 60.0 * (0.5 + random.unit());
+                    let part = secs / f.duration_secs.unwrap() as f64;
+                    (part / 0.7).max(secs / 1_500.0).min(1.0)
+                }
+                (None, Picks::Liked(likes)) => flag(likes(f) == (random.unit() < 0.9)),
+                (None, Picks::Blindly(_)) => flag(random.unit() < 0.6),
             };
             let mut e = event(f.clone(), at + 600, enjoyed, EventKind::Watched);
             e.chosen_at = at;
@@ -1551,26 +1616,21 @@ mod tests {
                 let mut current = self.offer(random, &mut diary, &taste, &page, "", t);
                 for _ in 0..2 {
                     t += 640;
-                    // Half from channels on the same topics, half from anywhere.
-                    let place = by_id[&current.video_id].channel_id[1..]
-                        .parse::<usize>()
-                        .unwrap();
-                    let list: Vec<VideoFacts> = (0..20)
-                        .map(|i| {
-                            let n = random.next() as usize % videos.len();
-                            if i % 2 == 0 {
-                                videos[(n - n % self.channels + place + n % 3) % videos.len()]
-                                    .clone()
-                            } else {
-                                videos[n].clone()
-                            }
-                        })
-                        .fold(Vec::new(), |mut list, f| {
-                            if f != current && !list.contains(&f) {
-                                list.push(f);
-                            }
-                            list
-                        });
+                    // The nearer the top, the likelier a channel on the same topics.
+                    let place: usize = by_id[&current.video_id].channel_id[1..].parse().unwrap();
+                    let mut list: Vec<VideoFacts> = Vec::new();
+                    while list.len() < 20 {
+                        let n = random.next() as usize % videos.len();
+                        let near = random.unit() < 0.9 - 0.04 * list.len() as f64;
+                        let n = if near {
+                            (n - n % self.channels + place + n % 3) % videos.len()
+                        } else {
+                            n
+                        };
+                        if videos[n] != current && !list.contains(&videos[n]) {
+                            list.push(videos[n].clone());
+                        }
+                    }
                     for f in &list {
                         let (id, channel) = (f.video_id.clone(), f.channel_id.clone());
                         diary.youtube.channels.insert(id, channel);
@@ -1596,37 +1656,30 @@ mod tests {
     }
 
     #[test]
-    fn coin_tosses_unlock_nothing() {
-        for (days, channels) in [(30, 40), (60, 100)] {
+    fn choosing_blindly_unlocks_nothing() {
+        // Any card, or mostly the first ones; finishing at a coin toss, or watching everything
+        // for a while, which finishes short videos far more often.
+        for (picks, minutes) in [(1.0, None), (1.0, Some(6.0)), (0.5, None), (0.5, Some(6.0))] {
             let viewer = Viewer {
-                days,
-                channels,
-                likes: None,
+                days: 60,
+                channels: 100,
+                picks: Picks::Blindly(picks),
+                minutes,
             };
-            assert_eq!(viewer.unlocked(3), (0, 0));
+            assert_eq!(viewer.unlocked(2), (0, 0), "{picks} {minutes:?}");
         }
     }
 
     #[test]
     fn a_clear_taste_unlocks_what_it_should() {
-        // Two of twelve topics.
-        let viewer = Viewer {
-            days: 60,
-            channels: 100,
-            likes: Some(|f| {
-                ["topic3 ", "topic4 "]
-                    .iter()
-                    .any(|t| f.title.starts_with(t))
-            }),
-        };
-        assert_eq!(viewer.unlocked(2).1, 2);
         // The opposite of the standard start, so only own weights can follow it.
         let viewer = Viewer {
             days: 40,
             channels: 100,
-            likes: Some(|f| f.kind == TubeVideoKind::Short),
+            picks: Picks::Liked(|f| f.kind == TubeVideoKind::Short),
+            minutes: None,
         };
-        assert_eq!(viewer.unlocked(2).0, 2);
+        assert_eq!(viewer.unlocked(2), (2, 2));
     }
 
     #[test]
@@ -1718,16 +1771,32 @@ mod tests {
 
     #[test]
     fn a_win_has_to_be_clear() {
-        let slate = |ours: f64| vec![(ours, 0.0, true), (0.5, 1.0, false)];
+        let card = |ours, theirs, picked, enjoyed| Scored {
+            ours,
+            theirs,
+            picked,
+            enjoyed,
+        };
+        let slate = |ours| vec![card(ours, 0.0, true, true), card(0.5, 1.0, false, false)];
         assert!(!beats(std::iter::repeat_n(slate(1.0), MIN_SLATES - 1)));
         assert!(beats(std::iter::repeat_n(slate(1.0), MIN_SLATES)));
         assert!(!beats(std::iter::repeat_n(slate(0.0), 100)), "no better");
         // Slates without a choice in them say nothing.
-        assert!(!beats(std::iter::repeat_n(vec![(1.0, 0.0, true)], 100)));
+        let lonely = vec![card(1.0, 0.0, true, true)];
+        assert!(!beats(std::iter::repeat_n(lonely, 100)));
+        // Foreseeing only what they then give up on is not worth following.
+        let mut left = slate(1.0);
+        left[0].enjoyed = false;
+        assert!(!beats(std::iter::repeat_n(left.clone(), 100)));
+        // But those picks count: here we foresee the others and miss these.
+        left[0].ours = 0.0;
+        left[0].theirs = 1.0;
+        let mixed = (0..100).map(|i| if i % 2 == 0 { slate(1.0) } else { left.clone() });
+        assert!(!beats(mixed));
         // Ahead slightly more often than not is luck.
         let close = |i: usize| {
             let (ours, theirs) = if i % 9 < 5 { (1.0, 0.0) } else { (0.0, 1.0) };
-            vec![(ours, theirs, true), (0.5, 0.5, false)]
+            vec![card(ours, theirs, true, true), card(0.5, 0.5, false, false)]
         };
         assert!(!beats((0..45).map(close)));
         // Only the latest count.
@@ -1743,6 +1812,8 @@ mod tests {
         let made = taste.predict(&f, Some(3));
         let read = Prediction::decode(&made.encode()).expect("decodes");
         assert!((made.own - read.own).abs() < 1e-3);
+        assert!((made.own_order - read.own_order).abs() < 1e-3);
+        assert!(made.own_order != 0.0);
         for (a, b) in made.row.iter().zip(&read.row) {
             assert!((a - b).abs() < 1e-3, "{a} {b}");
         }

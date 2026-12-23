@@ -2299,7 +2299,30 @@ const FOR_YOU: &str = "/api/hub/tube/for-you";
 const SIGNALS: &str = "/api/hub/tube/for-you/signals";
 const TASTE: &str = "/api/hub/tube/for-you/taste";
 
+/// Opens a video, waits until that is noted (it happens in the background) and finishes it.
 async fn finish_video(user: &User<'_>, video_id: &str, channel_id: &str, title: &str) {
+    let _: Value = user
+        .get_json(&format!("/api/hub/tube/watch/{video_id}"))
+        .await;
+    let opened = || -> bool {
+        open_database(user.srv)
+            .query_row(
+                "SELECT COUNT(*) FROM tube_signals WHERE video_id = ?1 AND opened_at IS NOT NULL",
+                [video_id],
+                |r| r.get(0),
+            )
+            .expect("opened")
+    };
+    for _ in 0..100 {
+        if opened() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    report_finished(user, video_id, channel_id, title).await;
+}
+
+async fn report_finished(user: &User<'_>, video_id: &str, channel_id: &str, title: &str) {
     let _: Value = user
         .send_json(
             Method::POST,
@@ -2432,6 +2455,12 @@ async fn for_you_never_shows_what_others_brought_into_the_cache() {
     let page: TubeForYouResponse = sam.get_json(FOR_YOU).await;
     assert_eq!(ids(&page), Vec::<&str>::new());
 
+    // Claiming to have watched something must not reveal that someone else opened it, which is
+    // what its related list turning up here would do.
+    report_finished(&sam, AURORA_VIDEO, AURORA_CHANNEL, "Auroras").await;
+    let page: TubeForYouResponse = sam.get_json(&format!("{FOR_YOU}?refresh=1")).await;
+    assert_eq!(ids(&page), Vec::<&str>::new());
+
     finish_video(&sam, AURORA_VIDEO, AURORA_CHANNEL, "Auroras").await;
     let page: TubeForYouResponse = sam.get_json(FOR_YOU).await;
     assert!(!page.items.is_empty());
@@ -2505,13 +2534,13 @@ async fn autoplay_follows_a_proven_taste_without_holding_up_the_watch_page() {
             })
             .collect();
         account
-            .note_opened(ALEX_ID, &source, true, start)
+            .note_opened(ALEX_ID, &source, true, start, || true)
             .expect("opened");
         account
-            .note_shown(ALEX_ID, &shown, taste.learned_at(), start + 10)
+            .note_shown(ALEX_ID, &shown, taste.learned_at(), start + 10, || true)
             .expect("shown");
         account
-            .note_opened(ALEX_ID, &cards[1], true, start + 610)
+            .note_opened(ALEX_ID, &cards[1], true, start + 610, || true)
             .expect("picked");
     }
     // Playback reports carry the server's own clock, so finish them all here.
@@ -2628,7 +2657,7 @@ async fn suggestions_are_judged_by_what_was_predicted_when_they_were_shown() {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    finish_video(&alex, picked, &cards[1].channel_id, "Picked").await;
+    report_finished(&alex, picked, &cards[1].channel_id, "Picked").await;
     let after = offers();
     assert_eq!(after.len(), 2);
     assert_eq!(of(&after, played), None, "neither picked nor passed over");
@@ -2640,6 +2669,48 @@ async fn suggestions_are_judged_by_what_was_predicted_when_they_were_shown() {
     assert_eq!(
         of(&after, picked),
         Some((picked.clone(), was, true, Some(1.0)))
+    );
+}
+
+#[tokio::test]
+async fn a_rejection_does_not_reach_the_predictions_for_what_was_on_screen_with_it() {
+    let srv = spawn_demo_server().await;
+    let alex = User::login(&srv, "alex", "demo").await;
+    let sam = User::login(&srv, "sam", "demo").await;
+    let shown = [
+        json!({ "video_id": "mcdPixelF01", "kind": "shown" }),
+        json!({ "video_id": "mcdKitchn01", "kind": "shown" }),
+    ];
+    let rejection = json!({ "video_id": "mcdPixelF01", "kind": "not_interested" });
+    for (user, signals) in [
+        (&sam, shown.to_vec()),
+        // Listed first on purpose: the order in the request does not matter.
+        (&alex, [&[rejection], &shown[..]].concat()),
+    ] {
+        let _: Value = user
+            .send_json(
+                Method::POST,
+                SIGNALS,
+                Some(json!({ "signals": signals })),
+                StatusCode::OK,
+            )
+            .await;
+    }
+    let conn = open_database(&srv);
+    let distinct: i64 = conn
+        .query_row(
+            "SELECT COUNT(DISTINCT prediction) FROM tube_offers WHERE video_id = 'mcdPixelF01'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("count");
+    let rows: i64 = conn
+        .query_row("SELECT COUNT(*) FROM tube_offers", [], |r| r.get(0))
+        .expect("count");
+    assert_eq!(
+        (rows, distinct),
+        (4, 1),
+        "same as for someone with no opinion"
     );
 }
 
