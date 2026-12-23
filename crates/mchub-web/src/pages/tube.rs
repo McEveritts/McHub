@@ -20,8 +20,8 @@ use crate::icons::{Icon, IconName};
 use crate::pages::tube_import::ImportReviewView;
 use crate::pages::tube_subscriptions::SubscriptionsView;
 use crate::pages::tube_views::{
-    is_plain_click, load_playlist_queue, ChannelView, FeedView, HistoryView, LibraryView,
-    PlaylistView, SearchView, SettingsView, WatchDetails,
+    is_plain_click, load_playlist_queue, ChannelView, FeedView, ForYouView, HistoryView,
+    LibraryView, PlaylistView, SearchView, SettingsView, WatchDetails,
 };
 use crate::tube::player_host::TubeDialog;
 use crate::tube::routing::{
@@ -38,6 +38,7 @@ const MAX_SUGGESTIONS: usize = 10;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TubeViewKind {
     Feed,
+    ForYou,
     Subscriptions,
     Watch,
     Search,
@@ -55,6 +56,7 @@ impl TubeViewKind {
     pub(crate) fn of(view: &TubeView) -> Self {
         match view {
             TubeView::Feed { .. } => Self::Feed,
+            TubeView::ForYou => Self::ForYou,
             TubeView::Subscriptions => Self::Subscriptions,
             TubeView::Watch { .. } => Self::Watch,
             TubeView::Search { .. } => Self::Search,
@@ -72,6 +74,7 @@ impl TubeViewKind {
     fn as_str(self) -> &'static str {
         match self {
             Self::Feed => "feed",
+            Self::ForYou => "for-you",
             Self::Subscriptions => "subscriptions",
             Self::Watch => "watch",
             Self::Search => "search",
@@ -297,6 +300,7 @@ pub fn TubePage() -> impl IntoView {
                         </Show>
                         {move || match kind.get() {
                             TubeViewKind::Feed => view! { <FeedView view=view /> }.into_any(),
+                            TubeViewKind::ForYou => view! { <ForYouView /> }.into_any(),
                             TubeViewKind::Subscriptions => view! { <SubscriptionsView /> }.into_any(),
                             TubeViewKind::Watch => view! { <WatchDetails view=view /> }.into_any(),
                             TubeViewKind::Search => view! { <SearchView view=view /> }.into_any(),
@@ -375,6 +379,7 @@ fn HandoffBar(tube: TubeUiContext) -> impl IntoView {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NavSection {
     Feed,
+    ForYou,
     Subscriptions,
     History,
     Playlists,
@@ -384,6 +389,7 @@ enum NavSection {
 fn nav_section(view: &TubeView) -> Option<NavSection> {
     match view {
         TubeView::Feed { .. } => Some(NavSection::Feed),
+        TubeView::ForYou => Some(NavSection::ForYou),
         TubeView::Subscriptions | TubeView::ImportReview => Some(NavSection::Subscriptions),
         TubeView::History => Some(NavSection::History),
         TubeView::Playlists | TubeView::Playlist { .. } => Some(NavSection::Playlists),
@@ -428,6 +434,13 @@ fn TubeSubnav(app: AppContext, view: Memo<TubeView>) -> impl IntoView {
                 "Feed",
                 None,
                 IconName::TvMinimalPlay,
+            )}
+            {link(
+                NavSection::ForYou,
+                TubeView::ForYou.to_href(),
+                "For you",
+                None,
+                IconName::Sparkles,
             )}
             {link(
                 NavSection::Subscriptions,
@@ -976,6 +989,7 @@ mod tests {
     #[test]
     fn sub_nav_marks_the_active_section() {
         assert!(nav_section(&TubeView::History) == Some(NavSection::History));
+        assert!(nav_section(&TubeView::ForYou) == Some(NavSection::ForYou));
         assert!(nav_section(&TubeView::Subscriptions) == Some(NavSection::Subscriptions));
         assert!(
             nav_section(&TubeView::Playlist {

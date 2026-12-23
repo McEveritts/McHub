@@ -887,6 +887,7 @@ pub fn TubePlayerHost() -> impl IntoView {
                 move |_| {
                     if doc.visibility_state() == web_sys::VisibilityState::Hidden {
                         tube.flush_progress(crate::tube::state::TubeFlushReason::Hidden);
+                        crate::tube::seen::send(true);
                     }
                 },
             ));
@@ -901,6 +902,7 @@ pub fn TubePlayerHost() -> impl IntoView {
         }
         listeners.push(EventListener::new(&window, "pagehide", move |_| {
             tube.flush_progress(crate::tube::state::TubeFlushReason::Hidden);
+            crate::tube::seen::send(true);
         }));
         doc_listeners.set_value(listeners);
     }

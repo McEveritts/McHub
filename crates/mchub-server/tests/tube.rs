@@ -7,13 +7,15 @@ use axum::http::{header, HeaderValue};
 use futures::{SinkExt, StreamExt};
 use mchub_models::{
     LoginRequest, TubeArchiveJob, TubeArchiveStatus, TubeChannelDetail, TubeChannelGroup,
-    TubeCommentsResponse, TubeDeleteAllSubscriptionsResult, TubeFeedResponse, TubeHistoryResponse,
-    TubeImportKind, TubeImportResult, TubeImportReview, TubeImportReviewCommitResult,
-    TubeImportReviewResponse, TubeImportReviewStatus, TubePartyRoomState, TubePlaylistDetail,
-    TubePlaylistSummary, TubePrefsEnvelope, TubeRemotePlaylistDetail, TubeRemotePlaylistSummary,
-    TubeResolveResponse, TubeSearchResponse, TubeSubscriptionBulkResult, TubeSubscriptionItem,
+    TubeCommentsResponse, TubeDeleteAllSubscriptionsResult, TubeFeedResponse, TubeForYouReason,
+    TubeForYouResponse, TubeHistoryResponse, TubeImportKind, TubeImportResult, TubeImportReview,
+    TubeImportReviewCommitResult, TubeImportReviewResponse, TubeImportReviewStatus,
+    TubePartyRoomState, TubePlaylistDetail, TubePlaylistSummary, TubePopularResponse,
+    TubePrefsEnvelope, TubeRemotePlaylistDetail, TubeRemotePlaylistSummary, TubeResolveResponse,
+    TubeSearchResponse, TubeSubscriptionBulkResult, TubeSubscriptionItem,
     TubeSubscriptionRestoreResult, TubeSubscriptionSnapshot, TubeSuggestionsResponse,
-    TubeVideoKind, TubeWatchHistoryItem, TubeWatchResponse, WsServerEvent, TUBE_MAX_SUBSCRIPTIONS,
+    TubeTasteStage, TubeTasteStatus, TubeVideoKind, TubeWatchHistoryItem, TubeWatchResponse,
+    WsServerEvent, TUBE_MAX_SUBSCRIPTIONS,
 };
 use mchub_server::{
     build_router,
@@ -2282,4 +2284,287 @@ fn tube_import_review_tables_upgrade_a_v15_database() {
                 .starts_with("pre-migration-v15-to-v")
         });
     assert!(backed_up, "expected a pre-migration backup");
+}
+
+// =============================================================================================
+// "For you"
+// =============================================================================================
+
+const FOR_YOU: &str = "/api/hub/tube/for-you";
+const SIGNALS: &str = "/api/hub/tube/for-you/signals";
+const TASTE: &str = "/api/hub/tube/for-you/taste";
+
+async fn finish_video(user: &User<'_>, video_id: &str, channel_id: &str, title: &str) {
+    let _: Value = user
+        .send_json(
+            Method::POST,
+            "/api/hub/tube/progress",
+            Some(json!({
+                "video_id": video_id, "position_secs": 590.0, "duration_secs": 600.0,
+                "title": title, "channel_id": channel_id, "channel_name": "Channel",
+            })),
+            StatusCode::OK,
+        )
+        .await;
+}
+
+async fn signal(user: &User<'_>, video_id: &str, kind: &str) -> Value {
+    user.send_json(
+        Method::POST,
+        SIGNALS,
+        Some(json!({ "signals": [{ "video_id": video_id, "kind": kind }] })),
+        StatusCode::OK,
+    )
+    .await
+}
+
+fn ids(page: &TubeForYouResponse) -> Vec<&str> {
+    page.items
+        .iter()
+        .map(|i| i.video.video_id.as_str())
+        .collect()
+}
+
+async fn drop_subscriptions(user: &User<'_>) {
+    let all: TubeSubscriptionSnapshot = user.get_json("/api/hub/tube/subscriptions/snapshot").await;
+    let path = format!("/api/hub/tube/subscriptions?confirm={}", all.total);
+    let resp = user.send(Method::DELETE, &path, None).await;
+    assert!(resp.status().is_success(), "{}", resp.status());
+}
+
+#[tokio::test]
+async fn for_you_learns_explains_and_forgets_per_person() {
+    let srv = spawn_demo_server().await;
+    let alex = User::login(&srv, "alex", "demo").await;
+    let sam = User::login(&srv, "sam", "demo").await;
+    drop_subscriptions(&alex).await;
+    drop_subscriptions(&sam).await;
+
+    let empty: TubeForYouResponse = alex.get_json(FOR_YOU).await;
+    assert!(empty.items.is_empty(), "nothing to go on yet");
+    assert_eq!(empty.stage, TubeTasteStage::Starting);
+
+    finish_video(
+        &alex,
+        AURORA_VIDEO,
+        AURORA_CHANNEL,
+        "How Auroras Actually Work",
+    )
+    .await;
+    let page: TubeForYouResponse = alex.get_json(&format!("{FOR_YOU}?refresh=1")).await;
+    assert!(!page.items.is_empty());
+    assert!(!ids(&page).contains(&AURORA_VIDEO), "already watched");
+    assert!(page.items.iter().any(|i| i.reason
+        == TubeForYouReason::SimilarTo {
+            title: "How Auroras Actually Work (Filmed in 4K)".into()
+        }));
+    assert!(page
+        .items
+        .iter()
+        .all(|i| i.video.kind != TubeVideoKind::Upcoming && !i.video.is_members_only));
+
+    // What one person watches never reaches another person's page.
+    let other: TubeForYouResponse = sam.get_json(&format!("{FOR_YOU}?refresh=1")).await;
+    assert!(other.items.is_empty());
+    let status: TubeTasteStatus = alex.get_json(TASTE).await;
+    assert_eq!((status.examples, status.up_next), (1, false));
+    let status: TubeTasteStatus = sam.get_json(TASTE).await;
+    assert_eq!(status.examples, 0);
+
+    // "Not interested" hides the video here and next to other videos, until undone.
+    let gone = page.items[0].video.video_id.clone();
+    assert_eq!(signal(&alex, &gone, "not_interested").await["recorded"], 1);
+    let after: TubeForYouResponse = alex.get_json(FOR_YOU).await;
+    assert!(!ids(&after).contains(&gone.as_str()));
+    let watch_path = format!("/api/hub/tube/watch/{AURORA_VIDEO}");
+    let related = |w: &TubeWatchResponse| w.related.iter().any(|v| v.video_id == gone);
+    assert!(!related(&alex.get_json(&watch_path).await));
+    assert!(related(&sam.get_json(&watch_path).await), "only for alex");
+    signal(&alex, &gone, "undo_not_interested").await;
+    assert!(related(&alex.get_json(&watch_path).await));
+
+    // Reset forgets the taste and leaves the history alone.
+    let status: TubeTasteStatus = alex
+        .send_json(Method::DELETE, TASTE, None, StatusCode::OK)
+        .await;
+    assert_eq!(status.examples, 0);
+    let page: TubeForYouResponse = alex.get_json(FOR_YOU).await;
+    assert!(page.items.is_empty());
+    let history: TubeHistoryResponse = alex.get_json("/api/hub/tube/history").await;
+    assert_eq!(history.items.len(), 1);
+}
+
+#[tokio::test]
+async fn for_you_pages_without_repeats_and_validates_input() {
+    let srv = spawn_demo_server().await;
+    let alex = User::login(&srv, "alex", "demo").await;
+    finish_video(&alex, AURORA_VIDEO, AURORA_CHANNEL, "Auroras").await;
+
+    let first: TubeForYouResponse = alex.get_json(FOR_YOU).await;
+    let again: TubeForYouResponse = alex.get_json(FOR_YOU).await;
+    assert_eq!(ids(&first), ids(&again), "stable between visits");
+    let mut seen: Vec<String> = ids(&first).iter().map(|s| s.to_string()).collect();
+    let mut cursor = first.next_cursor.clone();
+    while let Some(next) = cursor {
+        let page: TubeForYouResponse = alex.get_json(&format!("{FOR_YOU}?cursor={next}")).await;
+        seen.extend(ids(&page).iter().map(|s| s.to_string()));
+        cursor = page.next_cursor;
+    }
+    let unique: std::collections::HashSet<&String> = seen.iter().collect();
+    assert_eq!(unique.len(), seen.len());
+
+    for bad in ["nonsense", "1", "1.x", "-1.0"] {
+        let resp = alex.get(&format!("{FOR_YOU}?cursor={bad}")).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{bad}");
+    }
+    // A cursor from before a restart keeps working.
+    let resp = alex.get(&format!("{FOR_YOU}?cursor=987654.24")).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let too_many: Vec<Value> = (0..101)
+        .map(|_| json!({ "video_id": AURORA_VIDEO, "kind": "shown" }))
+        .collect();
+    for body in [
+        json!({ "signals": too_many }),
+        json!({ "signals": [{ "video_id": "../etc", "kind": "shown" }] }),
+        json!({ "signals": [{ "video_id": AURORA_VIDEO, "kind": "other" }] }),
+        json!({}),
+    ] {
+        let resp = alex.send(Method::POST, SIGNALS, Some(body)).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+    // Unknown videos are ignored rather than stored on the client's word.
+    assert_eq!(signal(&alex, "neverListed", "shown").await["recorded"], 0);
+    assert_eq!(signal(&alex, "mcdPixelF01", "shown").await["recorded"], 1);
+
+    for (method, path) in [
+        (Method::GET, FOR_YOU),
+        (Method::GET, "/api/hub/tube/for-you/popular"),
+        (Method::POST, SIGNALS),
+        (Method::GET, TASTE),
+        (Method::DELETE, TASTE),
+    ] {
+        let resp = http()
+            .request(method, srv.url(path))
+            .header(reqwest::header::ORIGIN, &srv.origin)
+            .send()
+            .await
+            .expect("anonymous request");
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn for_you_can_be_switched_off_and_old_clients_cannot_switch_it_on() {
+    let srv = spawn_demo_server().await;
+    let alex = User::login(&srv, "alex", "demo").await;
+    finish_video(&alex, AURORA_VIDEO, AURORA_CHANNEL, "Auroras").await;
+
+    let env: TubePrefsEnvelope = alex.get_json("/api/hub/tube/prefs").await;
+    assert!(env.prefs.personalize, "on by default");
+    let mut prefs = serde_json::to_value(&env.prefs).expect("prefs json");
+    prefs["personalize"] = json!(false);
+    let put = |body: Value| {
+        alex.send_json::<TubePrefsEnvelope>(
+            Method::PUT,
+            "/api/hub/tube/prefs",
+            Some(body),
+            StatusCode::OK,
+        )
+    };
+    assert!(!put(prefs.clone()).await.prefs.personalize);
+
+    let page: TubeForYouResponse = alex.get_json(FOR_YOU).await;
+    assert_eq!((page.items.len(), page.stage), (0, TubeTasteStage::Off));
+    let status: TubeTasteStatus = alex.get_json(TASTE).await;
+    assert_eq!((status.stage, status.examples), (TubeTasteStage::Off, 0));
+    assert_eq!(
+        signal(&alex, "mcdPixelF01", "not_interested").await["recorded"],
+        0
+    );
+
+    // A page loaded before this setting existed saves preferences without it.
+    prefs.as_object_mut().unwrap().remove("personalize");
+    prefs["autoplay"] = json!(false);
+    let env = put(prefs.clone()).await;
+    assert!(!env.prefs.personalize && !env.prefs.autoplay);
+
+    prefs["personalize"] = json!(true);
+    assert!(put(prefs).await.prefs.personalize);
+    let page: TubeForYouResponse = alex.get_json(FOR_YOU).await;
+    assert!(!page.items.is_empty(), "what was learned before is kept");
+}
+
+#[tokio::test]
+async fn popular_on_this_server_hides_who_watched() {
+    let srv = spawn_demo_server().await;
+    let sam = User::login(&srv, "sam", "demo").await;
+    for n in 1..=3 {
+        let id = format!("friend-{n}");
+        srv.state
+            .db
+            .upsert_user(
+                &id,
+                &format!("friend{n}"),
+                &format!("Friend {n}"),
+                false,
+                None,
+            )
+            .expect("user");
+        let req = serde_json::from_value(json!({
+            "video_id": "mcdKitchn01", "position_secs": 600.0, "duration_secs": 600.0,
+            "title": "Title typed by a client", "channel_id": AURORA_CHANNEL,
+        }))
+        .expect("progress");
+        srv.state
+            .tube
+            .account
+            .record_progress(&id, &req)
+            .expect("progress");
+    }
+    let resp = sam.get("/api/hub/tube/for-you/popular").await;
+    let body = resp.text().await.expect("body");
+    let popular: TubePopularResponse = serde_json::from_str(&body).expect("popular");
+    assert_eq!(popular.items.len(), 1);
+    assert_eq!(popular.items[0].video_id, "mcdKitchn01");
+    assert!(!body.contains("Title typed by a client") && !body.contains("riend"));
+}
+
+#[test]
+fn tube_signal_tables_upgrade_a_v16_database() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let db_path = temp.path().join("mchub.sqlite");
+    {
+        let db = Db::open(&db_path).expect("init db");
+        db.upsert_user("u1", "alice", "Alice", false, None)
+            .expect("user");
+        rusqlite::Connection::open(&db_path)
+            .expect("open sqlite")
+            .execute_batch(
+                "INSERT INTO tube_watch (user_id, video_id, completed, watched_at)
+                 VALUES ('u1', 'mcdAurora01', 1, '2026-01-01T00:00:00.000Z');
+                 DROP INDEX idx_tube_watch_finished;
+                 DROP TABLE tube_signals;
+                 DROP TABLE tube_taste_resets;
+                 UPDATE schema_meta SET schema_version = 16, min_reader_version = 10 WHERE id = 1;
+                 PRAGMA user_version = 16;",
+            )
+            .expect("simulate v16 database");
+    }
+    let upgraded = Db::open(&db_path).expect("upgrade v16 -> latest");
+    assert_eq!(
+        upgraded.schema_version().expect("version"),
+        LATEST_SCHEMA_VERSION
+    );
+    assert_eq!(
+        upgraded.schema_min_reader_version().expect("min reader"),
+        10
+    );
+    let conn = rusqlite::Connection::open(&db_path).expect("open sqlite");
+    let kept: i64 = conn
+        .query_row("SELECT COUNT(*) FROM tube_watch", [], |r| r.get(0))
+        .expect("count");
+    assert_eq!(kept, 1);
+    conn.execute_batch("SELECT * FROM tube_signals, tube_taste_resets")
+        .expect("new tables exist");
 }

@@ -8,6 +8,9 @@
 //! - [`import_review`]: pending subscription import review (storage + handlers).
 //! - [`channel_kinds`] / [`classify`]: official-artist lookup results and their background worker.
 //! - [`filters`]: server-side clutter / content filter engine.
+//! - [`taste`]: per-person ranking maths (pure functions, no I/O).
+//! - [`signals`]: what the ranking learns from, stored per person in `mchub.sqlite`.
+//! - [`for_you`]: the "For you" page, autoplay picks and the server-popular list.
 //! - [`party`]: in-memory real-time watch parties.
 //! - [`archive`]: "Save to Jellyfin" archival jobs.
 //! - [`pot_helper`]: starts and supervises the PO-token helper shipped with releases.
@@ -26,13 +29,16 @@ pub mod dearrow;
 pub mod demo;
 pub mod feed;
 pub mod filters;
+pub mod for_you;
 pub mod import_review;
 pub mod party;
 pub mod pot_helper;
 pub mod proxy;
 pub mod routes;
 pub mod service;
+pub mod signals;
 pub mod sponsorblock;
+pub mod taste;
 
 use crate::crypto::Crypto;
 use crate::error::{ApiError, ApiResult};

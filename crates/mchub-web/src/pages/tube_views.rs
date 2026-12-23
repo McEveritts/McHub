@@ -16,16 +16,17 @@ use mchub_models::{
     MediaKind, MediaRef, SponsorAction, TubeArchiveJob, TubeArchiveRequest, TubeArchiveStatus,
     TubeChannelDetail, TubeChannelGroup, TubeChannelGroupRequest, TubeChannelSummary,
     TubeCodecPref, TubeComment, TubeCommentsResponse, TubeCreatePlaylistRequest, TubeFeedHealth,
-    TubeFeedResponse, TubeHistoryResponse, TubeImportHistoryEntry, TubeImportResult,
-    TubeImportReview, TubeImportReviewCreateRequest, TubeLayoutMode, TubePlaylistDetail,
-    TubePlaylistItem, TubePlaylistItemAddRequest, TubePlaylistItemReorderRequest, TubePlaylistKind,
-    TubePlaylistSummary, TubePrefs, TubePrefsEnvelope, TubeQualityPref, TubeRemotePlaylistDetail,
+    TubeFeedResponse, TubeForYouItem, TubeForYouReason, TubeForYouResponse, TubeHistoryResponse,
+    TubeImportHistoryEntry, TubeImportResult, TubeImportReview, TubeImportReviewCreateRequest,
+    TubeLayoutMode, TubePlaylistDetail, TubePlaylistItem, TubePlaylistItemAddRequest,
+    TubePlaylistItemReorderRequest, TubePlaylistKind, TubePlaylistSummary, TubePopularResponse,
+    TubePrefs, TubePrefsEnvelope, TubeQualityPref, TubeRemotePlaylistDetail,
     TubeRemotePlaylistSummary, TubeSearchItem, TubeSearchResponse, TubeSubscriptionItem,
-    TubeSubscriptionSnapshot, TubeUpdatePlaylistRequest, TubeVideoKind, TubeVideoSummary,
-    TubeWatchHistoryItem, TubeWatchResponse, TubeWatchedMode, SPONSORBLOCK_CATEGORIES,
-    TUBE_MAX_BLOCKED_CHANNELS, TUBE_MAX_GROUP_NAME_CHARS, TUBE_MAX_IMPORT_REVIEW_CHANNELS,
-    TUBE_MAX_KEYWORD_FILTERS, TUBE_MAX_PLAYLIST_DESC_CHARS, TUBE_MAX_PLAYLIST_TITLE_CHARS,
-    TUBE_MAX_REGEX_CHARS, TUBE_MAX_REGEX_FILTERS,
+    TubeSubscriptionSnapshot, TubeTasteStage, TubeTasteStatus, TubeUpdatePlaylistRequest,
+    TubeVideoKind, TubeVideoSummary, TubeWatchHistoryItem, TubeWatchResponse, TubeWatchedMode,
+    SPONSORBLOCK_CATEGORIES, TUBE_MAX_BLOCKED_CHANNELS, TUBE_MAX_GROUP_NAME_CHARS,
+    TUBE_MAX_IMPORT_REVIEW_CHANNELS, TUBE_MAX_KEYWORD_FILTERS, TUBE_MAX_PLAYLIST_DESC_CHARS,
+    TUBE_MAX_PLAYLIST_TITLE_CHARS, TUBE_MAX_REGEX_CHARS, TUBE_MAX_REGEX_FILTERS,
 };
 use serde::de::DeserializeOwned;
 use wasm_bindgen::JsCast;
@@ -48,6 +49,7 @@ use crate::tube::routing::{
     tube_channel_href, tube_playlist_href, tube_search_href, tube_watch_href, TubeView,
     CHANNEL_TABS, DEFAULT_CHANNEL_TAB,
 };
+use crate::tube::seen;
 use crate::tube::sponsorblock::category_label;
 use crate::tube::state::{
     api_get_list, api_get_list_strict, fmt_clock, fmt_count, provide_tube_context, set_if_changed,
@@ -810,12 +812,67 @@ fn card_badge(video: &TubeVideoSummary) -> Option<AnyView> {
     }
 }
 
+/// Extras for a card McHub suggested, as opposed to one the viewer went looking for.
+#[derive(Clone, Debug, Default)]
+pub struct Suggestion {
+    /// One short line on why it is here.
+    reason: Option<&'static str>,
+    /// Names the video behind `reason`.
+    similar_to: Option<String>,
+}
+
+impl Suggestion {
+    fn new(reason: TubeForYouReason) -> Self {
+        let line = |reason| Self {
+            reason: Some(reason),
+            similar_to: None,
+        };
+        match reason {
+            TubeForYouReason::SimilarTo { title } => Self {
+                reason: Some("More like"),
+                similar_to: Some(title),
+            },
+            TubeForYouReason::Subscribed => line("You follow this channel"),
+            TubeForYouReason::WatchedChannel => line("You've watched this channel"),
+            TubeForYouReason::SomethingNew => line("New channel for you"),
+            TubeForYouReason::Other => Self::default(),
+        }
+    }
+
+    fn text(&self) -> Option<String> {
+        let reason = self.reason?;
+        Some(match &self.similar_to {
+            Some(title) => format!("{reason} “{title}”"),
+            None => reason.to_string(),
+        })
+    }
+}
+
+/// Replaces a card after "Not interested", so the choice is visible and can be undone in place.
+fn rejected_card(tube: TubeUiContext, video_id: String) -> impl IntoView {
+    view! {
+        <article class="mh-tube-card mh-tube-card--gone">
+            <div class="mh-tube-gone" role="status">
+                <p>"You'll see less like this."</p>
+                <button
+                    type="button"
+                    class="af-v2-btn af-v2-btn--sm"
+                    on:click=move |_| tube.set_not_interested(video_id.clone(), false)
+                >
+                    "Undo"
+                </button>
+            </div>
+        </article>
+    }
+}
+
 /// A video card; honours DeArrow titles/thumbnails and the watched-video filter.
 #[component]
 pub(crate) fn VideoCard(
     video: TubeVideoSummary,
     #[prop(optional)] playlist_id: Option<String>,
     #[prop(optional)] compact: bool,
+    #[prop(optional)] suggestion: Option<Suggestion>,
 ) -> impl IntoView {
     let app = crate::app();
     let tube = tube();
@@ -827,8 +884,16 @@ pub(crate) fn VideoCard(
     let watched = Memo::new(move |_| progress.get().is_some_and(|f| f >= 0.9));
     let hidden = Memo::new(move |_| mode.get() == TubeWatchedMode::Hide && watched.get());
     let dimmed = Memo::new(move |_| mode.get() == TubeWatchedMode::Dim && watched.get());
+    let rejected = Memo::new({
+        let id = video.video_id.clone();
+        let suggested = suggestion.is_some();
+        move |_| suggested && tube.not_interested.with(|set| set.contains(&id))
+    });
     move || {
         (!hidden.get()).then(|| {
+            if rejected.get() {
+                return rejected_card(tube, video.video_id.clone()).into_any();
+            }
             video_card_body(
                 app,
                 tube,
@@ -837,11 +902,14 @@ pub(crate) fn VideoCard(
                 compact,
                 progress,
                 dimmed,
+                suggestion.clone(),
             )
+            .into_any()
         })
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn video_card_body(
     app: AppContext,
     tube: TubeUiContext,
@@ -850,6 +918,7 @@ fn video_card_body(
     compact: bool,
     progress: Memo<Option<f64>>,
     dimmed: Memo<bool>,
+    suggestion: Option<Suggestion>,
 ) -> impl IntoView {
     let href = video_watch_href(&video, playlist_id.as_deref());
     let channel_href = tube_channel_href(&video.channel_id);
@@ -885,6 +954,27 @@ fn video_card_body(
     let on_enqueue = Callback::new(move |()| {
         let _ = tube.enqueue(queue_item.clone());
     });
+    let suggested = suggestion.is_some();
+    let reason = suggestion.and_then(|s| s.text());
+    // Only offered while learning is on: without it there is nothing to teach.
+    let can_reject = Memo::new(move |_| suggested && tube.prefs.with(|e| e.prefs.personalize));
+    let on_reject = Callback::new({
+        let id = video.video_id.clone();
+        move |()| tube.set_not_interested(id.clone(), true)
+    });
+    let card_ref = NodeRef::<leptos::html::Article>::new();
+    if suggested {
+        card_ref.on_load(move |card| {
+            let card: web_sys::Element = card.unchecked_into();
+            seen::watch(tube, &card);
+        });
+        on_cleanup(move || {
+            if let Some(card) = card_ref.try_get_untracked().flatten() {
+                let card: web_sys::Element = card.unchecked_into();
+                seen::unwatch(&card);
+            }
+        });
+    }
     let avatar_url = video
         .channel_avatar_url
         .clone()
@@ -899,6 +989,8 @@ fn video_card_body(
             class="mh-tube-card"
             class:mh-tube-card--watched=move || dimmed.get()
             data-kind=kind
+            data-video-id=video.video_id.clone()
+            node_ref=card_ref
         >
             <div class="mh-tube-thumb-wrap">
                 <a
@@ -953,6 +1045,17 @@ fn video_card_body(
                     >
                         <Icon name=IconName::ListVideo class="af-icon--sm" />
                     </button>
+                    <Show when=move || can_reject.get()>
+                        <button
+                            type="button"
+                            class="af-v2-icon-btn"
+                            aria-label="Not interested"
+                            title="Not interested"
+                            on:click=move |_| on_reject.run(())
+                        >
+                            <Icon name=IconName::EyeOff class="af-icon--sm" />
+                        </button>
+                    </Show>
                 </div>
             </div>
             <div class="mh-tube-card-row">
@@ -1000,6 +1103,7 @@ fn video_card_body(
                         {video.channel_verified.then(verified_badge)}
                     </div>
                     {(!meta.is_empty()).then(|| view! { <div class="mh-tube-card-meta">{meta}</div> })}
+                    {reason.map(|text| view! { <div class="mh-tube-card-meta mh-tube-card-reason">{text}</div> })}
                     {video
                         .is_members_only
                         .then(|| view! { <span class="af-v2-chip af-v2-chip--xs">"Members only"</span> })}
@@ -1057,6 +1161,20 @@ fn video_card_body(
                                 <Icon name=IconName::ListVideo class="af-icon--sm" />
                                 <span>"Add to queue"</span>
                             </button>
+                            <Show when=move || can_reject.get()>
+                                <button
+                                    type="button"
+                                    class="mh-menu-item"
+                                    role="menuitem"
+                                    on:click=move |_| {
+                                        tube.open_card_menu.set(None);
+                                        on_reject.run(());
+                                    }
+                                >
+                                    <Icon name=IconName::EyeOff class="af-icon--sm" />
+                                    <span>"Not interested"</span>
+                                </button>
+                            </Show>
                         </div>
                     </Show>
                 </div>
@@ -1681,6 +1799,243 @@ pub(crate) fn FeedView(view: Memo<TubeView>) -> impl IntoView {
 }
 
 // ---------------------------------------------------------------------------
+// For you
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ForYouList {
+    Personal,
+    Popular,
+}
+
+#[component]
+pub(crate) fn ForYouView() -> impl IntoView {
+    let list = RwSignal::new(ForYouList::Personal);
+    let tab = move |target: ForYouList, label: &'static str| {
+        view! {
+            <button
+                type="button"
+                class="af-v2-seg-btn"
+                class:af-v2-seg-btn--active=move || list.get() == target
+                aria-pressed=move || (list.get() == target).to_string()
+                on:click=move |_| set_if_changed(list, target)
+            >
+                {label}
+            </button>
+        }
+    };
+    let refresh = RwSignal::new(0u32);
+    view! {
+        <header class="af-v2-page-head">
+            <div class="af-v2-page-head-copy">
+                <h1 class="af-v2-page-title">"For you"</h1>
+                <p class="af-v2-lede">
+                    {move || match list.get() {
+                        ForYouList::Personal => "Picked from what you watch. Only you see this page.",
+                        ForYouList::Popular => "What several people here finished in the last month.",
+                    }}
+                </p>
+            </div>
+            <div class="af-v2-toolbar">
+                <button type="button" class="af-v2-btn" on:click=move |_| refresh.update(|n| *n += 1)>
+                    <Icon name=IconName::RefreshCw />
+                    "Refresh"
+                </button>
+            </div>
+        </header>
+        <div class="af-v2-seg" role="group" aria-label="Suggestions">
+            {tab(ForYouList::Personal, "For you")}
+            {tab(ForYouList::Popular, "Popular on this server")}
+        </div>
+        {move || match list.get() {
+            ForYouList::Personal => view! { <PersonalPicks refresh=refresh /> }.into_any(),
+            ForYouList::Popular => view! { <PopularHere refresh=refresh /> }.into_any(),
+        }}
+    }
+}
+
+#[component]
+fn PersonalPicks(refresh: RwSignal<u32>) -> impl IntoView {
+    let app = crate::app();
+    let tube = tube();
+    let pager = Paged::<TubeForYouItem>::new(|i| i.video.video_id.clone());
+    let stage = RwSignal::new(None::<TubeTasteStage>);
+    let layout = Memo::new(move |_| tube.prefs.with(|e| e.prefs.layout));
+
+    let fetch = move |append: bool, choose_again: bool| {
+        let (seq, cursor) = if append {
+            match pager.begin_more() {
+                Some((seq, cursor)) => (seq, Some(cursor)),
+                None => return,
+            }
+        } else {
+            (pager.begin(), None)
+        };
+        let path = query_path(
+            &format!("{API}/for-you"),
+            &[
+                ("cursor", cursor.as_deref()),
+                ("refresh", choose_again.then_some("1")),
+            ],
+        );
+        spawn_local(async move {
+            let result = api_get::<TubeForYouResponse>(&path).await;
+            if !pager.is_current(seq) {
+                return;
+            }
+            let result = result.map(|resp| {
+                let _ = stage.try_set(Some(resp.stage));
+                (resp.items, resp.next_cursor)
+            });
+            pager.finish(seq, append, result);
+        });
+    };
+
+    // The server drops its picks whenever preferences are saved, so follow the saved revision
+    // for the two settings that change this page.
+    let settings = Memo::new(move |_| {
+        tube.prefs
+            .with(|e| (e.prefs.personalize, e.prefs.history_paused))
+    });
+    let saved = Memo::new(move |_| tube.prefs.with(|e| e.revision));
+    Effect::new(move |prev: Option<(u32, (bool, bool), i64)>| {
+        let now = (refresh.get(), settings.get(), saved.get());
+        match prev {
+            None => untrack(|| fetch(false, false)),
+            Some((refreshes, _, _)) if refreshes != now.0 => untrack(|| fetch(false, true)),
+            // Changed here first, saved a moment later: wait for the save.
+            Some((_, before, revision)) if before != now.1 && revision == now.2 => {
+                return (now.0, before, revision);
+            }
+            Some((_, before, _)) if before != now.1 => untrack(|| fetch(false, false)),
+            Some(_) => {}
+        }
+        now
+    });
+
+    let more = move || fetch(true, false);
+    let retry = move || fetch(false, false);
+    view! {
+        {move || {
+            (stage.get() == Some(TubeTasteStage::Paused))
+                .then(|| {
+                    view! {
+                        <p class="af-v2-hint">
+                            "Watch history is paused, so nothing new is being learned."
+                        </p>
+                    }
+                })
+        }}
+        {move || (pager.loading.get() && pager.items.with(Vec::is_empty)).then(|| grid_skeleton(8))}
+        {move || {
+            let empty = pager.loaded.get() && pager.items.with(Vec::is_empty)
+                && !pager.loading.get() && pager.error.with(Option::is_none);
+            empty
+                .then(|| {
+                    if stage.get() == Some(TubeTasteStage::Off) {
+                        return view! {
+                            <EmptyState
+                                icon=IconName::Sparkles
+                                title="Suggestions are off"
+                                hint="Turn on “Learn from what I watch” to get suggestions here."
+                            >
+                                <button
+                                    type="button"
+                                    class="af-v2-btn af-v2-btn--sm af-v2-btn-primary"
+                                    on:click=move |_| tube.update_prefs(|p| p.personalize = true)
+                                >
+                                    "Turn on"
+                                </button>
+                            </EmptyState>
+                        }
+                            .into_any();
+                    }
+                    let channels = TubeView::Subscriptions.to_href();
+                    view! {
+                        <EmptyState
+                            icon=IconName::Sparkles
+                            title="Nothing to go on yet"
+                            hint="Watch a few videos or follow some channels, and suggestions will show up here."
+                        >
+                            <a
+                                class="af-v2-btn af-v2-btn--sm af-v2-btn-primary"
+                                href=channels.clone()
+                                on:click=go(app, channels)
+                            >
+                                <Icon name=IconName::Layers class="af-icon--sm" />
+                                "Manage channels"
+                            </a>
+                        </EmptyState>
+                    }
+                        .into_any()
+                })
+        }}
+        <div class=move || layout_class(layout.get())>
+            <For each=move || pager.items.get() key=|i| i.video.video_id.clone() let:item>
+                <VideoCard video=item.video suggestion=Suggestion::new(item.reason) />
+            </For>
+        </div>
+        {pager_footer(pager, more, retry)}
+    }
+}
+
+#[component]
+fn PopularHere(refresh: RwSignal<u32>) -> impl IntoView {
+    let tube = tube();
+    let videos = RwSignal::new(None::<Result<Vec<TubeVideoSummary>, String>>);
+    let layout = Memo::new(move |_| tube.prefs.with(|e| e.prefs.layout));
+    let load = move || {
+        spawn_local(async move {
+            let result = api_get::<TubePopularResponse>(&format!("{API}/for-you/popular"))
+                .await
+                .map(|resp| resp.items)
+                .map_err(|e| e.message);
+            let _ = videos.try_set(Some(result));
+        });
+    };
+    Effect::new(move |_| {
+        refresh.track();
+        untrack(load);
+    });
+    view! {
+        {move || match videos.get() {
+            None => grid_skeleton(8).into_any(),
+            Some(Err(message)) => {
+                view! {
+                    <Callout tone="bad" title="Something went wrong" body=message>
+                        <button type="button" class="af-v2-btn af-v2-btn--sm" on:click=move |_| load()>
+                            <Icon name=IconName::RefreshCw />
+                            "Try again"
+                        </button>
+                    </Callout>
+                }
+                    .into_any()
+            }
+            Some(Ok(items)) if items.is_empty() => {
+                view! {
+                    <EmptyState
+                        icon=IconName::Users
+                        title="Nothing here yet"
+                        hint="When at least three other people here finish the same video, it shows up here."
+                    />
+                }
+                    .into_any()
+            }
+            Some(Ok(items)) => {
+                view! {
+                    <div class=move || layout_class(layout.get())>
+                        <For each=move || items.clone() key=|v| v.video_id.clone() let:video>
+                            <VideoCard video=video suggestion=Suggestion::default() />
+                        </For>
+                    </div>
+                }
+                    .into_any()
+            }
+        }}
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Watch details
 // ---------------------------------------------------------------------------
 
@@ -2150,7 +2505,9 @@ fn WatchInfo(watch: TubeWatchResponse) -> impl IntoView {
             <h2 class="af-v2-section-title">"Related"</h2>
             {related
                 .into_iter()
-                .map(|v| view! { <VideoCard video=v compact=true /> })
+                .map(|v| {
+                    view! { <VideoCard video=v compact=true suggestion=Suggestion::default() /> }
+                })
                 .collect_view()}
         </aside>
     };
@@ -4639,6 +4996,7 @@ pub(crate) fn SettingsView() -> impl IntoView {
         >
             <div class="mh-tube-settings-grid">
                 <PlaybackSettings />
+                <RecommendationSettings />
                 <DeviceSettings />
                 <SponsorBlockSettings />
                 <FilterSettings />
@@ -4647,6 +5005,106 @@ pub(crate) fn SettingsView() -> impl IntoView {
             </div>
         </Show>
     }
+}
+
+fn taste_text(status: TubeTasteStatus) -> String {
+    let videos = |n: usize| match n {
+        1 => "1 video".to_string(),
+        n => format!("{} videos", format_thousands(n)),
+    };
+    match status.stage {
+        TubeTasteStage::Off => "Nothing is recorded or used.".to_string(),
+        TubeTasteStage::Paused => {
+            "Watch history is paused, so nothing new is being learned.".to_string()
+        }
+        TubeTasteStage::Starting if status.examples == 0 => "Nothing learned yet.".to_string(),
+        TubeTasteStage::Starting => {
+            format!("Still learning, from {} so far.", videos(status.examples))
+        }
+        TubeTasteStage::Personal if status.up_next => format!(
+            "Tuned to you from {}. Autoplay uses your picks too.",
+            videos(status.examples)
+        ),
+        TubeTasteStage::Personal => {
+            format!("Tuned to you from {}.", videos(status.examples))
+        }
+    }
+}
+
+#[component]
+fn RecommendationSettings() -> impl IntoView {
+    let tube = tube();
+    let status = RwSignal::new(None::<TubeTasteStatus>);
+    let asking = RwSignal::new(false);
+    let busy = RwSignal::new(false);
+    let revision = Memo::new(move |_| tube.prefs.with(|e| e.revision));
+    Effect::new(move |_| {
+        let current = revision.get();
+        spawn_local(async move {
+            let result = api_get::<TubeTasteStatus>(&format!("{API}/for-you/taste")).await;
+            if revision.try_get_untracked() == Some(current) {
+                let _ = status.try_set(result.ok());
+            }
+        });
+    });
+    let reset = Callback::new(move |()| {
+        if busy.get_untracked() {
+            return;
+        }
+        busy.set(true);
+        spawn_local(async move {
+            let result = api_delete::<TubeTasteStatus>(&format!("{API}/for-you/taste")).await;
+            let _ = busy.try_set(false);
+            match result {
+                Ok(fresh) => {
+                    let _ = asking.try_set(false);
+                    let _ = status.try_set(Some(fresh));
+                    let _ = tube.not_interested.try_update(HashSet::clear);
+                    tube.toast("ok", "Recommendations reset");
+                }
+                Err(err) => tube.toast("bad", format!("Couldn't reset: {}", err.message)),
+            }
+        });
+    });
+    let body = view! {
+        <div class="mh-pref-list">
+            {pref_switch(
+                tube,
+                "Learn from what I watch",
+                "Uses your history, likes, and suggestions you open, skip or hide.",
+                |p| p.personalize,
+                |p, v| p.personalize = v,
+            )}
+        </div>
+        <p class="af-v2-hint">
+            "While this is on, videos that at least three people here finish can appear in “Popular on this server”, without names."
+        </p>
+        <div class="af-v2-toolbar">
+            <button type="button" class="af-v2-btn af-v2-btn--sm" on:click=move |_| asking.set(true)>
+                "Reset recommendations"
+            </button>
+            <span class="af-v2-hint" role="status">
+                {move || status.get().map(taste_text)}
+            </span>
+        </div>
+        <Show when=move || asking.get()>
+            <ConfirmDialog
+                title="Reset your recommendations?"
+                title_id="mh-tube-reset-taste"
+                body="McHub forgets what it has learned about you, including videos you marked “Not interested”. Your history, likes and channels stay."
+                confirm_label="Reset"
+                busy=busy
+                on_confirm=reset
+                on_close=Callback::new(move |()| asking.set(false))
+            />
+        </Show>
+    };
+    settings_panel(
+        "mh-tube-set-taste",
+        "Recommendations",
+        "For “For you” and autoplay. McHub never shows anyone else what it learns about you.",
+        body,
+    )
 }
 
 #[component]
