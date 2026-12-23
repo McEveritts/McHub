@@ -751,13 +751,20 @@ fn slates(offers: &[Offer]) -> Vec<Vec<&Offer>> {
     slates
 }
 
-fn judge(offers: &[Offer], examples: usize) -> Report {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ranking {
+    Standard,
+    Own,
+}
+
+/// What has been proven so far, and by which ranking autoplay may pick.
+fn judge(offers: &[Offer], examples: usize) -> (Report, Option<Ranking>) {
     let mut report = Report {
         examples,
         ..Report::default()
     };
     if examples < MIN_EXAMPLES {
-        return report;
+        return (report, None);
     }
     let slates = slates(offers);
     let wins = |scores: &dyn Fn(&Prediction) -> (f64, f64), beside_only: bool| {
@@ -788,12 +795,16 @@ fn judge(offers: &[Offer], examples: usize) -> Report {
     // Without YouTube's order: someone who just takes the first card would otherwise prove
     // weights that then arrange a page where that order plays no part.
     report.own_weights = wins(&|p| (p.own, standard(p) - standard_order(p)), false);
-    report.up_next = if report.own_weights {
-        wins(&|p| (p.own + p.own_order, p.row[YOUTUBE]), true)
+    // Autoplay is another question, so whichever ranking it uses has to win this one itself.
+    let next = if wins(&|p| (p.own + p.own_order, p.row[YOUTUBE]), true) {
+        Some(Ranking::Own)
+    } else if wins(&|p| (standard(p), p.row[YOUTUBE]), true) {
+        Some(Ranking::Standard)
     } else {
-        wins(&|p| (standard(p), p.row[YOUTUBE]), true)
+        None
     };
-    report
+    report.up_next = next.is_some();
+    (report, next)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -808,6 +819,8 @@ pub struct Taste {
     weights: Row,
     /// Cholesky factor of the posterior precision.
     certainty: [Row; N],
+    /// The weights that may pick for autoplay, once some have beaten YouTube's order.
+    next_weights: Option<Row>,
     pub report: Report,
     /// The person's own weights, whether or not they are in use.
     own: Row,
@@ -882,7 +895,7 @@ impl Taste {
                 Step::Learn => state.learn(event, youtube),
             }
         }
-        let report = judge(offers, events.iter().filter(|e| is_choice(e)).count());
+        let (report, next) = judge(offers, events.iter().filter(|e| is_choice(e)).count());
         let (own, certainty) = fit(&examples);
         Self {
             state,
@@ -893,6 +906,10 @@ impl Taste {
                 STANDARD_WEIGHTS
             },
             certainty,
+            next_weights: next.map(|ranking| match ranking {
+                Ranking::Own => own,
+                Ranking::Standard => STANDARD_WEIGHTS,
+            }),
             report,
             own,
         }
@@ -969,14 +986,12 @@ impl Taste {
     /// The best of `related` (each with its place in YouTube's order) to autoplay, or `None`
     /// while that order has not been beaten.
     pub fn up_next(&self, related: &[(usize, VideoFacts)]) -> Option<String> {
-        if !self.report.up_next {
-            return None;
-        }
+        let weights = self.next_weights?;
         related
             .iter()
             .map(|(rank, facts)| {
                 let row = beside_current(self.row(facts), *rank);
-                (dot(&self.weights, &row), &facts.video_id)
+                (dot(&weights, &row), &facts.video_id)
             })
             .max_by(|a, b| a.0.total_cmp(&b.0))
             .map(|(_, id)| id.clone())
@@ -1672,14 +1687,26 @@ mod tests {
 
     #[test]
     fn a_clear_taste_unlocks_what_it_should() {
-        // The opposite of the standard start, so only own weights can follow it.
-        let viewer = Viewer {
-            days: 40,
+        let viewer = |likes, days| Viewer {
+            days,
             channels: 100,
-            picks: Picks::Liked(|f| f.kind == TubeVideoKind::Short),
+            picks: Picks::Liked(likes),
             minutes: None,
         };
-        assert_eq!(viewer.unlocked(2), (2, 2));
+        // The opposite of the standard start, so only own weights can follow it.
+        let shorts = viewer(|f| f.kind == TubeVideoKind::Short, 40);
+        assert_eq!(shorts.unlocked(2), (2, 2));
+        // The standard weights follow topics too, so the page can stay as it is, but next to a
+        // video their own weights do clearly better than YouTube's order.
+        let topics = viewer(
+            |f| {
+                ["topic3 ", "topic4 "]
+                    .iter()
+                    .any(|t| f.title.starts_with(t))
+            },
+            80,
+        );
+        assert_eq!(topics.unlocked(2).1, 2);
     }
 
     #[test]

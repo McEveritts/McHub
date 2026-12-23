@@ -933,34 +933,53 @@ fn record_signals(state: &AppState, user_id: &str, req: &TubeSignalsRequest) -> 
             }
         }
     }
-    // What they saw comes first: the predictions must not know what they made of it.
-    if !shown.is_empty() {
-        add_usual_views(state, shown.iter_mut().map(|(_, facts)| facts))?;
-        if let Some(taste) = current_taste(state, user_id)? {
-            let cards: Vec<ShownCard> = shown
-                .into_iter()
-                .map(|(signal, facts)| {
-                    let place = signal
-                        .beside
-                        .as_ref()
-                        .map(|_| usize::from(signal.place.unwrap_or(0)));
-                    ShownCard {
-                        prediction: taste.predict(&facts, place),
-                        facts,
-                        beside: signal.beside.clone().unwrap_or_default(),
-                    }
-                })
-                .collect();
-            let still = || state.tube.for_you.forgets(user_id) == forgets;
-            account.note_shown(user_id, &cards, taste.learned_at(), now, still)?;
-        }
+    let still = || state.tube.for_you.forgets(user_id) == forgets;
+    // What they saw comes first: the predictions must not know what they made of it. Losing
+    // that only costs a weak hint, so it never gets in the way of what they decided.
+    if let Err(err) = record_shown(state, user_id, shown, now, still) {
+        tracing::debug!(error = %err, "Could not note what was on screen");
     }
     for (facts, rejected) in &choices {
-        account.set_not_interested(user_id, facts, *rejected, now)?;
+        account.set_not_interested(user_id, facts, *rejected, now, still)?;
     }
     if !choices.is_empty() {
         state.tube.for_you.outdated(user_id);
     }
+    Ok(())
+}
+
+fn record_shown(
+    state: &AppState,
+    user_id: &str,
+    mut shown: Vec<(&TubeSignal, VideoFacts)>,
+    now: i64,
+    still: impl Fn() -> bool,
+) -> ApiResult<()> {
+    if shown.is_empty() {
+        return Ok(());
+    }
+    add_usual_views(state, shown.iter_mut().map(|(_, facts)| facts))?;
+    let Some(taste) = current_taste(state, user_id)? else {
+        return Ok(());
+    };
+    let cards: Vec<ShownCard> = shown
+        .into_iter()
+        .map(|(signal, facts)| {
+            let beside = signal.beside.clone();
+            let place = beside
+                .as_ref()
+                .map(|_| usize::from(signal.place.unwrap_or(0)));
+            ShownCard {
+                prediction: taste.predict(&facts, place),
+                facts,
+                beside: beside.unwrap_or_default(),
+            }
+        })
+        .collect();
+    state
+        .tube
+        .account
+        .note_shown(user_id, &cards, taste.learned_at(), now, still)?;
     Ok(())
 }
 

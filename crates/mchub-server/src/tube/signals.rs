@@ -248,14 +248,27 @@ impl TasteHistory {
         let watched = self.watched.get(video_id);
         let liked = self.liked.get(video_id);
         let saved = self.watch_later.get(video_id);
-        let facts = known
-            .get(video_id)
-            .map(VideoFacts::from)
-            .or_else(|| signal.map(|s| s.facts.clone()).filter(has_details))
-            .or_else(|| watched.map(|w| w.facts.clone()).filter(has_details))
-            .or_else(|| liked.or(saved).map(|s| s.facts.clone()))
-            .or_else(|| signal.map(|s| s.facts.clone()))
-            .or_else(|| watched.map(|w| w.facts.clone()))?;
+        let own = watched
+            .map(|w| w.facts.clone())
+            .filter(has_details)
+            .or_else(|| liked.or(saved).map(|s| s.facts.clone()));
+        let listed = || {
+            known
+                .get(video_id)
+                .map(VideoFacts::from)
+                .or_else(|| signal.map(|s| s.facts.clone()))
+        };
+        // Better details than their own tell that McHub knows the video from somewhere else,
+        // so those wait until they have opened it here.
+        let facts = if own.is_none() || self.opened(video_id) {
+            listed()
+                .filter(has_details)
+                .or(own)
+                .or_else(listed)
+                .or_else(|| watched.map(|w| w.facts.clone()))
+        } else {
+            own
+        }?;
         let live = facts.kind == TubeVideoKind::Live;
         let opened_at = signal.and_then(|s| s.opened_at);
         let event = |at: i64, enjoyed: f64, weight: f64, kind: EventKind| {
@@ -454,7 +467,7 @@ fn mark(
     trim(conn, user_id)
 }
 
-/// The `note_*` methods that finish work started earlier take `still`. It is asked once the write
+/// Methods that finish work started earlier take `still`. It is asked once the write
 /// has the database to itself, and answers false when the person has cleared, reset or opted out
 /// since that work started.
 impl TubeAccountStore {
@@ -686,15 +699,22 @@ impl TubeAccountStore {
         video: &VideoFacts,
         rejected: bool,
         now: i64,
+        still: impl Fn() -> bool,
     ) -> ApiResult<()> {
-        let conn = self.db().conn()?;
-        if rejected {
-            return mark(&conn, user_id, video, "rejected_at", now);
+        let mut conn = self.db().conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !still() {
+            return Ok(());
         }
-        conn.execute(
-            "UPDATE tube_signals SET rejected_at = NULL WHERE user_id = ?1 AND video_id = ?2",
-            params![user_id, video.video_id],
-        )?;
+        if rejected {
+            mark(&tx, user_id, video, "rejected_at", now)?;
+        } else {
+            tx.execute(
+                "UPDATE tube_signals SET rejected_at = NULL WHERE user_id = ?1 AND video_id = ?2",
+                params![user_id, video.video_id],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -1053,6 +1073,12 @@ mod tests {
             .unwrap();
     }
 
+    fn reject(store: &TubeAccountStore, user: &str, video: &VideoFacts, on: bool, now: i64) {
+        store
+            .set_not_interested(user, video, on, now, || true)
+            .unwrap();
+    }
+
     fn history(store: &TubeAccountStore, user: &str) -> TasteHistory {
         let later = crate::tube::now_unix() + DAY;
         store.taste_history(user, later).unwrap()
@@ -1182,9 +1208,7 @@ mod tests {
         let (_dir, store) = store();
         let now = crate::tube::now_unix();
         watch(&store, "u1", 1, 600.0);
-        store
-            .set_not_interested("u1", &facts(1), true, now + 5)
-            .unwrap();
+        reject(&store, "u1", &facts(1), true, now + 5);
         let rejected = event(&store, "u1", 1, DAY).unwrap();
         assert_eq!((rejected.enjoyed, rejected.weight), (0.0, 3.0));
         assert_eq!(
@@ -1193,9 +1217,7 @@ mod tests {
         );
         assert!(store.rejected_among("u2", &[vid(1)]).unwrap().is_empty());
 
-        store
-            .set_not_interested("u1", &facts(1), false, now + 6)
-            .unwrap();
+        reject(&store, "u1", &facts(1), false, now + 6);
         assert_eq!(event(&store, "u1", 1, DAY).unwrap().enjoyed, 1.0);
         assert!(store.rejected_among("u1", &[vid(1)]).unwrap().is_empty());
     }
@@ -1224,9 +1246,7 @@ mod tests {
         // A reset forgets the lesson, but what they saved is still not worth suggesting.
         store.reset_taste("u1", crate::tube::now_unix()).unwrap();
         assert_eq!(event(&store, "u1", 1, 0), None);
-        store
-            .set_not_interested("u1", &facts(3), true, NOW)
-            .unwrap();
+        reject(&store, "u1", &facts(3), true, NOW);
         let ids: Vec<String> = (1..=4).map(vid).collect();
         assert_eq!(
             store.settled_among("u1", &ids).unwrap(),
@@ -1264,9 +1284,7 @@ mod tests {
         // Watching on counts; a like settles it.
         watch(&store, "u1", 1, 600.0);
         assert_eq!(outcomes(&store, now + DAY)[0].2, Some(1.0));
-        store
-            .set_not_interested("u1", &facts(1), true, now + 60)
-            .unwrap();
+        reject(&store, "u1", &facts(1), true, now + 60);
         assert_eq!(outcomes(&store, now + DAY)[0].2, Some(0.0));
     }
 
@@ -1364,6 +1382,35 @@ mod tests {
     }
 
     #[test]
+    fn details_from_elsewhere_wait_until_they_open_the_video() {
+        let (_dir, store) = store();
+        let known = HashMap::from([(
+            vid(1),
+            FeedVideoRow {
+                video_id: vid(1),
+                title: "The real title".into(),
+                views: Some(5_000),
+                ..FeedVideoRow::default()
+            },
+        )]);
+        let title = || {
+            let events = history(&store, "u1").events(&known, crate::tube::now_unix() + DAY);
+            events[0].facts.title.clone()
+        };
+        watch(&store, "u1", 1, 600.0);
+        store
+            .note_related("u1", &vid(1), true, NOW, || true)
+            .unwrap();
+        // Being shown it, or rejecting it, copies the real title into what is stored.
+        let mut listed = card(1, "");
+        listed.facts.title = "The real title".into();
+        show(&store, &[listed], NOW);
+        assert_eq!(title(), "Video 1", "as in their own history");
+        open(&store, &facts(1), true, NOW);
+        assert_eq!(title(), "The real title");
+    }
+
+    #[test]
     fn work_from_before_a_reset_writes_nothing_after_it() {
         let (_dir, store) = store();
         let no = || false;
@@ -1372,6 +1419,9 @@ mod tests {
             .note_shown("u1", &[card(2, "")], NOW, NOW, no)
             .unwrap();
         store.note_related("u1", &vid(3), true, NOW, no).unwrap();
+        store
+            .set_not_interested("u1", &facts(4), true, NOW, no)
+            .unwrap();
         assert_eq!(signal_count(&store, "u1"), 0);
     }
 
@@ -1395,9 +1445,7 @@ mod tests {
     fn a_rejected_card_is_not_an_offer() {
         let (_dir, store) = store();
         let now = crate::tube::now_unix();
-        store
-            .set_not_interested("u1", &facts(1), true, now)
-            .unwrap();
+        reject(&store, "u1", &facts(1), true, now);
         show(&store, &[card(1, ""), card(2, "")], now);
         assert_eq!(
             outcomes(&store, now + DAY),
@@ -1468,9 +1516,7 @@ mod tests {
         }
         watch(&store, "u2", 1, 600.0);
         let later = crate::tube::now_unix() + 5;
-        store
-            .set_not_interested("u1", &facts(3), true, later)
-            .unwrap();
+        reject(&store, "u1", &facts(3), true, later);
 
         assert!(store.delete_history_item("u1", &vid(1)).unwrap());
         assert_eq!(event(&store, "u1", 1, DAY), None);
@@ -1490,9 +1536,7 @@ mod tests {
         let (_dir, store) = store();
         watch(&store, "u1", 1, 600.0);
         watch(&store, "u2", 1, 600.0);
-        store
-            .set_not_interested("u1", &facts(2), true, NOW)
-            .unwrap();
+        reject(&store, "u1", &facts(2), true, NOW);
         store.reset_taste("u1", crate::tube::now_unix()).unwrap();
         assert!(history(&store, "u1").video_ids().is_empty());
         assert!(
@@ -1541,9 +1585,7 @@ mod tests {
     #[test]
     fn the_limit_drops_shown_videos_before_rejections() {
         let (_dir, store) = store();
-        store
-            .set_not_interested("u1", &facts(1), true, NOW)
-            .unwrap();
+        reject(&store, "u1", &facts(1), true, NOW);
         store
             .db()
             .conn()
@@ -1625,9 +1667,7 @@ mod tests {
             "too long ago"
         );
 
-        store
-            .set_not_interested("u5", &facts(1), true, now)
-            .unwrap();
+        reject(&store, "u5", &facts(1), true, now);
         assert!(popular("u5").is_empty());
         assert_eq!(popular("u4"), vec![vid(1)]);
 
