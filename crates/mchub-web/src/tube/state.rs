@@ -2175,6 +2175,7 @@ impl TubeUiContext {
     // -- Recommendations ----------------------------------------------------------------------------
 
     /// True while McHub may record what this person does with suggestions.
+    #[cfg(target_arch = "wasm32")]
     pub(crate) fn is_learning(&self) -> bool {
         self.prefs_loaded.try_get_untracked().unwrap_or(false)
             && self
