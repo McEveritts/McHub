@@ -14,9 +14,10 @@ use mchub_models::{
     TubePrefsEnvelope, TubeRemotePlaylistDetail, TubeRemotePlaylistSummary, TubeResolveResponse,
     TubeSearchResponse, TubeSubscriptionBulkResult, TubeSubscriptionItem,
     TubeSubscriptionRestoreResult, TubeSubscriptionSnapshot, TubeSuggestionsResponse,
-    TubeTasteStage, TubeTasteStatus, TubeVideoKind, TubeWatchHistoryItem, TubeWatchResponse,
-    WsServerEvent, TUBE_MAX_SUBSCRIPTIONS,
+    TubeTasteStage, TubeTasteStatus, TubeVideoKind, TubeVideoSummary, TubeWatchHistoryItem,
+    TubeWatchResponse, WsServerEvent, TUBE_MAX_SUBSCRIPTIONS,
 };
+use mchub_server::tube::cache::FeedVideoRow;
 use mchub_server::{
     build_router,
     config::Config,
@@ -1902,9 +1903,12 @@ fn subscribed_ids(srv: &TestServer, user_id: &str) -> Vec<String> {
         .expect("list subscriptions")
 }
 
+fn open_database(srv: &TestServer) -> rusqlite::Connection {
+    rusqlite::Connection::open(srv._temp.path().join("data/mchub.sqlite")).expect("open sqlite")
+}
+
 fn review_rows_stored(srv: &TestServer, user_id: &str) -> (i64, i64) {
-    let conn = rusqlite::Connection::open(srv._temp.path().join("data/mchub.sqlite"))
-        .expect("open sqlite");
+    let conn = open_database(srv);
     let count = |table: &str| -> i64 {
         conn.query_row(
             &format!("SELECT COUNT(*) FROM {table} WHERE user_id = ?1"),
@@ -2308,14 +2312,28 @@ async fn finish_video(user: &User<'_>, video_id: &str, channel_id: &str, title: 
         .await;
 }
 
-async fn signal(user: &User<'_>, video_id: &str, kind: &str) -> Value {
-    user.send_json(
-        Method::POST,
-        SIGNALS,
-        Some(json!({ "signals": [{ "video_id": video_id, "kind": kind }] })),
-        StatusCode::OK,
-    )
-    .await
+async fn signal(user: &User<'_>, video_id: &str, kind: &str) {
+    let reply: Value = user
+        .send_json(
+            Method::POST,
+            SIGNALS,
+            Some(json!({ "signals": [{ "video_id": video_id, "kind": kind }] })),
+            StatusCode::OK,
+        )
+        .await;
+    // The same whatever happened: a count would reveal what the shared cache knows.
+    assert_eq!(reply, json!({ "ok": true }));
+}
+
+/// Rows learned from for one person, read straight from the database.
+fn signals_stored(srv: &TestServer, user_id: &str) -> i64 {
+    open_database(srv)
+        .query_row(
+            "SELECT COUNT(*) FROM tube_signals WHERE user_id = ?1",
+            [user_id],
+            |r| r.get(0),
+        )
+        .expect("count")
 }
 
 fn ids(page: &TubeForYouResponse) -> Vec<&str> {
@@ -2351,7 +2369,8 @@ async fn for_you_learns_explains_and_forgets_per_person() {
         "How Auroras Actually Work",
     )
     .await;
-    let page: TubeForYouResponse = alex.get_json(&format!("{FOR_YOU}?refresh=1")).await;
+    // No refresh needed: an empty page is never kept.
+    let page: TubeForYouResponse = alex.get_json(FOR_YOU).await;
     assert!(!page.items.is_empty());
     assert!(!ids(&page).contains(&AURORA_VIDEO), "already watched");
     assert!(page.items.iter().any(|i| i.reason
@@ -2373,7 +2392,7 @@ async fn for_you_learns_explains_and_forgets_per_person() {
 
     // "Not interested" hides the video here and next to other videos, until undone.
     let gone = page.items[0].video.video_id.clone();
-    assert_eq!(signal(&alex, &gone, "not_interested").await["recorded"], 1);
+    signal(&alex, &gone, "not_interested").await;
     let after: TubeForYouResponse = alex.get_json(FOR_YOU).await;
     assert!(!ids(&after).contains(&gone.as_str()));
     let watch_path = format!("/api/hub/tube/watch/{AURORA_VIDEO}");
@@ -2392,6 +2411,131 @@ async fn for_you_learns_explains_and_forgets_per_person() {
     assert!(page.items.is_empty());
     let history: TubeHistoryResponse = alex.get_json("/api/hub/tube/history").await;
     assert_eq!(history.items.len(), 1);
+}
+
+#[tokio::test]
+async fn for_you_never_shows_what_others_brought_into_the_cache() {
+    let srv = spawn_demo_server().await;
+    let sam = User::login(&srv, "sam", "demo").await;
+    drop_subscriptions(&sam).await;
+    let _: Value = sam
+        .send_json(
+            Method::PUT,
+            &format!("/api/hub/tube/subscriptions/{AURORA_CHANNEL}"),
+            Some(json!({ "channel_name": "Aurora Labs" })),
+            StatusCode::OK,
+        )
+        .await;
+    // Every demo video is in the shared cache, Aurora's included, as if someone else had
+    // opened them. Sam follows the channel, but only its feed counts, and that is empty here.
+    let page: TubeForYouResponse = sam.get_json(FOR_YOU).await;
+    assert_eq!(ids(&page), Vec::<&str>::new());
+
+    finish_video(&sam, AURORA_VIDEO, AURORA_CHANNEL, "Auroras").await;
+    let page: TubeForYouResponse = sam.get_json(FOR_YOU).await;
+    assert!(!page.items.is_empty());
+    assert!(
+        page.items.iter().all(|i| i.video.published_at.is_none()),
+        "exact dates can tell when someone opened a video"
+    );
+}
+
+#[tokio::test]
+async fn autoplay_follows_a_proven_taste_without_holding_up_the_watch_page() {
+    let srv = spawn_demo_server().await;
+    let alex = User::login(&srv, "alex", "demo").await;
+    let watch_path = format!("/api/hub/tube/watch/{AURORA_VIDEO}");
+    let first: TubeWatchResponse = alex.get_json(&watch_path).await;
+    assert_eq!(first.up_next_id, None, "nothing learned yet");
+    let playable: Vec<&TubeVideoSummary> = first
+        .related
+        .iter()
+        .filter(|v| v.kind != TubeVideoKind::Upcoming)
+        .collect();
+    let dull = playable[0].channel_id.clone();
+    let liked = playable
+        .iter()
+        .find(|v| v.channel_id != dull)
+        .expect("a second channel")
+        .channel_id
+        .clone();
+
+    // Sixty evenings: they pass over YouTube's first suggestion and finish the second.
+    let now = chrono::Utc::now().timestamp();
+    let row = |id: String, channel: &str| FeedVideoRow {
+        video_id: id,
+        channel_id: channel.to_string(),
+        channel_name: "Channel".into(),
+        title: "Untitled".into(),
+        ..FeedVideoRow::default()
+    };
+    {
+        let conn = open_database(&srv);
+        for day in 0..60_i64 {
+            let start = now - (61 - day) * 86_400;
+            let id = |kind: &str| format!("{kind}{day:010}");
+            let videos = [
+                row(id("s"), PIXEL_CHANNEL),
+                row(id("d"), &dull),
+                row(id("l"), &liked),
+            ];
+            srv.state
+                .tube
+                .cache
+                .store_related(&id("s"), &[id("d"), id("l")], &[], &videos, now)
+                .expect("related");
+            for (video, opened, watched) in [
+                (&videos[0], start, start + 600),
+                (&videos[2], start + 610, start + 1_200),
+            ] {
+                conn.execute(
+                    "INSERT INTO tube_signals (user_id, video_id, channel_id, title, opened_at,
+                         best_fraction, best_secs, watched_at, updated_at)
+                     VALUES (?1, ?2, ?3, 'Untitled', ?4, 1.0, 600, ?5, ?5)",
+                    rusqlite::params![ALEX_ID, video.video_id, video.channel_id, opened, watched],
+                )
+                .expect("watched");
+            }
+            conn.execute(
+                "INSERT INTO tube_signals (user_id, video_id, channel_id, title, shown_count,
+                     last_shown_at, updated_at)
+                 VALUES (?1, ?2, ?3, 'Untitled', 1, ?4, ?4)",
+                rusqlite::params![ALEX_ID, videos[1].video_id, dull, start + 10],
+            )
+            .expect("passed over");
+        }
+    }
+    srv.state.tube.for_you.forget(ALEX_ID);
+
+    // The answer never waits for the learning it starts, so the pick comes with a later one.
+    let mut pick = None;
+    for _ in 0..100 {
+        let watch: TubeWatchResponse = alex.get_json(&watch_path).await;
+        pick = watch.up_next_id.map(|id| {
+            let chosen = watch.related.iter().find(|v| v.video_id == id);
+            chosen.expect("from the list").channel_id.clone()
+        });
+        if pick.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(pick.as_deref(), Some(liked.as_str()));
+
+    // Learning off: YouTube's order, at once.
+    let mut prefs: Value = alex.get_json("/api/hub/tube/prefs").await;
+    let mut prefs = prefs["prefs"].take();
+    prefs["personalize"] = json!(false);
+    let _: Value = alex
+        .send_json(
+            Method::PUT,
+            "/api/hub/tube/prefs",
+            Some(prefs),
+            StatusCode::OK,
+        )
+        .await;
+    let watch: TubeWatchResponse = alex.get_json(&watch_path).await;
+    assert_eq!(watch.up_next_id, None);
 }
 
 #[tokio::test]
@@ -2434,8 +2578,11 @@ async fn for_you_pages_without_repeats_and_validates_input() {
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
     // Unknown videos are ignored rather than stored on the client's word.
-    assert_eq!(signal(&alex, "neverListed", "shown").await["recorded"], 0);
-    assert_eq!(signal(&alex, "mcdPixelF01", "shown").await["recorded"], 1);
+    let before = signals_stored(&srv, ALEX_ID);
+    signal(&alex, "neverListed", "shown").await;
+    assert_eq!(signals_stored(&srv, ALEX_ID), before);
+    signal(&alex, "mcdPixelF01", "shown").await;
+    assert_eq!(signals_stored(&srv, ALEX_ID), before + 1);
 
     for (method, path) in [
         (Method::GET, FOR_YOU),
@@ -2478,10 +2625,9 @@ async fn for_you_can_be_switched_off_and_old_clients_cannot_switch_it_on() {
     assert_eq!((page.items.len(), page.stage), (0, TubeTasteStage::Off));
     let status: TubeTasteStatus = alex.get_json(TASTE).await;
     assert_eq!((status.stage, status.examples), (TubeTasteStage::Off, 0));
-    assert_eq!(
-        signal(&alex, "mcdPixelF01", "not_interested").await["recorded"],
-        0
-    );
+    let before = signals_stored(&srv, ALEX_ID);
+    signal(&alex, "mcdPixelF01", "not_interested").await;
+    assert_eq!(signals_stored(&srv, ALEX_ID), before, "nothing is recorded");
 
     // A page loaded before this setting existed saves preferences without it.
     prefs.as_object_mut().unwrap().remove("personalize");

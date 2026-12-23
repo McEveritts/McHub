@@ -1659,8 +1659,12 @@ async fn clear_history_handler(
 ) -> ApiResult<Json<Value>> {
     let st = Arc::clone(&state);
     let uid = auth.user_id.clone();
-    let cleared = blocking(move || st.tube.account.clear_history(&uid)).await?;
-    state.tube.for_you.forget(&auth.user_id);
+    let cleared = blocking(move || {
+        let cleared = st.tube.account.clear_history(&uid)?;
+        st.tube.for_you.forget(&uid);
+        Ok(cleared)
+    })
+    .await?;
     Ok(Json(json!({ "cleared": cleared })))
 }
 
@@ -1672,8 +1676,12 @@ async fn delete_history_item_handler(
     require_video_id(&video_id)?;
     let st = Arc::clone(&state);
     let uid = auth.user_id.clone();
-    let removed = blocking(move || st.tube.account.delete_history_item(&uid, &video_id)).await?;
-    state.tube.for_you.forget(&auth.user_id);
+    let removed = blocking(move || {
+        let removed = st.tube.account.delete_history_item(&uid, &video_id)?;
+        st.tube.for_you.forget(&uid);
+        Ok(removed)
+    })
+    .await?;
     Ok(Json(json!({ "removed": removed })))
 }
 
@@ -1703,9 +1711,13 @@ async fn pause_history_handler(
     let st = Arc::clone(&state);
     let uid = auth.user_id.clone();
     let env = private_prefs(
-        blocking(move || st.tube.account.set_history_paused(&uid, body.paused)).await?,
+        blocking(move || {
+            let env = st.tube.account.set_history_paused(&uid, body.paused)?;
+            st.tube.for_you.forget(&uid);
+            Ok(env)
+        })
+        .await?,
     );
-    state.tube.for_you.forget(&auth.user_id);
     broadcast_prefs(&state, &auth.user_id, &env);
     Ok(Json(env))
 }
@@ -1986,14 +1998,21 @@ async fn put_prefs_handler(
     let uid = auth.user_id.clone();
     let env = private_prefs(
         blocking(move || {
+            let before = st.tube.account.get_prefs(&uid)?.prefs;
             if keeps_personalize {
-                prefs.personalize = st.tube.account.get_prefs(&uid)?.prefs.personalize;
+                prefs.personalize = before.personalize;
             }
-            st.tube.account.put_prefs(&uid, prefs)
+            let env = st.tube.account.put_prefs(&uid, prefs)?;
+            let learning = |p: &TubePrefs| (p.personalize, p.history_paused);
+            if learning(&before) == learning(&env.prefs) {
+                st.tube.for_you.page_outdated(&uid);
+            } else {
+                st.tube.for_you.forget(&uid);
+            }
+            Ok(env)
         })
         .await?,
     );
-    state.tube.for_you.forget(&auth.user_id);
     broadcast_prefs(&state, &auth.user_id, &env);
     Ok(Json(env))
 }

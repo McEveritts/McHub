@@ -9,7 +9,8 @@ use std::collections::HashMap;
 
 /// How long a card must stay visible to count as seen.
 const SEEN_AFTER_MS: f64 = 1_000.0;
-/// Seeing the same video again within this time is not reported again.
+/// Seeing the same video again within this time is not reported again. However long a card
+/// stays on screen, that is one sighting: an open tab must not add up to disinterest.
 const REPORT_AGAIN_MS: f64 = 30.0 * 60_000.0;
 
 /// Pure bookkeeping behind the observer.
@@ -36,7 +37,7 @@ impl Sightings {
         let recent = self
             .reported
             .get(video_id)
-            .is_some_and(|at| now - at < REPORT_AGAIN_MS);
+            .is_some_and(|at| *at >= since || now - at < REPORT_AGAIN_MS);
         if now - since >= SEEN_AFTER_MS && !recent {
             self.reported.insert(video_id.to_string(), now);
             self.pending.push(video_id.to_string());
@@ -244,6 +245,16 @@ mod tests {
         let later = REPORT_AGAIN_MS + 30_000.0;
         s.enter("a", later);
         assert_eq!(s.take(later + 1_000.0, 100).len(), 1);
+    }
+
+    #[test]
+    fn a_card_left_on_screen_for_hours_counts_once() {
+        let mut s = Sightings::default();
+        s.enter("a", 0.0);
+        let sent: usize = (1..1_000)
+            .map(|n| s.take(f64::from(n) * 15_000.0, 100).len())
+            .sum();
+        assert_eq!(sent, 1);
     }
 
     #[test]

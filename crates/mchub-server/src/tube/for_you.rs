@@ -3,8 +3,12 @@
 //! [`super::signals`] stores what a person did, [`super::taste`] turns it into a ranking, and
 //! this module gathers candidates, keeps short-lived results in memory and serves them.
 //!
-//! Learned weights are never written to disk. They live here for a few minutes and are dropped
-//! as soon as the person clears history, resets, or changes their preferences.
+//! Learned weights are never written to disk. They live here and are dropped as soon as the
+//! person clears history, resets, or turns learning off or on.
+//!
+//! The cached YouTube metadata is shared, so it can hint at what others here watched. Pages
+//! therefore only offer what follows from the person's own history and subscriptions, and
+//! never pass on when something entered the cache.
 
 use super::cache::FeedVideoRow as Row;
 use super::feed::approx_published_from_text;
@@ -67,7 +71,11 @@ struct Person {
     /// Bumped whenever results must be forgotten, so work already running cannot restore them.
     epoch: u64,
     last_used: Option<Instant>,
-    taste: Option<(Instant, Arc<Taste>)>,
+    taste: Option<Arc<Taste>>,
+    /// When `taste` was learned. `None`: new evidence has arrived since.
+    learned: Option<Instant>,
+    /// A background run is learning this person's taste.
+    learning: bool,
     page: Option<Arc<Page>>,
     /// The page may still be paged through, but the next visit builds a new one.
     page_outdated: bool,
@@ -93,16 +101,25 @@ impl ForYouCache {
         *person = Person {
             epoch: person.epoch + 1,
             last_used: Some(Instant::now()),
+            learning: person.learning,
             backfilled: person.backfilled,
             ..Person::default()
         };
+    }
+
+    /// Filters changed: build a new page next time, but let the open one finish.
+    pub fn page_outdated(&self, user_id: &str) {
+        if let Some(person) = self.lock().get_mut(user_id) {
+            person.epoch += 1;
+            person.page_outdated = true;
+        }
     }
 
     /// New evidence arrived: relearn next time, but let the open page finish.
     fn outdated(&self, user_id: &str) {
         if let Some(person) = self.lock().get_mut(user_id) {
             person.epoch += 1;
-            person.taste = None;
+            person.learned = None;
             person.page_outdated = true;
         }
     }
@@ -120,7 +137,8 @@ impl ForYouCache {
 
     fn keep(&self, user_id: &str, epoch: u64, taste: &Arc<Taste>, page: Option<&Arc<Page>>) {
         if let Some(person) = self.lock().get_mut(user_id).filter(|p| p.epoch == epoch) {
-            person.taste = Some((Instant::now(), Arc::clone(taste)));
+            person.taste = Some(Arc::clone(taste));
+            person.learned = Some(Instant::now());
             if let Some(page) = page {
                 person.page = Some(Arc::clone(page));
                 person.page_outdated = false;
@@ -128,13 +146,31 @@ impl ForYouCache {
         }
     }
 
+    /// The taste in memory and whether it is up to date.
+    fn latest_taste(&self, user_id: &str) -> Option<(Arc<Taste>, bool)> {
+        let people = self.lock();
+        let person = people.get(user_id)?;
+        let fresh = person.learned.is_some_and(|at| at.elapsed() < REUSE_FOR);
+        Some((Arc::clone(person.taste.as_ref()?), fresh))
+    }
+
     fn taste(&self, user_id: &str) -> Option<Arc<Taste>> {
+        self.latest_taste(user_id)
+            .and_then(|(taste, fresh)| fresh.then_some(taste))
+    }
+
+    /// Claims the background run for this person; false when one is already going.
+    fn start_learning(&self, user_id: &str) -> bool {
+        self.begin(user_id);
         self.lock()
-            .get(user_id)?
-            .taste
-            .as_ref()
-            .filter(|(at, _)| at.elapsed() < REUSE_FOR)
-            .map(|(_, taste)| Arc::clone(taste))
+            .get_mut(user_id)
+            .is_some_and(|person| !std::mem::replace(&mut person.learning, true))
+    }
+
+    fn done_learning(&self, user_id: &str) {
+        if let Some(person) = self.lock().get_mut(user_id) {
+            person.learning = false;
+        }
     }
 
     /// The page a cursor points into, or (without one) the current page if still good.
@@ -144,7 +180,10 @@ impl ForYouCache {
         let page = person.page.as_ref()?;
         let usable = match id {
             Some(id) => page.id == id,
-            None => !person.page_outdated && page.built.elapsed() < REUSE_FOR,
+            // An empty page is worth another look every time: they may have just started.
+            None => {
+                !person.page_outdated && !page.items.is_empty() && page.built.elapsed() < REUSE_FOR
+            }
         };
         usable.then(|| Arc::clone(page))
     }
@@ -217,23 +256,21 @@ fn add_usual_views<'a>(
     Ok(())
 }
 
-/// Videos worth ranking: recent uploads from followed and favourite channels, videos YouTube
-/// relates to what this person enjoyed, and others from the channels it relates to those.
+/// Videos worth ranking: recent uploads from followed channels, and videos YouTube relates to
+/// what this person enjoyed. Nothing else in the cache, which others here fill too.
 fn candidates(state: &AppState, learned: &Learned) -> ApiResult<Vec<Row>> {
     let cache = &state.tube.cache;
     let followed: Vec<String> = learned.history.subscriptions.keys().cloned().collect();
-    let favourites = learned.taste.favourite_channels(60);
-    let neighbours = learned.taste.similar_channels(60);
+    let mut favourites = learned.taste.favourite_channels(200);
+    favourites.retain(|c| learned.history.subscriptions.contains_key(c));
+    favourites.truncate(60);
     let mut rows = Vec::new();
     // Favourites get their own query so a busy feed cannot crowd them out.
     rows.extend(cache.feed_page(&favourites, None, 200)?.rows);
     rows.extend(cache.feed_page(&followed, None, 200)?.rows);
-    rows.extend(cache.known_channel_videos(&favourites, 200)?);
-    rows.extend(cache.known_channel_videos(&followed, 100)?);
-    rows.extend(cache.known_channel_videos(&neighbours, 200)?);
     rows.extend(
         cache
-            .describe_videos(&learned.taste.similar_ids(500))?
+            .describe_videos(&learned.taste.similar_ids(1_000))?
             .into_values(),
     );
     let mut seen = HashSet::new();
@@ -255,12 +292,11 @@ fn build_page(
     let now = now_unix();
     let history = &learned.history;
     let mut rows = candidates(state, learned)?;
-    rows.retain(|r| {
-        !history.is_settled(&r.video_id) && history.passed_over(&r.video_id) < GIVE_UP_AFTER_SHOWN
-    });
+    rows.retain(|r| history.passed_over(&r.video_id) < GIVE_UP_AFTER_SHOWN);
     let ids: Vec<String> = rows.iter().map(|r| r.video_id.clone()).collect();
     let watched = state.tube.account.get_watched_map(user_id, &ids)?;
-    rows.retain(|r| !watched.contains_key(&r.video_id));
+    let settled = state.tube.account.settled_among(user_id, &ids)?;
+    rows.retain(|r| !watched.contains_key(&r.video_id) && !settled.contains(&r.video_id));
 
     let filters = CompiledTubeFilters::compile(&prefs.filters).unwrap_or_default();
     let mut facts: HashMap<String, VideoFacts> = rows
@@ -286,7 +322,7 @@ fn build_page(
         .arrange(&pool, seed, MAX_PICKS)
         .into_iter()
         .map(|pick| TubeForYouItem {
-            video: videos[pick.index].clone(),
+            video: without_date(videos[pick.index].clone()),
             reason: pick.reason,
         })
         .collect();
@@ -297,6 +333,13 @@ fn build_page(
     })
 }
 
+/// The exact date can depend on when someone here first came across the video. The rounded
+/// text ("2 years ago") is all a card shows.
+fn without_date(mut video: TubeVideoSummary) -> TubeVideoSummary {
+    video.published_at = None;
+    video
+}
+
 /// This person's taste, from memory or worked out now.
 async fn current_taste(state: &Arc<AppState>, user_id: &str) -> ApiResult<Arc<Taste>> {
     if let Some(taste) = state.tube.for_you.taste(user_id) {
@@ -304,13 +347,34 @@ async fn current_taste(state: &Arc<AppState>, user_id: &str) -> ApiResult<Arc<Ta
     }
     let st = Arc::clone(state);
     let uid = user_id.to_string();
-    blocking(move || {
-        let epoch = st.tube.for_you.begin(&uid);
-        let taste = Arc::new(learn(&st, &uid)?.taste);
-        st.tube.for_you.keep(&uid, epoch, &taste, None);
-        Ok(taste)
-    })
-    .await
+    blocking(move || learn_and_keep(&st, &uid)).await
+}
+
+fn learn_and_keep(state: &AppState, user_id: &str) -> ApiResult<Arc<Taste>> {
+    let epoch = state.tube.for_you.begin(user_id);
+    let taste = Arc::new(learn(state, user_id)?.taste);
+    state.tube.for_you.keep(user_id, epoch, &taste, None);
+    Ok(taste)
+}
+
+/// Brings this person's taste up to date without anyone waiting for it.
+fn spawn_learn(state: &Arc<AppState>, user_id: &str) {
+    if !state.tube.for_you.start_learning(user_id) {
+        return;
+    }
+    let st = Arc::clone(state);
+    let uid = user_id.to_string();
+    tokio::spawn(async move {
+        let result = blocking(move || {
+            let result = learn_and_keep(&st, &uid);
+            st.tube.for_you.done_learning(&uid);
+            result
+        })
+        .await;
+        if let Err(err) = result {
+            tracing::debug!(error = %err, "Could not learn from history");
+        }
+    });
 }
 
 fn stage(prefs: &TubePrefs, taste: Option<&Taste>) -> TubeTasteStage {
@@ -335,12 +399,26 @@ async fn prefs_of(state: &Arc<AppState>, user_id: &str) -> ApiResult<TubePrefs> 
 // Watch page
 // ---------------------------------------------------------------------------------------------
 
+/// Date behind "3 weeks ago", rounded down to about the precision of the text. Without that it
+/// would record the second at which someone here loaded the list.
+fn rough_date(text: &str, now: i64) -> Option<i64> {
+    const DAY: i64 = 86_400;
+    let at = approx_published_from_text(text, now)?;
+    let unit = match now - at {
+        age if age < DAY => 3_600,
+        age if age < 60 * DAY => DAY,
+        age if age < 365 * DAY => 30 * DAY,
+        _ => 365 * DAY,
+    };
+    Some(at - at.rem_euclid(unit))
+}
+
 fn row_from_summary(video: &TubeVideoSummary, now: i64) -> Row {
     let published_at = video
         .published_at
         .as_deref()
         .and_then(iso_to_unix)
-        .or_else(|| approx_published_from_text(video.published_text.as_deref()?, now));
+        .or_else(|| rough_date(video.published_text.as_deref()?, now));
     Row {
         video_id: video.video_id.clone(),
         channel_id: video.channel_id.clone(),
@@ -387,8 +465,16 @@ pub fn remember_opened(
     let uid = user_id.to_string();
     tokio::spawn(async move {
         let result = blocking(move || {
-            let facts = VideoFacts::from(&source);
-            st.tube.account.note_opened(&uid, &facts, now)?;
+            // Read again: loading the video took a while, and they may have opted out since.
+            if is_learning(&st.tube.account.get_prefs(&uid)?.prefs) {
+                let facts = VideoFacts::from(&source);
+                st.tube.account.note_opened(&uid, &facts, now)?;
+            }
+            // An empty list usually means that part of the page failed to load. Leave it to a
+            // later visit or the backfill.
+            if related.is_empty() {
+                return Ok(());
+            }
             store_related(&st, source, related, &tags, now)
         })
         .await;
@@ -417,7 +503,8 @@ fn store_related(
 }
 
 /// Drops rejected videos from a watch page's related list and picks what autoplay should play
-/// next. Leaves the list as it is when anything fails.
+/// next. Playback waits for this answer, so it only uses a taste already in memory, however
+/// old, and brings it up to date afterwards. Leaves the list as it is when anything fails.
 pub async fn personalize_related(
     state: &Arc<AppState>,
     user_id: &str,
@@ -435,29 +522,21 @@ pub async fn personalize_related(
     let mut related = related;
     related.retain(|v| !rejected.contains(&v.video_id));
 
-    let taste = match current_taste(state, user_id).await {
-        Ok(taste) => taste,
-        Err(err) => {
-            tracing::debug!(error = %err, "No autoplay pick");
-            return (related, None);
-        }
-    };
-    if !taste.report.up_next {
-        return (related, None);
+    let taste = state.tube.for_you.latest_taste(user_id);
+    if !taste.as_ref().is_some_and(|(_, fresh)| *fresh) {
+        spawn_learn(state, user_id);
     }
-    let now = now_unix();
-    let mut playable: Vec<VideoFacts> = related
-        .iter()
-        .filter(|v| !v.completed && v.kind != TubeVideoKind::Upcoming)
-        .map(|v| VideoFacts::from(&row_from_summary(v, now)))
-        .collect();
-    let st = Arc::clone(state);
-    let pick = blocking(move || {
-        add_usual_views(&st, playable.iter_mut())?;
-        Ok(taste.up_next(&playable))
-    })
-    .await
-    .unwrap_or_default();
+    let pick = taste
+        .filter(|(taste, _)| taste.report.up_next)
+        .and_then(|(taste, _)| {
+            let now = now_unix();
+            let playable: Vec<VideoFacts> = related
+                .iter()
+                .filter(|v| !v.completed && v.kind != TubeVideoKind::Upcoming)
+                .map(|v| VideoFacts::from(&row_from_summary(v, now)))
+                .collect();
+            taste.up_next(&playable)
+        });
     (related, pick)
 }
 
@@ -639,7 +718,7 @@ async fn new_page(state: &Arc<AppState>, user_id: &str, prefs: &TubePrefs) -> Ap
     Ok(page)
 }
 
-/// Adds branding and drops anything watched or rejected since the page was built.
+/// Adds branding and drops anything watched, saved or rejected since the page was built.
 async fn still_wanted(
     state: &Arc<AppState>,
     user_id: &str,
@@ -657,10 +736,10 @@ async fn still_wanted(
         postprocess_videos(state, user_id, prefs, videos, ListMode::AnnotateOnly).await?;
     let st = Arc::clone(state);
     let uid = user_id.to_string();
-    let rejected = blocking(move || st.tube.account.rejected_among(&uid, &ids)).await?;
+    let settled = blocking(move || st.tube.account.settled_among(&uid, &ids)).await?;
     Ok(videos
         .into_iter()
-        .filter(|v| !v.completed && v.watched_secs.is_none() && !rejected.contains(&v.video_id))
+        .filter(|v| !v.completed && v.watched_secs.is_none() && !settled.contains(&v.video_id))
         .map(|video| TubeForYouItem {
             reason: reasons.remove(&video.video_id).unwrap_or_default(),
             video,
@@ -685,7 +764,7 @@ pub async fn popular_handler(
             .iter()
             .filter_map(|id| known.remove(id))
             .filter(is_suggestible)
-            .map(|row| row.to_summary(&st.crypto, now))
+            .map(|row| without_date(row.to_summary(&st.crypto, now)))
             .collect();
         if videos.is_empty() && st.config.demo_mode {
             return Ok(demo::demo_trending(&st.crypto)
@@ -729,28 +808,20 @@ pub async fn signals_handler(
     }
     let st = Arc::clone(&state);
     let uid = auth.user_id.clone();
-    let (recorded, relearn) = blocking(move || record_signals(&st, &uid, &req)).await?;
-    if relearn {
-        state.tube.for_you.outdated(&auth.user_id);
-    }
-    Ok(Json(json!({ "recorded": recorded })))
+    blocking(move || record_signals(&st, &uid, &req)).await?;
+    // Nothing about what was recorded: that would tell which videos the shared cache knows, and
+    // so what other people here have come across.
+    Ok(Json(json!({ "ok": true })))
 }
 
-fn record_signals(
-    state: &AppState,
-    user_id: &str,
-    req: &TubeSignalsRequest,
-) -> ApiResult<(usize, bool)> {
+fn record_signals(state: &AppState, user_id: &str, req: &TubeSignalsRequest) -> ApiResult<()> {
     let account = &state.tube.account;
     let prefs = account.get_prefs(user_id)?.prefs;
-    if !prefs.personalize {
-        return Ok((0, false));
-    }
     let now = now_unix();
     let ids: Vec<String> = req.signals.iter().map(|s| s.video_id.clone()).collect();
     let known = state.tube.cache.describe_videos(&ids)?;
     let mut shown: HashMap<&str, VideoFacts> = HashMap::new();
-    let (mut recorded, mut relearn) = (0, false);
+    let mut chose = false;
     for signal in &req.signals {
         let facts = known.get(&signal.video_id).map(VideoFacts::from);
         match signal.kind {
@@ -760,6 +831,8 @@ fn record_signals(
                     shown.insert(&signal.video_id, facts);
                 }
             }
+            // Taking something back is always allowed.
+            TubeSignalKind::NotInterested if !prefs.personalize => {}
             TubeSignalKind::NotInterested | TubeSignalKind::UndoNotInterested => {
                 let facts = facts.unwrap_or_else(|| VideoFacts {
                     video_id: signal.video_id.clone(),
@@ -767,14 +840,16 @@ fn record_signals(
                 });
                 let rejected = signal.kind == TubeSignalKind::NotInterested;
                 account.set_not_interested(user_id, &facts, rejected, now)?;
-                recorded += 1;
-                relearn = true;
+                chose = true;
             }
         }
     }
     let shown: Vec<VideoFacts> = shown.into_values().collect();
-    recorded += account.note_shown(user_id, &shown, now)?;
-    Ok((recorded, relearn))
+    account.note_shown(user_id, &shown, now)?;
+    if chose {
+        state.tube.for_you.outdated(user_id);
+    }
+    Ok(())
 }
 
 /// `GET /for-you/taste`
@@ -792,8 +867,12 @@ pub async fn reset_taste_handler(
 ) -> ApiResult<Json<TubeTasteStatus>> {
     let st = Arc::clone(&state);
     let uid = auth.user_id.clone();
-    blocking(move || st.tube.account.reset_taste(&uid, now_unix())).await?;
-    state.tube.for_you.forget(&auth.user_id);
+    blocking(move || {
+        st.tube.account.reset_taste(&uid, now_unix())?;
+        st.tube.for_you.forget(&uid);
+        Ok(())
+    })
+    .await?;
     Ok(Json(taste_status(&state, &auth.user_id).await?))
 }
 
@@ -811,4 +890,92 @@ async fn taste_status(state: &Arc<AppState>, user_id: &str) -> ApiResult<TubeTas
         examples: taste.report.examples,
         up_next: taste.report.up_next,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn taste() -> Arc<Taste> {
+        Arc::new(Taste::learn(
+            Vec::new(),
+            &HashMap::new(),
+            &Default::default(),
+            1_800_000_000,
+        ))
+    }
+
+    fn page(id: u64, videos: usize) -> Arc<Page> {
+        Arc::new(Page {
+            id,
+            built: Instant::now(),
+            items: vec![TubeForYouItem::default(); videos],
+        })
+    }
+
+    #[test]
+    fn work_already_running_cannot_restore_what_was_forgotten() {
+        let cache = ForYouCache::default();
+        let epoch = cache.begin("u1");
+        cache.forget("u1");
+        cache.keep("u1", epoch, &taste(), Some(&page(1, 3)));
+        assert!(cache.latest_taste("u1").is_none());
+        assert!(cache.page("u1", None).is_none());
+        assert!(cache.page("u1", Some(1)).is_none());
+
+        let epoch = cache.begin("u1");
+        cache.keep("u1", epoch, &taste(), Some(&page(2, 3)));
+        assert!(cache.taste("u1").is_some());
+        assert!(cache.page("u1", None).is_some());
+        assert!(cache.taste("u2").is_none());
+    }
+
+    #[test]
+    fn new_evidence_keeps_the_open_page_and_the_old_taste_usable() {
+        let cache = ForYouCache::default();
+        let epoch = cache.begin("u1");
+        cache.keep("u1", epoch, &taste(), Some(&page(7, 3)));
+        cache.outdated("u1");
+        assert!(cache.taste("u1").is_none(), "learn again before showing it");
+        assert!(matches!(cache.latest_taste("u1"), Some((_, false))));
+        assert!(cache.page("u1", None).is_none(), "the next visit is new");
+        assert!(cache.page("u1", Some(7)).is_some(), "\"Load more\" goes on");
+    }
+
+    #[test]
+    fn an_empty_page_is_never_reused() {
+        let cache = ForYouCache::default();
+        let epoch = cache.begin("u1");
+        cache.keep("u1", epoch, &taste(), Some(&page(1, 0)));
+        assert!(cache.page("u1", None).is_none());
+    }
+
+    #[test]
+    fn one_background_run_per_person() {
+        let cache = ForYouCache::default();
+        assert!(cache.start_learning("u1"));
+        assert!(!cache.start_learning("u1"));
+        cache.forget("u1");
+        assert!(!cache.start_learning("u1"), "still running");
+        assert!(cache.start_learning("u2"));
+        cache.done_learning("u1");
+        assert!(cache.start_learning("u1"));
+    }
+
+    #[test]
+    fn rough_dates_do_not_record_when_the_list_was_loaded() {
+        const DAY: i64 = 86_400;
+        for (text, days, unit) in [
+            ("2 years ago", 730, 365 * DAY),
+            ("5 months ago", 150, 30 * DAY),
+            ("3 days ago", 3, DAY),
+            ("5 hours ago", 0, 3_600),
+        ] {
+            let now = 1_800_000_123;
+            let at = rough_date(text, now).unwrap();
+            assert_eq!(at % unit, 0, "{text}");
+            assert!((now - at) / DAY >= days && now - at < (days + 1) * DAY + unit);
+        }
+        assert_eq!(rough_date("Streamed live", 1_800_000_123), None);
+    }
 }

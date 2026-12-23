@@ -214,6 +214,7 @@ async fn delete_account_data(
         });
     }
     state.tube.auth_cache.evict_user(&user_id);
+    state.tube.for_you.forget(&user_id);
     state.chat.disconnect_user_sessions(&user_id);
     state.syncplay.disconnect_user(&user_id);
     state

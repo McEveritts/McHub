@@ -334,7 +334,7 @@ impl FeedCursor {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct FeedVideoRow {
     pub video_id: String,
     pub channel_id: String,
@@ -1687,30 +1687,6 @@ impl TubeCache {
         Ok(out)
     }
 
-    /// Newest known videos from `channel_ids` that turned up in related lists.
-    pub fn known_channel_videos(
-        &self,
-        channel_ids: &[String],
-        limit: usize,
-    ) -> ApiResult<Vec<FeedVideoRow>> {
-        if channel_ids.is_empty() || limit == 0 {
-            return Ok(Vec::new());
-        }
-        let conn = self.conn()?;
-        let mut stmt = conn.prepare_cached(&format!(
-            "{KNOWN_SELECT} WHERE channel_id IN (SELECT value FROM json_each(?1))
-             ORDER BY published_at DESC, video_id DESC LIMIT ?2"
-        ))?;
-        let rows = stmt.query_map(
-            params![
-                json_array(channel_ids)?,
-                i64::try_from(limit).unwrap_or(i64::MAX)
-            ],
-            map_feed_row,
-        )?;
-        Ok(rows.collect::<Result<Vec<_>, _>>()?)
-    }
-
     pub fn count_videos(&self) -> ApiResult<i64> {
         Ok(self
             .conn()?
@@ -2317,11 +2293,6 @@ mod tests {
         let row = cache.describe_videos(&[vid(1)]).unwrap()[&vid(1)].clone();
         let summary = row.to_summary(&crate::tube::test_crypto(), 2_000);
         assert_eq!((summary.published_at, summary.published_text), (None, None));
-        assert_eq!(cache.known_channel_videos(&[chan(1)], 5).unwrap().len(), 1);
-        assert!(cache
-            .known_channel_videos(&[chan(2)], 5)
-            .unwrap()
-            .is_empty());
 
         cache
             .upsert_videos(&[video(1, &chan(1), 900)], 1_000)

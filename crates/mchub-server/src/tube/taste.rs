@@ -10,13 +10,16 @@
 //! How much each input counts is learned per person:
 //!
 //! 1. Events (finished, left early, liked, "Not interested", shown but ignored) are replayed
-//!    in time order. Each becomes a training row whose features only use what was known
-//!    *before* it, then updates the running [`State`].
+//!    in time order. Each becomes a training row whose features only use what was known when
+//!    the person decided, and updates the running [`State`] once its outcome is known. Videos
+//!    that were on screen together ([`Slate`]) are all described at the same moment, so no
+//!    input can give away which one was picked.
 //! 2. A small logistic regression starts at fixed [`STANDARD_WEIGHTS`] and is pulled towards
 //!    this person's choices, so little evidence means little change.
 //! 3. The person's own weights are used only when they predict choices they were not trained
 //!    on better than the standard ones ([`Report::own_weights`]). Autoplay has a second gate
-//!    against YouTube's own order ([`Report::up_next`]).
+//!    against YouTube's own order ([`Report::up_next`]). Picks are only compared within one
+//!    slate: what someone passed over says nothing next to what they found by searching.
 //!
 //! Nothing here is stored: everything is recomputed from the event log, so deleting history or
 //! resetting forgets it completely.
@@ -25,7 +28,7 @@ use mchub_models::{TubeForYouReason, TubeVideoKind};
 use std::collections::{HashMap, HashSet};
 
 /// Number of model inputs, including the constant.
-const N: usize = 15;
+const N: usize = 16;
 type Row = [f64; N];
 
 const BIAS: usize = 0;
@@ -43,6 +46,7 @@ const VIEWS: usize = 11;
 const SIMILAR_CHANNEL: usize = 12;
 const STANDOUT: usize = 13;
 const YOUTUBE: usize = 14;
+const OFFERED: usize = 15;
 
 /// Where everyone starts. Order matches the constants above.
 const STANDARD_WEIGHTS: Row = [
@@ -61,6 +65,7 @@ const STANDARD_WEIGHTS: Row = [
     0.8,  // YouTube relates its channel to videos they enjoyed (or rejected)
     0.4,  // doing better than usual for its channel
     1.0,  // YouTube's own place for it next to the current video
+    0.0,  // it was one of several on screen; absorbs that most of those are passed over
 ];
 
 /// How firmly each weight is held at its standard value (1 / variance).
@@ -79,10 +84,14 @@ const MIN_EXAMPLES: usize = 40;
 const MIN_PER_SIDE: usize = 8;
 /// A challenger must separate liked from disliked at least this well (0.5 is a coin toss).
 const MIN_AUC: f64 = 0.6;
-/// How many standard errors a challenger must win by (one-sided 90%), so luck rarely passes.
-const WIN_ERRORS: f64 = 1.28;
-/// A video counts as offered next to another when their events are this close in time.
-const SAME_SESSION_SECS: i64 = 3 * 3_600;
+/// Fewest slates with both a good pick and something passed over in such a comparison.
+const MIN_SLATES: usize = 12;
+/// How many standard errors a challenger must win by (one-sided 95%), so luck rarely passes.
+const WIN_ERRORS: f64 = 1.645;
+/// Decisions this close together belong to one sitting.
+const SITTING_SECS: i64 = 30 * 60;
+/// A sitting is described as it was at its start, so it cannot go on for ever.
+const LONGEST_SITTING_SECS: i64 = 2 * 3_600;
 
 const CHANNEL_WINDOW: usize = 12;
 const MAX_PER_CHANNEL: usize = 2;
@@ -108,8 +117,12 @@ pub struct VideoFacts {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EventKind {
-    /// They opened, liked, saved or rejected it.
-    Choice,
+    /// They played it; `enjoyed` says how that went.
+    Watched,
+    /// They liked, saved or opened it, but how much they watched is unknown.
+    Picked,
+    /// They marked it "Not interested".
+    Rejected,
     /// It was on screen and they passed it over.
     PassedOver,
     /// Imported history: says what they like, but not what they chose it over.
@@ -119,12 +132,16 @@ pub enum EventKind {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Event {
     pub facts: VideoFacts,
-    /// Unix seconds.
+    /// When they opened, rejected or passed over the video. Unix seconds, like all times here.
+    pub chosen_at: i64,
+    /// When the outcome was known.
     pub at: i64,
     /// `0.0` (disliked) to `1.0` (enjoyed).
     pub enjoyed: f64,
     pub weight: f64,
     pub kind: EventKind,
+    /// McHub had just shown it as a suggestion, among others.
+    pub suggested: bool,
 }
 
 /// What YouTube says about the videos a person has dealt with, by video id.
@@ -407,14 +424,31 @@ struct Example {
     enjoyed: f64,
     weight: f64,
     kind: EventKind,
-    /// YouTube offered it next to a video watched in the same sitting.
-    offered: bool,
+    slate: Option<usize>,
+    /// The slate was YouTube's related list next to a video.
+    beside: bool,
+}
+
+impl Example {
+    fn good(&self) -> bool {
+        self.enjoyed >= 0.5
+    }
+
+    /// Inputs as the page would see them: no current video, nothing about how it was offered.
+    fn page_row(&self) -> Row {
+        let mut row = self.row;
+        row[YOUTUBE] = 0.0;
+        row[OFFERED] = 0.0;
+        row
+    }
 }
 
 /// `row` for a video YouTube put at `rank` next to the current one. Third place counts as 0,
 /// like a video that was not offered at all, so the weight reflects the order alone.
+/// [`STANDOUT`] is left out: looking up channel averages would hold up playback.
 fn beside_current(mut row: Row, rank: usize) -> Row {
     row[YOUTUBE] = rank_weight(rank) - rank_weight(2);
+    row[STANDOUT] = 0.0;
     row
 }
 
@@ -427,7 +461,7 @@ fn sigmoid(z: f64) -> f64 {
 }
 
 fn precision(i: usize) -> f64 {
-    if i == BIAS {
+    if i == BIAS || i == OFFERED {
         BIAS_PRECISION
     } else {
         PRIOR_PRECISION
@@ -476,14 +510,15 @@ fn solve(l: &[Row; N], b: &Row) -> Row {
 
 /// Passed-over videos are plentiful. Scale them so together they never outweigh real choices.
 fn passed_over_scale(examples: &[Example]) -> f64 {
-    let sum = |kind: EventKind| -> f64 {
+    let sum = |passed: bool| -> f64 {
         examples
             .iter()
-            .filter(|e| e.kind == kind)
+            .filter(|e| (e.kind == EventKind::PassedOver) == passed)
             .map(|e| e.weight)
             .sum()
     };
-    let (choices, passed) = (sum(EventKind::Choice), sum(EventKind::PassedOver));
+    let passed = sum(true);
+    let choices = sum(false);
     if passed > choices {
         choices / passed
     } else {
@@ -630,63 +665,128 @@ fn placing(scored: &[(f64, bool)]) -> Option<Placing> {
     })
 }
 
-/// True when `ours` ranks the same held-out examples clearly better than `theirs`: DeLong's
-/// paired comparison, which accounts for both being judged on the same few videos.
-fn beats(ours: &[(f64, bool)], theirs: &[(f64, bool)]) -> bool {
-    let (Some(ours), Some(theirs)) = (placing(ours), placing(theirs)) else {
-        return false;
-    };
-    let spread = |a: &[f64], b: &[f64]| {
-        let gaps: Vec<f64> = a.iter().zip(b).map(|(x, y)| x - y).collect();
-        let centre = mean(&gaps);
-        let n = gaps.len() as f64;
-        gaps.iter().map(|g| (g - centre).powi(2)).sum::<f64>() / (n * (n - 1.0))
-    };
-    let error = (spread(&ours.good, &theirs.good) + spread(&ours.bad, &theirs.bad)).sqrt();
-    let lead = ours.auc - theirs.auc;
-    ours.auc >= MIN_AUC && lead > 0.0 && lead >= WIN_ERRORS * error
+/// How a challenger did against what it wants to replace. Both false: too close to call, or
+/// not enough to go on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Verdict {
+    wins: bool,
+    behind: bool,
 }
 
-/// Trains on the past and tests on what came next, four times over the newer half.
+impl Verdict {
+    fn new(auc: f64, lead: f64, error: f64) -> Self {
+        Self {
+            wins: auc >= MIN_AUC && lead > 0.0 && lead >= WIN_ERRORS * error,
+            behind: lead < 0.0,
+        }
+    }
+}
+
+/// Squared standard error of the mean.
+fn mean_error(values: &[f64]) -> f64 {
+    let centre = mean(values);
+    let n = values.len() as f64;
+    values.iter().map(|v| (v - centre).powi(2)).sum::<f64>() / (n * (n - 1.0))
+}
+
+/// Compares two rankings of the same examples: DeLong's paired comparison, which accounts for
+/// both being judged on the same few videos.
+fn compare_outcomes(ours: &[(f64, bool)], theirs: &[(f64, bool)]) -> Verdict {
+    let (Some(ours), Some(theirs)) = (placing(ours), placing(theirs)) else {
+        return Verdict::default();
+    };
+    let gaps = |a: &[f64], b: &[f64]| -> Vec<f64> { a.iter().zip(b).map(|(x, y)| x - y).collect() };
+    let error = (mean_error(&gaps(&ours.good, &theirs.good))
+        + mean_error(&gaps(&ours.bad, &theirs.bad)))
+    .sqrt();
+    Verdict::new(ours.auc, ours.auc - theirs.auc, error)
+}
+
+/// One video in a slate: our score, the other ranking's score, and whether it was a good pick.
+type Scored = (f64, f64, bool);
+
+/// Compares two rankings within each slate, so only videos the person actually chose between
+/// are held against each other.
+fn compare_picks(slates: &[Vec<Scored>]) -> Verdict {
+    let mut ours = Vec::new();
+    let mut gaps = Vec::new();
+    for slate in slates {
+        let (mut our_wins, mut their_wins, mut pairs) = (0.0, 0.0, 0.0);
+        let better = |a: f64, b: f64| if a == b { 0.5 } else { flag(a > b) };
+        for good in slate.iter().filter(|v| v.2) {
+            for bad in slate.iter().filter(|v| !v.2) {
+                our_wins += better(good.0, bad.0);
+                their_wins += better(good.1, bad.1);
+                pairs += 1.0;
+            }
+        }
+        if pairs > 0.0 {
+            ours.push(our_wins / pairs);
+            gaps.push((our_wins - their_wins) / pairs);
+        }
+    }
+    if gaps.len() < MIN_SLATES {
+        return Verdict::default();
+    }
+    Verdict::new(mean(&ours), mean(&gaps), mean_error(&gaps).sqrt())
+}
+
+/// Trains on the past and tests on what came next, four times over the newer half. `examples`
+/// are in the order the person decided, slates together.
 fn compare(examples: &[Example]) -> Report {
     let n = examples.len();
     let mut report = Report {
         examples: examples
             .iter()
-            .filter(|e| e.kind == EventKind::Choice)
+            .filter(|e| e.kind != EventKind::PassedOver)
             .count(),
         ..Report::default()
     };
     if report.examples < MIN_EXAMPLES {
         return report;
     }
+    // Never train on one half of a slate and test on the other.
+    let boundary = |eighths: usize| {
+        let mut at = n * eighths / 8;
+        while at > 0
+            && at < n
+            && examples[at].slate.is_some()
+            && examples[at].slate == examples[at - 1].slate
+        {
+            at += 1;
+        }
+        at
+    };
     let (mut own, mut standard) = (Vec::new(), Vec::new());
-    let (mut own_next, mut standard_next, mut youtube_next) = (Vec::new(), Vec::new(), Vec::new());
+    // Per slate: own against standard, own against YouTube, standard against YouTube.
+    let mut picks: HashMap<usize, [Vec<Scored>; 3]> = HashMap::new();
     for fold in 0..4 {
-        let from = n * (4 + fold) / 8;
-        let to = n * (5 + fold) / 8;
+        let (from, to) = (boundary(4 + fold), boundary(5 + fold));
         let (weights, _) = fit(&examples[..from]);
         for e in &examples[from..to] {
-            let good = e.enjoyed >= 0.5;
-            // The page has no current video, so it is judged without YouTube's order.
-            let mut page_row = e.row;
-            page_row[YOUTUBE] = 0.0;
-            own.push((dot(&weights, &page_row), good));
-            standard.push((dot(&STANDARD_WEIGHTS, &page_row), good));
-            if e.offered {
-                own_next.push((dot(&weights, &e.row), good));
-                standard_next.push((dot(&STANDARD_WEIGHTS, &e.row), good));
-                youtube_next.push((e.row[YOUTUBE], good));
+            let row = e.page_row();
+            let scores = (dot(&weights, &row), dot(&STANDARD_WEIGHTS, &row));
+            if e.kind == EventKind::Watched {
+                own.push((scores.0, e.good()));
+                standard.push((scores.1, e.good()));
+            }
+            let Some(slate) = e.slate else { continue };
+            let slate = picks.entry(slate).or_default();
+            slate[0].push((scores.0, scores.1, e.good()));
+            if e.beside {
+                let youtube = e.row[YOUTUBE];
+                slate[1].push((dot(&weights, &e.row), youtube, e.good()));
+                slate[2].push((dot(&STANDARD_WEIGHTS, &e.row), youtube, e.good()));
             }
         }
     }
-    report.own_weights = beats(&own, &standard);
-    let ours = if report.own_weights {
-        &own_next
-    } else {
-        &standard_next
+    let picked = |which: usize| {
+        let slates: Vec<_> = picks.values().map(|p| p[which].clone()).collect();
+        compare_picks(&slates)
     };
-    report.up_next = beats(ours, &youtube_next);
+    let (outcomes, choices) = (compare_outcomes(&own, &standard), picked(0));
+    report.own_weights = (outcomes.wins && !choices.behind) || (choices.wins && !outcomes.behind);
+    report.up_next = picked(if report.own_weights { 1 } else { 2 }).wins;
     report
 }
 
@@ -708,45 +808,119 @@ pub struct Taste {
     own: Row,
 }
 
-/// Best place of `video_id` in the lists of videos handled in the same sitting.
-fn youtube_ranks(events: &[Event], youtube: &YouTubeFacts) -> Vec<Option<usize>> {
-    let mut offers: HashMap<&str, Vec<(i64, usize)>> = HashMap::new();
-    for event in events.iter().filter(|e| e.kind == EventKind::Choice) {
-        let Some(list) = youtube.related.get(&event.facts.video_id) else {
-            continue;
-        };
-        for (rank, id) in list.iter().enumerate() {
-            offers
-                .entry(id.as_str())
-                .or_default()
-                .push((event.at, rank));
-        }
-    }
-    events
-        .iter()
-        .map(|event| {
-            // Either side of the event: a list is on screen before its own video is finished.
-            offers
-                .get(event.facts.video_id.as_str())?
-                .iter()
-                .filter(|(at, _)| (at - event.at).abs() <= SAME_SESSION_SECS)
-                .map(|(_, rank)| *rank)
-                .min()
-        })
-        .collect()
+/// Videos that were on screen together, so the person chose between them.
+#[derive(Debug)]
+struct Slate {
+    /// The video whose related list this was. `None`: a page of suggestions.
+    beside: Option<usize>,
+    /// Members with their place in YouTube's list (0 for a page).
+    members: Vec<(usize, usize)>,
 }
 
-/// Keys with more good than bad evidence, best first.
-fn leaning_good(evidence: &HashMap<String, Evidence>, limit: usize) -> Vec<String> {
-    let mut keys: Vec<(&String, f64)> = evidence
-        .iter()
-        .map(|(key, e)| (key, e.good - e.bad))
-        .filter(|(_, lean)| *lean > 0.0)
-        .collect();
-    keys.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-    keys.into_iter()
-        .take(limit)
-        .map(|(key, _)| key.clone())
+/// Groups `events` (sorted by when they were chosen) into slates.
+fn slates(events: &[Event], youtube: &YouTubeFacts) -> Vec<Slate> {
+    let mut offers: HashMap<&str, Vec<(usize, usize)>> = HashMap::new();
+    for (source, event) in events.iter().enumerate() {
+        if event.kind != EventKind::Watched {
+            continue;
+        }
+        let list = youtube.related.get(&event.facts.video_id);
+        for (rank, id) in list.into_iter().flatten().enumerate() {
+            offers.entry(id.as_str()).or_default().push((source, rank));
+        }
+    }
+    let mut beside: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
+    let mut pages: Vec<Slate> = Vec::new();
+    let mut page_from_to = (0, 0);
+    for (i, event) in events.iter().enumerate() {
+        if event.kind == EventKind::Imported {
+            continue;
+        }
+        // The latest video they had started before choosing this one, in the same sitting.
+        let source = offers
+            .get(event.facts.video_id.as_str())
+            .into_iter()
+            .flatten()
+            .filter(|(s, _)| *s < i && event.chosen_at - events[*s].at <= SITTING_SECS)
+            .max_by_key(|(s, _)| *s);
+        if let Some((source, rank)) = source {
+            beside.entry(*source).or_default().push((i, *rank));
+        } else if event.suggested {
+            let (from, to) = page_from_to;
+            let same_page = pages.last_mut().filter(|_| {
+                event.chosen_at - to <= SITTING_SECS
+                    && event.chosen_at - from <= LONGEST_SITTING_SECS
+            });
+            if let Some(page) = same_page {
+                page.members.push((i, 0));
+                page_from_to.1 = event.chosen_at;
+            } else {
+                pages.push(Slate {
+                    beside: None,
+                    members: vec![(i, 0)],
+                });
+                page_from_to = (event.chosen_at, event.chosen_at);
+            }
+        }
+    }
+    pages.extend(beside.into_iter().map(|(source, members)| Slate {
+        beside: Some(source),
+        members,
+    }));
+    pages
+}
+
+/// One step of the replay.
+enum Step {
+    /// Describe a slate's videos with what is known now.
+    Offer(usize),
+    /// Describe one video nobody offered.
+    Choose(usize),
+    /// Take in how it went.
+    Learn(usize),
+}
+
+/// Orders the replay: a video is described when it was chosen and learned from once its
+/// outcome is known. A related list is described right after its own video is learned from,
+/// and none of its videos is learned from before that.
+fn replay(events: &[Event], slates: &[Slate]) -> Vec<(i64, Step)> {
+    let mut slate_of: HashMap<usize, usize> = HashMap::new();
+    for (at, slate) in slates.iter().enumerate() {
+        slate_of.extend(slate.members.iter().map(|(i, _)| (*i, at)));
+    }
+    let mut steps: Vec<((i64, usize, u8), Step)> = Vec::new();
+    let mut learned_at: Vec<i64> = Vec::with_capacity(events.len());
+    for (i, event) in events.iter().enumerate() {
+        let mut at = event.at.max(event.chosen_at);
+        match slate_of.get(&i).map(|s| &slates[*s]) {
+            // The source comes earlier in `events`, so its time is settled.
+            Some(Slate {
+                beside: Some(source),
+                ..
+            }) => at = at.max(learned_at[*source]),
+            Some(_) => {}
+            None if event.kind != EventKind::Imported => {
+                steps.push(((event.chosen_at, i, 0), Step::Choose(i)));
+            }
+            None => {}
+        }
+        learned_at.push(at);
+        steps.push(((at, i, 1), Step::Learn(i)));
+    }
+    for (at, slate) in slates.iter().enumerate() {
+        let key = match slate.beside {
+            Some(source) => (learned_at[source], source, 2),
+            None => {
+                let first = slate.members[0].0;
+                (events[first].chosen_at, first, 0)
+            }
+        };
+        steps.push((key, Step::Offer(at)));
+    }
+    steps.sort_by_key(|(key, _)| *key);
+    steps
+        .into_iter()
+        .map(|((at, _, _), step)| (at, step))
         .collect()
 }
 
@@ -759,34 +933,53 @@ impl Taste {
         now: i64,
     ) -> Self {
         for event in &mut events {
-            event.at = event.at.min(now);
+            event.at = event.at.clamp(0, now.max(0));
+            event.chosen_at = event.chosen_at.clamp(0, event.at);
             event.enjoyed = event.enjoyed.clamp(0.0, 1.0);
         }
         events.sort_by(|a, b| {
-            a.at.cmp(&b.at)
+            a.chosen_at
+                .cmp(&b.chosen_at)
                 .then_with(|| a.facts.video_id.cmp(&b.facts.video_id))
         });
-        let ranks = youtube_ranks(&events, youtube);
+        let slates = slates(&events, youtube);
         let mut state = State {
             now,
             ..State::default()
         };
         let mut examples = Vec::with_capacity(events.len());
-        for (event, rank) in events.iter().zip(ranks) {
-            if event.kind != EventKind::Imported {
-                let subscribed = subscriptions
-                    .get(&event.facts.channel_id)
-                    .is_some_and(|since| *since <= event.at);
-                let row = state.features(&event.facts, subscribed, event.at);
-                examples.push(Example {
-                    row: rank.map_or(row, |rank| beside_current(row, rank)),
-                    enjoyed: event.enjoyed,
-                    weight: event.weight,
-                    kind: event.kind,
-                    offered: rank.is_some(),
-                });
+        let describe = |state: &State, i: usize, at: i64| {
+            let event: &Event = &events[i];
+            let subscribed = subscriptions
+                .get(&event.facts.channel_id)
+                .is_some_and(|since| *since <= at);
+            Example {
+                row: state.features(&event.facts, subscribed, at),
+                enjoyed: event.enjoyed,
+                weight: event.weight,
+                kind: event.kind,
+                slate: None,
+                beside: false,
             }
-            state.learn(event, youtube);
+        };
+        for (at, step) in replay(&events, &slates) {
+            match step {
+                Step::Choose(i) => examples.push(describe(&state, i, at)),
+                Step::Offer(s) => {
+                    let beside = slates[s].beside.is_some();
+                    for (i, rank) in &slates[s].members {
+                        let mut example = describe(&state, *i, at);
+                        if beside {
+                            example.row = beside_current(example.row, *rank);
+                        }
+                        example.row[OFFERED] = 1.0;
+                        example.slate = Some(s);
+                        example.beside = beside;
+                        examples.push(example);
+                    }
+                }
+                Step::Learn(i) => state.learn(&events[i], youtube),
+            }
         }
         let report = compare(&examples);
         let (own, certainty) = fit(&examples);
@@ -820,12 +1013,19 @@ impl Taste {
 
     /// Channels with more good than bad evidence, best first.
     pub fn favourite_channels(&self, limit: usize) -> Vec<String> {
-        leaning_good(&self.state.channels, limit)
-    }
-
-    /// Channels YouTube relates to what this person enjoyed, strongest first.
-    pub fn similar_channels(&self, limit: usize) -> Vec<String> {
-        leaning_good(&self.state.similar_channels, limit)
+        let mut channels: Vec<(&String, f64)> = self
+            .state
+            .channels
+            .iter()
+            .map(|(id, e)| (id, e.good - e.bad))
+            .filter(|(_, lean)| *lean > 0.0)
+            .collect();
+        channels.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        channels
+            .into_iter()
+            .take(limit)
+            .map(|(id, _)| id.clone())
+            .collect()
     }
 
     /// Ids related to videos this person enjoyed, strongest first.
@@ -896,7 +1096,7 @@ impl Taste {
     /// regular places for channels this person has never watched. `seed` varies only which new
     /// channels get those places.
     pub fn arrange(&self, candidates: &[Candidate], seed: u64, limit: usize) -> Vec<Pick> {
-        struct Scored {
+        struct Ranked {
             index: usize,
             score: f64,
             row: Row,
@@ -904,14 +1104,14 @@ impl Taste {
             source: Option<usize>,
             passed_over: f64,
         }
-        let mut pool: Vec<Scored> = candidates
+        let mut pool: Vec<Ranked> = candidates
             .iter()
             .enumerate()
             .map(|(index, c)| {
                 let row = self.row(&c.facts);
                 let passed_over = PASSED_OVER_FACTOR.powi(c.passed_over.min(30) as i32);
                 let (reason, source) = self.reason(&c.facts, &row);
-                Scored {
+                Ranked {
                     index,
                     score: sigmoid(dot(&self.weights, &row)) * passed_over,
                     row,
@@ -934,9 +1134,9 @@ impl Taste {
         let mut picked: Vec<Pick> = Vec::new();
         let mut placed: Vec<(usize, Option<usize>)> = Vec::new();
         while picked.len() < limit && !pool.is_empty() {
-            let channel_of = |s: &Scored| candidates[s.index].facts.channel_id.as_str();
+            let channel_of = |s: &Ranked| candidates[s.index].facts.channel_id.as_str();
             let window = &placed[placed.len().saturating_sub(CHANNEL_WINDOW - 1)..];
-            let spread = |s: &Scored| {
+            let spread = |s: &Ranked| {
                 let channel = channel_of(s);
                 let same_channel = window
                     .iter()
@@ -947,7 +1147,7 @@ impl Taste {
                 });
                 same_channel < MAX_PER_CHANNEL && same_source < MAX_PER_SOURCE
             };
-            let not_adjacent = |s: &Scored| {
+            let not_adjacent = |s: &Ranked| {
                 window
                     .last()
                     .is_none_or(|(i, _)| candidates[*i].facts.channel_id != channel_of(s))
@@ -1042,12 +1242,18 @@ mod tests {
     }
 
     fn choice(facts: VideoFacts, hours_ago: i64, enjoyed: f64) -> Event {
+        event(facts, NOW - hours_ago * HOUR, enjoyed, EventKind::Watched)
+    }
+
+    fn event(facts: VideoFacts, at: i64, enjoyed: f64, kind: EventKind) -> Event {
         Event {
             facts,
-            at: NOW - hours_ago * HOUR,
+            chosen_at: at,
+            at,
             enjoyed,
             weight: 1.0,
-            kind: EventKind::Choice,
+            kind,
+            suggested: false,
         }
     }
 
@@ -1168,7 +1374,7 @@ mod tests {
         let avoid = taste.score(&facts("n3", "avoid", ""));
         assert!(near > plain && plain > avoid, "{near} {plain} {avoid}");
         // A channel is not its own neighbour.
-        assert_eq!(taste.similar_channels(5), vec!["neighbour".to_string()]);
+        assert!(!taste.state.similar_channels.contains_key("c1"));
     }
 
     #[test]
@@ -1249,32 +1455,201 @@ mod tests {
         assert!(many.score(&short) > many.score(&facts("n2", "y", "")));
     }
 
-    #[test]
-    fn random_choices_do_not_unlock_own_weights() {
-        let mut random = Random(42);
-        let (mut own, mut next) = (0, 0);
-        for _ in 0..60 {
-            let mut related = YouTubeFacts::default();
-            for i in 0..200 {
-                let list = (0..20).map(|_| format!("v{}", random.next() % 200));
-                related.related.insert(format!("v{i}"), list.collect());
-            }
-            let events = (0..200)
-                .map(|i| {
-                    let mut f = facts(&format!("v{i}"), &format!("ch{}", random.next() % 60), "");
-                    if random.unit() < 0.3 {
-                        f.kind = TubeVideoKind::Short;
+    /// Weeks of realistic use: a page of suggestions, then related lists, now and then a search.
+    /// Event times are those the server records: cards count as seen soon after they appear,
+    /// a played video is timed by its last progress report.
+    struct Viewer {
+        days: usize,
+        channels: u64,
+        /// How much they like a video. `None`: every choice and every outcome is a coin toss.
+        likes: Option<fn(&VideoFacts) -> bool>,
+    }
+
+    impl Viewer {
+        fn events(&self, seed: u64) -> (Vec<Event>, YouTubeFacts) {
+            let random = &mut Random(seed);
+            let mut events = Vec::new();
+            let mut youtube = YouTubeFacts::default();
+            let mut count = 0;
+            let mut video = |random: &mut Random, channels: u64, prefix: &str| {
+                count += 1;
+                let channel = format!("{prefix}{}", random.next() % channels);
+                let mut f = facts(&format!("v{count}"), &channel, "");
+                f.title = format!("topic{} item{}", random.next() % 12, random.next() % 40);
+                if random.unit() < 0.15 {
+                    f.kind = TubeVideoKind::Short;
+                }
+                f.duration_secs = Some([120, 600, 900, 2_400][(random.next() % 4) as usize]);
+                f.views = Some(10u64.pow(3 + (random.next() % 4) as u32));
+                f.published_at = Some(NOW - (random.next() % 90) as i64 * 24 * HOUR);
+                f
+            };
+            for day in 0..self.days {
+                let mut t = NOW - (self.days - day) as i64 * 24 * HOUR;
+                let watch = |events: &mut Vec<Event>, random: &mut Random, f, t: i64, s| {
+                    let enjoyed = match self.likes {
+                        Some(likes) => flag(likes(&f) == (random.unit() < 0.9)),
+                        None => flag(random.unit() < 0.6),
+                    };
+                    let mut e = event(f, t + 600, enjoyed, EventKind::Watched);
+                    e.chosen_at = t;
+                    e.suggested = s;
+                    events.push(e);
+                };
+                let choose = |random: &mut Random, cards: &[VideoFacts]| match self.likes {
+                    Some(likes) if random.unit() < 0.9 => cards.iter().position(likes).unwrap_or(0),
+                    _ => (random.next() % cards.len() as u64) as usize,
+                };
+                let pass = |events: &mut Vec<Event>, f: &VideoFacts, t: i64| {
+                    let mut e = event(f.clone(), t, 0.0, EventKind::PassedOver);
+                    e.weight = 0.12;
+                    e.suggested = true;
+                    events.push(e);
+                };
+                if random.unit() < 0.4 {
+                    let found = video(random, 20, "s");
+                    watch(&mut events, random, found, t, false);
+                    t += 2 * HOUR;
+                }
+                let page: Vec<VideoFacts> =
+                    (0..12).map(|_| video(random, self.channels, "c")).collect();
+                let picked = choose(random, &page);
+                for (_, f) in page.iter().enumerate().filter(|(i, _)| *i != picked) {
+                    pass(&mut events, f, t + 5);
+                }
+                let mut current = page[picked].clone();
+                watch(&mut events, random, current.clone(), t + 20, true);
+                for _ in 0..2 {
+                    t += 640;
+                    let list: Vec<VideoFacts> =
+                        (0..20).map(|_| video(random, self.channels, "c")).collect();
+                    for f in &list {
+                        youtube
+                            .channels
+                            .insert(f.video_id.clone(), f.channel_id.clone());
                     }
-                    f.published_at = Some(NOW - (random.next() % 40) as i64 * 24 * HOUR);
-                    choice(f, 200 - i, flag(random.unit() < 0.5))
-                })
-                .collect();
-            let report = learn(events, &related).report;
-            own += usize::from(report.own_weights);
-            next += usize::from(report.up_next);
+                    youtube.related.insert(
+                        current.video_id.clone(),
+                        list.iter().map(|f| f.video_id.clone()).collect(),
+                    );
+                    let seen = &list[..8];
+                    let picked = choose(random, seen);
+                    for (_, f) in seen.iter().enumerate().filter(|(i, _)| *i != picked) {
+                        pass(&mut events, f, t - 600);
+                    }
+                    current = seen[picked].clone();
+                    watch(&mut events, random, current.clone(), t, true);
+                }
+            }
+            (events, youtube)
         }
-        println!("unlocked by luck: own {own}, up next {next} of 60");
-        assert!(own <= 3 && next <= 3, "own {own}, up next {next} of 60");
+
+        /// How many of `runs` people like this get their own weights, and an autoplay pick.
+        fn unlocked(&self, runs: u64) -> (usize, usize) {
+            let (mut own, mut next) = (0, 0);
+            for seed in 0..runs {
+                let (events, youtube) = self.events(seed * 7_919 + 1);
+                let report = learn(events, &youtube).report;
+                own += usize::from(report.own_weights);
+                next += usize::from(report.up_next);
+            }
+            println!("{} days: own {own}, up next {next} of {runs}", self.days);
+            (own, next)
+        }
+    }
+
+    #[test]
+    fn coin_tosses_unlock_nothing() {
+        for (days, channels) in [(30, 60), (60, 60), (100, 300)] {
+            let viewer = Viewer {
+                days,
+                channels,
+                likes: None,
+            };
+            let (own, next) = viewer.unlocked(10);
+            assert!(own <= 1 && next <= 1, "own {own}, up next {next} of 10");
+        }
+    }
+
+    #[test]
+    fn a_clear_taste_unlocks_an_autoplay_pick() {
+        let viewer = Viewer {
+            days: 60,
+            channels: 60,
+            likes: Some(|f| f.channel_id.len() == 2),
+        };
+        let (_, next) = viewer.unlocked(5);
+        assert_eq!(next, 5);
+        // The opposite of the standard start, so only own weights can follow it.
+        let viewer = Viewer {
+            days: 60,
+            channels: 300,
+            likes: Some(|f| f.kind == TubeVideoKind::Short),
+        };
+        let (own, _) = viewer.unlocked(5);
+        assert_eq!(own, 5);
+    }
+
+    #[test]
+    fn everything_in_a_slate_is_described_at_the_same_moment() {
+        // They watched "s", saw f and g beside it, passed f over and opened g.
+        let mut source = event(facts("s", "c0", ""), NOW - 9_000, 1.0, EventKind::Watched);
+        source.chosen_at = NOW - 10_000;
+        let passed = event(
+            facts("f", "c1", ""),
+            NOW - 9_990,
+            0.0,
+            EventKind::PassedOver,
+        );
+        let mut opened = event(facts("g", "c2", ""), NOW - 8_000, 1.0, EventKind::Watched);
+        opened.chosen_at = NOW - 8_990;
+        let youtube = lists(&[("s", &["f", "g"])]);
+        let mut events = vec![source, passed, opened];
+        events.sort_by_key(|e| e.chosen_at);
+        let slates = slates(&events, &youtube);
+        assert_eq!(slates.len(), 1);
+        assert_eq!(slates[0].members, vec![(1, 0), (2, 1)]);
+        let steps: Vec<(i64, String)> = replay(&events, &slates)
+            .into_iter()
+            .map(|(at, step)| {
+                let step = match step {
+                    Step::Offer(s) => format!("offer {s}"),
+                    Step::Choose(i) => format!("choose {i}"),
+                    Step::Learn(i) => format!("learn {i}"),
+                };
+                (at, step)
+            })
+            .collect();
+        let expected = [
+            (NOW - 10_000, "choose 0"),
+            (NOW - 9_000, "learn 0"),
+            (NOW - 9_000, "offer 0"),
+            (NOW - 9_000, "learn 1"),
+            (NOW - 8_000, "learn 2"),
+        ];
+        assert_eq!(steps, expected.map(|(at, step)| (at, step.to_string())));
+    }
+
+    #[test]
+    fn suggestions_seen_in_one_sitting_form_one_slate() {
+        let card = |id: &str, at: i64, suggested: bool| {
+            let mut e = event(facts(id, "c", ""), at, 0.0, EventKind::PassedOver);
+            e.suggested = suggested;
+            e
+        };
+        let events = vec![
+            card("a", 0, true),
+            card("b", 60, true),
+            card("found by search", 90, false),
+            card("c", 120, true),
+            card("d", 120 + SITTING_SECS + 1, true),
+        ];
+        let slates = slates(&events, &YouTubeFacts::default());
+        let members: Vec<Vec<usize>> = slates
+            .iter()
+            .map(|s| s.members.iter().map(|(i, _)| *i).collect())
+            .collect();
+        assert_eq!(members, vec![vec![0, 1, 3], vec![4]]);
     }
 
     /// Pairs of sittings where the person always skips YouTube's first suggestion for the
@@ -1290,8 +1665,14 @@ mod tests {
                 .related
                 .insert(source.clone(), vec![first.clone(), second.clone()]);
             events.push(choice(facts(&source, "src", ""), ago, 1.0));
-            events.push(choice(facts(&first, "dull", ""), ago - 1, 0.0));
-            events.push(choice(facts(&second, "fun", ""), ago - 2, 1.0));
+            for (minutes, id, channel, enjoyed) in
+                [(10, first, "dull", 0.0), (20, second, "fun", 1.0)]
+            {
+                let mut e = choice(facts(&id, channel, ""), ago, enjoyed);
+                e.chosen_at += minutes * 60;
+                e.at += minutes * 60 + 300;
+                events.push(e);
+            }
         }
         (events, related)
     }
@@ -1414,21 +1795,37 @@ mod tests {
     fn a_win_has_to_be_clear() {
         let perfect: Vec<(f64, bool)> = (0..40).map(|i| (flag(i % 2 == 0), i % 2 == 0)).collect();
         let coin: Vec<(f64, bool)> = (0..40).map(|i| (0.0, i % 2 == 0)).collect();
+        let beats = |a: &[(f64, bool)], b: &[(f64, bool)]| compare_outcomes(a, b).wins;
         assert!(beats(&perfect, &coin));
         assert!(!beats(&coin, &perfect));
-        assert!(!beats(&perfect, &perfect));
+        assert!(compare_outcomes(&coin, &perfect).behind);
+        assert_eq!(compare_outcomes(&perfect, &perfect), Verdict::default());
         // One lucky swap out of forty is not a win.
         let mut nearly = perfect.clone();
         nearly[0].0 = 0.0;
         assert!(!beats(&perfect, &nearly));
+
+        let slate = |ours: f64| vec![(ours, 0.0, true), (0.5, 1.0, false)];
+        assert_eq!(
+            compare_picks(&vec![slate(1.0); MIN_SLATES - 1]),
+            Verdict::default()
+        );
+        assert!(compare_picks(&vec![slate(1.0); MIN_SLATES]).wins);
+        // Slates without a choice in them say nothing.
+        assert_eq!(
+            compare_picks(&vec![vec![(1.0, 0.0, true)]; 50]),
+            Verdict::default()
+        );
     }
 
     #[test]
     fn extreme_inputs_stay_finite() {
         let mut ancient = choice(facts("old", "ch", "x"), 0, 1.0);
         ancient.at = NOW - 40 * 365 * 24 * HOUR;
+        ancient.chosen_at = i64::MIN;
         let mut future = choice(facts("future", "ch", "x"), 0, 0.0);
         future.at = NOW + 1_000_000;
+        future.chosen_at = i64::MAX;
         future.facts.views = Some(u64::MAX);
         future.facts.usual_views = Some(0);
         future.facts.duration_secs = Some(u64::MAX);

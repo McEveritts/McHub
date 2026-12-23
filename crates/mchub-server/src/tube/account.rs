@@ -894,11 +894,15 @@ impl TubeAccountStore {
             .map(|d| clean_text(d, 128))
             .unwrap_or_default();
 
-        // `Some(completed)` when this video is already in their history.
+        // `Some(completed)` when this video is already in their history. What they finished
+        // before a reset no longer counts.
         let before: Option<bool> = {
             let conn = self.db.conn()?;
             conn.query_row(
-                "SELECT completed FROM tube_watch WHERE user_id = ?1 AND video_id = ?2",
+                "SELECT w.completed = 1 AND NOT EXISTS (
+                     SELECT 1 FROM tube_taste_resets r WHERE r.user_id = w.user_id
+                       AND w.watched_at < strftime('%Y-%m-%dT%H:%M:%fZ', r.reset_at, 'unixepoch'))
+                 FROM tube_watch w WHERE w.user_id = ?1 AND w.video_id = ?2",
                 params![user_id, video_id],
                 |r| Ok(r.get::<_, i64>(0)? != 0),
             )
@@ -930,6 +934,7 @@ impl TubeAccountStore {
                     duration_secs: duration,
                     position_secs: position,
                     completed: completed || before == Some(true),
+                    first_report: before.is_none(),
                 },
                 super::now_unix(),
             )?;

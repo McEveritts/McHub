@@ -1844,7 +1844,7 @@ pub(crate) fn ForYouView() -> impl IntoView {
             </div>
         </header>
         <div class="af-v2-seg" role="group" aria-label="Suggestions">
-            {tab(ForYouList::Personal, "For you")}
+            {tab(ForYouList::Personal, "Picked for you")}
             {tab(ForYouList::Popular, "Popular on this server")}
         </div>
         {move || match list.get() {
@@ -1921,7 +1921,7 @@ fn PersonalPicks(refresh: RwSignal<u32>) -> impl IntoView {
                 .then(|| {
                     view! {
                         <p class="af-v2-hint">
-                            "Watch history is paused, so nothing new is being learned."
+                            "Watch history is paused, so what you watch isn't being learned from."
                         </p>
                     }
                 })
@@ -1942,6 +1942,7 @@ fn PersonalPicks(refresh: RwSignal<u32>) -> impl IntoView {
                                 <button
                                     type="button"
                                     class="af-v2-btn af-v2-btn--sm af-v2-btn-primary"
+                                    disabled=move || !tube.prefs_loaded.get()
                                     on:click=move |_| tube.update_prefs(|p| p.personalize = true)
                                 >
                                     "Turn on"
@@ -5015,7 +5016,7 @@ fn taste_text(status: TubeTasteStatus) -> String {
     match status.stage {
         TubeTasteStage::Off => "Nothing is recorded or used.".to_string(),
         TubeTasteStage::Paused => {
-            "Watch history is paused, so nothing new is being learned.".to_string()
+            "Watch history is paused, so what you watch isn't being learned from.".to_string()
         }
         TubeTasteStage::Starting if status.examples == 0 => "Nothing learned yet.".to_string(),
         TubeTasteStage::Starting => {

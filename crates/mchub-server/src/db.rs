@@ -202,7 +202,7 @@ pub const LATEST_SCHEMA_VERSION: i64 = 17;
 /// `user_workspace_state` without altering existing columns, so v10-v13 readers/writers
 /// using explicit column lists continue operating transparently. Schema v15 (Tube) and v16
 /// (Tube subscription import review) are additive too: new tables plus one defaulted column.
-/// v17 only adds the `tube_signals` and `tube_taste_resets` tables and one index.
+/// v17 only adds the `tube_signals` and `tube_taste_resets` tables and an index on `tube_watch`.
 pub const MIN_READER_SCHEMA_VERSION: i64 = 10;
 pub const MAX_WEB_PUSH_SUBSCRIPTIONS_PER_USER: usize = 10;
 pub const PRE_MIGRATION_RETAIN_COUNT: usize = 5;
@@ -8759,6 +8759,8 @@ fn apply_migration_tube_signals(conn: &Connection) -> anyhow::Result<()> {
          );
          CREATE INDEX IF NOT EXISTS idx_tube_signals_user_updated
              ON tube_signals(user_id, updated_at DESC);
+         CREATE INDEX IF NOT EXISTS idx_tube_signals_rejected
+             ON tube_signals(user_id, rejected_at DESC) WHERE rejected_at IS NOT NULL;
 
          CREATE TABLE IF NOT EXISTS tube_taste_resets (
              user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,

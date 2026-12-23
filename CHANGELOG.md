@@ -4,7 +4,7 @@ All notable changes to **McHub** are documented in this file.
 
 ## [Unreleased]
 
-SQLite upgrades automatically from schema v15 to v17 (`MIN_READER_SCHEMA_VERSION = 10`) after writing a `pre-migration-v15-to-v17-*` backup; the migration only adds tables, so `0.2.3` can still open the database if you roll back.
+SQLite upgrades automatically from schema v15 to v17 (`MIN_READER_SCHEMA_VERSION = 10`) after writing a `pre-migration-v15-to-v17-*` backup; the migration only adds tables and indexes, so `0.2.3` can still open the database if you roll back. `0.2.3` does not know the new “Learn from what I watch” setting: if someone who turned it off saves their YouTube settings while you are rolled back, they have to turn it off again after you upgrade.
 
 ### Added
 - **For you**: YouTube has a new page of suggestions picked for each person, from the channels they follow and videos related to what they watch. It combines what McHub knows about you (what you finish, leave early, like and pass over) with what YouTube knows about the videos (which videos and channels belong together, tags, views and dates). Everyone starts with the same ranking, and yours takes over only once it predicts your choices better. Each suggestion says why it is there, and no channel can fill the page. Feed still lists your subscriptions newest first.

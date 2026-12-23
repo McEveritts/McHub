@@ -21,6 +21,9 @@ pub const POPULAR_MIN_PEOPLE: i64 = 3;
 const POPULAR_DAYS: i64 = 30;
 
 const MAX_SIGNALS_PER_USER: i64 = 10_000;
+/// "Not interested" is an explicit choice, so it has its own limit and is never crowded out by
+/// videos that were merely shown.
+const MAX_REJECTED_PER_USER: i64 = 5_000;
 /// Videos that were only ever shown are forgotten after this long.
 const SHOWN_ONLY_DAYS: i64 = 120;
 /// Seeing the same card again within this time counts once.
@@ -30,6 +33,8 @@ const MAX_WATCHED: i64 = 3_000;
 const MAX_SIGNALS_READ: i64 = 6_000;
 const MAX_SAVED: i64 = 1_000;
 
+/// A card shown this close to when it was opened was picked from among the others.
+const PICKED_FROM_SUGGESTIONS_SECS: i64 = 3_600;
 /// An unfinished video may still be playing for this long after its last progress report.
 const STILL_WATCHING_SECS: i64 = 30 * 60;
 /// How long a shown card has to be chosen before it counts as passed over.
@@ -53,6 +58,8 @@ pub struct WatchedPart<'a> {
     pub duration_secs: f64,
     pub position_secs: f64,
     pub completed: bool,
+    /// The video was not in their history before.
+    pub first_report: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -137,17 +144,6 @@ impl TasteHistory {
             .map_or(0, |s| s.shown_count)
     }
 
-    /// True for videos that must not be suggested again: rejected, liked or already saved.
-    /// Watched videos are checked against the full history instead.
-    pub fn is_settled(&self, video_id: &str) -> bool {
-        self.liked.contains_key(video_id)
-            || self.watch_later.contains_key(video_id)
-            || self
-                .signals
-                .get(video_id)
-                .is_some_and(|s| s.rejected_at.is_some())
-    }
-
     /// Turns the history into at most one event per video: its latest, clearest outcome.
     /// `known` supplies details (views, publish date) the history itself does not store.
     pub fn events(&self, known: &HashMap<String, FeedVideoRow>, now: i64) -> Vec<Event> {
@@ -176,13 +172,27 @@ impl TasteHistory {
             .or_else(|| signal.map(|s| s.facts.clone()))
             .or_else(|| watched.map(|w| w.facts.clone()))?;
         let live = facts.kind == TubeVideoKind::Live;
+        let opened_at = signal.and_then(|s| s.opened_at);
         let event = |at: i64, enjoyed: f64, weight: f64, kind: EventKind| {
+            let chosen_at = match kind {
+                EventKind::Watched => opened_at.filter(|opened| *opened <= at).unwrap_or(at),
+                _ => at,
+            };
+            let suggested = match kind {
+                EventKind::Rejected | EventKind::PassedOver => true,
+                EventKind::Watched | EventKind::Picked => signal
+                    .and_then(|s| s.last_shown_at)
+                    .is_some_and(|at| (at - chosen_at).abs() <= PICKED_FROM_SUGGESTIONS_SECS),
+                EventKind::Imported => false,
+            };
             Some(Event {
                 facts: facts.clone(),
+                chosen_at,
                 at,
                 enjoyed,
                 weight,
                 kind,
+                suggested,
             })
         };
 
@@ -193,11 +203,14 @@ impl TasteHistory {
             .max();
         if let Some(rejected_at) = signal.and_then(|s| s.rejected_at) {
             if watched_at.is_none_or(|at| at <= rejected_at) {
-                return event(rejected_at, 0.0, 3.0, EventKind::Choice);
+                return event(rejected_at, 0.0, 3.0, EventKind::Rejected);
             }
         }
         if let Some(liked) = liked {
-            return event(liked.added_at, 1.0, 2.0, EventKind::Choice);
+            return match watched_at {
+                Some(at) => event(at, 1.0, 2.0, EventKind::Watched),
+                None => event(liked.added_at, 1.0, 2.0, EventKind::Picked),
+            };
         }
         if let Some(at) = watched_at {
             let measured = signal.is_some_and(|s| s.watched_at.is_some())
@@ -221,17 +234,17 @@ impl TasteHistory {
             if enjoyed < 1.0 && now - at < STILL_WATCHING_SECS {
                 return None;
             }
-            return event(at, enjoyed, 1.0, EventKind::Choice);
+            return event(at, enjoyed, 1.0, EventKind::Watched);
         }
         if let Some(saved) = saved {
-            return event(saved.added_at, 0.8, 0.7, EventKind::Choice);
+            return event(saved.added_at, 0.8, 0.7, EventKind::Picked);
         }
         let signal = signal?;
         if let Some(opened_at) = signal.opened_at {
             // Live playback sends no progress, so opening it is all we know. Anything else
             // opened without progress never started playing, which says nothing about taste.
             return live
-                .then(|| event(opened_at, 0.7, 0.5, EventKind::Choice))
+                .then(|| event(opened_at, 0.7, 0.5, EventKind::Picked))
                 .flatten();
         }
         let shown_at = signal.last_shown_at?;
@@ -269,16 +282,43 @@ pub(super) fn forget_watch_signals(
     user_id: &str,
     video_id: Option<&str>,
 ) -> ApiResult<()> {
+    // `?2 IS NULL OR ...` in the SQL would read every row this person has for a single video.
+    let rows = if video_id.is_some() {
+        "user_id = ?1 AND video_id = ?2"
+    } else {
+        "user_id = ?1 AND ?2 IS NULL"
+    };
     conn.execute(
-        "DELETE FROM tube_signals
-         WHERE user_id = ?1 AND (?2 IS NULL OR video_id = ?2) AND rejected_at IS NULL",
+        &format!("DELETE FROM tube_signals WHERE {rows} AND rejected_at IS NULL"),
         params![user_id, video_id],
     )?;
     conn.execute(
-        "UPDATE tube_signals SET shown_count = 0, last_shown_at = NULL, opened_at = NULL,
-             best_fraction = 0, best_secs = 0, watched_at = NULL
-         WHERE user_id = ?1 AND (?2 IS NULL OR video_id = ?2)",
+        &format!(
+            "UPDATE tube_signals SET shown_count = 0, last_shown_at = NULL, opened_at = NULL,
+                 best_fraction = 0, best_secs = 0, watched_at = NULL
+             WHERE {rows}"
+        ),
         params![user_id, video_id],
+    )?;
+    Ok(())
+}
+
+/// Keeps one person's rows within bounds. Every path that can add a row calls this.
+fn trim(conn: &Connection, user_id: &str) -> ApiResult<()> {
+    // Both subqueries are answered from an index alone.
+    conn.execute(
+        "DELETE FROM tube_signals WHERE rejected_at IS NULL AND rowid IN (
+             SELECT rowid FROM tube_signals WHERE user_id = ?1
+             ORDER BY updated_at DESC LIMIT -1 OFFSET ?2
+         )",
+        params![user_id, MAX_SIGNALS_PER_USER],
+    )?;
+    conn.execute(
+        "DELETE FROM tube_signals WHERE rowid IN (
+             SELECT rowid FROM tube_signals WHERE user_id = ?1 AND rejected_at IS NOT NULL
+             ORDER BY rejected_at DESC LIMIT -1 OFFSET ?2
+         )",
+        params![user_id, MAX_REJECTED_PER_USER],
     )?;
     Ok(())
 }
@@ -323,7 +363,7 @@ fn mark(
             now
         ],
     )?;
-    Ok(())
+    trim(conn, user_id)
 }
 
 impl TubeAccountStore {
@@ -366,13 +406,7 @@ impl TubeAccountStore {
                  AND opened_at IS NULL AND watched_at IS NULL AND rejected_at IS NULL",
             params![user_id, now - SHOWN_ONLY_DAYS * 86_400],
         )?;
-        tx.execute(
-            "DELETE FROM tube_signals WHERE user_id = ?1 AND video_id IN (
-                 SELECT video_id FROM tube_signals WHERE user_id = ?1
-                 ORDER BY updated_at DESC, video_id DESC LIMIT -1 OFFSET ?2
-             )",
-            params![user_id, MAX_SIGNALS_PER_USER],
-        )?;
+        trim(&tx, user_id)?;
         tx.commit()?;
         Ok(counted)
     }
@@ -381,6 +415,8 @@ impl TubeAccountStore {
         mark(&*self.db().conn()?, user_id, video, "opened_at", now)
     }
 
+    /// Does nothing when the video is not in their history: it was just cleared, and must not
+    /// come back through here.
     pub(super) fn note_watched(
         &self,
         user_id: &str,
@@ -395,11 +431,13 @@ impl TubeAccountStore {
             0.0
         };
         let duration = (part.duration_secs >= 1.0).then(|| part.duration_secs.round() as i64);
-        self.db().conn()?.execute(
+        let conn = self.db().conn()?;
+        conn.execute(
             "INSERT INTO tube_signals (
                  user_id, video_id, channel_id, title, duration_secs, best_fraction, best_secs,
                  watched_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)
+             ) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8
+             WHERE EXISTS (SELECT 1 FROM tube_watch WHERE user_id = ?1 AND video_id = ?2)
              ON CONFLICT(user_id, video_id) DO UPDATE SET
                  channel_id = CASE WHEN tube_signals.channel_id = '' THEN excluded.channel_id
                                    ELSE tube_signals.channel_id END,
@@ -421,6 +459,9 @@ impl TubeAccountStore {
                 now
             ],
         )?;
+        if part.first_report {
+            trim(&conn, user_id)?;
+        }
         Ok(())
     }
 
@@ -462,6 +503,30 @@ impl TubeAccountStore {
             |r| r.get(0),
         )?;
         Ok(rows.collect::<Result<HashSet<_>, _>>()?)
+    }
+
+    /// Those of `video_ids` that must not be suggested: marked "Not interested", liked or saved,
+    /// whenever that was. Watched videos are checked against the history instead.
+    pub fn settled_among(&self, user_id: &str, video_ids: &[String]) -> ApiResult<HashSet<String>> {
+        let mut settled = self.rejected_among(user_id, video_ids)?;
+        if video_ids.is_empty() {
+            return Ok(settled);
+        }
+        let conn = self.db().conn()?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT i.video_id FROM tube_playlists p
+             JOIN tube_playlist_items i ON i.playlist_id = p.id
+             WHERE p.user_id = ?1 AND p.kind IN ('liked', 'watch_later')
+               AND i.video_id IN (SELECT value FROM json_each(?2))",
+        )?;
+        let rows = stmt.query_map(
+            params![user_id, super::account::json_ids(video_ids)?],
+            |r| r.get(0),
+        )?;
+        for id in rows {
+            settled.insert(id?);
+        }
+        Ok(settled)
     }
 
     /// Forgets everything learned. History, likes and subscriptions stay, but whatever they
@@ -612,7 +677,11 @@ impl TubeAccountStore {
              JOIN users u ON u.id = w.user_id
              LEFT JOIN tube_prefs p ON p.user_id = w.user_id
              LEFT JOIN tube_taste_resets r ON r.user_id = w.user_id
-             WHERE w.completed = 1 AND w.watched_at >= ?2 AND w.duration_secs > 0
+             WHERE w.completed = 1 AND w.watched_at >= ?2
+               -- An import marks a video as finished whatever they watched of it here.
+               AND w.duration_secs > 0
+               AND (w.position_secs >= w.duration_secs * 0.9
+                    OR (w.duration_secs >= 120 AND w.duration_secs - w.position_secs < 30))
                AND w.user_id <> ?1
                AND (p.prefs_json IS NULL OR (
                     json_valid(p.prefs_json)
@@ -765,7 +834,7 @@ mod tests {
         assert_eq!(event(&store, "u1", 1, 60), None, "may still be playing");
         let left = event(&store, "u1", 1, STILL_WATCHING_SECS + 60).unwrap();
         assert!((left.enjoyed - 0.1).abs() < 0.01, "{}", left.enjoyed);
-        assert_eq!(left.kind, EventKind::Choice);
+        assert_eq!(left.kind, EventKind::Watched);
     }
 
     #[test]
@@ -835,7 +904,6 @@ mod tests {
             .unwrap();
         let rejected = event(&store, "u1", 1, DAY).unwrap();
         assert_eq!((rejected.enjoyed, rejected.weight), (0.0, 3.0));
-        assert!(store.taste_history("u1").unwrap().is_settled(&vid(1)));
         assert_eq!(
             store.rejected_among("u1", &[vid(1), vid(2)]).unwrap(),
             HashSet::from([vid(1)])
@@ -846,7 +914,7 @@ mod tests {
             .set_not_interested("u1", &facts(1), false, now + 6)
             .unwrap();
         assert_eq!(event(&store, "u1", 1, DAY).unwrap().enjoyed, 1.0);
-        assert!(!store.taste_history("u1").unwrap().is_settled(&vid(1)));
+        assert!(store.rejected_among("u1", &[vid(1)]).unwrap().is_empty());
     }
 
     #[test]
@@ -869,6 +937,38 @@ mod tests {
         }
         assert_eq!(event(&store, "u1", 1, 0).unwrap().enjoyed, 1.0);
         assert_eq!(event(&store, "u1", 2, 0).unwrap().enjoyed, 0.8);
+
+        // A reset forgets the lesson, but what they saved is still not worth suggesting.
+        store.reset_taste("u1", crate::tube::now_unix()).unwrap();
+        assert_eq!(event(&store, "u1", 1, 0), None);
+        store
+            .set_not_interested("u1", &facts(3), true, NOW)
+            .unwrap();
+        let ids: Vec<String> = (1..=4).map(vid).collect();
+        assert_eq!(
+            store.settled_among("u1", &ids).unwrap(),
+            HashSet::from([vid(1), vid(2), vid(3)])
+        );
+        assert!(store.settled_among("u2", &ids).unwrap().is_empty());
+    }
+
+    #[test]
+    fn events_say_when_and_from_what_they_chose() {
+        let (_dir, store) = store();
+        let now = crate::tube::now_unix();
+        store.note_shown("u1", &[facts(1)], now - 900).unwrap();
+        store.note_opened("u1", &facts(1), now - 600).unwrap();
+        watch(&store, "u1", 1, 600.0);
+        let picked = event(&store, "u1", 1, DAY).unwrap();
+        assert_eq!((picked.kind, picked.suggested), (EventKind::Watched, true));
+        assert_eq!(picked.chosen_at, now - 600);
+        assert!(picked.at >= now);
+
+        // Shown days ago, then found again by searching: not picked from suggestions.
+        store.note_shown("u1", &[facts(2)], now - 3 * DAY).unwrap();
+        store.note_opened("u1", &facts(2), now - 600).unwrap();
+        watch(&store, "u1", 2, 600.0);
+        assert!(!event(&store, "u1", 2, DAY).unwrap().suggested);
     }
 
     #[test]
@@ -951,6 +1051,61 @@ mod tests {
     }
 
     #[test]
+    fn finishing_before_a_reset_does_not_colour_what_comes_after() {
+        let (_dir, store) = store();
+        watch(&store, "u1", 1, 600.0);
+        store
+            .reset_taste("u1", crate::tube::now_unix() + 1)
+            .unwrap();
+        // Opened again and left after 42 seconds. History has it as finished until then.
+        watch(&store, "u1", 1, 42.0);
+        let row = store.db().conn().unwrap().query_row(
+            "SELECT best_fraction FROM tube_signals WHERE user_id = 'u1'",
+            [],
+            |r| r.get::<_, f64>(0),
+        );
+        assert!((row.unwrap() - 0.07).abs() < 0.001);
+    }
+
+    #[test]
+    fn a_late_progress_report_cannot_bring_back_cleared_history() {
+        let (_dir, store) = store();
+        let part = WatchedPart {
+            video_id: &vid(1),
+            channel_id: CHANNEL,
+            title: "Video",
+            duration_secs: 600.0,
+            position_secs: 300.0,
+            completed: false,
+            first_report: true,
+        };
+        store.note_watched("u1", &part, NOW).unwrap();
+        assert_eq!(signal_count(&store, "u1"), 0);
+    }
+
+    #[test]
+    fn the_limit_drops_shown_videos_before_rejections() {
+        let (_dir, store) = store();
+        store
+            .set_not_interested("u1", &facts(1), true, NOW)
+            .unwrap();
+        store
+            .db()
+            .conn()
+            .unwrap()
+            .execute(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
+                 INSERT INTO tube_signals (user_id, video_id, shown_count, updated_at)
+                 SELECT 'u1', 'shown' || i, 1, ?2 + i FROM n",
+                params![MAX_SIGNALS_PER_USER + 50, NOW],
+            )
+            .unwrap();
+        store.note_opened("u1", &facts(2), NOW + DAY).unwrap();
+        assert_eq!(signal_count(&store, "u1"), MAX_SIGNALS_PER_USER + 1);
+        assert_eq!(store.rejected_among("u1", &[vid(1)]).unwrap().len(), 1);
+    }
+
+    #[test]
     fn old_and_excess_shown_rows_are_dropped() {
         let (_dir, store) = store();
         store.note_shown("u1", &[facts(1)], NOW).unwrap();
@@ -976,6 +1131,20 @@ mod tests {
         }
         watch(&store, "u3", 1, 100.0);
         assert!(popular("u5").is_empty(), "two finished, one gave up");
+        // An import that lists the video marks it as finished, but does not make it so.
+        let import = TubeImportHistoryRequest {
+            items: vec![TubeImportHistoryEntry {
+                video_id: vid(1),
+                title: "Video".into(),
+                channel_id: Some(CHANNEL.into()),
+                channel_name: None,
+                watched_at: super::super::unix_to_iso(now).unwrap(),
+            }],
+            batch_index: 0,
+            total_batches: 1,
+        };
+        store.import_history_batch("u3", &import).unwrap();
+        assert!(popular("u5").is_empty(), "imports do not count");
         watch(&store, "u3", 1, 600.0);
         assert_eq!(popular("u5"), vec![vid(1)]);
         assert!(popular("u1").is_empty(), "already watched it");
