@@ -673,6 +673,19 @@ async fn community_titles_can_be_asked_for_after_the_list() {
         let resp = alex.get(&format!("{BRANDING}?ids={ids}")).await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{ids}");
     }
+
+    // Lookups go to somebody else's service. One person asking without end is stopped, the others
+    // are not.
+    let mut status = StatusCode::OK;
+    for _ in 0..200 {
+        status = alex.get(&ask).await.status();
+        if status != StatusCode::OK {
+            break;
+        }
+    }
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    let sam = User::login(&srv, "sam", "demo").await;
+    assert_eq!(sam.get(&ask).await.status(), StatusCode::OK);
 }
 
 #[tokio::test]
