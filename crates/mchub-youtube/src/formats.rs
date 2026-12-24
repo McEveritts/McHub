@@ -5,6 +5,7 @@
 use crate::clients::ClientProfile;
 use crate::egress::validate_googlevideo_url;
 use crate::error::YouTubeError;
+use crate::live::LiveFacts;
 use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
@@ -437,7 +438,7 @@ impl MediaFormat {
         })
     }
 
-    fn bandwidth(&self) -> u64 {
+    pub(crate) fn bandwidth(&self) -> u64 {
         if self.bitrate > 0 {
             self.bitrate
         } else {
@@ -489,7 +490,7 @@ fn preferred_main_audio_key<'a>(
         .map(|f| (f.audio_track_key(), f.is_drc))
 }
 
-fn format_audio_label(f: &MediaFormat, is_drc: bool) -> String {
+pub(crate) fn format_audio_label(f: &MediaFormat, is_drc: bool) -> String {
     let base = f
         .audio_track
         .as_ref()
@@ -538,6 +539,9 @@ pub struct ExtractedPlayer {
     pub is_live: bool,
     #[serde(default)]
     pub is_upcoming: bool,
+    /// Set for broadcasts that are on air, or ended with their segments still being served.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live: Option<LiveFacts>,
     #[serde(default)]
     pub is_made_for_kids: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -657,40 +661,19 @@ impl FormatSelection {
     }
 }
 
-/// Filter, validate, deduplicate and rank formats. `max_height == 0` = uncapped.
-pub fn select_formats(formats: &[MediaFormat], max_height: u16) -> FormatSelection {
-    let mut selection = FormatSelection::default();
-    // Unknown codec families (e.g. IAMF immersive audio, `iamf.*`) are not
-    // MSE-playable in browsers; keep them out of the synthesized MPD.
-    let dash_codec = |f: &&MediaFormat| f.codec_family != CodecFamily::Other;
-
-    let mut video: Vec<MediaFormat> = formats
-        .iter()
-        .filter(|f| f.kind == FormatKind::VideoOnly && !f.is_otf && f.target_duration_sec.is_none())
-        .filter(dash_codec)
-        .filter(|f| f.has_valid_segment_base())
-        .cloned()
-        .collect();
+/// Applies the server's height cap (`0` = none) and sorts best first. The flag says whether
+/// anything was removed.
+pub(crate) fn cap_and_rank_video(
+    mut video: Vec<MediaFormat>,
+    max_height: u16,
+) -> (Vec<MediaFormat>, bool) {
+    let before = video.len();
     if max_height > 0 {
-        let cap = u32::from(max_height);
-        let before = video.len();
-        let within: Vec<MediaFormat> = video
-            .iter()
-            .filter(|f| f.quality_height().unwrap_or(0) <= cap)
-            .cloned()
-            .collect();
-        if within.is_empty() && !video.is_empty() {
-            // Cap below the smallest rung: keep the smallest rung only.
-            let min_h = video
-                .iter()
-                .filter_map(MediaFormat::quality_height)
-                .min()
-                .unwrap_or(0);
-            video.retain(|f| f.quality_height().unwrap_or(0) == min_h);
-        } else {
-            video = within;
-        }
-        selection.capped_by_max_height = video.len() < before;
+        let height = |f: &MediaFormat| f.quality_height().unwrap_or(0);
+        // A cap below the smallest rung keeps that rung.
+        let smallest = video.iter().map(height).min().unwrap_or(0);
+        let cap = u32::from(max_height).max(smallest);
+        video.retain(|f| height(f) <= cap);
     }
     video.sort_by(|a, b| {
         b.quality_height()
@@ -698,15 +681,16 @@ pub fn select_formats(formats: &[MediaFormat], max_height: u16) -> FormatSelecti
             .then(b.fps.cmp(&a.fps))
             .then(b.bandwidth().cmp(&a.bandwidth()))
     });
-    selection.video = video;
+    let capped = video.len() < before;
+    (video, capped)
+}
 
+/// One entry per `(itag, xtags)`, the default track first.
+pub(crate) fn dedupe_and_rank_audio<'a>(
+    formats: impl Iterator<Item = &'a MediaFormat>,
+) -> Vec<MediaFormat> {
     let mut audio: Vec<MediaFormat> = Vec::new();
-    for f in formats
-        .iter()
-        .filter(|f| f.kind == FormatKind::AudioOnly && !f.is_otf && f.target_duration_sec.is_none())
-        .filter(dash_codec)
-        .filter(|f| f.has_valid_segment_base())
-    {
+    for f in formats {
         if audio.iter().any(|a| a.itag == f.itag && a.xtags == f.xtags) {
             continue;
         }
@@ -715,21 +699,48 @@ pub fn select_formats(formats: &[MediaFormat], max_height: u16) -> FormatSelecti
         audio.push(f);
     }
     let main_audio_key = preferred_main_audio_key(audio.iter());
+    let is_main = |f: &MediaFormat| {
+        main_audio_key
+            .as_ref()
+            .is_some_and(|(k, drc)| f.audio_track_key() == *k && f.is_drc == *drc)
+    };
     audio.sort_by(|a, b| {
-        let a_main = main_audio_key
-            .as_ref()
-            .is_some_and(|(k, drc)| a.audio_track_key() == *k && a.is_drc == *drc);
-        let b_main = main_audio_key
-            .as_ref()
-            .is_some_and(|(k, drc)| b.audio_track_key() == *k && b.is_drc == *drc);
-        b_main
-            .cmp(&a_main)
+        is_main(b)
+            .cmp(&is_main(a))
             .then_with(|| a.is_drc.cmp(&b.is_drc))
             .then_with(|| audio_default_rank(b).cmp(&audio_default_rank(a)))
             .then_with(|| b.bandwidth().cmp(&a.bandwidth()))
             .then_with(|| a.audio_track_key().cmp(&b.audio_track_key()))
     });
-    selection.audio = audio;
+    audio
+}
+
+/// Filter, validate, deduplicate and rank formats. `max_height == 0` = uncapped.
+pub fn select_formats(formats: &[MediaFormat], max_height: u16) -> FormatSelection {
+    let mut selection = FormatSelection::default();
+    // Unknown codec families (e.g. IAMF immersive audio, `iamf.*`) are not
+    // MSE-playable in browsers; keep them out of the synthesized MPD.
+    let dash_codec = |f: &&MediaFormat| f.codec_family != CodecFamily::Other;
+
+    let on_demand = |f: &&MediaFormat| {
+        !f.is_otf && f.target_duration_sec.is_none() && f.has_valid_segment_base()
+    };
+
+    let video = formats
+        .iter()
+        .filter(|f| f.kind == FormatKind::VideoOnly)
+        .filter(dash_codec)
+        .filter(on_demand)
+        .cloned()
+        .collect();
+    (selection.video, selection.capped_by_max_height) = cap_and_rank_video(video, max_height);
+    selection.audio = dedupe_and_rank_audio(
+        formats
+            .iter()
+            .filter(|f| f.kind == FormatKind::AudioOnly)
+            .filter(dash_codec)
+            .filter(on_demand),
+    );
 
     let progressive: Vec<&MediaFormat> = formats
         .iter()
@@ -808,7 +819,7 @@ fn mpd_duration(secs: f64) -> String {
     format!("PT{secs:.3}S")
 }
 
-type XmlResult = std::io::Result<()>;
+pub(crate) type XmlResult = std::io::Result<()>;
 
 fn write_text_element(w: &mut Writer<Vec<u8>>, name: &str, text: &str) -> XmlResult {
     w.create_element(name)

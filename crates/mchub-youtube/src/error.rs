@@ -66,6 +66,7 @@ impl YouTubeError {
         match self {
             Self::InvalidInput(_) => 400,
             Self::NotFound(_) => 404,
+            Self::Playability { .. } if self.is_client_refusal() => 503,
             Self::Playability { .. } => 451,
             Self::BotCheck(_) | Self::RateLimited(_) => 503,
             Self::Network(_) | Self::InvalidUpstreamUrl(_) | Self::Parse(_) => 502,
@@ -84,9 +85,20 @@ impl YouTubeError {
     pub fn is_definitive(&self) -> bool {
         match self {
             Self::InvalidInput(_) | Self::NotFound(_) => true,
-            Self::Playability { status, .. } => status == "LIVE_STREAM_OFFLINE",
-            _ => false,
+            _ => self.is_live_offline(),
         }
+    }
+
+    /// "The page needs to be reloaded": how some clients answer for every broadcast. It is about
+    /// the client, not about the video.
+    pub fn is_client_refusal(&self) -> bool {
+        matches!(self, Self::Playability { reason, .. }
+            if reason.to_ascii_lowercase().contains("needs to be reloaded"))
+    }
+
+    /// The broadcast or premiere has not started, or is off the air for the moment.
+    pub fn is_live_offline(&self) -> bool {
+        matches!(self, Self::Playability { status, .. } if status == "LIVE_STREAM_OFFLINE")
     }
 
     /// Ranking used when aggregating failures across a client chain: the most
@@ -95,6 +107,7 @@ impl YouTubeError {
         match self {
             Self::InvalidInput(_) => 100,
             Self::NotFound(_) => 90,
+            Self::Playability { .. } if self.is_client_refusal() => 5,
             Self::Playability { .. } => 80,
             Self::BotCheck(_) => 70,
             Self::RateLimited(_) => 60,
