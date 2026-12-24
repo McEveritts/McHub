@@ -1,4 +1,4 @@
-use axum::http::StatusCode;
+use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use mchub_models::ApiErrorResponse;
@@ -19,6 +19,9 @@ pub enum ApiError {
     UnprocessableEntity(String),
     #[error("{0}")]
     TooManyRequests(String),
+    /// [`Self::TooManyRequests`] that also tells the client when to come back.
+    #[error("{message}")]
+    RetryAfter { secs: u64, message: String },
     #[error("{0}")]
     BadGateway(String),
     #[error("{0}")]
@@ -52,7 +55,7 @@ impl ApiError {
             Self::NotFound(_) => StatusCode::NOT_FOUND,
             Self::Conflict(_) => StatusCode::CONFLICT,
             Self::UnprocessableEntity(_) => StatusCode::UNPROCESSABLE_ENTITY,
-            Self::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
+            Self::TooManyRequests(_) | Self::RetryAfter { .. } => StatusCode::TOO_MANY_REQUESTS,
             Self::BadGateway(_) => StatusCode::BAD_GATEWAY,
             Self::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
@@ -69,7 +72,7 @@ impl ApiError {
             Self::NotFound(_) => "not_found",
             Self::Conflict(_) => "conflict",
             Self::UnprocessableEntity(_) => "unprocessable_entity",
-            Self::TooManyRequests(_) => "too_many_requests",
+            Self::TooManyRequests(_) | Self::RetryAfter { .. } => "too_many_requests",
             Self::BadGateway(_) => "bad_gateway",
             Self::ServiceUnavailable(_) => "service_unavailable",
             Self::PayloadTooLarge(_) => "payload_too_large",
@@ -85,6 +88,10 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let status = self.status_code();
         let code = self.code().to_string();
+        let retry_after = match self {
+            Self::RetryAfter { secs, .. } => Some([(header::RETRY_AFTER, secs.to_string())]),
+            _ => None,
+        };
         let client_message = match self {
             Self::Internal(ref internal_msg) => {
                 tracing::error!(error = %internal_msg, "Internal server error");
@@ -110,7 +117,7 @@ impl IntoResponse for ApiError {
             error: client_message,
             code,
         };
-        (status, Json(body)).into_response()
+        (status, retry_after, Json(body)).into_response()
     }
 }
 

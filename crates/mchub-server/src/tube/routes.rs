@@ -565,6 +565,25 @@ pub fn manifest_url(video_id: &str) -> String {
     format!("/api/hub/tube/watch/{video_id}/manifest.mpd")
 }
 
+/// Counts a video that has to be extracted against what one person may have extracted. Without
+/// it somebody could queue up so many that everybody else waits behind them.
+pub(super) fn admit_extraction(
+    state: &AppState,
+    user_id: &str,
+    video_id: &str,
+    refresh: bool,
+) -> ApiResult<()> {
+    let tube = &state.tube;
+    if !refresh && !tube.engine.needs_extraction(video_id) {
+        return Ok(());
+    }
+    let counted = tube.extraction_limiter.check_and_record(user_id);
+    counted.map_err(|secs| ApiError::RetryAfter {
+        secs,
+        message: format!("Too many videos; try again in {secs}s"),
+    })
+}
+
 async fn watch_handler(
     State(state): AppStateRef,
     auth: TubeAuthUser,
@@ -585,6 +604,7 @@ async fn watch_handler(
             None,
         )
     } else {
+        admit_extraction(&state, &auth.user_id, &video_id, refresh)?;
         // Begun together with the extraction, so usually through by the time it is.
         let lookups = extras::look_up(&state, &video_id, &prefs);
         let engine = &state.tube.engine;
@@ -838,6 +858,7 @@ async fn play_handler(
         resp = demo_watch_response(&state, &viewer.prefs, &video_id)?;
         viewer
     } else {
+        admit_extraction(&state, &auth.user_id, &video_id, false)?;
         let extraction = state.tube.engine.extract_play(&video_id, Lane::Playback);
         let ((viewer, lookups), watch) = tokio::join!(viewer, extraction);
         let watch = watch.map_err(map_yt_error)?;
@@ -874,6 +895,7 @@ async fn manifest_handler(
             "Demo videos play progressively; no DASH manifest".into(),
         ));
     }
+    admit_extraction(&state, &auth.user_id, &video_id, false)?;
     let mut watch = state
         .tube
         .engine

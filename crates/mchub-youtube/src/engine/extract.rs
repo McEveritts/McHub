@@ -183,6 +183,13 @@ impl YouTubeEngine {
         self.inner.watches.get(&video_id.to_string())
     }
 
+    /// Whether [`Self::extract_play`] would ask YouTube for this video, rather than know it or
+    /// join somebody who is asking already.
+    pub fn needs_extraction(&self, video_id: &str) -> bool {
+        let inner = &self.inner;
+        inner.known(video_id).is_none() && !inner.play_flight.is_running(&video_id.to_string())
+    }
+
     /// Housekeeping that would otherwise be done in a viewer's request. Call it at startup and
     /// every few minutes.
     pub async fn upkeep(&self) {

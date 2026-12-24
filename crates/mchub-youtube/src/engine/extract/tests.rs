@@ -304,6 +304,29 @@ async fn a_hanging_next_is_waited_for_only_so_long() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn only_the_first_to_ask_needs_an_extraction() {
+    let fake = youtube();
+    let engine = engine_on(&fake);
+    assert!(engine.needs_extraction(VID));
+    let first = {
+        let engine = engine.clone();
+        tokio::spawn(async move { engine.extract_play(VID, Lane::Playback).await })
+    };
+    tokio::time::sleep(ms(100)).await;
+    assert!(!engine.needs_extraction(VID), "on its way");
+    first.await.unwrap().unwrap();
+    assert!(!engine.needs_extraction(VID), "known");
+
+    // Nor does a video that has just been found to be unplayable.
+    fake.say(FIRST, ms(100), Answer::Json(unavailable()));
+    let other = "AbCdEfGhIj0";
+    assert!(engine.extract_play(other, Lane::Playback).await.is_err());
+    assert!(!engine.needs_extraction(other));
+    tokio::time::sleep(REFUSAL_TTL).await;
+    assert!(engine.needs_extraction(other));
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_unplayable_video_is_reported_at_once_and_not_asked_for_twice() {
     let fake = youtube();
     fake.say(FIRST, ms(100), Answer::Json(unavailable()));

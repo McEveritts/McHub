@@ -401,6 +401,57 @@ async fn without_sponsorblock_the_other_services_are_still_heard() {
 }
 
 #[tokio::test]
+async fn one_person_can_only_have_so_many_videos_extracted() {
+    let server = spawn_server(true).await;
+    let get = |path: String| {
+        let request = server.request(Method::GET, &format!("/api/hub/tube/{path}"));
+        async { request.send().await.unwrap() }
+    };
+    let limiter = &server.state.tube.extraction_limiter;
+    for _ in 0..58 {
+        limiter.record("u1");
+    }
+    // Whatever is asked about a video that is known costs nothing.
+    let known = [
+        format!("play/{VID}"),
+        format!("watch/{VID}"),
+        format!("watch/{VID}/manifest.mpd"),
+        format!("captions/{VID}/en"),
+    ];
+    for path in known.iter().cycle().take(12) {
+        assert_eq!(get(path.clone()).await.status(), StatusCode::OK, "{path}");
+    }
+    // A player whose streams ran out gets new ones.
+    let refresh = format!("watch/{VID}?refresh=1");
+    assert_eq!(get(refresh.clone()).await.status(), StatusCode::OK);
+    assert_eq!(server.youtube.count("player"), 2);
+
+    for path in [
+        refresh,
+        "play/AbCdEfGhIj0".into(),
+        "watch/AbCdEfGhIj0".into(),
+        "watch/AbCdEfGhIj0/manifest.mpd".into(),
+        "captions/AbCdEfGhIj0/en".into(),
+    ] {
+        let resp = get(path.clone()).await;
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS, "{path}");
+        let wait: u64 = resp.headers()["retry-after"]
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((1..=60).contains(&wait), "{wait}");
+        let error: Value = resp.json().await.unwrap();
+        assert_eq!(error["code"], "too_many_requests");
+    }
+    assert_eq!(server.youtube.count("player"), 2);
+    for path in known {
+        assert_eq!(get(path.clone()).await.status(), StatusCode::OK, "{path}");
+    }
+    assert!(limiter.check_only("somebody else").is_ok());
+}
+
+#[tokio::test]
 async fn watch_brings_along_what_answers_in_time() {
     let server = spawn_server(true).await;
     let path = format!("/api/hub/tube/watch/{VID}");

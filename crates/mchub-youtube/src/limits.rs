@@ -641,6 +641,12 @@ where
             .len()
     }
 
+    /// Whether work for `key` is under way.
+    pub fn is_running(&self, key: &K) -> bool {
+        let map = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+        map.contains_key(key)
+    }
+
     /// Joins the work for `key` or starts it with `make()`, without waiting for it. Needs a
     /// Tokio runtime.
     pub fn start<F, Fut>(&self, key: K, make: F) -> Flight<V>
