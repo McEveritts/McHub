@@ -381,10 +381,32 @@ pub struct TubeWatchResponse {
     /// Set for broadcasts that are on air or just ended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live: Option<TubeLiveInfo>,
-    /// `GET /play/{id}` answers with everything playback needs and nothing else. The rest of the
-    /// page (related videos, counts, playlists) follows from `GET /watch/{id}`.
+    /// Only what playback needs. The rest of the page (related videos, counts, playlists)
+    /// follows from `GET /watch/{id}`. Always set by `GET /play/{id}`; set by `/watch` when
+    /// YouTube did not deliver the rest, in which case asking again later tries again.
     #[serde(default)]
     pub partial: bool,
+    /// What the community has to say about this video (sponsor segments, title and thumbnail,
+    /// dislikes) was still being looked up. `GET /segments/{id}` has it a moment later.
+    #[serde(default)]
+    pub extras_pending: bool,
+}
+
+/// `GET /segments/{id}`: what the community has to say about a video, as far as the viewer's
+/// preferences ask for it.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct TubeSegmentsResponse {
+    pub video_id: String,
+    #[serde(default)]
+    pub segments: Vec<SponsorSegment>,
+    #[serde(default)]
+    pub ssai_suspected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dislike_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dearrow_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dearrow_thumbnail_url: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

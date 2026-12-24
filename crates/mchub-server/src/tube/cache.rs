@@ -639,8 +639,12 @@ impl TubeCache {
 
     // ----- visitor session -------------------------------------------------------------------
 
-    /// Returns the persisted `visitorData` when younger than `max_age_secs`.
-    pub fn get_visitor_data(&self, max_age_secs: i64, now: i64) -> ApiResult<Option<String>> {
+    /// The persisted `visitorData` and when it was minted, if younger than `max_age_secs`.
+    pub fn get_visitor_data(
+        &self,
+        max_age_secs: i64,
+        now: i64,
+    ) -> ApiResult<Option<(String, i64)>> {
         let conn = self.conn()?;
         let row: Option<(String, i64)> = conn
             .query_row(
@@ -649,9 +653,7 @@ impl TubeCache {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        Ok(row
-            .filter(|(_, updated)| now - updated < max_age_secs)
-            .map(|(data, _)| data))
+        Ok(row.filter(|(_, updated)| now - updated < max_age_secs))
     }
 
     pub fn set_visitor_data(&self, visitor_data: &str, now: i64) -> ApiResult<()> {
@@ -2323,8 +2325,8 @@ mod tests {
         let (_dir, cache) = temp_cache();
         cache.set_visitor_data("CgtWSVM", 100).unwrap();
         assert_eq!(
-            cache.get_visitor_data(50, 120).unwrap().as_deref(),
-            Some("CgtWSVM")
+            cache.get_visitor_data(50, 120).unwrap(),
+            Some(("CgtWSVM".to_string(), 100))
         );
         assert_eq!(cache.get_visitor_data(10, 120).unwrap(), None);
 

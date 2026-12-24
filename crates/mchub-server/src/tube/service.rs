@@ -11,11 +11,13 @@ use super::archive::{
 use super::cache::{ThumbDiskCache, TubeCache};
 use super::classify::ImportClassifier;
 use super::dearrow::BrandingClient;
+use super::extras::ExtrasFlights;
 use super::for_you::ForYouCache;
 use super::live::LiveHub;
 use super::media_cache::MediaCache;
 use super::party::TubePartyHub;
 use super::pot_helper::PotHelperStatus;
+use super::prefetch::Prefetches;
 use super::sponsorblock::SponsorBlockClient;
 use super::{demo, now_unix};
 use crate::auth::{extract_session_token_ref, AuthUser};
@@ -612,6 +614,8 @@ pub struct TubeService {
     pub account: TubeAccountStore,
     pub sponsorblock: SponsorBlockClient,
     pub branding: BrandingClient,
+    pub extras: ExtrasFlights,
+    pub prefetches: Prefetches,
     pub party: TubePartyHub,
     pub archive: TubeArchiveStore,
     pub import_classifier: ImportClassifier,
@@ -680,26 +684,19 @@ fn build_engine(cfg: &TubeConfig) -> anyhow::Result<YouTubeEngine> {
     }
 }
 
-/// Seeds `visitorData` from `tube-cache.sqlite` (bracketing its age conservatively) and
-/// persists every rotation back to it.
+/// A persisted visitor session older than this is not worth picking up again.
+const VISITOR_MAX_AGE_SECS: i64 = 23 * 3_600;
+
+/// Seeds `visitorData` from `tube-cache.sqlite` and persists every rotation back to it.
 fn wire_visitor_session(engine: &YouTubeEngine, cache: &TubeCache) {
-    let now = now_unix();
-    for window in [3_600_i64, 6 * 3_600, 12 * 3_600, 23 * 3_600] {
-        match cache.get_visitor_data(window, now) {
-            Ok(Some(data)) => {
-                let seeded_at = Utc
-                    .timestamp_opt(now - window, 0)
-                    .single()
-                    .unwrap_or_else(Utc::now);
-                engine.visitor_session().seed_visitor_data(&data, seeded_at);
-                break;
-            }
-            Ok(None) => continue,
-            Err(err) => {
-                tracing::debug!(error = %err, "Failed to read persisted visitorData");
-                break;
+    match cache.get_visitor_data(VISITOR_MAX_AGE_SECS, now_unix()) {
+        Ok(Some((data, updated_at))) => {
+            if let Some(at) = Utc.timestamp_opt(updated_at, 0).single() {
+                engine.visitor_session().seed_visitor_data(&data, at);
             }
         }
+        Ok(None) => {}
+        Err(err) => tracing::debug!(error = %err, "Failed to read persisted visitorData"),
     }
     let persist_cache = cache.clone();
     engine.visitor_session().set_persist_callback(Arc::new(
@@ -763,6 +760,8 @@ impl TubeService {
             account: TubeAccountStore::new(db.clone(), crypto.clone()),
             sponsorblock: SponsorBlockClient::from_config(http.clone(), tube_cfg),
             branding: BrandingClient::from_config(http, tube_cfg, crypto),
+            extras: ExtrasFlights::default(),
+            prefetches: Prefetches::default(),
             party: TubePartyHub::new(),
             archive: TubeArchiveStore::new(db),
             import_classifier: ImportClassifier::default(),

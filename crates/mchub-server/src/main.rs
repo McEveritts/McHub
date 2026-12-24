@@ -113,6 +113,10 @@ async fn run_server() -> anyhow::Result<()> {
         state.clone(),
         shutdown_rx.clone(),
     ));
+    let tube_upkeep_handle = tokio::spawn(mchub_server::tube::upkeep::run_upkeep(
+        state.clone(),
+        shutdown_rx.clone(),
+    ));
     let pot_helper_handle = tokio::spawn(mchub_server::tube::pot_helper::run_pot_helper(
         state.clone(),
         shutdown_rx.clone(),
@@ -365,6 +369,7 @@ async fn run_server() -> anyhow::Result<()> {
         updater_handle,
         tube_feed_handle,
         tube_classifier_handle,
+        tube_upkeep_handle,
         pot_helper_handle
     );
     let tube_cache = shutdown_state.tube.cache.clone();

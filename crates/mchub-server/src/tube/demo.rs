@@ -1324,6 +1324,7 @@ pub fn demo_watch(crypto: &Crypto, video_id: &str) -> Option<TubeWatchResponse> 
         up_next_id: None,
         live: None,
         partial: false,
+        extras_pending: false,
         video: summary,
     })
 }

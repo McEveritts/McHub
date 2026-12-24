@@ -189,6 +189,7 @@ impl ExtractedWatch {
             up_next_id: None,
             live: None,
             partial: !self.complete,
+            extras_pending: false,
         }
     }
 }
