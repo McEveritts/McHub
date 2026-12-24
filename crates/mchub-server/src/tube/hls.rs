@@ -39,6 +39,7 @@ use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::{watch, Semaphore};
+use tokio::task::JoinHandle;
 use tower_http::compression::CompressionLayer;
 use url::Url;
 
@@ -1058,7 +1059,7 @@ async fn segment_mime(body: &Arc<SharedBody>, kind: HlsKind) -> &'static str {
 }
 
 /// Waits for the end of a transfer.
-async fn finished(body: &Arc<SharedBody>) -> Result<(), MediaFetchError> {
+pub(super) async fn finished(body: &Arc<SharedBody>) -> Result<(), MediaFetchError> {
     let mut rest = std::pin::pin!(body.read(0, None));
     while let Some(chunk) = rest.next().await {
         chunk?;
@@ -1066,20 +1067,19 @@ async fn finished(body: &Arc<SharedBody>) -> Result<(), MediaFetchError> {
     Ok(())
 }
 
-/// Starts fetching what a player opening `watch` over HLS asks for first. Returns at once.
-pub fn warm(state: &Arc<AppState>, watch: &ExtractedWatch) {
-    let Some(url) = watch
+/// Starts fetching what a player opening `watch` over HLS asks for first. Returns the running
+/// task at once.
+pub fn warm(state: &Arc<AppState>, watch: &ExtractedWatch) -> Option<JoinHandle<()>> {
+    let url = watch
         .player
         .hls_manifest_url
         .as_deref()
-        .and_then(|u| validate_hls_manifest_url(u).ok())
-    else {
-        return;
-    };
+        .and_then(|u| validate_hls_manifest_url(u).ok())?;
     let hub = state.tube.hls.clone();
     let video_id = watch.video_id();
     let broadcast = hub.broadcast(video_id, run_of(&url, video_id).as_deref());
-    tokio::spawn(async move { hub.prepare(&broadcast).await });
+    let task = tokio::spawn(async move { hub.prepare(&broadcast).await });
+    Some(task)
 }
 
 // =============================================================================================

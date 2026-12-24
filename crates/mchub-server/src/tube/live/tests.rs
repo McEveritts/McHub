@@ -729,7 +729,7 @@ async fn caption_segments_arrive_as_webvtt() {
 async fn warming_up_fetches_what_the_player_starts_with() {
     let script = Script::running(1000);
     let broadcast = script.broadcast();
-    broadcast.warm().await;
+    broadcast.warm(&Semaphore::new(MAX_WARMING)).await;
     // Behind the newest by the usual delay: the default sound and what a slow and a fast
     // connection begin with.
     for wanted in [
@@ -739,6 +739,45 @@ async fn warming_up_fetches_what_the_player_starts_with() {
     }
     broadcast.segment(PICTURE, 996).await.unwrap();
     assert_eq!(script.calls("160 996"), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn warming_up_many_broadcasts_has_one_limit() {
+    let script = Script::running(1000);
+    let broadcasts: Vec<_> = (0..10).map(|_| script.broadcast()).collect();
+    let slots = Semaphore::new(MAX_WARMING);
+    futures::future::join_all(broadcasts.iter().map(|b| b.warm(&slots))).await;
+    let media: usize = ["137", "140", "160", "247"]
+        .map(|id| script.calls(id))
+        .iter()
+        .sum();
+    assert_eq!(media, MAX_WARMING);
+    assert_eq!(slots.available_permits(), MAX_WARMING);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_guess_costs_one_look() {
+    let script = Script::irregular();
+    let broadcast = script.broadcast();
+    broadcast.glance().await;
+    assert!(broadcast.outlook().is_some(), "ready for whoever opens it");
+    let looked = script.log.lock().unwrap().len();
+    assert!(looked <= 8, "{:?}", script.log);
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    let log = script.log.lock().unwrap().clone();
+    let media = log
+        .iter()
+        .any(|l| !matches!(l.split(' ').next(), Some("HEAD" | "probe" | "playlist")));
+    assert!(!media && log.len() <= looked + 4, "{log:?}");
+    assert_eq!(broadcast.outlook(), None, "nobody came");
+
+    // It is followed as usual when somebody opens it after all.
+    broadcast.glance().await;
+    script.forget();
+    let first = listed(&manifest(&broadcast).await).0;
+    assert_eq!(script.log.lock().unwrap().len(), 0, "all of it was known");
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert!(listed(&manifest(&broadcast).await).0 < first);
 }
 
 #[tokio::test(start_paused = true)]
@@ -770,6 +809,28 @@ async fn the_hub_keeps_one_view_per_run_and_forgets_the_oldest() {
     }
     assert_eq!(hub.lock().len(), MAX_BROADCASTS);
     assert!(hub.get(VIDEO).is_none() && hub.get("video127").is_some());
+}
+
+#[tokio::test]
+async fn a_guess_keeps_its_turn_until_the_look_is_over() {
+    let temp = tempfile::tempdir().unwrap();
+    let addr = SocketAddr::from(([127, 0, 0, 1], 0));
+    let config = Config::default_for_tests(addr, temp.path().join("data"), temp.path().into());
+    let state = AppState::new(config).unwrap();
+    let script = Script::running(1000);
+    let hub = &state.tube.live;
+    let broadcast = hub.open(VIDEO, source(0, 9000, true, true), |_| script.broadcast());
+    let watch = ExtractedWatch {
+        player: player(0, 9000, true, true),
+        selection: Default::default(),
+        audio_tracks: Vec::new(),
+        qualities: Vec::new(),
+        client_profile: profile(),
+        complete: false,
+    };
+    crate::tube::warm::warm_guess(&state, &watch, &Default::default(), 0.0).await;
+    assert!(broadcast.outlook().is_some());
+    assert_eq!(script.calls("1"), 0, "no pictures and no sound for a guess");
 }
 
 #[tokio::test]

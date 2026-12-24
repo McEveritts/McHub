@@ -33,6 +33,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
+use tokio::sync::Semaphore;
 use tower_http::compression::CompressionLayer;
 use tower_http::CompressionLevel;
 
@@ -48,11 +49,22 @@ const FORGET_AFTER: Duration = Duration::from_secs(30 * 60);
 const SEGMENT_CACHE: &str = "private, max-age=14400, immutable";
 /// Rewind window announced before the broadcast has been looked at.
 const USUAL_WINDOW_SECS: f64 = 3600.0;
+/// Segments fetched at once, over all broadcasts, before a player asks for them.
+const MAX_WARMING: usize = 12;
 
 /// Every broadcast somebody is watching.
-#[derive(Default)]
 pub struct LiveHub {
     broadcasts: Mutex<HashMap<String, Arc<Broadcast>>>,
+    warming: Arc<Semaphore>,
+}
+
+impl Default for LiveHub {
+    fn default() -> Self {
+        Self {
+            broadcasts: Mutex::default(),
+            warming: Arc::new(Semaphore::new(MAX_WARMING)),
+        }
+    }
 }
 
 impl LiveHub {
@@ -214,7 +226,18 @@ pub fn warm(state: &Arc<AppState>, watch: &ExtractedWatch) -> bool {
     let Some(broadcast) = broadcast_of(state, watch) else {
         return false;
     };
-    tokio::spawn(async move { broadcast.warm().await });
+    let slots = Arc::clone(&state.tube.live.warming);
+    tokio::spawn(async move { broadcast.warm(&slots).await });
+    true
+}
+
+/// Looks at a broadcast that somebody may open in a moment, and returns when that is done:
+/// `false` when it cannot be played from here.
+pub async fn glance(state: &AppState, watch: &ExtractedWatch) -> bool {
+    let Some(broadcast) = broadcast_of(state, watch) else {
+        return false;
+    };
+    broadcast.glance().await;
     true
 }
 

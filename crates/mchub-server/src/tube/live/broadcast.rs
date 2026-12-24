@@ -6,6 +6,7 @@
 //! the polling there is; viewers only ever read what the tracker published.
 
 use super::origin::{Answer, Origin, Part, Representation, Source};
+use crate::tube::hls::finished;
 use crate::tube::media_cache::{Intent, MediaCache, MediaFetchError, SharedBody, Upstream};
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
@@ -19,7 +20,7 @@ use mchub_youtube::{ClientProfile, MediaFormat, SingleFlight, YouTubeError};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::Duration;
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
 use tokio::task::AbortHandle;
 use tokio::time::Instant;
 
@@ -37,6 +38,8 @@ const SHAKA_TOLERANCE_MS: u64 = 2_000;
 /// The tracker stops this long after the last request of a viewer. Players in a background tab
 /// may only get to run once a minute.
 const IDLE: Duration = Duration::from_secs(120);
+/// The same after a look at a broadcast that nobody opened yet, but may in a moment.
+const GLANCE_IDLE: Duration = Duration::from_secs(20);
 /// How long a manifest request waits for the first look at a broadcast.
 const READY_TIMEOUT: Duration = Duration::from_secs(15);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(6);
@@ -96,12 +99,16 @@ struct View {
     /// The timeline was begun while the broadcast was on air, so it may lack most of what the
     /// recording has.
     seen_on_air: bool,
+    /// Somebody opened the broadcast since the tracker started.
+    opened: bool,
     /// Unix time media time started over; players that joined earlier have to reload.
     restarted_at: i64,
 }
 
 struct Activity {
     last_seen: Instant,
+    /// The tracker goes on until then.
+    wanted_until: Instant,
     tracker: Option<AbortHandle>,
     /// Number of the newest tracker.
     trackers: u64,
@@ -208,11 +215,13 @@ impl Broadcast {
                 listed_at: Instant::now(),
                 ended: false,
                 seen_on_air: false,
+                opened: false,
                 restarted_at: 0,
             }),
             source: RwLock::new((0, Arc::new(source))),
             activity: Mutex::new(Activity {
                 last_seen: Instant::now(),
+                wanted_until: Instant::now(),
                 tracker: None,
                 trackers: 0,
             }),
@@ -266,8 +275,22 @@ impl Broadcast {
 
     /// Notes that somebody watches and makes sure the broadcast is being followed.
     pub fn watch(self: &Arc<Self>) {
+        self.follow_for(IDLE);
+        self.view
+            .send_if_modified(|view| !std::mem::replace(&mut view.opened, true));
+    }
+
+    /// Looks at a broadcast that somebody may open in a moment. Whoever does then gets the
+    /// manifest at once. Its segments are not worth fetching for a guess.
+    pub async fn glance(self: &Arc<Self>) {
+        self.follow_for(GLANCE_IDLE);
+        let _ = self.ready().await;
+    }
+
+    fn follow_for(self: &Arc<Self>, time: Duration) {
         let mut activity = lock(&self.activity);
         activity.last_seen = Instant::now();
+        activity.wanted_until = activity.wanted_until.max(activity.last_seen + time);
         let settled = {
             let view = self.view.borrow();
             view.ended && view.phase == Phase::Ready
@@ -275,7 +298,10 @@ impl Broadcast {
         if activity.tracker.is_some() || settled {
             return;
         }
-        self.view.send_modify(|view| view.phase = Phase::Starting);
+        self.view.send_modify(|view| {
+            view.phase = Phase::Starting;
+            view.opened = false;
+        });
         activity.trackers += 1;
         let number = activity.trackers;
         let me = Arc::clone(self);
@@ -420,8 +446,9 @@ impl Broadcast {
             .await
     }
 
-    /// Fetches what a player that opens the broadcast now asks for first.
-    pub async fn warm(self: &Arc<Self>) {
+    /// Fetches what a player that opens the broadcast now asks for first, as far as there are
+    /// free `slots` for it.
+    pub async fn warm(self: &Arc<Self>, slots: &Semaphore) {
         self.watch();
         if self.ready().await.is_err() {
             return;
@@ -443,7 +470,14 @@ impl Broadcast {
             .into_iter()
             .flat_map(|id| [(id.clone(), first), (id, first + 1)]);
         let opened = segments.map(|(id, seq)| async move {
-            if let Err(err) = self.open(&id, seq, Intent::Warm).await {
+            let Ok(_slot) = slots.try_acquire() else {
+                return;
+            };
+            let fetched = async {
+                let body = self.open(&id, seq, Intent::Warm).await?;
+                finished(&body).await
+            };
+            if let Err(err) = fetched.await {
                 tracing::debug!(video_id = %self.video_id, seq, error = %err, "live warm-up failed");
             }
         });
@@ -656,6 +690,8 @@ impl Broadcast {
             view.phase = Phase::Ready;
         });
         let backfill = async {
+            // Nobody rewinds a broadcast that was not opened.
+            let _ = self.view.subscribe().wait_for(|view| view.opened).await;
             if source.facts.dvr {
                 self.reach_back(window_ms(&source, 0) / 1000, BACKFILL_PROBES)
                     .await;
@@ -673,7 +709,7 @@ impl Broadcast {
         let mut asked = 0u32;
         let mut ask_after = Duration::ZERO;
         let mut renew_after = Instant::now();
-        while self.idle_for() < IDLE {
+        while Instant::now() < lock(&self.activity).wanted_until {
             let (generation, source) = self.current();
             if source.expires_at - Utc::now().timestamp() < RENEW_BEFORE_SECS
                 && Instant::now() >= renew_after
