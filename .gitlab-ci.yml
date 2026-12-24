@@ -22,6 +22,7 @@ variables:
 
 .rust_env: &rust_env
   before_script:
+    - ulimit -n 65536 2>/dev/null || ulimit -n "$(ulimit -Hn)" 2>/dev/null || true
     - |
       if command -v sccache >/dev/null 2>&1; then
         export RUSTC_WRAPPER="$(command -v sccache)"
