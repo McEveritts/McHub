@@ -48,8 +48,12 @@ mime_guess.workspace = true
 http.workspace = true
 rustls.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
 [dev-dependencies]
 blake2 = "0.11"
 ring = "0.17"
 tempfile = "3.14"
+tokio = { workspace = true, features = ["test-util"] }
 tokio-tungstenite = "0.30"

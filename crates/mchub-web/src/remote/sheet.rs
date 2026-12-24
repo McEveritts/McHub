@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use gloo_timers::callback::{Interval, Timeout};
 use leptos::portal::Portal;
 use leptos::prelude::*;
+use mchub_models::text::strip_prefix_ci;
 use mchub_models::{
     player_paths, RemoteActionResponse, RemoteCommandRequest, RemotePlayRequest,
     RemoteSessionTarget, RemoteSessionsResponse,
@@ -42,8 +43,8 @@ fn active_fullscreen_element() -> Option<web_sys::Element> {
 
 fn clean_tv_app_name(raw: &str) -> String {
     let trimmed = raw.trim();
-    if trimmed.len() > 9 && trimmed[..9].eq_ignore_ascii_case("jellyfin ") {
-        let rest = trimmed[9..].trim();
+    if let Some(rest) = strip_prefix_ci(trimmed, "jellyfin ") {
+        let rest = rest.trim();
         if !rest.is_empty() {
             return rest.to_string();
         }
@@ -1001,5 +1002,19 @@ pub(super) fn RemoteSheet(
                 .into_any(),
             }}
         </Show>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clean_tv_app_name;
+
+    #[test]
+    fn tv_names_lose_only_the_jellyfin_prefix() {
+        assert_eq!(clean_tv_app_name("Jellyfin Android TV"), "Android TV");
+        assert_eq!(clean_tv_app_name("jellyfin Телевизор"), "Телевизор");
+        for name in ["Гостиная ТВ", "リビングのテレビ", "Télé", "Jellyfin"] {
+            assert_eq!(clean_tv_app_name(name), name);
+        }
     }
 }

@@ -30,7 +30,7 @@ futures = "0.3"
 tokio = { version = "1.43", features = ["full"] }
 axum = { version = "0.8", features = ["ws", "macros"] }
 tower = { version = "0.5", features = ["util"] }
-tower-http = { version = "0.7", features = ["fs", "limit", "trace", "set-header", "compression-gzip", "compression-br"] }
+tower-http = { version = "0.7", features = ["fs", "limit", "trace", "set-header", "compression-gzip", "compression-br", "catch-panic"] }
 rusqlite = { version = "0.41.1", features = ["bundled", "chrono", "fallible_uint"] }
 r2d2 = "0.8"
 r2d2_sqlite = "0.36"
@@ -51,13 +51,14 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 thiserror = "2.0"
 anyhow = "1.0"
 dotenvy = "0.15"
+rustix = { version = "1.1", default-features = false, features = ["std", "process"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream", "gzip", "brotli", "deflate"] }
 bytes = "1.9"
 mime_guess = "2.0"
 http = "1.1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rquickjs = { version = "0.15", default-features = false, features = ["std"] }
-quick-xml = { version = "0.42", features = ["serialize"] }
+quick-xml = { version = "0.43", features = ["serialize"] }
 regex = "1.13"
 
 # Frontend (WASM) dependencies
@@ -150,7 +151,8 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
-panic = "abort"
+# A crash ends one request or worker, not the server: see crates/mchub-server/src/supervisor.rs.
+panic = "unwind"
 
 [profile.wasm-release]
 inherits = "release"

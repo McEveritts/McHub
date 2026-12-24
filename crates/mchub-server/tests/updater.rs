@@ -2151,3 +2151,70 @@ async fn readiness_endpoint_requires_admin_and_returns_structured_checks() {
     assert_eq!(readiness.checks[2].status, UpdateReadinessStatus::Pass);
     assert_eq!(readiness.checks[3].status, UpdateReadinessStatus::Pass);
 }
+
+/// Runs `mchub-server release <args>` for an install below `dir` that does not exist, so it
+/// stops at the layout check: nothing is fetched, swapped or restarted. Returns what it printed.
+#[cfg(unix)]
+fn release_cli(dir: &std::path::Path, channel: &str, args: &[&str]) -> String {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_mchub-server"))
+        .arg("release")
+        .args(args)
+        .env_clear()
+        .env("MCHUB_UPDATE_CHANNEL", channel)
+        .env("MCHUB_UPDATE_ROOT_DIR", dir.join("root"))
+        .env("MCHUB_UPDATE_STATE_DIR", dir.join("state"))
+        .env("MCHUB_DATA_DIR", dir.join("data"))
+        .env("MCHUB_UPDATE_SERVICE_NAME", "mchub-test")
+        .env("MCHUB_UPDATE_SERVICE_USER", "nobody")
+        .output()
+        .expect("run release cli");
+    assert!(!out.status.success(), "there is no install to work on");
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn release_apply_uses_the_channel_setting_and_only_apply_needs_it_valid() {
+    let started = |dir: &std::path::Path| -> Vec<(UpdateOperationAction, Option<UpdateChannel>)> {
+        let Ok(receipts) = std::fs::read_dir(dir.join("state").join("receipts")) else {
+            return Vec::new();
+        };
+        receipts
+            .map(|entry| {
+                let raw = std::fs::read(entry.expect("receipt entry").path()).expect("receipt");
+                let op: UpdateOperationSummary = serde_json::from_slice(&raw).expect("summary");
+                (op.action, op.channel)
+            })
+            .collect()
+    };
+    let error = "MCHUB_UPDATE_CHANNEL must be one of: stable, nightly (got 'nightyl')";
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    release_cli(dir.path(), "nightly", &["apply"]);
+    assert_eq!(
+        started(dir.path()),
+        [(UpdateOperationAction::Apply, Some(UpdateChannel::Nightly))]
+    );
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let printed = release_cli(dir.path(), "nightyl", &["apply"]);
+    assert!(printed.contains(error), "{printed}");
+    assert!(started(dir.path()).is_empty(), "refused before it began");
+
+    let printed = release_cli(dir.path(), "nightyl", &["doctor"]);
+    assert!(
+        printed.contains(&format!("[FAIL] update_channel: {error}")),
+        "{printed}"
+    );
+
+    release_cli(dir.path(), "nightyl", &["rollback"]);
+    assert_eq!(
+        started(dir.path()),
+        [(UpdateOperationAction::Rollback, None)],
+        "a typo in the channel must not stop a rollback"
+    );
+}

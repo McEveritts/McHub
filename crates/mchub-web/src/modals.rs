@@ -4,8 +4,9 @@ use gloo_timers::future::TimeoutFuture;
 use leptos::prelude::*;
 use mchub_models::{
     Announcement, AnnouncementTone, CreateAnnouncementRequest, NotificationItem, NotificationKind,
-    NotificationReadResponse, QuickConnectAuthorizeRequest, QuickConnectAuthorizeResponse,
-    QuickConnectStatus, MAX_ANNOUNCEMENT_BODY_CHARS, MAX_ANNOUNCEMENT_TITLE_CHARS,
+    NotificationReadResponse, NotificationsResponse, QuickConnectAuthorizeRequest,
+    QuickConnectAuthorizeResponse, QuickConnectStatus, MAX_ANNOUNCEMENT_BODY_CHARS,
+    MAX_ANNOUNCEMENT_TITLE_CHARS,
 };
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
@@ -649,6 +650,47 @@ pub fn AnnouncementModal() -> impl IntoView {
     }
 }
 
+/// What a "mark read" took off the bell before the server confirmed it.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ClearedUnread {
+    ids: Vec<String>,
+    count: i64,
+}
+
+/// Marks `only` (or everything) read. The badge can count more than the list holds, so clearing
+/// everything takes the whole count and not just the listed rows.
+fn clear_unread(
+    list: &mut [NotificationItem],
+    unread: &mut i64,
+    only: Option<&str>,
+) -> ClearedUnread {
+    let mut ids = Vec::new();
+    for n in list.iter_mut() {
+        if !n.read && only.is_none_or(|id| n.id == id) {
+            n.read = true;
+            ids.push(n.id.clone());
+        }
+    }
+    let count = match only {
+        Some(_) => (*unread).min(ids.len() as i64),
+        None => *unread,
+    };
+    *unread -= count;
+    ClearedUnread { ids, count }
+}
+
+impl ClearedUnread {
+    /// Undoes `clear_unread`, adding to whatever arrived in the meantime.
+    fn restore(&self, list: &mut [NotificationItem], unread: &mut i64) {
+        for n in list.iter_mut() {
+            if self.ids.contains(&n.id) {
+                n.read = false;
+            }
+        }
+        *unread += self.count;
+    }
+}
+
 #[component]
 pub fn NotificationBell() -> impl IntoView {
     let ctx = crate::app();
@@ -678,41 +720,77 @@ pub fn NotificationBell() -> impl IntoView {
     });
     on_cleanup(move || outside_handle.remove());
 
-    let mark_one = move |item: NotificationItem| {
-        let id = item.id.clone();
-        let link = item.link_path.clone();
-        let was_unread = !item.read;
-        open.set(false);
+    // Clears the badge at once, and puts it back if the server didn't take the change.
+    let mark_read = move |only: Option<String>| {
+        let user_id = move || {
+            ctx.session
+                .try_with_untracked(|s| s.as_ref().map(|x| x.user.id.clone()))
+                .flatten()
+        };
+        let started_by = user_id();
+        let mut unread = ctx.unread_notifications.get_untracked();
+        let cleared = ctx
+            .notifications
+            .try_update(|list| clear_unread(list, &mut unread, only.as_deref()))
+            .unwrap_or_default();
+        ctx.unread_notifications.set(unread);
 
-        if was_unread {
-            ctx.notifications.update(|list| {
-                if let Some(n) = list.iter_mut().find(|n| n.id == id) {
-                    n.read = true;
+        spawn_local(async move {
+            let url = match only.as_deref() {
+                Some(id) => format!("/api/hub/notifications/{id}/read"),
+                None => "/api/hub/notifications/read-all".to_string(),
+            };
+            let err = match api_post_empty::<NotificationReadResponse>(&url).await {
+                Ok(res) => {
+                    // "Read all" always answers 0, which would hide one that arrived since.
+                    if only.is_some() {
+                        ctx.unread_notifications.try_set(res.unread_count);
+                    }
+                    return;
                 }
-            });
-            ctx.unread_notifications.update(|c| *c = (*c - 1).max(0));
-            spawn_local(async move {
-                let url = format!("/api/hub/notifications/{id}/read");
-                if let Ok(res) = api_post_empty::<NotificationReadResponse>(&url).await {
-                    ctx.unread_notifications.try_set(res.unread_count);
+                Err(err) => err,
+            };
+            if user_id() != started_by {
+                return;
+            }
+            let Some(mut unread) = ctx.unread_notifications.try_get_untracked() else {
+                return;
+            };
+            let _ = ctx
+                .notifications
+                .try_update(|list| cleared.restore(list, &mut unread));
+            let _ = ctx.unread_notifications.try_set(unread);
+            ctx.show_toast(
+                "bad",
+                format!("Couldn't mark notifications read: {}", err.message),
+            );
+
+            // The change may have gone through with only the answer lost, so ask what is unread.
+            // Skipped if the bell moved on while asking: this answer would be the older one.
+            if let Ok(fresh) =
+                api_get::<NotificationsResponse>("/api/hub/notifications?limit=30").await
+            {
+                if user_id() == started_by
+                    && ctx.unread_notifications.try_get_untracked() == Some(unread)
+                {
+                    let _ = ctx.unread_notifications.try_set(fresh.unread_count);
+                    let _ = ctx.notifications.try_set(fresh.notifications);
                 }
-            });
+            }
+        });
+    };
+
+    let mark_one = move |item: NotificationItem| {
+        open.set(false);
+        if !item.read {
+            mark_read(Some(item.id));
         }
-        ctx.navigate(&link);
+        ctx.navigate(&item.link_path);
     };
 
     let mark_all = move |_| {
-        ctx.notifications.update(|list| {
-            for n in list.iter_mut() {
-                n.read = true;
-            }
-        });
-        ctx.unread_notifications.set(0);
+        mark_read(None);
         crate::shell::schedule_popover_focus(open, popover_ref, Some(".mh-notif-item"));
-        spawn_local(async move {
-            let _ =
-                api_post_empty::<NotificationReadResponse>("/api/hub/notifications/read-all").await;
-        });
     };
 
     view! {
@@ -1026,5 +1104,83 @@ pub fn AnnouncementBanner(
                 })
             })
         }}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn notification(id: &str, read: bool) -> NotificationItem {
+        NotificationItem {
+            id: id.to_string(),
+            kind: NotificationKind::Mention,
+            title: id.to_string(),
+            body: String::new(),
+            link_path: "/discuss".to_string(),
+            actor: None,
+            read,
+            created_at: "2026-12-12T18:00:00Z".to_string(),
+        }
+    }
+
+    fn unread_ids(list: &[NotificationItem]) -> Vec<&str> {
+        list.iter()
+            .filter(|n| !n.read)
+            .map(|n| n.id.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn failed_mark_all_read_restores_badge_and_markers() {
+        // 40 unread on the server, of which the list holds two.
+        let before = vec![
+            notification("a", false),
+            notification("b", true),
+            notification("c", false),
+        ];
+        let mut list = before.clone();
+        let mut unread = 40;
+
+        let cleared = clear_unread(&mut list, &mut unread, None);
+        assert_eq!(unread, 0);
+        assert!(unread_ids(&list).is_empty());
+
+        cleared.restore(&mut list, &mut unread);
+        assert_eq!(unread, 40);
+        assert_eq!(list, before, "rows read before the click stay read");
+    }
+
+    #[test]
+    fn failed_mark_all_read_keeps_a_notification_that_arrived_meanwhile() {
+        let mut list = vec![notification("a", false), notification("b", false)];
+        let mut unread = 2;
+        let cleared = clear_unread(&mut list, &mut unread, None);
+
+        list.insert(0, notification("new", false));
+        unread += 1;
+
+        cleared.restore(&mut list, &mut unread);
+        assert_eq!(unread, 3);
+        assert_eq!(unread_ids(&list), ["new", "a", "b"]);
+    }
+
+    #[test]
+    fn failed_mark_one_read_restores_only_that_notification() {
+        let mut list = vec![notification("a", false), notification("b", false)];
+        let mut unread = 2;
+
+        let cleared = clear_unread(&mut list, &mut unread, Some("b"));
+        assert_eq!(unread, 1);
+        assert_eq!(unread_ids(&list), ["a"]);
+
+        cleared.restore(&mut list, &mut unread);
+        assert_eq!(unread, 2);
+        assert_eq!(unread_ids(&list), ["a", "b"]);
+
+        // Nothing to take off a badge that is already empty.
+        let mut none = 0;
+        assert_eq!(clear_unread(&mut list, &mut none, Some("a")).count, 0);
+        assert_eq!(none, 0);
     }
 }

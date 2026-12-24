@@ -40,6 +40,7 @@ use crate::config::Config;
 use crate::error::{ApiError, ApiResult};
 use crate::jellyfin;
 use crate::state::AppState;
+use crate::supervisor::contain;
 
 use self::container_hook::{
     dispatch_container_hook, ContainerHookDispatchRequest, ContainerHookError,
@@ -3332,10 +3333,14 @@ pub async fn github_release_webhook_handler(
             if should_spawn {
                 let state_clone = Arc::clone(&state);
                 tokio::spawn(async move {
-                    state_clone
-                        .updater
-                        .refresh_channel_cache(&state_clone.config, channel, true, false)
-                        .await;
+                    // Contained, so a crash still clears `webhook_refresh_in_flight` below.
+                    let refresh = state_clone.updater.refresh_channel_cache(
+                        &state_clone.config,
+                        channel,
+                        true,
+                        false,
+                    );
+                    contain("release webhook refresh", refresh).await;
                     state_clone
                         .updater
                         .cache

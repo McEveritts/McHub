@@ -20,6 +20,7 @@ use super::taste::{Candidate, EventKind, Taste, VideoFacts};
 use super::{demo, iso_to_unix, normalize_stored_img_url, now_unix};
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
+use crate::supervisor::contain;
 use axum::body::Bytes;
 use axum::extract::{Query, State};
 use axum::Json;
@@ -399,12 +400,10 @@ fn spawn_learn(state: &Arc<AppState>, user_id: &str) {
     let st = Arc::clone(state);
     let uid = user_id.to_string();
     tokio::spawn(async move {
-        let result = blocking(move || {
-            let result = learn_and_keep(&st, &uid);
-            st.tube.for_you.done_learning(&uid);
-            result
-        })
-        .await;
+        let (job_st, job_uid) = (Arc::clone(&st), uid.clone());
+        let result = blocking(move || learn_and_keep(&job_st, &job_uid)).await;
+        // Not inside the job: a crash there must not leave this person marked as being learned.
+        st.tube.for_you.done_learning(&uid);
         if let Err(err) = result {
             tracing::debug!(error = %err, "Could not learn from history");
         }
@@ -610,13 +609,15 @@ fn spawn_backfill(state: &Arc<AppState>, user_id: &str, enjoyed: &[String]) {
     let uid = user_id.to_string();
     let forgets = tube.for_you.forgets(user_id);
     tokio::spawn(async move {
-        match backfill(&st, &uid, forgets, recent).await {
-            Ok(0) => {}
-            Ok(lists) => {
+        // Contained, so a crash still clears `backfill_running` below.
+        let run = backfill(&st, &uid, forgets, recent);
+        match contain("related list backfill", run).await {
+            None | Some(Ok(0)) => {}
+            Some(Ok(lists)) => {
                 tracing::debug!(lists, "Fetched related lists for earlier videos");
                 st.tube.for_you.outdated(&uid);
             }
-            Err(err) => tracing::debug!(error = %err, "Related list backfill stopped"),
+            Some(Err(err)) => tracing::debug!(error = %err, "Related list backfill stopped"),
         }
         st.tube
             .for_you

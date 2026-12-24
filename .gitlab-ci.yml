@@ -43,10 +43,12 @@ wasm-and-dist:
   stage: verify
   <<: *rust_env
   script:
+    - python3 scripts/check_wasm_size.py --self-test
     - cargo check --locked -p mchub-web --target wasm32-unknown-unknown
     - cargo clippy --locked -p mchub-web --target wasm32-unknown-unknown --all-targets -- -D warnings
     - trunk build --release
     - test -f dist/index.html
+    - python3 scripts/check_wasm_size.py
   artifacts:
     name: "mchub-dist-${CI_COMMIT_SHORT_SHA}"
     paths:
@@ -63,3 +65,22 @@ security-audit:
   allow_failure: true
   script:
     - cargo audit
+
+# Opens the built app in a real browser against a demo-mode server. See e2e/README.md.
+browser-smoke:
+  stage: verify
+  <<: *rust_env
+  needs:
+    - wasm-and-dist
+  script:
+    - cargo build --locked -p mchub-server
+    - cd e2e
+    - npm ci --ignore-scripts --no-audit --no-fund
+    # Jobs share one machine, so each of the runner's slots gets its own port.
+    - MCHUB_E2E_PORT=$((28620 + CI_CONCURRENT_ID)) npx playwright test
+  artifacts:
+    name: "mchub-browser-smoke-${CI_COMMIT_SHORT_SHA}"
+    when: on_failure
+    paths:
+      - e2e/test-results/
+    expire_in: 7 days

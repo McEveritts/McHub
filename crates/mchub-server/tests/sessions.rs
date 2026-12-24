@@ -628,19 +628,28 @@ async fn session_lifecycle_list_revoke_one_revoke_others_ws_disconnect_and_isola
         .send()
         .await
         .expect("unthrottled me");
-    let after_refresh: AuthSessionsResponse = client
-        .get(srv.url("/api/hub/auth/sessions"))
-        .header(reqwest::header::COOKIE, &cookie_a)
-        .send()
-        .await
-        .expect("list after throttle reset")
-        .json()
-        .await
-        .expect("parse");
-    assert!(
-        after_refresh.sessions[0].last_seen_at > first_seen,
-        "last_seen_at should advance once throttle expires"
-    );
+    // That request saves last_seen_at in the background and doesn't wait for it, so list again
+    // until the save has landed.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let after_refresh: AuthSessionsResponse = client
+            .get(srv.url("/api/hub/auth/sessions"))
+            .header(reqwest::header::COOKIE, &cookie_a)
+            .send()
+            .await
+            .expect("list after throttle reset")
+            .json()
+            .await
+            .expect("parse");
+        if after_refresh.sessions[0].last_seen_at > first_seen {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "last_seen_at should advance once throttle expires"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 #[tokio::test]

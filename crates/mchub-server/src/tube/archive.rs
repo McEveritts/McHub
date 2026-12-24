@@ -7,12 +7,13 @@ use super::{clean_text, now_iso};
 use crate::config::TubeConfig;
 use crate::db::Db;
 use crate::error::{ApiError, ApiResult};
+use crate::supervisor::contain;
 use futures::future::BoxFuture;
 use mchub_models::{TubeArchiveJob, TubeArchiveRequest, TubeArchiveStatus};
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
@@ -22,6 +23,11 @@ pub const TUBE_ARCHIVE_DAILY_QUOTA: usize = 20;
 pub const TUBE_ARCHIVE_LIST_LIMIT: usize = 100;
 pub const TUBE_ARCHIVE_HOOK_TIMEOUT: Duration = Duration::from_secs(2 * 3_600);
 pub const TUBE_ARCHIVE_DEMO_DELAY: Duration = Duration::from_millis(1_500);
+/// How long a timed-out hook gets to clean up between being asked to stop and being killed.
+const HOOK_STOP_GRACE: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
+/// How long to wait for the rest of the output once the hook itself is gone. Something it left
+/// running in the background can hold the pipes open for as long as it likes.
+const HOOK_OUTPUT_WAIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 5 });
 const OUTPUT_TAIL_BYTES: usize = 8 * 1024;
 const MAX_DETAIL_CHARS: usize = 500;
 /// Kept well below Linux/macOS `NAME_MAX` (255 bytes) so appending ` [videoId].mp4.part`
@@ -382,26 +388,92 @@ fn contained_path(root: &Path, candidate: &Path) -> Option<PathBuf> {
     canonical.starts_with(root).then_some(canonical)
 }
 
-async fn read_tail<R: AsyncRead + Unpin>(mut reader: R) -> Vec<u8> {
-    let mut tail = Vec::new();
-    let mut buf = [0u8; 4096];
-    loop {
-        match reader.read(&mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                tail.extend_from_slice(&buf[..n]);
-                if tail.len() > OUTPUT_TAIL_BYTES * 2 {
-                    let cut = tail.len() - OUTPUT_TAIL_BYTES;
-                    tail.drain(..cut);
-                }
+/// The end of one output stream, readable while the stream is still open.
+#[derive(Clone, Default)]
+struct OutputTail(Arc<Mutex<Vec<u8>>>);
+
+impl OutputTail {
+    async fn fill<R: AsyncRead + Unpin>(self, reader: Option<R>) {
+        let Some(mut reader) = reader else { return };
+        let mut buf = [0u8; 4096];
+        while let Ok(n @ 1..) = reader.read(&mut buf).await {
+            let mut tail = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            tail.extend_from_slice(&buf[..n]);
+            if tail.len() > OUTPUT_TAIL_BYTES * 2 {
+                let cut = tail.len() - OUTPUT_TAIL_BYTES;
+                tail.drain(..cut);
             }
         }
     }
-    if tail.len() > OUTPUT_TAIL_BYTES {
-        let cut = tail.len() - OUTPUT_TAIL_BYTES;
-        tail.drain(..cut);
+
+    fn take(&self) -> Vec<u8> {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
     }
-    tail
+}
+
+/// A running hook, leading a process group of its own that also holds whatever it starts.
+/// Dropping it while the hook still runs kills the group.
+struct HookProcess {
+    child: tokio::process::Child,
+    /// Set only until the hook has been waited for. Until then the kernel cannot give its
+    /// number to another process, so signalling the group cannot reach anything else.
+    #[cfg(unix)]
+    group: Option<rustix::process::Pid>,
+}
+
+impl HookProcess {
+    fn spawn(cmd: &mut tokio::process::Command) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        cmd.process_group(0);
+        let child = cmd.kill_on_drop(true).spawn()?;
+        Ok(Self {
+            #[cfg(unix)]
+            group: child
+                .id()
+                .and_then(|id| rustix::process::Pid::from_raw(i32::try_from(id).ok()?))
+                // Group 1 would mean "every process" to `kill`.
+                .filter(|pid| *pid != rustix::process::Pid::INIT),
+            child,
+        })
+    }
+
+    async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        let status = self.child.wait().await;
+        #[cfg(unix)]
+        {
+            self.group = None;
+        }
+        status
+    }
+
+    /// Asks the whole group to stop, then kills what is left of it. The hook is only waited for
+    /// at the very end: it may well be gone before the processes it started.
+    async fn stop(mut self) {
+        #[cfg(unix)]
+        {
+            self.signal_group(rustix::process::Signal::TERM);
+            tokio::time::sleep(HOOK_STOP_GRACE).await;
+            self.signal_group(rustix::process::Signal::KILL);
+        }
+        #[cfg(not(unix))]
+        let _ = self.child.start_kill();
+        // Even a killed process can linger, for instance on a network mount that went away.
+        let _ = tokio::time::timeout(HOOK_OUTPUT_WAIT, self.wait()).await;
+    }
+
+    #[cfg(unix)]
+    fn signal_group(&self, signal: rustix::process::Signal) {
+        if let Some(group) = self.group {
+            let _ = rustix::process::kill_process_group(group, signal);
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for HookProcess {
+    fn drop(&mut self) {
+        self.signal_group(rustix::process::Signal::KILL);
+    }
 }
 
 fn tail_text(bytes: &[u8], max_chars: usize) -> String {
@@ -435,8 +507,7 @@ async fn run_hook(
         .env_clear()
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .stderr(Stdio::piped());
     if let Some((_, target_dir)) = target {
         cmd.arg(target_dir);
         cmd.env("MCHUB_TUBE_OUTPUT_DIR", target_dir);
@@ -456,33 +527,25 @@ async fn run_hook(
             if opts.audio_only { "1" } else { "0" },
         );
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to start archive hook: {e}"))?;
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    let stdout_task = tokio::spawn(async move {
-        match stdout {
-            Some(s) => read_tail(s).await,
-            None => Vec::new(),
-        }
-    });
-    let stderr_task = tokio::spawn(async move {
-        match stderr {
-            Some(s) => read_tail(s).await,
-            None => Vec::new(),
-        }
-    });
-    let status = match tokio::time::timeout(opts.hook_timeout, child.wait()).await {
+    let mut hook =
+        HookProcess::spawn(&mut cmd).map_err(|e| format!("Failed to start archive hook: {e}"))?;
+    let (stdout, stderr) = (OutputTail::default(), OutputTail::default());
+    let readers = futures::future::join(
+        tokio::spawn(stdout.clone().fill(hook.child.stdout.take())),
+        tokio::spawn(stderr.clone().fill(hook.child.stderr.take())),
+    );
+    let status = match tokio::time::timeout(opts.hook_timeout, hook.wait()).await {
         Ok(Ok(status)) => status,
         Ok(Err(e)) => return Err(format!("Archive hook failed: {e}")),
         Err(_) => {
-            let _ = child.kill().await;
+            hook.stop().await;
             return Err("Archive hook timed out".into());
         }
     };
-    let stdout = stdout_task.await.unwrap_or_default();
-    let stderr = stderr_task.await.unwrap_or_default();
+    // Past the limit the readers carry on by themselves, so a background process the hook left
+    // behind on purpose does not die writing to a closed pipe.
+    let _ = tokio::time::timeout(HOOK_OUTPUT_WAIT, readers).await;
+    let (stdout, stderr) = (stdout.take(), stderr.take());
     if !status.success() {
         let err_tail = tail_text(&stderr, 300);
         return Err(if err_tail.is_empty() {
@@ -709,7 +772,24 @@ pub fn spawn_archive_job(
     job: TubeArchiveJob,
     opts: ArchiveRunOptions,
 ) -> tokio::task::JoinHandle<TubeArchiveJob> {
-    tokio::spawn(async move { run_archive_job(&store, job, &opts).await })
+    tokio::spawn(async move {
+        if let Some(done) =
+            contain("archive job", run_archive_job(&store, job.clone(), &opts)).await
+        {
+            return done;
+        }
+        // Without this the job would count as running until the next restart.
+        persist_status(
+            &store,
+            &opts,
+            &job.id,
+            TubeArchiveStatus::Failed,
+            Some("Archiving crashed"),
+            None,
+        )
+        .await
+        .unwrap_or(job)
+    })
 }
 
 #[cfg(test)]
@@ -842,6 +922,36 @@ mod tests {
         assert!(done.detail.unwrap().contains("not configured"));
     }
 
+    struct CrashingDownloader;
+
+    impl TubeArchiveDownloader for CrashingDownloader {
+        fn download<'a>(
+            &'a self,
+            _job: &'a TubeArchiveJob,
+            _target_dir: &'a Path,
+            _audio_only: bool,
+        ) -> BoxFuture<'a, Result<PathBuf, String>> {
+            Box::pin(async { panic!("downloader crashed") })
+        }
+    }
+
+    #[tokio::test]
+    async fn crashed_job_ends_as_failed() {
+        let (dir, store) = setup();
+        let job = store.create_job("u1", &req("vidAAAAAAA1")).unwrap();
+        let options = ArchiveRunOptions {
+            archive_dir: Some(dir.path().join("archive")),
+            downloader: Some(Arc::new(CrashingDownloader)),
+            ..opts()
+        };
+        let done = spawn_archive_job(store.clone(), job, options)
+            .await
+            .unwrap();
+        assert_eq!(done.status, TubeArchiveStatus::Failed);
+        assert_eq!(done.detail.as_deref(), Some("Archiving crashed"));
+        assert_eq!(store.fail_interrupted_jobs().unwrap(), 0);
+    }
+
     struct FakeDownloader {
         escape: bool,
     }
@@ -942,5 +1052,133 @@ mod tests {
         let failed = run("--fail", "vidAAAAAAA3").await;
         assert_eq!(failed.status, TubeArchiveStatus::Failed);
         assert!(failed.detail.unwrap().contains("boom happened"));
+    }
+
+    /// Run through `sh`: executing a file another test's fork still has open for writing fails.
+    #[cfg(unix)]
+    fn hook_script(dir: &Path, body: &str) -> String {
+        let script = dir.join("hook.sh");
+        std::fs::write(&script, format!("dir='{}'\n{body}", dir.display())).unwrap();
+        format!("/bin/sh \"{}\"", script.display())
+    }
+
+    /// Whether the process appending to `beat` is still at it.
+    #[cfg(unix)]
+    async fn beating(beat: &Path) -> bool {
+        let len = || std::fs::metadata(beat).map_or(0, |m| m.len());
+        let before = len();
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        len() > before
+    }
+
+    /// Two background children: one cleans up when asked to stop, one ignores the request. Both
+    /// end by themselves after a while, so a failing test leaves nothing running for good.
+    #[cfg(unix)]
+    const STUBBORN_HOOK: &str = "\
+        (trap 'echo asked > \"$dir/asked\"; exit 0' TERM; for i in $(seq 300); do sleep 0.1; done) &\n\
+        (trap '' TERM; for i in $(seq 300); do echo x >> \"$dir/beat\"; sleep 0.1; done) &\n\
+        wait\n";
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timed_out_hook_takes_its_children_along_and_nothing_else() {
+        let (dir, store) = setup();
+        let mut bystander = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let options = ArchiveRunOptions {
+            hook_cmd: Some(hook_script(dir.path(), STUBBORN_HOOK)),
+            hook_timeout: Duration::from_secs(3),
+            ..opts()
+        };
+        let job = store.create_job("u1", &req("vidAAAAAAA1")).unwrap();
+        let done = run_archive_job(&store, job, &options).await;
+        assert_eq!(done.status, TubeArchiveStatus::Failed);
+        assert_eq!(done.detail.as_deref(), Some("Archive hook timed out"));
+        assert!(dir.path().join("asked").exists(), "asked before forced");
+        let beat = dir.path().join("beat");
+        assert!(beat.exists());
+        assert!(!beating(&beat).await, "a child outlived the timeout");
+
+        let untouched = bystander.try_wait().unwrap().is_none();
+        let _ = bystander.kill();
+        let _ = bystander.wait();
+        assert!(untouched, "a process outside the hook was signalled");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_a_running_hook_kills_its_children_too() {
+        let (dir, store) = setup();
+        let options = ArchiveRunOptions {
+            hook_cmd: Some(hook_script(dir.path(), STUBBORN_HOOK)),
+            ..opts()
+        };
+        let job = store.create_job("u1", &req("vidAAAAAAA1")).unwrap();
+        let running = spawn_archive_job(store, job, options);
+        let beat = dir.path().join("beat");
+        while !beat.exists() {
+            assert!(!running.is_finished());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(beating(&beat).await);
+        running.abort();
+        let _ = running.await;
+        assert!(!beating(&beat).await, "a child outlived the job");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn crash_while_a_hook_runs_kills_its_children_too() {
+        let dir = tempfile::tempdir().unwrap();
+        hook_script(dir.path(), STUBBORN_HOOK);
+        let beat = dir.path().join("beat");
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        cmd.arg(dir.path().join("hook.sh"));
+        let crashed: Option<()> = contain("test", async {
+            let _hook = HookProcess::spawn(&mut cmd).unwrap();
+            let running = async { while !beating(&beat).await {} };
+            let _ = tokio::time::timeout(Duration::from_secs(20), running).await;
+            panic!("crash while the hook runs");
+        })
+        .await;
+        assert_eq!(crashed, None);
+        assert!(beat.exists(), "the hook never got going");
+        assert!(!beating(&beat).await, "a child outlived the crash");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn finished_hook_is_not_held_up_by_a_child_keeping_its_output_open() {
+        let (dir, store) = setup();
+        let options = ArchiveRunOptions {
+            archive_dir: Some(dir.path().join("archive")),
+            hook_cmd: Some(hook_script(
+                dir.path(),
+                "out=\"$MCHUB_TUBE_OUTPUT_DIR/$MCHUB_TUBE_VIDEO_ID.mp4\"\n\
+                 echo x > \"$out\"\n\
+                 echo \"$out\"\n\
+                 (for i in $(seq 100); do echo x >> \"$dir/beat\"; sleep 0.1; done) &\n",
+            )),
+            ..opts()
+        };
+        let job = store.create_job("u1", &req("vidAAAAAAA1")).unwrap();
+        let started = std::time::Instant::now();
+        let done = run_archive_job(&store, job, &options).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(8),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(done.status, TubeArchiveStatus::Completed);
+        assert!(
+            done.output_path.unwrap().ends_with("vidAAAAAAA1.mp4"),
+            "output printed before the limit still counts"
+        );
+        assert!(
+            beating(&dir.path().join("beat")).await,
+            "work a finished hook left behind is not ours to stop"
+        );
     }
 }

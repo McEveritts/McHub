@@ -32,8 +32,6 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  TRUNK_VERSION: "v0.22.2"
-  TRUNK_SHA256_X86_64: "26fca8a9952e46cd7d8b8b9a2e2c1786c090fc14b8e10b6678ab4d0f9f1a385f"
   MINISIGN_VERSION: "0.12"
   MINISIGN_SHA256_LINUX: "9a599b48ba6eb7b1e80f12f36b94ceca7c00b7a5173c95c3efc88d9822957e73"
   MINISIGN_PUBLIC_KEY: "RWSqBcBX9Sf6nFKNRkWKNes3zZc0W15Lk48DEgkgoy+1lNo6x639EIjt"
@@ -292,58 +290,8 @@ jobs:
     uses: ./.github/workflows/ci.yml
     with:
       ref: ${{ needs.resolve.outputs.git_sha }}
-
-  frontend:
-    name: Build WASM dist bundle
-    needs: [resolve, ci]
-    if: needs.resolve.outputs.publish == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ needs.resolve.outputs.git_sha }}
-
-      - name: Install Rust stable with wasm32 target
-        uses: dtolnay/rust-toolchain@be52e43a62bf64eb2a436df752ae83cd2f34e88b # 1.100.1
-        with:
-          targets: wasm32-unknown-unknown
-
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          key: release-wasm
-
-      - name: Install Trunk (${{ env.TRUNK_VERSION }})
-        shell: bash
-        run: |
-          set -euo pipefail
-          tmp_tar="$(mktemp)"
-          trap 'rm -f "${tmp_tar}"' EXIT
-          curl -fsSL "https://github.com/trunk-rs/trunk/releases/download/${TRUNK_VERSION}/trunk-x86_64-unknown-linux-gnu.tar.gz" -o "${tmp_tar}"
-          printf '%s  %s\n' "${TRUNK_SHA256_X86_64}" "${tmp_tar}" | sha256sum --strict --check
-          tar -xzf "${tmp_tar}" -C "${HOME}/.cargo/bin"
-          trunk --version
-
-      - name: Install brotli
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends brotli
-
-      - name: Build frontend release bundle
-        env:
-          MCHUB_RELEASE_VERSION: ${{ needs.resolve.outputs.release_version }}
-          MCHUB_GIT_SHA: ${{ needs.resolve.outputs.git_sha }}
-          MCHUB_BUILD_CHANNEL: ${{ needs.resolve.outputs.channel }}
-          MCHUB_BUILD_DATE: ${{ needs.resolve.outputs.built_at }}
-        run: |
-          trunk build --release
-          test -f dist/index.html
-
-      - name: Upload dist bundle
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: mchub-dist
-          path: dist/
-          retention-days: 1
+      # Also makes CI upload its web bundle as `mchub-dist`, which `build-linux` ships.
+      release_version: ${{ needs.resolve.outputs.release_version }}
 
   pot-helper:
     name: Build PO-token helper
@@ -385,7 +333,8 @@ jobs:
 
   build-linux:
     name: Build Linux (${{ matrix.arch }})
-    needs: [resolve, frontend, pot-helper]
+    needs: [resolve, ci, pot-helper]
+    if: needs.resolve.outputs.publish == 'true'
     runs-on: ubuntu-latest
     # Build inside Debian Bookworm (glibc 2.36) so linked binaries stay ABI-compatible
     # with Dockerfile.release (`debian:bookworm-slim`) even when ubuntu-latest runs a newer
@@ -436,6 +385,21 @@ jobs:
         with:
           name: mchub-dist
           path: dist/
+
+      - name: Verify the web bundle carries this release's version and commit
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.resolve.outputs.release_version }}
+          GIT_SHA: ${{ needs.resolve.outputs.git_sha }}
+        run: |
+          set -euo pipefail
+          test -f dist/index.html
+          BUILD_ID="${RELEASE_VERSION}+${GIT_SHA:0:8}"
+          if ! grep -aFq -- "${BUILD_ID}" dist/mchub-web-*_bg.wasm; then
+            echo "::error::The web bundle from CI is not stamped ${BUILD_ID}"
+            exit 1
+          fi
+          echo "Web bundle is stamped ${BUILD_ID}"
 
       - name: Download PO-token helper
         if: needs.pot-helper.outputs.built == 'true'
@@ -548,7 +512,8 @@ jobs:
 
   github-release:
     name: Publish GitHub Release
-    needs: [resolve, build-linux]
+    # Everything public (this release, then the container tags) waits for `boot-test`.
+    needs: [resolve, build-linux, boot-test]
     runs-on: ubuntu-latest
     environment: release
     concurrency:
@@ -914,13 +879,12 @@ jobs:
             -f make_latest="${LATEST_FLAG}" \
             --jq '"Published release \(.tag_name) (id=\(.id), make_latest='"${LATEST_FLAG}"'): \(.html_url)"'
 
-  container:
-    name: Build & Push Multi-Arch Container
-    needs: [resolve, build-linux, github-release]
+  # Release gate: must stay free of publishing steps, so that a build that cannot start
+  # leaves no release, draft, nightly tag or container image behind.
+  boot-test:
+    name: Boot-test container images
+    needs: [resolve, build-linux]
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -983,7 +947,8 @@ jobs:
           tags: mchub-smoke:amd64
           build-args: |
             MCHUB_BUILD_CHANNEL=${{ needs.resolve.outputs.channel }}
-          cache-from: type=gha
+          cache-from: type=gha,scope=container-amd64
+          cache-to: type=gha,mode=max,ignore-error=true,scope=container-amd64
 
       - name: Build arm64 image for smoke test
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
@@ -995,7 +960,8 @@ jobs:
           tags: mchub-smoke:arm64
           build-args: |
             MCHUB_BUILD_CHANNEL=${{ needs.resolve.outputs.channel }}
-          cache-from: type=gha
+          cache-from: type=gha,scope=container-arm64
+          cache-to: type=gha,mode=max,ignore-error=true,scope=container-arm64
 
       - name: Smoke test amd64 and arm64 images
         shell: bash
@@ -1061,6 +1027,45 @@ jobs:
 
           smoke_test amd64 18080
           smoke_test arm64 18081
+
+      # A tar keeps the executable bits that artifact uploads drop.
+      - name: Pack tested container build context
+        run: tar -cf container-context.tar docker-context Dockerfile.release
+
+      # Not named `release-*`: that pattern selects the public release tarballs.
+      - name: Upload tested container build context
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: container-context
+          path: container-context.tar
+          retention-days: 1
+
+  container:
+    name: Build & Push Multi-Arch Container
+    needs: [resolve, boot-test, github-release]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.resolve.outputs.git_sha }}
+
+      - name: Download tested container build context
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: container-context
+
+      - name: Unpack tested container build context
+        run: tar -xf container-context.tar
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
 
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
@@ -1136,8 +1141,10 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             MCHUB_BUILD_CHANNEL=${{ needs.resolve.outputs.channel }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          # Reuse the layers `boot-test` just built and started.
+          cache-from: |
+            type=gha,scope=container-amd64
+            type=gha,scope=container-arm64
 
   sync-and-prune:
     name: Sync nightly branch & prune old nightlies

@@ -3893,21 +3893,30 @@ impl Db {
             params![cutoff_24h],
             |r| r.get(0),
         )?;
-        let last_err: Option<(String, String)> = conn
+        // A final failure stops counting once the same channel has delivered something since.
+        // `next_attempt_at` is the time of failure only on `failed` rows; on `pending` rows it is
+        // the next retry, so those errors carry no date.
+        let last_err: Option<(String, Option<String>)> = conn
             .query_row(
-                "SELECT last_error, next_attempt_at
-                 FROM alert_outbox
-                 WHERE status != 'delivered'
-                   AND last_error IS NOT NULL
-                   AND last_error != ''
-                 ORDER BY created_at DESC, rowid DESC
+                "SELECT o.last_error,
+                        CASE WHEN o.status = 'failed' THEN o.next_attempt_at END
+                 FROM alert_outbox o
+                 WHERE o.status != 'delivered'
+                   AND o.last_error IS NOT NULL
+                   AND o.last_error != ''
+                   AND NOT (o.status = 'failed' AND EXISTS (
+                       SELECT 1 FROM alert_outbox later
+                       WHERE later.status = 'delivered'
+                         AND later.channel = o.channel
+                         AND later.delivered_at > o.next_attempt_at))
+                 ORDER BY o.created_at DESC, o.rowid DESC
                  LIMIT 1",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
         let (last_error, last_error_at) = match last_err {
-            Some((e, ts)) => (Some(e), Some(ts)),
+            Some((e, ts)) => (Some(e), ts),
             None => (None, None),
         };
         Ok(AlertOutboxHealth {
@@ -3918,18 +3927,32 @@ impl Db {
         })
     }
 
-    pub fn prune_delivered_alert_outbox(&self, retention_days: i64) -> ApiResult<usize> {
+    /// Deletes finished alerts past their retention. Alerts still waiting to retry are never
+    /// touched, and each channel keeps its newest delivery: `alert_outbox_health` needs it to
+    /// know that an older failure on that channel is over.
+    pub fn prune_alert_outbox(&self, delivered_days: i64, failed_days: i64) -> ApiResult<usize> {
         let conn = self.conn()?;
-        let cutoff = (Utc::now() - Duration::days(retention_days.max(1)))
-            .to_rfc3339_opts(SecondsFormat::Millis, true);
-        let deleted = conn.execute(
+        let cutoff = |days: i64| {
+            (Utc::now() - Duration::days(days.max(1))).to_rfc3339_opts(SecondsFormat::Millis, true)
+        };
+        let delivered = conn.execute(
             "DELETE FROM alert_outbox
              WHERE status = 'delivered'
-               AND delivered_at IS NOT NULL
-               AND delivered_at < ?1",
-            params![cutoff],
+               AND delivered_at < ?1
+               AND EXISTS (
+                   SELECT 1 FROM alert_outbox newer
+                   WHERE newer.status = 'delivered'
+                     AND newer.channel = alert_outbox.channel
+                     AND newer.delivered_at > alert_outbox.delivered_at)",
+            params![cutoff(delivered_days)],
         )?;
-        Ok(deleted)
+        let failed = conn.execute(
+            "DELETE FROM alert_outbox
+             WHERE status = 'failed'
+               AND next_attempt_at < ?1",
+            params![cutoff(failed_days)],
+        )?;
+        Ok(delivered + failed)
     }
 
     /// Resolves an issue ID through any `merged_into_id` chain to its canonical issue ID.

@@ -20,6 +20,7 @@ For a quick overview and Docker Compose quick start, see [`README.md`](../README
   - [Data Retention](#data-retention)
   - [Internal Updater](#internal-updater)
 - [Health, Readiness & Metrics Probes](#health-readiness--metrics-probes)
+  - [If Something Crashes](#if-something-crashes)
 - [Backup & Restore](#backup--restore)
   - [How Backups Work](#how-backups-work)
   - [Restoring a SQLite Backup](#restoring-a-sqlite-backup)
@@ -32,34 +33,46 @@ For a quick overview and Docker Compose quick start, see [`README.md`](../README
 ## Bare-Metal Linux with `systemd`
 
 1. Build from source (`./scripts/build.sh`) or extract a release tarball from [GitHub Releases](https://github.com/McEveritts/McHub/releases).
-2. Create a dedicated system user and install the binary plus the `./dist` WASM bundle:
+2. Create a dedicated system user, install the binary plus the `./dist` WASM bundle, and set up the release folders the unit starts from. Run these from the checkout or the extracted archive:
    ```bash
    sudo useradd --system --home-dir /var/lib/mchub --shell /usr/sbin/nologin mchub
    sudo install -d -m 0755 /opt/mchub
+   # Source build; in a release archive the binary is ./mchub-server.
    sudo install -m 0755 target/release/mchub-server /opt/mchub/mchub-server
    sudo cp -r dist /opt/mchub/dist
    # Release archives only: the PO-token helper for YouTube (optional, needs Node.js 22.13+).
    sudo cp -r pot-provider /opt/mchub/pot-provider
+   # Copies the files into /opt/mchub/releases/<tag> and points /opt/mchub/current at that folder.
+   sudo /opt/mchub/mchub-server release adopt
    ```
+   Don't skip `release adopt`: the unit runs `/opt/mchub/current/mchub-server`, which doesn't exist until then.
 3. Copy [`.env.example`](../.env.example) to `/etc/mchub/mchub.env` with restricted permissions so secrets are never world-readable:
    ```bash
    sudo install -d -m 0750 -o root -g mchub /etc/mchub
    sudo install -m 0640 -o root -g mchub .env.example /etc/mchub/mchub.env
    ```
-   Edit `/etc/mchub/mchub.env` and set:
+   Edit `/etc/mchub/mchub.env` and set the values below. This file overrides the paths in the unit, so replace the sample's `./data` and `./dist`:
    - `MCHUB_BIND=127.0.0.1:8080` (keep loopback-only behind a local proxy)
    - `MCHUB_DATA_DIR=/var/lib/mchub`
-   - `MCHUB_DIST_DIR=/opt/mchub/dist`
+   - `MCHUB_DIST_DIR=/opt/mchub/current/dist`
    - `MCHUB_PUBLIC_URL` (e.g., `https://hub.example.com`)
    - `JELLYFIN_URL` (plus any optional integrations)
-4. Install and start the hardened unit from [`deploy/mchub.service`](../deploy/mchub.service):
+4. Install and start the hardened unit from [`deploy/mchub.service`](../deploy/mchub.service), plus the updater units that apply updates started from the UI:
    ```bash
+   sudo install -m 0644 deploy/mchub-updater.tmpfiles.conf /etc/tmpfiles.d/mchub-updater.conf
+   sudo systemd-tmpfiles --create
    sudo install -m 0644 deploy/mchub.service /etc/systemd/system/mchub.service
+   sudo install -m 0644 deploy/mchub-updater.path /etc/systemd/system/mchub-updater.path
+   sudo install -m 0644 deploy/mchub-updater.service /etc/systemd/system/mchub-updater.service
    sudo systemctl daemon-reload
-   sudo systemctl enable --now mchub
+   sudo systemctl enable --now mchub mchub-updater.path
    sudo systemctl status mchub
+   sudo /opt/mchub/current/mchub-server release doctor  # checks the updater setup
    ```
 5. Front `127.0.0.1:8080` with Caddy ([`deploy/Caddyfile.example`](../deploy/Caddyfile.example)) or Nginx ([`deploy/nginx.conf.example`](../deploy/nginx.conf.example)) for HTTPS. Set `MCHUB_TRUST_PROXY=true` in `/etc/mchub/mchub.env` (`MCHUB_TRUSTED_PROXIES` defaults to `127.0.0.0/8,::1/128`, which already matches a local reverse proxy).
+
+> [!NOTE]
+> Installs from `v0.1.7` or older run `/opt/mchub/mchub-server` directly. To move one to the layout above: stop `mchub`, delete `/opt/mchub/dist`, repeat step 2 without `useradd`, set `MCHUB_DIST_DIR=/opt/mchub/current/dist` in `/etc/mchub/mchub.env`, and repeat step 4.
 
 ---
 
@@ -83,7 +96,7 @@ McHub reads environment variables from the process environment and an optional `
 | :--- | :--- | :--- | :--- |
 | `MCHUB_BIND` | Listen socket address and port. Keep `127.0.0.1:8080` behind a local reverse proxy. | `127.0.0.1:8080` (Docker: `0.0.0.0:8080`) | No |
 | `MCHUB_PUBLIC_URL` | External `http`/`https` origin for CSRF checks, `Secure` cookies, CSP `connect-src`, and alert links. Always set behind HTTPS (warns if unset; `0.0.0.0`/`::` maps to `localhost`). | `http://<bind>` | No |
-| `MCHUB_DATA_DIR` | Data directory for `mchub.sqlite`, `master.key`/`passphrase.salt`, `uploads/issues/`, and `backups/` (tightened to `0700` on Unix). | `./data` (Docker: `/data`) | No |
+| `MCHUB_DATA_DIR` | Data directory for `mchub.sqlite`, `master.key`/`passphrase.salt`, `vapid.key`, `uploads/issues/`, `backups/`, updater state, and the YouTube caches (tightened to `0700` on Unix). | `./data` (Docker: `/data`) | No |
 | `MCHUB_DIST_DIR` | Directory containing the compiled WASM frontend (`trunk build --release`). | `./dist` (Docker: `/app/dist`) | No |
 | `MCHUB_SESSION_SECRET` | Optional AES-256-GCM token vault key (64 hex chars or `>= 32`-char passphrase; shorter values fail startup). See key modes below. | Auto-generated `master.key` | **Yes** |
 | `MCHUB_SESSION_TTL_HOURS` | Session cookie lifetime in hours (clamped `1..=720`). | `168` (7 days) | No |
@@ -150,6 +163,25 @@ McHub includes a self-contained Rust YouTube engine (`mchub-youtube`) with embed
 | `TUBE_INNERTUBE_RPS` | Foreground InnerTube token-bucket rate (`0.1..=20.0`). | `2.0` | No |
 | `TUBE_BACKGROUND_RPS` | Background feed-poller token-bucket rate (`0.05..=5.0`). | `0.2` | No |
 | `TUBE_FEED_POLL_MINUTES` | Base warm channel poll cadence in minutes (`15..=720`; auto-scales gently above 150 active channels). | `60` | No |
+| `TUBE_STREAMS_PER_SESSION` | Media requests one signed-in session may have open at once (clamped `1..=32`). See stream limits below. | `6` | No |
+| `TUBE_STREAMS_PER_USER` | The same limit per user, across all their devices (clamped `2..=64`). | `12` | No |
+| `TUBE_STREAMS_GLOBAL` | The same limit for the whole server (clamped `4..=256`). | `48` | No |
+| `TUBE_RANGE_CHUNK_BYTES` | Size in bytes of the pieces McHub fetches from YouTube, `256 KiB` to `16 MiB` (clamped `262144..=16777216`). | `10485760` (`10 MiB`) | No |
+| `TUBE_HL` | Language code sent to YouTube. | `en` | No |
+| `TUBE_GL` | Country code sent to YouTube. | `US` | No |
+| `SPONSORBLOCK_API_URL` | SponsorBlock API base URL. | `https://sponsor.ajay.app` | No |
+| `DEARROW_API_URL` | DeArrow API base URL. | `https://sponsor.ajay.app` | No |
+| `TUBE_ARCHIVE_DIR` | Folder for **Save to Jellyfin**. Unset = the feature is off, unless `TUBE_ARCHIVE_HOOK_CMD` is set. See below. | — (disabled) | No |
+| `TUBE_ARCHIVE_HOOK_CMD` | Command that saves the video instead of the built-in downloader. See below. | — | No |
+
+#### Stream Limits (`TUBE_STREAMS_*`)
+A request over any of the three limits waits up to 4 seconds for a free slot, then gets `503` with `Retry-After: 2`. One playing video can use more than one slot, and **Save to Jellyfin** downloads use slots too. `mchub_tube_active_streams` in `/metrics` shows how many are in use.
+
+#### Save to Jellyfin (`TUBE_ARCHIVE_*`)
+- Admins only. Videos go into one subfolder per channel under `TUBE_ARCHIVE_DIR`. Point a Jellyfin library at that folder to see them there.
+- **`systemd`:** add the folder to `ReadWritePaths=` in `mchub.service` and make it writable by the `mchub` user. The unit blocks writes everywhere else.
+- **Docker:** mount the folder as a volume that the container's user can write to. The rest of the container is read-only.
+- **Your own command:** `TUBE_ARCHIVE_HOOK_CMD` runs directly, not through a shell, so pipes and `$VARIABLES` don't work. McHub adds the video URL, the video ID and, if `TUBE_ARCHIVE_DIR` is set, the target folder as the last arguments. The command also gets `MCHUB_TUBE_VIDEO_URL`, `MCHUB_TUBE_VIDEO_ID`, `MCHUB_TUBE_TITLE`, `MCHUB_TUBE_CHANNEL`, `MCHUB_TUBE_AUDIO_ONLY` (`1` or `0`), `MCHUB_TUBE_JOB_ID` and `MCHUB_TUBE_OUTPUT_DIR` (the target folder, if set), but none of McHub's own settings. It has to finish within 2 hours. If its last line of output is the full path of the saved file inside the target folder, McHub shows that path. Under the shipped `systemd` unit the command can't use programs that need a JIT.
 
 ### Inbound Webhooks
 
@@ -191,11 +223,11 @@ Quick setup by service:
 
 ### Outbound Admin Alert Webhooks
 
-Alerts fire on new issues, `Outage` severity reports, and when an issue's `Me too` votes reach `MCHUB_ALERT_VOTE_THRESHOLD`.
+Alerts fire on new issues, `Outage` severity reports, when an issue's `Me too` votes reach `MCHUB_ALERT_VOTE_THRESHOLD`, and when a `systemd` update fails, is undone automatically, or needs a manual rollback. An update stopped by its checks before anything changed sends no alert.
 
 - **Durable queue & dedupe:** Every outbound alert (including test alerts from `POST /api/hub/admin/alerts/test`) is queued in SQLite's `alert_outbox` table per configured channel and deduplicated while pending.
 - **Concurrency & backoff:** Delivered independently with bounded concurrency (`4` concurrent requests, `10s` per-request timeout), deterministic exponential backoff (`30s`, `2m`, `8m`, `30m`, `2h`, capped at `6` attempts), and HTTP `429 Retry-After` handling.
-- **Redaction & pruning:** `last_error` strips URLs and secrets; delivered rows older than `30` days are pruned automatically.
+- **Redaction & pruning:** `last_error` strips URLs and secrets; delivered rows are pruned after `30` days (each channel keeps its newest one) and failed rows after `90` days. Alerts still waiting to retry are never pruned. The last error clears once its channel delivers again.
 - **Ops visibility:** Pending queue depth, 24h failures, and last sanitized error appear in the Admin Operations drawer (`GET /api/hub/admin/ops-status`).
 
 | Variable | Description | Default | Secret |
@@ -238,8 +270,8 @@ Alerts fire on new issues, `Outage` severity reports, and when an issue's `Me to
 | `MCHUB_BACKUP_S3_PATH_STYLE` | Use path-style S3 URLs (`true` for MinIO/R2/B2/IP endpoints; `false` for virtual-hosted style). | `true` | No |
 | `MCHUB_BACKUP_S3_RETAIN_COUNT` | Number of most recent remote `mchub-backup-*.sqlite` objects kept in S3 (clamped `1..=365`). | `MCHUB_BACKUP_RETAIN_COUNT` (`14`) | No |
 
-- **S3 all-or-nothing rule & local fallback:** When any S3 variable is set, `ENDPOINT`, `BUCKET`, `ACCESS_KEY_ID`, and `SECRET_ACCESS_KEY` are all required. Local snapshots are always preserved if a remote upload fails.
-- **Pre-migration safety:** Neither local nor remote S3 rotation ever prunes `pre-migration-*` snapshots, health probes, or out-of-prefix keys.
+- **S3 all-or-nothing rule & local fallback:** When any of `ENDPOINT`, `BUCKET`, `ACCESS_KEY_ID`, and `SECRET_ACCESS_KEY` is set, all four are required. Local snapshots are always preserved if a remote upload fails.
+- **Pre-migration safety:** `MCHUB_BACKUP_RETAIN_COUNT` and `MCHUB_BACKUP_S3_RETAIN_COUNT` never remove `pre-migration-*` snapshots, and S3 rotation leaves health probes and out-of-prefix keys alone. Local `pre-migration-*` snapshots have their own fixed limit; see [How Backups Work](#how-backups-work).
 
 ### Browser Web Push (VAPID)
 
@@ -266,15 +298,17 @@ Daily bounded-batch pruning windows (in days):
 
 | Variable | Description | Default | Secret |
 | :--- | :--- | :--- | :--- |
-| `MCHUB_UPDATE_MODE` | Execution mode: `systemd`, `container`, `managed`, `notify`, or `off`. | `notify` | No |
+| `MCHUB_UPDATE_MODE` | Execution mode: `systemd`, `container`, `managed`, `notify`, or `off`. The shipped unit sets `systemd` and the images set `container`. | Detected (`container`, `systemd`, else `notify`) | No |
 | `MCHUB_UPDATE_REPO` | GitHub repository (`owner/repo`) queried for Stable and Nightly releases. | `McEveritts/McHub` | No |
+| `MCHUB_UPDATE_CHANNEL` | Channel `release apply` uses without `--channel` or `--tag`: `stable` or `nightly`. The channel picked in Admin Operations is saved separately. | `stable` | No |
 | `MCHUB_UPDATE_ALLOWED_AUTHORS` | Comma-separated GitHub logins permitted as release authors. | `McEveritts,github-actions[bot]` | No |
 | `MCHUB_UPDATE_GITHUB_TOKEN` | Optional GitHub token for authenticated release checks/downloads (avoids anonymous API rate limits). | — | **Yes** |
-| `MCHUB_UPDATE_CHECK_INTERVAL_HOURS` | Hours between background GitHub release checks. | `12` | No |
+| `MCHUB_UPDATE_CHECK_INTERVAL_HOURS` | Hours between background GitHub release checks (clamped `1..=168`). | `12` | No |
 | `MCHUB_UPDATE_ROOT_DIR` | Installation root holding release slots plus `current`/`previous` symlinks (`systemd` mode). | `/opt/mchub` | No |
 | `MCHUB_UPDATE_STATE_DIR` | Privileged worker state directory for locks, history, and logs (`systemd` mode). | `/var/lib/mchub-updater` | No |
 | `MCHUB_UPDATE_SERVICE_NAME` | `systemd` unit name restarted on update or rollback (without `.service`). | `mchub` | No |
-| `MCHUB_UPDATE_ALLOW_UI_DOWNGRADE` | Reserved setting for UI downgrades; use CLI `release apply --tag <tag> --force` or `rollback` for cross-version downgrades. | `false` | No |
+| `MCHUB_UPDATE_SERVICE_USER` | Account McHub runs as. Only the updater worker and the `mchub-server release` commands read it. | `mchub` | No |
+| `MCHUB_UPDATE_ALLOW_UI_DOWNGRADE` | Reserved setting for UI downgrades; to go back to an older version, use the CLI (`release rollback` or `release apply --tag <tag>`, see [Upgrading](#upgrading)). | `false` | No |
 | `MCHUB_UPDATE_REQUIRE_PROVENANCE` | Require GitHub build provenance attestation verification before applying a downloaded release. | `false` | No |
 | `MCHUB_UPDATE_REQUIRE_PASSWORD` | Require re-entering the admin password when triggering an update or rollback from the UI. | `false` | No |
 | `MCHUB_UPDATE_AUTO_WINDOW` | Optional daily UTC maintenance window (`HH:MM-HH:MM`, overnight wrap supported e.g. `23:00-02:00`) for automatic upgrades in `systemd` mode. See rules below. | — (manual) | No |
@@ -283,6 +317,12 @@ Daily bounded-batch pruning windows (in days):
 | `MCHUB_UPDATE_CONTAINER_HOOK_URL` | Optional env-only HTTP(S) webhook URL enabling one-click updates in `container` mode. See hook security below. | — (disabled) | **Yes** |
 | `MCHUB_UPDATE_CONTAINER_HOOK_TOKEN` | Optional secret token for `MCHUB_UPDATE_CONTAINER_HOOK_URL` (auth format depends on `MCHUB_UPDATE_CONTAINER_HOOK_KIND`). | — | **Yes** |
 | `MCHUB_UPDATE_CONTAINER_HOOK_KIND` | Container update hook format: `watchtower`, `portainer`, or `generic`. | `generic` | No |
+| `MCHUB_UPDATE_API_BASE` | GitHub API base URL. Leave unset; only HTTPS URLs on GitHub's own hosts are accepted. | `https://api.github.com` | No |
+| `MCHUB_UPDATE_DOWNLOAD_BASE` | Release download base URL. Leave unset; same rule. | `https://github.com` | No |
+
+#### Where the Updater Worker Reads Its Settings (`systemd` mode)
+- `mchub-updater.service` runs as root, so it doesn't take update settings from McHub's own environment. It reads `/etc/mchub/updater.env`, or `/etc/mchub/mchub.env` if the first file doesn't exist. The file must belong to `root` and must not be writable by group or others.
+- The two files are not merged. If you create `updater.env`, put every `MCHUB_UPDATE_*` setting the worker needs in it. Add `MCHUB_BIND` too if you changed the port: the worker checks `/api/hub/ready` there after an update and undoes the update if it gets no answer.
 
 #### Automatic Maintenance Window (`MCHUB_UPDATE_AUTO_WINDOW`)
 - Schedules the checker wake shortly after window start and bypasses stale release cache.
@@ -311,7 +351,11 @@ Daily bounded-batch pruning windows (in days):
 
 - **`GET /api/hub/health` (Liveness):** Returns `200 OK` with `{"status":"ok","demo_mode":false}`. Use for liveness probes that only verify the server loop is alive.
 - **`GET /api/hub/ready` (Readiness):** Returns `200 OK` with `{"status":"ready","checks":{"database":"ok","frontend":"ok"}}`, or `503 Service Unavailable` with `{"status":"not_ready","reason":"...","checks":{...}}` when degraded. Container `HEALTHCHECK` runs `mchub-server healthcheck` against `/api/hub/ready` (no `curl` required; [`docker-compose.yml`](../docker-compose.yml) inherits the image's `HEALTHCHECK`).
-- **`GET /metrics` (Prometheus, opt-in):** Enable with `MCHUB_METRICS_ENABLED=true`. Exports build metadata (`mchub_build_info`), in-flight/total HTTP request counters by normalized route group and status class, request duration histograms, active WebSocket connections (`mchub_ws_connections_active`), `alert_outbox` row counts, native-player active handles/negotiations/errors, S3 backup uploads, and Web Push delivery counters.
+- **`GET /metrics` (Prometheus, opt-in):** Enable with `MCHUB_METRICS_ENABLED=true`. Exports build metadata (`mchub_build_info`), in-flight/total HTTP request counters by normalized route group and status class, request duration histograms, active WebSocket connections (`mchub_ws_connections_active`), `alert_outbox` row counts, native-player active handles/negotiations/errors, S3 backup uploads, Web Push delivery counters, and YouTube engine gauges (`mchub_tube_*`).
+
+### If Something Crashes
+
+A bug that crashes one request or background job does not stop McHub. The request gets a `500`, and a crashed background worker is restarted after a second, or later if it keeps crashing (at most 5 minutes). Look for `crashed` in the log (`journalctl -u mchub | grep -i crashed`); the line before it, starting with `thread`, names the place in the code. McHub still exits, and `systemd` restarts it, when it cannot start or its main loop itself crashes.
 
 ---
 
@@ -321,11 +365,14 @@ Daily bounded-batch pruning windows (in days):
 
 - **Scheduled local snapshots:** When `MCHUB_BACKUP_ENABLED=true` (the default), McHub writes consistent online SQLite `VACUUM INTO` snapshots to `$MCHUB_DATA_DIR/backups/mchub-backup-<YYYYMMDD-HHMMSS>-<id>.sqlite` (directory `0700`, files `0600`). On startup, McHub checks the newest backup timestamp and runs immediately or waits the remaining `MCHUB_BACKUP_INTERVAL_HOURS` so restarts neither starve nor duplicate backups.
 - **On-demand & Admin UI downloads:** Trigger snapshots on demand (`POST /api/hub/admin/backups/run`) or download any listed snapshot from **Admin Operations → Backups** (`GET /api/hub/admin/backups/:name/download`, streamed with `Cache-Control: no-store` and audited).
-- **Pre-migration & off-site S3 sync:** Before any SQLite schema upgrade, McHub writes `$MCHUB_DATA_DIR/backups/pre-migration-v<from>-to-v<to>-<YYYYMMDD-HHMMSS>-<id>.sqlite` (`0600`), which scheduled rotation never prunes. When off-site S3 is configured, snapshots upload via AWS SigV4 with `MCHUB_BACKUP_S3_RETAIN_COUNT` remote retention, round-trip test probes, and streamed Admin UI downloads.
+- **Pre-migration snapshots:** Before any SQLite schema upgrade, McHub writes `$MCHUB_DATA_DIR/backups/pre-migration-v<from>-to-v<to>-<YYYYMMDD-HHMMSS>-<id>.sqlite` (`0600`). Scheduled rotation never prunes these, but each new one removes the oldest beyond a fixed number (`PRE_MIGRATION_RETAIN_COUNT` in [`db.rs`](../crates/mchub-server/src/db.rs)). They are not uploaded to S3, so copy one off the server if you want to keep it.
+- **Off-site S3 sync:** When configured, scheduled and on-demand snapshots upload via AWS SigV4 with `MCHUB_BACKUP_S3_RETAIN_COUNT` remote retention, round-trip test probes, and streamed Admin UI downloads. Snapshots over `512 MiB` stay local only.
+- **Not in the snapshots:** `tube-cache.sqlite` and `tube-thumbs/` in `$MCHUB_DATA_DIR` are YouTube caches. McHub rebuilds them, so they need no backup.
 
 > [!IMPORTANT]
 > For complete disaster recovery, also back up off-host:
-> - `$MCHUB_DATA_DIR/master.key` (if `MCHUB_SESSION_SECRET` is unset) or `$MCHUB_DATA_DIR/passphrase.salt` (if using a passphrase — without it, active encrypted tokens and Seerr links are invalidated and users simply sign in again)
+> - `$MCHUB_DATA_DIR/master.key` (if `MCHUB_SESSION_SECRET` is unset — without it, active encrypted tokens and Seerr links are invalidated and users simply sign in again). With a passphrase, keep the passphrase itself; McHub restores a missing `passphrase.salt` from the database
+> - `$MCHUB_DATA_DIR/vapid.key` (if Web Push is on and you didn't set the `MCHUB_VAPID_*` keys — without it, users must turn on browser notifications again)
 > - `$MCHUB_DATA_DIR/uploads/issues/` (sanitized screenshot attachments)
 > - Your `.env` or `/etc/mchub/mchub.env` configuration file
 
@@ -346,7 +393,7 @@ Use this procedure for either a scheduled backup (`mchub-backup-*.sqlite`) or a 
    sudo cp "$DATA_DIR/mchub.sqlite" "$DATA_DIR/mchub.sqlite.pre-restore"
    sudo rm -f "$DATA_DIR/mchub.sqlite-wal" "$DATA_DIR/mchub.sqlite-shm"
    ```
-3. **Replace `mchub.sqlite` with the chosen snapshot** (for a rollback, pick the matching `pre-migration-v<from>-to-v<to>-*.sqlite` file and revert to the previous binary/image) and preserve `0600` permissions:
+3. **Replace `mchub.sqlite` with the chosen snapshot** (for a rollback that needs one, see [Upgrading](#upgrading) for which `pre-migration-v<from>-to-v<to>-*.sqlite` file to pick, and revert to the older binary/image) and preserve `0600` permissions:
    ```bash
    sudo cp "$DATA_DIR/backups/mchub-backup-YYYYMMDD-HHMMSS-xxxxxx.sqlite" "$DATA_DIR/mchub.sqlite"
    # Or for an upgrade rollback:
@@ -355,6 +402,7 @@ Use this procedure for either a scheduled backup (`mchub-backup-*.sqlite`) or a 
    # On systemd, ensure ownership matches the service user:
    sudo chown mchub:mchub "$DATA_DIR/mchub.sqlite"
    ```
+   If you use a passphrase and McHub then refuses to start because `passphrase.salt` doesn't match the database, move `passphrase.salt` away. McHub restores the right one from the database.
 4. **Start McHub** and confirm `/api/hub/ready` returns `200`:
    ```bash
    sudo systemctl start mchub
@@ -366,11 +414,17 @@ Use this procedure for either a scheduled backup (`mchub-backup-*.sqlite`) or a 
 
 ## Upgrading
 
-SQLite schema changes are versioned with `PRAGMA user_version` (current latest: **`14`**) and apply automatically on startup inside a transaction:
+SQLite schema changes are versioned with `PRAGMA user_version` and apply automatically on startup inside a transaction. To see the current numbers:
+
+- **Your install:** `mchub-server build-info` prints `db_schema_version` (the schema this version uses) and `db_min_reader_version` (the oldest schema a McHub version may use and still open that database). Run `/opt/mchub/current/mchub-server build-info` on `systemd`, or `docker compose exec mchub /app/mchub-server build-info` with Docker Compose.
+- **The code:** `LATEST_SCHEMA_VERSION` and `MIN_READER_SCHEMA_VERSION` in [`crates/mchub-server/src/db.rs`](../crates/mchub-server/src/db.rs), with a comment on what each version added.
+- **A release:** its entry in [`CHANGELOG.md`](../CHANGELOG.md).
+
+What happens on an upgrade or a downgrade:
 
 - **Automatic pre-migration backup:** Before migrating an existing database, McHub writes a consistent `VACUUM INTO` snapshot to `$MCHUB_DATA_DIR/backups/pre-migration-v<from>-to-v<to>-<YYYYMMDD-HHMMSS>-<id>.sqlite` (`0600`).
-- **Downgrade refusal:** If `mchub.sqlite` has a `PRAGMA user_version` newer than the binary supports, `mchub-server` refuses to start rather than corrupt data. To roll back across a breaking schema change, restore the matching `pre-migration-*.sqlite` snapshot using [Restoring a SQLite Backup](#restoring-a-sqlite-backup) before starting the older release.
-- **Additive migration compatibility:** Since `v0.1.8`, a binary still opens a newer database whose recorded minimum reader version it meets (additive migrations v13 and v14 keep `MIN_READER_SCHEMA_VERSION = 10`).
+- **Going back without a restore:** Since `v0.1.8`, an older McHub opens a newer database if its own schema version is at least the minimum reader version recorded in that database. Migrations that only add things leave that minimum alone, so most rollbacks need no restore. The database stays on the newer schema and the older version ignores what it doesn't know; `CHANGELOG.md` lists any side effects.
+- **Downgrade refusal:** Otherwise `mchub-server` refuses to start rather than corrupt data. `v0.1.7` and older refuse every newer database. To go back that far, pick a `pre-migration-v<from>-to-v<to>-*.sqlite` snapshot whose `<from>` is no higher than the older version's schema, and restore it with [Restoring a SQLite Backup](#restoring-a-sqlite-backup) before starting the older release. Anything saved after that snapshot is lost.
 
 Upgrade steps:
 
@@ -379,8 +433,14 @@ Upgrade steps:
 3. Update **both** `mchub-server` and `./dist/` together so the frontend matches the server API contract:
    - **Admin Operations → Updates (in-app):** Check the **Update readiness** checklist (`GET /api/hub/admin/updates/readiness`) and **Minisign signature** badge. Trigger one-click apply on `systemd` release-slot installs or `container` installs with `MCHUB_UPDATE_CONTAINER_HOOK_URL` (with optional step-up password confirmation); container installs also show a copyable rollback `docker pull` command.
    - **Docker Compose:** Pull or rebuild and recreate the container (`docker compose pull && docker compose up -d`, or `docker compose up -d --build`). Your `/data` volume is preserved automatically.
-   - **`systemd` / tarball:** Stop `mchub`, replace `/opt/mchub/mchub-server` and `/opt/mchub/dist`, and start `mchub`.
+   - **`systemd` from the command line:** Run `sudo /opt/mchub/current/mchub-server release apply --channel stable` (or `nightly`). It verifies the download, takes a snapshot, switches `/opt/mchub/current`, restarts `mchub`, and switches back if the new version isn't ready.
+   - **`systemd` with your own build:** Stop `mchub`, replace `mchub-server` and `dist` inside `/opt/mchub/current/`, and start `mchub`. Replacing the copies directly under `/opt/mchub` does nothing, because the unit doesn't run them.
 4. Verify `GET /api/hub/ready` returns `200` and inspect logs (`journalctl -u mchub -n 50` or `docker compose logs --tail 50 mchub`).
+
+To go back to an older version:
+
+- **`systemd`:** Use **Rollback** in **Admin Operations → Updates**, or run `sudo /opt/mchub/current/mchub-server release rollback` for the previous version. Your current data stays, unless the older version can't open it or you add `--restore-snapshot`; then McHub restores the snapshot taken before that update. For any other version, run `release apply --tag <tag>`. If that version can't open the database, it stops and changes nothing until you add `--allow-schema-restore`, which restores a recent snapshot that version can open. Anything saved after that snapshot is lost.
+- **Docker:** Start the older image tag. If it refuses the database, restore a snapshot first as described above.
 
 ### Release Signature Verification (Minisign)
 
