@@ -13,6 +13,7 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::api::{
     api_delete, api_get, api_post, api_post_empty, event_within, fmt_relative_time, focus_by_id,
+    ApiErr,
 };
 use crate::components::{Callout, Dot, EmptyState};
 use crate::icons::{Icon, IconName};
@@ -691,6 +692,45 @@ impl ClearedUnread {
     }
 }
 
+impl crate::AppContext {
+    /// Takes the server's answer for the bell. A list that has loaded stays up if a refresh fails.
+    pub(crate) fn apply_notifications(&self, res: Result<NotificationsResponse, ApiErr>) {
+        match res {
+            Ok(fresh) => {
+                let _ = self.unread_notifications.try_set(fresh.unread_count);
+                let _ = self.notifications.try_set(fresh.notifications);
+                let _ = self.notifications_load.try_set(Some(Ok(())));
+            }
+            Err(err) => {
+                let _ = self.notifications_load.try_update(|load| {
+                    if *load != Some(Ok(())) {
+                        *load = Some(Err(err.message));
+                    }
+                });
+            }
+        }
+    }
+}
+
+/// What the bell says besides the notifications it holds.
+#[derive(Debug, PartialEq, Eq)]
+enum BellNotice {
+    Loading,
+    Failed(String),
+    CaughtUp,
+}
+
+/// New notifications can arrive live before the list has loaded, so holding some is no proof
+/// that these are all.
+fn bell_notice(empty: bool, load: Option<Result<(), String>>) -> Option<BellNotice> {
+    match load {
+        Some(Err(message)) => Some(BellNotice::Failed(message)),
+        None if empty => Some(BellNotice::Loading),
+        Some(Ok(())) if empty => Some(BellNotice::CaughtUp),
+        _ => None,
+    }
+}
+
 #[component]
 pub fn NotificationBell() -> impl IntoView {
     let ctx = crate::app();
@@ -720,13 +760,26 @@ pub fn NotificationBell() -> impl IntoView {
     });
     on_cleanup(move || outside_handle.remove());
 
+    let user_id = move || {
+        ctx.session
+            .try_with_untracked(|s| s.as_ref().map(|x| x.user.id.clone()))
+            .flatten()
+    };
+
+    let retry_load = move |_| {
+        ctx.notifications_load.set(None);
+        crate::shell::schedule_popover_focus(open, popover_ref, Some(".mh-notif-item"));
+        let started_by = user_id();
+        spawn_local(async move {
+            let res = api_get::<NotificationsResponse>("/api/hub/notifications?limit=30").await;
+            if user_id() == started_by {
+                ctx.apply_notifications(res);
+            }
+        });
+    };
+
     // Clears the badge at once, and puts it back if the server didn't take the change.
     let mark_read = move |only: Option<String>| {
-        let user_id = move || {
-            ctx.session
-                .try_with_untracked(|s| s.as_ref().map(|x| x.user.id.clone()))
-                .flatten()
-        };
         let started_by = user_id();
         let mut unread = ctx.unread_notifications.get_untracked();
         let cleared = ctx
@@ -773,8 +826,7 @@ pub fn NotificationBell() -> impl IntoView {
                 if user_id() == started_by
                     && ctx.unread_notifications.try_get_untracked() == Some(unread)
                 {
-                    let _ = ctx.unread_notifications.try_set(fresh.unread_count);
-                    let _ = ctx.notifications.try_set(fresh.notifications);
+                    ctx.apply_notifications(Ok(fresh));
                 }
             }
         });
@@ -869,18 +921,39 @@ pub fn NotificationBell() -> impl IntoView {
 
                     <div class="mh-notif-list af-v2-scroll">
                         {move || {
-                            let list = ctx.notifications.get();
-                            if list.is_empty() {
-                                return view! {
+                            let empty = ctx.notifications.with(Vec::is_empty);
+                            bell_notice(empty, ctx.notifications_load.get()).map(|notice| match notice {
+                                BellNotice::Loading => {
+                                    view! { <p class="af-v2-hint">"Loading notifications…"</p> }.into_any()
+                                }
+                                BellNotice::Failed(err) => view! {
+                                    <Callout tone="bad" title="Couldn't load notifications" body=err>
+                                        <button
+                                            type="button"
+                                            class="af-v2-btn af-v2-btn--sm"
+                                            data-variant="ghost"
+                                            on:click=retry_load
+                                        >
+                                            <Icon name=IconName::RefreshCw class="af-icon--sm" />
+                                            <span>"Retry"</span>
+                                        </button>
+                                    </Callout>
+                                }
+                                .into_any(),
+                                BellNotice::CaughtUp => view! {
                                     <EmptyState
                                         icon=IconName::Bell
                                         title="All caught up"
                                         hint="Help & Fixes updates, @mentions, and new movie or show alerts appear here."
                                     />
                                 }
-                                .into_any();
-                            }
-                            list.into_iter()
+                                .into_any(),
+                            })
+                        }}
+                        {move || {
+                            ctx.notifications
+                                .get()
+                                .into_iter()
                                 .map(|item| {
                                     let icon = notification_icon(item.kind);
                                     let unread = !item.read;
@@ -913,7 +986,6 @@ pub fn NotificationBell() -> impl IntoView {
                                     }
                                 })
                                 .collect_view()
-                                .into_any()
                         }}
                     </div>
                 </div>
@@ -1129,6 +1201,23 @@ mod tests {
             .filter(|n| !n.read)
             .map(|n| n.id.as_str())
             .collect()
+    }
+
+    #[test]
+    fn the_bell_says_all_caught_up_only_once_the_list_has_loaded() {
+        let failed = || Some(Err("offline".to_string()));
+        assert_eq!(bell_notice(true, None), Some(BellNotice::Loading));
+        assert_eq!(
+            bell_notice(true, failed()),
+            Some(BellNotice::Failed("offline".to_string()))
+        );
+        assert_eq!(bell_notice(true, Some(Ok(()))), Some(BellNotice::CaughtUp));
+        // One that arrived live doesn't mean the rest are here.
+        assert_eq!(
+            bell_notice(false, failed()),
+            Some(BellNotice::Failed("offline".to_string()))
+        );
+        assert_eq!(bell_notice(false, Some(Ok(()))), None);
     }
 
     #[test]

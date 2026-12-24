@@ -8271,6 +8271,10 @@ html[data-fold="dual"] .mh-req-quota-bar {
   display: grid;
 }
 
+.mh-notif-list > :is(.af-v2-callout, .af-v2-hint) {
+  margin: 12px 14px;
+}
+
 .mh-notif-item {
   display: flex;
   align-items: flex-start;
