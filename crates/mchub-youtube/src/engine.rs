@@ -296,6 +296,7 @@ struct EngineInner {
     /// Videos last served by a `reextract_unstable` client.
     unstable_served: TtlCache<String, ()>,
     play_flight: SingleFlight<String, WatchResult>,
+    audience: extract::Audience,
     next_flight: SingleFlight<String, Result<Arc<NextInfo>, YouTubeError>>,
     /// Clients whose media URLs were refused in a brand-new session as well.
     media_refused_clients: TtlCache<String, ()>,
@@ -557,6 +558,7 @@ impl YouTubeEngine {
                 pot_last_error: Mutex::new(None),
                 pot_checked_at: Mutex::new(None),
                 play_flight: SingleFlight::new(),
+                audience: Default::default(),
                 next_flight: SingleFlight::new(),
                 player_flight: SingleFlight::new(),
                 player_js: tokio::sync::Mutex::new(PlayerJsCache::default()),
@@ -601,14 +603,16 @@ impl YouTubeEngine {
     }
 
     /// Fresh stream URLs for a broadcast somebody is already watching: the client chain without
-    /// the rest of the watch page.
+    /// the rest of the watch page. `awaited`: playback stands still until they are here.
     pub async fn refresh_player(
         &self,
         video_id: &str,
-        lane: Lane,
+        awaited: bool,
     ) -> Result<(Arc<ExtractedPlayer>, ClientProfile), YouTubeError> {
         validate_video_id(video_id)?;
-        self.inner.extract_chain(video_id, lane).await
+        self.inner
+            .extract_chain(video_id, &extract::Awaited::new(awaited))
+            .await
     }
 
     /// YouTube's related list for a video, without resolving its streams. Runs in the paced

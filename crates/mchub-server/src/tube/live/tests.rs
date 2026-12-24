@@ -296,7 +296,11 @@ impl Origin for ScriptedOrigin {
         self.0.note(format!("refused {url}"));
     }
 
-    fn refresh(&self, _video_id: &str) -> BoxFuture<'static, Result<Refreshed, YouTubeError>> {
+    fn refresh(
+        &self,
+        _video_id: &str,
+        _awaited: bool,
+    ) -> BoxFuture<'static, Result<Refreshed, YouTubeError>> {
         self.0.note("player".into());
         self.0.set(|stage| stage.minted += 1);
         let stage = self.0.stage.borrow().clone();

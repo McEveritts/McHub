@@ -11,6 +11,9 @@ use super::*;
 use crate::hedge::AttemptClock;
 use crate::limits::{Flight, GatePermit};
 use futures::stream::{FuturesUnordered, StreamExt};
+use std::collections::HashMap;
+use std::sync::Weak;
+use tokio::sync::watch;
 
 /// How long a watch page waits for `/next` once the video is ready to play.
 pub(super) const NEXT_PATIENCE: Duration = Duration::from_secs(4);
@@ -41,6 +44,33 @@ fn is_about_the_video(err: &YouTubeError) -> bool {
         err,
         YouTubeError::NotFound(_) | YouTubeError::Playability { .. }
     ) && !err.is_client_refusal()
+}
+
+/// Whether a viewer waits for an extraction. Changes when one joins a guess that is under way.
+pub(super) type Awaited = watch::Sender<bool>;
+
+/// The extractions under way that a viewer may join.
+#[derive(Default)]
+pub(super) struct Audience(Mutex<HashMap<String, Weak<Awaited>>>);
+
+impl Audience {
+    /// What everybody who asks for this video at the moment shares.
+    fn of(&self, video_id: &str, awaited: bool) -> Arc<Awaited> {
+        let mut running = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        running.retain(|_, shared| shared.strong_count() > 0);
+        let shared = running
+            .get(video_id)
+            .and_then(Weak::upgrade)
+            .unwrap_or_else(|| {
+                let new = Arc::new(Awaited::new(false));
+                running.insert(video_id.to_string(), Arc::downgrade(&new));
+                new
+            });
+        if awaited {
+            shared.send_replace(true);
+        }
+        shared
+    }
 }
 
 /// One client being asked for a video.
@@ -244,16 +274,13 @@ impl EngineInner {
     ) -> Flight<WatchResult> {
         let inner = Arc::clone(self);
         let vid = video_id.to_string();
-        let lane = match is_awaited(lane) {
-            true => Lane::Playback,
-            false => Lane::Foreground,
-        };
+        let awaited = self.audience.of(video_id, is_awaited(lane));
         self.play_flight.start(vid.clone(), move || async move {
             // The previous flight may have landed between the caller's look and now.
             if let Some(known) = inner.known(&vid).filter(|_| !fresh) {
                 return known;
             }
-            let result = inner.play(&vid, lane).await;
+            let result = inner.play(&vid, &awaited).await;
             if let Err(err) = &result {
                 if is_about_the_video(err) {
                     inner.refusals.insert(vid, err.clone(), REFUSAL_TTL);
@@ -263,8 +290,8 @@ impl EngineInner {
         })
     }
 
-    async fn play(&self, video_id: &str, lane: Lane) -> WatchResult {
-        let (player, profile) = self.extract_chain(video_id, lane).await?;
+    async fn play(&self, video_id: &str, awaited: &Awaited) -> WatchResult {
+        let (player, profile) = self.extract_chain(video_id, awaited).await?;
         let mut player = (*player).clone();
         player.chapters = chapters_from_description(&player.description);
         let selection = select_formats(&player.formats, self.config.max_height);
@@ -369,7 +396,7 @@ impl EngineInner {
     pub(super) async fn extract_chain(
         &self,
         video_id: &str,
-        lane: Lane,
+        awaited: &Awaited,
     ) -> Result<(Arc<ExtractedPlayer>, ClientProfile), YouTubeError> {
         let (available, chain_len) = self.available_player_chain(video_id)?;
         let shortened = available.len() < chain_len;
@@ -389,8 +416,14 @@ impl EngineInner {
         let mut last: Option<Arc<Attempt>> = None;
         // The next one is due, but may have to wait until nobody else is being asked.
         let mut ask_next = true;
+        let mut viewer = awaited.subscribe();
         loop {
-            let may_ask_two = lane == Lane::Playback
+            let has_viewer = *viewer.borrow_and_update();
+            let lane = match has_viewer {
+                true => Lane::Playback,
+                false => Lane::Foreground,
+            };
+            let may_ask_two = has_viewer
                 && non_pot_pressure_hits == 0
                 && upcoming
                     .peek()
@@ -439,6 +472,7 @@ impl EngineInner {
                     ask_next = true;
                     continue;
                 }
+                Ok(()) = viewer.changed(), if !has_viewer => continue,
             };
             asked.retain(|a| a.idx != attempt.idx);
             ask_next |= last.as_ref().is_some_and(|a| a.idx == attempt.idx);

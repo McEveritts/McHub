@@ -594,7 +594,7 @@ impl Broadcast {
                 if paused || refused && !me.may_renew_refused() {
                     return Err(MediaFetchError::Expired);
                 }
-                let failure = match me.origin.refresh(&me.video_id).await {
+                let failure = match me.origin.refresh(&me.video_id, refused).await {
                     Ok(refreshed) => {
                         if me.install(refreshed.source) {
                             return Ok(());
@@ -641,7 +641,7 @@ impl Broadcast {
 
     /// Asks the player whether a broadcast that went quiet is over.
     async fn is_over(&self) -> bool {
-        match self.origin.refresh(&self.video_id).await {
+        match self.origin.refresh(&self.video_id, false).await {
             Ok(refreshed) => {
                 let other_run = refreshed.source.as_ref().is_some_and(|s| s.run != self.run);
                 let over = !refreshed.on_air || other_run;

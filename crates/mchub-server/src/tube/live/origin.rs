@@ -10,7 +10,7 @@ use mchub_youtube::live::{
     smallest_hls_rendition, LiveCaption, LiveFacts,
 };
 use mchub_youtube::{
-    validate_googlevideo_url, ClientProfile, ExtractedPlayer, FormatSelection, Lane, MediaFormat,
+    validate_googlevideo_url, ClientProfile, ExtractedPlayer, FormatSelection, MediaFormat,
     YouTubeEngine, YouTubeError,
 };
 use reqwest::Method;
@@ -134,8 +134,12 @@ pub trait Origin: Send + Sync + 'static {
     /// then does not come back with URLs of the same limited session.
     fn refused(&self, video_id: &str, source: &Source, url: &str);
 
-    /// Asks the player again.
-    fn refresh(&self, video_id: &str) -> BoxFuture<'static, Result<Refreshed, YouTubeError>>;
+    /// Asks the player again. `awaited`: a viewer's segment waits for the answer.
+    fn refresh(
+        &self,
+        video_id: &str,
+        awaited: bool,
+    ) -> BoxFuture<'static, Result<Refreshed, YouTubeError>>;
 }
 
 pub struct YouTubeOrigin(pub YouTubeEngine);
@@ -221,11 +225,15 @@ impl Origin for YouTubeOrigin {
         }
     }
 
-    fn refresh(&self, video_id: &str) -> BoxFuture<'static, Result<Refreshed, YouTubeError>> {
+    fn refresh(
+        &self,
+        video_id: &str,
+        awaited: bool,
+    ) -> BoxFuture<'static, Result<Refreshed, YouTubeError>> {
         let engine = self.0.clone();
         let video_id = video_id.to_string();
         Box::pin(async move {
-            let (player, profile) = engine.refresh_player(&video_id, Lane::Foreground).await?;
+            let (player, profile) = engine.refresh_player(&video_id, awaited).await?;
             Ok(Refreshed {
                 on_air: player.is_live,
                 source: Source::new(&player, &profile, engine.config().max_height),

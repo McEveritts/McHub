@@ -547,6 +547,28 @@ async fn nobody_waits_for_a_guess_so_one_client_is_enough() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_viewer_who_joins_a_guess_gets_the_second_client_as_well() {
+    // Pressed while the first client is not late yet, and long after it is.
+    for (pressed_after, waited) in [(200, 1150), (5000, 150)] {
+        let fake = youtube();
+        fake.say(FIRST, ms(0), Answer::Never);
+        let engine = engine_on(&fake);
+        let guess = {
+            let engine = engine.clone();
+            tokio::spawn(async move { engine.extract_play(VID, Lane::Likely).await })
+        };
+        tokio::time::sleep(ms(pressed_after)).await;
+        assert_eq!(fake.count(SECOND), 0);
+        let begun = Instant::now();
+        let play = engine.extract_play(VID, Lane::Playback).await.unwrap();
+        assert_eq!(play.client_used(), "ios_producer");
+        assert_eq!(begun.elapsed(), ms(waited));
+        assert_eq!((fake.count(FIRST), fake.count(SECOND)), (1, 1));
+        assert!(guess.await.unwrap().is_ok());
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn our_own_errands_do_not_make_a_client_late() {
     // Enough quick answers for the shortest patience, then a new session has to be fetched.
     let fake = youtube();
