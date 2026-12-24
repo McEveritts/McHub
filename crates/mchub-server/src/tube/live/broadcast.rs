@@ -53,6 +53,10 @@ const RECORDING_PROBES: u32 = 64;
 const RENEW_BEFORE_SECS: i64 = 10 * 60;
 /// After a failed renewal the player is not asked again for this long.
 const RENEW_PAUSE: Duration = Duration::from_secs(30);
+/// Renewals within [`REFUSED_SPAN`] because YouTube refused URLs before their time. The first
+/// may bring a new session and the second another client; a third would change nothing.
+const REFUSED_RENEWALS: usize = 2;
+const REFUSED_SPAN: Duration = Duration::from_secs(60);
 /// The tracker waits this long after YouTube refused it.
 const REFUSED_PAUSE: Duration = Duration::from_secs(10);
 /// Attempts at one segment before a viewer sees an error.
@@ -113,6 +117,8 @@ pub struct Broadcast {
     source: RwLock<(u64, Arc<Source>)>,
     renewals: SingleFlight<u64, Result<(), MediaFetchError>>,
     renewal_failed: Mutex<Option<Instant>>,
+    /// The latest renewals that a refusal caused.
+    refused_renewals: Mutex<Vec<Instant>>,
     view: watch::Sender<View>,
     activity: Mutex<Activity>,
     probe_bytes: AtomicU64,
@@ -193,6 +199,7 @@ impl Broadcast {
             media,
             renewals: SingleFlight::new(),
             renewal_failed: Mutex::new(None),
+            refused_renewals: Mutex::default(),
             view: watch::Sender::new(View {
                 phase: Phase::Idle,
                 timeline: None,
@@ -523,7 +530,7 @@ impl Broadcast {
                 403 | 410 if !renewed => {
                     renewed = true;
                     self.origin.refused(&self.video_id, &source, &url);
-                    self.renew(generation).await?;
+                    self.renew(generation, true).await?;
                     continue;
                 }
                 403 | 410 => Err(MediaFetchError::Expired),
@@ -540,8 +547,12 @@ impl Broadcast {
     // -----------------------------------------------------------------------------------------
 
     /// Replaces the URLs of `generation`. Everybody who runs into the same expired URLs shares
-    /// one player call.
-    async fn renew(self: &Arc<Self>, generation: u64) -> Result<(), MediaFetchError> {
+    /// one player call. `refused`: YouTube would not have the old ones.
+    async fn renew(
+        self: &Arc<Self>,
+        generation: u64,
+        refused: bool,
+    ) -> Result<(), MediaFetchError> {
         let me = Arc::clone(self);
         self.renewals
             .run(generation, move || async move {
@@ -549,7 +560,7 @@ impl Broadcast {
                     return Ok(());
                 }
                 let paused = lock(&me.renewal_failed).is_some_and(|at| at.elapsed() < RENEW_PAUSE);
-                if paused {
+                if paused || refused && !me.may_renew_refused() {
                     return Err(MediaFetchError::Expired);
                 }
                 let failure = match me.origin.refresh(&me.video_id).await {
@@ -572,6 +583,17 @@ impl Broadcast {
                 Err(failure)
             })
             .await
+    }
+
+    /// Whether new URLs may still help against refusals. Counts the attempt.
+    fn may_renew_refused(&self) -> bool {
+        let mut recent = lock(&self.refused_renewals);
+        recent.retain(|at| at.elapsed() < REFUSED_SPAN);
+        let may = recent.len() < REFUSED_RENEWALS;
+        if may {
+            recent.push(Instant::now());
+        }
+        may
     }
 
     /// `false` when there are no URLs for this run of the broadcast.
@@ -658,7 +680,7 @@ impl Broadcast {
             {
                 renew_after = Instant::now() + 4 * RENEW_PAUSE;
                 // The old URLs still work, so a failure is only worth another try later.
-                let _ = self.renew(generation).await;
+                let _ = self.renew(generation, false).await;
             }
 
             let (next, segment_ms, quiet) = {

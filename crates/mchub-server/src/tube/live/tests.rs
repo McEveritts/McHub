@@ -538,6 +538,29 @@ async fn whoever_comes_after_the_end_gets_the_whole_recording() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn urls_that_are_refused_when_new_are_not_renewed_all_the_time() {
+    let script = Script::running(2000);
+    let broadcast = script.broadcast();
+    manifest(&broadcast).await;
+    script.set(|s| s.valid_from = u32::MAX);
+    for round in 0..120 {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let viewers = (0..4).map(|v| broadcast.segment(PICTURE, 1000 + v * 200 + round));
+        for body in futures::future::join_all(viewers).await {
+            assert!(matches!(body, Err(MediaFetchError::Expired)));
+        }
+    }
+    let calls = script.calls("player");
+    assert!((10..=25).contains(&calls), "{calls} in ten minutes");
+
+    // Soon after YouTube takes its URLs back, everything goes on.
+    let minted = script.stage.borrow().minted;
+    script.set(|s| s.valid_from = minted + 1);
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    broadcast.segment(PICTURE, 1999).await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
 async fn nobody_watching_means_no_requests() {
     let script = Script::running(1000);
     let broadcast = script.broadcast();
