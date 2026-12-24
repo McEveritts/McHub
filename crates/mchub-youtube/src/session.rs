@@ -25,6 +25,20 @@ const MAX_BOOTSTRAP_BODY: usize = 4 * 1024 * 1024;
 /// multiple times per second.
 pub const BOT_ROTATE_COOLDOWN_SECS: i64 = 30;
 
+/// Minimum time between two rotations caused by refused media URLs.
+pub const MEDIA_ROTATE_COOLDOWN_SECS: i64 = 300;
+
+/// What a refused media URL says about the session that minted it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaRefusal {
+    /// The URL belongs to an earlier session: a fresh URL is enough.
+    EarlierSession,
+    /// The current session is limited and is replaced before the next request.
+    Rotating,
+    /// The session was replaced moments ago and is refused as well.
+    StillRefused,
+}
+
 /// Point-in-time view of the visitor session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VisitorSnapshot {
@@ -37,6 +51,10 @@ struct VisitorState {
     visitor_data: Option<String>,
     updated_at: Option<DateTime<Utc>>,
     flagged: bool,
+    media_refused: bool,
+    media_rotated_at: Option<DateTime<Utc>>,
+    /// Media beyond the part a limited session may read was served in this session.
+    media_proven: bool,
 }
 
 /// Shared visitor session manager.
@@ -100,6 +118,8 @@ impl VisitorSessionManager {
         state.visitor_data = Some(visitor_data.to_string());
         state.updated_at = Some(updated_at);
         state.flagged = false;
+        state.media_refused = false;
+        state.media_proven = false;
         true
     }
 
@@ -126,14 +146,15 @@ impl VisitorSessionManager {
             .map(|s| (now - s.updated_at).num_seconds().max(0))
     }
 
-    /// True when missing, older than the rotation window, or flagged by a bot
-    /// check after [`BOT_ROTATE_COOLDOWN_SECS`] has elapsed since the last mint.
+    /// True when missing, older than the rotation window, refused by the media
+    /// servers, or flagged by a bot check after [`BOT_ROTATE_COOLDOWN_SECS`] has
+    /// elapsed since the last mint.
     pub fn needs_rotation(&self, now: DateTime<Utc>) -> bool {
         let state = self.state.read().unwrap_or_else(|e| e.into_inner());
         match (&state.visitor_data, state.updated_at) {
             (Some(_), Some(at)) => {
                 let age = now - at;
-                if age >= self.rotate_after {
+                if age >= self.rotate_after || state.media_refused {
                     true
                 } else if state.flagged {
                     age >= ChronoDuration::seconds(BOT_ROTATE_COOLDOWN_SECS)
@@ -151,6 +172,47 @@ impl VisitorSessionManager {
         state.flagged = true;
     }
 
+    /// A media URL minted at `minted_at` was refused although it had not expired.
+    ///
+    /// YouTube limits some anonymous sessions to the first part of every file.
+    /// Such a session never recovers, so it is replaced; at most once per
+    /// [`MEDIA_ROTATE_COOLDOWN_SECS`], because the next one can be limited too.
+    pub fn note_media_refused(&self, minted_at: DateTime<Utc>, now: DateTime<Utc>) -> MediaRefusal {
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        if state.updated_at.is_some_and(|at| minted_at < at) {
+            return MediaRefusal::EarlierSession;
+        }
+        if state.media_refused {
+            return MediaRefusal::Rotating;
+        }
+        if state
+            .media_rotated_at
+            .is_some_and(|at| now - at < ChronoDuration::seconds(MEDIA_ROTATE_COOLDOWN_SECS))
+        {
+            return MediaRefusal::StillRefused;
+        }
+        state.media_refused = true;
+        state.media_rotated_at = Some(now);
+        MediaRefusal::Rotating
+    }
+
+    /// A media URL minted at `minted_at` was served past the point where a limited
+    /// session is refused.
+    pub fn note_media_served(&self, minted_at: DateTime<Utc>) {
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        if state.updated_at.is_some_and(|at| minted_at >= at) {
+            state.media_proven = true;
+        }
+    }
+
+    /// Whether this session is known not to be a limited one.
+    pub fn is_media_proven(&self) -> bool {
+        self.state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .media_proven
+    }
+
     /// Adopt a `visitorData` echoed by InnerTube when we have none yet.
     pub fn observe_response_visitor_data(&self, visitor_data: &str) {
         if !is_plausible_visitor_data(visitor_data) {
@@ -165,6 +227,7 @@ impl VisitorSessionManager {
             state.visitor_data = Some(visitor_data.to_string());
             state.updated_at = Some(now);
             state.flagged = false;
+            state.media_proven = false;
             now
         };
         self.persist(visitor_data, adopted);
@@ -177,6 +240,8 @@ impl VisitorSessionManager {
             state.visitor_data = Some(visitor_data.clone());
             state.updated_at = Some(now);
             state.flagged = false;
+            state.media_refused = false;
+            state.media_proven = false;
         }
         self.persist(&visitor_data, now);
         visitor_data
@@ -220,7 +285,9 @@ impl VisitorSessionManager {
             Ok(fresh) => Ok(self.install(fresh)),
             Err(err) => {
                 tracing::warn!(error = %err, "visitorData bootstrap failed");
-                let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+                let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+                // Keep the old session rather than bootstrapping on every request.
+                state.media_refused = false;
                 state.visitor_data.clone().ok_or(err)
             }
         }
@@ -369,6 +436,55 @@ mod tests {
         assert!(mgr.needs_rotation(now + ChronoDuration::seconds(BOT_ROTATE_COOLDOWN_SECS)));
         assert!(mgr.seed_visitor_data("CgtWaXNpdG9yMTIz", now - ChronoDuration::hours(25)));
         assert!(mgr.needs_rotation(now));
+    }
+
+    #[test]
+    fn refused_media_replaces_the_session_once_per_cooldown() {
+        let mgr = VisitorSessionManager::new();
+        let now = Utc::now();
+        let started = now - ChronoDuration::seconds(5);
+        assert!(mgr.seed_visitor_data("CgtWaXNpdG9yMTIz", started));
+
+        // A URL of an earlier session says nothing about this one.
+        let earlier = started - ChronoDuration::seconds(1);
+        assert_eq!(
+            mgr.note_media_refused(earlier, now),
+            MediaRefusal::EarlierSession
+        );
+        assert!(!mgr.needs_rotation(now));
+
+        // Unlike a bot check, a limited session is replaced however new it is.
+        assert_eq!(mgr.note_media_refused(now, now), MediaRefusal::Rotating);
+        assert!(mgr.needs_rotation(now));
+        // A second refused stream of the same session changes nothing.
+        assert_eq!(mgr.note_media_refused(now, now), MediaRefusal::Rotating);
+
+        mgr.install("CgtOZXdWaXNpdG9y".into());
+        let next = Utc::now();
+        assert!(!mgr.needs_rotation(next));
+        assert_eq!(
+            mgr.note_media_refused(next, next),
+            MediaRefusal::StillRefused
+        );
+        assert!(!mgr.needs_rotation(next));
+
+        let later = now + ChronoDuration::seconds(MEDIA_ROTATE_COOLDOWN_SECS);
+        assert_eq!(mgr.note_media_refused(later, later), MediaRefusal::Rotating);
+        assert!(mgr.needs_rotation(later));
+    }
+
+    #[test]
+    fn a_session_is_proven_by_its_own_media_only() {
+        let mgr = VisitorSessionManager::new();
+        let started = Utc::now() - ChronoDuration::seconds(5);
+        assert!(mgr.seed_visitor_data("CgtWaXNpdG9yMTIz", started));
+        assert!(!mgr.is_media_proven());
+        mgr.note_media_served(started - ChronoDuration::seconds(1));
+        assert!(!mgr.is_media_proven(), "served by an earlier session");
+        mgr.note_media_served(started);
+        assert!(mgr.is_media_proven());
+        mgr.install("CgtOZXdWaXNpdG9y".into());
+        assert!(!mgr.is_media_proven(), "a new session starts unproven");
     }
 
     #[test]

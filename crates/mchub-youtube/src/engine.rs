@@ -33,7 +33,7 @@ use crate::jsc::{JscMode, JscSolver, MAX_PLAYER_JS_BYTES};
 use crate::limits::{Lane, PolitenessGate, SingleFlight};
 use crate::pot::PotClient;
 use crate::rss::{channel_feed_url, parse_youtube_atom_feed, RssFeedEntry, MAX_FEED_BYTES};
-use crate::session::VisitorSessionManager;
+use crate::session::{MediaRefusal, VisitorSessionManager};
 use crate::util::{read_text_limited, with_query_param, TtlCache};
 use chrono::{DateTime, SecondsFormat, Utc};
 use mchub_models::{
@@ -62,6 +62,13 @@ const MIN_URL_LIFETIME_SECS: i64 = 120;
 /// How long a video served by a `reextract_unstable` client keeps preferring
 /// stable clients on re-extraction (comfortably beyond URL lifetime).
 const UNSTABLE_SERVED_TTL: Duration = Duration::from_secs(24 * 3600);
+/// How long a client whose media URLs are refused goes last in the chain.
+const MEDIA_REFUSED_CLIENT_TTL: Duration = Duration::from_secs(30 * 60);
+/// Fresh URLs a caller should try for one media request that keeps being
+/// refused: one with a new session, one with another client.
+pub const MAX_MEDIA_REMINTS: u8 = 2;
+/// A limited anonymous session gets this much of every file and `403` beyond it.
+pub const LIMITED_SESSION_BYTES: u64 = 1024 * 1024;
 
 /// Engine configuration (mirrors `mchub-server`'s `TubeConfig`).
 #[derive(Clone, Debug)]
@@ -266,6 +273,8 @@ struct EngineInner {
     handles: TtlCache<String, String>,
     /// Videos last served by a `reextract_unstable` client.
     unstable_served: TtlCache<String, ()>,
+    /// Clients whose media URLs were refused in a brand-new session as well.
+    media_refused_clients: TtlCache<String, ()>,
     watch_flight: SingleFlight<String, WatchResult>,
     player_flight: SingleFlight<(String, String), PlayerResult>,
     player_js: tokio::sync::Mutex<PlayerJsCache>,
@@ -355,6 +364,12 @@ fn find_format(player: &ExtractedPlayer, itag: u32, xtags_hash: &str) -> Option<
         .iter()
         .find(|f| f.itag == itag && f.xtags_hash() == xtags_hash)
         .cloned()
+}
+
+/// When the `/player` response behind `player` was received.
+fn minted_at(player: &ExtractedPlayer) -> DateTime<Utc> {
+    let lifetime = player.expires_in_secs.min(86_400) as i64;
+    player.expires_at - chrono::Duration::seconds(lifetime)
 }
 
 fn url_still_fresh(format: &MediaFormat) -> bool {
@@ -466,6 +481,7 @@ impl YouTubeEngine {
                 watches: TtlCache::new(config.watch_cache_capacity),
                 handles: TtlCache::new(1024),
                 unstable_served: TtlCache::new(config.player_cache_capacity.max(64)),
+                media_refused_clients: TtlCache::new(64),
                 registry: RwLock::new(Arc::new(registry)),
                 override_watch: Mutex::new(OverrideWatch {
                     last_check: Instant::now(),
@@ -839,7 +855,76 @@ impl YouTubeEngine {
         Some((format, profile))
     }
 
-    /// Re-extract with the same client to mint a fresh URL for a format.
+    /// The cached extraction whose URL for this format is exactly the one in `format`.
+    fn player_behind(
+        &self,
+        video_id: &str,
+        client: &str,
+        format: &MediaFormat,
+    ) -> Option<Arc<ExtractedPlayer>> {
+        let player = self
+            .inner
+            .players
+            .get(&(video_id.to_string(), client.to_string()))?;
+        find_format(&player, format.itag, &format.xtags_hash())
+            .is_some_and(|current| current.url == format.url)
+            .then_some(player)
+    }
+
+    /// Report that YouTube refused (403/410) the media URL in `format`, minted by
+    /// `client`. Call it before [`Self::remint_format`] and before evicting the
+    /// cached extraction. An expired URL only needs a fresh one. A URL that should
+    /// still work means the anonymous session is limited: it is replaced, and if
+    /// the new one is refused as well the client goes last in the chain for a while.
+    pub fn note_media_refused(&self, video_id: &str, client: &str, format: &MediaFormat) {
+        if !url_still_fresh(format) {
+            return;
+        }
+        // Another request may have replaced this URL already.
+        let Some(player) = self.player_behind(video_id, client, format) else {
+            return;
+        };
+        match self
+            .inner
+            .visitor
+            .note_media_refused(minted_at(&player), Utc::now())
+        {
+            MediaRefusal::EarlierSession => {}
+            MediaRefusal::Rotating => {
+                tracing::info!(
+                    client,
+                    video_id,
+                    "media URL refused; starting a new session"
+                );
+            }
+            MediaRefusal::StillRefused => {
+                tracing::warn!(
+                    client,
+                    video_id,
+                    "media URL refused in a new session too; preferring other clients"
+                );
+                self.inner.media_refused_clients.insert(
+                    client.to_string(),
+                    (),
+                    MEDIA_REFUSED_CLIENT_TTL,
+                );
+            }
+        }
+    }
+
+    /// Report that the media URL in `format` was served past the first
+    /// [`LIMITED_SESSION_BYTES`]: its session is not a limited one.
+    pub fn note_media_served(&self, video_id: &str, client: &str, format: &MediaFormat) {
+        if self.inner.visitor.is_media_proven() {
+            return;
+        }
+        if let Some(player) = self.player_behind(video_id, client, format) {
+            self.inner.visitor.note_media_served(minted_at(&player));
+        }
+    }
+
+    /// Re-extract to mint a fresh URL for a format: with the same client unless
+    /// its media URLs are being refused, then with the rest of the chain.
     pub async fn remint_format(
         &self,
         video_id: &str,
@@ -866,7 +951,8 @@ impl YouTubeEngine {
             .and_then(|p| find_format(&p, itag, xtags_hash))
             .and_then(|f| f.effective_content_length());
         let chain = registry.player_chain(&self.inner.config.clients, self.inner.pot.is_some());
-        let candidates = remint_candidates(&original, &chain);
+        let mut candidates = remint_candidates(&original, &chain);
+        self.inner.put_refused_clients_last(&mut candidates);
 
         let mut errors = Vec::new();
         let mut attempted = false;
@@ -1525,6 +1611,11 @@ impl EngineInner {
         }
     }
 
+    /// Stable: keeps the order within the refused and the other clients.
+    fn put_refused_clients_last(&self, chain: &mut [ClientProfile]) {
+        chain.sort_by_key(|p| self.media_refused_clients.get(&p.key).is_some());
+    }
+
     /// Available player clients for `video_id` in fallback order, or an
     /// immediate `InvalidInput` / `RateLimited` error when none can be tried.
     fn available_player_chain(
@@ -1547,6 +1638,7 @@ impl EngineInner {
             // Stable sort: keeps chain order within each group.
             available.sort_by_key(|p| p.reextract_unstable);
         }
+        self.put_refused_clients_last(&mut available);
         if available.is_empty() {
             return Err(YouTubeError::RateLimited(
                 "all player clients are cooling down after upstream errors".into(),
@@ -1971,5 +2063,93 @@ mod tests {
         assert_eq!(engine.reset_client_breakers(), 4);
         assert!(!engine.player_under_pressure());
         assert!(engine.gate().is_available("visionos"));
+    }
+
+    /// Puts an extraction by `client` in the cache, as if it had just been made.
+    fn seed_player(
+        engine: &YouTubeEngine,
+        video_id: &str,
+        client: &str,
+        url_tag: &str,
+    ) -> MediaFormat {
+        let expire = Utc::now().timestamp() + 21_600;
+        let format = crate::innertube::player::parse_format(
+            &serde_json::json!({
+                "itag": 140,
+                "url": format!("https://rr1---sn-test.googlevideo.com/videoplayback?itag=140&expire={expire}&tag={url_tag}"),
+                "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                "bitrate": 128000,
+                "contentLength": "3400000",
+            }),
+            false,
+        )
+        .expect("format")
+        .format;
+        let player = ExtractedPlayer {
+            formats: vec![format.clone()],
+            expires_at: Utc::now() + chrono::Duration::seconds(21_600),
+            expires_in_secs: 21_600,
+            client_used: client.into(),
+            ..Default::default()
+        };
+        engine.inner.players.insert(
+            (video_id.to_string(), client.to_string()),
+            Arc::new(player),
+            Duration::from_secs(60),
+        );
+        format
+    }
+
+    /// YouTube limits some anonymous sessions to the first part of every file.
+    #[tokio::test]
+    async fn refused_media_gets_a_new_session_and_then_another_client() {
+        let engine = offline_engine();
+        let visitor = engine.visitor_session();
+        assert!(visitor.seed_visitor_data("CgtUZXN0VmlzaXRvcjEyMw", Utc::now()));
+        let vid = "Refused0001";
+        let first = "visionos";
+        let limited = seed_player(&engine, vid, first, "limited");
+
+        // An expired URL, or one that was replaced already, only needs a fresh URL.
+        let mut expired = limited.clone();
+        expired.url = expired.url.replace("expire=", "expire=1&was=");
+        engine.note_media_refused(vid, first, &expired);
+        let mut replaced = limited.clone();
+        replaced.url.push_str("&replaced=1");
+        engine.note_media_refused(vid, first, &replaced);
+        engine.note_media_refused("Unknown0001", first, &limited);
+        assert!(!visitor.needs_rotation(Utc::now()));
+
+        // Refused while still valid: a new session, the same client.
+        engine.note_media_refused(vid, first, &limited);
+        assert!(visitor.needs_rotation(Utc::now()));
+        assert!(visitor.seed_visitor_data("CgtOZXdWaXNpdG9yMTIzNA", Utc::now()));
+        let chain = |engine: &YouTubeEngine| -> Vec<String> {
+            let (chain, _) = engine.inner.available_player_chain(vid).unwrap();
+            chain.into_iter().map(|p| p.key).collect()
+        };
+        assert_eq!(chain(&engine)[0], first);
+
+        // Refused in the new session too: that client goes last, for every video.
+        let again = seed_player(&engine, vid, first, "again");
+        engine.note_media_refused(vid, first, &again);
+        assert!(!visitor.needs_rotation(Utc::now()));
+        let after = chain(&engine);
+        assert_ne!(after[0], first);
+        assert_eq!(after.last().map(String::as_str), Some(first));
+    }
+
+    #[tokio::test]
+    async fn media_served_by_the_current_url_proves_the_session() {
+        let engine = offline_engine();
+        let visitor = engine.visitor_session();
+        assert!(visitor.seed_visitor_data("CgtUZXN0VmlzaXRvcjEyMw", Utc::now()));
+        let format = seed_player(&engine, "Served00001", "visionos", "a");
+        let mut other = format.clone();
+        other.url.push_str("&other=1");
+        engine.note_media_served("Served00001", "visionos", &other);
+        assert!(!visitor.is_media_proven());
+        engine.note_media_served("Served00001", "visionos", &format);
+        assert!(visitor.is_media_proven());
     }
 }

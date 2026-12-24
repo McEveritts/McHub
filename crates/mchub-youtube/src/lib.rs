@@ -26,7 +26,10 @@ pub use egress::{
     build_innertube_client, build_media_client, validate_caption_url, validate_googlevideo_url,
     validate_hls_manifest_url, validate_yt_image_url, EgressFamily, FilteringResolver,
 };
-pub use engine::{CanaryReport, EngineHealth, ExtractedWatch, YouTubeEngine, YouTubeEngineConfig};
+pub use engine::{
+    CanaryReport, EngineHealth, ExtractedWatch, YouTubeEngine, YouTubeEngineConfig,
+    LIMITED_SESSION_BYTES, MAX_MEDIA_REMINTS,
+};
 pub use error::YouTubeError;
 pub use formats::{
     classify_media_status, normalize_youtube_vtt, rewrite_hls_playlist, select_formats,
