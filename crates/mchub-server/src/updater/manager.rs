@@ -190,13 +190,14 @@ struct ManagerConfig {
     require_provenance: bool,
     signature_policy: UpdateSignaturePolicy,
     trusted_keys: Vec<String>,
-    default_channel: UpdateChannel,
+    /// `MCHUB_UPDATE_CHANNEL` as written, checked by `default_channel` when it is needed.
+    channel_setting: Option<String>,
 }
 
 #[derive(Clone, Debug)]
 struct ApplyOptions {
     operation_id: String,
-    channel: Option<UpdateChannel>,
+    channel: UpdateChannel,
     target_tag: Option<String>,
     expected_current_version: Option<String>,
     force: bool,
@@ -1660,6 +1661,19 @@ fn cmd_doctor(args: &[String]) -> i32 {
     };
     checks.push(signing_check);
 
+    let default_channel = cfg.default_channel();
+    checks.push(DoctorCheck {
+        name: "update_channel",
+        ok: default_channel.is_ok(),
+        detail: match default_channel {
+            Ok(channel) => format!(
+                "release apply uses {} without --channel or --tag",
+                channel.as_str()
+            ),
+            Err(err) => err.to_string(),
+        },
+    });
+
     if cfg.require_provenance {
         let gh_path = find_executable_in_safe_path("gh");
         checks.push(DoctorCheck {
@@ -2239,7 +2253,10 @@ fn process_single_claimed_request(
             gid,
             ApplyOptions {
                 operation_id: req.operation_id,
-                channel: req.channel,
+                channel: req.channel.unwrap_or_else(|| {
+                    // Checked above: an apply request always names its tag.
+                    channel_of_tag(req.target_tag.as_deref().unwrap_or_default())
+                }),
                 target_tag: req.target_tag,
                 expected_current_version: Some(req.expected_current_version),
                 force: false,
@@ -2263,6 +2280,14 @@ fn process_single_claimed_request(
                 from_ui: true,
             },
         ),
+    }
+}
+
+fn channel_of_tag(tag: &str) -> UpdateChannel {
+    if tag.contains("-nightly.") {
+        UpdateChannel::Nightly
+    } else {
+        UpdateChannel::Stable
     }
 }
 
@@ -2325,6 +2350,13 @@ fn cmd_apply(args: &[String]) -> i32 {
         eprintln!("Invalid updater configuration: {err}");
         return EXIT_CONFIG_ERROR;
     }
+    let channel = match cfg.apply_channel(channel, target_tag.as_deref()) {
+        Ok(channel) => channel,
+        Err(err) => {
+            eprintln!("Invalid updater configuration: {err}");
+            return EXIT_CONFIG_ERROR;
+        }
+    };
     let (uid, gid) = match resolve_service_ugid(&cfg.service_user, &cfg.data_dir) {
         Ok(pair) => pair,
         Err(err) => {
@@ -2363,16 +2395,6 @@ fn cmd_apply(args: &[String]) -> i32 {
         }
     };
 
-    let resolved_channel = channel.or_else(|| {
-        target_tag.as_deref().map(|t| {
-            if t.contains("-nightly.") {
-                UpdateChannel::Nightly
-            } else {
-                UpdateChannel::Stable
-            }
-        })
-    });
-
     execute_apply(
         &cfg,
         &self_exe,
@@ -2380,7 +2402,7 @@ fn cmd_apply(args: &[String]) -> i32 {
         gid,
         ApplyOptions {
             operation_id: uuid::Uuid::new_v4().to_string(),
-            channel: Some(resolved_channel.unwrap_or(UpdateChannel::Stable)),
+            channel,
             target_tag,
             expected_current_version: None,
             force,
@@ -2475,7 +2497,7 @@ fn execute_apply(
 ) -> i32 {
     let current_slot = detect_current_slot(&cfg.root_dir);
     let from_version = detect_running_version(&cfg.root_dir);
-    let channel = opts.channel.unwrap_or(cfg.default_channel);
+    let channel = opts.channel;
     let op_id = opts.operation_id.clone();
 
     let mut tracker = OperationTracker::new(
@@ -5610,9 +5632,7 @@ impl ManagerConfig {
             Some(raw) => parse_trusted_keys_env(&raw).map_err(anyhow::Error::msg)?,
             None => Vec::new(),
         };
-        let default_channel = get_policy("MCHUB_UPDATE_CHANNEL")
-            .and_then(|s| UpdateChannel::parse(&s))
-            .unwrap_or(UpdateChannel::Stable);
+        let channel_setting = get_policy("MCHUB_UPDATE_CHANNEL");
 
         Ok(Self {
             root_dir,
@@ -5631,8 +5651,34 @@ impl ManagerConfig {
             require_provenance,
             signature_policy,
             trusted_keys,
-            default_channel,
+            channel_setting,
         })
+    }
+
+    /// The channel `release apply` uses: `--channel`, else the one `--tag` belongs to, else
+    /// `MCHUB_UPDATE_CHANNEL`.
+    fn apply_channel(
+        &self,
+        requested: Option<UpdateChannel>,
+        tag: Option<&str>,
+    ) -> Result<UpdateChannel> {
+        match requested.or_else(|| tag.map(channel_of_tag)) {
+            Some(channel) => Ok(channel),
+            None => self.default_channel(),
+        }
+    }
+
+    /// `MCHUB_UPDATE_CHANNEL`, or Stable if unset. Not part of `load` or `validate`: a typo here
+    /// must not stop a rollback or an update started from the UI, which have no use for it.
+    fn default_channel(&self) -> Result<UpdateChannel> {
+        match self.channel_setting.as_deref().map(str::trim) {
+            None | Some("") => Ok(UpdateChannel::Stable),
+            Some(raw) => UpdateChannel::parse(raw).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "MCHUB_UPDATE_CHANNEL must be one of: stable, nightly (got '{raw}')"
+                )
+            }),
+        }
     }
 
     fn validate(&self) -> Result<()> {
@@ -6557,6 +6603,51 @@ mod tests {
                 assert!(claimed_path.is_file());
             }
             other => panic!("expected TooLarge, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn apply_channel_follows_flag_then_tag_then_setting() {
+        use UpdateChannel::{Nightly, Stable};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let load = |setting: Option<&str>, strict_root_env: bool| {
+            let mut trusted = HashMap::from([(
+                "MCHUB_UPDATE_STATE_DIR".to_string(),
+                dir.path().display().to_string(),
+            )]);
+            if let Some(raw) = setting {
+                trusted.insert("MCHUB_UPDATE_CHANNEL".to_string(), raw.to_string());
+            }
+            // `rollback` and `process-request` need exactly these two steps to succeed.
+            let cfg = ManagerConfig::load_from_trusted(Some(&trusted), strict_root_env)
+                .expect("no channel setting may stop the config from loading");
+            cfg.validate().expect("nor from validating");
+            cfg
+        };
+        let (stable_tag, nightly_tag) = (Some("v0.2.3"), Some("v0.2.3-nightly.7.1"));
+
+        let nightly = load(Some("nightly"), false);
+        assert_eq!(nightly.apply_channel(None, None).unwrap(), Nightly);
+        assert_eq!(nightly.apply_channel(None, stable_tag).unwrap(), Stable);
+        assert_eq!(nightly.apply_channel(Some(Stable), None).unwrap(), Stable);
+        assert_eq!(
+            nightly.apply_channel(Some(Stable), nightly_tag).unwrap(),
+            Stable
+        );
+        for unset in [None, Some(""), Some("  ")] {
+            let cfg = load(unset, false);
+            assert_eq!(cfg.apply_channel(None, None).unwrap(), Stable);
+            assert_eq!(cfg.apply_channel(None, nightly_tag).unwrap(), Nightly);
+        }
+
+        for strict_root_env in [false, true] {
+            let typo = load(Some("nightyl"), strict_root_env);
+            assert_eq!(
+                typo.apply_channel(None, None).unwrap_err().to_string(),
+                "MCHUB_UPDATE_CHANNEL must be one of: stable, nightly (got 'nightyl')"
+            );
+            assert_eq!(typo.apply_channel(Some(Nightly), None).unwrap(), Nightly);
+            assert_eq!(typo.apply_channel(None, stable_tag).unwrap(), Stable);
         }
     }
 
