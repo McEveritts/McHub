@@ -11,8 +11,11 @@ test('a server hiccup keeps the page and recovers without signing out', async ({
   await expect(page.getByText(lost)).toBeVisible();
   await expect(page).toHaveURL('/library/movies');
 
-  down = false;
   await page.getByRole('button', { name: 'Retry' }).click();
+  await expect(page.getByText(lost)).toBeVisible();
+
+  // McHub also retries by itself, so from here on the page may open at any moment.
+  down = false;
   await expect(page.getByRole('heading', { level: 1, name: 'Library' })).toBeVisible();
   await expect(page).toHaveURL('/library/movies');
 });
