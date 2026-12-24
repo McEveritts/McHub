@@ -2215,7 +2215,7 @@ impl AppContext {
                 }
             }
             if let Ok(ann) = ann_res {
-                let _ = ctx.announcements.try_set(ann.announcements);
+                ctx.apply_announcements(ann.announcements);
             }
             if let Ok(chans) = chan_res {
                 let total_unread: i64 = chans.channels.iter().map(|c| c.unread_count.max(0)).sum();

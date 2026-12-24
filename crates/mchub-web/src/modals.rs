@@ -1,5 +1,8 @@
 //! Shell overlays & banners: Quick Connect TV sign-in, admin Announcements, and Notification tray.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
 use gloo_timers::future::TimeoutFuture;
 use leptos::prelude::*;
 use mchub_models::{
@@ -994,6 +997,31 @@ pub fn NotificationBell() -> impl IntoView {
     }
 }
 
+/// The server hears of a dismissal once its Undo has run out, so an answer from before that still
+/// lists the announcement as showing. What was hidden here stays hidden.
+fn keep_dismissed(current: &[Announcement], fresh: &mut [Announcement]) {
+    for a in fresh.iter_mut() {
+        a.dismissed |= current.iter().any(|c| c.id == a.id && c.dismissed);
+    }
+}
+
+impl crate::AppContext {
+    pub(crate) fn apply_announcements(&self, mut fresh: Vec<Announcement>) {
+        let _ = self.announcements.try_update(|list| {
+            keep_dismissed(list, &mut fresh);
+            *list = fresh;
+        });
+    }
+
+    fn set_announcement_dismissed(&self, id: &str, dismissed: bool) {
+        let _ = self.announcements.try_update(|list| {
+            if let Some(a) = list.iter_mut().find(|a| a.id == id) {
+                a.dismissed = dismissed;
+            }
+        });
+    }
+}
+
 #[component]
 pub fn AnnouncementBanner(
     #[prop(optional)] pinned_only: bool,
@@ -1018,47 +1046,82 @@ pub fn AnnouncementBanner(
             .with(|s| s.as_ref().is_some_and(|x| x.user.is_admin))
     });
 
+    // Whatever a click handler creates lives only as long as the view it is in, and dismissing
+    // removes that view. Undo and the request that follows it have to belong to the app instead.
+    let app_owner =
+        StoredValue::new(std::iter::successors(Owner::current(), |owner| owner.parent()).last());
+
+    let user_id = move || {
+        ctx.session
+            .try_with_untracked(|s| s.as_ref().map(|x| x.user.id.clone()))
+            .flatten()
+    };
+
     let dismiss = move |id: String| {
-        ctx.announcements.update(|list| {
-            if let Some(a) = list.iter_mut().find(|a| a.id == id) {
-                a.dismissed = true;
-            }
-        });
+        ctx.set_announcement_dismissed(&id, true);
+        let dismissed_by = user_id();
+        let url = format!("/api/hub/announcements/{id}/dismiss");
 
-        let committed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let committed_for_undo = std::sync::Arc::clone(&committed);
-        let id_for_undo = id.clone();
-        let undo_cb = Callback::new(move |_| {
-            if committed_for_undo.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                return;
-            }
-            ctx.announcements.update(|list| {
-                if let Some(a) = list.iter_mut().find(|a| a.id == id_for_undo) {
-                    a.dismissed = false;
+        // Set once the dismissal has been undone or sent, so only one of the three below acts.
+        let settled = Arc::new(AtomicBool::new(false));
+
+        // Closing or reloading the page cuts the time to undo short.
+        window_event_listener(leptos::ev::pagehide, {
+            let (settled, url) = (Arc::clone(&settled), url.clone());
+            move |_| {
+                if !settled.swap(true, Ordering::SeqCst) {
+                    crate::tube::bridge::send_beacon_text(&url, "");
                 }
-            });
-            ctx.dismiss_toast_after_action();
+            }
         });
 
-        let expire_cb = Callback::new(move |_| {
-            if committed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        let undo = {
+            let (settled, id) = (Arc::clone(&settled), id.clone());
+            move |()| {
+                if settled.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+                ctx.set_announcement_dismissed(&id, false);
+                ctx.dismiss_toast_after_action();
+            }
+        };
+
+        let send = move |()| {
+            // Signing out clears the messages on screen, which also ends up here.
+            if settled.swap(true, Ordering::SeqCst) || user_id() != dismissed_by {
                 return;
             }
-            let id = id.clone();
+            let (id, url, dismissed_by) = (id.clone(), url.clone(), dismissed_by.clone());
             spawn_local(async move {
-                let url = format!("/api/hub/announcements/{id}/dismiss");
-                let _ = api_post_empty::<serde_json::Value>(&url).await;
+                let Err(err) = api_post_empty::<serde_json::Value>(&url).await else {
+                    return;
+                };
+                // Not found: an admin removed it, so there is nothing left to hide.
+                if err.status == 404 || user_id() != dismissed_by {
+                    return;
+                }
+                ctx.set_announcement_dismissed(&id, false);
+                ctx.show_toast(
+                    "bad",
+                    format!("Couldn't hide the announcement: {}", err.message),
+                );
             });
-        });
+        };
 
-        ctx.show_toast_with_action_and_expire(
-            "accent",
-            "Announcement hidden.",
-            "Undo",
-            undo_cb,
-            expire_cb,
-            5_000,
-        );
+        let offer_undo = move || {
+            ctx.show_toast_with_action_and_expire(
+                "accent",
+                "Announcement hidden.",
+                "Undo",
+                Callback::new(undo),
+                Callback::new(send),
+                5_000,
+            );
+        };
+        match app_owner.get_value() {
+            Some(owner) => owner.with(offer_undo),
+            None => offer_undo(),
+        }
     };
 
     view! {
@@ -1182,6 +1245,7 @@ pub fn AnnouncementBanner(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mchub_models::UserSummary;
 
     fn notification(id: &str, read: bool) -> NotificationItem {
         NotificationItem {
@@ -1201,6 +1265,37 @@ mod tests {
             .filter(|n| !n.read)
             .map(|n| n.id.as_str())
             .collect()
+    }
+
+    #[test]
+    fn a_refresh_does_not_bring_back_a_dismissed_announcement() {
+        let announcement = |id: &str, dismissed| Announcement {
+            id: id.to_string(),
+            title: "Maintenance".to_string(),
+            body: String::new(),
+            tone: AnnouncementTone::Info,
+            author: UserSummary {
+                id: "admin".to_string(),
+                username: "admin".to_string(),
+                display_name: "Admin".to_string(),
+                is_admin: true,
+                has_avatar: false,
+                avatar_url: None,
+            },
+            active: true,
+            expires_at: None,
+            created_at: "2026-12-12T18:00:00Z".to_string(),
+            dismissed,
+        };
+        let current = [announcement("a", true), announcement("b", false)];
+        // The server hasn't been told about "a" yet; "b" was dismissed on another device.
+        let mut fresh = [
+            announcement("a", false),
+            announcement("b", true),
+            announcement("c", false),
+        ];
+        keep_dismissed(&current, &mut fresh);
+        assert_eq!(fresh.map(|a| a.dismissed), [true, true, false]);
     }
 
     #[test]
