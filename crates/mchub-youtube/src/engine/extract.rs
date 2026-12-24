@@ -1,0 +1,561 @@
+//! Getting a video: what the player needs as soon as it is there, the rest of the page when it
+//! arrives.
+//!
+//! A watch page is made of two answers. `/player` holds the streams and is all it takes to
+//! start; `/next` holds the related videos, likes, chapters and comments. Each is fetched once
+//! per video however many people ask, in whatever order: both run on tasks of their own
+//! ([`SingleFlight`]) and meet in the watch cache, where the second one to arrive completes the
+//! entry the first one made.
+
+use super::*;
+use crate::hedge::AttemptClock;
+use crate::limits::{Flight, GatePermit};
+use futures::stream::{FuturesUnordered, StreamExt};
+
+/// How long a watch page waits for `/next` once the video is ready to play.
+pub(super) const NEXT_PATIENCE: Duration = Duration::from_secs(4);
+/// How long `/next` metadata is reused when the streams of a video are extracted again.
+const NEXT_TTL: Duration = Duration::from_secs(30 * 60);
+/// How long "this video cannot be played" is believed. Pressing play asks twice within a moment
+/// (once to start, once for the page), and so do the retries of a player that got the error.
+const REFUSAL_TTL: Duration = Duration::from_secs(10);
+/// How long after a guess (see [`Lane::Likely`]) the viewer may still prove it right.
+const GUESS_TTL: Duration = Duration::from_secs(10 * 60);
+/// Player clients asked at the same time for one video.
+const MAX_ATTEMPTS_AT_ONCE: usize = 2;
+/// Streams in use are renewed when their cache entry has less than this left.
+const RENEW_BEFORE: Duration = Duration::from_secs(15 * 60);
+/// Pause between two tries to renew the same streams.
+const RENEW_RETRY: Duration = Duration::from_secs(5 * 60);
+
+/// Whether somebody is waiting for the result.
+fn is_awaited(lane: Lane) -> bool {
+    matches!(lane, Lane::Playback | Lane::Foreground)
+}
+
+/// Whether an error describes the video rather than our luck in asking for it.
+fn is_about_the_video(err: &YouTubeError) -> bool {
+    matches!(
+        err,
+        YouTubeError::NotFound(_) | YouTubeError::Playability { .. }
+    )
+}
+
+/// One client being asked for a video.
+struct Attempt {
+    /// Position in the fallback order.
+    idx: usize,
+    profile: ClientProfile,
+    clock: AttemptClock,
+    patience: Duration,
+}
+
+impl ExtractedWatch {
+    fn with_next(&self, next: &NextInfo) -> Self {
+        let mut watch = self.clone();
+        merge_next(&mut watch.player, next.clone());
+        if watch.player.chapters.is_empty() {
+            watch.player.chapters = chapters_from_description(&watch.player.description);
+        }
+        watch.complete = true;
+        watch
+    }
+
+    /// The same page with the streams of a newer extraction.
+    fn with_streams(&self, fresh: &ExtractedPlayer, max_height: u16) -> Self {
+        let mut watch = self.clone();
+        watch.player.formats = fresh.formats.clone();
+        watch.player.captions = fresh.captions.clone();
+        watch.player.storyboard = fresh.storyboard.clone();
+        watch.player.hls_manifest_url = fresh.hls_manifest_url.clone();
+        watch.player.expires_at = fresh.expires_at;
+        watch.player.expires_in_secs = fresh.expires_in_secs;
+        watch.selection = select_formats(&watch.player.formats, max_height);
+        watch.audio_tracks = watch.selection.audio_tracks();
+        watch.qualities = watch.selection.qualities();
+        watch
+    }
+}
+
+impl YouTubeEngine {
+    /// Everything about a video, for somebody waiting for it.
+    pub async fn extract_watch(
+        &self,
+        video_id: &str,
+        force_refresh: bool,
+    ) -> Result<Arc<ExtractedWatch>, YouTubeError> {
+        self.extract_watch_with(video_id, force_refresh, Lane::Foreground)
+            .await
+    }
+
+    /// [`Self::extract_watch`] on an explicit politeness lane.
+    ///
+    /// Only a failure of `/player` is an error. When `/next` fails or takes too long, the watch
+    /// comes back without what it would have added ([`ExtractedWatch::complete`] is false) and
+    /// the next call asks for it again.
+    pub async fn extract_watch_with(
+        &self,
+        video_id: &str,
+        force_refresh: bool,
+        lane: Lane,
+    ) -> Result<Arc<ExtractedWatch>, YouTubeError> {
+        validate_video_id(video_id)?;
+        let inner = &self.inner;
+        inner.settle_guess(video_id, lane);
+        let look = || match force_refresh {
+            true => None,
+            false => inner.known(video_id),
+        };
+        let mut known = look();
+        let mut _admission = None;
+        if !matches!(&known, Some(Ok(watch)) if watch.complete) {
+            _admission = inner.admit(video_id, lane).await?;
+            known = look();
+        }
+        let (watch, next) = match known {
+            Some(watch) => {
+                let watch = watch?;
+                if watch.complete {
+                    return Ok(watch);
+                }
+                (watch, inner.start_next(video_id))
+            }
+            None => {
+                // Without a client to ask there will be no video, so do not ask for the rest.
+                inner.available_player_chain(video_id)?;
+                let next = inner.start_next(video_id);
+                let play = inner.start_play(video_id, lane, force_refresh);
+                (play.await?, next)
+            }
+        };
+        if watch.complete {
+            return Ok(watch);
+        }
+        match tokio::time::timeout(NEXT_PATIENCE, next).await {
+            Ok(Ok(next)) => Ok(inner.complete(video_id, &watch, &next)),
+            Ok(Err(err)) => {
+                tracing::debug!(video_id, error = %err, "next metadata unavailable; serving player metadata only");
+                Ok(watch)
+            }
+            Err(_) => {
+                tracing::debug!(
+                    video_id,
+                    "next metadata is late; serving player metadata only"
+                );
+                Ok(watch)
+            }
+        }
+    }
+
+    /// What it takes to start playing: ready as soon as a player client has answered. If
+    /// somebody is waiting, `/next` is fetched meanwhile and completes the cached watch, so an
+    /// [`Self::extract_watch`] at the same time or later costs no further request.
+    pub async fn extract_play(
+        &self,
+        video_id: &str,
+        lane: Lane,
+    ) -> Result<Arc<ExtractedWatch>, YouTubeError> {
+        validate_video_id(video_id)?;
+        let inner = &self.inner;
+        inner.settle_guess(video_id, lane);
+        if let Some(known) = inner.known(video_id) {
+            return known;
+        }
+        let _admission = inner.admit(video_id, lane).await?;
+        if is_awaited(lane) {
+            inner.available_player_chain(video_id)?;
+            let _runs_on_its_own = inner.start_next(video_id);
+        }
+        inner.start_play(video_id, lane, false).await
+    }
+
+    /// The cached watch, complete or not.
+    pub fn cached_watch(&self, video_id: &str) -> Option<Arc<ExtractedWatch>> {
+        self.inner.watches.get(&video_id.to_string())
+    }
+
+    /// Housekeeping that would otherwise be done in a viewer's request. Call it at startup and
+    /// every few minutes.
+    pub async fn upkeep(&self) {
+        let registry = self.inner.registry();
+        if let Ok(web) = registry.metadata_profile() {
+            self.inner.api.renew_visitor_ahead(web).await;
+        }
+    }
+}
+
+impl EngineInner {
+    fn known(&self, video_id: &str) -> Option<WatchResult> {
+        let key = video_id.to_string();
+        match self.watches.get(&key) {
+            Some(watch) => Some(Ok(watch)),
+            None => self.refusals.get(&key).map(Err),
+        }
+    }
+
+    /// Gives a guess back when somebody asks for the video.
+    fn settle_guess(&self, video_id: &str, lane: Lane) {
+        if is_awaited(lane) && self.guesses.remove(&video_id.to_string()).is_some() {
+            self.gate.refund_likely();
+        }
+    }
+
+    /// Holds back an extraction nobody is waiting for until it may run. This happens before it
+    /// joins or starts anything shared, so a viewer who asks for the same video never waits
+    /// behind the background lane.
+    async fn admit(&self, video_id: &str, lane: Lane) -> Result<Option<GatePermit>, YouTubeError> {
+        match lane {
+            Lane::Playback | Lane::Foreground => Ok(None),
+            Lane::Background => Ok(Some(self.gate.background().await)),
+            Lane::Opportunistic | Lane::Likely => {
+                if !self.gate.admit_likely() {
+                    return Err(YouTubeError::RateLimited(
+                        "politeness gate busy (likely lane)".into(),
+                    ));
+                }
+                self.guesses.insert(video_id.to_string(), (), GUESS_TTL);
+                Ok(None)
+            }
+        }
+    }
+
+    /// Starts or joins the `/player` extraction of a video.
+    fn start_play(
+        self: &Arc<Self>,
+        video_id: &str,
+        lane: Lane,
+        fresh: bool,
+    ) -> Flight<WatchResult> {
+        let inner = Arc::clone(self);
+        let vid = video_id.to_string();
+        let lane = match is_awaited(lane) {
+            true => Lane::Playback,
+            false => Lane::Foreground,
+        };
+        self.play_flight.start(vid.clone(), move || async move {
+            // The previous flight may have landed between the caller's look and now.
+            if let Some(known) = inner.known(&vid).filter(|_| !fresh) {
+                return known;
+            }
+            let result = inner.play(&vid, lane).await;
+            if let Err(err) = &result {
+                if is_about_the_video(err) {
+                    inner.refusals.insert(vid, err.clone(), REFUSAL_TTL);
+                }
+            }
+            result
+        })
+    }
+
+    async fn play(&self, video_id: &str, lane: Lane) -> WatchResult {
+        let (player, profile) = self.extract_chain(video_id, lane).await?;
+        let mut player = (*player).clone();
+        player.chapters = chapters_from_description(&player.description);
+        let selection = select_formats(&player.formats, self.config.max_height);
+        if selection.capped_by_max_height {
+            append_note(
+                &mut player.quality_note,
+                format!("Limited to {}p by server policy", self.config.max_height),
+            );
+        }
+        let watch = Arc::new(ExtractedWatch {
+            audio_tracks: selection.audio_tracks(),
+            qualities: selection.qualities(),
+            player,
+            selection,
+            client_profile: profile,
+            complete: false,
+        });
+        self.cache_watch(video_id, &watch);
+        // `/next` completes the watch it finds in the cache; if it was faster it found none.
+        Ok(match self.nexts.get(&video_id.to_string()) {
+            Some(next) => self.complete(video_id, &watch, &next),
+            None => watch,
+        })
+    }
+
+    fn cache_watch(&self, video_id: &str, watch: &Arc<ExtractedWatch>) {
+        let ttl = player_ttl(&watch.player);
+        self.watches
+            .insert(video_id.to_string(), Arc::clone(watch), ttl);
+    }
+
+    /// Starts or joins the `/next` request of a video.
+    fn start_next(self: &Arc<Self>, video_id: &str) -> Flight<Result<Arc<NextInfo>, YouTubeError>> {
+        let inner = Arc::clone(self);
+        let vid = video_id.to_string();
+        self.next_flight.start(vid.clone(), move || async move {
+            if let Some(next) = inner.nexts.get(&vid) {
+                return Ok(next);
+            }
+            let next = Arc::new(inner.fetch_next(&vid, Lane::Foreground).await?);
+            inner.nexts.insert(vid.clone(), Arc::clone(&next), NEXT_TTL);
+            inner.complete_cached(&vid, &next);
+            Ok(next)
+        })
+    }
+
+    /// The `/next` metadata of a video, from the cache if possible.
+    pub(super) async fn next_info(
+        self: &Arc<Self>,
+        video_id: &str,
+    ) -> Result<Arc<NextInfo>, YouTubeError> {
+        self.start_next(video_id).await
+    }
+
+    pub(super) async fn fetch_next(
+        &self,
+        video_id: &str,
+        lane: Lane,
+    ) -> Result<NextInfo, YouTubeError> {
+        self.metadata_call("next", build_next_body(video_id), lane, |json| {
+            parse_next_response(&json)
+        })
+        .await
+    }
+
+    fn complete_cached(&self, video_id: &str, next: &NextInfo) -> Option<Arc<ExtractedWatch>> {
+        self.watches.update(&video_id.to_string(), |watch| {
+            (!watch.complete).then(|| Arc::new(watch.with_next(next)))
+        })
+    }
+
+    /// `watch` with `next` merged in, preferring what the cache holds.
+    fn complete(
+        &self,
+        video_id: &str,
+        watch: &Arc<ExtractedWatch>,
+        next: &NextInfo,
+    ) -> Arc<ExtractedWatch> {
+        self.complete_cached(video_id, next)
+            .or_else(|| self.watches.get(&video_id.to_string()))
+            .filter(|cached| cached.complete)
+            .unwrap_or_else(|| Arc::new(watch.with_next(next)))
+    }
+
+    /// Asks the player clients in fallback order until one has the video in full quality. The
+    /// next one is asked when the last one failed or is clearly late; the first good answer
+    /// wins.
+    async fn extract_chain(
+        &self,
+        video_id: &str,
+        lane: Lane,
+    ) -> Result<(Arc<ExtractedPlayer>, ClientProfile), YouTubeError> {
+        let (available, chain_len) = self.available_player_chain(video_id)?;
+        let shortened = available.len() < chain_len;
+        let mut upcoming = available.into_iter().enumerate();
+        let mut running = FuturesUnordered::new();
+        // The attempts in `running`, oldest first.
+        let mut asked: Vec<Arc<Attempt>> = Vec::with_capacity(MAX_ATTEMPTS_AT_ONCE);
+        let mut errors = Vec::new();
+        let mut made_for_kids = false;
+        // Stop cascading across remaining anonymous (non-POT) clients once two
+        // distinct non-POT clients hit IP-level bot-checks / 429s in one call,
+        // while still letting any available PO-token client attempt recovery.
+        let mut non_pot_pressure_hits = 0usize;
+        // First progressive-only result, served only if no client yields DASH.
+        let mut degraded: Option<(ExtractedPlayer, ClientProfile)> = None;
+        // The attempt whose lateness or failure brings in the next one; none once all were asked.
+        let mut last: Option<Arc<Attempt>> = None;
+        let mut ask_next = true;
+        loop {
+            if ask_next {
+                last = upcoming
+                    .find(|(_, profile)| profile.needs_pot || non_pot_pressure_hits < 2)
+                    .map(|(idx, profile)| {
+                        Arc::new(Attempt {
+                            idx,
+                            clock: AttemptClock::default(),
+                            patience: self.answer_times.patience(&profile.key),
+                            profile,
+                        })
+                    });
+                if let Some(attempt) = &last {
+                    let attempt = Arc::clone(attempt);
+                    asked.push(Arc::clone(&attempt));
+                    running.push(async move {
+                        let result = self
+                            .extract_player_for(
+                                video_id,
+                                &attempt.profile,
+                                lane,
+                                Some(&attempt.clock),
+                            )
+                            .await;
+                        (attempt, result)
+                    });
+                }
+            }
+            let late = async {
+                match &last {
+                    Some(attempt) => attempt.clock.overdue(attempt.patience).await,
+                    None => std::future::pending().await,
+                }
+            };
+            let (attempt, result) = tokio::select! {
+                biased;
+                answer = running.next() => match answer {
+                    Some(answer) => answer,
+                    None => break,
+                },
+                () = late, if running.len() < MAX_ATTEMPTS_AT_ONCE => {
+                    ask_next = true;
+                    continue;
+                }
+            };
+            asked.retain(|a| a.idx != attempt.idx);
+            ask_next = running.is_empty() || last.as_ref().is_some_and(|a| a.idx == attempt.idx);
+            let profile = &attempt.profile;
+            match result {
+                Ok(mut player) => {
+                    self.gate.record_success(&profile.key);
+                    self.answer_times
+                        .note(&profile.key, attempt.clock.elapsed());
+                    if !is_full_quality(&player) {
+                        tracing::debug!(client = %profile.key, video_id, "client returned no DASH-capable formats");
+                        degraded.get_or_insert((player, profile.clone()));
+                        continue;
+                    }
+                    player.is_made_for_kids |= made_for_kids;
+                    if attempt.idx > 0 || shortened {
+                        append_note(
+                            &mut player.quality_note,
+                            format!("Served via fallback client {}", profile.key),
+                        );
+                    }
+                    self.strike_late(&asked);
+                    let player = self.cache_player(video_id, profile, player);
+                    return Ok((player, profile.clone()));
+                }
+                Err(err) => {
+                    if err.is_bot_or_rate_limit() {
+                        tracing::warn!(
+                            client = %profile.key,
+                            video_id,
+                            error = %err,
+                            "player client hit upstream rate-limit or bot-check"
+                        );
+                        if !profile.needs_pot {
+                            non_pot_pressure_hits += 1;
+                        }
+                    } else {
+                        tracing::debug!(client = %profile.key, video_id, error = %err, "player client failed");
+                    }
+                    if is_made_for_kids_reason(&err) {
+                        made_for_kids = true;
+                    }
+                    self.note_client_error(&profile.key, &err);
+                    if err.is_definitive() {
+                        self.strike_late(&asked);
+                        return Err(err);
+                    }
+                    errors.push(err);
+                }
+            }
+        }
+        if let Some((mut player, profile)) = degraded {
+            player.is_made_for_kids |= made_for_kids;
+            append_note(
+                &mut player.quality_note,
+                format!(
+                    "Adaptive streams unavailable; serving progressive fallback via client {}",
+                    profile.key
+                ),
+            );
+            return Ok((self.cache_player(video_id, &profile, player), profile));
+        }
+        Err(aggregate_chain_errors(errors))
+    }
+
+    /// Counts a client that was given up on as failed, so that one that hangs every time is
+    /// benched like one that answers with errors. A client that merely had no time to answer
+    /// has done nothing wrong.
+    fn strike_late(&self, given_up: &[Arc<Attempt>]) {
+        for attempt in given_up {
+            let waited = attempt.clock.elapsed();
+            if waited >= attempt.patience {
+                let error = format!("no answer within {} ms", waited.as_millis());
+                self.gate
+                    .record_failure(&attempt.profile.key, &error, false);
+            }
+        }
+    }
+
+    pub(super) fn cache_player(
+        &self,
+        video_id: &str,
+        profile: &ClientProfile,
+        player: ExtractedPlayer,
+    ) -> Arc<ExtractedPlayer> {
+        self.note_served(video_id, profile);
+        let player = Arc::new(player);
+        self.players.insert(
+            (video_id.to_string(), profile.key.clone()),
+            player.clone(),
+            player_ttl(&player),
+        );
+        player
+    }
+
+    /// Extracts streams again in the background when somebody is using them and they are about
+    /// to run out, so that playback does not have to stop for it.
+    pub(super) fn renew_if_due(
+        self: &Arc<Self>,
+        video_id: &str,
+        profile: &ClientProfile,
+        player: &Arc<ExtractedPlayer>,
+        left: Duration,
+    ) {
+        if left >= RENEW_BEFORE.min(player_ttl(player) / 4)
+            || player.is_live
+            || player.is_upcoming
+            || profile.reextract_unstable
+        {
+            return;
+        }
+        let key = (video_id.to_string(), profile.key.clone());
+        if !self.renewals.insert_new(key, (), RENEW_RETRY) {
+            return;
+        }
+        let inner = Arc::clone(self);
+        let (vid, profile, player) = (video_id.to_string(), profile.clone(), Arc::clone(player));
+        tokio::spawn(async move {
+            let _admission = inner.gate.background().await;
+            if !inner.gate.is_available(&profile.key) {
+                return;
+            }
+            match inner.ask_client(&vid, &profile, Lane::Foreground).await {
+                Ok(fresh) if holds_the_same_files(&player, &fresh) => {
+                    inner.replace_streams(&vid, &profile, fresh);
+                }
+                Ok(_) => {
+                    tracing::debug!(video_id = %vid, "the files behind a video changed; not renewing its streams")
+                }
+                Err(err) => {
+                    tracing::debug!(video_id = %vid, error = %err, "could not renew streams ahead of time")
+                }
+            }
+        });
+    }
+
+    fn replace_streams(&self, video_id: &str, profile: &ClientProfile, fresh: ExtractedPlayer) {
+        let fresh = self.cache_player(video_id, profile, fresh);
+        let cached = self.watches.get(&video_id.to_string());
+        if let Some(watch) = cached.filter(|w| w.client_profile.key == profile.key) {
+            let watch = Arc::new(watch.with_streams(&fresh, self.config.max_height));
+            self.cache_watch(video_id, &watch);
+        }
+    }
+}
+
+/// Whether `fresh` still offers every stream of `old`, byte for byte as long. Players hold on to
+/// byte positions, which only mean something in the file they were read from.
+fn holds_the_same_files(old: &ExtractedPlayer, fresh: &ExtractedPlayer) -> bool {
+    old.formats.iter().all(|format| {
+        find_format(fresh, format.itag, &format.xtags_hash())
+            .is_some_and(|f| f.effective_content_length() == format.effective_content_length())
+    })
+}
+
+#[cfg(test)]
+mod tests;

@@ -739,8 +739,13 @@ async fn manifest_handler(
         }
     }
     let sealable = |f: &mchub_youtube::MediaFormat| sealed.contains_key(&(f.itag, f.xtags_hash()));
-    watch.selection.video.retain(sealable);
-    watch.selection.audio.retain(sealable);
+    let selection = &watch.selection;
+    if !selection.video.iter().chain(&selection.audio).all(sealable) {
+        // Copies the shared watch, which is why it is not done for the usual case.
+        let selection = &mut Arc::make_mut(&mut watch).selection;
+        selection.video.retain(sealable);
+        selection.audio.retain(sealable);
+    }
     let prefs = load_prefs_or_default(&state, &auth.user_id).await;
     let filtered_captions: Vec<_> = watch
         .player
