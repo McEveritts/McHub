@@ -172,7 +172,10 @@ impl SharedBody {
         matches!(self.progress.borrow().phase, Phase::Done | Phase::Failed(_))
     }
 
-    fn append(&self, chunk: Bytes) {
+    fn append(&self, chunk: &[u8]) {
+        // Copied, because a chunk is a slice of a larger read buffer. Keeping the slice would
+        // keep the whole buffer, and the cache would hold far more than it counts.
+        let chunk = Bytes::copy_from_slice(chunk);
         let len = chunk.len() as u64;
         let mut chunks = lock(&self.chunks);
         let at = self.progress.borrow().received;
@@ -520,7 +523,7 @@ where
                 chunk.truncate(room);
             }
             if !chunk.is_empty() {
-                body.append(chunk);
+                body.append(&chunk);
             }
             if upstream.len == Some(body.received()) {
                 return Ok(());
@@ -685,6 +688,32 @@ mod tests {
         assert!(cache.peek("c").is_some());
         assert_eq!(reading.next().await.unwrap().unwrap(), "aaaa");
         assert_eq!(cache.stats().bytes, 8);
+    }
+
+    #[tokio::test]
+    async fn keeps_what_arrived_and_not_the_buffer_it_arrived_in() {
+        struct ReadBuffer(Arc<Vec<u8>>);
+        impl AsRef<[u8]> for ReadBuffer {
+            fn as_ref(&self) -> &[u8] {
+                &self.0
+            }
+        }
+        let buffer = Arc::new(vec![7; 64 * 1024]);
+        let read = Bytes::from_owner(ReadBuffer(Arc::clone(&buffer)));
+        let arrived = Upstream {
+            len: Some(3),
+            content_type: None,
+            body: futures::stream::iter([Ok(read.slice(10..13))]).boxed(),
+        };
+        drop(read);
+        let cache = MediaCache::new(1024 * 1024);
+        let body = cache
+            .open("k", Intent::Play, || async { Ok(arrived) })
+            .await
+            .unwrap();
+        assert_eq!(body.bytes().await.unwrap(), vec![7; 3]);
+        assert!(cache.peek("k").is_some());
+        assert_eq!(Arc::strong_count(&buffer), 1, "nothing holds the buffer");
     }
 
     #[tokio::test]
