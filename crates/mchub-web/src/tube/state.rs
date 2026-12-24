@@ -2510,6 +2510,11 @@ impl TubeUiContext {
                     ctx.party_revision.set_value(0);
                     let code = room.code.clone();
                     ctx.store_party_room(room);
+                    // A new room counts as paused, and the first guest would pause everyone.
+                    if ctx.playing.get_untracked() {
+                        let at = ctx.precise_time();
+                        ctx.party_send(TubePartyControlAction::Play, Some(at), None);
+                    }
                     let _ = ctx.queue_open.try_set(false);
                     let _ = ctx.party_open.try_set(true);
                     if let (Some(app), Some(href)) = (ctx.app, ctx.current_watch_href()) {
