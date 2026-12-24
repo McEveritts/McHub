@@ -268,6 +268,7 @@ Daily bounded-batch pruning windows (in days):
 | :--- | :--- | :--- | :--- |
 | `MCHUB_UPDATE_MODE` | Execution mode: `systemd`, `container`, `managed`, `notify`, or `off`. | `notify` | No |
 | `MCHUB_UPDATE_REPO` | GitHub repository (`owner/repo`) queried for Stable and Nightly releases. | `McEveritts/McHub` | No |
+| `MCHUB_UPDATE_CHANNEL` | Channel `release apply` uses without `--channel` or `--tag`: `stable` or `nightly`. The channel picked in Admin Operations is saved separately. | `stable` | No |
 | `MCHUB_UPDATE_ALLOWED_AUTHORS` | Comma-separated GitHub logins permitted as release authors. | `McEveritts,github-actions[bot]` | No |
 | `MCHUB_UPDATE_GITHUB_TOKEN` | Optional GitHub token for authenticated release checks/downloads (avoids anonymous API rate limits). | — | **Yes** |
 | `MCHUB_UPDATE_CHECK_INTERVAL_HOURS` | Hours between background GitHub release checks. | `12` | No |
