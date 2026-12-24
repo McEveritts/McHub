@@ -660,7 +660,11 @@ async fn live_watch_response(
     let tube = &state.tube;
     let want_branding = prefs.dearrow.titles || prefs.dearrow.thumbnails;
     let (extracted, segments, branding, dislikes) = tokio::join!(
-        tube.engine.extract_watch(video_id, force_refresh),
+        async {
+            let watch = tube.engine.extract_watch(video_id, force_refresh).await?;
+            super::warm::warm_start(state, &watch, prefs, 0.0);
+            Ok(watch)
+        },
         async {
             if prefs.sponsorblock.enabled {
                 tube.sponsorblock.fetch_segments(video_id).await.ok()
