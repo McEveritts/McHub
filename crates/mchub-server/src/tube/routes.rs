@@ -43,7 +43,7 @@ use mchub_models::{
     TUBE_MAX_PREFS_BYTES, TUBE_MAX_SUBSCRIPTIONS,
 };
 use mchub_youtube::innertube::browse::{resolve_url_locally, LocalResolve};
-use mchub_youtube::MpdTextTrack;
+use mchub_youtube::{ExtractedWatch, MpdTextTrack};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -65,7 +65,10 @@ const MAX_URL_CHARS: usize = 2_048;
 /// Builds the `/api/hub/tube` router (nested under `/api/hub`).
 pub fn api_router() -> Router<Arc<AppState>> {
     Router::new()
+        .merge(super::live::router())
         .route("/watch/{video_id}", get(watch_handler))
+        .route("/play/{video_id}", get(play_handler))
+        .route("/prefetch/{video_id}", post(prefetch_handler))
         .route("/watch/{video_id}/manifest.mpd", get(manifest_handler))
         .route("/s/{sealed}", get(proxy::stream_format_handler))
         .route("/hls/{sealed}", get(proxy::hls_handler))
@@ -557,6 +560,95 @@ fn demo_watch_response(
     Ok(resp)
 }
 
+/// The extraction as a response whose every URL (media, captions, images) is ours.
+fn same_origin_response(
+    state: &AppState,
+    user_id: &str,
+    watch: &ExtractedWatch,
+) -> TubeWatchResponse {
+    let crypto = &state.crypto;
+    let video_id = watch.video_id();
+    let client = watch.client_profile.key.as_str();
+    let mut resp = watch.to_watch_response();
+
+    resp.mpd_url = if watch.player.is_live {
+        super::live::manifest_url(state, user_id, watch)
+    } else {
+        watch
+            .selection
+            .supports_dash()
+            .then(|| manifest_url(video_id))
+    };
+    resp.live = super::live::live_info(state, watch);
+    if let Some(hls) = watch.player.hls_manifest_url.as_deref() {
+        resp.hls_url = hls_proxy_url(crypto, user_id, hls, Some(client), true);
+    }
+    let sealed = |f: &Option<mchub_youtube::MediaFormat>| {
+        f.as_ref()
+            .and_then(|f| format_stream_url(crypto, user_id, video_id, client, f))
+    };
+    resp.progressive_url = sealed(&watch.selection.progressive);
+    resp.audio_only_url = sealed(&watch.selection.audio_only_m4a);
+
+    for track in &mut resp.captions {
+        track.vtt_url = caption_proxy_url(video_id, &track.lang, track.is_auto);
+    }
+    if let Some(sb) = resp.storyboard.as_mut() {
+        sb.sheet_urls = sb
+            .sheet_urls
+            .iter()
+            .filter_map(|u| proxied_img_url(crypto, u))
+            .collect();
+    }
+    for chapter in &mut resp.chapters {
+        chapter.thumbnail_url = chapter
+            .thumbnail_url
+            .as_deref()
+            .and_then(|u| proxied_img_url(crypto, u));
+    }
+    sign_video(crypto, &mut resp.video);
+    for v in &mut resp.related {
+        sign_video(crypto, v);
+    }
+    resp
+}
+
+/// `GET /play/{video_id}`: what the player needs to start, without the rest of the page.
+async fn play_handler(
+    State(state): AppStateRef,
+    auth: TubeAuthUser,
+    Path(video_id): Path<String>,
+) -> ApiResult<Json<TubeWatchResponse>> {
+    require_video_id(&video_id)?;
+    let prefs = load_prefs_or_default(&state, &auth.user_id).await;
+    let mut resp = if state.config.demo_mode {
+        demo_watch_response(&state, &prefs, &video_id)?
+    } else {
+        let watch = state
+            .tube
+            .engine
+            .extract_watch(&video_id, false)
+            .await
+            .map_err(map_yt_error)?;
+        super::warm::warm_start(&state, &watch, &prefs, 0.0);
+        same_origin_response(&state, &auth.user_id, &watch)
+    };
+    resp.related = Vec::new();
+    resp.partial = true;
+    Ok(Json(resp))
+}
+
+/// `POST /prefetch/{video_id}`: the viewer is about to open this video. Always answers at once.
+async fn prefetch_handler(
+    State(state): AppStateRef,
+    _auth: TubeAuthUser,
+    Path(video_id): Path<String>,
+) -> ApiResult<StatusCode> {
+    require_video_id(&video_id)?;
+    let _ = state;
+    Ok(StatusCode::ACCEPTED)
+}
+
 /// The response and the tags its uploader gave the video.
 async fn live_watch_response(
     state: &Arc<AppState>,
@@ -593,49 +685,7 @@ async fn live_watch_response(
     );
     let watch = extracted.map_err(map_yt_error)?;
     let crypto = &state.crypto;
-    let uid = auth.user_id.as_str();
-    let client = watch.client_profile.key.clone();
-    let mut resp = watch.to_watch_response();
-
-    // Same-origin media URLs.
-    if watch.selection.supports_dash() && !watch.player.is_live {
-        resp.mpd_url = Some(manifest_url(video_id));
-    }
-    if let Some(hls) = watch.player.hls_manifest_url.as_deref() {
-        resp.hls_url = hls_proxy_url(crypto, uid, hls, Some(&client), true);
-    }
-    resp.progressive_url = watch
-        .selection
-        .progressive
-        .as_ref()
-        .and_then(|f| format_stream_url(crypto, uid, video_id, &client, f));
-    resp.audio_only_url = watch
-        .selection
-        .audio_only_m4a
-        .as_ref()
-        .and_then(|f| format_stream_url(crypto, uid, video_id, &client, f));
-
-    // Captions, storyboard, chapter thumbnails, cards.
-    for track in &mut resp.captions {
-        track.vtt_url = caption_proxy_url(video_id, &track.lang, track.is_auto);
-    }
-    if let Some(sb) = resp.storyboard.as_mut() {
-        sb.sheet_urls = sb
-            .sheet_urls
-            .iter()
-            .filter_map(|u| proxied_img_url(crypto, u))
-            .collect();
-    }
-    for chapter in &mut resp.chapters {
-        chapter.thumbnail_url = chapter
-            .thumbnail_url
-            .as_deref()
-            .and_then(|u| proxied_img_url(crypto, u));
-    }
-    sign_video(crypto, &mut resp.video);
-    for v in &mut resp.related {
-        sign_video(crypto, v);
-    }
+    let mut resp = same_origin_response(state, &auth.user_id, &watch);
 
     // SponsorBlock (filtered against the real duration), DeArrow, dislikes.
     if let Some(raw) = segments {

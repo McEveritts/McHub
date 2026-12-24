@@ -296,6 +296,29 @@ fn default_skip_action_type() -> String {
     "skip".to_string()
 }
 
+/// What the player needs to know about a broadcast.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct TubeLiveInfo {
+    /// Still being broadcast. `false`: it ended and its recording is being served.
+    #[serde(default)]
+    pub on_air: bool,
+    /// The viewer may rewind.
+    #[serde(default)]
+    pub dvr: bool,
+    /// How far back the viewer may rewind, in seconds.
+    #[serde(default)]
+    pub window_secs: f64,
+    /// Length of one upstream segment, in seconds.
+    #[serde(default)]
+    pub segment_secs: f64,
+    /// How far behind the broadcast playback normally sits, in seconds.
+    #[serde(default)]
+    pub latency_secs: f64,
+    /// When the broadcast started (RFC 3339).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct TubeWatchResponse {
     pub video: TubeVideoSummary,
@@ -355,6 +378,13 @@ pub struct TubeWatchResponse {
     /// then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub up_next_id: Option<String>,
+    /// Set for broadcasts that are on air or just ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live: Option<TubeLiveInfo>,
+    /// `GET /play/{id}` answers with everything playback needs and nothing else. The rest of the
+    /// page (related videos, counts, playlists) follows from `GET /watch/{id}`.
+    #[serde(default)]
+    pub partial: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

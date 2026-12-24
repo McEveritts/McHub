@@ -1322,6 +1322,8 @@ pub fn demo_watch(crypto: &Crypto, video_id: &str) -> Option<TubeWatchResponse> 
         liked: false,
         playlist_ids: Vec::new(),
         up_next_id: None,
+        live: None,
+        partial: false,
         video: summary,
     })
 }

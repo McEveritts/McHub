@@ -17,6 +17,9 @@
 //! - [`demo`]: deterministic `MCHUB_DEMO_MODE` fixtures.
 //! - [`service`]: `TubeService` (engine + stores), auth cache, stream guard, RSS breaker.
 //! - [`proxy`]: sealed same-origin media / HLS / caption / image proxies.
+//! - [`media_cache`]: media shared between viewers, readable while it is still arriving.
+//! - [`warm`]: fetches the start of a video before the player asks for it.
+//! - [`live`]: broadcasts as DASH, with one upstream poll per broadcast.
 //! - [`feed`]: background RSS feed scheduler and on-demand refresh.
 //! - [`routes`]: the `/api/hub/tube/*` Axum router.
 
@@ -31,6 +34,8 @@ pub mod feed;
 pub mod filters;
 pub mod for_you;
 pub mod import_review;
+pub mod live;
+pub mod media_cache;
 pub mod party;
 pub mod pot_helper;
 pub mod proxy;
@@ -39,6 +44,7 @@ pub mod service;
 pub mod signals;
 pub mod sponsorblock;
 pub mod taste;
+pub mod warm;
 
 use crate::crypto::Crypto;
 use crate::error::{ApiError, ApiResult};

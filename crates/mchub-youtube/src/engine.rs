@@ -185,6 +185,8 @@ impl ExtractedWatch {
             liked: false,
             playlist_ids: Vec::new(),
             up_next_id: None,
+            live: None,
+            partial: false,
         }
     }
 }
