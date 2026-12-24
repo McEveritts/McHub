@@ -7,6 +7,7 @@ pub mod admin_updates;
 pub mod api;
 pub mod command_palette;
 pub mod components;
+pub mod crash;
 pub mod dialog;
 pub mod icons;
 pub mod modals;

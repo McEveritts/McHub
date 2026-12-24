@@ -1132,3 +1132,25 @@ fn loading_screen_is_static_styled_and_csp_safe() {
         "the app must remove the loading screen it replaces"
     );
 }
+
+#[test]
+fn crash_hook_is_installed_before_the_app_mounts() {
+    let main = read_repo_file("crates/mchub-web/src/main.rs");
+    let hook = main.find("crash::install_hook()").expect("crash hook");
+    let mount = main.find("mount_to_body(").expect("mount call");
+    assert!(hook < mount, "a crash while mounting must be covered too");
+
+    // A panic inside the hook would leave the dead page it exists to replace.
+    let crash = read_repo_file("crates/mchub-web/src/crash.rs");
+    for needle in [
+        ".unwrap()",
+        ".expect(",
+        "panic!(",
+        "assert!(",
+        "unreachable!(",
+        "leptos::",
+        "[0]",
+    ] {
+        assert!(!crash.contains(needle), "crash.rs must not use `{needle}`");
+    }
+}

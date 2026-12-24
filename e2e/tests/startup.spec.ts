@@ -27,3 +27,22 @@ test('an app that cannot load says so and offers a reload', async ({ page, pageE
   await page.getByRole('link', { name: 'Reload' }).click();
   await expect(homeGreeting(page, 'alex')).toBeVisible();
 });
+
+test('a crash is explained and a reload brings the app back', async ({ page, pageErrors }) => {
+  await page.goto('/');
+  await expect(homeGreeting(page, 'alex')).toBeVisible();
+
+  // Leptos panics when the browser refuses to create an element, so refuse one.
+  await page.evaluate(() => {
+    document.createElement = () => {
+      delete (document as Partial<Document>).createElement;
+      throw new Error('refused once');
+    };
+  });
+  await page.getByRole('navigation', { name: 'Primary' }).getByRole('button', { name: 'Library' }).click();
+  await expect(page.getByRole('heading', { name: 'Something went wrong' })).toBeVisible();
+  pageErrors.length = 0; // The crash is the point of this test.
+
+  await page.getByRole('link', { name: 'Reload' }).click();
+  await expect(page.getByRole('heading', { level: 1, name: 'Library' })).toBeVisible();
+});
