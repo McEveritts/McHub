@@ -13,6 +13,7 @@ All files in this directory are **100% synthetic, MIT-licensed** assets generate
 | `demo.en.tracks.json` | 9 synthetic English subtitle cues in Jellyfin `TrackEvents` JSON format |
 | `demo.en.vtt` | Matching synthetic English WebVTT subtitle track (native track fallback) |
 | `demo.styled.ass` | Synthetic styled Advanced SubStation Alpha (ASS) track (`Default` and `Banner` styles referencing `DejaVu Sans`) |
+| `demo-live-video.mp4`, `demo-live-audio.mp4` | 24 s of the clip as one fragmented MP4 per track (4 s fragments, 360p H.264 and 32 kb/s mono AAC). The YouTube demo broadcast repeats them for ever |
 | `demo.json` | Generation manifest documenting duration, chapters, suggested segments, trickplay geometry, and file sizes |
 
 ## Provenance & Regeneration

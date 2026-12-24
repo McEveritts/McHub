@@ -16,6 +16,7 @@
 //! - [`archive`]: "Save to Jellyfin" archival jobs.
 //! - [`pot_helper`]: starts and supervises the PO-token helper shipped with releases.
 //! - [`demo`]: deterministic `MCHUB_DEMO_MODE` fixtures.
+//! - [`demo_live`]: the demo broadcast.
 //! - [`service`]: `TubeService` (engine + stores), auth cache, stream guard, RSS breaker.
 //! - [`proxy`]: sealed same-origin media / caption / image proxies.
 //! - [`hls`]: broadcasts as HLS: shared compact playlists, segments through [`media_cache`].
@@ -40,6 +41,7 @@ pub mod channel_kinds;
 pub mod classify;
 pub mod dearrow;
 pub mod demo;
+pub mod demo_live;
 pub mod extras;
 pub mod feed;
 pub mod filters;

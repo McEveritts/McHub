@@ -1022,6 +1022,10 @@ fn video_card_body(
         let id = video.video_id.clone();
         move |()| tube.set_not_interested(id.clone(), true)
     });
+    // Beside the player, pictures leave the connection to the video until it shows something.
+    let show_thumb = Memo::new(move |shown: Option<&bool>| {
+        !compact || shown == Some(&true) || tube.settled.get()
+    });
     let card_ref = NodeRef::<leptos::html::Article>::new();
     if noted {
         card_ref.on_load(move |card| {
@@ -1067,9 +1071,14 @@ fn video_card_body(
                         class="mh-tube-thumb-img"
                         loading="lazy"
                         decoding="async"
+                        fetchpriority=compact.then_some("low")
                         sizes=THUMB_SIZES
-                        srcset=move || larger_thumb.then(|| thumb_srcset(&thumb.get())).flatten()
-                        src=move || thumb.get()
+                        srcset=move || {
+                            (larger_thumb && show_thumb.get())
+                                .then(|| thumb_srcset(&thumb.get()))
+                                .flatten()
+                        }
+                        src=move || show_thumb.get().then(|| thumb.get())
                         alt=""
                     />
                     {badge}
@@ -2116,10 +2125,13 @@ pub(crate) fn WatchDetails(view: Memo<TubeView>) -> impl IntoView {
             _ => String::new(),
         })
     });
+    // What `/play` knows is enough to start, but not to fill this page.
     let has_watch = Memo::new(move |_| {
         let id = video_id.get();
-        tube.watch
-            .with(|w| w.as_ref().is_some_and(|w| w.video.video_id == id))
+        tube.watch.with(|w| {
+            w.as_ref()
+                .is_some_and(|w| w.video.video_id == id && !w.partial)
+        })
     });
     move || {
         if has_watch.get() {
@@ -2136,28 +2148,84 @@ pub(crate) fn WatchDetails(view: Memo<TubeView>) -> impl IntoView {
 #[component]
 fn WatchPending(video_id: Memo<String>) -> impl IntoView {
     let tube = tube();
-    move || match tube.load_state.get() {
-        TubeLoadState::Failed(message) => view! {
-            <Callout tone="bad" title="This video couldn't be loaded" body=message>
-                <button
-                    type="button"
-                    class="af-v2-btn af-v2-btn--sm"
-                    on:click=move |_| tube.open_video(&video_id.get_untracked(), None, true)
-                >
-                    <Icon name=IconName::RefreshCw />
-                    "Try again"
-                </button>
-            </Callout>
+    let failed = Memo::new(move |_| tube.load_state.with(|s| s.error().map(str::to_string)));
+    // The video may already play while the rest of the page is still on its way.
+    let known = Memo::new(move |_| {
+        let id = video_id.get();
+        tube.watch.with(|w| {
+            w.as_ref()
+                .filter(|w| w.video.video_id == id && !w.video.title.trim().is_empty())
+                .map(|w| w.video.clone())
+        })
+    });
+    // The player says what it is waiting for; there may be nothing to add until it starts.
+    let waiting = Memo::new(move |_| {
+        tube.load_state
+            .with(|s| matches!(s, TubeLoadState::Waiting(_)))
+    });
+    let title = move || match known.get() {
+        Some(video) => {
+            let title = tube.display_title(&video);
+            let channel = video.channel_name.clone();
+            view! {
+                <h1>{title}</h1>
+                <span class="mh-tube-card-meta">{channel}</span>
+            }
+            .into_any()
+        }
+        None => view! {
+            <span class="mh-tube-card-title af-v2-skeleton">"\u{a0}"</span>
+            <span class="mh-tube-card-meta af-v2-skeleton">"\u{a0}"</span>
         }
         .into_any(),
-        _ => view! {
+    };
+    move || {
+        if let Some(message) = failed.get() {
+            return view! {
+                <Callout tone="bad" title="This video couldn't be loaded" body=message>
+                    <button
+                        type="button"
+                        class="af-v2-btn af-v2-btn--sm"
+                        on:click=move |_| tube.try_again()
+                    >
+                        <Icon name=IconName::RefreshCw />
+                        "Try again"
+                    </button>
+                </Callout>
+            }
+            .into_any();
+        }
+        if waiting.get() {
+            return known
+                .with(Option::is_some)
+                .then(|| view! { <div class="mh-tube-watch-main">{title}</div> })
+                .into_any();
+        }
+        if let Some(message) = tube.details_error.get() {
+            return view! {
+                <div class="mh-tube-watch-main">
+                    {title}
+                    <Callout tone="warn" title="The details couldn't be loaded" body=message>
+                        <button
+                            type="button"
+                            class="af-v2-btn af-v2-btn--sm"
+                            on:click=move |_| tube.retry_details()
+                        >
+                            <Icon name=IconName::RefreshCw />
+                            "Try again"
+                        </button>
+                    </Callout>
+                </div>
+            }
+            .into_any();
+        }
+        view! {
             <div class="mh-tube-watch-main" aria-busy="true">
-                <span class="mh-tube-card-title af-v2-skeleton">"\u{a0}"</span>
-                <span class="mh-tube-card-meta af-v2-skeleton">"\u{a0}"</span>
+                {title}
                 <span class="mh-tube-card-meta af-v2-skeleton">"\u{a0}"</span>
             </div>
         }
-        .into_any(),
+        .into_any()
     }
 }
 
@@ -2166,9 +2234,36 @@ fn WatchInfo(watch: TubeWatchResponse) -> impl IntoView {
     let app = crate::app();
     let tube = tube();
     let video = watch.video.clone();
+    // Titles, dislikes and the ad warning from the community may arrive after the page.
+    let latest = Memo::new({
+        let id = video.video_id.clone();
+        let first = (
+            video.dearrow_title.clone(),
+            watch.dislike_count,
+            watch.ssai_suspected,
+        );
+        move |known: Option<&(Option<String>, Option<u64>, bool)>| {
+            tube.watch
+                .with(|w| {
+                    w.as_ref().filter(|w| w.video.video_id == id).map(|w| {
+                        (
+                            w.video.dearrow_title.clone(),
+                            w.dislike_count,
+                            w.ssai_suspected,
+                        )
+                    })
+                })
+                .or_else(|| known.cloned())
+                .unwrap_or_else(|| first.clone())
+        }
+    });
     let title = Signal::derive({
-        let v = video.clone();
-        move || tube.display_title(&v)
+        let video = video.clone();
+        move || {
+            let mut v = video.clone();
+            v.dearrow_title = latest.with(|l| l.0.clone());
+            tube.display_title(&v)
+        }
     });
     let liked = RwSignal::new(watch.liked);
     let like_busy = RwSignal::new(false);
@@ -2189,7 +2284,6 @@ fn WatchInfo(watch: TubeWatchResponse) -> impl IntoView {
             .or_else(|| video.published_text.clone()),
     ]);
     let like_count = watch.like_count;
-    let dislike_count = watch.dislike_count;
     let preview = description_preview(&watch.description);
     let description = watch.description.trim().to_string();
     let chapters = watch.chapters.clone();
@@ -2285,17 +2379,13 @@ fn WatchInfo(watch: TubeWatchResponse) -> impl IntoView {
     let main = view! {
         <div class="mh-tube-watch-main">
             <h1>{move || title.get()}</h1>
-            {watch
-                .ssai_suspected
-                .then(|| {
-                    view! {
-                        <Callout
-                            tone="warn"
-                            title="Ads may be stitched into this stream"
-                            body="SponsorBlock timings can be off for this video."
-                        />
-                    }
-                })}
+            <Show when=move || latest.with(|l| l.2)>
+                <Callout
+                    tone="warn"
+                    title="Ads may be stitched into this stream"
+                    body="SponsorBlock timings can be off for this video."
+                />
+            </Show>
             {watch
                 .quality_note
                 .clone()
@@ -2342,7 +2432,7 @@ fn WatchInfo(watch: TubeWatchResponse) -> impl IntoView {
                     </button>
                     {move || {
                         (show_dislikes.get())
-                            .then_some(dislike_count)
+                            .then(|| latest.with(|l| l.1))
                             .flatten()
                             .map(|n| {
                                 let formatted = fmt_count(n);

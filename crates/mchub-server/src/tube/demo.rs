@@ -6,6 +6,7 @@
 //! Content is fixed; timestamps are relative to "now" so the feed always looks fresh.
 
 use super::cache::TubeCache;
+use super::demo_live;
 use super::{
     now_unix, relative_time_text, unix_to_iso, video_thumbnail_url, DEMO_MEDIA_ROUTE_PREFIX,
     IMG_KIND_DEMO_AVATAR, IMG_KIND_DEMO_BANNER, IMG_KIND_VIDEO,
@@ -14,10 +15,10 @@ use crate::crypto::Crypto;
 use crate::error::ApiResult;
 use mchub_models::{
     SponsorSegment, TubeAudioTrackOption, TubeCaptionTrack, TubeChannelDetail, TubeChannelSummary,
-    TubeChapter, TubeComment, TubeCommentsResponse, TubeImportKind, TubeQualityOption,
-    TubeRemotePlaylistDetail, TubeRemotePlaylistSummary, TubeSearchItem, TubeSearchResponse,
-    TubeStoryboardSpec, TubeSuggestionsResponse, TubeVideoKind, TubeVideoSummary,
-    TubeWatchResponse,
+    TubeChapter, TubeComment, TubeCommentsResponse, TubeImportKind, TubeLiveInfo,
+    TubeQualityOption, TubeRemotePlaylistDetail, TubeRemotePlaylistSummary, TubeSearchItem,
+    TubeSearchResponse, TubeStoryboardSpec, TubeSuggestionsResponse, TubeVideoKind,
+    TubeVideoSummary, TubeWatchResponse,
 };
 
 pub use super::signed_img_url;
@@ -731,6 +732,11 @@ pub fn is_demo_video(video_id: &str) -> bool {
     find_video(video_id).is_some()
 }
 
+/// Is `video_id` the demo broadcast?
+pub fn is_demo_live(video_id: &str) -> bool {
+    find_video(video_id).is_some_and(|v| v.kind == TubeVideoKind::Live)
+}
+
 pub fn is_demo_channel(channel_id: &str) -> bool {
     find_channel(channel_id).is_some()
 }
@@ -1205,6 +1211,7 @@ pub fn demo_watch(crypto: &Crypto, video_id: &str) -> Option<TubeWatchResponse> 
     let now = now_unix();
     let summary = video_summary(crypto, video, now);
     let upcoming = video.kind == TubeVideoKind::Upcoming;
+    let live = video.kind == TubeVideoKind::Live;
     let chapters: Vec<TubeChapter> = if video.kind == TubeVideoKind::Video {
         DEMO_CHAPTERS
             .iter()
@@ -1233,25 +1240,28 @@ pub fn demo_watch(crypto: &Crypto, video_id: &str) -> Option<TubeWatchResponse> 
         }
     }
     let published = now - video.age_minutes * 60;
-    let media = |asset: Option<&str>| (!upcoming).then(|| demo_media_url(video.id, asset));
+    // The broadcast is a stream of its own; everything else plays the clip.
+    let clip = |asset: Option<&str>| (!upcoming && !live).then(|| demo_media_url(video.id, asset));
     Some(TubeWatchResponse {
         description,
         like_count: (!upcoming).then_some(video.views / 25),
         dislike_count: (!upcoming).then_some(demo_dislike_count(video.id)),
         upload_date: unix_to_iso(published).map(|iso| iso[..10].to_string()),
-        is_live: video.kind == TubeVideoKind::Live,
+        is_live: live,
         is_made_for_kids: false,
         client_used: "demo".to_string(),
         quality_note: Some(if upcoming {
             "This premiere hasn't started yet.".to_string()
+        } else if live {
+            "Demo mode broadcasts a synthetic 360p clip on repeat.".to_string()
         } else {
             "Demo mode streams the same 45-second synthetic 360p clip for every quality."
                 .to_string()
         }),
-        mpd_url: None,
+        mpd_url: live.then(|| demo_media_url(video.id, Some(demo_live::MANIFEST))),
         hls_url: None,
-        progressive_url: media(None),
-        audio_only_url: media(None),
+        progressive_url: clip(None),
+        audio_only_url: clip(None),
         expires_at: unix_to_iso(now + DEMO_WATCH_TTL_SECS).unwrap_or_default(),
         audio_tracks: if upcoming {
             Vec::new()
@@ -1284,10 +1294,10 @@ pub fn demo_watch(crypto: &Crypto, video_id: &str) -> Option<TubeWatchResponse> 
         qualities: if upcoming {
             Vec::new()
         } else {
-            qualities_for(video.max_height)
+            qualities_for(if live { 360 } else { video.max_height })
         },
         chapters,
-        captions: if upcoming {
+        captions: if upcoming || live {
             Vec::new()
         } else {
             let url = demo_media_url(video.id, Some(DEMO_CAPTIONS_ASSET));
@@ -1306,7 +1316,7 @@ pub fn demo_watch(crypto: &Crypto, video_id: &str) -> Option<TubeWatchResponse> 
                 },
             ]
         },
-        storyboard: (!upcoming).then(|| TubeStoryboardSpec {
+        storyboard: (!upcoming && !live).then(|| TubeStoryboardSpec {
             frame_width: 320,
             frame_height: 180,
             cols: 5,
@@ -1323,7 +1333,14 @@ pub fn demo_watch(crypto: &Crypto, video_id: &str) -> Option<TubeWatchResponse> 
         liked: false,
         playlist_ids: Vec::new(),
         up_next_id: None,
-        live: None,
+        live: live.then(|| TubeLiveInfo {
+            on_air: true,
+            dvr: true,
+            window_secs: demo_live::WINDOW_SECS as f64,
+            segment_secs: demo_live::SEGMENT_SECS as f64,
+            latency_secs: demo_live::DELAY_SECS as f64,
+            started_at: unix_to_iso(demo_live::started_at(now)),
+        }),
         partial: false,
         extras_pending: false,
         video: summary,
@@ -1683,6 +1700,12 @@ mod tests {
         assert!(premiere.qualities.is_empty());
         let live = demo_watch(&c, "mcdOrbit001").unwrap();
         assert!(live.is_live);
+        assert!(live.live.is_some_and(|l| l.on_air && l.dvr));
+        assert_eq!(
+            live.mpd_url.as_deref(),
+            Some("/api/hub/tube/demo-media/mcdOrbit001/live.mpd")
+        );
+        assert!(live.progressive_url.is_none() && live.captions.is_empty());
         assert!(demo_watch(&c, "dQw4w9WgXcQ").is_none());
     }
 
