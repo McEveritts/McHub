@@ -1210,7 +1210,7 @@ impl TubeUiContext {
             self.tune_buffer();
             self.look_ahead(position);
         } else if !browser_offline() {
-            let buffered = self.buffered_end.get_untracked();
+            let buffered = player_host::buffered_end(&media);
             let stuck = self
                 .with_session(|s| {
                     let waiting = s.pending.is_none();
@@ -1324,7 +1324,7 @@ impl TubeUiContext {
         }) else {
             return;
         };
-        let ahead = self.buffered_end.get_untracked() - position;
+        let ahead = player_host::buffered_end(&media) - position;
         let in_party = self.party.with_untracked(Option::is_some);
         let _ = self.with_session(|s| {
             s.following |= view.at_edge && !paused;

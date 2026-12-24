@@ -269,13 +269,19 @@ fn any_modal_open() -> bool {
         .is_some()
 }
 
-fn buffered_end_at(media: &HtmlMediaElement) -> Option<f64> {
+/// How far `media` can play from here with what is loaded: the playhead itself if that is
+/// nothing, as after a seek to somewhere else.
+pub(super) fn buffered_end(media: &HtmlMediaElement) -> f64 {
     let ranges = media.buffered();
-    let t = media.current_time();
-    (0..ranges.length()).find_map(|i| {
-        let (start, end) = (ranges.start(i).ok()?, ranges.end(i).ok()?);
-        (t >= start - 0.5 && t <= end + 0.5).then_some(end)
-    })
+    let loaded =
+        (0..ranges.length()).filter_map(|i| Some((ranges.start(i).ok()?, ranges.end(i).ok()?)));
+    loaded_until(loaded, media.current_time())
+}
+
+fn loaded_until(mut ranges: impl Iterator<Item = (f64, f64)>, position: f64) -> f64 {
+    ranges
+        .find(|(start, end)| position >= start - 0.5 && position <= end + 0.5)
+        .map_or(position, |(_, end)| end)
 }
 
 // ---------------------------------------------------------------------------
@@ -768,9 +774,7 @@ fn on_metadata(tube: TubeUiContext, media: &HtmlMediaElement) {
 }
 
 fn on_progress(tube: TubeUiContext, media: &HtmlMediaElement) {
-    if let Some(end) = buffered_end_at(media) {
-        tube.on_buffered(end);
-    }
+    tube.on_buffered(buffered_end(media));
 }
 
 fn on_media_error(tube: TubeUiContext, media: &HtmlMediaElement) {
@@ -3326,6 +3330,26 @@ mod tests {
         let mut blank = urls(false, false, false);
         blank.mpd_url = Some("  ".into());
         assert!(order(&blank, true, true).is_empty());
+    }
+
+    #[test]
+    fn nothing_is_loaded_ahead_after_a_seek_to_somewhere_else() {
+        let ranges = || [(0.0, 20.0), (45.0, 70.0)].into_iter();
+        assert_eq!(loaded_until(ranges(), 54.0), 70.0);
+        assert_eq!(loaded_until(ranges(), 9.0), 20.0);
+        assert_eq!(
+            loaded_until(ranges(), 44.8),
+            70.0,
+            "a gap this small is jumped"
+        );
+        assert_eq!(loaded_until(ranges(), 30.0), 30.0);
+        assert_eq!(loaded_until(std::iter::empty(), 9.0), 9.0);
+        // A slow connection gets the time to load what is missing.
+        let mut watch = crate::tube::recovery::StallWatch::default();
+        for second in 0..20 {
+            let end = loaded_until([(45.0, 70.0)].into_iter(), 9.0);
+            assert_eq!(watch.stuck(9.0, end, f64::from(second) * 1_000.0), None);
+        }
     }
 
     #[test]
