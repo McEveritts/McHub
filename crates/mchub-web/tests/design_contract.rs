@@ -2,6 +2,10 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+// QuickJS is a native-only dev dependency.
+#[cfg(not(target_arch = "wasm32"))]
+mod startup_scripts;
+
 fn web_manifest_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
@@ -16,6 +20,20 @@ fn repo_root() -> PathBuf {
 fn read_mchub_css() -> String {
     let path = repo_root().join("styles/mchub.css");
     fs::read_to_string(&path).unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()))
+}
+
+fn read_repo_file(rel: &str) -> String {
+    let path = repo_root().join(rel);
+    fs::read_to_string(&path).unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()))
+}
+
+/// The text between the first `start` in `source` and the `end` that follows it.
+fn between<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
+    source
+        .split_once(start)
+        .and_then(|(_, rest)| rest.split_once(end))
+        .unwrap_or_else(|| panic!("expected text between `{start}` and `{end}`"))
+        .0
 }
 
 fn strip_css_comments(input: &str) -> String {
@@ -1083,4 +1101,56 @@ fn tube_subscriptions_classes_exist_in_css() {
         missing.is_empty(),
         "Tube pages reference `mh-tube-*` classes missing from styles/mchub.css: {missing:?}"
     );
+}
+
+#[test]
+fn loading_screen_is_static_styled_and_csp_safe() {
+    let html = read_repo_file("index.html");
+    let screen = between(&html, "<div id=\"mh-boot\"", "</body>");
+    assert!(
+        screen.contains("role=\"status\"") && screen.contains("Loading McHub"),
+        "the loading screen must be in the HTML itself and announced to screen readers"
+    );
+
+    // Strict CSP: no inline styles and no inline handlers. The inline script is moved into a
+    // file by scripts/finalize_dist.py.
+    for needle in ["<style", " style=", " onclick=", " onload=", " onerror="] {
+        assert!(!html.contains(needle), "index.html must not use `{needle}`");
+    }
+
+    let css = strip_css_comments(&read_mchub_css());
+    let mut classes = html_class_tokens_with_prefix(&html, "mh-");
+    classes.extend(html_class_tokens_with_prefix(&html, "af-"));
+    classes.extend(class_tokens_with_prefix(&html, "mh-boot--"));
+    for class in classes {
+        assert!(css.contains(&format!(".{class}")), "no rule for `.{class}`");
+    }
+
+    let startup = read_repo_file("crates/mchub-web/src/startup.rs");
+    assert!(
+        startup.contains("STATIC_SCREEN_ID: &str = \"mh-boot\""),
+        "the app must remove the loading screen it replaces"
+    );
+}
+
+#[test]
+fn crash_hook_is_installed_before_the_app_mounts() {
+    let main = read_repo_file("crates/mchub-web/src/main.rs");
+    let hook = main.find("crash::install_hook()").expect("crash hook");
+    let mount = main.find("mount_to_body(").expect("mount call");
+    assert!(hook < mount, "a crash while mounting must be covered too");
+
+    // A panic inside the hook would leave the dead page it exists to replace.
+    let crash = read_repo_file("crates/mchub-web/src/crash.rs");
+    for needle in [
+        ".unwrap()",
+        ".expect(",
+        "panic!(",
+        "assert!(",
+        "unreachable!(",
+        "leptos::",
+        "[0]",
+    ] {
+        assert!(!crash.contains(needle), "crash.rs must not use `{needle}`");
+    }
 }

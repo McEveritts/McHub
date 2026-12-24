@@ -1262,11 +1262,13 @@ b {
   }
 }
 
-.mh-auth-loading-row {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-}
+/* The loading screen in index.html. On a fast connection it waits, so a quick start never flashes
+   it. It offers a reload when loading stalls, in plain CSS so that works without any script. */
+html:not([data-slow-start]) .mh-boot > .af-v2-empty { animation: mh-boot-show 1ms 500ms both; }
+.mh-boot-late { display: grid; justify-items: center; gap: 12px; animation: mh-boot-show 1ms 20s both; }
+.mh-boot--failed .mh-boot-late { animation: none; }
+.mh-boot--failed .mh-spinner { display: none; }
+@keyframes mh-boot-show { from { visibility: hidden; } }
 
 .mh-popover-head,
 .mh-devices-head,
