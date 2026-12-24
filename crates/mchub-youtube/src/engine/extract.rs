@@ -78,6 +78,7 @@ impl ExtractedWatch {
         watch.player.hls_manifest_url = fresh.hls_manifest_url.clone();
         watch.player.expires_at = fresh.expires_at;
         watch.player.expires_in_secs = fresh.expires_in_secs;
+        watch.player.session_at = fresh.session_at;
         watch.selection = select_formats(&watch.player.formats, max_height);
         watch.audio_tracks = watch.selection.audio_tracks();
         watch.qualities = watch.selection.qualities();

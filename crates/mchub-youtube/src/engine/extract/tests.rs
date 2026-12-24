@@ -760,3 +760,50 @@ async fn comments_open_soon_after_a_premiere_is_over() {
     engine.comments(VID, None).await.unwrap();
     assert_eq!(fake.count("next"), 2);
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_new_session_is_not_blamed_for_what_the_old_one_was_given() {
+    let fake = youtube();
+    fake.say(
+        "visitor_id",
+        ms(100),
+        Answer::Json(json!({"responseContext": {"visitorData": "CgtOZXdWaXNpdG9y"}})),
+    );
+    let engine = engine_on(&fake);
+    let first = engine
+        .extract_play("AbCdEfGhIj0", Lane::Playback)
+        .await
+        .unwrap();
+    let refused = first.player.formats[0].clone();
+
+    // Asked for with the old session, and answered when there is a new one.
+    fake.say(FIRST, ms(450), Answer::Json(player("rr1---sn-old", 9_000)));
+    let slow = {
+        let engine = engine.clone();
+        tokio::spawn(async move { engine.extract_play(VID, Lane::Playback).await })
+    };
+    tokio::time::sleep(ms(20)).await;
+    fake.say(FIRST, ms(150), Answer::Json(player("rr1---sn-new", 9_000)));
+    engine.note_media_refused("AbCdEfGhIj0", "visionos", &refused);
+    engine
+        .remint_format("AbCdEfGhIj0", "visionos", refused.itag, "0")
+        .await
+        .unwrap();
+    let session = engine.visitor_session();
+    assert_eq!(session.visitor_data().as_deref(), Some("CgtOZXdWaXNpdG9y"));
+    let slow = slow.await.unwrap().unwrap();
+    assert_eq!(host_of(&slow), "rr1---sn-old");
+
+    let old_media = &slow.player.formats[0];
+    engine.note_media_served(VID, "visionos", old_media);
+    assert!(!session.is_media_proven());
+    engine.note_media_refused(VID, "visionos", old_media);
+    let next = engine.extract_play("AbCdEfGhIj1", Lane::Playback).await;
+    assert_eq!(next.unwrap().client_used(), "visionos");
+    assert_eq!(fake.count("visitor_id"), 1);
+
+    // The new one is held to its own.
+    let own = engine.cached_watch("AbCdEfGhIj1").unwrap();
+    engine.note_media_served("AbCdEfGhIj1", "visionos", &own.player.formats[0]);
+    assert!(session.is_media_proven());
+}

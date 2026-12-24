@@ -11,8 +11,9 @@ use crate::clients::ClientProfile;
 use crate::error::YouTubeError;
 use crate::hedge::AttemptClock;
 use crate::limits::{Lane, PolitenessGate};
-use crate::session::VisitorSessionManager;
+use crate::session::{VisitorSessionManager, VisitorSnapshot};
 use crate::util::{into_text, read_json};
+use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::sync::Arc;
 use transport::{HttpReply, HttpRequest, Transport};
@@ -94,6 +95,14 @@ pub struct ApiCall<'a> {
     pub clock: Option<&'a AttemptClock>,
 }
 
+/// What an InnerTube request brought back.
+pub struct ApiAnswer<T> {
+    pub value: T,
+    /// When the visitor session it belongs to was minted. The session may have been replaced
+    /// since the request went out.
+    pub session_at: Option<DateTime<Utc>>,
+}
+
 /// Shared InnerTube caller: politeness gate, visitor session, headers, limits.
 pub struct InnerTubeApi {
     transport: Arc<dyn Transport>,
@@ -151,8 +160,11 @@ impl InnerTubeApi {
         })
     }
 
-    /// Current (or freshly bootstrapped) visitor data; failures degrade to none.
-    pub async fn visitor_data(&self, metadata_profile: &ClientProfile) -> Option<String> {
+    /// Current (or freshly bootstrapped) visitor session; failures degrade to none.
+    pub async fn visitor_session(
+        &self,
+        metadata_profile: &ClientProfile,
+    ) -> Option<VisitorSnapshot> {
         self.visitor
             .ensure(&*self.transport, metadata_profile, &self.hl, &self.gl)
             .await
@@ -170,7 +182,7 @@ impl InnerTubeApi {
     /// POST `youtubei/v1/{endpoint}` and turn the answer into `T` with `read`, which runs on the
     /// blocking pool when the answer is large. An `Err` is a failure of the call itself; what
     /// `read` makes of the document is up to `T`.
-    pub async fn call<T, F>(&self, call: ApiCall<'_>, read: F) -> Result<T, YouTubeError>
+    pub async fn call<T, F>(&self, call: ApiCall<'_>, read: F) -> Result<ApiAnswer<T>, YouTubeError>
     where
         T: Send + 'static,
         F: FnOnce(Value) -> T + Send + 'static,
@@ -193,22 +205,23 @@ impl InnerTubeApi {
                 "innertube body must be a JSON object".into(),
             ));
         }
-        let HttpReply { status, body } = {
+        let (reply, asked_with) = {
             let _permit = self.permit(lane).await?;
-            let visitor = self.visitor_data(metadata_profile).await;
-            body["context"] = profile.context_json(&self.hl, &self.gl, visitor.as_deref());
+            let session = self.visitor_session(metadata_profile).await;
+            let visitor = session.as_ref().map(|s| s.visitor_data.as_str());
+            body["context"] = profile.context_json(&self.hl, &self.gl, visitor);
             if let Some(clock) = clock {
                 clock.start();
             }
-            self.transport
-                .send(HttpRequest {
-                    url: format!("{YOUTUBEI_BASE}{endpoint}?prettyPrint=false"),
-                    headers: profile.headers(visitor.as_deref()),
-                    body: Some(body),
-                    limit: MAX_JSON_BODY,
-                })
-                .await?
+            let request = HttpRequest {
+                url: format!("{YOUTUBEI_BASE}{endpoint}?prettyPrint=false"),
+                headers: profile.headers(visitor),
+                body: Some(body),
+                limit: MAX_JSON_BODY,
+            };
+            (self.transport.send(request).await?, session)
         };
+        let HttpReply { status, body } = reply;
         if let Some(err) = status_error(status, endpoint) {
             // Prefer the upstream message when the error body is JSON.
             if let Ok(json) = serde_json::from_slice::<Value>(&body) {
@@ -224,7 +237,7 @@ impl InnerTubeApi {
             return Err(err);
         }
         let name = endpoint.to_string();
-        let (visitor, read) = read_json(body, move |json| {
+        let (visitor, value) = read_json(body, move |json| {
             if let Some(err) = json_error(&json, &name) {
                 return Err(err);
             }
@@ -238,7 +251,12 @@ impl InnerTubeApi {
         if let Some(visitor) = visitor {
             self.visitor.observe_response_visitor_data(&visitor);
         }
-        Ok(read)
+        // Whoever asks without a session is given one with the answer.
+        let session = asked_with.or_else(|| self.visitor.snapshot());
+        Ok(ApiAnswer {
+            value,
+            session_at: session.map(|s| s.updated_at),
+        })
     }
 
     /// GET a text resource on a YouTube host (player JS, iframe API, RSS,
