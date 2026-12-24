@@ -14,6 +14,7 @@ use reqwest::{Method, StatusCode};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
@@ -108,6 +109,7 @@ fn on_air() -> Value {
 struct Community {
     open: watch::Receiver<bool>,
     asked: Arc<Mutex<Vec<&'static str>>>,
+    sponsorblock_is_down: Arc<AtomicBool>,
 }
 
 impl Community {
@@ -125,14 +127,15 @@ impl Community {
         Router::new()
             .route(
                 "/api/skipSegments/{prefix}",
-                get(|State(me): State<Self>, Path(_): Path<String>| {
-                    me.answer(
-                        "segments",
-                        json!([{"videoID": VID, "segments": [{
-                            "segment": [10.0, 20.0], "UUID": "uuid-0001", "category": "sponsor",
-                            "actionType": "skip", "videoDuration": 213.0, "votes": 3,
-                        }]}]),
-                    )
+                get(|State(me): State<Self>, Path(_): Path<String>| async move {
+                    if me.sponsorblock_is_down.load(Ordering::SeqCst) {
+                        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+                    }
+                    let segments = json!([{"videoID": VID, "segments": [{
+                        "segment": [10.0, 20.0], "UUID": "uuid-0001", "category": "sponsor",
+                        "actionType": "skip", "videoDuration": 213.0, "votes": 3,
+                    }]}]);
+                    Ok(me.answer("segments", segments).await)
                 }),
             )
             .route(
@@ -155,6 +158,7 @@ struct TestServer {
     youtube: Arc<FakeYouTube>,
     community: watch::Sender<bool>,
     asked_community: Arc<Mutex<Vec<&'static str>>>,
+    sponsorblock_is_down: Arc<AtomicBool>,
     cookie: String,
     http: reqwest::Client,
     _temp: tempfile::TempDir,
@@ -170,9 +174,11 @@ async fn listen() -> (TcpListener, SocketAddr) {
 async fn spawn_server(community_answers: bool) -> TestServer {
     let (community, open) = watch::channel(community_answers);
     let asked_community = Arc::new(Mutex::new(Vec::new()));
+    let sponsorblock_is_down = Arc::new(AtomicBool::new(false));
     let services = Community {
         open,
         asked: asked_community.clone(),
+        sponsorblock_is_down: sponsorblock_is_down.clone(),
     };
     let (listener, addr) = listen().await;
     tokio::spawn(async move { axum::serve(listener, services.router()).await });
@@ -249,6 +255,7 @@ async fn spawn_server(community_answers: bool) -> TestServer {
         youtube,
         community,
         asked_community,
+        sponsorblock_is_down,
         cookie: format!("mchub_session={token}"),
         http: reqwest::Client::new(),
         _temp: temp,
@@ -370,6 +377,27 @@ async fn watch_does_not_wait_for_slow_community_services() {
     assert_eq!(watch.video.dearrow_title.as_deref(), Some("A better title"));
     let asked = (server.youtube.count("player"), server.youtube.count("next"));
     assert_eq!(asked, (1, 1));
+}
+
+#[tokio::test]
+async fn without_sponsorblock_the_other_services_are_still_heard() {
+    let server = spawn_server(false).await;
+    server.sponsorblock_is_down.store(true, Ordering::SeqCst);
+    let watch: TubeWatchResponse = server.get_json(&format!("/api/hub/tube/watch/{VID}")).await;
+    assert!(watch.extras_pending && watch.dislike_count.is_none());
+
+    server.community.send_replace(true);
+    let path = format!("/api/hub/tube/segments/{VID}");
+    let rest: TubeSegmentsResponse = server.get_json(&path).await;
+    assert!(rest.segments_missing && rest.segments.is_empty());
+    assert_eq!(rest.dislike_count, Some(42));
+    assert_eq!(rest.dearrow_title.as_deref(), Some("A better title"));
+
+    // The page asks again, and gets the segments once they can be had.
+    server.sponsorblock_is_down.store(false, Ordering::SeqCst);
+    let all: TubeSegmentsResponse = server.get_json(&path).await;
+    assert!(!all.segments_missing);
+    assert_eq!((all.segments.len(), all.dislike_count), (1, Some(42)));
 }
 
 #[tokio::test]

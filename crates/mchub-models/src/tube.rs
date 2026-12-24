@@ -423,6 +423,9 @@ pub struct TubeSegmentsResponse {
     pub video_id: String,
     #[serde(default)]
     pub segments: Vec<SponsorSegment>,
+    /// SponsorBlock did not answer, so `segments` says nothing. Asking again later may help.
+    #[serde(default)]
+    pub segments_missing: bool,
     #[serde(default)]
     pub ssai_suspected: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

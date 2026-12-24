@@ -68,7 +68,9 @@ pub(super) struct Primed {
 /// Adds the late answer of `/segments` to the page. What is already known stays where nothing new
 /// arrived.
 fn add_extras(answer: TubeSegmentsResponse, watch: &mut TubeWatchResponse) {
-    watch.sponsor_segments = answer.segments;
+    if !answer.segments_missing {
+        watch.sponsor_segments = answer.segments;
+    }
     watch.ssai_suspected |= answer.ssai_suspected;
     let video = &mut watch.video;
     for (known, new) in [
@@ -651,6 +653,9 @@ impl TubeUiContext {
             }
             match result {
                 Ok(answer) => {
+                    if answer.segments_missing {
+                        ctx.ask_segments_later();
+                    }
                     ctx.update_segments(answer.segments.clone(), answer.ssai_suspected);
                     let _ = ctx.watch.try_update(|w| {
                         if let Some(w) = w.as_mut() {
@@ -1632,5 +1637,26 @@ mod tests {
         add_extras(better, &mut watch);
         assert_eq!(watch.dislike_count, Some(9));
         assert_eq!(watch.video.dearrow_title.as_deref(), Some("Better"));
+
+        // Without SponsorBlock the rest is still news, and known segments stay.
+        watch.sponsor_segments = vec![SponsorSegment {
+            uuid: "known".into(),
+            category: "sponsor".into(),
+            action_type: "skip".into(),
+            start_secs: 10.0,
+            end_secs: 20.0,
+            video_duration: 213.0,
+            votes: 1,
+            locked: false,
+            description: None,
+        }];
+        let no_segments = TubeSegmentsResponse {
+            segments_missing: true,
+            dislike_count: Some(10),
+            ..TubeSegmentsResponse::default()
+        };
+        add_extras(no_segments, &mut watch);
+        assert_eq!(watch.sponsor_segments.len(), 1);
+        assert_eq!(watch.dislike_count, Some(10));
     }
 }
