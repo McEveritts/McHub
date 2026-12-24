@@ -863,7 +863,7 @@ pub fn synthesize_dash_mpd<F>(
 where
     F: Fn(&MediaFormat) -> String,
 {
-    let mut writer = Writer::new_with_indent(Vec::new(), b' ', 2);
+    let mut writer = Writer::new_with_indent(Vec::new(), ' ', 2);
     // Writing into a Vec<u8> cannot fail; errors are impossible by construction.
     let _ = write_mpd(
         &mut writer,
