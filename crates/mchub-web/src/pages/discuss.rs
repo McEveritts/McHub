@@ -1068,8 +1068,19 @@ fn render_rich_body(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StreamState {
     Skeleton,
+    /// Nothing to show but the error above the stream.
+    Failed,
     Empty,
     List,
+}
+
+fn stream_state_for(empty: bool, loading: bool, failed: bool) -> StreamState {
+    match (empty, loading, failed) {
+        (false, _, _) => StreamState::List,
+        (true, true, _) => StreamState::Skeleton,
+        (true, false, true) => StreamState::Failed,
+        (true, false, false) => StreamState::Empty,
+    }
 }
 
 #[component]
@@ -3521,12 +3532,11 @@ pub fn DiscussPage() -> impl IntoView {
     };
 
     let stream_state = Memo::new(move |_| {
-        let empty = messages.with(|m| m.is_empty());
-        match (empty, loading_messages.get()) {
-            (false, _) => StreamState::List,
-            (true, true) => StreamState::Skeleton,
-            (true, false) => StreamState::Empty,
-        }
+        stream_state_for(
+            messages.with(|m| m.is_empty()),
+            loading_messages.get(),
+            chat_error.with(Option::is_some),
+        )
     });
 
     // ---- Per-message pieces shared by the main stream and thread replies ----
@@ -5286,6 +5296,7 @@ pub fn DiscussPage() -> impl IntoView {
                             </div>
                         }
                         .into_any(),
+                        StreamState::Failed => ().into_any(),
                         StreamState::Empty => view! {
                             <EmptyState
                                 icon=IconName::MessageSquare
@@ -6715,9 +6726,9 @@ mod tests {
         extract_discuss_thread_id, extract_retry_seconds, format_search_count_summary,
         mask_spoilers_for_snippet, next_thread_limit, primary_jump_target,
         resolve_search_channel_meta, search_result_step, should_clear_stale_thread,
-        split_highlight_spans, strip_thread_query, thread_jump_target, ChannelListState,
-        ChatSearchError, SearchHitKind, SearchJumpTarget, SearchScope, INITIAL_THREAD_REPLY_LIMIT,
-        MAX_THREAD_REPLY_LIMIT,
+        split_highlight_spans, stream_state_for, strip_thread_query, thread_jump_target,
+        ChannelListState, ChatSearchError, SearchHitKind, SearchJumpTarget, SearchScope,
+        StreamState, INITIAL_THREAD_REPLY_LIMIT, MAX_THREAD_REPLY_LIMIT,
     };
     use crate::api::{build_chat_search_url, ApiErr, ChatSearchResponse, CHAT_SEARCH_MAX_OFFSET};
     use crate::icons::IconName;
@@ -7178,6 +7189,15 @@ mod tests {
             ChannelListState::Ready,
             "a failed refresh keeps the list already on screen"
         );
+    }
+
+    #[test]
+    fn a_failed_channel_does_not_look_like_an_empty_one() {
+        assert_eq!(stream_state_for(true, false, true), StreamState::Failed);
+        assert_eq!(stream_state_for(true, false, false), StreamState::Empty);
+        assert_eq!(stream_state_for(true, true, false), StreamState::Skeleton);
+        // Messages already on screen stay there when a refresh fails.
+        assert_eq!(stream_state_for(false, false, true), StreamState::List);
     }
 
     #[test]
