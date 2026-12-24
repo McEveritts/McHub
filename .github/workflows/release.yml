@@ -548,7 +548,8 @@ jobs:
 
   github-release:
     name: Publish GitHub Release
-    needs: [resolve, build-linux]
+    # Everything public (this release, then the container tags) waits for `boot-test`.
+    needs: [resolve, build-linux, boot-test]
     runs-on: ubuntu-latest
     environment: release
     concurrency:
@@ -914,13 +915,12 @@ jobs:
             -f make_latest="${LATEST_FLAG}" \
             --jq '"Published release \(.tag_name) (id=\(.id), make_latest='"${LATEST_FLAG}"'): \(.html_url)"'
 
-  container:
-    name: Build & Push Multi-Arch Container
-    needs: [resolve, build-linux, github-release]
+  # Release gate: must stay free of publishing steps, so that a build that cannot start
+  # leaves no release, draft, nightly tag or container image behind.
+  boot-test:
+    name: Boot-test container images
+    needs: [resolve, build-linux]
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -983,7 +983,8 @@ jobs:
           tags: mchub-smoke:amd64
           build-args: |
             MCHUB_BUILD_CHANNEL=${{ needs.resolve.outputs.channel }}
-          cache-from: type=gha
+          cache-from: type=gha,scope=container-amd64
+          cache-to: type=gha,mode=max,ignore-error=true,scope=container-amd64
 
       - name: Build arm64 image for smoke test
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
@@ -995,7 +996,8 @@ jobs:
           tags: mchub-smoke:arm64
           build-args: |
             MCHUB_BUILD_CHANNEL=${{ needs.resolve.outputs.channel }}
-          cache-from: type=gha
+          cache-from: type=gha,scope=container-arm64
+          cache-to: type=gha,mode=max,ignore-error=true,scope=container-arm64
 
       - name: Smoke test amd64 and arm64 images
         shell: bash
@@ -1061,6 +1063,45 @@ jobs:
 
           smoke_test amd64 18080
           smoke_test arm64 18081
+
+      # A tar keeps the executable bits that artifact uploads drop.
+      - name: Pack tested container build context
+        run: tar -cf container-context.tar docker-context Dockerfile.release
+
+      # Not named `release-*`: that pattern selects the public release tarballs.
+      - name: Upload tested container build context
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: container-context
+          path: container-context.tar
+          retention-days: 1
+
+  container:
+    name: Build & Push Multi-Arch Container
+    needs: [resolve, boot-test, github-release]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.resolve.outputs.git_sha }}
+
+      - name: Download tested container build context
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: container-context
+
+      - name: Unpack tested container build context
+        run: tar -xf container-context.tar
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
 
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
@@ -1136,8 +1177,10 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             MCHUB_BUILD_CHANNEL=${{ needs.resolve.outputs.channel }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          # Reuse the layers `boot-test` just built and started.
+          cache-from: |
+            type=gha,scope=container-amd64
+            type=gha,scope=container-arm64
 
   sync-and-prune:
     name: Sync nightly branch & prune old nightlies
