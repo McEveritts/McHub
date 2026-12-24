@@ -5,6 +5,7 @@
 //! re-resolved server-side on each range request (re-minting expired googlevideo URLs).
 
 use super::demo;
+use super::demo_live;
 use super::service::{blocking, TubeAuthUser, TubeStreamPermit};
 use super::{
     decode_remote_img_ref, now_unix, verify_img_sig, IMG_KIND_DEMO_AVATAR, IMG_KIND_DEMO_BANNER,
@@ -223,6 +224,9 @@ pub fn reextract_response(message: &str) -> Response {
         header::HeaderName::from_static("x-tube-reextract"),
         HeaderValue::from_static("1"),
     );
+    // Browsers may keep a 410 for good unless told otherwise.
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp
 }
 
@@ -1140,6 +1144,16 @@ async fn demo_media_response(
         return ApiError::NotFound("Demo media is only available in demo mode".into())
             .into_response();
     }
+    let live = asset
+        .filter(|_| demo::is_demo_live(video_id))
+        .and_then(|name| demo_live::file(name, now_unix()));
+    if let Some((bytes, content_type, cache)) = live {
+        let headers = [
+            (header::CONTENT_TYPE, content_type),
+            (header::CACHE_CONTROL, cache),
+        ];
+        return (headers, bytes).into_response();
+    }
     match demo::demo_media_asset(video_id, asset) {
         Some(found) => serve_static_ranged(found.bytes, found.content_type, headers, method),
         None => ApiError::NotFound("Demo media not found".into()).into_response(),
@@ -1157,7 +1171,8 @@ pub async fn demo_media_handler(
     demo_media_response(&state, &video_id, None, &headers, &method).await
 }
 
-/// `GET /api/hub/tube/demo-media/{video_id}/{asset}` (`captions.en.vtt` | `storyboard.jpg`).
+/// `GET /api/hub/tube/demo-media/{video_id}/{asset}` (`captions.en.vtt` | `storyboard.jpg`, or
+/// a file of the demo broadcast).
 pub async fn demo_media_asset_handler(
     State(state): State<Arc<AppState>>,
     _auth: TubeAuthUser,

@@ -132,6 +132,32 @@ def write_subtitles() -> None:
         f.write("\n")
 
 
+def live_commands(mp4_path: str) -> dict:
+    """One small fragmented file per track that the demo broadcast repeats for ever.
+
+    24 s hold a whole number of video frames and of AAC frames, so the end meets the beginning.
+    Every fragment lasts 4 s and starts with a keyframe.
+    """
+    cut = [FFMPEG, "-hide_banner", "-loglevel", "error", "-y", "-ss", "14", "-t", "24", "-i", mp4_path]
+    bare = ["-dn", "-map_metadata", "-1", "-map_chapters", "-1", "-use_editlist", "0", "-bitexact"]
+    return {
+        "demo-live-video.mp4": [
+            *cut, "-map", "0:v:0", *bare,
+            "-c:v", "libx264", "-profile:v", "high", "-level", "3.1", "-pix_fmt", "yuv420p",
+            "-preset", "veryslow", "-crf", "36", "-bf", "0",
+            "-g", "96", "-keyint_min", "96", "-sc_threshold", "0",
+            "-movflags", "+frag_keyframe+empty_moov+default_base_moof",
+            os.path.join(OUT_DIR, "demo-live-video.mp4"),
+        ],
+        "demo-live-audio.mp4": [
+            *cut, "-map", "0:a:0", *bare,
+            "-c:a", "aac", "-b:a", "32k", "-ac", "1", "-ar", "48000",
+            "-frag_duration", "4000000", "-movflags", "+empty_moov+default_base_moof",
+            os.path.join(OUT_DIR, "demo-live-audio.mp4"),
+        ],
+    }
+
+
 def main() -> None:
     os.makedirs(OUT_DIR, exist_ok=True)
     meta_path = os.path.join(OUT_DIR, "_chapters.ffmeta")
@@ -220,6 +246,10 @@ def main() -> None:
 
     write_subtitles()
 
+    live_cmds = live_commands(mp4_path)
+    for cmd in live_cmds.values():
+        subprocess.run(cmd, check=True)
+
     mp4_size = os.path.getsize(mp4_path)
     tp_size = os.path.getsize(tp_path)
     if mp4_size > MAX_MP4_BYTES:
@@ -248,6 +278,7 @@ def main() -> None:
         "demo.styled.ass",
         "demo.en.tracks.json",
         "demo-trickplay-320.jpg",
+        *live_cmds,
     ]
     sizes = {name: os.path.getsize(os.path.join(OUT_DIR, name)) for name in file_names}
 
@@ -305,6 +336,7 @@ def main() -> None:
         "ffmpegCommands": {
             "demo.mp4": portable_cmd(encode_cmd),
             "demo-trickplay-320.jpg": portable_cmd(tp_cmd),
+            **{name: portable_cmd(cmd) for name, cmd in live_cmds.items()},
         },
     }
     manifest_path = os.path.join(OUT_DIR, "demo.json")
