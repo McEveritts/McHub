@@ -2586,9 +2586,11 @@ fn SaveToPlaylist(video: TubeVideoSummary, playlist_ids: RwSignal<Vec<String>>) 
     let open = RwSignal::new(false);
     let creating = RwSignal::new(false);
     let playlists = RwSignal::new(None::<Vec<TubePlaylistSummary>>);
+    let load_error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(None::<String>);
 
     let load = move || {
+        load_error.set(None);
         spawn_local(async move {
             let result = api_get_list::<TubePlaylistSummary>(
                 &format!("{API}/playlists"),
@@ -2604,11 +2606,7 @@ fn SaveToPlaylist(video: TubeVideoSummary, playlist_ids: RwSignal<Vec<String>>) 
                     let _ = playlists.try_set(Some(mine));
                 }
                 Err(err) => {
-                    let _ = playlists.try_set(Some(Vec::new()));
-                    tube.toast(
-                        "bad",
-                        format!("Couldn't load your playlists: {}", err.message),
-                    );
+                    let _ = load_error.try_set(Some(err.message));
                 }
             }
         });
@@ -2707,7 +2705,24 @@ fn SaveToPlaylist(video: TubeVideoSummary, playlist_ids: RwSignal<Vec<String>>) 
                     aria-label="Save to playlist"
                 >
                     {move || match playlists.get() {
-                        None => view! { <p class="af-v2-hint">"Loading playlists…"</p> }.into_any(),
+                        None => match load_error.get() {
+                            Some(err) => view! {
+                                <p class="af-v2-hint" role="alert">
+                                    {format!("Couldn't load your playlists: {err}")}
+                                </p>
+                                <button
+                                    type="button"
+                                    class="mh-menu-item"
+                                    role="menuitem"
+                                    on:click=move |_| load()
+                                >
+                                    <Icon name=IconName::RefreshCw />
+                                    "Retry"
+                                </button>
+                            }
+                            .into_any(),
+                            None => view! { <p class="af-v2-hint">"Loading playlists…"</p> }.into_any(),
+                        },
                         Some(list) if list.is_empty() => {
                             view! { <p class="af-v2-hint">"You don't have any playlists yet."</p> }
                                 .into_any()
