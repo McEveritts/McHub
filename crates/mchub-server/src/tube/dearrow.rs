@@ -282,27 +282,29 @@ impl BrandingClient {
         }
     }
 
-    /// Cached-or-fetched DeArrow branding for one video (fail-open: `None` on errors).
+    /// Cached-or-fetched DeArrow branding for one video. While DeArrow does not answer, that is
+    /// the old one, which lists go on showing too, or `None`.
     pub async fn dearrow_for(&self, video_id: &str, cache: &TubeCache) -> Option<DeArrowBranding> {
         if !mchub_models::is_valid_yt_video_id(video_id) {
             return None;
         }
         let (own_cache, id) = (cache.clone(), video_id.to_string());
         let cached = blocking(move || own_cache.get_branding(&id)).await;
-        if let Ok(Some(row)) = cached {
-            if row.dearrow_fresh(now_unix()) {
-                return Some(DeArrowBranding {
-                    title: row.dearrow_title,
-                    thumbnail_url: row.dearrow_thumbnail_url,
-                });
-            }
+        let row = cached.ok().flatten();
+        let fresh = row.as_ref().is_some_and(|r| r.dearrow_fresh(now_unix()));
+        let known = row.map(|row| DeArrowBranding {
+            title: row.dearrow_title,
+            thumbnail_url: row.dearrow_thumbnail_url,
+        });
+        if fresh {
+            return known;
         }
         let prefix = video_hash_prefix(video_id);
         let mut bucket = match self.fetch_dearrow_prefix(&prefix, BRANDING_TIMEOUT).await {
             Ok(bucket) => bucket,
             Err(err) => {
                 tracing::debug!(error = %err, video_id, "DeArrow lookup unavailable");
-                return None;
+                return known;
             }
         };
         let found = bucket.remove(video_id).unwrap_or_default();
@@ -573,6 +575,20 @@ mod tests {
         );
         assert!(client.look_up(ids.clone(), &cache).is_none());
         assert!(cache.get_branding_many(&ids).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_old_title_stands_in_while_dearrow_fails() {
+        let client = stub(Arc::new(AtomicUsize::new(0)), false).await;
+        let dir = tempfile::tempdir().unwrap();
+        let cache = TubeCache::open(dir.path()).unwrap();
+        assert_eq!(client.dearrow_for(VID, &cache).await, None);
+        let old = now_unix() - 2 * 86_400;
+        cache.upsert_branding(VID, Some("Old"), None, old).unwrap();
+        let known = client.dearrow_for(VID, &cache).await.unwrap();
+        assert_eq!(known.title.as_deref(), Some("Old"));
+        let row = cache.get_branding(VID).unwrap().unwrap();
+        assert!(!row.dearrow_fresh(now_unix()), "asked again next time");
     }
 
     #[tokio::test]

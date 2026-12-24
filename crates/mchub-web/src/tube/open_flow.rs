@@ -153,6 +153,17 @@ pub fn keep_playable(full: &mut TubeWatchResponse, playing: &TubeWatchResponse) 
     if full.live.is_none() {
         full.live.clone_from(&playing.live);
     }
+    // Still being looked up is not the same as none.
+    if full.extras_pending {
+        let (new, old) = (&mut full.video, &playing.video);
+        if new.dearrow_title.is_none() {
+            new.dearrow_title.clone_from(&old.dearrow_title);
+        }
+        if new.dearrow_thumbnail_url.is_none() {
+            new.dearrow_thumbnail_url
+                .clone_from(&old.dearrow_thumbnail_url);
+        }
+    }
 }
 
 /// Fresh stream addresses for a page that is already showing. When YouTube sent nothing but
@@ -305,6 +316,24 @@ mod tests {
             Outcome::NotYet
         );
         assert_eq!(Outcome::of(Err(&err(502, "x"))), Outcome::Failed);
+    }
+
+    #[test]
+    fn a_community_title_stays_while_it_is_looked_up_again() {
+        let mut playing = bundle(Some("/playing.mpd"));
+        playing.video.dearrow_title = Some("Community".into());
+        playing.video.dearrow_thumbnail_url = Some("/community.jpg".into());
+        let mut full = bundle(Some("/new.mpd"));
+        full.extras_pending = true;
+        keep_playable(&mut full, &playing);
+        assert_eq!(full.video.dearrow_title.as_deref(), Some("Community"));
+        let thumbnail = full.video.dearrow_thumbnail_url.as_deref();
+        assert_eq!(thumbnail, Some("/community.jpg"));
+
+        // Looked up: there is none any more.
+        let mut full = bundle(Some("/new.mpd"));
+        keep_playable(&mut full, &playing);
+        assert_eq!(full.video.dearrow_title, None);
     }
 
     #[test]
