@@ -149,16 +149,12 @@ impl From<serde_json::Error> for YouTubeError {
 
 /// reqwest error strings embed the full request URL (signed googlevideo
 /// URLs, PO tokens); strip it so secrets never reach logs or API responses.
+/// Manifest URLs carry the signature and our address in their path, not in the query.
 fn redact_reqwest(err: &reqwest::Error) -> String {
     let mut text = err.to_string();
     if let Some(url) = err.url() {
         let full = url.as_str();
-        let redacted = format!(
-            "{}://{}{}",
-            url.scheme(),
-            url.host_str().unwrap_or("?"),
-            url.path()
-        );
+        let redacted = format!("{}://{}", url.scheme(), url.host_str().unwrap_or("?"));
         text = text.replace(full, &redacted);
     }
     text
@@ -214,5 +210,19 @@ mod tests {
         ]);
         assert_eq!(picked.kind(), "playability");
         assert_eq!(most_severe(Vec::new()), YouTubeError::NoPlayableFormats);
+    }
+
+    #[tokio::test]
+    async fn urls_in_errors_are_cut_after_the_host() {
+        // Refused before anything is sent.
+        let http = reqwest::Client::builder().https_only(true).build().unwrap();
+        let url = "http://manifest.googlevideo.com/api/manifest/ip/192.0.2.7/sig/SECRET/index.m3u8?pot=TOKEN";
+        let err = http.get(url).send().await.unwrap_err();
+        assert!(err.to_string().contains("SECRET"), "{err}");
+        let text = YouTubeError::from(err).to_string();
+        assert!(text.contains("http://manifest.googlevideo.com"), "{text}");
+        for secret in ["192.0.2.7", "SECRET", "TOKEN"] {
+            assert!(!text.contains(secret), "{text}");
+        }
     }
 }
