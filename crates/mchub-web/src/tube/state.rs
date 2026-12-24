@@ -708,6 +708,8 @@ pub struct TubeUiContext {
     pub recovering: RwSignal<bool>,
     /// The device has no connection.
     pub offline: RwSignal<bool>,
+    /// `/watch` has answered, so [`TubeUiContext::watch`] is enough to fill the page.
+    pub page_known: RwSignal<bool>,
     /// The page details failed to arrive while the video itself plays.
     pub details_error: RwSignal<Option<String>>,
     /// The current video showed its first frame, or won't soon: card images may load now.
@@ -2606,6 +2608,7 @@ pub fn provide_tube_context() -> TubeUiContext {
         live: RwSignal::new(None),
         recovering: RwSignal::new(false),
         offline: RwSignal::new(false),
+        page_known: RwSignal::new(false),
         details_error: RwSignal::new(None),
         settled: RwSignal::new(true),
         device_prefs: RwSignal::new(device_prefs),

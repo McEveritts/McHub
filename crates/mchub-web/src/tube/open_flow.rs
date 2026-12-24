@@ -4,7 +4,7 @@
 //! with a stream starts playback, the other one only adds to it. Pure decisions only; the
 //! player context carries them out.
 
-use mchub_models::{TubeVideoKind, TubeWatchResponse};
+use mchub_models::{TubeVideoKind, TubeVideoSummary, TubeWatchResponse};
 
 use crate::api::ApiErr;
 
@@ -161,7 +161,20 @@ pub fn renew_streams(shown: TubeWatchResponse, fresh: TubeWatchResponse) -> Tube
     if !fresh.partial || shown.partial || shown.video.video_id != fresh.video.video_id {
         return fresh;
     }
+    with_streams(shown, fresh)
+}
+
+/// The page of `shown` with the streams of `fresh`, for the same video.
+pub fn with_streams(mut shown: TubeWatchResponse, fresh: TubeWatchResponse) -> TubeWatchResponse {
+    keep_playable(&mut shown, &fresh);
+    // A broadcast that was announced may be running by now.
+    let video = TubeVideoSummary {
+        kind: fresh.video.kind,
+        duration_secs: fresh.video.duration_secs.or(shown.video.duration_secs),
+        ..shown.video
+    };
     TubeWatchResponse {
+        video,
         mpd_url: fresh.mpd_url,
         hls_url: fresh.hls_url,
         progressive_url: fresh.progressive_url,
@@ -220,7 +233,7 @@ pub fn retry_open_ms(attempt: u32, err: &ApiErr) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mchub_models::{TubeCaptionTrack, TubeVideoSummary};
+    use mchub_models::TubeCaptionTrack;
 
     fn err(status: u16, code: &str) -> ApiErr {
         ApiErr {
@@ -345,6 +358,32 @@ mod tests {
         // A complete answer replaces everything.
         fresh.partial = false;
         assert_eq!(renew_streams(shown, fresh.clone()), fresh);
+    }
+
+    #[test]
+    fn streams_that_come_after_the_page_leave_it_as_it_is() {
+        let mut page = bundle(None);
+        page.description = "text".into();
+        page.liked = true;
+        page.resume_secs = Some(120.0);
+        page.extras_pending = true;
+        page.video.kind = TubeVideoKind::Upcoming;
+        page.video.channel_avatar_url = Some("/a.jpg".into());
+        for partial in [false, true] {
+            page.partial = partial;
+            let mut started = bundle(Some("/new.mpd"));
+            started.partial = true;
+            started.is_live = true;
+            started.video.kind = TubeVideoKind::Live;
+            let both = with_streams(page.clone(), started);
+            assert_eq!(both.mpd_url.as_deref(), Some("/new.mpd"));
+            assert!(both.is_live && both.video.kind == TubeVideoKind::Live);
+            assert!(both.liked && both.extras_pending);
+            assert_eq!(both.description, "text");
+            assert_eq!(both.resume_secs, Some(120.0));
+            assert_eq!(both.video.channel_avatar_url.as_deref(), Some("/a.jpg"));
+            assert_eq!(both.partial, partial);
+        }
     }
 
     #[test]

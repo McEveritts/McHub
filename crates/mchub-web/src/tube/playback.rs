@@ -26,8 +26,8 @@ use crate::api::{api_get, api_post_empty, encode_uri_component, ApiErr};
 use crate::tube::bridge::{self, ShakaErrorInfo, ShakaVariantInfo};
 use crate::tube::live_clock::{self, LiveReading, LiveView};
 use crate::tube::open_flow::{
-    keep_playable, late_resume, renew_streams, retry_open_ms, wait_secs, OpenFlow, Outcome, Route,
-    Verdict,
+    keep_playable, late_resume, renew_streams, retry_open_ms, wait_secs, with_streams, OpenFlow,
+    Outcome, Route, Verdict,
 };
 use crate::tube::player_host;
 use crate::tube::recovery::{Fault, Options, Recovery, StallWatch, Step, SLEPT_AFTER_MS};
@@ -350,7 +350,7 @@ impl TubeUiContext {
         let error = result.as_ref().err().cloned();
         let note = result.as_ref().ok().and_then(|b| b.quality_note.clone());
         match result {
-            Ok(bundle) if verdict == Verdict::Start => self.start_bundle(bundle),
+            Ok(bundle) if verdict == Verdict::Start => self.start_bundle(route, bundle),
             Ok(bundle) => self.add_details(route, bundle),
             Err(err) if route == Route::Watch && self.has_started() => {
                 self.details_missing(err.message);
@@ -462,6 +462,7 @@ impl TubeUiContext {
         self.watch.set(None);
         self.live.set(None);
         self.recovering.set(false);
+        self.page_known.set(false);
         self.details_error.set(None);
         self.settled.set(false);
         self.playing.set(false);
@@ -486,7 +487,18 @@ impl TubeUiContext {
         self.media_epoch.update(|e| *e = e.wrapping_add(1));
     }
 
-    fn start_bundle(&self, bundle: TubeWatchResponse) {
+    fn start_bundle(&self, route: Route, bundle: TubeWatchResponse) {
+        // `/watch` may have filled the page already without knowing a stream.
+        let page = self
+            .watch
+            .get_untracked()
+            .filter(|w| route == Route::Play && w.video.video_id == bundle.video.video_id)
+            .filter(|_| self.page_known.get_untracked());
+        let extras_pending = page.as_ref().is_some_and(|page| page.extras_pending);
+        let bundle = match page {
+            Some(page) => with_streams(page, bundle),
+            None => bundle,
+        };
         let on_air = live_clock::is_on_air(bundle.is_live, bundle.live.as_ref());
         let in_party = self.party.with_untracked(Option::is_some);
         let duration = bundle.video.duration_secs.map(|d| d as f64);
@@ -509,6 +521,10 @@ impl TubeUiContext {
         }
         self.reset_reextracts(&bundle.video.video_id);
         self.recovering.set(false);
+        let incomplete = route == Route::Watch && bundle.partial;
+        if route == Route::Watch {
+            self.page_known.set(true);
+        }
         self.watch.set(Some(bundle));
         self.load_state.set(TubeLoadState::Loading);
         self.refresh_sb_markers();
@@ -516,9 +532,12 @@ impl TubeUiContext {
         self.party_announce_video();
         let unanswered = self
             .read_session(|s| s.watch_error.as_ref().map(|e| e.message.clone()))
-            .flatten();
+            .flatten()
+            .or(incomplete.then(|| DETAILS_MISSING.to_string()));
         if let Some(message) = unanswered {
             self.details_missing(message);
+        } else if extras_pending {
+            self.ask_segments_later();
         }
     }
 
@@ -543,6 +562,7 @@ impl TubeUiContext {
             keep_playable(&mut bundle, previous);
         }
         if route == Route::Watch {
+            self.page_known.set(true);
             self.details_error.set(None);
             if bundle.partial {
                 self.details_missing(DETAILS_MISSING.to_string());
@@ -1129,6 +1149,7 @@ impl TubeUiContext {
                         Some(shown) => renew_streams(shown, fresh),
                         None => fresh,
                     };
+                    ctx.page_known.set(true);
                     ctx.details_error
                         .set(bundle.partial.then(|| DETAILS_MISSING.to_string()));
                     ctx.update_segments(bundle.sponsor_segments.clone(), bundle.ssai_suspected);
