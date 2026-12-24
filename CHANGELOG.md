@@ -18,12 +18,6 @@ SQLite upgrades automatically from schema v15 to v17 (`MIN_READER_SCHEMA_VERSION
 - **Rewind YouTube broadcasts**: Live streams now have a seek bar over up to four hours, show how far behind live you are, and have a **LIVE** button that takes you back. Captions work on broadcasts that have them. A broadcast that has not started yet says so and begins to play by itself.
 - **`TUBE_MEDIA_CACHE_MB`**: How much memory McHub may use for YouTube video shared between viewers, rewinds and reading ahead (`192` by default, `0` turns it off).
 
-### Changed
-- **YouTube videos start sooner**: The player no longer waits for the details, comments and suggestions of the page. McHub asks YouTube for the video alone first, loads its beginning on the server while the player is still opening, and fills in the page when it arrives. Resting the pointer on a video, or pressing it, prepares it ahead of the click, and the next video in line is loaded before the current one ends.
-- **YouTube streams go through a shared cache**: Two people watching the same video or broadcast, or one person jumping back, no longer download it from YouTube again. McHub reads a little ahead, continues a broken download where it stopped, and renews expired addresses without the player noticing.
-- **Lists no longer wait for DeArrow**: With community titles on, feeds, search and channel pages appear at once and the titles follow a moment later. Reopening a search, channel, playlist or comment page within a few minutes does not ask YouTube again.
-- **Smaller and sharper**: Lists are compressed, thumbnails are sent as WebP where the browser supports it, and large cards use a sharper picture on high-density screens.
-
 ### Fixed
 - **YouTube live streams that stopped or never started**: Broadcasts are now played from YouTube's own segments instead of its very large playlists. Streams that used to stop after some seconds with an error keep playing, and the end of a broadcast is recognised instead of ending in an error.
 - **YouTube playback after a fault**: Network drops, sleep, expired addresses and formats a device cannot decode are now repaired in steps, keeping your position, before McHub shows an error.
@@ -39,6 +33,10 @@ SQLite upgrades automatically from schema v15 to v17 (`MIN_READER_SCHEMA_VERSION
 - **`release apply` and update channels**: It follows `MCHUB_UPDATE_CHANNEL` when neither `--channel` nor `--tag` is given, and reports an invalid value instead of using Stable.
 
 ### Changed
+- **YouTube videos start sooner**: The player no longer waits for the details, comments and suggestions of the page. McHub asks YouTube for the video alone first, loads its beginning on the server while the player is still opening, and fills in the page when it arrives. Resting the pointer on a video, or pressing it, prepares it ahead of the click, and the next video in line is loaded before the current one ends.
+- **YouTube streams go through a shared cache**: Two people watching the same video or broadcast, or one person jumping back, no longer download it from YouTube again. McHub reads a little ahead, continues a broken download where it stopped, and renews expired addresses without the player noticing.
+- **Lists no longer wait for DeArrow**: With community titles on, feeds, search and channel pages appear at once and the titles follow a moment later. Reopening a search, channel, playlist or comment page within a few minutes does not ask YouTube again.
+- **Smaller and sharper**: Lists are compressed, thumbnails are sent as WebP where the browser supports it, and large cards use a sharper picture on high-density screens.
 - **Tested releases**: Releases are now published only after the built containers have been started and answered a health check.
 - **Operations guide**: It now matches the current settings, database upgrades, backups and `systemd` install.
 - **Docker image**: The image built from `Dockerfile` uses the current Debian base.
