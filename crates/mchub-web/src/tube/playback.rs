@@ -26,8 +26,8 @@ use crate::api::{api_get, api_post_empty, encode_uri_component, ApiErr};
 use crate::tube::bridge::{self, ShakaErrorInfo, ShakaVariantInfo};
 use crate::tube::live_clock::{self, LiveReading, LiveView};
 use crate::tube::open_flow::{
-    keep_playable, late_resume, renew_streams, retry_open_ms, wait_secs, with_streams, OpenFlow,
-    Outcome, Route, Verdict,
+    keep_playable, keep_waiting, late_resume, renew_streams, retry_open_ms, unreachable, wait_secs,
+    with_streams, OpenFlow, Outcome, Route, Verdict,
 };
 use crate::tube::player_host;
 use crate::tube::recovery::{Fault, Options, Recovery, StallWatch, Step, SLEPT_AFTER_MS};
@@ -375,14 +375,13 @@ impl TubeUiContext {
     }
 
     fn opening_failed(&self, error: Option<ApiErr>, note: Option<String>) {
-        let unreachable = error
-            .as_ref()
-            .is_some_and(|e| retry_open_ms(0, e).is_some());
-        if let (true, TubeLoadState::Waiting(message)) =
-            (unreachable, self.load_state.get_untracked())
+        if let (Some(err), TubeLoadState::Waiting(message)) =
+            (&error, self.load_state.get_untracked())
         {
-            self.await_broadcast(message);
-            return;
+            if keep_waiting(err) {
+                self.await_broadcast(message);
+                return;
+            }
         }
         if let Some(err) = &error {
             let attempt = self.read_session(|s| s.open_attempts).unwrap_or(u32::MAX);
@@ -393,17 +392,15 @@ impl TubeUiContext {
                 return;
             }
         }
+        let by = match &error {
+            Some(err) if unreachable(err) => Fault::Network,
+            _ => Fault::Source,
+        };
         let message = error
             .map(|e| e.message)
             .or(note.filter(|n| !n.trim().is_empty()))
             .unwrap_or_else(|| Fault::Source.message().to_string());
-        let _ = self.with_session(|s| {
-            s.failed_by = Some(if unreachable {
-                Fault::Network
-            } else {
-                Fault::Source
-            });
-        });
+        let _ = self.with_session(|s| s.failed_by = Some(by));
         self.show_failure(message);
     }
 

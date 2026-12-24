@@ -218,16 +218,26 @@ pub fn wait_secs(attempt: u32, message: &str) -> u32 {
     usual.max(floor)
 }
 
+/// No answer, or an error page from a proxy in front of McHub.
+pub fn unreachable(err: &ApiErr) -> bool {
+    err.status == 0 || err.code.starts_with("http_5")
+}
+
 /// Delay before opening is tried again after a failure that may pass by itself.
 pub fn retry_open_ms(attempt: u32, err: &ApiErr) -> Option<u32> {
-    // No answer, or an error page from a proxy in front of McHub. An answer from McHub itself
-    // means YouTube said no, and asking again at once would only add load.
-    let unreachable = err.status == 0 || err.code.starts_with("http_5");
+    // An answer from McHub itself means YouTube said no, and asking again at once would only
+    // add load.
     match attempt {
-        0 if unreachable => Some(1_000),
-        1 if unreachable => Some(4_000),
+        0 if unreachable(err) => Some(1_000),
+        1 if unreachable(err) => Some(4_000),
         _ => None,
     }
+}
+
+/// Whether to go on waiting for a broadcast after a look at it failed. The next look is a while
+/// away, so YouTube having a bad moment is no reason to stop looking.
+pub fn keep_waiting(err: &ApiErr) -> bool {
+    err.status == 0 || err.status >= 500
 }
 
 #[cfg(test)]
@@ -414,5 +424,20 @@ mod tests {
         assert_eq!(retry_open_ms(2, &err(0, "network_error")), None);
         assert_eq!(retry_open_ms(0, &err(502, "upstream_error")), None);
         assert_eq!(retry_open_ms(0, &err(404, "not_found")), None);
+    }
+
+    #[test]
+    fn a_bad_moment_does_not_end_the_wait_for_a_broadcast() {
+        for (status, code) in [
+            (0, "network_error"),
+            (500, "internal_error"),
+            (502, "upstream_error"),
+            (502, "http_502"),
+            (503, "service_unavailable"),
+        ] {
+            assert!(keep_waiting(&err(status, code)), "{status} {code}");
+        }
+        assert!(!keep_waiting(&err(404, "not_found")));
+        assert!(!keep_waiting(&err(451, "tube_not_playable")));
     }
 }
