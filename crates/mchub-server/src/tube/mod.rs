@@ -18,6 +18,9 @@
 //! - [`service`]: `TubeService` (engine + stores), auth cache, stream guard, RSS breaker.
 //! - [`proxy`]: sealed same-origin media / HLS / caption / image proxies.
 //! - [`media_cache`]: media shared between viewers, readable while it is still arriving.
+//! - [`ranges`]: one byte range from googlevideo, kept going when upstream breaks or refuses.
+//! - [`segments`]: where the segments of a file are, read from its index.
+//! - [`relay`]: serves ranges through the cache and fetches what each viewer asks for next.
 //! - [`warm`]: fetches the start of a video before the player asks for it.
 //! - [`live`]: broadcasts as DASH, with one upstream poll per broadcast.
 //! - [`feed`]: background RSS feed scheduler and on-demand refresh.
@@ -39,7 +42,10 @@ pub mod media_cache;
 pub mod party;
 pub mod pot_helper;
 pub mod proxy;
+pub mod ranges;
+pub mod relay;
 pub mod routes;
+pub mod segments;
 pub mod service;
 pub mod signals;
 pub mod sponsorblock;

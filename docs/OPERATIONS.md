@@ -149,6 +149,7 @@ McHub includes a self-contained Rust YouTube engine (`mchub-youtube`) with embed
 | `TUBE_POT_ALLOW_REMOTE` | Allow non-loopback `TUBE_POT_PROVIDER_URL` (e.g. Docker Compose internal service name). | `false` (Docker Compose: `true`) | No |
 | `TUBE_INNERTUBE_RPS` | Foreground InnerTube token-bucket rate (`0.1..=20.0`). | `2.0` | No |
 | `TUBE_BACKGROUND_RPS` | Background feed-poller token-bucket rate (`0.05..=5.0`). | `0.2` | No |
+| `TUBE_MEDIA_CACHE_MB` | Memory for YouTube video and audio shared between viewers, rewinds and read-ahead (`0` = keep nothing and fetch nothing ahead). | `192` | No |
 | `TUBE_FEED_POLL_MINUTES` | Base warm channel poll cadence in minutes (`15..=720`; auto-scales gently above 150 active channels). | `60` | No |
 
 ### Inbound Webhooks
