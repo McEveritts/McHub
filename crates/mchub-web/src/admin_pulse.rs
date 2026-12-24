@@ -178,6 +178,49 @@ fn s3_status_chip(s3: &S3BackupStatus) -> (&'static str, &'static str) {
     }
 }
 
+/// The lists the Moderation tab loads side by side, any of which can fail on its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ModerationList {
+    Members,
+    Reports,
+    Suspensions,
+    Timeouts,
+    Audit,
+}
+
+impl ModerationList {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Members => "members",
+            Self::Reports => "reported messages",
+            Self::Suspensions => "suspended accounts",
+            Self::Timeouts => "active timeouts",
+            Self::Audit => "audit trail",
+        }
+    }
+}
+
+const MODERATION_NOT_LOADED_HINT: &str = "Couldn't load this list. Refresh to try again.";
+
+fn moderation_load_error(failed: &[(ModerationList, String)]) -> Option<String> {
+    let (_, reason) = failed.first()?;
+    let names: Vec<&str> = failed.iter().map(|(list, _)| list.label()).collect();
+    Some(format!("Couldn't load {}. {reason}", names.join(", ")))
+}
+
+/// An empty list only means "nothing here" when it actually loaded.
+fn moderation_empty_hint(
+    failed: &[ModerationList],
+    list: ModerationList,
+    empty: &'static str,
+) -> &'static str {
+    if failed.contains(&list) {
+        MODERATION_NOT_LOADED_HINT
+    } else {
+        empty
+    }
+}
+
 fn s3_prefix_display(prefix: Option<&str>) -> String {
     match prefix.map(str::trim).filter(|s| !s.is_empty()) {
         Some(p) => p.to_string(),
@@ -730,6 +773,7 @@ pub fn AdminOpsDrawer(
     let audit_list = RwSignal::new(Vec::<AdminAuditEntry>::new());
     let mod_loading = RwSignal::new(false);
     let mod_error = RwSignal::new(None::<String>);
+    let mod_failed = RwSignal::new(Vec::<ModerationList>::new());
     let mute_user_id = RwSignal::new(String::new());
     let mute_minutes = RwSignal::new(60i64);
     let mute_reason = RwSignal::new(String::new());
@@ -994,32 +1038,41 @@ pub fn AdminOpsDrawer(
                 api_get::<Vec<AdminAuditEntry>>("/api/hub/admin/audit?limit=40"),
             );
             let _ = mod_loading.try_set(false);
-            match u_res {
-                Ok(list) => {
-                    let first_target = list
-                        .iter()
-                        .find(|u| !u.is_admin && u.id != "system-mchub-bot")
-                        .map(|u| u.id.clone())
-                        .unwrap_or_default();
-                    if mute_user_id
-                        .try_get_untracked()
-                        .is_some_and(|v| v.is_empty())
-                        && !first_target.is_empty()
-                    {
-                        mute_user_id.try_set(first_target.clone());
-                    }
-                    if ban_user_id
-                        .try_get_untracked()
-                        .is_some_and(|v| v.is_empty())
-                        && !first_target.is_empty()
-                    {
-                        ban_user_id.try_set(first_target);
-                    }
-                    users_list.try_set(list);
+            let failed: Vec<(ModerationList, String)> = [
+                (ModerationList::Members, u_res.as_ref().err()),
+                (ModerationList::Reports, r_res.as_ref().err()),
+                (ModerationList::Suspensions, b_res.as_ref().err()),
+                (ModerationList::Timeouts, m_res.as_ref().err()),
+                (ModerationList::Audit, a_res.as_ref().err()),
+            ]
+            .into_iter()
+            .filter_map(|(list, err)| Some((list, err?.message.clone())))
+            .collect();
+            if let Some(message) = moderation_load_error(&failed) {
+                mod_error.try_set(Some(message));
+            }
+            mod_failed.try_set(failed.into_iter().map(|(list, _)| list).collect());
+            if let Ok(list) = u_res {
+                let first_target = list
+                    .iter()
+                    .find(|u| !u.is_admin && u.id != "system-mchub-bot")
+                    .map(|u| u.id.clone())
+                    .unwrap_or_default();
+                if mute_user_id
+                    .try_get_untracked()
+                    .is_some_and(|v| v.is_empty())
+                    && !first_target.is_empty()
+                {
+                    mute_user_id.try_set(first_target.clone());
                 }
-                Err(err) => {
-                    mod_error.try_set(Some(err.message));
+                if ban_user_id
+                    .try_get_untracked()
+                    .is_some_and(|v| v.is_empty())
+                    && !first_target.is_empty()
+                {
+                    ban_user_id.try_set(first_target);
                 }
+                users_list.try_set(list);
             }
             if let Ok(mutes) = m_res {
                 mutes_list.try_set(mutes);
@@ -3258,6 +3311,7 @@ pub fn AdminOpsDrawer(
                                                 } else {
                                                     "No resolved message reports yet."
                                                 };
+                                                let hint = mod_failed.with(|f| moderation_empty_hint(f, ModerationList::Reports, hint));
                                                 view! { <p class="af-v2-hint">{hint}</p> }.into_any()
                                             } else {
                                                 view! {
@@ -3644,7 +3698,8 @@ pub fn AdminOpsDrawer(
                                         {move || {
                                             let bans = bans_list.get();
                                             if bans.is_empty() {
-                                                view! { <p class="af-v2-hint">"No accounts are currently suspended."</p> }.into_any()
+                                                let hint = mod_failed.with(|f| moderation_empty_hint(f, ModerationList::Suspensions, "No accounts are currently suspended."));
+                                                view! { <p class="af-v2-hint">{hint}</p> }.into_any()
                                             } else {
                                                 view! {
                                                     <div class="mh-ops-list">
@@ -3695,7 +3750,8 @@ pub fn AdminOpsDrawer(
                                         {move || {
                                             let mutes = mutes_list.get();
                                             if mutes.is_empty() {
-                                                view! { <p class="af-v2-hint">"No members are currently timed out."</p> }.into_any()
+                                                let hint = mod_failed.with(|f| moderation_empty_hint(f, ModerationList::Timeouts, "No members are currently timed out."));
+                                                view! { <p class="af-v2-hint">{hint}</p> }.into_any()
                                             } else {
                                                 view! {
                                                     <div class="mh-ops-list">
@@ -3810,7 +3866,8 @@ pub fn AdminOpsDrawer(
                                         {move || {
                                             let entries = audit_list.get();
                                             if entries.is_empty() {
-                                                view! { <p class="af-v2-hint">"No admin actions recorded yet."</p> }.into_any()
+                                                let hint = mod_failed.with(|f| moderation_empty_hint(f, ModerationList::Audit, "No admin actions recorded yet."));
+                                                view! { <p class="af-v2-hint">{hint}</p> }.into_any()
                                             } else {
                                                 view! {
                                                     <div class="mh-ops-list">
@@ -4380,6 +4437,30 @@ pub fn AdminOpsDrawer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn moderation_lists_that_failed_to_load_are_not_called_empty() {
+        let failed = [
+            (ModerationList::Reports, "Server error.".to_string()),
+            (ModerationList::Audit, "Server error.".to_string()),
+        ];
+        assert_eq!(
+            moderation_load_error(&failed).as_deref(),
+            Some("Couldn't load reported messages, audit trail. Server error.")
+        );
+        assert_eq!(moderation_load_error(&[]), None);
+
+        let failed = failed.map(|(list, _)| list);
+        let empty = "No open message reports right now.";
+        assert_eq!(
+            moderation_empty_hint(&failed, ModerationList::Reports, empty),
+            MODERATION_NOT_LOADED_HINT
+        );
+        assert_eq!(
+            moderation_empty_hint(&failed, ModerationList::Timeouts, empty),
+            empty
+        );
+    }
 
     #[test]
     fn audit_action_label_names_updater_and_s3_slugs() {

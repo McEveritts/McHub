@@ -6121,6 +6121,11 @@ html[data-fold="dual"] .mh-req-quota-bar {
   padding: 8px 8px 12px;
 }
 
+/* Placeholder rows as tall as the channels they stand in for. */
+.mh-chan-list > .af-v2-skeleton {
+  min-height: 40px;
+}
+
 /* The channel list is the chat's own navigation, a level below the shell
    sidebar: inset rounded rows whose active state is the tinted fill alone,
    rather than the sidebar's flush rows and edge bar beside the pane seam.
