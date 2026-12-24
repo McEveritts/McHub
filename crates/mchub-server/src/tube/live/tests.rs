@@ -497,6 +497,47 @@ async fn an_ending_leaves_everybody_where_they_are() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn whoever_comes_after_the_end_gets_the_whole_recording() {
+    let script = Script::running(1000);
+    script.set(|s| s.dvr = false);
+    let broadcast = script.broadcast();
+    let loaded = manifest(&broadcast).await;
+    script.set(|s| s.on_air = false);
+    for _ in 0..12 {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        broadcast.watch();
+    }
+    // The tracker found out by itself, and has the URLs of the recording since.
+    assert!(broadcast.outlook().unwrap().ended);
+    assert!(!broadcast.source().facts.on_air);
+    let watching = refreshed(&broadcast, &loaded).await;
+    assert_eq!(listed(&watching), (994, 6));
+
+    // At first YouTube does not say more about it.
+    script.set(|s| s.valid_from = u32::MAX);
+    let known = Source::clone(&broadcast.source());
+    broadcast.offer(known.clone());
+    let recording = || async {
+        let xml = broadcast.manifest(now_unix(), true, None).await;
+        listed(&xml.unwrap())
+    };
+    assert_eq!(recording().await, (994, 6), "better than nothing");
+    script.set(|s| s.valid_from = 0);
+    script.forget();
+    // `/play` offers what it has twice.
+    broadcast.offer(known.clone());
+    let (listed_now, ()) = tokio::join!(recording(), async {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        broadcast.offer(known.clone());
+    });
+    assert_eq!(listed_now, (0, 1000));
+    broadcast.offer(known.clone());
+    assert_eq!(recording().await, (0, 1000));
+    assert_eq!(script.calls("HEAD"), 1, "one look is enough");
+    assert_eq!(listed(&refreshed(&broadcast, &loaded).await), (994, 6));
+}
+
+#[tokio::test(start_paused = true)]
 async fn nobody_watching_means_no_requests() {
     let script = Script::running(1000);
     let broadcast = script.broadcast();
@@ -595,6 +636,23 @@ async fn a_recording_offered_while_people_watch_is_looked_at_once() {
     assert!(first.contains(r#"type="static""#), "{first}");
     assert_eq!(first, second);
     assert_eq!(script.calls("HEAD"), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_was_seen_stays_until_the_recording_can_be_read() {
+    let script = Script::running(500);
+    let broadcast = script.broadcast();
+    manifest(&broadcast).await;
+    script.set(|s| {
+        s.on_air = false;
+        s.lifetime_secs += 60;
+        s.valid_from = u32::MAX;
+    });
+    broadcast.offer(script.stage.borrow().source());
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    let xml = manifest(&broadcast).await;
+    assert!(xml.contains(r#"type="static""#), "{xml}");
+    assert_eq!(listed(&xml), (0, 500));
 }
 
 #[tokio::test(start_paused = true)]

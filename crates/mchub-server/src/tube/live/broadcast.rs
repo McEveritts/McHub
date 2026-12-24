@@ -89,6 +89,9 @@ struct View {
     listed_at: Instant,
     /// Nothing more will come.
     ended: bool,
+    /// The timeline was begun while the broadcast was on air, so it may lack most of what the
+    /// recording has.
+    seen_on_air: bool,
     /// Unix time media time started over; players that joined earlier have to reload.
     restarted_at: i64,
 }
@@ -197,6 +200,7 @@ impl Broadcast {
                 epoch: Utc::now(),
                 listed_at: Instant::now(),
                 ended: false,
+                seen_on_air: false,
                 restarted_at: 0,
             }),
             source: RwLock::new((0, Arc::new(source))),
@@ -221,26 +225,30 @@ impl Broadcast {
     /// Takes over the URLs of a newer extraction of the same run.
     pub fn offer(self: &Arc<Self>, source: Source) {
         let mut current = self.source.write().unwrap_or_else(|e| e.into_inner());
-        if source.expires_at <= current.1.expires_at {
-            return;
+        if source.expires_at > current.1.expires_at {
+            *current = (current.0 + 1, Arc::new(source));
+            *lock(&self.renewal_failed) = None;
         }
-        let finished = current.1.facts.on_air && !source.facts.on_air;
-        *current = (current.0 + 1, Arc::new(source));
+        let finished = !current.1.facts.on_air;
         drop(current);
-        *lock(&self.renewal_failed) = None;
-        if finished {
-            // The next viewer watches a recording, which has a longer timeline.
+        if finished && self.view.borrow().seen_on_air {
+            // The next viewer watches a recording, which has a longer timeline. The tracker may
+            // have noticed the end before, with a source of its own.
             self.stop();
             self.view.send_modify(|view| {
                 view.phase = Phase::Idle;
                 view.ended = false;
+                view.seen_on_air = false;
             });
         }
     }
 
     pub fn stop(&self) {
-        if let Some(tracker) = lock(&self.activity).tracker.take() {
+        let mut activity = lock(&self.activity);
+        if let Some(tracker) = activity.tracker.take() {
             tracker.abort();
+            // It must not clear what the next one builds on.
+            activity.trackers += 1;
         }
     }
 
@@ -602,8 +610,16 @@ impl Broadcast {
         let source = self.source();
         if let Err(err) = self.look(&source).await {
             tracing::debug!(video_id = %self.video_id, error = %err, "broadcast could not be read");
-            self.view
-                .send_modify(|view| view.phase = Phase::Failed(err));
+            self.view.send_modify(|view| {
+                if view.timeline.is_some() && !source.facts.on_air {
+                    // What was seen on air still plays. The next viewer may have more luck.
+                    view.seen_on_air = true;
+                    view.ended = true;
+                    view.phase = Phase::Ready;
+                } else {
+                    view.phase = Phase::Failed(err);
+                }
+            });
             return;
         }
         if !source.facts.on_air {
@@ -613,7 +629,10 @@ impl Broadcast {
             });
             return;
         }
-        self.view.send_modify(|view| view.phase = Phase::Ready);
+        self.view.send_modify(|view| {
+            view.seen_on_air = true;
+            view.phase = Phase::Ready;
+        });
         let backfill = async {
             if source.facts.dvr {
                 self.reach_back(window_ms(&source, 0) / 1000, BACKFILL_PROBES)
