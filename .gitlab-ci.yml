@@ -1,0 +1,65 @@
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_PIPELINE_SOURCE == "web"'
+    - if: '$CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS'
+      when: never
+    - if: '$CI_COMMIT_BRANCH == "main" || $CI_COMMIT_BRANCH == "nightly"'
+
+default:
+  tags:
+    - self-hosted
+    - linux
+  interruptible: true
+
+stages:
+  - verify
+  - audit
+
+variables:
+  CARGO_TERM_COLOR: "always"
+  CARGO_INCREMENTAL: "0"
+
+.rust_env: &rust_env
+  before_script:
+    - ulimit -n 65536 2>/dev/null || ulimit -n "$(ulimit -Hn)" 2>/dev/null || true
+    - |
+      if command -v sccache >/dev/null 2>&1; then
+        export RUSTC_WRAPPER="$(command -v sccache)"
+      fi
+
+lint-and-test:
+  stage: verify
+  <<: *rust_env
+  script:
+    - cargo fmt --all -- --check
+    - cargo clippy --locked --all-targets -- -D warnings
+    - scripts/build_pot_helper.sh target/pot-provider
+    - MCHUB_TEST_POT_HELPER_DIR="${CI_PROJECT_DIR}/target/pot-provider" cargo test --locked
+    - cargo test --locked -p mchub-web --test design_contract
+    - cargo test --locked -p mchub-web --lib
+
+wasm-and-dist:
+  stage: verify
+  <<: *rust_env
+  script:
+    - cargo check --locked -p mchub-web --target wasm32-unknown-unknown
+    - cargo clippy --locked -p mchub-web --target wasm32-unknown-unknown --all-targets -- -D warnings
+    - trunk build --release
+    - test -f dist/index.html
+  artifacts:
+    name: "mchub-dist-${CI_COMMIT_SHORT_SHA}"
+    paths:
+      - dist/
+    expire_in: 7 days
+
+cargo-deny:
+  stage: audit
+  script:
+    - cargo deny check advisories bans licenses sources
+
+security-audit:
+  stage: audit
+  allow_failure: true
+  script:
+    - cargo audit
