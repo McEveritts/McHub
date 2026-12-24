@@ -29,6 +29,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::sync::watch;
 
 /// Route prefix of the sealed format stream proxy.
@@ -389,6 +390,14 @@ async fn serve_file(
     mut shutdown: watch::Receiver<bool>,
     slot: impl Future<Output = Result<TubeStreamPermit, TubeStreamBusy>>,
 ) -> Response {
+    // Written before anything can take time: a request that hangs later has at least arrived.
+    tracing::debug!(
+        video_id = %file.video_id,
+        itag = file.itag,
+        method = %method,
+        range = range.unwrap_or_default(),
+        "media request"
+    );
     let mut open_ended = is_open_ended(range);
     let mut spec = match resolve_range(range, file.len, Some(relay.chunk_bytes())) {
         Ok(spec) => spec,
@@ -412,7 +421,17 @@ async fn serve_file(
     if *shutdown.borrow_and_update() {
         return retry_later_response("Server is shutting down");
     }
-    let permit = match slot.await {
+    let asked = Instant::now();
+    let slot = slot.await;
+    tracing::debug!(
+        video_id = %file.video_id,
+        itag = file.itag,
+        range = range.unwrap_or_default(),
+        free = slot.is_ok(),
+        waited_ms = asked.elapsed().as_millis() as u64,
+        "streaming slot"
+    );
+    let permit = match slot {
         Ok(permit) => permit,
         Err(busy) => return busy.into_response(),
     };
