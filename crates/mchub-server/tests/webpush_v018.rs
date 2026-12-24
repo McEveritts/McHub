@@ -1,7 +1,7 @@
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes128Gcm, Key, Nonce};
@@ -225,6 +225,9 @@ async fn announcement_push_is_non_blocking_delivers_to_all_active_users_and_prun
     let banned_hits = Arc::new(AtomicUsize::new(0));
     let captured_cl = Arc::clone(&captured);
     let banned_hits_cl = Arc::clone(&banned_hits);
+    // Holds the push provider's answers until the semaphore is closed.
+    let push_gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let push_gate_cl = Arc::clone(&push_gate);
 
     let push_listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -236,6 +239,7 @@ async fn announcement_push_is_non_blocking_delivers_to_all_active_users_and_prun
             move |AxumPath(target): AxumPath<String>, headers: HeaderMap, body: Bytes| {
                 let captured = Arc::clone(&captured_cl);
                 let banned_hits = Arc::clone(&banned_hits_cl);
+                let push_gate = Arc::clone(&push_gate_cl);
                 async move {
                     if target == "banned-user" {
                         banned_hits.fetch_add(1, Ordering::SeqCst);
@@ -247,8 +251,8 @@ async fn announcement_push_is_non_blocking_delivers_to_all_active_users_and_prun
                     if target == "sam-404" {
                         return StatusCode::NOT_FOUND;
                     }
-                    // Simulate slow upstream push provider to prove announcement creation is non-blocking.
-                    tokio::time::sleep(Duration::from_millis(350)).await;
+                    // Answer only after the announcement was created, to prove creation does not wait.
+                    let _ = push_gate.acquire().await;
                     let enc = headers
                         .get("content-encoding")
                         .and_then(|v| v.to_str().ok())
@@ -370,26 +374,26 @@ async fn announcement_push_is_non_blocking_delivers_to_all_active_users_and_prun
         "Line 1\r\nLine 2\t{}",
         "Storage array upgrade starting soon. ".repeat(12)
     );
-    let started = Instant::now();
-    let create_resp = client
-        .post(srv.url("/api/hub/announcements"))
-        .header("Cookie", &admin_cookie)
-        .header("Origin", &srv.origin)
-        .json(&serde_json::json!({
-            "title": "Server\nUpgrade\tTonight",
-            "body": long_body,
-            "tone": "warn",
-            "expires_in_hours": 12
-        }))
-        .send()
-        .await
-        .expect("create announcement");
-    let elapsed = started.elapsed();
+    // Below the server's own 5 s push limit, which would end the wait for the provider by itself.
+    let create_resp = tokio::time::timeout(
+        Duration::from_secs(4),
+        client
+            .post(srv.url("/api/hub/announcements"))
+            .header("Cookie", &admin_cookie)
+            .header("Origin", &srv.origin)
+            .json(&serde_json::json!({
+                "title": "Server\nUpgrade\tTonight",
+                "body": long_body,
+                "tone": "warn",
+                "expires_in_hours": 12
+            }))
+            .send(),
+    )
+    .await
+    .expect("announcement creation stalled waiting for push delivery")
+    .expect("create announcement");
     assert_eq!(create_resp.status(), StatusCode::CREATED);
-    assert!(
-        elapsed < Duration::from_millis(250),
-        "expected non-blocking announcement creation (<250ms), took {elapsed:?}"
-    );
+    push_gate.close();
     let created: serde_json::Value = create_resp.json().await.expect("created json");
     let created_id = created["id"].as_str().expect("announcement id").to_string();
 

@@ -92,6 +92,8 @@ struct MockRecorder {
     fail_stopped_with: Option<StatusCode>,
     fail_stopped_once_with: Option<StatusCode>,
     stopped_delay_ms: u64,
+    /// Holds every Stopped report until the semaphore is closed.
+    stopped_gate: Option<Arc<tokio::sync::Semaphore>>,
     last_playback_info_dto: Option<serde_json::Value>,
     playback_info_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     playlist_range_headers: Vec<String>,
@@ -898,12 +900,19 @@ async fn spawn_mock_jellyfin() -> (String, Arc<Mutex<MockRecorder>>) {
                  u: Uri,
                  Json(body): Json<serde_json::Value>| async move {
                     check_upstream_auth(&r, &h, &u);
-                    let (delay_ms, fail_status) = {
+                    let (delay_ms, gate, fail_status) = {
                         let mut guard = r.lock().unwrap();
                         guard.report_order.push("stopped_begin");
                         let once = guard.fail_stopped_once_with.take();
-                        (guard.stopped_delay_ms, once.or(guard.fail_stopped_with))
+                        (
+                            guard.stopped_delay_ms,
+                            guard.stopped_gate.clone(),
+                            once.or(guard.fail_stopped_with),
+                        )
                     };
+                    if let Some(gate) = gate {
+                        let _ = gate.acquire().await;
+                    }
                     if delay_ms > 0 {
                         tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                     }
@@ -2627,8 +2636,8 @@ async fn tombstone_refuses_inflight_start_and_logout_is_nonblocking_and_ordered(
     let client = reqwest::Client::new();
     let cookie = login_cookie(&hub, &client, "alice", "pw").await;
 
-    // Seed an active handle and delay upstream Stopped to confirm logout returns promptly
-    // while still sending Stopped strictly before /Sessions/Logout.
+    // Seed an active handle and hold upstream Stopped until logout has answered, to confirm
+    // logout does not wait for it while still sending Stopped strictly before /Sessions/Logout.
     let _existing: PlaybackSession = client
         .post(hub.url(&player_paths::playback_start(ID_DIRECT)))
         .header(header::ORIGIN, &hub.origin)
@@ -2643,10 +2652,11 @@ async fn tombstone_refuses_inflight_start_and_logout_is_nonblocking_and_ordered(
 
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
+    let stopped_gate = Arc::new(tokio::sync::Semaphore::new(0));
     {
         let mut guard = rec.lock().unwrap();
         guard.playback_info_gate = Some((Arc::clone(&entered), Arc::clone(&release)));
-        guard.stopped_delay_ms = 250;
+        guard.stopped_gate = Some(Arc::clone(&stopped_gate));
     }
 
     let c_clone = client.clone();
@@ -2665,21 +2675,21 @@ async fn tombstone_refuses_inflight_start_and_logout_is_nonblocking_and_ordered(
     });
     entered.notified().await;
 
-    let t0 = std::time::Instant::now();
-    let logout_resp = client
-        .post(hub.url("/api/hub/auth/logout"))
-        .header(header::ORIGIN, &hub.origin)
-        .header(header::COOKIE, &cookie)
-        .send()
-        .await
-        .unwrap();
+    // Below the server's own 5 s teardown limit, which would end the wait for Stopped by itself.
+    let logout_resp = tokio::time::timeout(
+        Duration::from_secs(4),
+        client
+            .post(hub.url("/api/hub/auth/logout"))
+            .header(header::ORIGIN, &hub.origin)
+            .header(header::COOKIE, &cookie)
+            .send(),
+    )
+    .await
+    .expect("logout stalled waiting for Jellyfin teardown")
+    .unwrap();
     assert_eq!(logout_resp.status(), StatusCode::OK);
-    assert!(
-        t0.elapsed() < Duration::from_millis(200),
-        "logout stalled waiting for Jellyfin teardown: {:?}",
-        t0.elapsed()
-    );
 
+    stopped_gate.close();
     release.notify_one();
     let start_resp = inflight.await.unwrap();
     assert_eq!(start_resp.status(), StatusCode::UNAUTHORIZED);
@@ -2709,7 +2719,6 @@ async fn tombstone_refuses_inflight_start_and_logout_is_nonblocking_and_ordered(
 
     // Fresh session created after logout works normally.
     rec.lock().unwrap().playback_info_gate = None;
-    rec.lock().unwrap().stopped_delay_ms = 0;
     let fresh_cookie = login_cookie(&hub, &client, "alice", "pw").await;
     let fresh = client
         .post(hub.url(&player_paths::playback_start(ID_DIRECT)))

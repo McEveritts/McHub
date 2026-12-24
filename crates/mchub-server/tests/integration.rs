@@ -40,6 +40,7 @@ use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message as WsMsg
 struct TestServer {
     addr: SocketAddr,
     origin: String,
+    state: Arc<AppState>,
     _temp: tempfile::TempDir,
 }
 
@@ -85,7 +86,7 @@ async fn spawn_mchub_with_config(
         state.db.seed_demo_data().expect("seed demo data");
     }
 
-    let router = build_router(state);
+    let router = build_router(Arc::clone(&state));
     tokio::spawn(async move {
         axum::serve(
             listener,
@@ -98,6 +99,7 @@ async fn spawn_mchub_with_config(
     TestServer {
         addr,
         origin,
+        state,
         _temp: temp,
     }
 }
@@ -112,6 +114,20 @@ async fn spawn_mchub(
         cfg.jellyseerr_url = jellyseerr_url;
     })
     .await
+}
+
+/// Waits until every alert raised so far was delivered, or its failure recorded. A request that
+/// raises an alert takes `outbox_worker_lock` before it answers, and the worker keeps it until it
+/// is done. This only peeks: waiting in line for the lock would make the worker skip alerts.
+async fn wait_for_alerts(state: &AppState) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while state.outbox_worker_lock.try_lock().is_err() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for the alert worker"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
 }
 
 async fn login_user(
@@ -2809,8 +2825,7 @@ async fn ops_merge_rollup_webhooks_and_alert_channels() {
         .iter()
         .any(|n| n.link_path == format!("/issues?id={}", target.id)));
 
-    // Allow background webhook spawns a moment to settle.
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    wait_for_alerts(&srv.state).await;
     let recorded = hits.lock().unwrap();
     assert!(recorded.discord >= 4);
     assert!(recorded.ntfy >= 4);
