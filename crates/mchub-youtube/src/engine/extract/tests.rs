@@ -576,3 +576,25 @@ async fn comments_and_the_page_share_their_first_request() {
     engine.comments(VID, None).await.unwrap();
     assert_eq!((fake.count("next"), fake.count("comments")), (1, 2));
 }
+
+#[tokio::test(start_paused = true)]
+async fn comments_open_soon_after_a_premiere_is_over() {
+    let fake = youtube();
+    fake.say("comments", ms(100), Answer::Json(json!({})));
+    let after = next();
+    assert!(parse_next_response(&after).comments_cursor.is_some());
+    // While it runs there is a chat instead.
+    fake.say("next", ms(100), Answer::Json(json!({"contents": {}})));
+    let engine = engine_on(&fake);
+    engine.extract_watch(VID, false).await.unwrap();
+    for _ in 0..3 {
+        let err = engine.comments(VID, None).await.unwrap_err();
+        assert!(matches!(err, YouTubeError::NotFound(_)), "{err:?}");
+    }
+    assert_eq!(fake.count("next"), 1, "not asked again at once");
+
+    fake.say("next", ms(100), Answer::Json(after));
+    tokio::time::sleep(NEXT_WITHOUT_COMMENTS_TTL).await;
+    engine.comments(VID, None).await.unwrap();
+    assert_eq!(fake.count("next"), 2);
+}

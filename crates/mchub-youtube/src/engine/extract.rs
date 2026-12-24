@@ -16,6 +16,8 @@ use futures::stream::{FuturesUnordered, StreamExt};
 pub(super) const NEXT_PATIENCE: Duration = Duration::from_secs(4);
 /// How long `/next` metadata is reused when the streams of a video are extracted again.
 const NEXT_TTL: Duration = Duration::from_secs(30 * 60);
+/// The same for a video without comments: a premiere or broadcast gets them when it is over.
+const NEXT_WITHOUT_COMMENTS_TTL: Duration = Duration::from_secs(60);
 /// How long "this video cannot be played" is believed. Pressing play asks twice within a moment
 /// (once to start, once for the page), and so do the retries of a player that got the error.
 const REFUSAL_TTL: Duration = Duration::from_secs(10);
@@ -295,7 +297,11 @@ impl EngineInner {
                 return Ok(next);
             }
             let next = Arc::new(inner.fetch_next(&vid, Lane::Foreground).await?);
-            inner.nexts.insert(vid.clone(), Arc::clone(&next), NEXT_TTL);
+            let ttl = match next.comments_cursor {
+                Some(_) => NEXT_TTL,
+                None => NEXT_WITHOUT_COMMENTS_TTL,
+            };
+            inner.nexts.insert(vid.clone(), Arc::clone(&next), ttl);
             inner.complete_cached(&vid, &next);
             Ok(next)
         })
