@@ -457,12 +457,25 @@ export async function loadShaka(player, optionsJson) {
   try {
     player.configure(startupConfig(options));
     await player.load(asset, startAt, options.mime || undefined);
+    clampLiveEdge(player);
     return "";
   } catch (err) {
     if (err?.code !== SHAKA_LOAD_INTERRUPTED && isExpiryError(err)) {
       fireExpired(player, "gone");
     }
     return errorJson(err);
+  }
+}
+
+// Shaka goes by the clock. Without this, "Live" leads to where there is nothing yet while a
+// broadcast is late or interrupted, and playback stands still until it has caught up.
+function clampLiveEdge(player) {
+  try {
+    if (player.isDynamic()) {
+      player.getManifest().presentationTimeline.setClampLiveEdgeToSegments(true);
+    }
+  } catch {
+    /* not a public part of Shaka */
   }
 }
 
