@@ -588,26 +588,25 @@ impl PlaybackSnapshotCache {
     pub fn insert(&self, user_id: &str, snapshot: mchub_models::PlaybackSnapshot) -> String {
         let token = uuid::Uuid::new_v4().to_string();
         let now = std::time::Instant::now();
-        if let Ok(mut guard) = self.entries.lock() {
-            guard.retain(|_, entry| now.duration_since(entry.created_at) < Self::TTL);
-            if guard.len() >= Self::MAX_ENTRIES {
-                if let Some(oldest_key) = guard
-                    .iter()
-                    .min_by_key(|(_, entry)| entry.created_at)
-                    .map(|(k, _)| k.clone())
-                {
-                    guard.remove(&oldest_key);
-                }
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, entry| now.duration_since(entry.created_at) < Self::TTL);
+        if guard.len() >= Self::MAX_ENTRIES {
+            if let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, entry)| entry.created_at)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
             }
-            guard.insert(
-                token.clone(),
-                CachedSnapshotEntry {
-                    user_id: user_id.to_string(),
-                    snapshot,
-                    created_at: now,
-                },
-            );
         }
+        guard.insert(
+            token.clone(),
+            CachedSnapshotEntry {
+                user_id: user_id.to_string(),
+                snapshot,
+                created_at: now,
+            },
+        );
         token
     }
 
@@ -618,7 +617,7 @@ impl PlaybackSnapshotCache {
         user_id: &str,
     ) -> Option<mchub_models::PlaybackSnapshot> {
         let now = std::time::Instant::now();
-        let mut guard = self.entries.lock().ok()?;
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         guard.retain(|_, entry| now.duration_since(entry.created_at) < Self::TTL);
         if guard
             .get(token)
@@ -1283,6 +1282,25 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playback_snapshots_still_work_after_a_crash_while_locked() {
+        let cache = PlaybackSnapshotCache::new();
+        let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = cache.entries.lock();
+            panic!("crash while locked");
+        }));
+        assert!(crash.is_err());
+        let snapshot = serde_json::from_value(serde_json::json!({
+            "session_id": "s1",
+            "suggested_platform": mchub_models::Platform::default(),
+            "media_kind": mchub_models::MediaKind::default(),
+            "media_title": "Dune",
+        }))
+        .expect("snapshot");
+        let token = cache.insert("u1", snapshot);
+        assert!(cache.take_for_user(&token, "u1").is_some());
+    }
 
     #[test]
     fn blocking_entries_are_never_evicted_when_bucket_full() {

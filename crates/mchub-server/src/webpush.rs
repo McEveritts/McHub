@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs;
 use std::net::{IpAddr, SocketAddr};
@@ -31,11 +31,13 @@ use crate::db::Db;
 use crate::error::{ApiError, ApiResult};
 use crate::metrics::Metrics;
 use crate::state::{AppState, LoginRateLimiter};
+use crate::supervisor::{contain, keep_running};
 
 pub const MAX_CONCURRENT_DISPATCHES: usize = 8;
 const MAX_CONCURRENT_PER_USER: usize = 2;
 const MAX_CONCURRENT_ANNOUNCEMENT_BROADCASTS: usize = 4;
 const PUSH_QUEUE_CAPACITY: usize = 1024;
+const MAX_PENDING_PER_USER: usize = 32;
 pub const TEST_PUSH_RATE_LIMIT_MAX: usize = 3;
 pub const TEST_PUSH_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 const MAX_PUSH_ENDPOINT_BYTES: usize = 2048;
@@ -109,6 +111,8 @@ struct PushSubJob {
     sub: crate::db::StoredWebPushSubscription,
     payload: Arc<[u8]>,
 }
+
+type PendingPushes = Arc<StdMutex<HashMap<String, VecDeque<PushSubJob>>>>;
 
 struct UserInFlightGuard {
     user_id: String,
@@ -185,6 +189,83 @@ impl fmt::Debug for WebPushService {
             .field("subject", &self.subject)
             .field("allow_insecure_loopback", &self.allow_insecure_loopback)
             .finish()
+    }
+}
+
+/// Delivers queued pushes until the queue closes. A user at their limit gets the push parked in
+/// `user_pending`, for whichever worker is serving them to pick up.
+async fn run_push_worker(
+    rx: Arc<AsyncMutex<mpsc::Receiver<PushSubJob>>>,
+    user_pending: PendingPushes,
+) {
+    loop {
+        let next_job = {
+            let mut guard = rx.lock().await;
+            guard.recv().await
+        };
+        let Some(job) = next_job else {
+            break;
+        };
+        let acquired = {
+            let mut pending = user_pending.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(user_guard) = job.service.try_acquire_user_slot(&job.sub.user_id) {
+                Some((job, user_guard))
+            } else {
+                let queue = pending.entry(job.sub.user_id.clone()).or_default();
+                if queue.len() < MAX_PENDING_PER_USER {
+                    queue.push_back(job);
+                } else {
+                    record_delivery_outcome(Some(&job.metrics), WebPushDeliveryOutcome::Skipped);
+                    tracing::debug!(
+                        subscription_id = %job.sub.id,
+                        "Per-user Web Push backlog cap reached; dropping delivery"
+                    );
+                }
+                None
+            }
+        };
+        let Some((mut current_job, user_guard)) = acquired else {
+            continue;
+        };
+        let mut user_guard = Some(user_guard);
+        loop {
+            let uid = current_job.sub.user_id.clone();
+            {
+                let permit = current_job.service.outbound_semaphore.acquire().await;
+                if let Ok(_permit) = permit {
+                    let _ = current_job
+                        .service
+                        .deliver_single(
+                            current_job.db,
+                            current_job.crypto,
+                            Some(&current_job.metrics),
+                            current_job.sub,
+                            &current_job.payload,
+                        )
+                        .await;
+                } else {
+                    record_delivery_outcome(
+                        Some(&current_job.metrics),
+                        WebPushDeliveryOutcome::Skipped,
+                    );
+                }
+            }
+            let next_for_user = {
+                let mut pending = user_pending.lock().unwrap_or_else(|e| e.into_inner());
+                let next = pending.get_mut(&uid).and_then(|q| q.pop_front());
+                if pending.get(&uid).is_some_and(|q| q.is_empty()) {
+                    pending.remove(&uid);
+                }
+                if next.is_none() {
+                    drop(user_guard.take());
+                }
+                next
+            };
+            match next_for_user {
+                Some(next) => current_job = next,
+                None => break,
+            }
+        }
     }
 }
 
@@ -301,94 +382,18 @@ impl WebPushService {
     }
 
     fn sender(&self, handle: &tokio::runtime::Handle) -> &mpsc::Sender<PushSubJob> {
-        const MAX_PENDING_PER_USER: usize = 32;
         self.tx.get_or_init(|| {
             let (tx, rx) = mpsc::channel::<PushSubJob>(PUSH_QUEUE_CAPACITY);
             let shared_rx = Arc::new(AsyncMutex::new(rx));
-            let user_pending: Arc<
-                StdMutex<HashMap<String, std::collections::VecDeque<PushSubJob>>>,
-            > = Arc::new(StdMutex::new(HashMap::new()));
+            let user_pending = PendingPushes::default();
             for _ in 0..MAX_CONCURRENT_DISPATCHES {
-                let rx_clone = Arc::clone(&shared_rx);
-                let pending_clone = Arc::clone(&user_pending);
-                handle.spawn(async move {
-                    loop {
-                        let next_job = {
-                            let mut guard = rx_clone.lock().await;
-                            guard.recv().await
-                        };
-                        let Some(job) = next_job else {
-                            break;
-                        };
-                        let acquired = {
-                            let mut pending =
-                                pending_clone.lock().unwrap_or_else(|e| e.into_inner());
-                            if let Some(user_guard) =
-                                job.service.try_acquire_user_slot(&job.sub.user_id)
-                            {
-                                Some((job, user_guard))
-                            } else {
-                                let queue = pending.entry(job.sub.user_id.clone()).or_default();
-                                if queue.len() < MAX_PENDING_PER_USER {
-                                    queue.push_back(job);
-                                } else {
-                                    record_delivery_outcome(
-                                        Some(&job.metrics),
-                                        WebPushDeliveryOutcome::Skipped,
-                                    );
-                                    tracing::debug!(
-                                        subscription_id = %job.sub.id,
-                                        "Per-user Web Push backlog cap reached; dropping delivery"
-                                    );
-                                }
-                                None
-                            }
-                        };
-                        let Some((mut current_job, user_guard)) = acquired else {
-                            continue;
-                        };
-                        let mut user_guard = Some(user_guard);
-                        loop {
-                            let uid = current_job.sub.user_id.clone();
-                            {
-                                let permit = current_job.service.outbound_semaphore.acquire().await;
-                                if let Ok(_permit) = permit {
-                                    let _ = current_job
-                                        .service
-                                        .deliver_single(
-                                            current_job.db,
-                                            current_job.crypto,
-                                            Some(&current_job.metrics),
-                                            current_job.sub,
-                                            &current_job.payload,
-                                        )
-                                        .await;
-                                } else {
-                                    record_delivery_outcome(
-                                        Some(&current_job.metrics),
-                                        WebPushDeliveryOutcome::Skipped,
-                                    );
-                                }
-                            }
-                            let next_for_user = {
-                                let mut pending =
-                                    pending_clone.lock().unwrap_or_else(|e| e.into_inner());
-                                let next = pending.get_mut(&uid).and_then(|q| q.pop_front());
-                                if pending.get(&uid).is_some_and(|q| q.is_empty()) {
-                                    pending.remove(&uid);
-                                }
-                                if next.is_none() {
-                                    drop(user_guard.take());
-                                }
-                                next
-                            };
-                            match next_for_user {
-                                Some(next) => current_job = next,
-                                None => break,
-                            }
-                        }
-                    }
-                });
+                let rx = Arc::clone(&shared_rx);
+                let user_pending = Arc::clone(&user_pending);
+                handle.spawn(keep_running(
+                    "web push",
+                    std::future::pending(),
+                    move || run_push_worker(Arc::clone(&rx), Arc::clone(&user_pending)),
+                ));
             }
             tx
         })
@@ -501,7 +506,11 @@ impl WebPushService {
         sub: crate::db::StoredWebPushSubscription,
         payload: &[u8],
     ) -> WebPushDeliveryOutcome {
-        let outcome = self.deliver_single_inner(db, crypto, sub, payload).await;
+        // Contained, so the pushes behind this one still go out if it crashes.
+        let delivery = self.deliver_single_inner(db, crypto, sub, payload);
+        let outcome = contain("web push delivery", delivery)
+            .await
+            .unwrap_or(WebPushDeliveryOutcome::Failed);
         record_delivery_outcome(metrics, outcome);
         outcome
     }

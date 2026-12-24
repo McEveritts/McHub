@@ -6,6 +6,7 @@ use super::service::blocking;
 use super::{demo, now_unix};
 use crate::error::ApiResult;
 use crate::state::AppState;
+use crate::supervisor::contain;
 use mchub_models::{is_yt_topic_channel_name, TubeChannelSummary, TubeImportKind, WsServerEvent};
 use mchub_youtube::{Lane, YouTubeError};
 use std::collections::{BTreeSet, HashSet};
@@ -190,12 +191,17 @@ async fn classify_once(state: &Arc<AppState>) -> Step {
             if demo_mode {
                 return Outcome::Decided(demo::demo_channel_kind(&channel_id));
             }
-            let detail = state
-                .tube
-                .engine
-                .channel_with_lane(&channel_id, "videos", None, Lane::Background)
-                .await;
-            outcome_of(detail.map(|d| d.channel))
+            let detail =
+                state
+                    .tube
+                    .engine
+                    .channel_with_lane(&channel_id, "videos", None, Lane::Background);
+            // A crash counts as a failed attempt; the same channel must not hold up the rest.
+            contain("import channel lookup", detail)
+                .await
+                .map_or(Outcome::Failed, |detail| {
+                    outcome_of(detail.map(|d| d.channel))
+                })
         },
     )
     .await;

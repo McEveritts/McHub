@@ -6,6 +6,7 @@ use mchub_models::TubeClientHealthEntry;
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::hash::Hash;
+use std::panic::{resume_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -485,12 +486,15 @@ where
                 }
             }
         };
-        let result = shared.clone().await;
-        let mut map = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
-        if map.get(&key).is_some_and(|current| current.ptr_eq(&shared)) {
-            map.remove(&key);
+        let result = AssertUnwindSafe(shared.clone()).catch_unwind().await;
+        {
+            // Also after a panic: the shared future would panic again for every later caller.
+            let mut map = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+            if map.get(&key).is_some_and(|current| current.ptr_eq(&shared)) {
+                map.remove(&key);
+            }
         }
-        result
+        result.unwrap_or_else(|payload| resume_unwind(payload))
     }
 }
 
@@ -672,5 +676,19 @@ mod tests {
             .run("dQw4w9WgXcQ".to_string(), || async { Ok::<u32, String>(7) })
             .await;
         assert_eq!(again, Ok(7));
+    }
+
+    #[tokio::test]
+    async fn single_flight_runs_again_after_a_crash() {
+        let sf: Arc<SingleFlight<String, u32>> = Arc::new(SingleFlight::new());
+        let crashing = sf.clone();
+        let crashed = tokio::spawn(async move {
+            crashing
+                .run("dQw4w9WgXcQ".to_string(), || async { panic!("parser bug") })
+                .await
+        });
+        assert!(crashed.await.unwrap_err().is_panic());
+        assert_eq!(sf.in_flight(), 0);
+        assert_eq!(sf.run("dQw4w9WgXcQ".to_string(), || async { 7 }).await, 7);
     }
 }

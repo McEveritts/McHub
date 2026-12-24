@@ -20,6 +20,7 @@ For a quick overview and Docker Compose quick start, see [`README.md`](../README
   - [Data Retention](#data-retention)
   - [Internal Updater](#internal-updater)
 - [Health, Readiness & Metrics Probes](#health-readiness--metrics-probes)
+  - [If Something Crashes](#if-something-crashes)
 - [Backup & Restore](#backup--restore)
   - [How Backups Work](#how-backups-work)
   - [Restoring a SQLite Backup](#restoring-a-sqlite-backup)
@@ -351,6 +352,10 @@ Daily bounded-batch pruning windows (in days):
 - **`GET /api/hub/health` (Liveness):** Returns `200 OK` with `{"status":"ok","demo_mode":false}`. Use for liveness probes that only verify the server loop is alive.
 - **`GET /api/hub/ready` (Readiness):** Returns `200 OK` with `{"status":"ready","checks":{"database":"ok","frontend":"ok"}}`, or `503 Service Unavailable` with `{"status":"not_ready","reason":"...","checks":{...}}` when degraded. Container `HEALTHCHECK` runs `mchub-server healthcheck` against `/api/hub/ready` (no `curl` required; [`docker-compose.yml`](../docker-compose.yml) inherits the image's `HEALTHCHECK`).
 - **`GET /metrics` (Prometheus, opt-in):** Enable with `MCHUB_METRICS_ENABLED=true`. Exports build metadata (`mchub_build_info`), in-flight/total HTTP request counters by normalized route group and status class, request duration histograms, active WebSocket connections (`mchub_ws_connections_active`), `alert_outbox` row counts, native-player active handles/negotiations/errors, S3 backup uploads, Web Push delivery counters, and YouTube engine gauges (`mchub_tube_*`).
+
+### If Something Crashes
+
+A bug that crashes one request or background job does not stop McHub. The request gets a `500`, and a crashed background worker is restarted after a second, or later if it keeps crashing (at most 5 minutes). Look for `crashed` in the log (`journalctl -u mchub | grep -i crashed`); the line before it, starting with `thread`, names the place in the code. McHub still exits, and `systemd` restarts it, when it cannot start or its main loop itself crashes.
 
 ---
 
