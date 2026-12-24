@@ -1102,3 +1102,33 @@ fn tube_subscriptions_classes_exist_in_css() {
         "Tube pages reference `mh-tube-*` classes missing from styles/mchub.css: {missing:?}"
     );
 }
+
+#[test]
+fn loading_screen_is_static_styled_and_csp_safe() {
+    let html = read_repo_file("index.html");
+    let screen = between(&html, "<div id=\"mh-boot\"", "</body>");
+    assert!(
+        screen.contains("role=\"status\"") && screen.contains("Loading McHub"),
+        "the loading screen must be in the HTML itself and announced to screen readers"
+    );
+
+    // Strict CSP: no inline styles and no inline handlers. The inline script is moved into a
+    // file by scripts/finalize_dist.py.
+    for needle in ["<style", " style=", " onclick=", " onload=", " onerror="] {
+        assert!(!html.contains(needle), "index.html must not use `{needle}`");
+    }
+
+    let css = strip_css_comments(&read_mchub_css());
+    let mut classes = html_class_tokens_with_prefix(&html, "mh-");
+    classes.extend(html_class_tokens_with_prefix(&html, "af-"));
+    classes.extend(class_tokens_with_prefix(&html, "mh-boot--"));
+    for class in classes {
+        assert!(css.contains(&format!(".{class}")), "no rule for `.{class}`");
+    }
+
+    let startup = read_repo_file("crates/mchub-web/src/startup.rs");
+    assert!(
+        startup.contains("STATIC_SCREEN_ID: &str = \"mh-boot\""),
+        "the app must remove the loading screen it replaces"
+    );
+}

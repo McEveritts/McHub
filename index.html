@@ -15,6 +15,73 @@
     <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
     <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="preload" href="/fonts/Inter-latin.woff2" as="font" type="font/woff2" crossorigin />
+    <script>
+      // Runs before the first paint. scripts/finalize_dist.py moves it into a hashed file (strict CSP).
+      (function () {
+        "use strict";
+        function saved(key) {
+          try {
+            return localStorage.getItem(key);
+          } catch (_) {
+            return null;
+          }
+        }
+
+        // The same choice `App` makes in crates/mchub-web/src/lib.rs, so nothing changes colour later.
+        var theme = saved("mchub_theme");
+        if (theme !== "light" && theme !== "dark") {
+          theme = matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+        }
+        var root = document.documentElement;
+        root.setAttribute("data-theme", theme);
+        root.setAttribute("data-text-size", saved("mchub_text_size") === "large" ? "large" : "normal");
+        document.querySelectorAll("meta[name='theme-color']").forEach(function (meta) {
+          meta.setAttribute("content", theme === "light" ? "#f4f6fa" : "#07090e");
+        });
+
+        // Already slow: show the loading screen at once instead of after its usual delay.
+        if (performance.now() > 300) root.setAttribute("data-slow-start", "");
+
+        // Until the app runs, any script error means it will not start. Of the files that can fail
+        // to load, only the app's own module matters; the page works without a font or an icon.
+        function onError(event) {
+          var source = event.target;
+          if (source && source.tagName && source.type !== "module") return;
+          var boot = document.getElementById("mh-boot");
+          if (!boot) return;
+          stopWatching();
+          boot.classList.add("mh-boot--failed");
+          document.getElementById("mh-boot-title").textContent = "McHub couldn't load";
+          document.getElementById("mh-boot-hint").textContent = "Check your connection, then reload the page.";
+          document.getElementById("mh-boot-reload").addEventListener("click", reloadAfresh);
+        }
+
+        // Safari remembers a script that failed to load and repeats the failure on every reload,
+        // so replace its copies first. Reload anyway if that takes too long.
+        function reloadAfresh(event) {
+          event.preventDefault();
+          event.target.textContent = "Reloading…";
+          var scripts = document.querySelectorAll("script[type=module], link[rel=modulepreload]");
+          var fetched = Array.from(scripts, function (el) {
+            return fetch(el.src || el.href, { cache: "reload" }).catch(function () {});
+          });
+          var tooLong = new Promise(function (resolve) {
+            setTimeout(resolve, 5000);
+          });
+          Promise.race([Promise.all(fetched), tooLong]).then(function () {
+            location.reload();
+          });
+        }
+
+        function stopWatching() {
+          removeEventListener("error", onError, true);
+          removeEventListener("unhandledrejection", onError);
+        }
+        addEventListener("error", onError, true);
+        addEventListener("unhandledrejection", onError);
+        addEventListener("TrunkApplicationStarted", stopWatching);
+      })();
+    </script>
     <link data-trunk rel="css" href="styles/mchub.css" />
     <link data-trunk rel="copy-dir" href="public" data-target-path="." />
     <link data-trunk rel="rust" href="crates/mchub-web/Cargo.toml" data-bin="mchub-web" data-wasm-opt="z" data-wasm-opt-params="--enable-bulk-memory-opt --enable-nontrapping-float-to-int --enable-sign-ext --enable-reference-types --converge --strip-debug --strip-producers" />
@@ -22,5 +89,17 @@
   </head>
   <body>
     <noscript>McHub requires WebAssembly and JavaScript to load.</noscript>
+    <!-- Shown until the app has something to replace it with (crates/mchub-web/src/startup.rs). -->
+    <div id="mh-boot" class="af-login-page mh-boot" role="status">
+      <div class="af-v2-empty">
+        <img class="af-logo-mark" src="/icon.svg" alt="" width="32" height="32" />
+        <div class="af-v2-empty-title" id="mh-boot-title">Loading McHub</div>
+        <div class="mh-spinner" aria-hidden="true"></div>
+        <div class="mh-boot-late">
+          <p class="af-v2-empty-hint" id="mh-boot-hint">This is taking longer than usual.</p>
+          <a class="af-v2-btn" id="mh-boot-reload" href="">Reload</a>
+        </div>
+      </div>
+    </div>
   </body>
 </html>

@@ -1,5 +1,5 @@
-//! Runs the service worker and its offline page in QuickJS, against a small stand-in for the
-//! browser.
+//! Runs the scripts that act before or without the app (the inline one in `index.html` and the
+//! service worker's offline page) in QuickJS, against a small stand-in for the browser.
 
 use rquickjs::{CatchResultExt, Context, Runtime};
 
@@ -44,6 +44,116 @@ const EVENTS: &str = r#"
     };
     const fire = (type, event) => (handlers[type] || []).slice().forEach((fn) => fn(event));
 "#;
+
+/// A page that has just run the inline script of `index.html`.
+fn loading_page(saved_theme: &str, prefers_light: bool) -> Browser {
+    loading_page_after(saved_theme, prefers_light, 50)
+}
+
+/// The same, with the script running `elapsed_ms` after the visit began.
+fn loading_page_after(saved_theme: &str, prefers_light: bool, elapsed_ms: u32) -> Browser {
+    let html = read_repo_file("index.html");
+    let browser = Browser::new(&format!(
+        r#"
+        const node = () => ({{
+          attributes: {{}}, classes: [], textContent: "",
+          setAttribute(name, value) {{ this.attributes[name] = value; }},
+          get classList() {{ return {{ add: (name) => this.classes.push(name) }}; }},
+          addEventListener(type, fn) {{ this[type] = fn; }},
+        }});
+        const nodes = {{
+          "mh-boot": node(), "mh-boot-title": node(), "mh-boot-hint": node(), "mh-boot-reload": node(),
+        }};
+        const root = node(), meta = node();
+        globalThis.document = {{
+          documentElement: root,
+          getElementById: (id) => nodes[id] || null,
+          querySelectorAll: (selector) => (selector.startsWith("meta") ? [meta] : scripts),
+        }};
+        const scripts = [{{ src: "/boot.js" }}, {{ href: "/app.js" }}];
+        const fetched = [];
+        let reloads = 0;
+        globalThis.fetch = (url, options) => {{
+          fetched.push(`${{url}} ${{options.cache}}`);
+          return url === "/boot.js" ? Promise.resolve({{}}) : Promise.reject(new TypeError("offline"));
+        }};
+        globalThis.location = {{ reload: () => {{ reloads += 1; }} }};
+        globalThis.setTimeout = () => 1;
+        globalThis.localStorage = {{
+          getItem: (key) => (key === "mchub_theme" ? {saved_theme} : null),
+        }};
+        globalThis.performance = {{ now: () => {elapsed_ms} }};
+        globalThis.matchMedia = () => ({{ matches: {prefers_light} }});
+        "#
+    ));
+    browser.run(between(&html, "<script>", "</script>"));
+    browser
+}
+
+#[test]
+fn loading_screen_uses_the_theme_the_app_will_use() {
+    for (saved, prefers_light, theme, colour) in [
+        (r#""light""#, false, "light", "#f4f6fa"),
+        (r#""dark""#, true, "dark", "#07090e"),
+        ("null", true, "light", "#f4f6fa"),
+        (r#""purple""#, false, "dark", "#07090e"),
+    ] {
+        let page = loading_page(saved, prefers_light);
+        assert_eq!(page.read(r#"root.attributes["data-theme"]"#), theme);
+        assert_eq!(page.read("meta.attributes.content"), colour);
+    }
+}
+
+#[test]
+fn loading_screen_skips_its_delay_on_a_slow_connection() {
+    for (elapsed_ms, slow) in [(50, "false"), (900, "true")] {
+        let page = loading_page_after("null", false, elapsed_ms);
+        assert_eq!(page.read(r#""data-slow-start" in root.attributes"#), slow);
+    }
+    let css = super::read_mchub_css();
+    assert!(css.contains("html:not([data-slow-start]) .mh-boot"));
+}
+
+#[test]
+fn loading_screen_says_so_when_the_app_cannot_start() {
+    let failed = r#"nodes["mh-boot"].classes.includes("mh-boot--failed")"#;
+
+    let page = loading_page("null", false);
+    page.run(r#"fire("error", { target: { tagName: "LINK", type: "" } })"#);
+    page.run(r#"fire("error", { target: { tagName: "SCRIPT", type: "" } })"#);
+    assert_eq!(page.read(failed), "false", "a font or helper is not fatal");
+    page.run(r#"fire("error", { target: { tagName: "SCRIPT", type: "module" } })"#);
+    assert_eq!(page.read(failed), "true", "the app's own module is");
+    assert_eq!(
+        page.read(r#"nodes["mh-boot-title"].textContent"#),
+        "McHub couldn't load"
+    );
+
+    // The module loads but the WASM download or compile fails.
+    for event in ["error", "unhandledrejection"] {
+        let page = loading_page("null", false);
+        page.run(&format!(r#"fire("{event}", {{ target: globalThis }})"#));
+        assert_eq!(page.read(failed), "true", "{event}");
+    }
+
+    let page = loading_page("null", false);
+    page.run(r#"fire("TrunkApplicationStarted", {}); fire("error", { target: globalThis });"#);
+    assert_eq!(page.read(failed), "false", "the running app is not judged");
+}
+
+#[test]
+fn reload_after_a_failed_start_replaces_the_remembered_scripts_first() {
+    let page = loading_page("null", false);
+    page.run(r#"fire("error", { target: { tagName: "SCRIPT", type: "module" } })"#);
+    assert_eq!(page.read("fetched.length"), "0", "nothing before the click");
+    page.run(
+        r#"const click = { target: nodes["mh-boot-reload"], preventDefault() { this.held = true; } };
+        click.target.click(click);"#,
+    );
+    assert_eq!(page.read("click.held"), "true");
+    assert_eq!(page.read("fetched"), "/boot.js reload,/app.js reload");
+    assert_eq!(page.read("reloads"), "1", "even if one of them fails again");
+}
 
 /// Opens a page through the service worker while the network gives `network`.
 fn navigate(network: &str) -> Browser {

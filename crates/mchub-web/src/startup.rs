@@ -17,7 +17,7 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::api::{self, ApiErr, RequestCanceler};
 use crate::icons::{Icon, IconName};
-use crate::AppContext;
+use crate::{AppContext, Route};
 
 /// Longer than the 15 s the server itself may wait for Jellyfin while checking a session, so a
 /// slow media server is not reported as an unreachable McHub.
@@ -25,6 +25,8 @@ const REQUEST_TIMEOUT_MS: u32 = 20_000;
 const RETRY_DELAYS_MS: [u32; 5] = [2_000, 4_000, 8_000, 15_000, 30_000];
 /// Keeps "Retrying…" readable when the server refuses at once.
 const RETRYING_LABEL_MS: u32 = 500;
+/// The static loading screen in `index.html`.
+const STATIC_SCREEN_ID: &str = "mh-boot";
 
 #[derive(Debug)]
 enum Answer {
@@ -96,7 +98,7 @@ async fn ask_server(ctx: AppContext) -> Option<Answer> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Contact {
-    /// The first try is still running.
+    /// The first try is still running; the static loading screen stays up.
     FirstTry,
     Lost,
     Retrying,
@@ -162,6 +164,19 @@ pub(crate) fn begin(ctx: AppContext) {
     };
     provide_context(startup);
 
+    // Take the static loading screen down only once something replaces it.
+    Effect::new(move |_| {
+        let first_try = ctx.auth_loading.get() && startup.contact.get() == Contact::FirstTry;
+        if ctx.route.get() == Route::Login || !first_try {
+            if let Some(screen) = web_sys::window()
+                .and_then(|w| w.document())
+                .and_then(|d| d.get_element_by_id(STATIC_SCREEN_ID))
+            {
+                screen.remove();
+            }
+        }
+    });
+
     spawn_local(async move {
         let _listeners = startup.retry_on_wake_up();
         let answer = ask_until_answered(
@@ -180,8 +195,8 @@ pub(crate) fn begin(ctx: AppContext) {
     });
 }
 
-/// Shown while the session is unknown: a loading note during the first try, then a message and
-/// Retry until the server answers.
+/// Shown while the session is unknown: nothing during the first try, where the static loading
+/// screen is still up, then a message and Retry until the server answers.
 #[component]
 pub(crate) fn StartupScreen() -> impl IntoView {
     let startup = expect_context::<Startup>();
@@ -196,29 +211,7 @@ pub(crate) fn StartupScreen() -> impl IntoView {
     };
 
     view! {
-        <Show
-            when=move || startup.contact.get() != Contact::FirstTry
-            fallback=|| {
-                view! {
-                    <div class="af-login-page" data-ui="v2">
-                        <div class="af-v2-empty">
-                            <img
-                                class="af-logo-mark"
-                                src="/icon.svg"
-                                alt=""
-                                width="32"
-                                height="32"
-                            />
-                            <div class="af-v2-empty-title">"Loading McHub"</div>
-                            <p class="af-v2-empty-hint mh-auth-loading-row">
-                                <span class="mh-spinner" aria-hidden="true"></span>
-                                <span>"Checking your session…"</span>
-                            </p>
-                        </div>
-                    </div>
-                }
-            }
-        >
+        <Show when=move || startup.contact.get() != Contact::FirstTry>
             <div class="af-login-page" data-ui="v2">
                 <div class="af-v2-empty">
                     <div class="af-v2-empty-icon">
