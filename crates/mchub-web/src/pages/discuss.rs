@@ -1132,6 +1132,7 @@ pub fn DiscussPage() -> impl IntoView {
     let reaction_picker_id = RwSignal::new(None::<String>);
     let reaction_picker_up = RwSignal::new(false);
     let mention_users = RwSignal::new(Vec::<UserSummary>::new());
+    let mention_users_error = RwSignal::new(None::<String>);
     let mention_dismissed = RwSignal::new(false);
     let mention_index = RwSignal::new(0usize);
     let rail_open = RwSignal::new(false);
@@ -1394,9 +1395,15 @@ pub fn DiscussPage() -> impl IntoView {
     };
 
     let fetch_mention_users = move || {
+        let _ = mention_users_error.try_set(None);
         spawn_local(async move {
-            if let Ok(users) = api_get::<Vec<UserSummary>>("/api/hub/chat/users").await {
-                let _ = mention_users.try_set(users);
+            match api_get::<Vec<UserSummary>>("/api/hub/chat/users").await {
+                Ok(users) => {
+                    let _ = mention_users.try_set(users);
+                }
+                Err(err) => {
+                    let _ = mention_users_error.try_set(Some(err.message));
+                }
             }
         });
     };
@@ -5528,6 +5535,26 @@ pub fn DiscussPage() -> impl IntoView {
                             }
                             let body = composer_body.get();
                             let (_, q) = active_mention_query(&body)?;
+                            if let Some(err) = mention_users_error.get() {
+                                return Some(view! {
+                                    <div class="mh-mention-popover">
+                                        <Callout tone="bad" title="Couldn't load members" body=err>
+                                            <button
+                                                type="button"
+                                                class="af-v2-btn af-v2-btn--sm"
+                                                data-variant="ghost"
+                                                on:click=move |_| {
+                                                    fetch_mention_users();
+                                                    focus_by_id("discuss-composer-input");
+                                                }
+                                            >
+                                                <Icon name=IconName::RefreshCw class="af-icon--sm" />
+                                                <span>"Retry"</span>
+                                            </button>
+                                        </Callout>
+                                    </div>
+                                }.into_any());
+                            }
                             let self_id = viewer_id_untracked();
                             let candidates: Vec<UserSummary> = mention_users
                                 .get()
@@ -5584,6 +5611,7 @@ pub fn DiscussPage() -> impl IntoView {
                                             .collect_view()}
                                     </div>
                                 }
+                                .into_any()
                             })
                         }}
 
