@@ -22,6 +22,9 @@ pub const ABANDON_GRACE: Duration = Duration::from_millis(if cfg!(test) { 60 } e
 /// An abandoned transfer with less than this left to go is finished anyway.
 pub const ABANDON_FINISH_BYTES: u64 = 1024 * 1024;
 const SWEEP_EVERY: Duration = Duration::from_secs(60);
+/// What an entry counts on top of its bytes. It costs memory and time to look after even when it
+/// holds a single byte, so the limit also has to bound their number.
+const ENTRY_BYTES: u64 = 4096;
 
 /// Why a transfer could not start or did not finish.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -162,6 +165,11 @@ impl SharedBody {
     /// Bytes received so far.
     pub fn received(&self) -> u64 {
         self.progress.borrow().received
+    }
+
+    /// What the body takes up of the cache.
+    fn size(&self) -> u64 {
+        self.received() + ENTRY_BYTES
     }
 
     pub fn is_done(&self) -> bool {
@@ -326,14 +334,14 @@ impl Inner {
         entries.retain(|_, b| {
             !(idle(b) && now.saturating_duration_since(*lock(&b.last_used)) > IDLE_TTL)
         });
-        let mut total: u64 = entries.values().map(|b| b.received()).sum();
+        let mut total: u64 = entries.values().map(|b| b.size()).sum();
         if total <= self.max_bytes {
             return;
         }
         let mut candidates: Vec<(Instant, u64, String)> = entries
             .iter()
             .filter(|(_, b)| idle(b))
-            .map(|(k, b)| (*lock(&b.last_used), b.received(), k.clone()))
+            .map(|(k, b)| (*lock(&b.last_used), b.size(), k.clone()))
             .collect();
         candidates.sort_by_key(|(at, _, _)| *at);
         for (_, size, key) in candidates {
@@ -675,7 +683,8 @@ mod tests {
 
     #[tokio::test]
     async fn evicts_the_least_recently_used_but_never_what_is_being_read() {
-        let cache = MediaCache::new(10);
+        // Room for two of them.
+        let cache = MediaCache::new(2 * ENTRY_BYTES + 10);
         cache.put("a", None, Bytes::from_static(b"aaaa"));
         tokio::time::sleep(Duration::from_millis(5)).await;
         let b = cache.put("b", None, Bytes::from_static(b"bbbb"));
@@ -688,6 +697,16 @@ mod tests {
         assert!(cache.peek("c").is_some());
         assert_eq!(reading.next().await.unwrap().unwrap(), "aaaa");
         assert_eq!(cache.stats().bytes, 8);
+    }
+
+    #[tokio::test]
+    async fn the_number_of_tiny_entries_is_limited_too() {
+        let cache = MediaCache::new(10 * ENTRY_BYTES);
+        for n in 0..50 {
+            cache.put(&n.to_string(), None, Bytes::from_static(b"a"));
+        }
+        assert_eq!(cache.stats().entries, 9);
+        assert!(cache.peek("49").is_some(), "the newest one stays");
     }
 
     #[tokio::test]
