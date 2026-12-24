@@ -2291,7 +2291,16 @@ impl AppContext {
         }
         spawn_local(async move {
             account::unsubscribe_current_browser_push().await;
-            let _ = api::api_post_empty::<serde_json::Value>("/api/hub/auth/logout").await;
+            if let Err(err) = api::api_post_empty::<serde_json::Value>("/api/hub/auth/logout").await
+            {
+                if session_survives_logout_error(err.status) {
+                    ctx.show_toast(
+                        "bad",
+                        format!("Couldn't sign out, you're still signed in. {}", err.message),
+                    );
+                    return;
+                }
+            }
             ctx.session_expired_notice.set(None);
             ctx.account_deleted_notice.set(None);
             ctx.clear_session_state();
@@ -2299,6 +2308,12 @@ impl AppContext {
             ctx.show_toast("ok", "Signed out.");
         });
     }
+}
+
+/// Whether a failed sign-out leaves the session cookie working. A 401 means the session was
+/// already gone, and a 2xx with an unreadable body still signed out.
+fn session_survives_logout_error(status: u16) -> bool {
+    status != 401 && !(200..300).contains(&status)
 }
 
 pub fn app() -> AppContext {
@@ -3021,6 +3036,16 @@ mod tests {
                 on_expire: None,
             },
             duration_ms: default_toast_duration_ms(tone),
+        }
+    }
+
+    #[test]
+    fn sign_out_is_only_claimed_when_the_session_is_gone() {
+        for status in [0, 403, 500, 502] {
+            assert!(session_survives_logout_error(status), "{status}");
+        }
+        for status in [200, 401] {
+            assert!(!session_survives_logout_error(status), "{status}");
         }
     }
 
