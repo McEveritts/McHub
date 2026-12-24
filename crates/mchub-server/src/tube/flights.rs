@@ -3,16 +3,13 @@
 //! The work runs on its own task: a caller who leaves neither stops it for the others nor leaves
 //! a half-done entry behind.
 
+use super::lock;
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 
 type Running<V> = Arc<Mutex<HashMap<String, watch::Receiver<Option<V>>>>>;
-
-fn lock<V>(running: &Running<V>) -> MutexGuard<'_, HashMap<String, watch::Receiver<Option<V>>>> {
-    running.lock().unwrap_or_else(|e| e.into_inner())
-}
 
 /// Hands the result to everybody waiting. The work may go on afterwards: until it ends, newcomers
 /// get the same result instead of starting over.

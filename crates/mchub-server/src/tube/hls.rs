@@ -14,7 +14,7 @@ use super::proxy::{
     SEALED_FORMAT_TTL_SECS,
 };
 use super::service::{TubeAuthUser, TubeStreamPermit};
-use super::{now_unix, sha256_hex};
+use super::{lock, now_unix, sha256_hex};
 use crate::crypto::Crypto;
 use crate::error::ApiError;
 use crate::state::AppState;
@@ -31,12 +31,11 @@ use mchub_models::is_valid_yt_video_id;
 use mchub_youtube::hls::manifest_url_value;
 use mchub_youtube::{
     validate_hls_manifest_url, ExtractedWatch, HlsContainer, HlsKind, HlsMaster, HlsMedia,
-    HlsRendition, YouTubeEngine, YouTubeError,
+    HlsRendition, SingleFlight, YouTubeEngine, YouTubeError,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::future::Future;
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::{watch, Semaphore};
 use tower_http::compression::CompressionLayer;
@@ -77,10 +76,6 @@ const UNKNOWN_MIME: &str = "application/octet-stream";
 const USUAL_FIRST_BANDWIDTH: u64 = 1_500_000;
 /// Segments never change; the browser may keep them for a rewind.
 const SEGMENT_CACHE: &str = "private, max-age=3600, immutable";
-
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
-}
 
 // =============================================================================================
 // Sealed URLs
@@ -275,66 +270,11 @@ impl HlsUpstream for EngineUpstream {
 }
 
 // =============================================================================================
-// Flight
-// =============================================================================================
-
-type Landing<T> = watch::Receiver<Option<Result<T, MediaFetchError>>>;
-
-/// One job at a time, its result for everybody who asked meanwhile. The job has its own task, so
-/// a viewer who leaves does not take it away from the others.
-struct Flight<T> {
-    running: Arc<Mutex<Option<Landing<T>>>>,
-}
-
-impl<T> Default for Flight<T> {
-    fn default() -> Self {
-        Self {
-            running: Arc::default(),
-        }
-    }
-}
-
-impl<T: Clone + Send + Sync + 'static> Flight<T> {
-    async fn run<Fut>(&self, job: impl FnOnce() -> Fut) -> Result<T, MediaFetchError>
-    where
-        Fut: Future<Output = Result<T, MediaFetchError>> + Send + 'static,
-    {
-        struct Clear<T>(Arc<Mutex<Option<Landing<T>>>>);
-        impl<T> Drop for Clear<T> {
-            fn drop(&mut self) {
-                *lock(&self.0) = None;
-            }
-        }
-        let mut landing = {
-            let mut running = lock(&self.running);
-            match &*running {
-                Some(landing) => landing.clone(),
-                None => {
-                    let (tx, rx) = watch::channel(None);
-                    *running = Some(rx.clone());
-                    let clear = Clear(Arc::clone(&self.running));
-                    let job = job();
-                    tokio::spawn(async move {
-                        let result = job.await;
-                        // Whoever asks from here on wants a new answer.
-                        drop(clear);
-                        tx.send_replace(Some(result));
-                    });
-                    rx
-                }
-            }
-        };
-        let landed = landing.wait_for(Option::is_some).await;
-        landed
-            .ok()
-            .and_then(|r| r.clone())
-            .unwrap_or_else(|| Err(MediaFetchError::Upstream("request was dropped".into())))
-    }
-}
-
-// =============================================================================================
 // Hub
 // =============================================================================================
+
+/// One job at a time, its result for everybody who asked meanwhile.
+type Flight<T> = SingleFlight<(), Result<T, MediaFetchError>>;
 
 /// The upstream side of one broadcast at one point in time.
 struct Source {
@@ -592,7 +532,7 @@ impl HlsHub {
         let flight = Arc::clone(&b);
         flight
             .locating
-            .run(move || async move {
+            .run((), move || async move {
                 let result = hub.load_source(&b, need).await;
                 let mut state = lock(&b.state);
                 match &result {
@@ -729,7 +669,7 @@ impl HlsHub {
         let (hub, b, t) = (self.clone(), Arc::clone(b), Arc::clone(track));
         track
             .refreshing
-            .run(move || async move {
+            .run((), move || async move {
                 let (mut media, source) = hub.load_media(&b, &t).await?;
                 hub.renew_ahead(&b, &source);
                 let (snapshot, next) = {
@@ -1372,6 +1312,8 @@ mod tests {
         ended: bool,
         expires_in: i64,
         unknown_format: bool,
+        /// Reading a playlist panics.
+        crashes: bool,
     }
 
     type Shared = Arc<Mutex<Youtube>>;
@@ -1389,6 +1331,7 @@ mod tests {
                 ended: false,
                 expires_in: 20_000,
                 unknown_format: false,
+                crashes: false,
             }))
         }
 
@@ -1490,6 +1433,7 @@ mod tests {
                 tokio::task::yield_now().await;
                 assert_eq!(client, "ios");
                 let mut yt = lock(&yt);
+                assert!(!yt.crashes, "a playlist nobody expected");
                 let itag = manifest_url_value(&url, "itag").unwrap();
                 let master = url.path().contains("hls_variant");
                 yt.calls.push(if master {
@@ -1867,25 +1811,6 @@ mod tests {
         assert_eq!(count(), 1, "only the one in use is left");
     }
 
-    #[tokio::test]
-    async fn one_viewer_leaving_does_not_cancel_the_others() {
-        let flight = Arc::new(Flight::<u8>::default());
-        let (go, wait) = tokio::sync::oneshot::channel::<()>();
-        let mut leaver = Box::pin(flight.run(|| async move {
-            wait.await.ok();
-            Ok(7)
-        }));
-        assert!(futures::poll!(&mut leaver).is_pending());
-        let mut stayer = Box::pin(flight.run(|| async { panic!("a second job was started") }));
-        assert!(futures::poll!(&mut stayer).is_pending());
-        drop(leaver);
-        go.send(()).unwrap();
-        assert_eq!(stayer.await, Ok(7));
-        let lost = flight.run(|| async { panic!("job failed") }).await;
-        assert!(matches!(lost, Err(MediaFetchError::Upstream(_))));
-        assert_eq!(flight.run(|| async { Ok(8) }).await, Ok(8));
-    }
-
     // ---- HTTP -----------------------------------------------------------------------------
 
     struct Site {
@@ -1967,6 +1892,20 @@ mod tests {
         async fn get(&self, path: &str) -> (StatusCode, HeaderMap, Bytes) {
             self.send(Method::GET, "ann", path, &[]).await
         }
+    }
+
+    #[tokio::test]
+    async fn a_crash_while_reading_a_playlist_is_an_error_everybody_gets() {
+        let mut site = site();
+        site.app = crate::build_router(Arc::clone(&site.state));
+        let master = site.master();
+        lock(&site.yt).crashes = true;
+        let (one, two) = tokio::join!(site.get(&master), site.get(&master));
+        assert_eq!(one.0, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(two.0, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(calls(&site.yt, "cached"), 1);
+        lock(&site.yt).crashes = false;
+        assert_eq!(site.get(&master).await.0, StatusCode::OK);
     }
 
     #[tokio::test]

@@ -6,6 +6,7 @@
 //! the polling there is; viewers only ever read what the tracker published.
 
 use super::origin::{Answer, Origin, Part, Representation, Source};
+use crate::tube::lock;
 use crate::tube::media_cache::{Intent, MediaCache, MediaFetchError, SharedBody, Upstream};
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
@@ -17,7 +18,7 @@ use mchub_youtube::live::{
 };
 use mchub_youtube::{ClientProfile, MediaFormat, SingleFlight, YouTubeError};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio::task::AbortHandle;
@@ -62,10 +63,6 @@ const FAR_BEHIND: u64 = 20;
 const MAX_CAPTION_BYTES: usize = 512 * 1024;
 
 pub const CAPTION_MIME: &str = "text/vtt; charset=utf-8";
-
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Phase {
