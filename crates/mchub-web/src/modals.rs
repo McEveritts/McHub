@@ -1,5 +1,8 @@
 //! Shell overlays & banners: Quick Connect TV sign-in, admin Announcements, and Notification tray.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
 use gloo_timers::future::TimeoutFuture;
 use leptos::prelude::*;
 use mchub_models::{
@@ -13,6 +16,7 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::api::{
     api_delete, api_get, api_post, api_post_empty, event_within, fmt_relative_time, focus_by_id,
+    ApiErr,
 };
 use crate::components::{Callout, Dot, EmptyState};
 use crate::icons::{Icon, IconName};
@@ -691,6 +695,45 @@ impl ClearedUnread {
     }
 }
 
+impl crate::AppContext {
+    /// Takes the server's answer for the bell. A list that has loaded stays up if a refresh fails.
+    pub(crate) fn apply_notifications(&self, res: Result<NotificationsResponse, ApiErr>) {
+        match res {
+            Ok(fresh) => {
+                let _ = self.unread_notifications.try_set(fresh.unread_count);
+                let _ = self.notifications.try_set(fresh.notifications);
+                let _ = self.notifications_load.try_set(Some(Ok(())));
+            }
+            Err(err) => {
+                let _ = self.notifications_load.try_update(|load| {
+                    if *load != Some(Ok(())) {
+                        *load = Some(Err(err.message));
+                    }
+                });
+            }
+        }
+    }
+}
+
+/// What the bell says besides the notifications it holds.
+#[derive(Debug, PartialEq, Eq)]
+enum BellNotice {
+    Loading,
+    Failed(String),
+    CaughtUp,
+}
+
+/// New notifications can arrive live before the list has loaded, so holding some is no proof
+/// that these are all.
+fn bell_notice(empty: bool, load: Option<Result<(), String>>) -> Option<BellNotice> {
+    match load {
+        Some(Err(message)) => Some(BellNotice::Failed(message)),
+        None if empty => Some(BellNotice::Loading),
+        Some(Ok(())) if empty => Some(BellNotice::CaughtUp),
+        _ => None,
+    }
+}
+
 #[component]
 pub fn NotificationBell() -> impl IntoView {
     let ctx = crate::app();
@@ -720,13 +763,26 @@ pub fn NotificationBell() -> impl IntoView {
     });
     on_cleanup(move || outside_handle.remove());
 
+    let user_id = move || {
+        ctx.session
+            .try_with_untracked(|s| s.as_ref().map(|x| x.user.id.clone()))
+            .flatten()
+    };
+
+    let retry_load = move |_| {
+        ctx.notifications_load.set(None);
+        crate::shell::schedule_popover_focus(open, popover_ref, Some(".mh-notif-item"));
+        let started_by = user_id();
+        spawn_local(async move {
+            let res = api_get::<NotificationsResponse>("/api/hub/notifications?limit=30").await;
+            if user_id() == started_by {
+                ctx.apply_notifications(res);
+            }
+        });
+    };
+
     // Clears the badge at once, and puts it back if the server didn't take the change.
     let mark_read = move |only: Option<String>| {
-        let user_id = move || {
-            ctx.session
-                .try_with_untracked(|s| s.as_ref().map(|x| x.user.id.clone()))
-                .flatten()
-        };
         let started_by = user_id();
         let mut unread = ctx.unread_notifications.get_untracked();
         let cleared = ctx
@@ -773,8 +829,7 @@ pub fn NotificationBell() -> impl IntoView {
                 if user_id() == started_by
                     && ctx.unread_notifications.try_get_untracked() == Some(unread)
                 {
-                    let _ = ctx.unread_notifications.try_set(fresh.unread_count);
-                    let _ = ctx.notifications.try_set(fresh.notifications);
+                    ctx.apply_notifications(Ok(fresh));
                 }
             }
         });
@@ -869,18 +924,39 @@ pub fn NotificationBell() -> impl IntoView {
 
                     <div class="mh-notif-list af-v2-scroll">
                         {move || {
-                            let list = ctx.notifications.get();
-                            if list.is_empty() {
-                                return view! {
+                            let empty = ctx.notifications.with(Vec::is_empty);
+                            bell_notice(empty, ctx.notifications_load.get()).map(|notice| match notice {
+                                BellNotice::Loading => {
+                                    view! { <p class="af-v2-hint">"Loading notifications…"</p> }.into_any()
+                                }
+                                BellNotice::Failed(err) => view! {
+                                    <Callout tone="bad" title="Couldn't load notifications" body=err>
+                                        <button
+                                            type="button"
+                                            class="af-v2-btn af-v2-btn--sm"
+                                            data-variant="ghost"
+                                            on:click=retry_load
+                                        >
+                                            <Icon name=IconName::RefreshCw class="af-icon--sm" />
+                                            <span>"Retry"</span>
+                                        </button>
+                                    </Callout>
+                                }
+                                .into_any(),
+                                BellNotice::CaughtUp => view! {
                                     <EmptyState
                                         icon=IconName::Bell
                                         title="All caught up"
                                         hint="Help & Fixes updates, @mentions, and new movie or show alerts appear here."
                                     />
                                 }
-                                .into_any();
-                            }
-                            list.into_iter()
+                                .into_any(),
+                            })
+                        }}
+                        {move || {
+                            ctx.notifications
+                                .get()
+                                .into_iter()
                                 .map(|item| {
                                     let icon = notification_icon(item.kind);
                                     let unread = !item.read;
@@ -913,12 +989,36 @@ pub fn NotificationBell() -> impl IntoView {
                                     }
                                 })
                                 .collect_view()
-                                .into_any()
                         }}
                     </div>
                 </div>
             </Show>
         </div>
+    }
+}
+
+/// The server hears of a dismissal once its Undo has run out, so an answer from before that still
+/// lists the announcement as showing. What was hidden here stays hidden.
+fn keep_dismissed(current: &[Announcement], fresh: &mut [Announcement]) {
+    for a in fresh.iter_mut() {
+        a.dismissed |= current.iter().any(|c| c.id == a.id && c.dismissed);
+    }
+}
+
+impl crate::AppContext {
+    pub(crate) fn apply_announcements(&self, mut fresh: Vec<Announcement>) {
+        let _ = self.announcements.try_update(|list| {
+            keep_dismissed(list, &mut fresh);
+            *list = fresh;
+        });
+    }
+
+    fn set_announcement_dismissed(&self, id: &str, dismissed: bool) {
+        let _ = self.announcements.try_update(|list| {
+            if let Some(a) = list.iter_mut().find(|a| a.id == id) {
+                a.dismissed = dismissed;
+            }
+        });
     }
 }
 
@@ -946,47 +1046,82 @@ pub fn AnnouncementBanner(
             .with(|s| s.as_ref().is_some_and(|x| x.user.is_admin))
     });
 
+    // Whatever a click handler creates lives only as long as the view it is in, and dismissing
+    // removes that view. Undo and the request that follows it have to belong to the app instead.
+    let app_owner =
+        StoredValue::new(std::iter::successors(Owner::current(), |owner| owner.parent()).last());
+
+    let user_id = move || {
+        ctx.session
+            .try_with_untracked(|s| s.as_ref().map(|x| x.user.id.clone()))
+            .flatten()
+    };
+
     let dismiss = move |id: String| {
-        ctx.announcements.update(|list| {
-            if let Some(a) = list.iter_mut().find(|a| a.id == id) {
-                a.dismissed = true;
-            }
-        });
+        ctx.set_announcement_dismissed(&id, true);
+        let dismissed_by = user_id();
+        let url = format!("/api/hub/announcements/{id}/dismiss");
 
-        let committed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let committed_for_undo = std::sync::Arc::clone(&committed);
-        let id_for_undo = id.clone();
-        let undo_cb = Callback::new(move |_| {
-            if committed_for_undo.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                return;
-            }
-            ctx.announcements.update(|list| {
-                if let Some(a) = list.iter_mut().find(|a| a.id == id_for_undo) {
-                    a.dismissed = false;
+        // Set once the dismissal has been undone or sent, so only one of the three below acts.
+        let settled = Arc::new(AtomicBool::new(false));
+
+        // Closing or reloading the page cuts the time to undo short.
+        window_event_listener(leptos::ev::pagehide, {
+            let (settled, url) = (Arc::clone(&settled), url.clone());
+            move |_| {
+                if !settled.swap(true, Ordering::SeqCst) {
+                    crate::tube::bridge::send_beacon_text(&url, "");
                 }
-            });
-            ctx.dismiss_toast_after_action();
+            }
         });
 
-        let expire_cb = Callback::new(move |_| {
-            if committed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        let undo = {
+            let (settled, id) = (Arc::clone(&settled), id.clone());
+            move |()| {
+                if settled.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+                ctx.set_announcement_dismissed(&id, false);
+                ctx.dismiss_toast_after_action();
+            }
+        };
+
+        let send = move |()| {
+            // Signing out clears the messages on screen, which also ends up here.
+            if settled.swap(true, Ordering::SeqCst) || user_id() != dismissed_by {
                 return;
             }
-            let id = id.clone();
+            let (id, url, dismissed_by) = (id.clone(), url.clone(), dismissed_by.clone());
             spawn_local(async move {
-                let url = format!("/api/hub/announcements/{id}/dismiss");
-                let _ = api_post_empty::<serde_json::Value>(&url).await;
+                let Err(err) = api_post_empty::<serde_json::Value>(&url).await else {
+                    return;
+                };
+                // Not found: an admin removed it, so there is nothing left to hide.
+                if err.status == 404 || user_id() != dismissed_by {
+                    return;
+                }
+                ctx.set_announcement_dismissed(&id, false);
+                ctx.show_toast(
+                    "bad",
+                    format!("Couldn't hide the announcement: {}", err.message),
+                );
             });
-        });
+        };
 
-        ctx.show_toast_with_action_and_expire(
-            "accent",
-            "Announcement hidden.",
-            "Undo",
-            undo_cb,
-            expire_cb,
-            5_000,
-        );
+        let offer_undo = move || {
+            ctx.show_toast_with_action_and_expire(
+                "accent",
+                "Announcement hidden.",
+                "Undo",
+                Callback::new(undo),
+                Callback::new(send),
+                5_000,
+            );
+        };
+        match app_owner.get_value() {
+            Some(owner) => owner.with(offer_undo),
+            None => offer_undo(),
+        }
     };
 
     view! {
@@ -1110,6 +1245,7 @@ pub fn AnnouncementBanner(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mchub_models::UserSummary;
 
     fn notification(id: &str, read: bool) -> NotificationItem {
         NotificationItem {
@@ -1129,6 +1265,54 @@ mod tests {
             .filter(|n| !n.read)
             .map(|n| n.id.as_str())
             .collect()
+    }
+
+    #[test]
+    fn a_refresh_does_not_bring_back_a_dismissed_announcement() {
+        let announcement = |id: &str, dismissed| Announcement {
+            id: id.to_string(),
+            title: "Maintenance".to_string(),
+            body: String::new(),
+            tone: AnnouncementTone::Info,
+            author: UserSummary {
+                id: "admin".to_string(),
+                username: "admin".to_string(),
+                display_name: "Admin".to_string(),
+                is_admin: true,
+                has_avatar: false,
+                avatar_url: None,
+            },
+            active: true,
+            expires_at: None,
+            created_at: "2026-12-12T18:00:00Z".to_string(),
+            dismissed,
+        };
+        let current = [announcement("a", true), announcement("b", false)];
+        // The server hasn't been told about "a" yet; "b" was dismissed on another device.
+        let mut fresh = [
+            announcement("a", false),
+            announcement("b", true),
+            announcement("c", false),
+        ];
+        keep_dismissed(&current, &mut fresh);
+        assert_eq!(fresh.map(|a| a.dismissed), [true, true, false]);
+    }
+
+    #[test]
+    fn the_bell_says_all_caught_up_only_once_the_list_has_loaded() {
+        let failed = || Some(Err("offline".to_string()));
+        assert_eq!(bell_notice(true, None), Some(BellNotice::Loading));
+        assert_eq!(
+            bell_notice(true, failed()),
+            Some(BellNotice::Failed("offline".to_string()))
+        );
+        assert_eq!(bell_notice(true, Some(Ok(()))), Some(BellNotice::CaughtUp));
+        // One that arrived live doesn't mean the rest are here.
+        assert_eq!(
+            bell_notice(false, failed()),
+            Some(BellNotice::Failed("offline".to_string()))
+        );
+        assert_eq!(bell_notice(false, Some(Ok(()))), None);
     }
 
     #[test]

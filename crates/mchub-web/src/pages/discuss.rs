@@ -723,6 +723,12 @@ fn draft_channel(requested: &str, channels: &[ChannelSummary], loaded: bool) -> 
         .unwrap_or_else(|| "tv".to_string())
 }
 
+/// Whether the composer has yet to load `target`'s own draft, which replaces an attached title.
+/// `drafted` is the channel whose draft it loaded last.
+fn channel_draft_pending(target: &str, active: &str, drafted: Option<&str>) -> bool {
+    active != target || drafted != Some(target)
+}
+
 fn media_item_to_ref(item: &MediaItem) -> MediaRef {
     MediaRef {
         item_id: Some(item.id.clone()),
@@ -1062,8 +1068,19 @@ fn render_rich_body(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StreamState {
     Skeleton,
+    /// Nothing to show but the error above the stream.
+    Failed,
     Empty,
     List,
+}
+
+fn stream_state_for(empty: bool, loading: bool, failed: bool) -> StreamState {
+    match (empty, loading, failed) {
+        (false, _, _) => StreamState::List,
+        (true, true, _) => StreamState::Skeleton,
+        (true, false, true) => StreamState::Failed,
+        (true, false, false) => StreamState::Empty,
+    }
 }
 
 #[component]
@@ -1115,6 +1132,7 @@ pub fn DiscussPage() -> impl IntoView {
     let reaction_picker_id = RwSignal::new(None::<String>);
     let reaction_picker_up = RwSignal::new(false);
     let mention_users = RwSignal::new(Vec::<UserSummary>::new());
+    let mention_users_error = RwSignal::new(None::<String>);
     let mention_dismissed = RwSignal::new(false);
     let mention_index = RwSignal::new(0usize);
     let rail_open = RwSignal::new(false);
@@ -1220,6 +1238,7 @@ pub fn DiscussPage() -> impl IntoView {
     let main_draft_seq = RwSignal::new(0u64);
     let reply_draft_seq = RwSignal::new(0u64);
     let keep_media_once = RwSignal::new(false);
+    let drafted_channel = RwSignal::new(None::<String>);
     let main_draft_notice = RwSignal::new(None::<(String, Option<ChatComposerDraft>)>);
     let reply_draft_notice = RwSignal::new(None::<(String, Option<String>)>);
 
@@ -1376,9 +1395,15 @@ pub fn DiscussPage() -> impl IntoView {
     };
 
     let fetch_mention_users = move || {
+        let _ = mention_users_error.try_set(None);
         spawn_local(async move {
-            if let Ok(users) = api_get::<Vec<UserSummary>>("/api/hub/chat/users").await {
-                let _ = mention_users.try_set(users);
+            match api_get::<Vec<UserSummary>>("/api/hub/chat/users").await {
+                Ok(users) => {
+                    let _ = mention_users.try_set(users);
+                }
+                Err(err) => {
+                    let _ = mention_users_error.try_set(Some(err.message));
+                }
             }
         });
     };
@@ -1617,6 +1642,7 @@ pub fn DiscussPage() -> impl IntoView {
     };
 
     let hydrate_main_draft = move |slug: &str| {
+        drafted_channel.set(Some(slug.to_string()));
         if let Some(preserved) = preserved_draft_once.get_untracked() {
             preserved_draft_once.set(None);
             keep_media_once.set(false);
@@ -2311,12 +2337,14 @@ pub fn DiscussPage() -> impl IntoView {
             let target = channels.with_untracked(|list| {
                 draft_channel(&draft.channel, list, channels_loaded.get_untracked())
             });
-            keep_media_once.set(true);
+            let active = active_channel.get_untracked();
+            // The link may have put the page on this channel already, with its draft still to load.
+            keep_media_once.set(drafted_channel.with_untracked(|drafted| {
+                channel_draft_pending(&target, &active, drafted.as_deref())
+            }));
             composer_media.set(Some(draft.media_ref));
-            if active_channel.get_untracked() != target {
+            if active != target {
                 active_channel.set(target);
-            } else {
-                keep_media_once.set(false);
             }
             ctx.discuss_draft.set(None);
             schedule_main_draft_push();
@@ -3511,12 +3539,11 @@ pub fn DiscussPage() -> impl IntoView {
     };
 
     let stream_state = Memo::new(move |_| {
-        let empty = messages.with(|m| m.is_empty());
-        match (empty, loading_messages.get()) {
-            (false, _) => StreamState::List,
-            (true, true) => StreamState::Skeleton,
-            (true, false) => StreamState::Empty,
-        }
+        stream_state_for(
+            messages.with(|m| m.is_empty()),
+            loading_messages.get(),
+            chat_error.with(Option::is_some),
+        )
     });
 
     // ---- Per-message pieces shared by the main stream and thread replies ----
@@ -5276,6 +5303,7 @@ pub fn DiscussPage() -> impl IntoView {
                             </div>
                         }
                         .into_any(),
+                        StreamState::Failed => ().into_any(),
                         StreamState::Empty => view! {
                             <EmptyState
                                 icon=IconName::MessageSquare
@@ -5507,6 +5535,26 @@ pub fn DiscussPage() -> impl IntoView {
                             }
                             let body = composer_body.get();
                             let (_, q) = active_mention_query(&body)?;
+                            if let Some(err) = mention_users_error.get() {
+                                return Some(view! {
+                                    <div class="mh-mention-popover">
+                                        <Callout tone="bad" title="Couldn't load members" body=err>
+                                            <button
+                                                type="button"
+                                                class="af-v2-btn af-v2-btn--sm"
+                                                data-variant="ghost"
+                                                on:click=move |_| {
+                                                    fetch_mention_users();
+                                                    focus_by_id("discuss-composer-input");
+                                                }
+                                            >
+                                                <Icon name=IconName::RefreshCw class="af-icon--sm" />
+                                                <span>"Retry"</span>
+                                            </button>
+                                        </Callout>
+                                    </div>
+                                }.into_any());
+                            }
                             let self_id = viewer_id_untracked();
                             let candidates: Vec<UserSummary> = mention_users
                                 .get()
@@ -5563,6 +5611,7 @@ pub fn DiscussPage() -> impl IntoView {
                                             .collect_view()}
                                     </div>
                                 }
+                                .into_any()
                             })
                         }}
 
@@ -6700,13 +6749,14 @@ mod tests {
     use mchub_models::{ChannelSummary, ChatMessage, UserSummary, MAX_SEARCH_QUERY_CHARS};
 
     use super::{
-        apply_search_page, channel_jump_target, channel_list_state, classify_search_error,
-        classify_search_hit, draft_channel, excerpt_around_match, extract_discuss_thread_id,
-        extract_retry_seconds, format_search_count_summary, mask_spoilers_for_snippet,
-        next_thread_limit, primary_jump_target, resolve_search_channel_meta, search_result_step,
-        should_clear_stale_thread, split_highlight_spans, strip_thread_query, thread_jump_target,
+        apply_search_page, channel_draft_pending, channel_jump_target, channel_list_state,
+        classify_search_error, classify_search_hit, draft_channel, excerpt_around_match,
+        extract_discuss_thread_id, extract_retry_seconds, format_search_count_summary,
+        mask_spoilers_for_snippet, next_thread_limit, primary_jump_target,
+        resolve_search_channel_meta, search_result_step, should_clear_stale_thread,
+        split_highlight_spans, stream_state_for, strip_thread_query, thread_jump_target,
         ChannelListState, ChatSearchError, SearchHitKind, SearchJumpTarget, SearchScope,
-        INITIAL_THREAD_REPLY_LIMIT, MAX_THREAD_REPLY_LIMIT,
+        StreamState, INITIAL_THREAD_REPLY_LIMIT, MAX_THREAD_REPLY_LIMIT,
     };
     use crate::api::{build_chat_search_url, ApiErr, ChatSearchResponse, CHAT_SEARCH_MAX_OFFSET};
     use crate::icons::IconName;
@@ -7167,6 +7217,25 @@ mod tests {
             ChannelListState::Ready,
             "a failed refresh keeps the list already on screen"
         );
+    }
+
+    #[test]
+    fn a_failed_channel_does_not_look_like_an_empty_one() {
+        assert_eq!(stream_state_for(true, false, true), StreamState::Failed);
+        assert_eq!(stream_state_for(true, false, false), StreamState::Empty);
+        assert_eq!(stream_state_for(true, true, false), StreamState::Skeleton);
+        // Messages already on screen stay there when a refresh fails.
+        assert_eq!(stream_state_for(false, false, true), StreamState::List);
+    }
+
+    #[test]
+    fn an_attached_title_outlives_the_first_draft_load() {
+        // "Chat about …" opens Discuss on the title's channel before any draft has loaded.
+        assert!(channel_draft_pending("tv", "tv", None));
+        assert!(channel_draft_pending("tv", "tv", Some("movies")));
+        assert!(channel_draft_pending("tv", "movies", Some("movies")));
+        // Nothing left to load: holding on would carry the title into the next channel.
+        assert!(!channel_draft_pending("tv", "tv", Some("tv")));
     }
 
     #[test]

@@ -146,6 +146,21 @@ async fn login_user(
     (cookie, session)
 }
 
+/// Waits until every alert raised so far was delivered, or its failure recorded. A request that
+/// raises an alert takes `outbox_worker_lock` before it answers, and the worker keeps it until it
+/// is done. This only peeks: waiting in line for the lock would make the worker skip alerts.
+/// Only safe on the single-thread test runtime: the worker lets go of the lock between passes.
+async fn wait_for_alerts(state: &AppState) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while state.outbox_worker_lock.try_lock().is_err() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for the alert worker"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+}
+
 async fn connect_ws(
     srv: &TestServer,
     cookie: &str,
@@ -861,7 +876,7 @@ async fn issues_outage_latch_severity_ratelimit_vote_redirect_outbox_retry_and_s
         .await
         .expect("parse outage issue");
 
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    wait_for_alerts(&srv.state).await;
     assert_eq!(hook_state.outage_hits.load(Ordering::SeqCst), 1);
 
     // Flip Outage -> High -> Outage -> Normal -> Outage (4 changes allowed, 5th hits 429; 0 extra outage alerts!).
@@ -939,7 +954,7 @@ async fn issues_outage_latch_severity_ratelimit_vote_redirect_outbox_retry_and_s
             .status(),
         StatusCode::OK
     );
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    wait_for_alerts(&srv.state).await;
     assert_eq!(
         hook_state.outage_hits.load(Ordering::SeqCst),
         2,
@@ -1027,6 +1042,8 @@ async fn issues_outage_latch_severity_ratelimit_vote_redirect_outbox_retry_and_s
     assert_eq!(redirected_vote.vote_count, 2); // alex rolled up + sam redirected
 
     // 3. L-07: Transient webhook failure leaves vote-threshold alert pending and retry delivers it.
+    // The redirected vote reached the threshold too: let that alert out before the webhook fails.
+    wait_for_alerts(&srv.state).await;
     hook_state.fail_next.store(true, Ordering::SeqCst);
     let votes_before = hook_state.vote_hits.load(Ordering::SeqCst);
 
@@ -1067,7 +1084,7 @@ async fn issues_outage_latch_severity_ratelimit_vote_redirect_outbox_retry_and_s
             StatusCode::OK
         );
     }
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    wait_for_alerts(&srv.state).await;
     assert_eq!(hook_state.vote_hits.load(Ordering::SeqCst), votes_before);
 
     // Now the webhook recovers; backdate retry timestamp so outbox tick runs immediately.
@@ -1442,7 +1459,7 @@ async fn jellyfin_home_cache_ingest_invalidation_image_streaming_and_media_endpo
     })
     .await;
     let client = reqwest::Client::new();
-    let (cookie, _) = login_user(&client, &srv, "tester", "secret").await;
+    let (cookie, session) = login_user(&client, &srv, "tester", "secret").await;
 
     // 1. First /media/home hits Jellyfin concurrently (including /LiveTv/Programs) and caches response.
     let home1: MediaHomeResponse = client
@@ -1489,8 +1506,22 @@ async fn jellyfin_home_cache_ingest_invalidation_image_streaming_and_media_endpo
         .await
         .expect("ingest webhook");
     assert_eq!(ingest_resp.status(), StatusCode::ACCEPTED);
-    tokio::time::sleep(Duration::from_millis(80)).await;
     let _ = srv.state.just_added_batcher.flush_all(&srv.state).await;
+    // The batcher's own task may have taken the batch first and still be publishing it. The limit
+    // stays below the 20 s after which the cache entry expires by itself.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while srv
+        .state
+        .media_home_cache
+        .get_fresh(&session.user.id)
+        .is_some()
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "ingest did not invalidate the home cache"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
 
     let _home3: MediaHomeResponse = client
         .get(srv.url("/api/hub/media/home"))
