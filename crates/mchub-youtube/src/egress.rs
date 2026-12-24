@@ -174,6 +174,16 @@ impl Resolve for FilteringResolver {
     }
 }
 
+/// Finds no host at all.
+struct NoHosts;
+
+impl Resolve for NoHosts {
+    fn resolve(&self, name: Name) -> Resolving {
+        let refusal = format!("{} is out of reach", name.as_str());
+        Box::pin(async move { Err(refusal.into()) })
+    }
+}
+
 fn googlevideo_host_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -417,6 +427,16 @@ pub fn build_playlist_client(family: EgressFamily) -> Result<reqwest::Client, Yo
         .redirect(googlevideo_redirects())
         .build()
         .map_err(|e| YouTubeError::Network(format!("build playlist client: {e}")))
+}
+
+/// A client that reaches nothing, for engines with a scripted YouTube.
+pub fn build_offline_client() -> Result<reqwest::Client, YouTubeError> {
+    reqwest::Client::builder()
+        .dns_resolver(Arc::new(NoHosts))
+        .https_only(true)
+        .no_proxy()
+        .build()
+        .map_err(|e| YouTubeError::Network(format!("build offline client: {e}")))
 }
 
 #[cfg(test)]

@@ -762,13 +762,15 @@ fn wire_visitor_session(engine: &YouTubeEngine, cache: &TubeCache) {
 }
 
 impl TubeService {
-    /// Builds every component; performs no network I/O. The PO-token helper is only looked up
-    /// here: `pot_helper::run_pot_helper` starts it.
+    /// Builds every component around one engine: `engine`, or without it the one `config` asks
+    /// for. Performs no network I/O. The PO-token helper is only looked up here:
+    /// `pot_helper::run_pot_helper` starts it.
     pub fn new(
         config: &Config,
         db: Db,
         crypto: Crypto,
         http: reqwest::Client,
+        engine: Option<YouTubeEngine>,
     ) -> anyhow::Result<Self> {
         let tube_cfg = &config.tube;
         let cache = TubeCache::open(&config.data_dir)
@@ -777,13 +779,16 @@ impl TubeService {
         let thumbs = ThumbDiskCache::open(&config.data_dir)
             .context("Failed to open tube thumbnail cache")?;
         let pot_helper = PotHelperStatus::detect(config);
-        let engine = build_engine(&TubeConfig {
-            pot_provider_url: pot_helper
-                .ready()
-                .map(|h| h.url())
-                .or_else(|| tube_cfg.pot_provider_url.clone()),
-            ..tube_cfg.clone()
-        })?;
+        let engine = match engine {
+            Some(engine) => engine,
+            None => build_engine(&TubeConfig {
+                pot_provider_url: pot_helper
+                    .ready()
+                    .map(|h| h.url())
+                    .or_else(|| tube_cfg.pot_provider_url.clone()),
+                ..tube_cfg.clone()
+            })?,
+        };
         wire_visitor_session(&engine, &cache);
         if config.demo_mode {
             if let Err(err) = demo::seed_demo_branding(&cache) {

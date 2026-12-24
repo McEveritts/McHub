@@ -21,6 +21,8 @@ use tokio::sync::watch;
 
 const VID: &str = "AbCdEfGhIjK";
 const RELATED: &str = "ZyXwVuTsRqP";
+/// A broadcast that only HLS can play.
+const ON_AIR: &str = "OnAirNowXyz";
 
 /// Answers at once and keeps a list of what it was asked.
 #[derive(Default)]
@@ -41,6 +43,7 @@ impl Transport for FakeYouTube {
         let endpoint = path.rsplit('/').next().unwrap_or_default().to_string();
         let body = request.body.unwrap_or_default();
         let answer = match endpoint.as_str() {
+            "player" if body["videoId"] == ON_AIR => on_air().to_string(),
             "player" => player(body["videoId"].as_str().unwrap()).to_string(),
             "next" => include_str!("../../mchub-youtube/tests/fixtures/next.json").to_string(),
             "timedtext" => "WEBVTT\n\n00:00.000 --> 00:01.000\nHello\n".to_string(),
@@ -88,6 +91,16 @@ fn player(video_id: &str) -> Value {
             ],
         },
     })
+}
+
+fn on_air() -> Value {
+    let mut answer = player(ON_AIR);
+    answer["videoDetails"]["isLive"] = json!(true);
+    answer["streamingData"] = json!({
+        "expiresInSeconds": "21540",
+        "hlsManifestUrl": format!("https://manifest.googlevideo.com/api/manifest/hls_variant/id/{ON_AIR}.1/sig/SECRET/file/index.m3u8"),
+    });
+    answer
 }
 
 /// SponsorBlock, DeArrow and Return YouTube Dislike, which answer once `open` is set.
@@ -178,7 +191,6 @@ async fn spawn_server(community_answers: bool) -> TestServer {
     config.demo_mode = false;
     config.tube.sponsorblock_api_url = services_url.clone();
     config.tube.dearrow_api_url = services_url.clone();
-    let mut state = AppState::new(config).unwrap();
 
     let youtube = Arc::new(FakeYouTube::default());
     let engine_config = YouTubeEngineConfig {
@@ -190,10 +202,10 @@ async fn spawn_server(community_answers: bool) -> TestServer {
     assert!(engine
         .visitor_session()
         .seed_visitor_data("CgtWaXNpdG9yMTIz", now));
+    let mut state = AppState::with_youtube(config, Some(engine)).unwrap();
     {
         let app = Arc::get_mut(&mut state).expect("nothing else holds the state yet");
         let tube = Arc::get_mut(&mut app.tube).expect("nor the tube service");
-        tube.engine = engine;
         tube.branding = mchub_server::tube::dearrow::BrandingClient::new(
             reqwest::Client::new(),
             &services_url,
@@ -412,6 +424,42 @@ async fn prefetching_yields_under_pressure_and_is_for_viewers_only() {
     assert_eq!(server.prefetch(VID).await, StatusCode::FORBIDDEN);
     let play = server.request(Method::GET, &format!("/api/hub/tube/play/{VID}"));
     assert_eq!(play.send().await.unwrap().status(), StatusCode::FORBIDDEN);
+}
+
+/// Extraction, HLS and media all have to know the same videos.
+#[tokio::test]
+async fn every_part_talks_to_the_same_youtube() {
+    let server = spawn_server(true).await;
+    let path = format!("/api/hub/tube/play/{ON_AIR}");
+    let play: TubeWatchResponse = server.get_json(&path).await;
+    let master = play.hls_url.expect("only HLS can play it");
+    let resp = server.request(Method::GET, &master).send().await.unwrap();
+    // The address is known without another extraction; the playlist itself is out of reach.
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    let error = resp.text().await.unwrap();
+    assert!(
+        error.contains("https://manifest.googlevideo.com"),
+        "{error}"
+    );
+    assert!(!error.contains("SECRET"), "{error}");
+    assert_eq!(server.youtube.count("player"), 1);
+
+    let resp = server
+        .request(
+            Method::GET,
+            &format!("/api/hub/tube/watch/{VID}/manifest.mpd"),
+        )
+        .send();
+    let mpd = resp.await.unwrap().text().await.unwrap();
+    let media = mpd.split("<BaseURL>").nth(1).unwrap();
+    let media = media.split("</BaseURL>").next().unwrap();
+    let resp = server
+        .request(Method::GET, media)
+        .header(reqwest::header::RANGE, "bytes=0-99")
+        .send();
+    assert!(resp.await.unwrap().status().is_server_error());
+    // Only the relay renews an address it could not read from.
+    assert!(server.youtube.count("player") <= 3);
 }
 
 #[tokio::test]

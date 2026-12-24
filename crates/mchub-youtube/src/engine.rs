@@ -4,8 +4,8 @@ mod extract;
 
 use crate::clients::{ClientProfile, ClientRegistry, ClientRole, DEFAULT_PLAYER_CHAIN};
 use crate::egress::{
-    build_innertube_client, build_media_client, build_playlist_client, validate_caption_url,
-    validate_hls_manifest_url, EgressFamily,
+    build_innertube_client, build_media_client, build_offline_client, build_playlist_client,
+    validate_caption_url, validate_hls_manifest_url, EgressFamily,
 };
 use crate::error::{most_severe, YouTubeError};
 use crate::formats::{
@@ -473,14 +473,30 @@ fn append_note(note: &mut Option<String>, text: String) {
 impl YouTubeEngine {
     /// Build the engine (no network I/O happens here).
     pub fn new(config: YouTubeEngineConfig) -> Result<Self, YouTubeError> {
-        let http = build_innertube_client(config.egress_family)?;
-        Self::with_transport(config, Arc::new(HttpTransport(http)))
+        let family = config.egress_family;
+        Self::build(
+            config,
+            Arc::new(HttpTransport(build_innertube_client(family)?)),
+            build_media_client(family)?,
+            build_playlist_client(family)?,
+        )
     }
 
-    /// An engine that sends its InnerTube requests through `transport`.
+    /// An engine for tests, with a scripted YouTube behind `transport`. Media and playlists do
+    /// not go through it and are out of reach, so such an engine never opens a connection.
     pub fn with_transport(
         config: YouTubeEngineConfig,
         transport: Arc<dyn Transport>,
+    ) -> Result<Self, YouTubeError> {
+        let offline = build_offline_client()?;
+        Self::build(config, transport, offline.clone(), offline)
+    }
+
+    fn build(
+        config: YouTubeEngineConfig,
+        transport: Arc<dyn Transport>,
+        media_http: reqwest::Client,
+        playlist_http: reqwest::Client,
     ) -> Result<Self, YouTubeError> {
         let registry = ClientRegistry::load(config.clients_override_file.as_deref())?;
         let gate = Arc::new(PolitenessGate::new(
@@ -492,8 +508,6 @@ impl YouTubeEngine {
         }
         gate.register_client(&registry.metadata_profile()?.key);
         let visitor = Arc::new(VisitorSessionManager::new());
-        let media_http = build_media_client(config.egress_family)?;
-        let playlist_http = build_playlist_client(config.egress_family)?;
         let mut jsc = JscSolver::new(config.jsc_mode)?;
         if let Some(exe) = &config.jsc_worker_exe {
             jsc = jsc.with_worker_exe(exe.clone());
