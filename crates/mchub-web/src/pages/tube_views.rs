@@ -14,7 +14,7 @@ use leptos::ev;
 use leptos::prelude::*;
 use mchub_models::{
     MediaKind, MediaRef, SponsorAction, TubeArchiveJob, TubeArchiveRequest, TubeArchiveStatus,
-    TubeChannelDetail, TubeChannelGroup, TubeChannelGroupRequest, TubeChannelSummary,
+    TubeBranding, TubeChannelDetail, TubeChannelGroup, TubeChannelGroupRequest, TubeChannelSummary,
     TubeCodecPref, TubeComment, TubeCommentsResponse, TubeCreatePlaylistRequest, TubeFeedHealth,
     TubeFeedResponse, TubeForYouItem, TubeForYouReason, TubeForYouResponse, TubeHistoryResponse,
     TubeImportHistoryEntry, TubeImportResult, TubeImportReview, TubeImportReviewCreateRequest,
@@ -39,6 +39,7 @@ use crate::api::{
 use crate::components::{Callout, EmptyState};
 use crate::icons::{Icon, IconName};
 use crate::pages::tube_import::PendingImportNotice;
+use crate::tube::branding::LateBranding;
 use crate::tube::importer::{
     chunk_history_batches, parse_import, TubeImportData, TubeImportParsed, IMPORT_MAX_BATCH_BYTES,
     IMPORT_MAX_BATCH_ITEMS,
@@ -890,6 +891,9 @@ pub(crate) fn VideoCard(
     #[prop(optional)] playlist_id: Option<String>,
     #[prop(optional)] compact: bool,
     #[prop(optional)] suggestion: Option<Suggestion>,
+    /// On a page of one channel or playlist, which shows everything whatever the filters say.
+    #[prop(optional)]
+    unfiltered: bool,
 ) -> impl IntoView {
     let app = crate::app();
     let tube = tube();
@@ -899,7 +903,11 @@ pub(crate) fn VideoCard(
     });
     let mode = Memo::new(move |_| tube.prefs.with(|e| e.prefs.filters.watched));
     let watched = Memo::new(move |_| progress.get().is_some_and(|f| f >= 0.9));
-    let hidden = Memo::new(move |_| mode.get() == TubeWatchedMode::Hide && watched.get());
+    let branding = late_branding(&video);
+    let hidden = Memo::new(move |_| {
+        mode.get() == TubeWatchedMode::Hide && watched.get()
+            || !unfiltered && branding.with(|b| b.as_ref().is_some_and(|b| b.filtered))
+    });
     let dimmed = Memo::new(move |_| mode.get() == TubeWatchedMode::Dim && watched.get());
     let rejected = Memo::new({
         let id = video.video_id.clone();
@@ -919,12 +927,33 @@ pub(crate) fn VideoCard(
                 compact,
                 progress,
                 dimmed,
+                branding,
                 suggestion.clone(),
             )
             .into_any()
         })
     }
 }
+
+/// The community title and thumbnail of a card that was sent before they were known.
+fn late_branding(video: &TubeVideoSummary) -> Memo<Option<TubeBranding>> {
+    let late = use_context::<LateBranding>().filter(|_| video.branding_pending);
+    if let Some(late) = late {
+        late.ask(&video.video_id);
+    }
+    let id = video.video_id.clone();
+    Memo::new(move |_| late.and_then(|late| late.get(&id)))
+}
+
+/// `srcset` for a thumbnail shown larger than its 320 pixels, or on a sharper screen. Only YouTube's
+/// own thumbnails come in two sizes.
+fn thumb_srcset(url: &str) -> Option<String> {
+    let resizable = url.starts_with("/api/hub/tube/img/vi/") && url.contains("?sig=");
+    resizable.then(|| format!("{url} 320w, {url}&q=sd 640w"))
+}
+
+/// Browsers that know `auto` use the width the lazy image really has.
+const THUMB_SIZES: &str = "auto, (max-width: 640px) 100vw, 320px";
 
 #[allow(clippy::too_many_arguments)]
 fn video_card_body(
@@ -935,18 +964,26 @@ fn video_card_body(
     compact: bool,
     progress: Memo<Option<f64>>,
     dimmed: Memo<bool>,
+    branding: Memo<Option<TubeBranding>>,
     suggestion: Option<Suggestion>,
 ) -> impl IntoView {
     let href = video_watch_href(&video, playlist_id.as_deref());
     let channel_href = tube_channel_href(&video.channel_id);
-    let title = Signal::derive({
+    let shown = Memo::new({
         let v = video.clone();
-        move || tube.display_title(&v)
+        move |_| {
+            let mut v = v.clone();
+            if let Some(late) = branding.get() {
+                v.dearrow_title = late.title;
+                v.dearrow_thumbnail_url = late.thumbnail_url;
+            }
+            (tube.display_title(&v), tube.display_thumb(&v))
+        }
     });
-    let thumb = Signal::derive({
-        let v = video.clone();
-        move || tube.display_thumb(&v)
-    });
+    let title = Signal::derive(move || shown.with(|(title, _)| title.clone()));
+    let thumb = Signal::derive(move || shown.with(|(_, thumb)| thumb.clone()));
+    // Shorts are framed differently in the larger size, and beside the player 320 pixels are enough.
+    let larger_thumb = !compact && video.kind != TubeVideoKind::Short;
     let badge = card_badge(&video);
     let meta = meta_line([views_text(video.views), video.published_text.clone()]);
     let kind = video.kind.as_str();
@@ -1025,12 +1062,15 @@ fn video_card_body(
                     aria-hidden="true"
                     on:click=go(app, href.clone())
                 >
+                    // `src` last: Safari and Firefox start loading as soon as it is set.
                     <img
                         class="mh-tube-thumb-img"
-                        src=move || thumb.get()
-                        alt=""
                         loading="lazy"
                         decoding="async"
+                        sizes=THUMB_SIZES
+                        srcset=move || larger_thumb.then(|| thumb_srcset(&thumb.get())).flatten()
+                        src=move || thumb.get()
+                        alt=""
                     />
                     {badge}
                     {move || {
@@ -1330,9 +1370,11 @@ fn RemotePlaylistCard(
     }
 }
 
-fn search_item_view(item: TubeSearchItem) -> AnyView {
+fn search_item_view(item: TubeSearchItem, unfiltered: bool) -> AnyView {
     match item {
-        TubeSearchItem::Video(video) => view! { <VideoCard video=video /> }.into_any(),
+        TubeSearchItem::Video(video) => {
+            view! { <VideoCard video=video unfiltered=unfiltered /> }.into_any()
+        }
         TubeSearchItem::Channel(channel) => view! { <ChannelCard channel=channel /> }.into_any(),
         TubeSearchItem::Playlist(playlist) => {
             view! { <RemotePlaylistCard playlist=playlist /> }.into_any()
@@ -1998,7 +2040,7 @@ fn PersonalPicks(refresh: RwSignal<u32>) -> impl IntoView {
         }}
         <div class=move || layout_class(layout.get())>
             <For each=move || pager.items.get() key=|i| i.video.video_id.clone() let:item>
-                <VideoCard video=item.video suggestion=Suggestion::for_you(item.reason) />
+                <VideoCard video=item.video suggestion=Suggestion::for_you(item.reason) unfiltered=true />
             </For>
         </div>
         {pager_footer(pager, more, retry)}
@@ -3168,7 +3210,7 @@ pub(crate) fn SearchView(view: Memo<TubeView>) -> impl IntoView {
             }}
             <div class="mh-tube-list">
                 <For each=move || pager.items.get() key=search_item_key let:item>
-                    {search_item_view(item)}
+                    {search_item_view(item, false)}
                 </For>
             </div>
             {pager_footer(pager, move || fetch(true), move || fetch(false))}
@@ -3351,7 +3393,7 @@ pub(crate) fn ChannelView(view: Memo<TubeView>) -> impl IntoView {
                     }}
                     <div class=move || layout_class(layout.get())>
                         <For each=move || pager.items.get() key=search_item_key let:item>
-                            {search_item_view(item)}
+                            {search_item_view(item, true)}
                         </For>
                     </div>
                     {pager_footer(pager, move || fetch(true), move || fetch(false))}
@@ -4100,7 +4142,7 @@ fn RemotePlaylistView(id: Memo<String>) -> impl IntoView {
         }}
         <div class="mh-tube-list">
             <For each=move || pager.items.get() key=|v| v.video_id.clone() let:video>
-                <VideoCard video=video playlist_id=id.get_untracked() />
+                <VideoCard video=video playlist_id=id.get_untracked() unfiltered=true />
             </For>
         </div>
         {pager_footer(pager, move || fetch(true), move || fetch(false))}
@@ -5987,6 +6029,19 @@ mod tests {
             "3f2504e0x4f89-41d3-9a0c-0305e82c3301"
         ));
         assert!(!is_local_playlist_id(""));
+    }
+
+    #[test]
+    fn only_youtubes_own_thumbnails_have_a_larger_size() {
+        assert_eq!(
+            thumb_srcset("/api/hub/tube/img/vi/mcdAurora01?sig=abc").as_deref(),
+            Some(
+                "/api/hub/tube/img/vi/mcdAurora01?sig=abc 320w, \
+                 /api/hub/tube/img/vi/mcdAurora01?sig=abc&q=sd 640w"
+            )
+        );
+        assert_eq!(thumb_srcset("/api/hub/tube/img/remote/x?sig=abc"), None);
+        assert_eq!(thumb_srcset(""), None);
     }
 
     #[test]

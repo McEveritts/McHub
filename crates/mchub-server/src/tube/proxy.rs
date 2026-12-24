@@ -6,13 +6,10 @@
 
 use super::demo;
 use super::media_cache::{Intent, MediaFetchError, Upstream};
+use super::now_unix;
 use super::ranges::MediaFile;
 use super::relay::{Relay, Wanted};
 use super::service::{blocking, TubeAuthUser, TubeStreamBusy, TubeStreamPermit};
-use super::{
-    decode_remote_img_ref, now_unix, verify_img_sig, IMG_KIND_DEMO_AVATAR, IMG_KIND_DEMO_BANNER,
-    IMG_KIND_REMOTE, IMG_KIND_VIDEO,
-};
 use crate::crypto::Crypto;
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
@@ -26,12 +23,11 @@ use bytes::Bytes;
 use futures::stream::BoxStream;
 use futures::StreamExt;
 use mchub_models::is_valid_yt_video_id;
-use mchub_youtube::{validate_yt_image_url, Lane, MediaFormat, YouTubeError};
+use mchub_youtube::{Lane, MediaFormat, YouTubeError};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::sync::Arc;
-use std::time::Duration;
 use tokio::sync::watch;
 
 /// Route prefix of the sealed format stream proxy.
@@ -42,14 +38,7 @@ pub const CAPTIONS_ROUTE_PREFIX: &str = "/api/hub/tube/captions";
 pub const SEALED_FORMAT_TTL_SECS: i64 = 12 * 3_600;
 /// Container types a sealed format may be served as (never sniffed from upstream).
 pub const STREAM_MIME_ALLOWLIST: [&str; 4] = ["video/mp4", "video/webm", "audio/mp4", "audio/webm"];
-/// Remote image types the image proxy relays (SVG is never accepted from upstream).
-pub const IMG_MIME_ALLOWLIST: [&str; 4] = ["image/jpeg", "image/webp", "image/png", "image/avif"];
-/// Largest proxied remote image.
-pub const MAX_PROXIED_IMAGE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SEALED_CHARS: usize = 8 * 1024;
-const IMAGE_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
-const SVG_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
-const IMMUTABLE_IMG_CACHE: &str = "public, max-age=604800, immutable";
 const FORMAT_TOKEN_KIND: &str = "fmt";
 
 // =============================================================================================
@@ -572,205 +561,6 @@ fn caption_error(err: YouTubeError) -> MediaFetchError {
 }
 
 // =============================================================================================
-// GET /img/{kind}/{id}?sig=...
-// =============================================================================================
-
-#[derive(Debug, Default, Deserialize)]
-pub struct ImageQuery {
-    #[serde(default)]
-    pub sig: Option<String>,
-    #[serde(default)]
-    pub q: Option<String>,
-}
-
-/// Magic-byte sniffing for the remote image allowlist.
-pub fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        Some("image/jpeg")
-    } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        Some("image/png")
-    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        Some("image/webp")
-    } else if bytes.len() >= 12
-        && &bytes[4..8] == b"ftyp"
-        && matches!(&bytes[8..12], b"avif" | b"avis")
-    {
-        Some("image/avif")
-    } else {
-        None
-    }
-}
-
-fn image_response(bytes: Bytes, content_type: &'static str) -> Response {
-    let mut resp = (StatusCode::OK, bytes).into_response();
-    let h = resp.headers_mut();
-    h.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-    h.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static(IMMUTABLE_IMG_CACHE),
-    );
-    h.insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
-    resp
-}
-
-fn svg_response(svg: String) -> Response {
-    let mut resp = (StatusCode::OK, svg).into_response();
-    let h = resp.headers_mut();
-    h.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("image/svg+xml"),
-    );
-    h.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static(IMMUTABLE_IMG_CACHE),
-    );
-    h.insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
-    h.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(SVG_CSP),
-    );
-    resp
-}
-
-async fn fetch_remote_image(
-    state: &AppState,
-    upstream: &str,
-) -> Result<(Bytes, &'static str), u16> {
-    let resp = state
-        .tube
-        .engine
-        .media_http()
-        .get(upstream)
-        .header("Accept", "image/avif,image/webp,image/png,image/jpeg")
-        .timeout(IMAGE_FETCH_TIMEOUT)
-        .send()
-        .await
-        .map_err(|_| 502u16)?;
-    let status = resp.status();
-    if status == reqwest::StatusCode::NOT_FOUND {
-        return Err(404);
-    }
-    if !status.is_success() {
-        return Err(502);
-    }
-    let declared = resp
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(';').next())
-        .map(|v| v.trim().to_ascii_lowercase())
-        .unwrap_or_default();
-    if !IMG_MIME_ALLOWLIST.contains(&declared.as_str()) {
-        return Err(502);
-    }
-    if resp
-        .content_length()
-        .is_some_and(|len| len > MAX_PROXIED_IMAGE_BYTES as u64)
-    {
-        return Err(502);
-    }
-    let mut buf = Vec::new();
-    let mut body = resp.bytes_stream();
-    while let Some(item) = body.next().await {
-        let chunk = item.map_err(|_| 502u16)?;
-        if buf.len() + chunk.len() > MAX_PROXIED_IMAGE_BYTES {
-            return Err(502);
-        }
-        buf.extend_from_slice(&chunk);
-    }
-    let sniffed = sniff_image_mime(&buf).ok_or(502u16)?;
-    Ok((Bytes::from(buf), sniffed))
-}
-
-async fn cached_or_fetch_image(
-    state: &AppState,
-    cache_key: &str,
-    upstream: &str,
-) -> Result<Response, u16> {
-    if let Some(bytes) = state.tube.thumbs.get(cache_key).await {
-        if let Some(mime) = sniff_image_mime(&bytes) {
-            return Ok(image_response(bytes, mime));
-        }
-    }
-    let (bytes, mime) = fetch_remote_image(state, upstream).await?;
-    if let Err(err) = state.tube.thumbs.put(cache_key, bytes.clone()).await {
-        tracing::debug!(error = %err, "Failed to cache proxied image");
-    }
-    Ok(image_response(bytes, mime))
-}
-
-fn image_error(status: u16) -> Response {
-    match status {
-        404 => ApiError::NotFound("Image not found".into()).into_response(),
-        _ => ApiError::BadGateway("Image unavailable".into()).into_response(),
-    }
-}
-
-/// `GET /api/hub/tube/img/{kind}/{id}?sig=...[&q=mq|hq|maxres]`: cookie-free signed images.
-pub async fn image_handler(
-    State(state): State<Arc<AppState>>,
-    Path((kind, id)): Path<(String, String)>,
-    Query(query): Query<ImageQuery>,
-) -> Response {
-    let sig = query.sig.as_deref().unwrap_or_default();
-    if sig.is_empty() || !verify_img_sig(&state.crypto, &kind, &id, sig) {
-        return ApiError::Forbidden("Invalid image signature".into()).into_response();
-    }
-    match kind.as_str() {
-        IMG_KIND_DEMO_AVATAR | IMG_KIND_DEMO_BANNER => match demo::demo_image_svg(&kind, &id) {
-            Some(svg) => svg_response(svg),
-            None => ApiError::NotFound("Image not found".into()).into_response(),
-        },
-        IMG_KIND_VIDEO => {
-            if !is_valid_yt_video_id(&id) {
-                return ApiError::BadRequest("Invalid YouTube video id".into()).into_response();
-            }
-            if demo::is_demo_video(&id) {
-                return match demo::demo_image_svg(&kind, &id) {
-                    Some(svg) => svg_response(svg),
-                    None => ApiError::NotFound("Image not found".into()).into_response(),
-                };
-            }
-            let quality = match query.q.as_deref().map(str::trim) {
-                Some("hq") => "hq",
-                Some("maxres") => "maxres",
-                _ => "mq",
-            };
-            let upstream = format!("https://i.ytimg.com/vi/{id}/{quality}default.jpg");
-            if validate_yt_image_url(&upstream).is_err() {
-                return ApiError::BadRequest("Invalid image".into()).into_response();
-            }
-            match cached_or_fetch_image(&state, &format!("vi/{id}/{quality}"), &upstream).await {
-                Ok(resp) => resp,
-                Err(404) if quality == "maxres" => {
-                    let fallback = format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg");
-                    cached_or_fetch_image(&state, &format!("vi/{id}/hq"), &fallback)
-                        .await
-                        .unwrap_or_else(image_error)
-                }
-                Err(status) => image_error(status),
-            }
-        }
-        IMG_KIND_REMOTE => {
-            let Some(upstream) = decode_remote_img_ref(&id) else {
-                return ApiError::BadRequest("Invalid image reference".into()).into_response();
-            };
-            match cached_or_fetch_image(&state, &format!("r/{upstream}"), &upstream).await {
-                Ok(resp) => resp,
-                Err(status) => image_error(status),
-            }
-        }
-        _ => ApiError::NotFound("Image not found".into()).into_response(),
-    }
-}
-
-// =============================================================================================
 // GET /demo-media/{video_id}[/{asset}]
 // =============================================================================================
 
@@ -988,33 +778,10 @@ mod tests {
         assert!(open_format(&crypto, &String::from_utf8(tampered).unwrap()).is_none());
     }
 
-    #[test]
-    fn sniffs_allowlisted_images_only() {
-        assert_eq!(
-            sniff_image_mime(&[0xFF, 0xD8, 0xFF, 0xE0]),
-            Some("image/jpeg")
-        );
-        assert_eq!(
-            sniff_image_mime(b"\x89PNG\r\n\x1a\nrest"),
-            Some("image/png")
-        );
-        assert_eq!(
-            sniff_image_mime(b"RIFF\0\0\0\0WEBPVP8 "),
-            Some("image/webp")
-        );
-        assert_eq!(
-            sniff_image_mime(b"\0\0\0\x1cftypavif\0\0"),
-            Some("image/avif")
-        );
-        assert_eq!(
-            sniff_image_mime(b"<svg xmlns='http://www.w3.org/2000/svg'/>"),
-            None
-        );
-    }
-
     use crate::tube::ranges::fake::{FakeFile, FakeUpstream, Step};
     use crate::tube::relay::tests::{setup, upstream};
     use crate::tube::service::TubeStreamGuard;
+    use std::time::Duration;
 
     /// One viewer with one streaming slot.
     struct Player {

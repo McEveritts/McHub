@@ -27608,9 +27608,9 @@ html[data-theme="light"] .mh-tube-settings-card :is(.af-v2-input, .af-v2-select)
   font-variant-numeric: tabular-nums;
 }
 
+/* Plain blocks: a flex column measures all its rows again whenever one of them comes into view,
+   which is slow with thousands of channels. */
 .mh-tube-subs-list {
-  display: flex;
-  flex-direction: column;
   min-width: 0;
   border: 1px solid var(--af-v2-border-subtle);
   border-radius: var(--af-radius-lg);

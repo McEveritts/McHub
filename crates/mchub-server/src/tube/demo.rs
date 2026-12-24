@@ -838,6 +838,7 @@ fn video_summary(crypto: &Crypto, video: &DemoVideo, now: i64) -> TubeVideoSumma
         is_members_only: video.members_only,
         watched_secs: None,
         completed: false,
+        branding_pending: false,
     }
 }
 

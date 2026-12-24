@@ -181,6 +181,11 @@ impl CompiledTubeFilters {
             .any(|re| texts.iter().any(|t| !t.is_empty() && re.is_match(t)))
     }
 
+    /// Whether a title alone is reason enough to hide a video.
+    pub fn hides_title(&self, title: &str) -> bool {
+        self.text_matches(&[title])
+    }
+
     /// Whether a video should be hidden. `watched` is the viewer's progress mark, if any.
     pub fn hides_video(&self, video: &TubeVideoSummary, watched: Option<&TubeWatchedMark>) -> bool {
         match video.kind {

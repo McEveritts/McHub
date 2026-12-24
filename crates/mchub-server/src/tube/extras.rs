@@ -17,13 +17,10 @@ use mchub_youtube::limits::Flight;
 use mchub_youtube::SingleFlight;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Semaphore;
 use tokio::time::{timeout_at, Instant};
 
 /// How long a page waits for all of this together once the video itself is ready.
 pub const EXTRAS_BUDGET: Duration = Duration::from_millis(200);
-/// Lists of videos whose titles are looked up at the same time.
-const LISTS_AT_ONCE: usize = 8;
 
 /// The segments, or why there are none.
 type Segments = Result<Vec<SponsorSegment>, String>;
@@ -33,7 +30,6 @@ pub struct ExtrasFlights {
     segments: SingleFlight<String, Segments>,
     branding: SingleFlight<String, Option<DeArrowBranding>>,
     dislikes: SingleFlight<String, Option<u64>>,
-    lists: Arc<Semaphore>,
 }
 
 impl Default for ExtrasFlights {
@@ -42,7 +38,6 @@ impl Default for ExtrasFlights {
             segments: SingleFlight::new(),
             branding: SingleFlight::new(),
             dislikes: SingleFlight::new(),
-            lists: Arc::new(Semaphore::new(LISTS_AT_ONCE)),
         }
     }
 }
@@ -155,19 +150,4 @@ pub fn brand(
         let url = branding.thumbnail_url.as_deref();
         video.dearrow_thumbnail_url = url.and_then(|u| proxied_img_url(crypto, u));
     }
-}
-
-/// Looks up the titles of a list of videos, for at most [`EXTRAS_BUDGET`] of the caller's time.
-/// What takes longer is there for the next view.
-pub async fn look_up_list(state: &Arc<AppState>, ids: &[String]) {
-    let Ok(turn) = Arc::clone(&state.tube.extras.lists).try_acquire_owned() else {
-        return;
-    };
-    let (st, ids) = (Arc::clone(state), ids.to_vec());
-    let lookup = tokio::spawn(async move {
-        let _turn = turn;
-        let tube = &st.tube;
-        tube.branding.prefetch_dearrow(&ids, &tube.cache).await
-    });
-    let _goes_on = tokio::time::timeout(EXTRAS_BUDGET, lookup).await;
 }
