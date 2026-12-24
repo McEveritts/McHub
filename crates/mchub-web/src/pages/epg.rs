@@ -1,5 +1,6 @@
 //! `/epg`: Live TV Electronic Program Guide timetable & mobile channel agenda.
 
+use gloo_events::{EventListener, EventListenerOptions};
 use gloo_timers::callback::Interval;
 use gloo_timers::future::TimeoutFuture;
 use leptos::prelude::*;
@@ -45,6 +46,12 @@ const NOW_ON_DIVIDER_PX: f64 = 1.0;
 const CLOCK_TICK_MS: u32 = 30_000;
 const GRID_SCROLL_ID: &str = "mh-epg-grid-scroll";
 const DETAIL_CLOSE_ID: &str = "epg-detail-close";
+/// Below this width the guide is a list of channel cards instead of the
+/// timetable. The stylesheet switches between them by the same query.
+const PHONE_LAYOUT_QUERY: &str = "(max-width: 599px)";
+/// A row counts as the one at the top while more than this much of it shows:
+/// the timetable's ruler (40px, 44px with large text) covers the rest.
+const TOP_ROW_INSET_PX: f64 = 48.0;
 /// Ruler geometry for keeping tick labels clear of the now pill (the current
 /// time, as calendars mark it), which shares their band: the pill's width, a
 /// tick label's inset and width, and the extra width a day badge adds.
@@ -554,6 +561,70 @@ fn tick_label_under_now_pill(
 /// guide and the pill's stem instead of running beside them.
 fn tick_line_under_now(tick_px: f64, now_px: f64) -> bool {
     (now_px - tick_px).abs() < TICK_LINE_MERGE_PX
+}
+
+fn element_by_id(id: &str) -> Option<web_sys::Element> {
+    web_sys::window()?.document()?.get_element_by_id(id)
+}
+
+/// The element that scrolls the channels, and the channels in it (rows of the
+/// timetable or phone cards), in order.
+fn channels_on_page(phone: bool) -> Option<(web_sys::Element, web_sys::NodeList)> {
+    let (scroller, channel) = if phone {
+        ("main-content", ".mh-epg-card")
+    } else {
+        (GRID_SCROLL_ID, ".mh-epg-row")
+    };
+    let scroller = element_by_id(scroller)?;
+    let channels = scroller.query_selector_all(channel).ok()?;
+    Some((scroller, channels))
+}
+
+/// The first of `count` rows, stacked in order, whose bottom edge lies below `top`.
+fn first_row_below(count: u32, top: f64, bottom_of: impl Fn(u32) -> f64) -> Option<u32> {
+    let (mut low, mut high) = (0, count);
+    while low < high {
+        let mid = low + (high - low) / 2;
+        if bottom_of(mid) > top {
+            high = mid;
+        } else {
+            low = mid + 1;
+        }
+    }
+    (low < count).then_some(low)
+}
+
+/// Which channel is at the top of the visible part.
+fn top_channel(phone: bool) -> Option<u32> {
+    let (scroller, channels) = channels_on_page(phone)?;
+    let top = scroller.get_bounding_client_rect().top() + TOP_ROW_INSET_PX;
+    first_row_below(channels.length(), top, |i| {
+        channels
+            .item(i)
+            .and_then(|row| row.dyn_into::<web_sys::Element>().ok())
+            .map_or(0.0, |row| row.get_bounding_client_rect().bottom())
+    })
+}
+
+/// Scroll channel `index` to the top of the visible part.
+fn scroll_to_channel(phone: bool, index: u32) {
+    let Some((scroller, channels)) = channels_on_page(phone) else {
+        return;
+    };
+    let Some(row) = channels
+        .item(index)
+        .and_then(|row| row.dyn_into::<web_sys::Element>().ok())
+    else {
+        return;
+    };
+    let covered = scroller
+        .query_selector(".mh-epg-ruler-row")
+        .ok()
+        .flatten()
+        .map_or(8.0, |ruler| ruler.get_bounding_client_rect().height());
+    let by =
+        row.get_bounding_client_rect().top() - scroller.get_bounding_client_rect().top() - covered;
+    scroller.set_scroll_top(scroller.scroll_top() + by.round() as i32);
 }
 
 fn scroll_grid_to_now(window_start_ms: f64, window_end_ms: f64, now_ms: f64) {
@@ -1078,15 +1149,21 @@ pub fn EpgPage() -> impl IntoView {
         fetch_guide(h, false);
     });
 
+    let scroll_to_now = move |now: f64| {
+        let hours = guide.with_untracked(|opt| {
+            let g = opt.as_ref()?;
+            iso_to_ms(&g.window_start).zip(iso_to_ms(&g.window_end))
+        });
+        if let Some((ws, we)) = hours {
+            scroll_grid_to_now(ws, we, now);
+        }
+    };
+
     let jump_to_now = move |_| {
         let now = js_sys::Date::now();
         now_ms.set(now);
         agenda_epoch.update(|n| *n = n.wrapping_add(1));
-        if let Some(ref g) = guide.get_untracked() {
-            if let (Some(ws), Some(we)) = (iso_to_ms(&g.window_start), iso_to_ms(&g.window_end)) {
-                scroll_grid_to_now(ws, we, now);
-            }
-        }
+        scroll_to_now(now);
         if let Some(mobile) = web_sys::window()
             .and_then(|w| w.document())
             .and_then(|d| d.get_element_by_id("mh-epg-mobile-list"))
@@ -1109,6 +1186,56 @@ pub fn EpgPage() -> impl IntoView {
         category.get() != EpgCategory::All || !search_query.get().trim().is_empty()
     });
 
+    // One layout is on the page at a time: the timetable, or the phone's cards.
+    let phone_query = web_sys::window()
+        .and_then(|w| w.match_media(PHONE_LAYOUT_QUERY).ok())
+        .flatten();
+    let phone = RwSignal::new(phone_query.as_ref().is_some_and(|q| q.matches()));
+    let phone_listener = StoredValue::new_local(phone_query.map(|query| {
+        let target = query.clone();
+        EventListener::new(&target, "change", move |_| {
+            let _ = phone.try_set(query.matches());
+        })
+    }));
+
+    // Where the reader is, to stay there when the layout changes: the channel at
+    // the top, and how far the timetable was scrolled sideways. Scroll events do
+    // not bubble, so the page's own scroller is heard on the way down.
+    let place = StoredValue::new(0u32);
+    let grid_left = StoredValue::new(None::<i32>);
+    let scroll_listener = StoredValue::new_local(web_sys::window().map(|window| {
+        let options = EventListenerOptions::run_in_capture_phase();
+        EventListener::new_with_options(&window, "scroll", options, move |_| {
+            if let Some(top) = phone.try_get_untracked().and_then(top_channel) {
+                place.set_value(top);
+            }
+        })
+    }));
+    on_cleanup(move || {
+        let _ = phone_listener.try_set_value(None);
+        let _ = scroll_listener.try_set_value(None);
+    });
+    Effect::new(move |was_phone: Option<bool>| {
+        let phone = phone.get();
+        if was_phone.is_some_and(|was| was != phone) {
+            let channel = place.get_value();
+            spawn_local(async move {
+                TimeoutFuture::new(0).await;
+                scroll_to_channel(phone, channel);
+                if let (Some(grid), Some(left)) =
+                    (element_by_id(GRID_SCROLL_ID), grid_left.try_get_value())
+                {
+                    match left {
+                        Some(left) => grid.set_scroll_left(left),
+                        None => scroll_to_now(js_sys::Date::now()),
+                    }
+                    let _ = grid_scrolled.try_set(grid.scroll_left() > 0);
+                }
+            });
+        }
+        phone
+    });
+
     // Re-fit edge copy at most once a frame: after the grid scrolls, resizes,
     // or renders a new set of rows.
     let fit_queued = StoredValue::new(false);
@@ -1125,6 +1252,7 @@ pub fn EpgPage() -> impl IntoView {
     crate::dialog::use_debounced_resize(120, queue_fit);
     Effect::new(move |_| {
         filtered_channels.track();
+        phone.track();
         spawn_local(async move {
             TimeoutFuture::new(0).await;
             queue_fit();
@@ -1529,17 +1657,16 @@ pub fn EpgPage() -> impl IntoView {
                     out
                 };
 
-                let rows_desktop = rows.clone();
-                let rows_mobile = rows;
-
-                view! {
-                    <>
+                if !phone.get() {
+                    view! {
                         <div class="af-v2-panel mh-epg-desktop" role="region" aria-label="TV timetable">
                             <div
                                 id=GRID_SCROLL_ID
                                 class="mh-epg-grid-scroll af-v2-scroll"
                                 on:scroll=move |ev| {
-                                    let scrolled = event_target::<web_sys::Element>(&ev).scroll_left() > 0;
+                                    let left = event_target::<web_sys::Element>(&ev).scroll_left();
+                                    grid_left.set_value(Some(left));
+                                    let scrolled = left > 0;
                                     if grid_scrolled.get_untracked() != scrolled {
                                         grid_scrolled.set(scrolled);
                                     }
@@ -1559,7 +1686,7 @@ pub fn EpgPage() -> impl IntoView {
                                     <div class="mh-epg-ruler-row">
                                         <div class="mh-epg-corner">
                                             <span class="mh-epg-corner-label">"Channels"</span>
-                                            <span class="mh-epg-corner-count">{rows_desktop.len()}</span>
+                                            <span class="mh-epg-corner-count">{rows.len()}</span>
                                         </div>
                                         <div
                                             class="mh-epg-ruler-track"
@@ -1639,7 +1766,7 @@ pub fn EpgPage() -> impl IntoView {
                                         </div>
                                     </div>
 
-                                    {rows_desktop
+                                    {rows
                                         .into_iter()
                                         .map(|row| {
                                             let ch = row.channel;
@@ -1899,7 +2026,10 @@ pub fn EpgPage() -> impl IntoView {
                                 </div>
                             </div>
                         </div>
-
+                    }
+                    .into_any()
+                } else {
+                    view! {
                         <div
                             id="mh-epg-mobile-list"
                             class="mh-epg-mobile"
@@ -1910,7 +2040,7 @@ pub fn EpgPage() -> impl IntoView {
                                 let _ = agenda_epoch.get();
                                 let _ = active_airing_key.get();
                                 let now = now_ms.get_untracked();
-                                rows_mobile
+                                rows
                                     .clone()
                                     .into_iter()
                                     .map(|row| {
@@ -2196,9 +2326,9 @@ pub fn EpgPage() -> impl IntoView {
                                     .collect_view()
                             }}
                         </div>
-                    </>
+                    }
+                    .into_any()
                 }
-                .into_any()
             }}
 
             <ProgramDetailModal selected=selected now_ms=now_ms />
@@ -2509,6 +2639,37 @@ mod tests {
         assert_eq!(news.len(), 1);
         assert_eq!(news[0].channel.id, "ch-nbc");
         assert!(filter_channels(&channels, EpgCategory::Live, "").is_empty());
+    }
+
+    #[test]
+    fn the_channel_at_the_top_is_found_among_rows_of_any_height() {
+        let bottoms = [100.0, 180.0, 400.0, 430.0, 700.0];
+        let find = |top: f64| first_row_below(5, top, |i| bottoms[i as usize]);
+        assert_eq!(find(-50.0), Some(0));
+        assert_eq!(find(99.0), Some(0));
+        assert_eq!(
+            find(100.0),
+            Some(1),
+            "a row that ends at the edge is out of view"
+        );
+        assert_eq!(find(399.0), Some(2));
+        assert_eq!(find(650.0), Some(4));
+        assert_eq!(find(700.0), None);
+        assert_eq!(first_row_below(0, 0.0, |_| unreachable!()), None);
+    }
+
+    #[test]
+    fn the_stylesheet_switches_layouts_at_the_same_width() {
+        let css = include_str!("../../../../styles/mchub.css");
+        let hides_timetable = css
+            .split(&format!("@media {PHONE_LAYOUT_QUERY} {{"))
+            .skip(1)
+            .filter_map(|block| block.split("\n@media").next())
+            .any(|rules| rules.contains(".mh-epg-desktop {\n    display: none;"));
+        assert!(
+            hides_timetable,
+            "the page must draw the layout the stylesheet shows"
+        );
     }
 
     #[test]
