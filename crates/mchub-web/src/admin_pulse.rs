@@ -20,7 +20,7 @@ use wasm_bindgen_futures::spawn_local;
 use crate::api::{
     api_delete, api_get, api_patch, api_post, api_post_empty, clean_display_name,
     encode_uri_component, fmt_date_time, fmt_relative_time, focus_by_id, get_json_cancellable,
-    humanize_transcode_reason, RequestCanceler,
+    humanize_transcode_reason, ApiErr, RequestCanceler,
 };
 use crate::components::{Callout, Chip, EmptyState, KpiTile};
 use crate::icons::{Icon, IconName};
@@ -797,6 +797,7 @@ pub fn AdminOpsDrawer(
     // Backups & Alerts state
     let backups_data = RwSignal::new(None::<BackupStatusResponse>);
     let ops_status = RwSignal::new(None::<OpsStatusResponse>);
+    let ops_status_error = RwSignal::new(None::<String>);
     let ops_loading = RwSignal::new(false);
     let ops_error = RwSignal::new(None::<String>);
     let backup_running = RwSignal::new(false);
@@ -1113,9 +1114,20 @@ pub fn AdminOpsDrawer(
         }
     });
 
+    let apply_ops_status = move |res: Result<OpsStatusResponse, ApiErr>| match res {
+        Ok(status) => {
+            ops_status_error.try_set(None);
+            ops_status.try_set(Some(status));
+        }
+        Err(err) => {
+            ops_status_error.try_set(Some(err.message));
+        }
+    };
+
     let load_backups_and_ops = move || {
         ops_loading.try_set(true);
         ops_error.try_set(None);
+        ops_status_error.try_set(None);
         spawn_local(async move {
             let (b_res, o_res) = futures::join!(
                 api_get::<BackupStatusResponse>("/api/hub/admin/backups"),
@@ -1130,9 +1142,7 @@ pub fn AdminOpsDrawer(
                     ops_error.try_set(Some(err.message));
                 }
             }
-            if let Ok(o) = o_res {
-                ops_status.try_set(Some(o));
-            }
+            apply_ops_status(o_res);
         });
     };
 
@@ -1821,11 +1831,9 @@ pub fn AdminOpsDrawer(
             match res {
                 Ok(r) => {
                     alert_test_result.try_set(Some(r));
-                    if let Ok(fresh_ops) =
-                        api_get::<OpsStatusResponse>("/api/hub/admin/ops-status").await
-                    {
-                        ops_status.try_set(Some(fresh_ops));
-                    }
+                    apply_ops_status(
+                        api_get::<OpsStatusResponse>("/api/hub/admin/ops-status").await,
+                    );
                 }
                 Err(err) => {
                     ops_error.try_set(Some(err.message));
@@ -3944,6 +3952,15 @@ pub fn AdminOpsDrawer(
                                             </button>
                                         </div>
 
+                                        {move || ops_status_error.get().map(|err| view! {
+                                            <Callout tone="bad" title="Couldn't load the alert details" body=err />
+                                        })}
+                                        {move || (ops_loading.get() && ops_status.with(Option::is_none)).then(|| view! {
+                                            <div class="mh-ops-list" aria-busy="true" aria-label="Loading alert details">
+                                                <div class="af-v2-skeleton mh-skeleton--row" />
+                                                <div class="af-v2-skeleton mh-skeleton--row" />
+                                            </div>
+                                        })}
                                         {move || ops_status.get().map(|st| {
                                             let ch = if st.alert_channels.is_empty() {
                                                 "None configured".to_string()
