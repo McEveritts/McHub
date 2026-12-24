@@ -1,7 +1,7 @@
 //! `/epg`: Live TV Electronic Program Guide timetable & mobile channel agenda.
 
 use gloo_events::{EventListener, EventListenerOptions};
-use gloo_timers::callback::Interval;
+use gloo_timers::callback::{Interval, Timeout};
 use gloo_timers::future::TimeoutFuture;
 use leptos::prelude::*;
 use mchub_models::{
@@ -52,6 +52,8 @@ const PHONE_LAYOUT_QUERY: &str = "(max-width: 599px)";
 /// A row counts as the one at the top while more than this much of it shows:
 /// the timetable's ruler (40px, 44px with large text) covers the rest.
 const TOP_ROW_INSET_PX: f64 = 48.0;
+/// Scrolling has paused once no scroll event came for this long.
+const SCROLL_PAUSE_MS: u32 = 150;
 /// Ruler geometry for keeping tick labels clear of the now pill (the current
 /// time, as calendars mark it), which shares their band: the pill's width, a
 /// tick label's inset and width, and the extra width a day badge adds.
@@ -1260,20 +1262,26 @@ pub fn EpgPage() -> impl IntoView {
 
     // Where the reader is, to stay there when the layout changes: the channel at
     // the top, and how far the timetable was scrolled sideways. Scroll events do
-    // not bubble, so the page's own scroller is heard on the way down.
+    // not bubble, so the page's own scroller is heard on the way down. Finding
+    // the channel reads the layout, so it waits until scrolling has paused.
     let place = StoredValue::new(0u32);
     let grid_left = StoredValue::new(None::<i32>);
+    let place_timer = StoredValue::new_local(None::<Timeout>);
     let scroll_listener = StoredValue::new_local(web_sys::window().map(|window| {
         let options = EventListenerOptions::run_in_capture_phase();
         EventListener::new_with_options(&window, "scroll", options, move |_| {
-            if let Some(top) = phone.try_get_untracked().and_then(top_channel) {
-                place.set_value(top);
-            }
+            // A timer that is replaced is cancelled.
+            place_timer.set_value(Some(Timeout::new(SCROLL_PAUSE_MS, move || {
+                if let Some(top) = phone.try_get_untracked().and_then(top_channel) {
+                    place.set_value(top);
+                }
+            })));
         })
     }));
     on_cleanup(move || {
         let _ = phone_listener.try_set_value(None);
         let _ = scroll_listener.try_set_value(None);
+        let _ = place_timer.try_set_value(None);
     });
     Effect::new(move |was_phone: Option<bool>| {
         let phone = phone.get();
@@ -1657,6 +1665,9 @@ pub fn EpgPage() -> impl IntoView {
 
                 let rows = filtered_channels.get();
                 if rows.is_empty() {
+                    // The next list starts at the top, without a scroll event.
+                    place.set_value(0);
+                    grid_left.set_value(None);
                     return view! {
                         <EmptyState
                             icon=IconName::Filter
