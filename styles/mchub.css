@@ -24960,6 +24960,20 @@ video.mh-tube-video::cue {
   pointer-events: auto;
 }
 
+/* Messages lie on top of any picture, so they bring their own dark ground. */
+.mh-tube-status > .af-v2-chip {
+  padding: 6px 12px;
+  background-color: var(--mh-tube-bar);
+  color: var(--mh-tube-fg);
+  font-size: var(--af-ts-sm);
+  text-align: center;
+  white-space: normal;
+}
+
+.mh-tube-status > .af-v2-callout[data-tone] {
+  background-color: var(--mh-tube-bar);
+}
+
 .mh-tube-still-watching {
   position: absolute;
   inset: 0;
@@ -25563,6 +25577,84 @@ video.mh-tube-video::cue {
   .mh-tube-controls-row .mh-tube-time .mh-tube-time-dur {
     display: none;
   }
+}
+
+/* "Live": lit at the newest moment of a broadcast, otherwise the way back to it. */
+.mh-tube-host .mh-tube-live-btn {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  height: 28px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--af-radius-sm);
+  background-color: transparent;
+  color: var(--mh-tube-muted);
+  font-size: var(--af-ts-xs);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  cursor: pointer;
+}
+
+.mh-tube-host .mh-tube-live-btn[data-edge="true"] {
+  color: var(--mh-tube-fg);
+  cursor: default;
+}
+
+.mh-tube-live-mark {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background-color: currentcolor;
+}
+
+.mh-tube-live-btn[data-edge="true"] .mh-tube-live-mark {
+  background-color: #dc2626;
+}
+
+/* The narrowest phones have no room for both: the button keeps its size and its dot, and the
+   time takes the place of the word. */
+@container tube (max-width: 359px) {
+  .mh-tube-controls-row .mh-tube-live-btn[data-edge="false"] {
+    justify-content: flex-start;
+    padding: 0 2px;
+  }
+
+  .mh-tube-controls-row .mh-tube-live-btn[data-edge="false"] .mh-tube-live-word {
+    display: none;
+  }
+
+  .mh-tube-controls-row .mh-tube-live-btn[data-edge="false"] + .mh-tube-time {
+    margin-left: -34px;
+    pointer-events: none;
+  }
+}
+
+@media (pointer: coarse) {
+  .mh-tube-host .mh-tube-live-btn {
+    height: 40px;
+  }
+}
+
+/* Without a seek bar the row keeps the room the bar would have given it. */
+.mh-tube-controls[data-seekable="false"] {
+  padding-top: 8px;
+}
+
+.mh-tube-mini-bar > .mh-tube-live-btn {
+  color: var(--af-fg-secondary);
+}
+
+.mh-tube-mini-bar > .mh-tube-live-btn:hover {
+  background-color: var(--af-row-hover);
+  color: var(--af-fg-primary);
+}
+
+.mh-tube-mini-bar > .mh-tube-live-btn:focus-visible {
+  outline: 2px solid var(--af-v2-accent);
+  outline-offset: -2px;
 }
 
 /* ---- SponsorBlock toast & prompt (over video) ------------------------------ */

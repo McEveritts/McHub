@@ -196,6 +196,7 @@ pub fn TubePage() -> impl IntoView {
     Effect::new(move |_| {
         if ready.get() {
             untrack(|| tube.ensure_prefs_loaded());
+            tube.warm_up_when_idle();
         }
     });
 

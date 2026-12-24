@@ -1,0 +1,467 @@
+//! What to do when playback breaks: a short ladder from the cheapest repair to giving up.
+//!
+//! continue streaming -> load again at the same position -> fresh stream addresses -> another
+//! source (DASH, HLS, progressive) -> error card. Every rung may be used a fixed number of
+//! times and the whole climb is capped, so nothing can loop. A stretch of undisturbed playback
+//! resets it. Pure: the player host carries the steps out.
+
+/// Repairs per climb, whatever their kind.
+const MAX_STEPS: u8 = 9;
+/// Undisturbed playback after which the next fault starts at the bottom again.
+const HEALTHY_AFTER_MS: f64 = 45_000.0;
+/// Playback that neither moves nor buffers for this long is stuck.
+const STALL_AFTER_MS: f64 = 20_000.0;
+/// With this much data at hand nothing is left to wait for, so patience ends sooner.
+const PLENTY_SECS: f64 = 6.0;
+const FROZEN_AFTER_MS: f64 = 8_000.0;
+/// A gap between two one-second ticks that means the device slept.
+pub const SLEPT_AFTER_MS: f64 = 15_000.0;
+
+const NETWORK: u16 = 1;
+const MEDIA: u16 = 3;
+const BAD_HTTP_STATUS: u32 = 1001;
+const QUOTA_EXCEEDED: u32 = 3017;
+const VIDEO_ERROR: u32 = 3016;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fault {
+    /// Requests fail or time out.
+    Network,
+    /// The browser could not append or decode the media.
+    Decode,
+    /// Playback stands still for want of data and nobody reported why.
+    Stall,
+    /// Playback stands still although the data is there.
+    Frozen,
+    /// The stream addresses are no longer valid.
+    Expired,
+    /// This source can't be played at all (unusable manifest, no supported codec).
+    Source,
+}
+
+impl Fault {
+    /// Classifies a Shaka error. `status` is the HTTP status of a failed request, or the
+    /// `MediaError` code of a [`VIDEO_ERROR`].
+    pub fn from_shaka(category: u16, code: u32, status: u16) -> Self {
+        match (category, code) {
+            (NETWORK, BAD_HTTP_STATUS) => match status {
+                401 | 403 | 410 => Self::Expired,
+                // Asked and refused: asking for the same again won't help.
+                400 | 404 | 405 | 406 | 415 | 451 => Self::Source,
+                _ => Self::Network,
+            },
+            (NETWORK, _) => Self::Network,
+            (MEDIA, VIDEO_ERROR) => Self::from_media_error(status),
+            // Too much buffered, not broken media: loading again clears it.
+            (MEDIA, QUOTA_EXCEEDED) => Self::Stall,
+            (MEDIA, _) => Self::Decode,
+            _ => Self::Source,
+        }
+    }
+
+    /// Classifies a media element's `MediaError.code`.
+    pub fn from_media_error(code: u16) -> Self {
+        match code {
+            2 => Self::Network,
+            // Expired addresses surface as "source not supported" on native playback.
+            4 => Self::Expired,
+            _ => Self::Decode,
+        }
+    }
+
+    /// What the error card says when nothing helped.
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Network => "McHub couldn't be reached. Check your connection and try again.",
+            Self::Decode => "This video couldn't be decoded on this device.",
+            Self::Stall => "The stream stopped sending data.",
+            Self::Frozen => "Playback got stuck on this device.",
+            Self::Expired => "This stream keeps expiring. Try again in a minute.",
+            Self::Source => "No playable stream was found for this video.",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    /// Let the loaded stream continue where it stopped.
+    Resume,
+    /// Load the same source again at the current position.
+    Reload,
+    /// Ask the server for fresh stream addresses, then load.
+    Refresh,
+    /// Load again with the codec every device can decode.
+    SafeCodec,
+    NextSource,
+    GiveUp,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Repair {
+    pub step: Step,
+    pub delay_ms: u32,
+}
+
+/// What is possible right now.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Options {
+    /// A stream is loaded; without one there is nothing to resume.
+    pub loaded: bool,
+    pub more_sources: bool,
+    /// A more compatible codec than the current one exists.
+    pub safer_codec: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Recovery {
+    steps: u8,
+    resumes: u8,
+    reloads: u8,
+    refreshes: u8,
+    codec_changed: bool,
+    last_fault_ms: f64,
+}
+
+impl Recovery {
+    /// The next repair for `fault`.
+    pub fn next(&mut self, fault: Fault, options: Options, now_ms: f64) -> Repair {
+        self.last_fault_ms = now_ms;
+        self.steps = self.steps.saturating_add(1);
+        let step = if self.steps > MAX_STEPS {
+            Step::GiveUp
+        } else {
+            self.pick(fault, options)
+        };
+        let delay_ms = match (step, fault) {
+            (Step::Resume, Fault::Network) => [500, 2_500][usize::from(self.resumes.min(2) - 1)],
+            (Step::Reload, Fault::Network) => 1_500 * u32::from(self.reloads),
+            (Step::Refresh, Fault::Network) => 4_000,
+            // Brand-new addresses that are refused at once need a moment, not another request.
+            (Step::Refresh, Fault::Expired) if self.refreshes > 1 => 2_000,
+            _ => 0,
+        };
+        Repair { step, delay_ms }
+    }
+
+    fn pick(&mut self, fault: Fault, options: Options) -> Step {
+        let max_resumes = match fault {
+            Fault::Network => 2,
+            Fault::Stall => 1,
+            _ => 0,
+        };
+        // Without a loaded stream a reload is the cheapest thing left.
+        let max_reloads = match fault {
+            Fault::Network if !options.loaded => 2,
+            Fault::Network | Fault::Stall | Fault::Frozen | Fault::Decode => 1,
+            // It did play: a piece of a broadcast that is missing now may exist in a moment.
+            Fault::Source if options.loaded => 1,
+            Fault::Expired | Fault::Source => 0,
+        };
+        let max_refreshes = if fault == Fault::Expired { 2 } else { 1 };
+
+        // Some decoders stop without a word, but a player may also just have got stuck once.
+        let blame_codec = fault == Fault::Decode || (fault == Fault::Frozen && self.reloads > 0);
+        if blame_codec && options.safer_codec && !self.codec_changed {
+            self.codec_changed = true;
+            return Step::SafeCodec;
+        }
+        if options.loaded && self.resumes < max_resumes {
+            self.resumes += 1;
+            return Step::Resume;
+        }
+        if self.reloads < max_reloads {
+            self.reloads += 1;
+            return Step::Reload;
+        }
+        // A source that can't be played won't get better with a new address, another one might.
+        let refresh_first = matches!(fault, Fault::Network | Fault::Stall | Fault::Expired);
+        if refresh_first && self.refreshes < max_refreshes {
+            self.refreshes += 1;
+            return Step::Refresh;
+        }
+        if options.more_sources {
+            self.resumes = 0;
+            self.reloads = 0;
+            return Step::NextSource;
+        }
+        if self.refreshes < max_refreshes {
+            self.refreshes += 1;
+            return Step::Refresh;
+        }
+        Step::GiveUp
+    }
+
+    /// Playback has been moving until `now_ms`: forgets old faults after a while.
+    pub fn note_healthy(&mut self, now_ms: f64) {
+        if self.steps > 0 && now_ms - self.last_fault_ms >= HEALTHY_AFTER_MS {
+            *self = Self {
+                codec_changed: self.codec_changed,
+                ..Self::default()
+            };
+        }
+    }
+}
+
+/// Notices playback that stands still for too long.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct StallWatch {
+    /// End of the buffer, and since when nothing has happened.
+    mark: Option<(f64, f64)>,
+}
+
+impl StallWatch {
+    /// Playback moves, was paused, or started afresh.
+    pub fn reset(&mut self) {
+        self.mark = None;
+    }
+
+    /// Call about once a second while playback should be running and isn't.
+    pub fn stuck(&mut self, position: f64, buffered_end: f64, now_ms: f64) -> Option<Fault> {
+        let (end, since) = *self.mark.get_or_insert((buffered_end, now_ms));
+        let plenty = buffered_end - position >= PLENTY_SECS;
+        if !plenty && (buffered_end - end).abs() > 0.05 {
+            // Data still trickles in: slow, not stuck.
+            self.mark = Some((buffered_end, now_ms));
+            return None;
+        }
+        let (patience, fault) = if plenty {
+            (FROZEN_AFTER_MS, Fault::Frozen)
+        } else {
+            (STALL_AFTER_MS, Fault::Stall)
+        };
+        if now_ms - since < patience {
+            return None;
+        }
+        self.mark = None;
+        Some(fault)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LOADED: Options = Options {
+        loaded: true,
+        more_sources: true,
+        safer_codec: true,
+    };
+
+    /// Climbs with the same fault until it gives up, moving on through `sources` sources.
+    fn climb(fault: Fault, mut options: Options, sources: usize) -> Vec<Step> {
+        let mut recovery = Recovery::default();
+        let mut left = sources;
+        let mut steps = Vec::new();
+        for n in 0..50 {
+            options.more_sources = left > 0;
+            let step = recovery.next(fault, options, f64::from(n) * 1_000.0).step;
+            steps.push(step);
+            match step {
+                Step::GiveUp => return steps,
+                Step::NextSource => left -= 1,
+                _ => {}
+            }
+        }
+        panic!("the ladder never ended: {steps:?}");
+    }
+
+    #[test]
+    fn network_faults_climb_from_cheap_to_expensive() {
+        assert_eq!(
+            climb(Fault::Network, LOADED, 1),
+            [
+                Step::Resume,
+                Step::Resume,
+                Step::Reload,
+                Step::Refresh,
+                Step::NextSource,
+                Step::Resume,
+                Step::Resume,
+                Step::Reload,
+                Step::GiveUp,
+            ]
+        );
+    }
+
+    #[test]
+    fn every_climb_ends() {
+        for fault in [
+            Fault::Network,
+            Fault::Decode,
+            Fault::Stall,
+            Fault::Frozen,
+            Fault::Expired,
+            Fault::Source,
+        ] {
+            for loaded in [true, false] {
+                let steps = climb(fault, Options { loaded, ..LOADED }, 3);
+                assert!(steps.len() <= usize::from(MAX_STEPS) + 1, "{fault:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn decode_faults_change_the_codec_first_and_only_once() {
+        assert_eq!(
+            climb(Fault::Decode, LOADED, 1),
+            [
+                Step::SafeCodec,
+                Step::Reload,
+                Step::NextSource,
+                Step::Reload,
+                Step::Refresh,
+                Step::GiveUp,
+            ]
+        );
+        let h264 = Options {
+            safer_codec: false,
+            ..LOADED
+        };
+        assert_eq!(climb(Fault::Decode, h264, 0)[0], Step::Reload);
+    }
+
+    #[test]
+    fn a_source_that_cannot_play_is_left_at_once() {
+        let nothing_loaded = Options {
+            loaded: false,
+            ..LOADED
+        };
+        assert_eq!(
+            climb(Fault::Source, nothing_loaded, 2),
+            [
+                Step::NextSource,
+                Step::NextSource,
+                Step::Refresh,
+                Step::GiveUp
+            ]
+        );
+        assert_eq!(climb(Fault::Source, LOADED, 2)[0], Step::Reload);
+    }
+
+    #[test]
+    fn expired_addresses_are_renewed_before_anything_else() {
+        assert_eq!(climb(Fault::Expired, LOADED, 0)[0], Step::Refresh);
+        assert_eq!(
+            Fault::from_shaka(1, 1001, 410),
+            Fault::Expired,
+            "the server says the token is gone"
+        );
+    }
+
+    #[test]
+    fn addresses_that_keep_expiring_end_at_another_source() {
+        let mut recovery = Recovery::default();
+        let steps: Vec<_> = (0..3)
+            .map(|n| recovery.next(Fault::Expired, LOADED, f64::from(n) * 100.0))
+            .map(|r| (r.step, r.delay_ms))
+            .collect();
+        assert_eq!(
+            steps,
+            [
+                (Step::Refresh, 0),
+                (Step::Refresh, 2_000),
+                (Step::NextSource, 0)
+            ]
+        );
+    }
+
+    #[test]
+    fn nothing_loaded_means_nothing_to_resume() {
+        let mut recovery = Recovery::default();
+        let options = Options {
+            loaded: false,
+            ..LOADED
+        };
+        assert_eq!(
+            recovery.next(Fault::Network, options, 0.0),
+            Repair {
+                step: Step::Reload,
+                delay_ms: 1_500
+            }
+        );
+    }
+
+    #[test]
+    fn quiet_playback_resets_the_ladder_but_keeps_the_codec() {
+        let mut recovery = Recovery::default();
+        assert_eq!(
+            recovery.next(Fault::Decode, LOADED, 0.0).step,
+            Step::SafeCodec
+        );
+        assert_eq!(
+            recovery.next(Fault::Network, LOADED, 1_000.0).step,
+            Step::Resume
+        );
+        recovery.note_healthy(20_000.0);
+        assert_eq!(
+            recovery.next(Fault::Network, LOADED, 20_000.0),
+            Repair {
+                step: Step::Resume,
+                delay_ms: 2_500
+            },
+            "twenty seconds are not enough"
+        );
+        recovery.note_healthy(70_000.0);
+        assert_eq!(
+            recovery.next(Fault::Network, LOADED, 70_000.0),
+            Repair {
+                step: Step::Resume,
+                delay_ms: 500
+            }
+        );
+        assert_eq!(
+            recovery.next(Fault::Decode, LOADED, 71_000.0).step,
+            Step::Reload,
+            "the codec was already changed for this video"
+        );
+    }
+
+    #[test]
+    fn shaka_errors_are_classified() {
+        assert_eq!(Fault::from_shaka(1, 1002, 0), Fault::Network);
+        assert_eq!(Fault::from_shaka(1, 1003, 0), Fault::Network);
+        assert_eq!(Fault::from_shaka(1, 1001, 503), Fault::Network);
+        assert_eq!(Fault::from_shaka(1, 1001, 404), Fault::Source);
+        assert_eq!(Fault::from_shaka(1, 1001, 403), Fault::Expired);
+        assert_eq!(Fault::from_shaka(3, 3014, 0), Fault::Decode);
+        assert_eq!(Fault::from_shaka(3, 3016, 3), Fault::Decode);
+        assert_eq!(Fault::from_shaka(3, 3016, 2), Fault::Network);
+        assert_eq!(Fault::from_shaka(3, 3017, 0), Fault::Stall);
+        assert_eq!(Fault::from_shaka(3, 3018, 0), Fault::Decode);
+        assert_eq!(Fault::from_shaka(4, 4032, 0), Fault::Source);
+    }
+
+    #[test]
+    fn a_frozen_player_is_loaded_again_before_the_codec_is_blamed() {
+        assert_eq!(
+            climb(Fault::Frozen, LOADED, 1)[..3],
+            [Step::Reload, Step::SafeCodec, Step::NextSource]
+        );
+    }
+
+    #[test]
+    fn a_stall_needs_a_buffer_that_no_longer_grows() {
+        let mut watch = StallWatch::default();
+        assert_eq!(watch.stuck(10.0, 12.0, 0.0), None);
+        assert_eq!(watch.stuck(10.0, 12.0, 19_000.0), None);
+        assert_eq!(watch.stuck(10.0, 13.0, 21_000.0), None, "data trickles in");
+        assert_eq!(watch.stuck(10.0, 13.0, 40_000.0), None);
+        assert_eq!(watch.stuck(10.0, 13.0, 41_000.0), Some(Fault::Stall));
+        assert_eq!(watch.stuck(10.0, 13.0, 42_000.0), None, "reported once");
+        watch.reset();
+        assert_eq!(watch.stuck(10.0, 13.0, 99_000.0), None);
+    }
+
+    #[test]
+    fn standing_still_on_plenty_of_data_is_noticed_sooner() {
+        let mut watch = StallWatch::default();
+        // The buffer of a broadcast keeps growing, and Shaka nudges the playhead every second.
+        let at = |n: f64| (9_155.1 + n / 10.0, 9_176.0 + n, n * 1_000.0);
+        for n in 0..8 {
+            let (position, end, now) = at(f64::from(n));
+            assert_eq!(watch.stuck(position, end, now), None, "second {n}");
+        }
+        let (position, end, now) = at(8.0);
+        assert_eq!(watch.stuck(position, end, now), Some(Fault::Frozen));
+    }
+}
