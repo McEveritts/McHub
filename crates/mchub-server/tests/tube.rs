@@ -2119,8 +2119,9 @@ async fn tube_import_review_runs_with_the_background_classifier() {
     let mut ws = connect_ws(&alex).await;
 
     // The worker is already idle, so finishing in time also proves that a new review wakes it.
+    // It can also answer for some channels before this reply is built, so `checked` may not be 0.
     let review = start_review(&alex, 0..40).await;
-    assert_eq!((review.status.to_check, review.status.checked), (30, 0));
+    assert_eq!(review.status.to_check, 30);
     let classified = loop {
         wait_for_ws_event(&mut ws, |ev| {
             matches!(ev, WsServerEvent::TubeImportReviewChanged)
