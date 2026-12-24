@@ -89,7 +89,7 @@ impl Stage {
     }
 }
 
-fn source(minted: u32, lifetime_secs: i64, on_air: bool, dvr: bool) -> Source {
+fn player(minted: u32, lifetime_secs: i64, on_air: bool, dvr: bool) -> ExtractedPlayer {
     let expire = now_unix() + lifetime_secs;
     let url = |itag: u32| {
         format!("https://rr1---sn-x.googlevideo.com/videoplayback?id={VIDEO}.1&expire={expire}&minted={minted}&itag={itag}")
@@ -102,7 +102,7 @@ fn source(minted: u32, lifetime_secs: i64, on_air: bool, dvr: bool) -> Source {
             "height": height, "target_duration_sec": SEGMENT_MS as f64 / 1000.0,
         })
     };
-    let player: ExtractedPlayer = serde_json::from_value(json!({
+    serde_json::from_value(json!({
         "video": TubeVideoSummary { video_id: VIDEO.into(), ..Default::default() },
         "expires_at": "2030-01-01T00:00:00Z",
         "is_live": on_air,
@@ -117,15 +117,23 @@ fn source(minted: u32, lifetime_secs: i64, on_air: bool, dvr: bool) -> Source {
             "segment_secs": SEGMENT_MS as f64 / 1000.0, "max_dvr_secs": 43_200,
         },
     }))
-    .unwrap();
+    .unwrap()
+}
+
+fn profile() -> ClientProfile {
     let registry = ClientRegistry::builtin().unwrap();
-    let mut source = Source::new(&player, registry.get("visionos").unwrap(), 0).unwrap();
+    registry.get("visionos").unwrap().clone()
+}
+
+fn source(minted: u32, lifetime_secs: i64, on_air: bool, dvr: bool) -> Source {
+    let player = player(minted, lifetime_secs, on_air, dvr);
+    let mut source = Source::new(&player, &profile(), 0).unwrap();
     source.facts.captions = vec![LiveCaption {
         id: CAPTIONS.into(),
         lang: "en".into(),
         label: "English".into(),
         is_auto: false,
-        url: url(386),
+        url: format!("https://rr1---sn-x.googlevideo.com/videoplayback?minted={minted}&itag=386"),
     }];
     source
 }
@@ -153,6 +161,20 @@ impl Script {
             }),
             log: Mutex::new(Vec::new()),
         })
+    }
+
+    /// 2000 segments of which every hundredth is short. The playlist lists the last 720.
+    fn irregular() -> Arc<Self> {
+        let lengths: Vec<u64> = (0..2000)
+            .map(|i| if i % 100 == 50 { 1_200 } else { 5_000 })
+            .collect();
+        let mut bounds = vec![70_000];
+        for length in &lengths {
+            bounds.push(bounds[bounds.len() - 1] + length);
+        }
+        let script = Self::with(bounds);
+        script.set(|s| s.playlist = Some((1280, lengths[1280..1999].to_vec())));
+        script
     }
 
     fn set(&self, change: impl FnOnce(&mut Stage)) {
@@ -206,7 +228,8 @@ impl Origin for ScriptedOrigin {
             // Like YouTube: the segment after the newest one is worth waiting for.
             let wanted = seq.unwrap_or(0);
             let mut stage = script.stage.subscribe();
-            let held = stage.borrow().newest() + 1 >= wanted;
+            let refused = minted < stage.borrow().valid_from;
+            let held = !refused && stage.borrow().newest() + 1 >= wanted;
             if held {
                 let _ = stage.wait_for(|s| s.newest() >= wanted).await;
             }
@@ -294,7 +317,15 @@ impl Origin for ScriptedOrigin {
 }
 
 async fn manifest(broadcast: &Arc<Broadcast>) -> String {
-    broadcast.manifest(now_unix(), false).await.unwrap()
+    broadcast.manifest(now_unix(), false, None).await.unwrap()
+}
+
+/// What a player that loaded `xml` gets when it asks again.
+async fn refreshed(broadcast: &Arc<Broadcast>, xml: &str) -> String {
+    let from = xml.split_once("<Location>?from=").unwrap().1;
+    let from = from.split('<').next().unwrap().parse().unwrap();
+    let again = broadcast.manifest(now_unix(), false, Some(from)).await;
+    again.unwrap()
 }
 
 /// `(startNumber, number of segments)` of a manifest.
@@ -436,6 +467,36 @@ async fn a_quiet_broadcast_ends_only_when_the_player_says_so() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_ending_leaves_everybody_where_they_are() {
+    let script = Script::running(2000);
+    let broadcast = script.broadcast();
+    let loaded = manifest(&broadcast).await;
+    assert_eq!(listed(&loaded), (0, 2000));
+    // Four hours later the beginning has been forgotten.
+    let bounds = (2001..=5000).map(|i| i * SEGMENT_MS);
+    script.set(|s| {
+        s.bounds.extend(bounds);
+        s.gone = true;
+    });
+    let mut xml = loaded.clone();
+    while xml.contains(r#"type="dynamic""#) {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        xml = refreshed(&broadcast, &xml).await;
+    }
+    assert!(xml.contains(r#"type="static" mediaPresentationDuration="PT24999.999S""#));
+    assert!(xml.contains(r#"presentationTimeOffset="0""#));
+    let (first, count) = listed(&xml);
+    assert_eq!(first + count, 5000);
+
+    // Somebody whose window began later has another zero.
+    let from = 3000 * SEGMENT_MS;
+    let xml = broadcast.manifest(now_unix(), false, Some(from)).await;
+    let xml = xml.unwrap();
+    assert!(xml.contains(r#"type="static" mediaPresentationDuration="PT9999.999S""#));
+    assert!(xml.contains(r#"presentationTimeOffset="15000000" startNumber="3000""#));
+}
+
+#[tokio::test(start_paused = true)]
 async fn nobody_watching_means_no_requests() {
     let script = Script::running(1000);
     let broadcast = script.broadcast();
@@ -452,16 +513,8 @@ async fn nobody_watching_means_no_requests() {
 
 #[tokio::test(start_paused = true)]
 async fn irregular_hours_come_from_the_playlist_and_the_rest_from_headers() {
-    // Every hundredth segment is short.
-    let lengths: Vec<u64> = (0..2000)
-        .map(|i| if i % 100 == 50 { 1_200 } else { 5_000 })
-        .collect();
-    let mut bounds = vec![70_000];
-    for length in &lengths {
-        bounds.push(bounds[bounds.len() - 1] + length);
-    }
-    let script = Script::with(bounds.clone());
-    script.set(|s| s.playlist = Some((1280, lengths[1280..1999].to_vec())));
+    let script = Script::irregular();
+    let bounds = script.stage.borrow().bounds.clone();
     let broadcast = script.broadcast();
     let xml = manifest(&broadcast).await;
     assert_eq!(listed(&xml), (1280, 720));
@@ -471,6 +524,11 @@ async fn irregular_hours_come_from_the_playlist_and_the_rest_from_headers() {
 
     // Later viewers can go further back, as far as a bounded number of lookups reached.
     tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(
+        listed(&refreshed(&broadcast, &xml).await),
+        (1280, 720),
+        "a player that is running keeps its window"
+    );
     let (first, count) = listed(&manifest(&broadcast).await);
     assert!(first < 900, "{first}");
     assert_eq!(first + count, 2000);
@@ -509,12 +567,12 @@ async fn a_finished_broadcast_plays_from_its_beginning() {
     let script = Script::running(500);
     script.set(|s| s.on_air = false);
     let broadcast = script.broadcast();
-    let xml = broadcast.manifest(now_unix(), true).await.unwrap();
+    let xml = broadcast.manifest(now_unix(), true, None).await.unwrap();
     assert!(xml.contains(r#"type="static" mediaPresentationDuration="PT2500.000S""#));
     assert_eq!(listed(&xml), (0, 500));
     script.forget();
     tokio::time::sleep(Duration::from_secs(60)).await;
-    broadcast.manifest(now_unix(), true).await.unwrap();
+    broadcast.manifest(now_unix(), true, None).await.unwrap();
     assert_eq!(script.log.lock().unwrap().len(), 0);
 }
 
@@ -544,17 +602,20 @@ async fn a_clock_that_starts_over_sends_viewers_back_to_the_start() {
     let script = Script::running(1000);
     let broadcast = script.broadcast();
     let before = now_unix() - 5;
-    broadcast.manifest(before, false).await.unwrap();
+    broadcast.manifest(before, false, None).await.unwrap();
     script.set(|s| {
         s.first_seq = 1000;
         s.bounds = vec![0, SEGMENT_MS];
     });
     tokio::time::sleep(Duration::from_millis(10)).await;
     assert_eq!(
-        broadcast.manifest(before, false).await,
+        broadcast.manifest(before, false, None).await,
         Err(MediaFetchError::Expired)
     );
-    let after = broadcast.manifest(now_unix() + 1, false).await.unwrap();
+    let after = broadcast
+        .manifest(now_unix() + 1, false, None)
+        .await
+        .unwrap();
     assert_eq!(listed(&after), (1000, 1));
 }
 
@@ -699,6 +760,13 @@ async fn routes_serve_only_the_viewer_the_token_names() {
     assert_eq!(manifest.headers()["cache-control"], "no-store");
     assert_eq!(manifest.headers()["content-encoding"], "gzip");
     assert!(manifest.bytes().await.unwrap().len() < 1500);
+    let again = http
+        .get(format!(
+            "{origin}{ROUTE_PREFIX}/{mine}/manifest.mpd?from=4000000"
+        ))
+        .header("Cookie", &cookie);
+    let again = again.send().await.unwrap().text().await.unwrap();
+    assert_eq!(listed(&again), (800, 200));
 
     let segment = get(format!("{mine}/{SOUND}/990"), true).await;
     assert_eq!(segment.status(), 200);

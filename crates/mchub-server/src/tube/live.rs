@@ -18,7 +18,7 @@ use super::service::TubeAuthUser;
 use crate::error::ApiError;
 use crate::state::AppState;
 use axum::body::Body;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -280,17 +280,24 @@ fn media_headers(content_type: &'static str, cache: &'static str) -> HeaderMap {
     ])
 }
 
-/// `GET /live/{sealed}/manifest.mpd`
+#[derive(Deserialize)]
+struct ManifestQuery {
+    /// See [`mchub_youtube::live::LiveManifest::from_ms`].
+    from: Option<u64>,
+}
+
+/// `GET /live/{sealed}/manifest.mpd?from=`
 async fn manifest_handler(
     State(state): State<Arc<AppState>>,
     auth: TubeAuthUser,
     Path(sealed): Path<String>,
+    Query(query): Query<ManifestQuery>,
 ) -> Response {
     let (token, broadcast) = match authorize(&state, &auth, &sealed).await {
         Ok(found) => found,
         Err(refusal) => return refusal,
     };
-    match broadcast.manifest(token.iat, token.rec).await {
+    match broadcast.manifest(token.iat, token.rec, query.from).await {
         Ok(xml) => (media_headers("application/dash+xml", "no-store"), xml).into_response(),
         Err(err) => failure_response(err),
     }

@@ -307,11 +307,13 @@ impl Broadcast {
     }
 
     /// The DASH manifest for a viewer who joined at `joined_at` (Unix time). A `recording`
-    /// starts at zero; whoever saw the broadcast live keeps its clock.
+    /// starts at zero; whoever saw the broadcast live keeps its clock. `from_ms`: a player that
+    /// has loaded it asks again, see [`LiveManifest::from_ms`].
     pub async fn manifest(
         self: &Arc<Self>,
         joined_at: i64,
         recording: bool,
+        from_ms: Option<u64>,
     ) -> Result<String, MediaFetchError> {
         self.watch();
         self.ready().await?;
@@ -323,11 +325,15 @@ impl Broadcast {
         let Some(timeline) = view.timeline.as_ref() else {
             return Err(MediaFetchError::Upstream("the broadcast is idle".into()));
         };
+        let mut window_ms = window_ms(&source, view.segment_ms);
         let clock = if view.ended {
+            let zero_ms = if recording { timeline.start_ms() } else { 0 };
             LiveClock::Ended {
-                zero_ms: if recording { timeline.start_ms() } else { 0 },
+                zero_ms: from_ms.unwrap_or(zero_ms),
             }
         } else {
+            // The player may know of the end a moment before the tracker does.
+            window_ms = window_ms.min(REWIND_SECS * 1000);
             LiveClock::OnAir {
                 epoch: view.epoch,
                 now: Utc::now(),
@@ -337,7 +343,8 @@ impl Broadcast {
         };
         Ok(LiveManifest {
             timeline,
-            window_ms: window_ms(&source, view.segment_ms),
+            window_ms,
+            from_ms,
             video: &source.formats.video,
             audio: &source.formats.audio,
             captions: &source.facts.captions,
