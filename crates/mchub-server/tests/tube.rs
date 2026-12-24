@@ -6,13 +6,13 @@ use std::{net::SocketAddr, time::Duration};
 use axum::http::{header, HeaderValue};
 use futures::{SinkExt, StreamExt};
 use mchub_models::{
-    LoginRequest, TubeArchiveJob, TubeArchiveStatus, TubeChannelDetail, TubeChannelGroup,
-    TubeCommentsResponse, TubeDeleteAllSubscriptionsResult, TubeFeedResponse, TubeForYouReason,
-    TubeForYouResponse, TubeHistoryResponse, TubeImportKind, TubeImportResult, TubeImportReview,
-    TubeImportReviewCommitResult, TubeImportReviewResponse, TubeImportReviewStatus,
-    TubePartyRoomState, TubePlaylistDetail, TubePlaylistSummary, TubePopularResponse,
-    TubePrefsEnvelope, TubeRemotePlaylistDetail, TubeRemotePlaylistSummary, TubeResolveResponse,
-    TubeSearchResponse, TubeSubscriptionBulkResult, TubeSubscriptionItem,
+    LoginRequest, TubeArchiveJob, TubeArchiveStatus, TubeBrandingResponse, TubeChannelDetail,
+    TubeChannelGroup, TubeCommentsResponse, TubeDeleteAllSubscriptionsResult, TubeFeedResponse,
+    TubeForYouReason, TubeForYouResponse, TubeHistoryResponse, TubeImportKind, TubeImportResult,
+    TubeImportReview, TubeImportReviewCommitResult, TubeImportReviewResponse,
+    TubeImportReviewStatus, TubePartyRoomState, TubePlaylistDetail, TubePlaylistSummary,
+    TubePopularResponse, TubePrefsEnvelope, TubeRemotePlaylistDetail, TubeRemotePlaylistSummary,
+    TubeResolveResponse, TubeSearchResponse, TubeSubscriptionBulkResult, TubeSubscriptionItem,
     TubeSubscriptionRestoreResult, TubeSubscriptionSnapshot, TubeSuggestionsResponse,
     TubeTasteStage, TubeTasteStatus, TubeVideoKind, TubeVideoSummary, TubeWatchHistoryItem,
     TubeWatchResponse, WsServerEvent, TUBE_MAX_SUBSCRIPTIONS,
@@ -586,6 +586,116 @@ async fn tube_demo_watch_media_browse_and_signed_images() {
         let resp = anon.get(srv.url(path)).send().await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK, "{path}");
         assert!(resp.text().await.unwrap().contains("<title>McHub</title>"));
+    }
+}
+
+#[tokio::test]
+async fn community_titles_can_be_asked_for_after_the_list() {
+    const BRANDING: &str = "/api/hub/tube/branding";
+    let srv = spawn_demo_server().await;
+    let alex = User::login(&srv, "alex", "demo").await;
+    let resp = http()
+        .get(srv.url(&format!("{BRANDING}?ids={AURORA_VIDEO}")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    let thumbnail = format!("https://i.ytimg.com/vi/{AURORA_VIDEO}/hq720.jpg");
+    srv.state
+        .tube
+        .cache
+        .upsert_branding(
+            AURORA_VIDEO,
+            Some("Filming the northern lights"),
+            Some(&thumbnail),
+            chrono::Utc::now().timestamp(),
+        )
+        .unwrap();
+    let ask = format!("{BRANDING}?ids={AURORA_VIDEO},dQw4w9WgXcQ");
+    let found: TubeBrandingResponse = alex.get_json(&ask).await;
+    assert!(found.items.is_empty(), "off by default");
+
+    let mut prefs = alex
+        .get_json::<TubePrefsEnvelope>("/api/hub/tube/prefs")
+        .await
+        .prefs;
+    prefs.dearrow.titles = true;
+    prefs.dearrow.thumbnails = true;
+    let _: Value = alex
+        .send_json(
+            Method::PUT,
+            "/api/hub/tube/prefs",
+            Some(json!(prefs)),
+            StatusCode::OK,
+        )
+        .await;
+    let found: TubeBrandingResponse = alex.get_json(&ask).await;
+    assert_eq!(found.items.len(), 1, "only what is known");
+    let branding = &found.items[0];
+    assert_eq!(branding.video_id, AURORA_VIDEO);
+    assert_eq!(
+        branding.title.as_deref(),
+        Some("Filming the northern lights")
+    );
+    assert!(!branding.filtered);
+    let image = branding.thumbnail_url.as_deref().unwrap();
+    assert!(image.starts_with("/api/hub/tube/img/"), "{image}");
+    assert!(image.contains("sig="), "{image}");
+
+    // The list left the video in because its original title passed; this one does not.
+    prefs.filters.keywords = vec!["northern lights".into()];
+    let _: Value = alex
+        .send_json(
+            Method::PUT,
+            "/api/hub/tube/prefs",
+            Some(json!(prefs)),
+            StatusCode::OK,
+        )
+        .await;
+    let found: TubeBrandingResponse = alex.get_json(&ask).await;
+    assert!(found.items[0].filtered);
+
+    let too_many = vec![AURORA_VIDEO; 65].join(",");
+    for ids in ["", "not-an-id", &too_many] {
+        let resp = alex.get(&format!("{BRANDING}?ids={ids}")).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{ids}");
+    }
+}
+
+#[tokio::test]
+async fn lists_are_sent_compressed_and_media_is_not() {
+    let srv = spawn_demo_server().await;
+    let alex = User::login(&srv, "alex", "demo").await;
+    // Shows the response as it was sent.
+    let raw = reqwest::Client::builder()
+        .no_gzip()
+        .no_brotli()
+        .no_deflate()
+        .no_zstd()
+        .build()
+        .unwrap();
+    let get = async |path: &str| {
+        raw.get(srv.url(path))
+            .header(reqwest::header::COOKIE, &alex.cookie)
+            .header(reqwest::header::ACCEPT_ENCODING, "gzip, br")
+            .send()
+            .await
+            .unwrap()
+    };
+    let resp = get("/api/hub/tube/feed").await;
+    let plain = alex.get("/api/hub/tube/feed").await;
+    let plain = plain.bytes().await.unwrap();
+    assert!(plain.len() > 1_024, "the list is large enough to compress");
+    assert!(resp.headers().contains_key("content-encoding"));
+    assert!(resp.bytes().await.unwrap().len() < plain.len());
+
+    let watch: TubeWatchResponse = alex.get_json("/api/hub/tube/watch/mcdAurora01").await;
+    for path in [&watch.progressive_url.unwrap(), &watch.video.thumbnail_url] {
+        let resp = get(path).await;
+        assert_eq!(resp.status(), StatusCode::OK, "{path}");
+        assert!(!resp.headers().contains_key("content-encoding"), "{path}");
+        assert!(resp.headers().contains_key("content-length"), "{path}");
     }
 }
 

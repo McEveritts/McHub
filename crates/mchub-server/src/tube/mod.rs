@@ -21,6 +21,9 @@
 //! - [`warm`]: fetches the start of a video before the player asks for it.
 //! - [`live`]: broadcasts as DASH, with one upstream poll per broadcast.
 //! - [`feed`]: background RSS feed scheduler and on-demand refresh.
+//! - [`pages`]: YouTube's answers for search, channel, playlist and comment pages, kept briefly.
+//! - [`images`]: signed image proxy with one download per image.
+//! - [`flights`]: one task per key, however many people ask.
 //! - [`routes`]: the `/api/hub/tube/*` Axum router.
 
 pub mod account;
@@ -32,10 +35,13 @@ pub mod dearrow;
 pub mod demo;
 pub mod feed;
 pub mod filters;
+pub mod flights;
 pub mod for_you;
+pub mod images;
 pub mod import_review;
 pub mod live;
 pub mod media_cache;
+pub mod pages;
 pub mod party;
 pub mod pot_helper;
 pub mod proxy;

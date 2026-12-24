@@ -157,6 +157,30 @@ pub struct TubeVideoSummary {
     pub watched_secs: Option<f64>,
     #[serde(default)]
     pub completed: bool,
+    /// The community title and thumbnail are still being looked up. Ask
+    /// `GET /api/hub/tube/branding` for them once.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub branding_pending: bool,
+}
+
+/// `GET /api/hub/tube/branding?ids=`: what was still pending when a list was sent.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TubeBrandingResponse {
+    /// Only videos the community changed something about.
+    #[serde(default)]
+    pub items: Vec<TubeBranding>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TubeBranding {
+    pub video_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail_url: Option<String>,
+    /// `title` matches one of the viewer's keyword or regex filters.
+    #[serde(default)]
+    pub filtered: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]

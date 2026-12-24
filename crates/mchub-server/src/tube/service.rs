@@ -12,8 +12,10 @@ use super::cache::{ThumbDiskCache, TubeCache};
 use super::classify::ImportClassifier;
 use super::dearrow::BrandingClient;
 use super::for_you::ForYouCache;
+use super::images::ImageProxy;
 use super::live::LiveHub;
 use super::media_cache::MediaCache;
+use super::pages::TubePages;
 use super::party::TubePartyHub;
 use super::pot_helper::PotHelperStatus;
 use super::sponsorblock::SponsorBlockClient;
@@ -609,6 +611,9 @@ pub struct TubeService {
     pub pot_helper: PotHelperStatus,
     pub cache: TubeCache,
     pub thumbs: ThumbDiskCache,
+    pub images: ImageProxy,
+    /// Recent answers for search, channel, playlist and comment pages.
+    pub pages: TubePages,
     pub account: TubeAccountStore,
     pub sponsorblock: SponsorBlockClient,
     pub branding: BrandingClient,
@@ -760,6 +765,8 @@ impl TubeService {
             pot_helper,
             cache,
             thumbs,
+            images: ImageProxy::default(),
+            pages: TubePages::default(),
             account: TubeAccountStore::new(db.clone(), crypto.clone()),
             sponsorblock: SponsorBlockClient::from_config(http.clone(), tube_cfg),
             branding: BrandingClient::from_config(http, tube_cfg, crypto),
