@@ -723,6 +723,12 @@ fn draft_channel(requested: &str, channels: &[ChannelSummary], loaded: bool) -> 
         .unwrap_or_else(|| "tv".to_string())
 }
 
+/// Whether the composer has yet to load `target`'s own draft, which replaces an attached title.
+/// `drafted` is the channel whose draft it loaded last.
+fn channel_draft_pending(target: &str, active: &str, drafted: Option<&str>) -> bool {
+    active != target || drafted != Some(target)
+}
+
 fn media_item_to_ref(item: &MediaItem) -> MediaRef {
     MediaRef {
         item_id: Some(item.id.clone()),
@@ -1220,6 +1226,7 @@ pub fn DiscussPage() -> impl IntoView {
     let main_draft_seq = RwSignal::new(0u64);
     let reply_draft_seq = RwSignal::new(0u64);
     let keep_media_once = RwSignal::new(false);
+    let drafted_channel = RwSignal::new(None::<String>);
     let main_draft_notice = RwSignal::new(None::<(String, Option<ChatComposerDraft>)>);
     let reply_draft_notice = RwSignal::new(None::<(String, Option<String>)>);
 
@@ -1617,6 +1624,7 @@ pub fn DiscussPage() -> impl IntoView {
     };
 
     let hydrate_main_draft = move |slug: &str| {
+        drafted_channel.set(Some(slug.to_string()));
         if let Some(preserved) = preserved_draft_once.get_untracked() {
             preserved_draft_once.set(None);
             keep_media_once.set(false);
@@ -2311,12 +2319,14 @@ pub fn DiscussPage() -> impl IntoView {
             let target = channels.with_untracked(|list| {
                 draft_channel(&draft.channel, list, channels_loaded.get_untracked())
             });
-            keep_media_once.set(true);
+            let active = active_channel.get_untracked();
+            // The link may have put the page on this channel already, with its draft still to load.
+            keep_media_once.set(drafted_channel.with_untracked(|drafted| {
+                channel_draft_pending(&target, &active, drafted.as_deref())
+            }));
             composer_media.set(Some(draft.media_ref));
-            if active_channel.get_untracked() != target {
+            if active != target {
                 active_channel.set(target);
-            } else {
-                keep_media_once.set(false);
             }
             ctx.discuss_draft.set(None);
             schedule_main_draft_push();
@@ -6700,13 +6710,14 @@ mod tests {
     use mchub_models::{ChannelSummary, ChatMessage, UserSummary, MAX_SEARCH_QUERY_CHARS};
 
     use super::{
-        apply_search_page, channel_jump_target, channel_list_state, classify_search_error,
-        classify_search_hit, draft_channel, excerpt_around_match, extract_discuss_thread_id,
-        extract_retry_seconds, format_search_count_summary, mask_spoilers_for_snippet,
-        next_thread_limit, primary_jump_target, resolve_search_channel_meta, search_result_step,
-        should_clear_stale_thread, split_highlight_spans, strip_thread_query, thread_jump_target,
-        ChannelListState, ChatSearchError, SearchHitKind, SearchJumpTarget, SearchScope,
-        INITIAL_THREAD_REPLY_LIMIT, MAX_THREAD_REPLY_LIMIT,
+        apply_search_page, channel_draft_pending, channel_jump_target, channel_list_state,
+        classify_search_error, classify_search_hit, draft_channel, excerpt_around_match,
+        extract_discuss_thread_id, extract_retry_seconds, format_search_count_summary,
+        mask_spoilers_for_snippet, next_thread_limit, primary_jump_target,
+        resolve_search_channel_meta, search_result_step, should_clear_stale_thread,
+        split_highlight_spans, strip_thread_query, thread_jump_target, ChannelListState,
+        ChatSearchError, SearchHitKind, SearchJumpTarget, SearchScope, INITIAL_THREAD_REPLY_LIMIT,
+        MAX_THREAD_REPLY_LIMIT,
     };
     use crate::api::{build_chat_search_url, ApiErr, ChatSearchResponse, CHAT_SEARCH_MAX_OFFSET};
     use crate::icons::IconName;
@@ -7167,6 +7178,16 @@ mod tests {
             ChannelListState::Ready,
             "a failed refresh keeps the list already on screen"
         );
+    }
+
+    #[test]
+    fn an_attached_title_outlives_the_first_draft_load() {
+        // "Chat about …" opens Discuss on the title's channel before any draft has loaded.
+        assert!(channel_draft_pending("tv", "tv", None));
+        assert!(channel_draft_pending("tv", "tv", Some("movies")));
+        assert!(channel_draft_pending("tv", "movies", Some("movies")));
+        // Nothing left to load: holding on would carry the title into the next channel.
+        assert!(!channel_draft_pending("tv", "tv", Some("tv")));
     }
 
     #[test]
