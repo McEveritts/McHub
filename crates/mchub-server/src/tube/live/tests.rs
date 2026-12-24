@@ -468,6 +468,20 @@ async fn a_quiet_broadcast_ends_only_when_the_player_says_so() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_end_is_noticed_while_the_last_segments_play() {
+    let script = Script::running(1000);
+    let broadcast = script.broadcast();
+    manifest(&broadcast).await;
+    script.set(|s| s.gone = true);
+    let ended = tokio::time::Instant::now();
+    while manifest(&broadcast).await.contains(r#"type="dynamic""#) {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    let after = ended.elapsed().as_secs();
+    assert!((20..40).contains(&after), "{after} s");
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_ending_leaves_everybody_where_they_are() {
     let script = Script::running(2000);
     let broadcast = script.broadcast();

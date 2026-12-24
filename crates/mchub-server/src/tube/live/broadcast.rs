@@ -706,7 +706,8 @@ impl Broadcast {
         let mut asked = 0u32;
         let mut ask_after = Duration::ZERO;
         let mut renew_after = Instant::now();
-        while Instant::now() < lock(&self.activity).wanted_until {
+        let wanted = || Instant::now() < lock(&self.activity).wanted_until;
+        while wanted() {
             let (generation, source) = self.current();
             if source.expires_at - Utc::now().timestamp() < RENEW_BEFORE_SECS
                 && Instant::now() >= renew_after
@@ -716,10 +717,10 @@ impl Broadcast {
                 let _ = self.renew(generation, false).await;
             }
 
-            let (next, segment_ms, quiet) = {
+            let (next, segment_ms) = {
                 let view = self.view.borrow();
                 let newest = view.timeline.as_ref().map_or(0, LiveTimeline::newest_seq);
-                (newest + 1, view.segment_ms, view.listed_at.elapsed())
+                (newest + 1, view.segment_ms)
             };
             let segment = Duration::from_millis(segment_ms);
             match self.probe(next, 2 * segment + PROBE_TIMEOUT).await {
@@ -744,7 +745,9 @@ impl Broadcast {
             if asked == 0 {
                 ask_after = (4 * segment).max(Duration::from_secs(20));
             }
-            if quiet >= ask_after {
+            // YouTube holds a request for a segment that does not exist yet for several seconds.
+            let quiet = self.view.borrow().listed_at.elapsed();
+            if quiet >= ask_after && wanted() {
                 asked += 1;
                 ask_after = quiet + Duration::from_secs(20) * 3u32.pow(asked.min(3));
                 if self.is_over().await {
