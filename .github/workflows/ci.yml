@@ -5,7 +5,12 @@ on:
   workflow_call:
     inputs:
       ref:
-        description: "Optional git ref or commit SHA to check out"
+        description: "Optional commit SHA to check out and stamp into the web bundle"
+        required: false
+        type: string
+        default: ""
+      release_version:
+        description: "Version to stamp into the web bundle. Set by release.yml, which ships that bundle."
         required: false
         type: string
         default: ""
@@ -102,13 +107,17 @@ jobs:
       - name: Install brotli
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends brotli
 
+      # Empty values are ignored: the build then uses the Cargo.toml version and the checkout's commit.
       - name: Build WASM frontend release bundle
+        env:
+          MCHUB_RELEASE_VERSION: ${{ inputs.release_version }}
+          MCHUB_GIT_SHA: ${{ inputs.ref }}
         run: |
           trunk build --release
           test -f dist/index.html
 
       - name: Upload dist artifact
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || inputs.release_version != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: mchub-dist
