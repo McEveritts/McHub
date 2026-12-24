@@ -40,8 +40,9 @@ const AHEAD_QUEUED: usize = 64;
 /// A viewer who asked for nothing this long has paused or left.
 const VIEWER_IDLE: Duration = Duration::from_secs(45);
 const MAX_VIEWERS: usize = 512;
-/// No read-ahead for this long after YouTube asked to slow down (`429`, `503`). One such answer
-/// means little, so the first rest is short; each one that follows soon doubles it.
+/// No read-ahead for this long after YouTube asked to slow down (`429`, `503`) or read-ahead
+/// failed. One such answer means little, so the first rest is short. Each request to slow down
+/// that follows soon doubles it; failures don't, since they may concern a single file.
 const FIRST_REST: Duration = Duration::from_secs(2);
 const LONGEST_REST: Duration = Duration::from_secs(64);
 const INDEX_TTL: Duration = Duration::from_secs(6 * 3_600);
@@ -140,6 +141,7 @@ struct Viewer {
 #[derive(Clone, Copy)]
 struct Rest {
     until: Instant,
+    /// How long YouTube's last request to slow down counted for.
     length: Duration,
 }
 
@@ -244,9 +246,10 @@ impl Relay {
         let layout = self.layout(file, wanted);
         let piece = self.piece_at(file, wanted, layout, wanted.start);
         // The viewer's own request goes out first, read-ahead right behind it.
-        let (body, segment) = tokio::join!(self.open_piece(file, piece, wanted.start), async {
+        let (opened, segment) = tokio::join!(self.open_piece(file, piece, wanted.start), async {
             self.follow(session, file, wanted, layout)
         });
+        let (body, joined) = opened?;
         let delivery = Delivery {
             relay: self.clone(),
             file: file.clone(),
@@ -254,8 +257,8 @@ impl Relay {
             layout,
             pos: wanted.start,
             piece,
-            body: body?,
-            rescued: false,
+            body,
+            joined,
             began,
             segment: segment.map(|secs| (session.to_string(), secs)),
         };
@@ -399,28 +402,30 @@ impl Relay {
         }
     }
 
-    /// The bytes of `piece` from `pos` on.
+    /// The bytes of `piece` from `pos` on, and whether they come from a transfer that was running
+    /// already.
     async fn open_piece(
         &self,
         file: &MediaFile,
         piece: Piece,
         pos: u64,
-    ) -> Result<BoxStream<'static, Result<Bytes, MediaFetchError>>, MediaFetchError> {
+    ) -> Result<(BoxStream<'static, Result<Bytes, MediaFetchError>>, bool), MediaFetchError> {
         let inner = &self.inner;
         if !piece.kept {
             let opened = inner
                 .open_upstream(file.clone(), (pos, piece.end), Patience::VIEWER)
                 .await?;
-            return Ok(opened.body);
+            return Ok((opened.body, false));
         }
         let key = file.key(piece.start, piece.end);
         let before = inner.cache.peek(&key).map(|body| body.is_done());
+        let mut joined = before == Some(false);
         let began = Instant::now();
         let mut opened = self
             .fetch(file, piece, Intent::Play, Patience::VIEWER)
             .await;
-        if opened.is_err() && before.is_some() {
-            // It was somebody else's transfer, with less patience or about to be given up.
+        if joined && opened.as_ref().is_err_and(worth_an_own_attempt) {
+            joined = false;
             opened = self
                 .fetch(file, piece, Intent::Play, Patience::VIEWER)
                 .await;
@@ -438,7 +443,7 @@ impl Relay {
             waited_ms = began.elapsed().as_millis() as u64,
             "media range"
         );
-        Ok(opened?.read(pos - piece.start, None).boxed())
+        Ok((opened?.read(pos - piece.start, None).boxed(), joined))
     }
 
     async fn fetch(
@@ -459,27 +464,34 @@ impl Relay {
             .await
     }
 
-    /// Brings a range into the cache and waits until all of it is there.
+    /// Brings a range into the cache and waits until all of it is there. During a rest only what
+    /// has been asked for already is used.
     async fn fetch_ahead(
         &self,
         file: &MediaFile,
         range: Option<(u64, u64)>,
     ) -> Option<Arc<SharedBody>> {
-        let (start, end) = range.filter(|(start, end)| end - start < self.inner.max_entry())?;
+        let inner = &self.inner;
+        let (start, end) = range.filter(|(start, end)| end - start < inner.max_entry())?;
+        if inner.is_resting() && inner.cache.peek(&file.key(start, end)).is_none() {
+            return None;
+        }
         let piece = Piece {
             start,
             end,
             kept: true,
         };
-        let body = self
-            .fetch(file, piece, Intent::Warm, Patience::AHEAD)
-            .await
-            .ok()?;
-        let mut rest = std::pin::pin!(body.read(0, None));
-        while let Some(chunk) = rest.next().await {
-            chunk.ok()?;
-        }
-        Some(body)
+        let fetched = async {
+            let body = self
+                .fetch(file, piece, Intent::Warm, Patience::AHEAD)
+                .await?;
+            let mut rest = std::pin::pin!(body.read(0, None));
+            while let Some(chunk) = rest.next().await {
+                chunk?;
+            }
+            Ok::<_, MediaFetchError>(body)
+        };
+        fetched.await.inspect_err(|err| inner.rest_after(err)).ok()
     }
 
     /// The index of `file`, fetched unless it is known.
@@ -742,17 +754,26 @@ impl Inner {
         lock(&self.rest).is_some_and(|rest| Instant::now() < rest.until)
     }
 
-    fn rest(&self) {
+    /// Pauses read-ahead when `err` says that googlevideo has trouble.
+    fn rest_after(&self, err: &MediaFetchError) {
         let now = Instant::now();
         let mut rest = lock(&self.rest);
         let length = match *rest {
             // Answers to requests from before the rest say nothing new.
             Some(last) if now < last.until => return,
-            Some(last) if now < last.until + LONGEST_REST => (last.length * 2).min(LONGEST_REST),
-            _ => FIRST_REST,
+            Some(last) if now < last.until + LONGEST_REST => last.length,
+            _ => Duration::ZERO,
+        };
+        let (pause, length) = match err {
+            MediaFetchError::RateLimited => {
+                let longer = (length * 2).clamp(FIRST_REST, LONGEST_REST);
+                (longer, longer)
+            }
+            MediaFetchError::Upstream(_) => (FIRST_REST, length),
+            MediaFetchError::Expired | MediaFetchError::NotFound => return,
         };
         *rest = Some(Rest {
-            until: now + length,
+            until: now + pause,
             length,
         });
     }
@@ -765,11 +786,17 @@ impl Inner {
     ) -> Result<Upstream, MediaFetchError> {
         let upstream = Arc::clone(&self.upstream);
         let opened = open_range(upstream, file, range, self.chunk, patience).await;
-        if matches!(opened, Err(MediaFetchError::RateLimited)) {
-            self.rest();
+        if let Err(err @ MediaFetchError::RateLimited) = &opened {
+            self.rest_after(err);
         }
         opened
     }
+}
+
+/// Whether a viewer tries on his own after `err` ended a transfer he had joined: read-ahead gives
+/// up early, and an abandoned transfer may be stopped just then.
+fn worth_an_own_attempt(err: &MediaFetchError) -> bool {
+    *err != MediaFetchError::RateLimited
 }
 
 /// One response on its way to a viewer.
@@ -782,7 +809,8 @@ struct Delivery {
     pos: u64,
     piece: Piece,
     body: BoxStream<'static, Result<Bytes, MediaFetchError>>,
-    rescued: bool,
+    /// `body` comes from a transfer that somebody else had started.
+    joined: bool,
     began: Instant,
     /// Session and duration when this is a segment.
     segment: Option<(String, f64)>,
@@ -800,7 +828,7 @@ impl Delivery {
                     .open_piece(&self.file, self.piece, self.pos)
                     .await
                 {
-                    Ok(body) => self.body = body,
+                    Ok(opened) => (self.body, self.joined) = opened,
                     Err(err) => return Some(Err(err)),
                 }
             }
@@ -820,11 +848,11 @@ impl Delivery {
                 Some(Err(err)) => err,
                 None => MediaFetchError::Upstream("media ended early".into()),
             };
-            // The shared transfer broke for good, or was stopped as this viewer joined it.
-            if self.rescued {
+            // The viewer's own transfer has tried again already. From here on it is the player's
+            // turn, or a googlevideo in trouble gets a multiple of the requests.
+            if !self.joined || !worth_an_own_attempt(&err) {
                 return Some(Err(err));
             }
-            self.rescued = true;
             self.piece = Piece {
                 start: self.pos,
                 end: self.piece.end.min(self.wanted.end),
@@ -835,7 +863,7 @@ impl Delivery {
                 .open_piece(&self.file, self.piece, self.pos)
                 .await
             {
-                Ok(body) => self.body = body,
+                Ok(opened) => (self.body, self.joined) = opened,
                 Err(err) => return Some(Err(err)),
             }
         }
@@ -893,19 +921,30 @@ pub(super) mod tests {
     }
 
     /// Takes a range the way a player does and checks every byte.
-    async fn take(relay: &Relay, up: &FakeUpstream, session: &str, itag: u32, wanted: Wanted) {
+    async fn try_take(
+        relay: &Relay,
+        up: &FakeUpstream,
+        session: &str,
+        itag: u32,
+        wanted: Wanted,
+    ) -> Result<(), MediaFetchError> {
         let file = up.file(itag);
-        let body = relay.open(session, &file.file, wanted).await;
-        let mut body = std::pin::pin!(body.expect("opens"));
+        let mut body = std::pin::pin!(relay.open(session, &file.file, wanted).await?);
         let mut got = Vec::new();
         while let Some(bytes) = body.next().await {
-            got.extend_from_slice(&bytes.expect("bytes"));
+            got.extend_from_slice(&bytes?);
         }
         assert!(
             got == file.bytes(wanted.start, wanted.end),
             "wrong bytes ({}) for {wanted:?}",
             got.len()
         );
+        Ok(())
+    }
+
+    async fn take(relay: &Relay, up: &FakeUpstream, session: &str, itag: u32, wanted: Wanted) {
+        let taken = try_take(relay, up, session, itag, wanted).await;
+        taken.expect("arrives");
     }
 
     async fn take_segment(relay: &Relay, up: &FakeUpstream, itag: u32, n: usize) {
@@ -927,7 +966,7 @@ pub(super) mod tests {
         numbers.map(|n| segment(up, itag, n)).collect()
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn viewers_share_a_transfer_and_a_rewind_needs_none() {
         let (up, gate) = upstream().gated();
         let (up, relay) = setup(up);
@@ -1082,27 +1121,45 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    async fn read_ahead_rests_when_youtube_asks_to_slow_down() {
-        let (up, relay) = setup(upstream());
-        take_segment(&relay, &up, VIDEO, 0).await;
-        settled(&relay).await;
-        up.script([Step::Serve, Step::Status(429)]);
-        take_segment(&relay, &up, VIDEO, 5).await;
-        settled(&relay).await;
-        assert!(relay.inner.is_resting());
-        let before = up.asked().len();
-        take_segment(&relay, &up, VIDEO, 6).await;
-        settled(&relay).await;
-        assert_eq!(
-            up.asked().len(),
-            before + 1,
-            "only what the viewer asked for"
-        );
+    async fn read_ahead_rests_when_googlevideo_has_trouble() {
+        for trouble in [Step::Status(429), Step::Status(500), Step::Close(10)] {
+            let (up, relay) = setup(upstream());
+            take_segment(&relay, &up, VIDEO, 0).await;
+            settled(&relay).await;
+            up.script([Step::Serve, trouble]);
+            take_segment(&relay, &up, VIDEO, 5).await;
+            settled(&relay).await;
+            assert!(relay.inner.is_resting(), "{trouble:?}");
+            let before = up.asked().len();
+            take_segment(&relay, &up, VIDEO, 6).await;
+            settled(&relay).await;
+            assert_eq!(
+                up.asked().len(),
+                before + 1,
+                "only what the viewer asked for"
+            );
 
-        end_rest(&relay, Duration::ZERO);
+            end_rest(&relay, Duration::ZERO);
+            take_segment(&relay, &up, VIDEO, 7).await;
+            settled(&relay).await;
+            assert!(up.ranges(VIDEO).contains(&segment(&up, VIDEO, 8)));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unknown_index_is_not_asked_for_during_a_rest() {
+        let (up, relay) = setup(upstream());
+        relay.inner.rest_after(&MediaFetchError::RateLimited);
         take_segment(&relay, &up, VIDEO, 7).await;
         settled(&relay).await;
-        assert!(up.ranges(VIDEO).contains(&segment(&up, VIDEO, 8)));
+        assert_eq!(up.ranges(VIDEO), [segment(&up, VIDEO, 7)]);
+
+        // What the player reads itself is used.
+        take(&relay, &up, "s", VIDEO, exact(up.file(VIDEO).index())).await;
+        settled(&relay).await;
+        assert_eq!(up.asked().len(), 2);
+        let (start, end) = segment(&up, VIDEO, 7);
+        assert_eq!(relay.segment_end(&up.file(VIDEO).file, start), Some(end));
     }
 
     /// The rest is over since `ago`.
@@ -1114,18 +1171,61 @@ pub(super) mod tests {
     #[tokio::test]
     async fn rests_grow_only_while_youtube_keeps_asking() {
         let (_, relay) = setup(upstream());
-        let length = || lock(&relay.inner.rest).map(|rest| rest.length.as_secs());
-        relay.inner.rest();
-        relay.inner.rest();
-        assert_eq!(length(), Some(2), "the second answer came during the rest");
-        for secs in [4, 8, 16, 32, 64, 64] {
+        let slow_down = MediaFetchError::RateLimited;
+        let failed = MediaFetchError::Upstream("HTTP 500".into());
+        let rest_after = |err| {
+            relay.inner.rest_after(err);
+            let until = lock(&relay.inner.rest).expect("a rest").until;
+            (until - Instant::now()).as_secs_f64().ceil() as u64
+        };
+        assert_eq!(rest_after(&slow_down), 2);
+        assert_eq!(
+            rest_after(&slow_down),
+            2,
+            "the second answer came during the rest"
+        );
+        for (err, secs) in [
+            (&slow_down, 4),
+            (&slow_down, 8),
+            (&failed, 2),
+            (&failed, 2),
+            (&slow_down, 16),
+            (&slow_down, 32),
+            (&slow_down, 64),
+            (&slow_down, 64),
+        ] {
             end_rest(&relay, Duration::ZERO);
-            relay.inner.rest();
-            assert_eq!(length(), Some(secs));
+            assert_eq!(rest_after(err), secs);
         }
-        end_rest(&relay, LONGEST_REST);
-        relay.inner.rest();
-        assert_eq!(length(), Some(2));
+        for err in [&slow_down, &failed] {
+            end_rest(&relay, LONGEST_REST);
+            assert_eq!(rest_after(err), 2);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failing_googlevideo_gets_few_requests_however_often_the_player_asks() {
+        for (trouble, most) in [
+            (Step::Status(429), 1),
+            (Step::Status(503), 1),
+            (Step::Status(500), 2),
+            (Step::Silent, 2),
+            (Step::Close(1_000), 2),
+        ] {
+            let (up, relay) = setup(upstream());
+            up.script([trouble; 200]);
+            let range = segment(&up, VIDEO, 3);
+            for _ in 0..4 {
+                let taken = try_take(&relay, &up, "s", VIDEO, exact(range)).await;
+                assert!(taken.is_err());
+                settled(&relay).await;
+            }
+            let all = up.ranges(VIDEO);
+            let same = all.iter().filter(|(_, end)| *end == range.1).count();
+            assert_eq!(same, 4 * most, "{trouble:?}");
+            // The index and the next segment, once.
+            assert!(all.len() <= same + 2, "{trouble:?}: {all:?}");
+        }
     }
 
     #[tokio::test]
@@ -1134,33 +1234,54 @@ pub(super) mod tests {
         let file = up.file(VIDEO).file.clone();
         relay.learn(&file).await.expect("index");
         let range = (200_000, 250_000);
-        // The read-ahead is told to slow down and gives up, the viewer who joined it does not.
-        up.script([Step::Unreachable, Step::Status(429)]);
+        let wanted = exact(range);
+        // The read-ahead gives up at once, the viewer who joined it does not.
+        up.script([Step::Unreachable, Step::Status(500)]);
         let ahead = relay.fetch_ahead(&file, Some(range));
-        let (ahead, ()) = tokio::join!(ahead, take(&relay, &up, "s", VIDEO, exact(range)));
+        let (ahead, ()) = tokio::join!(ahead, take(&relay, &up, "s", VIDEO, wanted));
         assert!(ahead.is_none());
+        assert_eq!(up.ranges(VIDEO)[1..], [range; 3]);
+
+        // Unless YouTube asks to slow down: then the player is told.
+        end_rest(&relay, Duration::ZERO);
+        let range = (300_000, 350_000);
+        let wanted = exact(range);
+        up.script([Step::Status(429)]);
+        let ahead = relay.fetch_ahead(&file, Some(range));
+        let viewer = try_take(&relay, &up, "s", VIDEO, wanted);
+        let (ahead, viewer) = tokio::join!(ahead, viewer);
+        assert!(ahead.is_none());
+        assert_eq!(viewer, Err(MediaFetchError::RateLimited));
+        assert_eq!(up.ranges(VIDEO)[4..], [range]);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_shared_transfer_that_breaks_for_good_is_finished_for_the_viewer() {
-        let (up, relay) = setup(upstream());
-        up.script([Step::Close(30_000)]);
-        up.script([Step::Status(500); 4]);
-        let range = segment(&up, VIDEO, 3);
-        take(&relay, &up, "s", VIDEO, exact(range)).await;
-        let direct = (range.0 + 30_000, range.1);
-        assert!(up.ranges(VIDEO).contains(&direct));
+        let (up, gate) = upstream().gated();
+        let (up, relay) = setup(up);
+        let file = up.file(VIDEO).file.clone();
+        relay.learn(&file).await.expect("index");
+        let range = segment(&up, VIDEO, 19);
+        up.script([Step::Close(30_000), Step::Status(500)]);
+        let ahead = relay.fetch_ahead(&file, Some(range));
+        let viewer = async {
+            let body = relay.open("s", &file, exact(range)).await;
+            gate.add_permits(100);
+            body.expect("opens").collect::<Vec<_>>().await
+        };
+        let (ahead, viewer) = tokio::join!(ahead, viewer);
+        assert!(ahead.is_none());
+        let got = viewer.into_iter().flat_map(|bytes| bytes.expect("bytes"));
+        assert!(got.eq(up.file(VIDEO).bytes(range.0, range.1)));
+        let missing = (range.0 + 30_000, range.1);
+        assert_eq!(up.ranges(VIDEO)[1..], [range, missing, missing]);
 
-        // Once. After that the player has to know.
-        up.script([Step::Close(30_000)]);
-        up.script([Step::Status(500); 20]);
-        let range = exact((50_000, 99_999));
-        let body = relay.open("s", &up.file(VIDEO).file, range).await;
-        let got: Vec<_> = body.expect("opens").collect().await;
-        assert!(matches!(
-            got.last(),
-            Some(Err(MediaFetchError::Upstream(_)))
-        ));
+        // The viewer's own transfer has tried twice. After that the player has to know.
+        up.script([Step::Close(30_000), Step::Status(500)]);
+        let range = (50_000, 99_999);
+        let taken = try_take(&relay, &up, "s", VIDEO, exact(range)).await;
+        assert!(matches!(taken, Err(MediaFetchError::Upstream(_))));
+        assert_eq!(up.ranges(VIDEO)[4..], [range, (80_000, range.1)]);
     }
 
     #[tokio::test]

@@ -268,11 +268,9 @@ async fn tube_auth_gating_admin_toggle_and_logout_eviction() {
         StatusCode::OK
     );
     // Garbage sealed tokens are 404 (never 500) for an authenticated viewer.
-    assert_eq!(
-        alex.get("/api/hub/tube/s/not-a-token").await.status(),
-        StatusCode::NOT_FOUND
-    );
     for path in [
+        "/api/hub/tube/s/not-a-token",
+        "/api/hub/tube/s/not-a-token?r=0-999",
         "/api/hub/tube/hls/not-a-token",
         "/api/hub/tube/hls/not-a-token/master.m3u8",
         "/api/hub/tube/hls/not-a-token/270/index.m3u8",

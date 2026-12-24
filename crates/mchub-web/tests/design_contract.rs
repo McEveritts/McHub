@@ -806,6 +806,31 @@ fn tube_bridge_js_is_strict_csp_safe() {
 }
 
 #[test]
+fn tube_bridge_separates_the_ranges_of_a_stream() {
+    // Chromium answers requests for one address one after the other, so the bridge adds the range
+    // to stream addresses. It recognises them by the path the server gives them.
+    let read = |rel: &str| {
+        let path = repo_root().join(rel);
+        fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()))
+    };
+    let server = read("crates/mchub-server/src/tube/proxy.rs");
+    assert!(server.contains("const STREAM_ROUTE_PREFIX: &str = \"/api/hub/tube/s\";"));
+    let bridge = strip_js_comments(&read("crates/mchub-web/js/tube-bridge.js"));
+    assert!(bridge.contains("const STREAM_PATH = \"/api/hub/tube/s/\";"));
+    let filter = bridge
+        .split_once("registerRequestFilter(")
+        .expect("a request filter")
+        .1;
+    let separates = filter.find("separateRanges(request)").expect("used");
+    let remembers = filter.find("preloadUris.add(").expect("preloads");
+    assert!(
+        separates < remembers,
+        "failures of a preload are reported with the final address"
+    );
+}
+
+#[test]
 fn service_worker_bypasses_api_requests() {
     // Range requests for proxied YouTube / Jellyfin media must reach the network untouched:
     // a service worker that answers them breaks Safari's byte-range playback.
