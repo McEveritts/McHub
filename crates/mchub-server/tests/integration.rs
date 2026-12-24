@@ -119,6 +119,7 @@ async fn spawn_mchub(
 /// Waits until every alert raised so far was delivered, or its failure recorded. A request that
 /// raises an alert takes `outbox_worker_lock` before it answers, and the worker keeps it until it
 /// is done. This only peeks: waiting in line for the lock would make the worker skip alerts.
+/// Only safe on the single-thread test runtime: the worker lets go of the lock between passes.
 async fn wait_for_alerts(state: &AppState) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     while state.outbox_worker_lock.try_lock().is_err() {
