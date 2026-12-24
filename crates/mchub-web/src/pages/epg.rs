@@ -206,6 +206,71 @@ struct BlockGeometry {
     clipped_right: bool,
 }
 
+/// Where a programme stands against the clock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Airing {
+    Upcoming,
+    OnNow,
+    Ended,
+}
+
+impl Airing {
+    fn at(now_ms: f64, start_ms: f64, end_ms: f64) -> Self {
+        if now_ms >= end_ms {
+            Airing::Ended
+        } else if now_ms >= start_ms {
+            Airing::OnNow
+        } else {
+            Airing::Upcoming
+        }
+    }
+}
+
+/// When each programme starts and ends, read from its text once.
+fn program_times(programs: &[EpgProgram]) -> Vec<Option<(f64, f64)>> {
+    programs
+        .iter()
+        .map(|p| iso_to_ms(&p.start_at).zip(iso_to_ms(&p.end_at)))
+        .collect()
+}
+
+/// Where every programme of a channel stands at `now_ms`; `None` for one without
+/// usable times. Worked out from the time alone, never from the state before, so
+/// it is right however far the clock moved (a laptop woke, a tab came back).
+fn airing_states(now_ms: f64, times: &[Option<(f64, f64)>]) -> Vec<Option<Airing>> {
+    times
+        .iter()
+        .map(|time| time.map(|(start, end)| Airing::at(now_ms, start, end)))
+        .collect()
+}
+
+/// What a phone card shows: the programme on now, the next one and those after
+/// it. With nothing on and nothing to come, the first one that is over stands in
+/// as the next.
+fn card_slots(
+    programs: Vec<EpgProgram>,
+    states: Vec<Option<Airing>>,
+) -> (Option<EpgProgram>, Option<EpgProgram>, Vec<EpgProgram>) {
+    let mut on_now = None;
+    let mut upcoming = Vec::new();
+    let mut first_past = None;
+    for (prog, state) in programs.into_iter().zip(states) {
+        match state {
+            Some(Airing::OnNow) if on_now.is_none() => on_now = Some(prog),
+            Some(Airing::Upcoming) => upcoming.push(prog),
+            _ => first_past = first_past.or(Some(prog)),
+        }
+    }
+    let up_next = if !upcoming.is_empty() {
+        Some(upcoming.remove(0))
+    } else if on_now.is_none() {
+        first_past
+    } else {
+        None
+    };
+    (on_now, up_next, upcoming)
+}
+
 fn is_plain_primary_click(ev: &leptos::ev::MouseEvent) -> bool {
     ev.button() == 0 && !ev.meta_key() && !ev.ctrl_key() && !ev.shift_key() && !ev.alt_key()
 }
@@ -275,7 +340,6 @@ fn friendly_epg_error(raw: &str) -> String {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_program_aria_label(
     title: &str,
     episode: Option<&str>,
@@ -283,9 +347,7 @@ fn build_program_aria_label(
     time_span: &str,
     is_live: bool,
     is_new: bool,
-    now_ms: f64,
-    start_ms: f64,
-    end_ms: f64,
+    airing: Airing,
 ) -> String {
     let mut parts = Vec::new();
     match episode.map(str::trim).filter(|s| !s.is_empty()) {
@@ -294,10 +356,10 @@ fn build_program_aria_label(
     }
     parts.push(format!("on {channel_name}"));
     parts.push(time_span.to_string());
-    if now_ms >= start_ms && now_ms < end_ms {
-        parts.push("On now".to_string());
-    } else if now_ms >= end_ms {
-        parts.push("Ended".to_string());
+    match airing {
+        Airing::Upcoming => {}
+        Airing::OnNow => parts.push("On now".to_string()),
+        Airing::Ended => parts.push("Ended".to_string()),
     }
     if is_live {
         parts.push("Live".to_string());
@@ -1079,7 +1141,6 @@ pub fn EpgPage() -> impl IntoView {
     // True once the desktop grid is scrolled sideways: the now guide then no
     // longer stands at the channel divider (see now_guide_draw_px).
     let grid_scrolled = RwSignal::new(false);
-    let agenda_epoch = RwSignal::new(0u64);
     let selected = RwSignal::new(None::<SelectedProgram>);
     let has_auto_scrolled = StoredValue::new(false);
 
@@ -1162,7 +1223,6 @@ pub fn EpgPage() -> impl IntoView {
     let jump_to_now = move |_| {
         let now = js_sys::Date::now();
         now_ms.set(now);
-        agenda_epoch.update(|n| *n = n.wrapping_add(1));
         scroll_to_now(now);
         if let Some(mobile) = web_sys::window()
             .and_then(|w| w.document())
@@ -1259,28 +1319,18 @@ pub fn EpgPage() -> impl IntoView {
         });
     });
 
-    // Derived signature of currently airing program IDs per channel so mobile cards
-    // roll over cleanly when a show starts/ends without rebuilding on every 30s clock tick.
-    let active_airing_key = Memo::new(move |_| {
+    // Each channel gets a clock of its own, fed from here. Whatever reads a signal
+    // leaves and rejoins its list of readers when it runs again, and the framework
+    // renumbers the whole list each time: with a few thousand readers on one clock,
+    // every tick held the page up for seconds.
+    let channel_clocks = StoredValue::new(Vec::<RwSignal<f64>>::new());
+    Effect::new(move |_| {
         let now = now_ms.get();
-        filtered_channels.with(|rows| {
-            rows.iter()
-                .map(|row| {
-                    let airing_id = row
-                        .channel
-                        .programs
-                        .iter()
-                        .find(|p| {
-                            matches!(
-                                (iso_to_ms(&p.start_at), iso_to_ms(&p.end_at)),
-                                (Some(s), Some(e)) if now >= s && now < e
-                            )
-                        })
-                        .map(|p| p.id.clone());
-                    (row.channel.id.clone(), airing_id)
-                })
-                .collect::<Vec<_>>()
-        })
+        channel_clocks.with_value(|clocks| {
+            for clock in clocks {
+                let _ = clock.try_set(now);
+            }
+        });
     });
 
     let clear_filters = move |_| {
@@ -1657,6 +1707,12 @@ pub fn EpgPage() -> impl IntoView {
                     out
                 };
 
+                let clocks: Vec<_> = rows
+                    .iter()
+                    .map(|_| RwSignal::new(now_ms.get_untracked()))
+                    .collect();
+                channel_clocks.set_value(clocks.clone());
+
                 if !phone.get() {
                     view! {
                         <div class="af-v2-panel mh-epg-desktop" role="region" aria-label="TV timetable">
@@ -1766,9 +1822,29 @@ pub fn EpgPage() -> impl IntoView {
                                         </div>
                                     </div>
 
+                                    // One now guide runs unbroken down all the rows, over the
+                                    // blocks; an on-air block keeps its copy clear of it.
+                                    {move || {
+                                        let now = now_ms.get();
+                                        (now >= window_start_ms && now <= window_end_ms).then(|| {
+                                            let (line_px, _) = now_guide_draw_px(
+                                                ((now - window_start_ms) / 60_000.0) * PX_PER_MINUTE,
+                                                grid_scrolled.get(),
+                                            );
+                                            view! {
+                                                <div
+                                                    class="mh-epg-now-line"
+                                                    style:left=format!("calc(var(--mh-epg-ch-w) + {line_px:.1}px)")
+                                                    aria-hidden="true"
+                                                ></div>
+                                            }
+                                        })
+                                    }}
+
                                     {rows
                                         .into_iter()
-                                        .map(|row| {
+                                        .zip(clocks)
+                                        .map(|(row, clock)| {
                                             let ch = row.channel;
                                             let ch_meta = ChannelMeta::from_channel(&ch);
                                             let playable = is_safe_media_id(&ch.id);
@@ -1784,6 +1860,13 @@ pub fn EpgPage() -> impl IntoView {
                                             let matched_ids = row.matched_program_ids;
                                             let programs = ch.programs;
                                             let no_programs = programs.is_empty();
+                                            // The clock moves every half minute, but a block only
+                                            // changes when its programme starts or ends.
+                                            let times = program_times(&programs);
+                                            let states = {
+                                                let times = times.clone();
+                                                Memo::new(move |_| airing_states(clock.get(), &times))
+                                            };
 
                                             view! {
                                                 <div class="mh-epg-row" role="group" aria-label=row_aria>
@@ -1828,24 +1911,6 @@ pub fn EpgPage() -> impl IntoView {
                                                         class="mh-epg-track"
                                                         style:width=format!("{timeline_width_px:.0}px")
                                                     >
-                                                        // The now guide runs unbroken over the blocks; an
-                                                        // on-air block keeps its copy clear of it.
-                                                        {move || {
-                                                            let now = now_ms.get();
-                                                            (now >= window_start_ms && now <= window_end_ms).then(|| {
-                                                                let (line_px, _) = now_guide_draw_px(
-                                                                    ((now - window_start_ms) / 60_000.0) * PX_PER_MINUTE,
-                                                                    grid_scrolled.get(),
-                                                                );
-                                                                view! {
-                                                                    <div
-                                                                        class="mh-epg-now-line"
-                                                                        style:left=format!("{line_px:.1}px")
-                                                                        aria-hidden="true"
-                                                                    ></div>
-                                                                }
-                                                            })
-                                                        }}
                                                         {no_programs.then(|| view! {
                                                             <div class="mh-epg-track-empty">
                                                                 "Nothing listed for these hours."
@@ -1854,9 +1919,13 @@ pub fn EpgPage() -> impl IntoView {
 
                                                         {programs
                                                             .into_iter()
-                                                            .filter_map(|prog| {
-                                                                let p_start = iso_to_ms(&prog.start_at)?;
-                                                                let p_end = iso_to_ms(&prog.end_at)?;
+                                                            .zip(times)
+                                                            .enumerate()
+                                                            .filter_map(|(index, (prog, time))| {
+                                                                let (p_start, p_end) = time?;
+                                                                let airing = move || {
+                                                                    states.with(|s| s[index]).unwrap_or(Airing::Upcoming)
+                                                                };
                                                                 // Begun before the window: a chevron before the
                                                                 // title says it runs on from earlier.
                                                                 let began_earlier = p_start < window_start_ms;
@@ -1901,12 +1970,12 @@ pub fn EpgPage() -> impl IntoView {
                                                                 let aria_time = time_span;
                                                                 let is_live = prog.is_live;
                                                                 let is_new = prog.is_new;
+                                                                // Only the block that is on air follows the clock.
                                                                 let copy_offsets = move || {
-                                                                    let now = now_ms.get();
-                                                                    if now < p_start || now >= p_end {
+                                                                    if airing() != Airing::OnNow {
                                                                         return (None, None);
                                                                     }
-                                                                    let now_px = ((now - window_start_ms) / 60_000.0)
+                                                                    let now_px = ((clock.get() - window_start_ms) / 60_000.0)
                                                                         * PX_PER_MINUTE;
                                                                     let lead = if began_earlier { CONT_GUTTER_PX } else { 0.0 };
                                                                     now_copy_offsets(now_px, geom.left_px, geom.width_px, lead)
@@ -1917,14 +1986,11 @@ pub fn EpgPage() -> impl IntoView {
                                                                         id=btn_id
                                                                         type="button"
                                                                         class=move || {
-                                                                            let now = now_ms.get();
-                                                                            let airing = now >= p_start && now < p_end;
-                                                                            let past = now >= p_end;
                                                                             let mut cls = String::from("mh-epg-prog");
-                                                                            if airing {
-                                                                                cls.push_str(" mh-epg-prog--airing");
-                                                                            } else if past {
-                                                                                cls.push_str(" mh-epg-prog--past");
+                                                                            match airing() {
+                                                                                Airing::Upcoming => {}
+                                                                                Airing::OnNow => cls.push_str(" mh-epg-prog--airing"),
+                                                                                Airing::Ended => cls.push_str(" mh-epg-prog--past"),
                                                                             }
                                                                             if filter_active && !is_matched {
                                                                                 cls.push_str(" mh-epg-prog--dimmed");
@@ -1949,9 +2015,7 @@ pub fn EpgPage() -> impl IntoView {
                                                                                 &aria_time,
                                                                                 is_live,
                                                                                 is_new,
-                                                                                now_ms.get(),
-                                                                                p_start,
-                                                                                p_end,
+                                                                                airing(),
                                                                             )
                                                                         }
                                                                         on:click=move |_| {
@@ -2036,14 +2100,19 @@ pub fn EpgPage() -> impl IntoView {
                             role="region"
                             aria-label="Channel schedule cards"
                         >
-                            {move || {
-                                let _ = agenda_epoch.get();
-                                let _ = active_airing_key.get();
-                                let now = now_ms.get_untracked();
-                                rows
-                                    .clone()
-                                    .into_iter()
-                                    .map(|row| {
+                            {rows
+                                .into_iter()
+                                .zip(clocks)
+                                .map(|(row, clock)| {
+                                    // A card is drawn again when one of its programmes starts
+                                    // or ends, not on every clock tick.
+                                    let times = program_times(&row.channel.programs);
+                                    let states = Memo::new(move |_| airing_states(clock.get(), &times));
+                                    move || {
+                                        // Read, not just tracked: a memo nobody reads never runs,
+                                        // so it would not hear the clock either.
+                                        let states = states.get();
+                                        let row = row.clone();
                                         let ch = row.channel;
                                         let ch_meta = ChannelMeta::from_channel(&ch);
                                         let playable = is_safe_media_id(&ch.id);
@@ -2051,37 +2120,16 @@ pub fn EpgPage() -> impl IntoView {
                                         let watch_id = ch.id.clone();
                                         let watch_aria = format!("Watch {}", ch.name);
 
-                                        let visible_programs: Vec<EpgProgram> = if row.filter_active {
-                                            ch.programs
-                                                .into_iter()
-                                                .filter(|p| row.matched_program_ids.iter().any(|id| id == &p.id))
-                                                .collect()
-                                        } else {
-                                            ch.programs
-                                        };
-
-                                        let mut on_now: Option<EpgProgram> = None;
-                                        let mut upcoming: Vec<EpgProgram> = Vec::new();
-                                        let mut fallback_past: Vec<EpgProgram> = Vec::new();
-
-                                        for prog in visible_programs {
-                                            match (iso_to_ms(&prog.start_at), iso_to_ms(&prog.end_at)) {
-                                                (Some(s), Some(e)) if now >= s && now < e && on_now.is_none() => {
-                                                    on_now = Some(prog);
-                                                }
-                                                (Some(s), _) if s >= now => upcoming.push(prog),
-                                                _ => fallback_past.push(prog),
-                                            }
-                                        }
-
-                                        let up_next = if !upcoming.is_empty() {
-                                            Some(upcoming.remove(0))
-                                        } else if on_now.is_none() && !fallback_past.is_empty() {
-                                            Some(fallback_past.remove(0))
-                                        } else {
-                                            None
-                                        };
-                                        let later = upcoming;
+                                        let (visible_programs, states) = ch
+                                            .programs
+                                            .into_iter()
+                                            .zip(states)
+                                            .filter(|(p, _)| {
+                                                !row.filter_active
+                                                    || row.matched_program_ids.iter().any(|id| id == &p.id)
+                                            })
+                                            .unzip();
+                                        let (on_now, up_next, later) = card_slots(visible_programs, states);
                                         let has_any = on_now.is_some() || up_next.is_some() || !later.is_empty();
 
                                         view! {
@@ -2192,14 +2240,14 @@ pub fn EpgPage() -> impl IntoView {
                                                             <span class="mh-epg-card-time-row">
                                                                 <span>{time_range}</span>
                                                                 {move || {
-                                                                    let _ = now_ms.get();
+                                                                    let _ = clock.get();
                                                                     fmt_remaining_time(&end_iso).map(|rem| view! {
                                                                         <span class="mh-epg-card-rem">{rem}</span>
                                                                     })
                                                                 }}
                                                             </span>
                                                             {move || {
-                                                                compute_airing_progress(now_ms.get(), p_start, p_end)
+                                                                compute_airing_progress(clock.get(), p_start, p_end)
                                                                     .map(|pct| {
                                                                         let vtext = match fmt_remaining_time(&end_iso_bar) {
                                                                             Some(rem) => format!("{pct:.0}% complete, {rem}"),
@@ -2322,9 +2370,9 @@ pub fn EpgPage() -> impl IntoView {
                                                 })}
                                             </article>
                                         }
-                                    })
-                                    .collect_view()
-                            }}
+                                    }
+                                })
+                                .collect_view()}
                         </div>
                     }
                     .into_any()
@@ -2670,6 +2718,110 @@ mod tests {
             hides_timetable,
             "the page must draw the layout the stylesheet shows"
         );
+    }
+
+    /// A channel with a gap (20:00 to 20:30) and two programmes that overlap
+    /// (21:00 to 21:30), in minutes from 19:00.
+    fn untidy_times() -> Vec<Option<(f64, f64)>> {
+        vec![
+            Some((0.0, 60.0)),
+            Some((90.0, 150.0)),
+            Some((120.0, 180.0)),
+            None,
+            Some((180.0, 210.0)),
+        ]
+    }
+
+    /// One letter per programme: upcoming, now, ended, or - without times.
+    fn states_at(now: f64) -> String {
+        airing_states(now, &untidy_times())
+            .into_iter()
+            .map(|state| match state {
+                Some(Airing::Upcoming) => 'u',
+                Some(Airing::OnNow) => 'n',
+                Some(Airing::Ended) => 'e',
+                None => '-',
+            })
+            .collect()
+    }
+
+    #[test]
+    fn programmes_start_and_end_on_the_minute() {
+        assert_eq!(states_at(-1.0), "uuu-u");
+        assert_eq!(states_at(0.0), "nuu-u", "on from its first moment");
+        assert_eq!(states_at(59.9), "nuu-u");
+        // One ends as the next starts: both change on the same tick.
+        assert_eq!(states_at(179.9), "een-u");
+        assert_eq!(states_at(180.0), "eee-n");
+        assert_eq!(states_at(210.0), "eee-e", "nothing follows the last one");
+    }
+
+    #[test]
+    fn a_gap_has_nothing_on_and_an_overlap_has_two() {
+        assert_eq!(states_at(60.0), "euu-u");
+        assert_eq!(states_at(89.9), "euu-u");
+        assert_eq!(states_at(90.0), "enu-u");
+        assert_eq!(states_at(120.0), "enn-u");
+        assert_eq!(states_at(150.0), "een-u");
+    }
+
+    #[test]
+    fn a_clock_that_jumps_gets_every_programme_right() {
+        // Asleep from the first programme to the last: those between never aired.
+        assert_eq!(states_at(30.0), "nuu-u");
+        assert_eq!(states_at(200.0), "eee-n");
+        // From one gap past others: nothing is on either time, yet all changed.
+        let gaps = [Some((10.0, 20.0)), Some((30.0, 40.0)), Some((50.0, 60.0))];
+        let (before, after) = (airing_states(25.0, &gaps), airing_states(45.0, &gaps));
+        assert!(!before.contains(&Some(Airing::OnNow)) && !after.contains(&Some(Airing::OnNow)));
+        assert_ne!(before, after, "the phone card's \"Up next\" has to move on");
+        // And back, when the device's clock is corrected.
+        assert_eq!(airing_states(25.0, &gaps), before);
+    }
+
+    #[test]
+    fn a_phone_card_moves_on_as_programmes_start_and_end() {
+        // Minutes from 19:00: a gap from 60 to 90 and from 180 to 210, b and c overlap.
+        let times = [
+            Some((0.0, 60.0)),
+            Some((90.0, 150.0)),
+            Some((120.0, 180.0)),
+            Some((210.0, 240.0)),
+        ];
+        let shown = |now: f64| {
+            let programs = ["a", "b", "c", "d"].map(|id| sample_program(id, id));
+            let (on_now, up_next, later) =
+                card_slots(programs.to_vec(), airing_states(now, &times));
+            let id = |p: Option<EpgProgram>| p.map_or("-".to_string(), |p| p.id);
+            let later: String = later.into_iter().map(|p| p.id).collect();
+            format!("{} {} {later}", id(on_now), id(up_next))
+        };
+        assert_eq!(shown(30.0), "a b cd");
+        assert_eq!(shown(70.0), "- b cd", "a gap");
+        assert_eq!(shown(90.0), "b c d");
+        assert_eq!(shown(120.0), "b d ", "c is on as well, so it is not next");
+        assert_eq!(shown(160.0), "c d ");
+        assert_eq!(shown(190.0), "- d ", "from one gap straight to another");
+        assert_eq!(shown(270.0), "- a ", "all over: the first one stands in");
+    }
+
+    #[test]
+    fn a_block_says_whether_it_is_on_now_or_over() {
+        let label = |airing| {
+            build_program_aria_label(
+                "Harbor Watch",
+                Some("S01E02"),
+                "Metro One",
+                "20:00–21:00",
+                false,
+                true,
+                airing,
+            )
+        };
+        let plain = "Harbor Watch, S01E02, on Metro One, 20:00–21:00";
+        assert_eq!(label(Airing::Upcoming), format!("{plain}, New"));
+        assert_eq!(label(Airing::OnNow), format!("{plain}, On now, New"));
+        assert_eq!(label(Airing::Ended), format!("{plain}, Ended, New"));
     }
 
     #[test]

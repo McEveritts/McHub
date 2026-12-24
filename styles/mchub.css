@@ -22305,21 +22305,16 @@ html[data-text-size="large"] .af-v2-kbd {
 /* The now guide runs unbroken down every row, over the programme blocks
    (z-index 1; hovered or focused blocks 2) and under the sticky channel column
    (4). An on-air block moves its copy clear of the line (now_copy_offsets), and
-   its progress bar ends under it. It reaches 1px past each row to cover the
-   row divider. */
+   its progress bar ends under it. */
 .mh-epg-now-line {
   position: absolute;
   z-index: 3;
-  top: 0;
-  bottom: -1px;
+  top: var(--mh-epg-ruler-h);
+  bottom: 0;
   width: 2px;
   margin-left: -1px;
   background-color: var(--mh-epg-now);
   pointer-events: none;
-}
-
-.mh-epg-row:last-child .mh-epg-now-line {
-  bottom: 0;
 }
 
 /* At the window's first moment the now guide is the timeline's start edge: the
