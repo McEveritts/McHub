@@ -23,7 +23,7 @@ use wasm_bindgen_futures::spawn_local;
 use web_sys::HtmlMediaElement;
 
 use crate::api::{api_get, api_post_empty, encode_uri_component, ApiErr};
-use crate::tube::bridge::{self, ShakaVariantInfo};
+use crate::tube::bridge::{self, ShakaErrorInfo, ShakaVariantInfo};
 use crate::tube::live_clock::{self, LiveReading, LiveView};
 use crate::tube::open_flow::{
     keep_playable, late_resume, renew_streams, retry_open_ms, wait_secs, OpenFlow, Outcome, Route,
@@ -130,6 +130,8 @@ pub(super) struct PlaySession {
     safe_codec: bool,
     /// The browser plays the address itself, so its own errors count.
     native: bool,
+    /// The current source has got as far as a length and a size.
+    worked: bool,
     caption_retries: u8,
 
     recovery: Recovery,
@@ -202,6 +204,15 @@ fn has_begun(media: &HtmlMediaElement) -> bool {
 
 fn browser_offline() -> bool {
     web_sys::window().is_some_and(|w| !w.navigator().on_line())
+}
+
+impl PlaySession {
+    fn use_source(&mut self, source: usize) {
+        if self.source != source {
+            self.source = source;
+            self.worked = false;
+        }
+    }
 }
 
 impl TubeUiContext {
@@ -755,6 +766,7 @@ impl TubeUiContext {
 
     /// The stream is known now, and so is what the playhead means.
     pub(crate) fn on_begun(&self) {
+        let _ = self.with_session(|s| s.worked = true);
         self.refresh_live();
         if self
             .read_session(|s| s.wanted_position.is_none())
@@ -899,6 +911,22 @@ impl TubeUiContext {
         self.media_epoch.update(|e| *e = e.wrapping_add(1));
     }
 
+    pub(crate) fn on_shaka_error(&self, err: &ShakaErrorInfo) {
+        let worked = self.read_session(|s| s.worked).unwrap_or(false);
+        self.on_fault(Fault::from_shaka(
+            err.category,
+            err.code,
+            err.status,
+            worked,
+        ));
+    }
+
+    /// `code`: the `MediaError.code` of an element that plays the address itself.
+    pub(crate) fn on_native_error(&self, code: u16) {
+        let worked = self.read_session(|s| s.worked).unwrap_or(false);
+        self.on_fault(Fault::from_media_error(code, worked));
+    }
+
     /// The captions that are switched on could not be loaded, and Shaka goes on without them.
     /// `status` is 0 when nobody answered.
     pub(crate) fn on_captions_missing(&self, status: u16) {
@@ -1030,7 +1058,7 @@ impl TubeUiContext {
                 self.reload_media();
             }
             Pending::Repair(Step::NextSource) => {
-                let _ = self.with_session(|s| s.source += 1);
+                let _ = self.with_session(|s| s.use_source(s.source + 1));
                 self.reload_media();
             }
             Pending::Repair(Step::GiveUp) => {}
@@ -1045,7 +1073,7 @@ impl TubeUiContext {
             s.pending = None;
             s.failed_by = None;
             s.open_attempts = 0;
-            s.source = 0;
+            s.use_source(0);
             s.autoplay = true;
         });
         if started {

@@ -319,7 +319,7 @@ async fn ensure_shaka(tube: TubeUiContext, video: &HtmlVideoElement) -> Option<R
                 tube.on_captions_missing(err.status);
             } else if err.is_critical() && ready && !err.is_superseded() {
                 web_sys::console::warn_1(&format!("Playback interrupted: {}", err.detail).into());
-                tube.on_fault(Fault::from_shaka(err.category, err.code, err.status));
+                tube.on_shaka_error(&err);
             }
         }),
         on_buffering: Box::new(move |buffering| tube.on_buffering(buffering)),
@@ -383,13 +383,14 @@ struct Source {
     mime: Option<&'static str>,
 }
 
-/// Every way to play `bundle`, best first.
-fn sources(bundle: &TubeWatchResponse, shaka: bool, native_hls: bool) -> Vec<Source> {
+/// Every way to play `bundle`, best first. Without `mse`, Shaka can only hand addresses to the
+/// browser, and no browser plays a DASH manifest itself.
+fn sources(bundle: &TubeWatchResponse, shaka: bool, mse: bool, native_hls: bool) -> Vec<Source> {
     let through = |url: &Option<String>, mime| non_empty(url).map(|url| Source { url, mime });
     let native = || through(&bundle.hls_url, None).filter(|_| native_hls);
     let list = if shaka {
         [
-            through(&bundle.mpd_url, Some(DASH_MIME)),
+            through(&bundle.mpd_url, Some(DASH_MIME)).filter(|_| mse),
             through(&bundle.hls_url, Some(HLS_MIME)),
             native(),
             through(&bundle.progressive_url, Some(MP4_MIME)),
@@ -549,7 +550,12 @@ async fn load_media(tube: TubeUiContext, epoch: u64) {
     }
     let audio_lang = tube.prefs.with_untracked(|e| e.prefs.audio_lang.clone());
     let desired_audio = preferred_audio_track(&bundle.audio_tracks, audio_lang.as_deref()).cloned();
-    let sources = sources(&bundle, shaka.is_some(), can_play_native_hls(&video));
+    let sources = sources(
+        &bundle,
+        shaka.is_some(),
+        bridge::has_media_source(),
+        can_play_native_hls(&video),
+    );
     let Some(source) = sources.get(tube.pick_source(sources.len())).cloned() else {
         tube.on_fault(Fault::Source);
         return;
@@ -571,7 +577,7 @@ async fn load_media(tube: TubeUiContext, epoch: u64) {
                 Err(err) if err.is_superseded() => return,
                 Err(err) => {
                     web_sys::console::warn_1(&format!("Stream not loaded: {}", err.detail).into());
-                    tube.on_fault(Fault::from_shaka(err.category, err.code, err.status));
+                    tube.on_shaka_error(&err);
                     return;
                 }
             }
@@ -786,7 +792,7 @@ fn on_media_error(tube: TubeUiContext, media: &HtmlMediaElement) {
     if code == web_sys::MediaError::MEDIA_ERR_ABORTED {
         return;
     }
-    tube.on_fault(Fault::from_media_error(code));
+    tube.on_native_error(code);
 }
 
 fn toggle_fullscreen(tube: TubeUiContext, host: Option<web_sys::HtmlElement>) {
@@ -3291,7 +3297,7 @@ mod tests {
     #[test]
     fn every_way_to_play_is_offered_best_first() {
         let order = |bundle: &TubeWatchResponse, shaka, native| {
-            sources(bundle, shaka, native)
+            sources(bundle, shaka, true, native)
                 .into_iter()
                 .map(|s| (s.url, s.mime))
                 .collect::<Vec<_>>()
@@ -3330,6 +3336,22 @@ mod tests {
         let mut blank = urls(false, false, false);
         blank.mpd_url = Some("  ".into());
         assert!(order(&blank, true, true).is_empty());
+    }
+
+    #[test]
+    fn a_browser_that_only_plays_addresses_is_not_given_a_dash_manifest() {
+        let order = |bundle: &TubeWatchResponse, native| {
+            sources(bundle, true, false, native)
+                .into_iter()
+                .map(|s| s.mime)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            order(&urls(true, true, true), true),
+            [Some(HLS_MIME), None, Some(MP4_MIME)]
+        );
+        assert_eq!(order(&urls(true, false, true), true), [Some(MP4_MIME)]);
+        assert!(order(&urls(true, false, false), true).is_empty());
     }
 
     #[test]

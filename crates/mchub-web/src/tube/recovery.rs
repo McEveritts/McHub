@@ -41,8 +41,8 @@ pub enum Fault {
 
 impl Fault {
     /// Classifies a Shaka error. `status` is the HTTP status of a failed request, or the
-    /// `MediaError` code of a [`VIDEO_ERROR`].
-    pub fn from_shaka(category: u16, code: u32, status: u16) -> Self {
+    /// `MediaError` code of a [`VIDEO_ERROR`]. `worked`: see [`Self::from_media_error`].
+    pub fn from_shaka(category: u16, code: u32, status: u16, worked: bool) -> Self {
         match (category, code) {
             (NETWORK, BAD_HTTP_STATUS) => match status {
                 401 | 403 | 410 => Self::Expired,
@@ -51,7 +51,7 @@ impl Fault {
                 _ => Self::Network,
             },
             (NETWORK, _) => Self::Network,
-            (MEDIA, VIDEO_ERROR) => Self::from_media_error(status),
+            (MEDIA, VIDEO_ERROR) => Self::from_media_error(status, worked),
             // Too much buffered, not broken media: loading again clears it.
             (MEDIA, QUOTA_EXCEEDED) => Self::Stall,
             (MEDIA, _) => Self::Decode,
@@ -59,12 +59,13 @@ impl Fault {
         }
     }
 
-    /// Classifies a media element's `MediaError.code`.
-    pub fn from_media_error(code: u16) -> Self {
+    /// Classifies a media element's `MediaError.code`. `worked`: this source has played before.
+    pub fn from_media_error(code: u16, worked: bool) -> Self {
         match code {
             2 => Self::Network,
-            // Expired addresses surface as "source not supported" on native playback.
-            4 => Self::Expired,
+            // "Source not supported" also means that the address no longer answers.
+            4 if worked => Self::Expired,
+            4 => Self::Source,
             _ => Self::Decode,
         }
     }
@@ -342,7 +343,7 @@ mod tests {
     fn expired_addresses_are_renewed_before_anything_else() {
         assert_eq!(climb(Fault::Expired, LOADED, 0)[0], Step::Refresh);
         assert_eq!(
-            Fault::from_shaka(1, 1001, 410),
+            Fault::from_shaka(1, 1001, 410, true),
             Fault::Expired,
             "the server says the token is gone"
         );
@@ -418,17 +419,37 @@ mod tests {
 
     #[test]
     fn shaka_errors_are_classified() {
-        assert_eq!(Fault::from_shaka(1, 1002, 0), Fault::Network);
-        assert_eq!(Fault::from_shaka(1, 1003, 0), Fault::Network);
-        assert_eq!(Fault::from_shaka(1, 1001, 503), Fault::Network);
-        assert_eq!(Fault::from_shaka(1, 1001, 404), Fault::Source);
-        assert_eq!(Fault::from_shaka(1, 1001, 403), Fault::Expired);
-        assert_eq!(Fault::from_shaka(3, 3014, 0), Fault::Decode);
-        assert_eq!(Fault::from_shaka(3, 3016, 3), Fault::Decode);
-        assert_eq!(Fault::from_shaka(3, 3016, 2), Fault::Network);
-        assert_eq!(Fault::from_shaka(3, 3017, 0), Fault::Stall);
-        assert_eq!(Fault::from_shaka(3, 3018, 0), Fault::Decode);
-        assert_eq!(Fault::from_shaka(4, 4032, 0), Fault::Source);
+        let fault = |category, code, status| Fault::from_shaka(category, code, status, true);
+        assert_eq!(fault(1, 1002, 0), Fault::Network);
+        assert_eq!(fault(1, 1003, 0), Fault::Network);
+        assert_eq!(fault(1, 1001, 503), Fault::Network);
+        assert_eq!(fault(1, 1001, 404), Fault::Source);
+        assert_eq!(fault(1, 1001, 403), Fault::Expired);
+        assert_eq!(fault(3, 3014, 0), Fault::Decode);
+        assert_eq!(fault(3, 3016, 3), Fault::Decode);
+        assert_eq!(fault(3, 3016, 2), Fault::Network);
+        assert_eq!(fault(3, 3017, 0), Fault::Stall);
+        assert_eq!(fault(3, 3018, 0), Fault::Decode);
+        assert_eq!(fault(4, 4032, 0), Fault::Source);
+    }
+
+    #[test]
+    fn an_address_the_browser_refuses_expired_only_if_it_ever_played() {
+        for (worked, fault) in [(true, Fault::Expired), (false, Fault::Source)] {
+            assert_eq!(Fault::from_media_error(4, worked), fault);
+            assert_eq!(Fault::from_shaka(3, 3016, 4, worked), fault);
+            assert_eq!(Fault::from_media_error(2, worked), Fault::Network);
+            assert_eq!(Fault::from_media_error(3, worked), Fault::Decode);
+        }
+        let nothing_loaded = Options {
+            loaded: false,
+            ..LOADED
+        };
+        assert_eq!(
+            climb(Fault::from_media_error(4, false), nothing_loaded, 1)[0],
+            Step::NextSource,
+            "no new address makes a browser play what it can't"
+        );
     }
 
     #[test]

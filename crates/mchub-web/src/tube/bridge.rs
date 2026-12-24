@@ -943,6 +943,22 @@ pub async fn is_shaka_supported() -> bool {
     }
 }
 
+/// Whether pages can feed media to the player themselves. Older iPhones can't: they only play
+/// addresses, and among manifests only HLS.
+pub fn has_media_source() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        ["MediaSource", "ManagedMediaSource"].iter().any(|name| {
+            js_sys::Reflect::get(&js_sys::global(), &(*name).into())
+                .is_ok_and(|api| api.is_truthy())
+        })
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        false
+    }
+}
+
 /// What the browser says about the connection.
 pub fn link_hints() -> LinkHints {
     #[cfg(target_arch = "wasm32")]
