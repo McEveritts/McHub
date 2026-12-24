@@ -10,13 +10,15 @@
 //! others that it had just been made.
 
 use super::flights::Flights;
+use super::lock;
 use mchub_models::{
     TubeChannelDetail, TubeCommentsResponse, TubeRemotePlaylistDetail, TubeSearchResponse,
 };
+use mchub_youtube::innertube::browse::ChannelTab;
 use mchub_youtube::YouTubeError;
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -29,6 +31,47 @@ pub const COMMENTS_FRESH: Duration = Duration::from_secs(5 * 60);
 pub const SUGGESTIONS_FRESH: Duration = Duration::from_secs(60 * 60);
 /// While YouTube refuses to answer, an older copy is better than an error page.
 const KEEP_FOR: Duration = Duration::from_secs(6 * 60 * 60);
+/// An answer we cannot read looks like a page with nothing on it. Asking again has to help soon,
+/// but a page that really is empty must not cost a request each time somebody looks at it.
+const EMPTY_FRESH: Duration = Duration::from_secs(30);
+
+/// Something [`PageCache`] can keep.
+pub trait Page {
+    /// Nothing on it and nothing after it.
+    fn is_empty(&self) -> bool;
+}
+
+impl Page for TubeSearchResponse {
+    fn is_empty(&self) -> bool {
+        self.items.is_empty() && self.next_cursor.is_none()
+    }
+}
+
+impl Page for TubeChannelDetail {
+    fn is_empty(&self) -> bool {
+        // "About" never lists anything.
+        let about = self.tab == ChannelTab::About.as_str() && !self.description.is_empty();
+        self.videos.is_empty() && self.playlists.is_empty() && self.next_cursor.is_none() && !about
+    }
+}
+
+impl Page for TubeRemotePlaylistDetail {
+    fn is_empty(&self) -> bool {
+        self.items.is_empty() && self.next_cursor.is_none()
+    }
+}
+
+impl Page for TubeCommentsResponse {
+    fn is_empty(&self) -> bool {
+        self.comments.is_empty() && self.next_cursor.is_none()
+    }
+}
+
+impl Page for Vec<String> {
+    fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+}
 
 type Answer<T> = Result<Arc<T>, YouTubeError>;
 
@@ -38,6 +81,17 @@ struct Kept<T> {
     used: Instant,
 }
 
+impl<T: Page> Kept<T> {
+    fn younger_than(&self, max_age: Duration) -> bool {
+        let max_age = if self.value.is_empty() {
+            max_age.min(EMPTY_FRESH)
+        } else {
+            max_age
+        };
+        self.stored.elapsed() < max_age
+    }
+}
+
 /// A bounded cache whose misses are shared by everybody who asks meanwhile.
 pub struct PageCache<T> {
     kept: Arc<Mutex<HashMap<String, Kept<T>>>>,
@@ -45,23 +99,23 @@ pub struct PageCache<T> {
     max_entries: usize,
 }
 
-fn lock<T>(kept: &Mutex<HashMap<String, Kept<T>>>) -> MutexGuard<'_, HashMap<String, Kept<T>>> {
-    kept.lock().unwrap_or_else(|e| e.into_inner())
-}
-
 /// A copy no older than `max_age`.
-fn read<T>(kept: &Mutex<HashMap<String, Kept<T>>>, key: &str, max_age: Duration) -> Option<Arc<T>> {
+fn read<T: Page>(
+    kept: &Mutex<HashMap<String, Kept<T>>>,
+    key: &str,
+    max_age: Duration,
+) -> Option<Arc<T>> {
     let mut kept = lock(kept);
-    let found = kept.get_mut(key).filter(|k| k.stored.elapsed() < max_age)?;
+    let found = kept.get_mut(key).filter(|k| k.younger_than(max_age))?;
     found.used = Instant::now();
     Some(Arc::clone(&found.value))
 }
 
-fn store<T>(kept: &Mutex<HashMap<String, Kept<T>>>, key: String, value: &Arc<T>, max: usize) {
+fn store<T: Page>(kept: &Mutex<HashMap<String, Kept<T>>>, key: String, value: &Arc<T>, max: usize) {
     let now = Instant::now();
     let mut kept = lock(kept);
     if kept.len() >= max && !kept.contains_key(&key) {
-        kept.retain(|_, k| k.stored.elapsed() < KEEP_FOR);
+        kept.retain(|_, k| k.younger_than(KEEP_FOR));
         if kept.len() >= max {
             let oldest = kept
                 .iter()
@@ -92,7 +146,7 @@ fn is_gone(err: &YouTubeError) -> bool {
     )
 }
 
-impl<T: Send + Sync + 'static> PageCache<T> {
+impl<T: Page + Send + Sync + 'static> PageCache<T> {
     fn new(max_entries: usize) -> Self {
         Self {
             kept: Arc::default(),
@@ -105,7 +159,7 @@ impl<T: Send + Sync + 'static> PageCache<T> {
     pub fn has(&self, key: &str, fresh: Duration) -> bool {
         lock(&self.kept)
             .get(key)
-            .is_some_and(|k| k.stored.elapsed() < fresh)
+            .is_some_and(|k| k.younger_than(fresh))
     }
 
     /// The page for `key`: a copy younger than `fresh`, or what `load` brings. Once started,
@@ -178,9 +232,19 @@ pub fn page_key(parts: &[&str]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mchub_models::TubeRemotePlaylistSummary;
+    use mchub_youtube::innertube::browse::{parse_channel_page, parse_playlist_page};
+    use mchub_youtube::innertube::comments::parse_comments_response;
+    use mchub_youtube::innertube::search::parse_search_response;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     const FRESH: Duration = Duration::from_secs(60);
+
+    impl Page for String {
+        fn is_empty(&self) -> bool {
+            self.as_str().is_empty()
+        }
+    }
 
     struct Upstream(Arc<AtomicUsize>);
 
@@ -257,6 +321,50 @@ mod tests {
         tokio::time::advance(KEEP_FOR).await;
         let answer = cache.get("a", FRESH, yt.answers(Err(refused()))).await;
         assert_eq!(answer, Err(refused()), "too old to show");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_empty_page_is_asked_for_again_soon_but_not_at_once() {
+        let cache = PageCache::<String>::new(8);
+        let yt = Upstream::new();
+        for _ in 0..3 {
+            let page = cache.get("a", FRESH, yt.answers(Ok(""))).await;
+            assert_eq!(*page.unwrap(), "");
+        }
+        assert_eq!(yt.calls(), 1);
+
+        tokio::time::advance(EMPTY_FRESH).await;
+        assert!(!cache.has("a", FRESH));
+        let refused = || YouTubeError::RateLimited("busy".into());
+        let answer = cache.get("a", FRESH, yt.answers(Err(refused()))).await;
+        assert_eq!(answer, Err(refused()), "nothing worth falling back to");
+        let page = cache.get("a", FRESH, yt.answers(Ok("page"))).await;
+        assert_eq!(*page.unwrap(), "page");
+        tokio::time::advance(EMPTY_FRESH).await;
+        assert!(cache.has("a", FRESH));
+    }
+
+    #[test]
+    fn a_page_with_nothing_but_more_to_come_is_not_empty() {
+        let unreadable = serde_json::json!({"responseContext": {}});
+        let mut found = parse_search_response(&unreadable, "cats", "");
+        assert!(Page::is_empty(&found));
+        found.next_cursor = Some("more".into());
+        assert!(!Page::is_empty(&found));
+        let mut playlists = parse_channel_page(&unreadable, ChannelTab::Playlists, "UC");
+        assert!(Page::is_empty(&playlists));
+        playlists
+            .playlists
+            .push(TubeRemotePlaylistSummary::default());
+        assert!(!Page::is_empty(&playlists));
+        assert!(Page::is_empty(&parse_comments_response(&unreadable, "v")));
+        assert!(Page::is_empty(
+            &parse_playlist_page(&unreadable, "PL").unwrap()
+        ));
+        let mut about = parse_channel_page(&unreadable, ChannelTab::About, "UC");
+        assert!(Page::is_empty(&about));
+        about.description = "Who we are".into();
+        assert!(!Page::is_empty(&about));
     }
 
     #[test]
