@@ -1,9 +1,13 @@
 use mchub_server::build_router;
 use mchub_server::config::Config;
 use mchub_server::state::AppState;
+use mchub_server::supervisor::keep_running;
+use std::future::Future;
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::panic::AssertUnwindSafe;
+use std::sync::Arc;
 use tokio::sync::watch;
+use tokio::task::JoinHandle;
 use tracing_subscriber::EnvFilter;
 
 fn main() -> anyhow::Result<()> {
@@ -21,10 +25,35 @@ fn main() -> anyhow::Result<()> {
         std::process::exit(exit_code);
     }
 
-    tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .build()?
-        .block_on(run_server())
+        .build()?;
+    // Startup, accepting connections and shutdown run right here. If that crashes there is no
+    // server left to keep going, so end the process and let systemd start a fresh one.
+    std::panic::catch_unwind(AssertUnwindSafe(|| runtime.block_on(run_server())))
+        .unwrap_or_else(|_| std::process::abort())
+}
+
+/// Runs `worker` in the background until shutdown, restarting it if it crashes.
+fn spawn_worker<F, Fut>(
+    name: &'static str,
+    state: &Arc<AppState>,
+    shutdown: &watch::Receiver<bool>,
+    worker: F,
+) -> JoinHandle<()>
+where
+    F: Fn(Arc<AppState>, watch::Receiver<bool>) -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let (state, shutdown) = (Arc::clone(state), shutdown.clone());
+    let mut stopping = shutdown.clone();
+    tokio::spawn(async move {
+        let stop = async {
+            let _ = stopping.wait_for(|stop| *stop).await;
+        };
+        let start = move || worker(Arc::clone(&state), shutdown.clone());
+        keep_running(name, stop, start).await;
+    })
 }
 
 async fn run_server() -> anyhow::Result<()> {
@@ -104,226 +133,45 @@ async fn run_server() -> anyhow::Result<()> {
         });
     }
 
-    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-    let tube_feed_handle = tokio::spawn(mchub_server::tube::feed::run_background_feed_scheduler(
-        state.clone(),
-        shutdown_rx.clone(),
-    ));
-    let tube_classifier_handle = tokio::spawn(mchub_server::tube::classify::run_import_classifier(
-        state.clone(),
-        shutdown_rx.clone(),
-    ));
-    let pot_helper_handle = tokio::spawn(mchub_server::tube::pot_helper::run_pot_helper(
-        state.clone(),
-        shutdown_rx.clone(),
-    ));
-    let updater_state = state.clone();
-    let updater_shutdown = shutdown_rx.clone();
-    let updater_handle = tokio::spawn(async move {
-        mchub_server::updater::run_background_checker(updater_state, updater_shutdown).await;
-    });
-    let pruner_state = state.clone();
-    let mut pruner_shutdown = shutdown_rx.clone();
-    let pruner_handle = tokio::spawn(async move {
-        let mut prune_interval = tokio::time::interval(Duration::from_secs(15 * 60));
-        prune_interval.tick().await;
-        let mut alert_retry_interval = tokio::time::interval(Duration::from_secs(30));
-        alert_retry_interval.tick().await;
-        let mut player_reaper_interval = tokio::time::interval(Duration::from_secs(30));
-        player_reaper_interval.tick().await;
-        let mut retention_interval = tokio::time::interval_at(
-            tokio::time::Instant::now() + Duration::from_secs(60),
-            Duration::from_secs(24 * 60 * 60),
-        );
-        loop {
-            tokio::select! {
-                _ = prune_interval.tick() => {
-                    let db = pruner_state.db.clone();
-                    let res = tokio::task::spawn_blocking(move || {
-                        let out = (
-                            db.prune_expired_sessions(),
-                            db.prune_expired_mutes(),
-                            db.prune_expired_bans(),
-                            db.prune_alert_outbox(
-                                mchub_server::webhooks::OUTBOX_DELIVERED_RETENTION_DAYS,
-                                mchub_server::webhooks::OUTBOX_FAILED_RETENTION_DAYS,
-                            ),
-                        );
-                        db.optimize();
-                        out
-                    })
-                    .await;
-                    if let Ok((sess_res, mute_res, ban_res, outbox_res)) = res {
-                        match sess_res {
-                            Ok(n) if n > 0 => tracing::debug!(pruned = n, "Pruned expired sessions"),
-                            Ok(_) => {}
-                            Err(err) => tracing::warn!(error = %err, "Failed to prune expired sessions"),
-                        }
-                        match mute_res {
-                            Ok(n) if n > 0 => tracing::debug!(pruned = n, "Pruned expired mutes"),
-                            Ok(_) => {}
-                            Err(err) => tracing::warn!(error = %err, "Failed to prune expired mutes"),
-                        }
-                        match ban_res {
-                            Ok(n) if n > 0 => tracing::debug!(pruned = n, "Pruned expired bans"),
-                            Ok(_) => {}
-                            Err(err) => tracing::warn!(error = %err, "Failed to prune expired bans"),
-                        }
-                        match outbox_res {
-                            Ok(n) if n > 0 => tracing::debug!(pruned = n, "Pruned finished alert outbox rows"),
-                            Ok(_) => {}
-                            Err(err) => tracing::warn!(error = %err, "Failed to prune finished alert outbox rows"),
-                        }
-                    }
-                }
-                _ = retention_interval.tick() => {
-                    let db = pruner_state.db.clone();
-                    let policy = mchub_server::db::RetentionPolicy::from_config(&pruner_state.config);
-                    match tokio::task::spawn_blocking(move || db.prune_retention(&policy)).await {
-                        Ok(Ok(summary)) => {
-                            tracing::info!(
-                                read_notifications = summary.read_notifications,
-                                unread_notifications = summary.unread_notifications,
-                                audit_entries = summary.audit_entries,
-                                drafts = summary.drafts,
-                                devices = summary.devices,
-                                total = summary.total(),
-                                "Daily retention pass complete"
-                            );
-                        }
-                        Ok(Err(err)) => {
-                            tracing::warn!(error = %err, "Daily retention pass failed");
-                        }
-                        Err(err) => {
-                            tracing::warn!(error = %err, "Daily retention task panicked");
-                        }
-                    }
-                }
-                _ = alert_retry_interval.tick() => {
-                    mchub_server::updater::reconcile_receipts_on_startup(pruner_state.clone())
-                        .await;
-                    let report = mchub_server::webhooks::process_alert_outbox(&pruner_state).await;
-                    if report.delivered > 0 || report.failed > 0 {
-                        tracing::info!(
-                            attempted = report.attempted,
-                            delivered = report.delivered,
-                            retried = report.retried,
-                            failed = report.failed,
-                            "Processed alert outbox tick"
-                        );
-                    }
-                }
-                _ = player_reaper_interval.tick() => {
-                    let reaped = mchub_server::player::spawn_reap_idle_handles(&pruner_state);
-                    if reaped > 0 {
-                        tracing::debug!(reaped, "Reaped idle native-player stream handles");
-                    }
-                    let reaped_rooms = pruner_state.syncplay.reap_idle_rooms();
-                    if reaped_rooms > 0 {
-                        tracing::debug!(reaped_rooms, "Reaped idle SyncPlay rooms");
-                    }
-                }
-                _ = pruner_shutdown.changed() => {
-                    break;
-                }
-            }
-        }
-    });
-
-    let backup_state = state.clone();
-    let backup_handle = tokio::spawn(async move {
-        if !backup_state.config.backup_enabled {
-            let _ = shutdown_rx.changed().await;
-            return;
-        }
-        let cfg_for_delay = backup_state.config.clone();
-        let initial_delay = tokio::task::spawn_blocking(move || {
-            mchub_server::backup::next_backup_delay(&cfg_for_delay)
-        })
-        .await
-        .unwrap_or(Duration::ZERO);
-        if !initial_delay.is_zero() {
-            tokio::select! {
-                _ = tokio::time::sleep(initial_delay) => {}
-                _ = shutdown_rx.changed() => return,
-            }
-        }
-        let state_for_initial = backup_state.clone();
-        match tokio::task::spawn_blocking(move || {
-            mchub_server::backup::run_backup(&state_for_initial, None)
-        })
-        .await
-        {
-            Ok(Ok(info)) => {
-                if *shutdown_rx.borrow() {
-                    return;
-                }
-                tokio::select! {
-                    biased;
-                    _ = shutdown_rx.changed() => {
-                        tracing::info!(filename = %info.filename, "Cancelling initial S3 backup upload on shutdown; local snapshot preserved");
-                        return;
-                    }
-                    _ = async {
-                        mchub_server::backup::upload_backup_to_s3_if_configured(
-                            &backup_state,
-                            &info.filename,
-                        )
-                        .await;
-                        mchub_server::s3_ops::prune_s3_backups_if_configured(&backup_state).await;
-                    } => {}
-                }
-            }
-            Ok(Err(err)) => tracing::warn!(error = %err, "Initial SQLite backup failed"),
-            Err(err) => tracing::warn!(error = %err, "Initial SQLite backup task failed"),
-        }
-        let secs = backup_state
-            .config
-            .backup_interval_hours
-            .saturating_mul(3600)
-            .max(60);
-        let mut interval = tokio::time::interval(Duration::from_secs(secs));
-        interval.tick().await;
-        loop {
-            tokio::select! {
-                _ = interval.tick() => {
-                    let state_for_run = backup_state.clone();
-                    match tokio::task::spawn_blocking(move || {
-                        mchub_server::backup::run_backup(&state_for_run, None)
-                    })
-                    .await
-                    {
-                        Ok(Ok(info)) => {
-                            if *shutdown_rx.borrow() {
-                                break;
-                            }
-                            tokio::select! {
-                                biased;
-                                _ = shutdown_rx.changed() => {
-                                    tracing::info!(filename = %info.filename, "Cancelling scheduled S3 backup upload on shutdown; local snapshot preserved");
-                                    break;
-                                }
-                                _ = async {
-                                    mchub_server::backup::upload_backup_to_s3_if_configured(
-                                        &backup_state,
-                                        &info.filename,
-                                    )
-                                    .await;
-                                    mchub_server::s3_ops::prune_s3_backups_if_configured(&backup_state)
-                                        .await;
-                                } => {}
-                            }
-                        }
-                        Ok(Err(err)) => tracing::warn!(error = %err, "Scheduled SQLite backup failed"),
-                        Err(err) => tracing::warn!(error = %err, "Scheduled SQLite backup task failed"),
-                    }
-                }
-                _ = shutdown_rx.changed() => {
-                    break;
-                }
-            }
-        }
-    });
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let workers = [
+        spawn_worker(
+            "Tube feed scheduler",
+            &state,
+            &shutdown_rx,
+            mchub_server::tube::feed::run_background_feed_scheduler,
+        ),
+        spawn_worker(
+            "Tube import classifier",
+            &state,
+            &shutdown_rx,
+            mchub_server::tube::classify::run_import_classifier,
+        ),
+        spawn_worker(
+            "PO-token helper",
+            &state,
+            &shutdown_rx,
+            mchub_server::tube::pot_helper::run_pot_helper,
+        ),
+        spawn_worker(
+            "update checker",
+            &state,
+            &shutdown_rx,
+            mchub_server::updater::run_background_checker,
+        ),
+        spawn_worker(
+            "housekeeping",
+            &state,
+            &shutdown_rx,
+            mchub_server::chores::run_housekeeping,
+        ),
+        spawn_worker(
+            "backup schedule",
+            &state,
+            &shutdown_rx,
+            mchub_server::chores::run_backup_schedule,
+        ),
+    ];
 
     let shutdown_state = state.clone();
     let app = build_router(state);
@@ -360,14 +208,7 @@ async fn run_server() -> anyhow::Result<()> {
     if flushed > 0 {
         tracing::info!(flushed, "Flushed pending Just Added batches on shutdown");
     }
-    let _ = tokio::join!(
-        pruner_handle,
-        backup_handle,
-        updater_handle,
-        tube_feed_handle,
-        tube_classifier_handle,
-        pot_helper_handle
-    );
+    futures::future::join_all(workers).await;
     let tube_cache = shutdown_state.tube.cache.clone();
     let _ = tokio::task::spawn_blocking(move || tube_cache.checkpoint()).await;
     let db_for_checkpoint = shutdown_state.db.clone();

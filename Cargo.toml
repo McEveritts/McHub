@@ -30,7 +30,7 @@ futures = "0.3"
 tokio = { version = "1.43", features = ["full"] }
 axum = { version = "0.8", features = ["ws", "macros"] }
 tower = { version = "0.5", features = ["util"] }
-tower-http = { version = "0.7", features = ["fs", "limit", "trace", "set-header", "compression-gzip", "compression-br"] }
+tower-http = { version = "0.7", features = ["fs", "limit", "trace", "set-header", "compression-gzip", "compression-br", "catch-panic"] }
 rusqlite = { version = "0.41.1", features = ["bundled", "chrono", "fallible_uint"] }
 r2d2 = "0.8"
 r2d2_sqlite = "0.36"
@@ -151,7 +151,8 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
-panic = "abort"
+# A crash ends one request or worker, not the server: see crates/mchub-server/src/supervisor.rs.
+panic = "unwind"
 
 [profile.wasm-release]
 inherits = "release"

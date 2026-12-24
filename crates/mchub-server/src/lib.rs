@@ -5,6 +5,7 @@ pub mod attachments;
 pub mod auth;
 pub mod backup;
 pub mod chat;
+pub mod chores;
 pub mod config;
 pub mod crypto;
 pub mod db;
@@ -24,6 +25,7 @@ pub mod requests;
 pub mod s3_ops;
 pub mod seerr;
 pub mod state;
+pub mod supervisor;
 pub mod sync;
 pub mod syncplay;
 pub mod tube;
@@ -50,6 +52,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 use tokio::io::AsyncReadExt;
+use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::compression::CompressionLayer;
 
 const HUB_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
@@ -129,13 +132,6 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             mchub_models::MAX_SCREENSHOT_BYTES + 4096,
         ));
 
-    let strict_csp = HeaderValue::from_str(&build_strict_csp(state.config.public_origin.as_deref()))
-        .unwrap_or_else(|_| {
-            HeaderValue::from_static(
-                "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; connect-src 'self'; frame-src 'none'; frame-ancestors 'none'; manifest-src 'self'; worker-src 'self'; base-uri 'self'; object-src 'none'; form-action 'self'",
-            )
-        });
-
     let static_fallback = Router::new()
         .fallback(spa_fallback)
         .layer(
@@ -146,11 +142,26 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .with_state(Arc::clone(&state));
 
-    Router::new()
+    let routes = Router::new()
         .route("/metrics", get(metrics::metrics_handler))
         .nest("/api/hub", hub_api)
         .merge(screenshot_routes)
-        .fallback_service(static_fallback)
+        .fallback_service(static_fallback);
+    with_server_layers(routes, state)
+}
+
+/// Wraps every route in the layers all responses go through.
+fn with_server_layers(routes: Router<Arc<AppState>>, state: Arc<AppState>) -> Router {
+    let strict_csp = HeaderValue::from_str(&build_strict_csp(state.config.public_origin.as_deref()))
+        .unwrap_or_else(|_| {
+            HeaderValue::from_static(
+                "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; connect-src 'self'; frame-src 'none'; frame-ancestors 'none'; manifest-src 'self'; worker-src 'self'; base-uri 'self'; object-src 'none'; form-action 'self'",
+            )
+        });
+
+    routes
+        // Innermost, so the `500` for a crashed handler still gets its headers, log line and metrics.
+        .layer(CatchPanicLayer::custom(supervisor::crashed_request))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             strip_untrusted_proxy_headers_middleware,
@@ -779,6 +790,45 @@ fn is_trunk_hashed_asset(file_name: &str) -> bool {
 mod tests {
     use super::*;
     use tempfile::NamedTempFile;
+
+    #[tokio::test]
+    async fn crashed_handler_answers_500_and_the_next_request_works() {
+        use tower::ServiceExt;
+
+        async fn boom() -> &'static str {
+            panic!("boom")
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = config::Config::default_for_tests(
+            "127.0.0.1:0".parse().expect("addr"),
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+        );
+        let state = AppState::new(config).expect("state");
+        let routes = Router::new()
+            .route("/boom", get(boom))
+            .route("/health", get(health_handler));
+        let app = with_server_layers(routes, state);
+        let request = |path: &str| {
+            Request::builder()
+                .uri(path)
+                .body(Body::empty())
+                .expect("request")
+        };
+
+        let resp = app.clone().oneshot(request("/boom")).await.expect("reply");
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(resp.headers().contains_key("x-request-id"));
+        assert!(resp.headers().contains_key(header::CONTENT_SECURITY_POLICY));
+        let body = axum::body::to_bytes(resp.into_body(), 4096)
+            .await
+            .expect("body");
+        let error: mchub_models::ApiErrorResponse = serde_json::from_slice(&body).expect("json");
+        assert_eq!(error.error, "Internal server error");
+
+        let resp = app.oneshot(request("/health")).await.expect("reply");
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
 
     fn headers_with_accept_encoding(values: &[&str]) -> HeaderMap {
         let mut headers = HeaderMap::new();

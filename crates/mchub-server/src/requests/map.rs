@@ -38,11 +38,7 @@ pub fn map_tmdb_image(size: &str, raw_path: Option<&str>) -> Option<String> {
 
 /// Parses a leading 4-digit year from an ISO-like TMDB date string (`YYYY-MM-DD`).
 pub fn parse_year(raw_date: Option<&str>) -> Option<u32> {
-    let trimmed = raw_date?.trim();
-    if trimmed.len() < 4 {
-        return None;
-    }
-    let prefix = &trimmed[..4];
+    let prefix = raw_date?.trim().get(..4)?;
     if !prefix.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -781,6 +777,14 @@ pub fn map_tv_detail(
 mod tests {
     use super::*;
     use mchub_models::seerr_perm;
+
+    #[test]
+    fn parse_year_reads_only_a_leading_ascii_year() {
+        assert_eq!(parse_year(Some(" 2024-02-27 ")), Some(2024));
+        for raw in ["202é", "202é-01-01", "２０２４", "202", "", "1492-01-01"] {
+            assert_eq!(parse_year(Some(raw)), None, "{raw}");
+        }
+    }
 
     #[test]
     fn maps_seerr_v3_discover_page_and_filters_person_results() {

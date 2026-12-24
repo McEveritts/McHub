@@ -7,6 +7,7 @@ use super::{clean_text, now_iso};
 use crate::config::TubeConfig;
 use crate::db::Db;
 use crate::error::{ApiError, ApiResult};
+use crate::supervisor::contain;
 use futures::future::BoxFuture;
 use mchub_models::{TubeArchiveJob, TubeArchiveRequest, TubeArchiveStatus};
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
@@ -771,7 +772,24 @@ pub fn spawn_archive_job(
     job: TubeArchiveJob,
     opts: ArchiveRunOptions,
 ) -> tokio::task::JoinHandle<TubeArchiveJob> {
-    tokio::spawn(async move { run_archive_job(&store, job, &opts).await })
+    tokio::spawn(async move {
+        if let Some(done) =
+            contain("archive job", run_archive_job(&store, job.clone(), &opts)).await
+        {
+            return done;
+        }
+        // Without this the job would count as running until the next restart.
+        persist_status(
+            &store,
+            &opts,
+            &job.id,
+            TubeArchiveStatus::Failed,
+            Some("Archiving crashed"),
+            None,
+        )
+        .await
+        .unwrap_or(job)
+    })
 }
 
 #[cfg(test)]
@@ -902,6 +920,36 @@ mod tests {
         let done = run_archive_job(&store, job, &opts()).await;
         assert_eq!(done.status, TubeArchiveStatus::Failed);
         assert!(done.detail.unwrap().contains("not configured"));
+    }
+
+    struct CrashingDownloader;
+
+    impl TubeArchiveDownloader for CrashingDownloader {
+        fn download<'a>(
+            &'a self,
+            _job: &'a TubeArchiveJob,
+            _target_dir: &'a Path,
+            _audio_only: bool,
+        ) -> BoxFuture<'a, Result<PathBuf, String>> {
+            Box::pin(async { panic!("downloader crashed") })
+        }
+    }
+
+    #[tokio::test]
+    async fn crashed_job_ends_as_failed() {
+        let (dir, store) = setup();
+        let job = store.create_job("u1", &req("vidAAAAAAA1")).unwrap();
+        let options = ArchiveRunOptions {
+            archive_dir: Some(dir.path().join("archive")),
+            downloader: Some(Arc::new(CrashingDownloader)),
+            ..opts()
+        };
+        let done = spawn_archive_job(store.clone(), job, options)
+            .await
+            .unwrap();
+        assert_eq!(done.status, TubeArchiveStatus::Failed);
+        assert_eq!(done.detail.as_deref(), Some("Archiving crashed"));
+        assert_eq!(store.fail_interrupted_jobs().unwrap(), 0);
     }
 
     struct FakeDownloader {
@@ -1078,6 +1126,26 @@ mod tests {
         running.abort();
         let _ = running.await;
         assert!(!beating(&beat).await, "a child outlived the job");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn crash_while_a_hook_runs_kills_its_children_too() {
+        let dir = tempfile::tempdir().unwrap();
+        hook_script(dir.path(), STUBBORN_HOOK);
+        let beat = dir.path().join("beat");
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        cmd.arg(dir.path().join("hook.sh"));
+        let crashed: Option<()> = contain("test", async {
+            let _hook = HookProcess::spawn(&mut cmd).unwrap();
+            let running = async { while !beating(&beat).await {} };
+            let _ = tokio::time::timeout(Duration::from_secs(20), running).await;
+            panic!("crash while the hook runs");
+        })
+        .await;
+        assert_eq!(crashed, None);
+        assert!(beat.exists(), "the hook never got going");
+        assert!(!beating(&beat).await, "a child outlived the crash");
     }
 
     #[cfg(unix)]

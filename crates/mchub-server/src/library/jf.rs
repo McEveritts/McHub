@@ -591,14 +591,7 @@ fn parse_year_from_iso(raw: Option<&str>) -> Option<u32> {
     if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
         return u32::try_from(dt.year()).ok().filter(|&y| y > 0);
     }
-    if trimmed.len() >= 4 {
-        if let Ok(y) = trimmed[..4].parse::<u32>() {
-            if y > 0 {
-                return Some(y);
-            }
-        }
-    }
-    None
+    trimmed.get(..4)?.parse::<u32>().ok().filter(|&y| y > 0)
 }
 
 fn is_future_premiere_date(raw: Option<&str>, now: DateTime<Utc>) -> bool {
@@ -1835,6 +1828,18 @@ mod tests {
         assert!(sanitize_remote_trailer_url("data:text/html,<script>alert(1)</script>").is_none());
         assert!(sanitize_remote_trailer_url("https://user:pass@example.com/trailer").is_none());
         assert!(sanitize_remote_trailer_url("/relative/trailer").is_none());
+    }
+
+    #[test]
+    fn parse_year_from_iso_survives_non_ascii_dates() {
+        assert_eq!(
+            parse_year_from_iso(Some("2024-02-27T00:00:00Z")),
+            Some(2024)
+        );
+        assert_eq!(parse_year_from_iso(Some("2024")), Some(2024));
+        for raw in ["202é", "20２4", "0000", "202", ""] {
+            assert_eq!(parse_year_from_iso(Some(raw)), None, "{raw}");
+        }
     }
 
     #[test]

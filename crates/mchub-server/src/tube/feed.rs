@@ -9,6 +9,7 @@ use super::service::blocking;
 use super::{iso_to_unix, now_unix};
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
+use crate::supervisor::contain;
 use futures::StreamExt;
 use mchub_models::TubeChannelDetail;
 use mchub_youtube::{Lane, RssFeedEntry, YouTubeError};
@@ -278,6 +279,24 @@ async fn poll_channel_browse(
     }
 }
 
+/// [`poll_channel_scaled`] that turns a crash into an ordinary failure of that one channel, so it
+/// backs off and the others still get polled.
+async fn poll_contained(
+    state: &Arc<AppState>,
+    channel_id: &str,
+    lane: Lane,
+    active_channels: usize,
+) -> bool {
+    let poll = poll_channel_scaled(state, channel_id, lane, active_channels);
+    match contain("channel feed poll", poll).await {
+        Some(ok) => ok,
+        None => {
+            record_failure(state, channel_id, "poll crashed", active_channels).await;
+            false
+        }
+    }
+}
+
 async fn poll_many(
     state: &Arc<AppState>,
     channel_ids: Vec<String>,
@@ -298,7 +317,7 @@ async fn poll_many(
             {
                 break;
             }
-            if poll_channel_scaled(state, &ch, lane, active_channels).await {
+            if poll_contained(state, &ch, lane, active_channels).await {
                 ok += 1;
             }
         }
@@ -317,7 +336,7 @@ async fn poll_many(
                 {
                     return false;
                 }
-                poll_channel_scaled(&st, &ch, lane, active_channels).await
+                poll_contained(&st, &ch, lane, active_channels).await
             }
         })
         .buffer_unordered(concurrency)

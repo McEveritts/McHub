@@ -8,6 +8,7 @@
 //! claims `/watch` when the path is exactly `/watch` AND the query has a `v=` parameter, so
 //! `/watch/{item_id}` (with any query) always stays `Route::Watch`.
 
+use mchub_models::text::strip_prefix_ci;
 use mchub_models::{
     is_safe_tube_party_code, is_valid_yt_channel_id, is_valid_yt_handle, is_valid_yt_playlist_id,
     is_valid_yt_video_id,
@@ -491,12 +492,10 @@ fn is_youtube_host(host: &str) -> bool {
 }
 
 fn strip_scheme(raw: &str) -> &str {
-    for scheme in ["https://", "http://"] {
-        if raw.len() >= scheme.len() && raw[..scheme.len()].eq_ignore_ascii_case(scheme) {
-            return &raw[scheme.len()..];
-        }
-    }
-    raw
+    ["https://", "http://"]
+        .into_iter()
+        .find_map(|scheme| strip_prefix_ci(raw, scheme))
+        .unwrap_or(raw)
 }
 
 fn youtube_url_in_token(token: &str) -> Option<String> {
@@ -876,6 +875,18 @@ mod tests {
                 filter: String::new()
             }
         );
+    }
+
+    #[test]
+    fn searches_with_non_ascii_addresses_are_not_youtube_urls() {
+        for query in [
+            "http://été.fr",
+            "https://пример.рф/видео",
+            "été",
+            "http://é",
+        ] {
+            assert_eq!(extract_youtube_url_from_text(query), None, "{query}");
+        }
     }
 
     #[test]

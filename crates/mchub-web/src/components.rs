@@ -1,6 +1,7 @@
 //! Shared AetherFlow UI v2 ("Softened A") primitive components for McHub.
 
 use leptos::prelude::*;
+use mchub_models::text::strip_prefix_ci;
 use mchub_models::{MediaItem, MediaKind, MediaRef, UserSummary};
 
 use crate::api::{clean_display_name, initials};
@@ -215,11 +216,9 @@ pub(crate) fn is_youtube_url(url: &str) -> bool {
     {
         return false;
     }
-    let without_scheme = if url.len() >= 8 && url[..8].eq_ignore_ascii_case("https://") {
-        &url[8..]
-    } else if url.len() >= 7 && url[..7].eq_ignore_ascii_case("http://") {
-        &url[7..]
-    } else {
+    let Some(without_scheme) =
+        strip_prefix_ci(url, "https://").or_else(|| strip_prefix_ci(url, "http://"))
+    else {
         return false;
     };
     let Some((authority, rest)) = without_scheme.split_once('/') else {
@@ -1078,6 +1077,8 @@ mod tests {
             "javascript:alert(1)",
             "https://www.youtube.com/watch?v=Way9Dexny3w extra",
             "https://www.youtube.com/watch?v=Way9Dexny3w\n",
+            "http://été.fr/a",
+            "Гостиная",
         ] {
             assert!(!is_youtube_url(bad), "expected non-YouTube URL: {bad}");
         }
