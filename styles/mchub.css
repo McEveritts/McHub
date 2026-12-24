@@ -1262,11 +1262,13 @@ b {
   }
 }
 
-.mh-auth-loading-row {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-}
+/* The loading screen in index.html. On a fast connection it waits, so a quick start never flashes
+   it. It offers a reload when loading stalls, in plain CSS so that works without any script. */
+html:not([data-slow-start]) .mh-boot > .af-v2-empty { animation: mh-boot-show 1ms 500ms both; }
+.mh-boot-late { display: grid; justify-items: center; gap: 12px; animation: mh-boot-show 1ms 20s both; }
+.mh-boot--failed .mh-boot-late { animation: none; }
+.mh-boot--failed .mh-spinner { display: none; }
+@keyframes mh-boot-show { from { visibility: hidden; } }
 
 .mh-popover-head,
 .mh-devices-head,
@@ -22309,21 +22311,16 @@ html[data-text-size="large"] .af-v2-kbd {
 /* The now guide runs unbroken down every row, over the programme blocks
    (z-index 1; hovered or focused blocks 2) and under the sticky channel column
    (4). An on-air block moves its copy clear of the line (now_copy_offsets), and
-   its progress bar ends under it. It reaches 1px past each row to cover the
-   row divider. */
+   its progress bar ends under it. */
 .mh-epg-now-line {
   position: absolute;
   z-index: 3;
-  top: 0;
-  bottom: -1px;
+  top: var(--mh-epg-ruler-h);
+  bottom: 0;
   width: 2px;
   margin-left: -1px;
   background-color: var(--mh-epg-now);
   pointer-events: none;
-}
-
-.mh-epg-row:last-child .mh-epg-now-line {
-  bottom: 0;
 }
 
 /* At the window's first moment the now guide is the timeline's start edge: the

@@ -29,6 +29,11 @@ SQLite upgrades automatically from schema v15 to v17 (`MIN_READER_SCHEMA_VERSION
 - **YouTube playback after a fault**: Network drops, sleep, expired addresses and formats a device cannot decode are now repaired in steps, keeping your position, before McHub shows an error.
 - **Joining a running YouTube watch party**: Guests who joined while the video was playing did not start, and paused the host.
 - **Subscription changes from another device**: Open YouTube pages now refresh when your subscriptions change elsewhere. The server already sent the event, but the web app never passed it on.
+- **Outages, slow downloads and crashes in the web app**: McHub keeps you signed in and retries when the server can't be reached, shows a loading screen while it downloads, and explains a crash with a Reload button.
+- **Crashes from some text, and server crashes**: Accented and non-Latin text no longer crashes McHub, and a crash in one request or background job no longer stops the server.
+
+### Changed
+- **Tested releases**: Releases are now published only after the built containers have been started and answered a health check.
 
 ## [0.2.3] - 2026-12-17
 

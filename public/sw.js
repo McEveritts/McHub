@@ -20,8 +20,6 @@ const ORIGIN_API_PREFIX = `${self.location.origin}/api/`;
 const OFFLINE_HEADERS = {
   "Content-Type": "text/html; charset=utf-8",
   "Cache-Control": "no-store",
-  "Content-Security-Policy":
-    "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'",
   "X-Content-Type-Options": "nosniff",
   "X-Frame-Options": "DENY",
 };
@@ -102,12 +100,51 @@ const OFFLINE_HTML = `<!doctype html>
 </head>
 <body>
   <main>
-    <h1>McHub is offline</h1>
-    <p>Check your network connection or try again once the server is reachable.</p>
+    <h1>Can't reach the server</h1>
+    <p>Check your network connection. McHub keeps trying and opens as soon as the server answers.</p>
     <a class="retry" href="">Retry</a>
   </main>
+  <script nonce="__NONCE__">
+    let delay = 2000;
+    let timer = setTimeout(check, delay);
+    let checking = false;
+    async function check() {
+      if (checking) return;
+      checking = true;
+      clearTimeout(timer);
+      const options = { method: "HEAD", cache: "no-store" };
+      if (AbortSignal.timeout) options.signal = AbortSignal.timeout(20000);
+      const answered = await fetch(location.href, options).then((r) => r.status < 500, () => false);
+      if (answered) {
+        location.reload();
+        return;
+      }
+      checking = false;
+      delay = Math.min(delay * 2, 30000);
+      timer = setTimeout(check, delay);
+    }
+    addEventListener("online", check);
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) check();
+    });
+  </script>
 </body>
 </html>`;
+
+/* Stands in for a page the network could not deliver. The strict policy of the real pages does not
+ * apply here, so its one script runs under a nonce made for this response. */
+function offlineResponse() {
+  const nonce = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) =>
+    b.toString(16).padStart(2, "0"),
+  ).join("");
+  return new Response(OFFLINE_HTML.replace("__NONCE__", nonce), {
+    status: 503,
+    headers: {
+      ...OFFLINE_HEADERS,
+      "Content-Security-Policy": `default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'`,
+    },
+  });
+}
 
 function matchesExpectedContentType(pathname, contentType) {
   const ct = (contentType || "").toLowerCase();
@@ -262,14 +299,9 @@ self.addEventListener("fetch", (event) => {
   }
 
   if (req.mode === "navigate") {
+    // A proxy's own error page is a dead end in the installed app, which has no reload button.
     event.respondWith(
-      fetch(req).catch(
-        () =>
-          new Response(OFFLINE_HTML, {
-            status: 503,
-            headers: OFFLINE_HEADERS,
-          }),
-      ),
+      fetch(req).then((resp) => (resp.status >= 500 ? offlineResponse() : resp), offlineResponse),
     );
     return;
   }

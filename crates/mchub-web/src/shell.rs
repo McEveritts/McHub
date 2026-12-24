@@ -3055,25 +3055,7 @@ fn AuthGuard() -> impl IntoView {
     view! {
         {move || match gate.get() {
             AuthGate::Login => view! { <pages::login::LoginPage /> }.into_any(),
-            AuthGate::Loading => view! {
-                <div class="af-login-page" data-ui="v2">
-                    <div class="af-v2-empty">
-                        <img
-                            class="af-logo-mark"
-                            src="/icon.svg"
-                            alt=""
-                            width="32"
-                            height="32"
-                        />
-                        <div class="af-v2-empty-title">"Loading McHub"</div>
-                        <p class="af-v2-empty-hint mh-auth-loading-row">
-                            <span class="mh-spinner" aria-hidden="true"></span>
-                            <span>"Checking your session…"</span>
-                        </p>
-                    </div>
-                </div>
-            }
-            .into_any(),
+            AuthGate::Loading => view! { <crate::startup::StartupScreen /> }.into_any(),
             AuthGate::Authenticated => view! { <AuthenticatedShell /> }.into_any(),
             AuthGate::Redirecting => view! {
                 <div class="af-login-page" data-ui="v2">

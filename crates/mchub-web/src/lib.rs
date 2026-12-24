@@ -7,6 +7,7 @@ pub mod admin_updates;
 pub mod api;
 pub mod command_palette;
 pub mod components;
+pub mod crash;
 pub mod dialog;
 pub mod icons;
 pub mod modals;
@@ -17,6 +18,7 @@ pub mod remote;
 pub mod report_modal;
 pub mod sessions;
 pub mod shell;
+pub mod startup;
 pub mod tube;
 
 use std::cell::RefCell;
@@ -2546,37 +2548,7 @@ pub fn App() -> impl IntoView {
         on_cleanup(move || popstate_listener.set_value(None));
     }
 
-    // Boot: fetch public config and active session in parallel.
-    spawn_local(async move {
-        let (cfg_res, me_res) = futures::future::join(
-            api::api_get::<PublicConfig>("/api/hub/config"),
-            api::api_get::<SessionResponse>("/api/hub/auth/me"),
-        )
-        .await;
-
-        if let Ok(cfg) = cfg_res {
-            if let Some(bid) = cfg.build_id.as_ref().filter(|s| !s.trim().is_empty()) {
-                let _ = ctx.boot_build_id.try_set(Some(bid.clone()));
-            }
-            ctx.config.set(Some(cfg));
-        }
-
-        match me_res {
-            Ok(sess) => {
-                if ctx.session.get_untracked().is_none() {
-                    ctx.session.set(Some(sess));
-                }
-                ctx.auth_loading.set(false);
-                ctx.hydrate_hub_chrome();
-            }
-            Err(_) => {
-                if ctx.session.get_untracked().is_none() {
-                    ctx.session.set(None);
-                }
-                ctx.auth_loading.set(false);
-            }
-        }
-    });
+    startup::begin(ctx);
 
     view! { <shell::AppShell /> }
 }
