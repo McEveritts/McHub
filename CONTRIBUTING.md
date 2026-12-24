@@ -81,7 +81,13 @@ cargo test -p mchub-web --test design_contract
 
 # 5. WebAssembly compilation check
 cargo check -p mchub-web --target wasm32-unknown-unknown
+
+# 6. Release bundle and its size limit (needs `brotli` installed)
+trunk build --release
+python3 scripts/check_wasm_size.py
 ```
+
+The size limits are in [`scripts/wasm-size-limits.json`](scripts/wasm-size-limits.json). If your change makes the web app bigger on purpose, raise them in the same pull request and say what the extra size is for.
 
 ## AetherFlow UI v2 Design Contract
 
