@@ -6,7 +6,9 @@
 
 use super::demo;
 use super::media_cache::{Intent, MediaFetchError, Upstream};
-use super::service::{blocking, TubeAuthUser, TubeStreamPermit};
+use super::ranges::MediaFile;
+use super::relay::{Relay, Wanted};
+use super::service::{blocking, TubeAuthUser, TubeStreamBusy, TubeStreamPermit};
 use super::{
     decode_remote_img_ref, now_unix, verify_img_sig, IMG_KIND_DEMO_AVATAR, IMG_KIND_DEMO_BANNER,
     IMG_KIND_REMOTE, IMG_KIND_VIDEO,
@@ -26,11 +28,11 @@ use futures::StreamExt;
 use mchub_models::is_valid_yt_video_id;
 use mchub_youtube::{
     classify_media_status, rewrite_hls_playlist, validate_hls_manifest_url, validate_yt_image_url,
-    ClientProfile, DirectRangeStreamSource, Lane, MediaFormat, MediaStatus, RangeRequest,
-    StreamSource, YouTubeError,
+    Lane, MediaFormat, MediaStatus, YouTubeError,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
@@ -365,206 +367,26 @@ async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
 // GET /s/{sealed}
 // =============================================================================================
 
-enum ChunkFailure {
-    Expired,
-    RateLimited,
-    RangeNotSatisfiable,
-    Upstream(String),
-}
-
-impl ChunkFailure {
-    fn into_response(self, len: u64) -> Response {
-        match self {
-            Self::Expired => reextract_response("Stream URL expired; re-extract the video"),
-            Self::RateLimited => retry_later_response("YouTube is rate limiting media requests"),
-            Self::RangeNotSatisfiable => range_not_satisfiable(len),
-            Self::Upstream(msg) => ApiError::BadGateway(msg).into_response(),
+fn media_failure_response(err: MediaFetchError, len: u64) -> Response {
+    match err {
+        MediaFetchError::Expired => reextract_response("Stream URL expired; re-extract the video"),
+        MediaFetchError::RateLimited => {
+            retry_later_response("YouTube is rate limiting media requests")
+        }
+        MediaFetchError::NotFound => range_not_satisfiable(len),
+        // The details are in the log: they name YouTube's servers.
+        MediaFetchError::Upstream(_) => {
+            ApiError::BadGateway("Upstream media request failed".into()).into_response()
         }
     }
 }
 
-fn resolve_cached_format(
-    state: &AppState,
-    token: &SealedFormat,
-) -> Option<(MediaFormat, ClientProfile)> {
-    let tube = &state.tube;
-    tube.engine
-        .lookup_cached_format(&token.vid, &token.cl, token.itag, &token.xh)
-        .or_else(|| {
-            tube.remints
-                .get(&token.vid, &token.cl, token.itag, &token.xh)
-        })
+/// Whether a `Range` header leaves the end to the server (`bytes=a-`).
+fn is_open_ended(header_value: Option<&str>) -> bool {
+    header_value.is_some_and(|raw| raw.trim_end().ends_with('-'))
 }
 
-async fn remint(
-    state: &AppState,
-    token: &SealedFormat,
-) -> Result<(MediaFormat, ClientProfile), ChunkFailure> {
-    let tube = &state.tube;
-    match tube
-        .engine
-        .remint_format(&token.vid, &token.cl, token.itag, &token.xh)
-        .await
-    {
-        Ok((format, profile)) => {
-            if format.effective_content_length() != Some(token.len) {
-                return Err(ChunkFailure::Expired);
-            }
-            tube.remints.put(
-                &token.vid,
-                &token.cl,
-                token.itag,
-                &token.xh,
-                format.clone(),
-                profile.clone(),
-            );
-            Ok((format, profile))
-        }
-        Err(err) if err.is_bot_or_rate_limit() => Err(ChunkFailure::RateLimited),
-        Err(err) => {
-            tracing::debug!(error = %err, video_id = %token.vid, "Format re-mint failed");
-            Err(ChunkFailure::Expired)
-        }
-    }
-}
-
-/// Fetches one upstream chunk, re-minting the URL once per request on expiry.
-async fn fetch_chunk(
-    state: &AppState,
-    token: &SealedFormat,
-    format: &mut MediaFormat,
-    profile: &mut ClientProfile,
-    reminted: &mut bool,
-    start: u64,
-    end: u64,
-) -> Result<reqwest::Response, ChunkFailure> {
-    let source = DirectRangeStreamSource::default();
-    loop {
-        let resp = source
-            .fetch_range(
-                state.tube.engine.media_http(),
-                format,
-                profile,
-                RangeRequest {
-                    start,
-                    end_inclusive: Some(end),
-                },
-            )
-            .await
-            .map_err(|e| ChunkFailure::Upstream(format!("Upstream media request failed: {e}")))?;
-        let status = resp.status().as_u16();
-        match classify_media_status(status) {
-            MediaStatus::Ok => return Ok(resp),
-            MediaStatus::Expired if !*reminted => {
-                *reminted = true;
-                let (fresh, fresh_profile) = remint(state, token).await?;
-                *format = fresh;
-                *profile = fresh_profile;
-            }
-            MediaStatus::Expired => return Err(ChunkFailure::Expired),
-            MediaStatus::RateLimited => return Err(ChunkFailure::RateLimited),
-            MediaStatus::RangeNotSatisfiable => return Err(ChunkFailure::RangeNotSatisfiable),
-            MediaStatus::Failed => {
-                return Err(ChunkFailure::Upstream(format!(
-                    "Upstream media request failed (HTTP {status})"
-                )))
-            }
-        }
-    }
-}
-
-/// Sequential chunked relay of `[pos, end]` (each upstream request `<= chunk` bytes).
-struct FormatRelay {
-    state: Arc<AppState>,
-    token: SealedFormat,
-    format: MediaFormat,
-    profile: ClientProfile,
-    reminted: bool,
-    current: Option<BoxStream<'static, reqwest::Result<Bytes>>>,
-    pos: u64,
-    end: u64,
-    chunk_end: u64,
-    chunk: u64,
-    stalls: u8,
-    shutdown: watch::Receiver<bool>,
-    _permit: TubeStreamPermit,
-}
-
-async fn relay_format_next(
-    mut r: FormatRelay,
-) -> Result<Option<(Bytes, FormatRelay)>, std::io::Error> {
-    loop {
-        if r.pos > r.end {
-            return Ok(None);
-        }
-        if r.current.is_none() {
-            let chunk_end = r.end.min(r.pos.saturating_add(r.chunk - 1));
-            let fetched = tokio::select! {
-                biased;
-                _ = wait_shutdown(&mut r.shutdown) => {
-                    return Err(std::io::Error::other("server shutting down"));
-                }
-                res = fetch_chunk(
-                    &r.state,
-                    &r.token,
-                    &mut r.format,
-                    &mut r.profile,
-                    &mut r.reminted,
-                    r.pos,
-                    chunk_end,
-                ) => res,
-            };
-            match fetched {
-                Ok(resp) => {
-                    r.chunk_end = chunk_end;
-                    r.current = Some(resp.bytes_stream().boxed());
-                }
-                Err(_) => return Err(std::io::Error::other("upstream media chunk failed")),
-            }
-        }
-        let next = {
-            let Some(current) = r.current.as_mut() else {
-                continue;
-            };
-            tokio::select! {
-                biased;
-                _ = wait_shutdown(&mut r.shutdown) => {
-                    return Err(std::io::Error::other("server shutting down"));
-                }
-                item = current.next() => item,
-            }
-        };
-        match next {
-            Some(Ok(mut bytes)) => {
-                let remaining = r.chunk_end + 1 - r.pos;
-                if bytes.len() as u64 > remaining {
-                    bytes.truncate(usize::try_from(remaining).unwrap_or(usize::MAX));
-                }
-                if bytes.is_empty() {
-                    continue;
-                }
-                r.pos += bytes.len() as u64;
-                r.stalls = 0;
-                if r.pos > r.chunk_end {
-                    r.current = None;
-                }
-                return Ok(Some((bytes, r)));
-            }
-            Some(Err(err)) => return Err(std::io::Error::other(err)),
-            None => {
-                r.current = None;
-                if r.pos <= r.chunk_end {
-                    r.stalls += 1;
-                    if r.stalls >= 3 {
-                        return Err(std::io::Error::other("upstream stopped sending data"));
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// `GET /api/hub/tube/s/{sealed}`: authenticated, ranged, chunked googlevideo relay.
+/// `GET /api/hub/tube/s/{sealed}`: authenticated, ranged googlevideo relay.
 pub async fn stream_format_handler(
     State(state): State<Arc<AppState>>,
     auth: TubeAuthUser,
@@ -584,78 +406,91 @@ pub async fn stream_format_handler(
     if !STREAM_MIME_ALLOWLIST.contains(&token.mime.as_str()) || token.len == 0 {
         return ApiError::NotFound("Unknown stream".into()).into_response();
     }
-    let chunk = state.config.tube.range_chunk_bytes.max(64 * 1024);
-    let spec = match resolve_range(range_header(&headers), token.len, Some(chunk)) {
-        Ok(spec) => spec,
-        Err(RangeUnsatisfiable) => return range_not_satisfiable(token.len),
+    let file = MediaFile {
+        video_id: token.vid,
+        client: token.cl,
+        itag: token.itag,
+        xtags_hash: token.xh,
+        len: token.len,
+        is_video: token.mime.starts_with("video/"),
     };
-    let (status, mut out_headers) = ranged_response_head(spec, token.len, &token.mime);
+    let tube = &state.tube;
+    let slot = tube.stream_guard.acquire(&auth.user_id, auth.session_key());
+    serve_file(
+        &tube.relay,
+        &file,
+        &token.mime,
+        auth.session_key(),
+        method,
+        range_header(&headers),
+        tube.shutdown_rx(),
+        slot,
+    )
+    .await
+}
+
+/// Answers an authorised request for (a range of) `file`. `slot` is waited for only when there
+/// are bytes to send, and held until they are sent.
+#[allow(clippy::too_many_arguments)]
+async fn serve_file(
+    relay: &Relay,
+    file: &MediaFile,
+    mime: &str,
+    session: &str,
+    method: Method,
+    range: Option<&str>,
+    mut shutdown: watch::Receiver<bool>,
+    slot: impl Future<Output = Result<TubeStreamPermit, TubeStreamBusy>>,
+) -> Response {
+    let mut open_ended = is_open_ended(range);
+    let mut spec = match resolve_range(range, file.len, Some(relay.chunk_bytes())) {
+        Ok(spec) => spec,
+        Err(RangeUnsatisfiable) => return range_not_satisfiable(file.len),
+    };
+    if let (RangeSpec::Partial { start, .. }, true) = (spec, open_ended) {
+        // Players leave out the end of the last segment. It is served whole, like the others.
+        if let Some(end) = relay
+            .segment_end(file, start)
+            .filter(|end| end + 1 == file.len)
+        {
+            spec = RangeSpec::Partial { start, end };
+            open_ended = false;
+        }
+    }
+    let (status, mut out_headers) = ranged_response_head(spec, file.len, mime);
     out_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("private"));
     if method == Method::HEAD {
         return (status, out_headers).into_response();
     }
-    let mut shutdown = state.tube.shutdown_rx();
     if *shutdown.borrow_and_update() {
         return retry_later_response("Server is shutting down");
     }
-
-    let permit = match state
-        .tube
-        .stream_guard
-        .acquire(&auth.user_id, auth.session_key())
-        .await
-    {
+    let permit = match slot.await {
         Ok(permit) => permit,
         Err(busy) => return busy.into_response(),
     };
-
-    let (start, end) = match spec {
-        RangeSpec::Full => (0, token.len - 1),
-        RangeSpec::Partial { start, end } => (start, end),
+    let wanted = match spec {
+        RangeSpec::Full => Wanted {
+            start: 0,
+            end: file.len - 1,
+            open_ended: true,
+        },
+        RangeSpec::Partial { start, end } => Wanted {
+            start,
+            end,
+            open_ended,
+        },
     };
-    let mut reminted = false;
-    let (mut format, mut profile) = match resolve_cached_format(&state, &token) {
-        Some(found) => found,
-        None => {
-            reminted = true;
-            match remint(&state, &token).await {
-                Ok(found) => found,
-                Err(failure) => return failure.into_response(token.len),
-            }
-        }
+    let body = match relay.open(session, file, wanted).await {
+        Ok(body) => body,
+        Err(err) => return media_failure_response(err, file.len),
     };
-    let first_end = end.min(start.saturating_add(chunk - 1));
-    let first = match fetch_chunk(
-        &state,
-        &token,
-        &mut format,
-        &mut profile,
-        &mut reminted,
-        start,
-        first_end,
-    )
-    .await
-    {
-        Ok(resp) => resp,
-        Err(failure) => return failure.into_response(token.len),
-    };
-
-    let relay = FormatRelay {
-        state: Arc::clone(&state),
-        token,
-        format,
-        profile,
-        reminted,
-        current: Some(first.bytes_stream().boxed()),
-        pos: start,
-        end,
-        chunk_end: first_end,
-        chunk,
-        stalls: 0,
+    let relayed = PassthroughRelay {
+        body: body.boxed(),
         shutdown,
         _permit: permit,
     };
-    let body = Body::from_stream(futures::stream::try_unfold(relay, relay_format_next));
+    let body = Body::from_stream(futures::stream::try_unfold(relayed, relay_passthrough_next));
     (status, out_headers, body).into_response()
 }
 
@@ -674,15 +509,18 @@ fn looks_like_hls_playlist(url: &str) -> bool {
         || path.contains("/hls_variant/")
 }
 
-struct PassthroughRelay {
-    body: BoxStream<'static, reqwest::Result<Bytes>>,
+struct PassthroughRelay<E> {
+    body: BoxStream<'static, Result<Bytes, E>>,
     shutdown: watch::Receiver<bool>,
     _permit: TubeStreamPermit,
 }
 
-async fn relay_passthrough_next(
-    mut r: PassthroughRelay,
-) -> Result<Option<(Bytes, PassthroughRelay)>, std::io::Error> {
+async fn relay_passthrough_next<E>(
+    mut r: PassthroughRelay<E>,
+) -> Result<Option<(Bytes, PassthroughRelay<E>)>, std::io::Error>
+where
+    E: std::error::Error + Send + Sync + 'static,
+{
     let next = tokio::select! {
         biased;
         _ = wait_shutdown(&mut r.shutdown) => {
@@ -1359,5 +1197,150 @@ mod tests {
         assert!(!looks_like_hls_playlist(
             "https://rr1---sn-abc.googlevideo.com/videoplayback/id/x/sq/5"
         ));
+    }
+
+    use crate::tube::ranges::fake::{FakeFile, FakeUpstream, Step};
+    use crate::tube::relay::tests::{setup, upstream};
+    use crate::tube::service::TubeStreamGuard;
+
+    /// One viewer with one streaming slot.
+    struct Player {
+        up: Arc<FakeUpstream>,
+        relay: Relay,
+        guard: TubeStreamGuard,
+        shutdown: watch::Sender<bool>,
+    }
+
+    impl Player {
+        fn new(up: FakeUpstream) -> Self {
+            let (up, relay) = setup(up);
+            Self {
+                up,
+                relay,
+                guard: TubeStreamGuard::with_wait(1, 1, 1, Duration::from_millis(10)),
+                shutdown: watch::Sender::new(false),
+            }
+        }
+
+        fn file(&self) -> &FakeFile {
+            self.up.file(140)
+        }
+
+        async fn ask(&self, method: Method, range: Option<&str>) -> Response {
+            let slot = self.guard.acquire("u", "s");
+            let shutdown = self.shutdown.subscribe();
+            let file = &self.file().file;
+            let mime = "audio/mp4";
+            serve_file(&self.relay, file, mime, "s", method, range, shutdown, slot).await
+        }
+
+        async fn get(&self, range: &str) -> Response {
+            self.ask(Method::GET, Some(range)).await
+        }
+    }
+
+    fn head<'a>(resp: &'a Response, name: &str) -> &'a str {
+        resp.headers().get(name).map_or("", |v| v.to_str().unwrap())
+    }
+
+    async fn body(resp: Response) -> Result<Bytes, axum::Error> {
+        axum::body::to_bytes(resp.into_body(), usize::MAX).await
+    }
+
+    #[tokio::test]
+    async fn media_is_answered_by_range() {
+        let player = Player::new(upstream());
+        let len = player.file().file.len;
+
+        let resp = player.ask(Method::HEAD, Some("bytes=10-19")).await;
+        assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(head(&resp, "content-length"), "10");
+        let past_the_end = player.get(&format!("bytes={len}-")).await;
+        assert_eq!(past_the_end.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(player.up.asked(), [], "neither needs YouTube");
+
+        let resp = player.get("bytes=300000-300999").await;
+        assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(head(&resp, "content-type"), "audio/mp4");
+        assert_eq!(head(&resp, "content-length"), "1000");
+        assert_eq!(head(&resp, "cache-control"), "private");
+        assert_eq!(head(&resp, "x-content-type-options"), "nosniff");
+        let wanted = format!("bytes 300000-300999/{len}");
+        assert_eq!(head(&resp, "content-range"), wanted);
+        assert_eq!(
+            body(resp).await.unwrap(),
+            player.file().bytes(300_000, 300_999)
+        );
+
+        let resp = player.ask(Method::GET, None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body(resp).await.unwrap(), player.file().bytes(0, len - 1));
+    }
+
+    #[tokio::test]
+    async fn the_last_segment_is_found_without_its_end() {
+        let player = Player::new(upstream());
+        let len = player.file().file.len;
+        let (index_start, index_end) = player.file().index();
+        let resp = player
+            .get(&format!("bytes={index_start}-{index_end}"))
+            .await;
+        body(resp).await.unwrap();
+        let start = len - 80_000;
+        for _ in 0..2 {
+            let resp = player.get(&format!("bytes={start}-")).await;
+            assert_eq!(head(&resp, "content-length"), "80000");
+            assert_eq!(
+                body(resp).await.unwrap(),
+                player.file().bytes(start, len - 1)
+            );
+        }
+        let asked = player.up.ranges(140).into_iter();
+        let same: Vec<_> = asked.filter(|r| r.1 == len - 1).collect();
+        assert_eq!(
+            same,
+            [(start, len - 1)],
+            "one entry, like every other segment"
+        );
+    }
+
+    #[tokio::test]
+    async fn failures_become_what_the_player_understands() {
+        let range = "bytes=300000-300999";
+        for (step, status) in [
+            (Step::Status(416), StatusCode::RANGE_NOT_SATISFIABLE),
+            (Step::Status(429), StatusCode::SERVICE_UNAVAILABLE),
+            (Step::Status(500), StatusCode::BAD_GATEWAY),
+        ] {
+            let player = Player::new(upstream());
+            player.up.script([step; 20]);
+            let resp = player.get(range).await;
+            assert_eq!(resp.status(), status);
+            let text = String::from_utf8(body(resp).await.unwrap().to_vec()).unwrap();
+            assert!(!text.contains("500"), "{text}");
+        }
+        let player = Player::new(upstream());
+        player.up.dead(&[1, 2, 3]);
+        let resp = player.get(range).await;
+        assert_eq!(resp.status(), StatusCode::GONE);
+        assert_eq!(head(&resp, "x-tube-reextract"), "1");
+    }
+
+    #[tokio::test]
+    async fn a_slot_is_held_until_the_last_byte_or_shutdown() {
+        let (up, _gate) = upstream().gated();
+        let player = Player::new(up);
+        let first = player.get("bytes=300000-309999").await;
+        assert_eq!(player.guard.active_count(), 1);
+        let busy = player.get("bytes=300000-309999").await;
+        assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(head(&busy, "retry-after"), "2");
+
+        let sent = tokio::spawn(body(first));
+        player.shutdown.send_replace(true);
+        assert!(sent.await.unwrap().is_err(), "cut off, not left hanging");
+        assert_eq!(player.guard.active_count(), 0);
+        let late = player.get("bytes=300000-309999").await;
+        assert_eq!(late.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 }
