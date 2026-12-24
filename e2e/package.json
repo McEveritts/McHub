@@ -1,0 +1,15 @@
+{
+  "name": "mchub-e2e",
+  "private": true,
+  "type": "module",
+  "description": "Browser smoke tests for McHub. See README.md.",
+  "scripts": {
+    "test": "playwright test"
+  },
+  "engines": {
+    "node": ">=20.11"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.59.1"
+  }
+}
