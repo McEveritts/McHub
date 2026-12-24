@@ -5,6 +5,7 @@
 //! - [`account`]: per-user state in `mchub.sqlite` (subscriptions, groups, history, playlists, prefs).
 //! - [`sponsorblock`]: privacy-preserving SponsorBlock lookups, votes and submissions.
 //! - [`dearrow`]: DeArrow titles/thumbnails and Return YouTube Dislike counts.
+//! - [`extras`]: the two above for a page that waits for them only a moment.
 //! - [`import_review`]: pending subscription import review (storage + handlers).
 //! - [`channel_kinds`] / [`classify`]: official-artist lookup results and their background worker.
 //! - [`filters`]: server-side clutter / content filter engine.
@@ -18,9 +19,11 @@
 //! - [`service`]: `TubeService` (engine + stores), auth cache, stream guard, RSS breaker.
 //! - [`proxy`]: sealed same-origin media / HLS / caption / image proxies.
 //! - [`media_cache`]: media shared between viewers, readable while it is still arriving.
+//! - [`prefetch`]: gets a video ready that somebody is about to open.
 //! - [`warm`]: fetches the start of a video before the player asks for it.
 //! - [`live`]: broadcasts as DASH, with one upstream poll per broadcast.
 //! - [`feed`]: background RSS feed scheduler and on-demand refresh.
+//! - [`upkeep`]: renews the visitor session before a viewer has to wait for it.
 //! - [`routes`]: the `/api/hub/tube/*` Axum router.
 
 pub mod account;
@@ -30,6 +33,7 @@ pub mod channel_kinds;
 pub mod classify;
 pub mod dearrow;
 pub mod demo;
+pub mod extras;
 pub mod feed;
 pub mod filters;
 pub mod for_you;
@@ -38,12 +42,14 @@ pub mod live;
 pub mod media_cache;
 pub mod party;
 pub mod pot_helper;
+pub mod prefetch;
 pub mod proxy;
 pub mod routes;
 pub mod service;
 pub mod signals;
 pub mod sponsorblock;
 pub mod taste;
+pub mod upkeep;
 pub mod warm;
 
 use crate::crypto::Crypto;

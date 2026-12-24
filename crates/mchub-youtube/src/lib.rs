@@ -13,6 +13,7 @@ pub mod egress;
 pub mod engine;
 pub mod error;
 pub mod formats;
+pub mod hedge;
 pub mod innertube;
 pub mod jsc;
 pub mod limits;

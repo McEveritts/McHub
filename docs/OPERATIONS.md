@@ -160,7 +160,7 @@ McHub includes a self-contained Rust YouTube engine (`mchub-youtube`) with embed
 | `TUBE_JSC` | Embedded QuickJS-ng EJS solver mode: `subprocess`, `inprocess`, or `off`. | `subprocess` | No |
 | `TUBE_POT_PROVIDER_URL` | Your own `bgutil-ytdlp-pot-provider` base URL (`127.0.0.1` / `::1` unless `TUBE_POT_ALLOW_REMOTE=true`). Empty = no provider. | — (built-in helper; Docker Compose: `http://pot-provider:4416`) | No |
 | `TUBE_POT_ALLOW_REMOTE` | Allow non-loopback `TUBE_POT_PROVIDER_URL` (e.g. Docker Compose internal service name). | `false` (Docker Compose: `true`) | No |
-| `TUBE_INNERTUBE_RPS` | Foreground InnerTube token-bucket rate (`0.1..=20.0`). | `2.0` | No |
+| `TUBE_INNERTUBE_RPS` | Sustained rate of foreground InnerTube requests per second (`0.1..=20.0`). Bursts of 16 go through at once, playback first. Prefetching a video somebody is about to open counts towards it, and is left out when less than half of the burst is left. | `2.0` | No |
 | `TUBE_BACKGROUND_RPS` | Background feed-poller token-bucket rate (`0.05..=5.0`). | `0.2` | No |
 | `TUBE_FEED_POLL_MINUTES` | Base warm channel poll cadence in minutes (`15..=720`; auto-scales gently above 150 active channels). | `60` | No |
 | `TUBE_STREAMS_PER_SESSION` | Media requests one signed-in session may have open at once (clamped `1..=32`). See stream limits below. | `6` | No |

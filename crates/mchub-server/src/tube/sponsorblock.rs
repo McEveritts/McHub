@@ -298,6 +298,11 @@ impl SponsorBlockClient {
         });
     }
 
+    /// [`Self::fetch_segments`] without asking anybody.
+    pub fn cached_segments(&self, video_id: &str) -> Option<Vec<SponsorSegment>> {
+        self.cache_get(&video_hash_prefix(video_id), video_id)
+    }
+
     /// Raw (unfiltered) community segments for `video_id`, served from the prefix cache when
     /// fresh. Every known category is requested so one cached bucket serves all viewers.
     pub async fn fetch_segments(&self, video_id: &str) -> ApiResult<Vec<SponsorSegment>> {

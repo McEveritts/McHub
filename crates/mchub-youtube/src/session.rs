@@ -7,6 +7,8 @@
 
 use crate::clients::ClientProfile;
 use crate::error::YouTubeError;
+use crate::innertube::transport::{HttpRequest, Transport};
+use crate::util::into_text;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use regex::Regex;
 use serde_json::{json, Value};
@@ -24,6 +26,9 @@ const MAX_BOOTSTRAP_BODY: usize = 4 * 1024 * 1024;
 /// preventing a single failing fallback chain from hammering `/visitor_id`
 /// multiple times per second.
 pub const BOT_ROTATE_COOLDOWN_SECS: i64 = 30;
+
+/// How long before it is due a session is replaced in the background.
+pub const RENEW_AHEAD_SECS: i64 = 60 * 60;
 
 /// Point-in-time view of the visitor session.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -145,6 +150,31 @@ impl VisitorSessionManager {
         }
     }
 
+    /// Replaces a session that is missing or due within [`RENEW_AHEAD_SECS`]. Requests made
+    /// meanwhile go on with the old one, so nobody waits.
+    pub async fn renew_ahead(
+        &self,
+        transport: &dyn Transport,
+        web: &ClientProfile,
+        hl: &str,
+        gl: &str,
+    ) {
+        let due = || self.needs_rotation(Utc::now() + ChronoDuration::seconds(RENEW_AHEAD_SECS));
+        if !due() {
+            return;
+        }
+        let _guard = self.bootstrap_lock.lock().await;
+        if !due() {
+            return;
+        }
+        match bootstrap_visitor_data(transport, web, hl, gl).await {
+            Ok(fresh) => {
+                self.install(fresh);
+            }
+            Err(err) => tracing::debug!(error = %err, "could not renew visitorData ahead of time"),
+        }
+    }
+
     /// A bot check was observed: rotate before the next request.
     pub fn mark_bot_check(&self) {
         let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
@@ -199,7 +229,7 @@ impl VisitorSessionManager {
     /// returned (degraded but functional) rather than failing the request.
     pub async fn ensure(
         &self,
-        http: &reqwest::Client,
+        transport: &dyn Transport,
         web: &ClientProfile,
         hl: &str,
         gl: &str,
@@ -216,7 +246,7 @@ impl VisitorSessionManager {
                 return Ok(vd);
             }
         }
-        match bootstrap_visitor_data(http, web, hl, gl).await {
+        match bootstrap_visitor_data(transport, web, hl, gl).await {
             Ok(fresh) => Ok(self.install(fresh)),
             Err(err) => {
                 tracing::warn!(error = %err, "visitorData bootstrap failed");
@@ -230,19 +260,22 @@ impl VisitorSessionManager {
 /// Mint a new `visitorData` via `/youtubei/v1/visitor_id`, falling back to
 /// `sw.js_data`, then the homepage `ytcfg`.
 pub async fn bootstrap_visitor_data(
-    http: &reqwest::Client,
+    transport: &dyn Transport,
     web: &ClientProfile,
     hl: &str,
     gl: &str,
 ) -> Result<String, YouTubeError> {
     let mut errors = Vec::new();
+    let request = |url: &str, headers, body| HttpRequest {
+        url: url.to_string(),
+        headers,
+        body,
+        limit: MAX_BOOTSTRAP_BODY,
+    };
 
     let body = json!({ "context": web.context_json(hl, gl, None) });
-    let mut req = http.post(VISITOR_ID_URL).json(&body);
-    for (k, v) in web.headers(None) {
-        req = req.header(k, v);
-    }
-    match send_text(req).await {
+    let req = request(VISITOR_ID_URL, web.headers(None), Some(body));
+    match send_text(transport, req).await {
         Ok(text) => match serde_json::from_str::<Value>(&text) {
             Ok(json) => {
                 if let Some(vd) = json
@@ -259,11 +292,11 @@ pub async fn bootstrap_visitor_data(
         Err(e) => errors.push(format!("visitor_id: {e}")),
     }
 
-    let req = http
-        .get(SW_JS_DATA_URL)
-        .header("User-Agent", &web.user_agent)
-        .header("Referer", "https://www.youtube.com/sw.js");
-    match send_text(req).await {
+    let headers = vec![
+        ("User-Agent", web.user_agent.clone()),
+        ("Referer", "https://www.youtube.com/sw.js".to_string()),
+    ];
+    match send_text(transport, request(SW_JS_DATA_URL, headers, None)).await {
         Ok(text) => {
             if let Some(vd) = parse_sw_js_data(&text) {
                 return Ok(vd);
@@ -273,11 +306,11 @@ pub async fn bootstrap_visitor_data(
         Err(e) => errors.push(format!("sw.js_data: {e}")),
     }
 
-    let req = http
-        .get(HOMEPAGE_URL)
-        .header("User-Agent", &web.user_agent)
-        .header("Accept-Language", "en-US,en;q=0.9");
-    match send_text(req).await {
+    let headers = vec![
+        ("User-Agent", web.user_agent.clone()),
+        ("Accept-Language", "en-US,en;q=0.9".to_string()),
+    ];
+    match send_text(transport, request(HOMEPAGE_URL, headers, None)).await {
         Ok(html) => {
             if let Some(vd) = extract_ytcfg_visitor_data(&html) {
                 return Ok(vd);
@@ -293,19 +326,18 @@ pub async fn bootstrap_visitor_data(
     )))
 }
 
-async fn send_text(req: reqwest::RequestBuilder) -> Result<String, YouTubeError> {
-    let resp = req.send().await?;
-    let status = resp.status();
-    if status.as_u16() == 429 {
-        return Err(YouTubeError::RateLimited(
+async fn send_text(
+    transport: &dyn Transport,
+    request: HttpRequest,
+) -> Result<String, YouTubeError> {
+    let reply = transport.send(request).await?;
+    match reply.status {
+        200..=299 => into_text(reply.body),
+        429 => Err(YouTubeError::RateLimited(
             "HTTP 429 during visitor bootstrap".into(),
-        ));
+        )),
+        status => Err(YouTubeError::Network(format!("HTTP {status}"))),
     }
-    if !status.is_success() {
-        return Err(YouTubeError::Network(format!("HTTP {status}")));
-    }
-    let bytes = crate::util::read_body_limited(resp, MAX_BOOTSTRAP_BODY).await?;
-    String::from_utf8(bytes.to_vec()).map_err(|_| YouTubeError::Parse("non-utf8 body".into()))
 }
 
 /// Parse `https://www.youtube.com/sw.js_data`: `)]}'` + JSON array where the

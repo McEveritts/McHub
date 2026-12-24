@@ -5,6 +5,7 @@
 //! re-resolved server-side on each range request (re-minting expired googlevideo URLs).
 
 use super::demo;
+use super::media_cache::{Intent, MediaFetchError, Upstream};
 use super::service::{blocking, TubeAuthUser, TubeStreamPermit};
 use super::{
     decode_remote_img_ref, now_unix, verify_img_sig, IMG_KIND_DEMO_AVATAR, IMG_KIND_DEMO_BANNER,
@@ -25,8 +26,8 @@ use futures::StreamExt;
 use mchub_models::is_valid_yt_video_id;
 use mchub_youtube::{
     classify_media_status, rewrite_hls_playlist, validate_hls_manifest_url, validate_yt_image_url,
-    ClientProfile, DirectRangeStreamSource, MediaFormat, MediaStatus, RangeRequest, StreamSource,
-    YouTubeError,
+    ClientProfile, DirectRangeStreamSource, Lane, MediaFormat, MediaStatus, RangeRequest,
+    StreamSource, YouTubeError,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -873,10 +874,9 @@ pub async fn captions_handler(
             return Ok(vtt_response(Bytes::from_static(asset.bytes)));
         }
     }
-    let watch = state
-        .tube
-        .engine
-        .extract_watch(&video_id, false)
+    let engine = &state.tube.engine;
+    let watch = engine
+        .extract_play(&video_id, Lane::Playback)
         .await
         .map_err(map_yt_error)?;
     let tracks = &watch.player.captions;
@@ -885,13 +885,39 @@ pub async fn captions_handler(
         .find(|t| t.lang.eq_ignore_ascii_case(&lang) && t.is_auto == want_auto)
         .or_else(|| tracks.iter().find(|t| t.lang.eq_ignore_ascii_case(&lang)))
         .ok_or_else(|| ApiError::NotFound("Caption track not found".into()))?;
-    let vtt = state
-        .tube
-        .engine
-        .fetch_caption_vtt(&track.vtt_url)
-        .await
-        .map_err(map_yt_error)?;
-    Ok(vtt_response(Bytes::from(vtt)))
+    // Kept as converted: subtitles are switched on and off, and shared between viewers.
+    let key = format!("vtt:{video_id}:{}:{}", track.lang, track.is_auto);
+    let (engine, url) = (engine.clone(), track.vtt_url.clone());
+    let fetch = move || async move {
+        let vtt = engine
+            .fetch_caption_vtt(&url)
+            .await
+            .map_err(caption_error)?;
+        Ok(Upstream {
+            len: Some(vtt.len() as u64),
+            content_type: None,
+            body: futures::stream::iter([Ok(Bytes::from(vtt))]).boxed(),
+        })
+    };
+    let vtt = async {
+        let body = state.tube.media.open(&key, Intent::Play, fetch).await?;
+        body.bytes().await
+    };
+    vtt.await.map(vtt_response).map_err(|err| match err {
+        MediaFetchError::NotFound => ApiError::NotFound("Captions are not available".into()),
+        MediaFetchError::RateLimited => {
+            ApiError::ServiceUnavailable("YouTube is rate limiting caption requests".into())
+        }
+        err => ApiError::BadGateway(format!("Captions could not be loaded: {err}")),
+    })
+}
+
+fn caption_error(err: YouTubeError) -> MediaFetchError {
+    match err {
+        YouTubeError::NotFound(_) => MediaFetchError::NotFound,
+        err if err.is_bot_or_rate_limit() => MediaFetchError::RateLimited,
+        err => MediaFetchError::Upstream(err.to_string()),
+    }
 }
 
 // =============================================================================================

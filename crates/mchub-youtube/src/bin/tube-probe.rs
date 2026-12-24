@@ -23,6 +23,7 @@ use mchub_youtube::innertube::browse::{
 use mchub_youtube::innertube::comments::extract_comments_token_from_next;
 use mchub_youtube::innertube::player::{build_next_body, finalize_formats, parse_player_response};
 use mchub_youtube::innertube::search::{build_search_body, search_params};
+use mchub_youtube::innertube::transport::HttpTransport;
 use mchub_youtube::jsc::verify_ejs_pins;
 use mchub_youtube::rss::channel_feed_url;
 use mchub_youtube::session::{bootstrap_visitor_data, is_plausible_visitor_data};
@@ -320,6 +321,7 @@ impl Ctx {
                 .engine
                 .extract_watch(&self.args.video, true)
                 .await
+                .map(|watch| (*watch).clone())
                 .map_err(err_str);
             if let (Ok(w), Some(_)) = (&result, &self.args.save_fixtures) {
                 if let Ok(v) = serde_json::to_value(w.to_watch_response()) {
@@ -567,7 +569,7 @@ async fn gate_g1(ctx: &Ctx) -> GateResult {
 // ---------------------------------------------------------------------------
 
 async fn gate_g2(ctx: &Ctx) -> GateResult {
-    let http = build_innertube_client(ctx.args.family)?;
+    let http = HttpTransport(build_innertube_client(ctx.args.family)?);
     let registry = ctx.engine.client_registry();
     let web = registry.metadata_profile()?;
     let t0 = Instant::now();
