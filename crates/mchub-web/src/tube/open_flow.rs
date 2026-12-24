@@ -4,7 +4,7 @@
 //! with a stream starts playback, the other one only adds to it. Pure decisions only; the
 //! player context carries them out.
 
-use mchub_models::{TubeVideoKind, TubeWatchResponse};
+use mchub_models::{TubeVideoKind, TubeVideoSummary, TubeWatchResponse};
 
 use crate::api::ApiErr;
 
@@ -172,7 +172,20 @@ pub fn renew_streams(shown: TubeWatchResponse, fresh: TubeWatchResponse) -> Tube
     if !fresh.partial || shown.partial || shown.video.video_id != fresh.video.video_id {
         return fresh;
     }
+    with_streams(shown, fresh)
+}
+
+/// The page of `shown` with the streams of `fresh`, for the same video.
+pub fn with_streams(mut shown: TubeWatchResponse, fresh: TubeWatchResponse) -> TubeWatchResponse {
+    keep_playable(&mut shown, &fresh);
+    // A broadcast that was announced may be running by now.
+    let video = TubeVideoSummary {
+        kind: fresh.video.kind,
+        duration_secs: fresh.video.duration_secs.or(shown.video.duration_secs),
+        ..shown.video
+    };
     TubeWatchResponse {
+        video,
         mpd_url: fresh.mpd_url,
         hls_url: fresh.hls_url,
         progressive_url: fresh.progressive_url,
@@ -216,22 +229,32 @@ pub fn wait_secs(attempt: u32, message: &str) -> u32 {
     usual.max(floor)
 }
 
+/// No answer, or an error page from a proxy in front of McHub.
+pub fn unreachable(err: &ApiErr) -> bool {
+    err.status == 0 || err.code.starts_with("http_5")
+}
+
 /// Delay before opening is tried again after a failure that may pass by itself.
 pub fn retry_open_ms(attempt: u32, err: &ApiErr) -> Option<u32> {
-    // No answer, or an error page from a proxy in front of McHub. An answer from McHub itself
-    // means YouTube said no, and asking again at once would only add load.
-    let unreachable = err.status == 0 || err.code.starts_with("http_5");
+    // An answer from McHub itself means YouTube said no, and asking again at once would only
+    // add load.
     match attempt {
-        0 if unreachable => Some(1_000),
-        1 if unreachable => Some(4_000),
+        0 if unreachable(err) => Some(1_000),
+        1 if unreachable(err) => Some(4_000),
         _ => None,
     }
+}
+
+/// Whether to go on waiting for a broadcast after a look at it failed. The next look is a while
+/// away, so YouTube having a bad moment is no reason to stop looking.
+pub fn keep_waiting(err: &ApiErr) -> bool {
+    err.status == 0 || err.status >= 500
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mchub_models::{TubeCaptionTrack, TubeVideoSummary};
+    use mchub_models::TubeCaptionTrack;
 
     fn err(status: u16, code: &str) -> ApiErr {
         ApiErr {
@@ -377,6 +400,32 @@ mod tests {
     }
 
     #[test]
+    fn streams_that_come_after_the_page_leave_it_as_it_is() {
+        let mut page = bundle(None);
+        page.description = "text".into();
+        page.liked = true;
+        page.resume_secs = Some(120.0);
+        page.extras_pending = true;
+        page.video.kind = TubeVideoKind::Upcoming;
+        page.video.channel_avatar_url = Some("/a.jpg".into());
+        for partial in [false, true] {
+            page.partial = partial;
+            let mut started = bundle(Some("/new.mpd"));
+            started.partial = true;
+            started.is_live = true;
+            started.video.kind = TubeVideoKind::Live;
+            let both = with_streams(page.clone(), started);
+            assert_eq!(both.mpd_url.as_deref(), Some("/new.mpd"));
+            assert!(both.is_live && both.video.kind == TubeVideoKind::Live);
+            assert!(both.liked && both.extras_pending);
+            assert_eq!(both.description, "text");
+            assert_eq!(both.resume_secs, Some(120.0));
+            assert_eq!(both.video.channel_avatar_url.as_deref(), Some("/a.jpg"));
+            assert_eq!(both.partial, partial);
+        }
+    }
+
+    #[test]
     fn a_late_resume_point_never_overrides_the_viewer() {
         assert_eq!(late_resume(false, 0.8, Some(120.0)), Some(120.0));
         assert_eq!(late_resume(true, 0.8, Some(120.0)), None);
@@ -404,5 +453,20 @@ mod tests {
         assert_eq!(retry_open_ms(2, &err(0, "network_error")), None);
         assert_eq!(retry_open_ms(0, &err(502, "upstream_error")), None);
         assert_eq!(retry_open_ms(0, &err(404, "not_found")), None);
+    }
+
+    #[test]
+    fn a_bad_moment_does_not_end_the_wait_for_a_broadcast() {
+        for (status, code) in [
+            (0, "network_error"),
+            (500, "internal_error"),
+            (502, "upstream_error"),
+            (502, "http_502"),
+            (503, "service_unavailable"),
+        ] {
+            assert!(keep_waiting(&err(status, code)), "{status} {code}");
+        }
+        assert!(!keep_waiting(&err(404, "not_found")));
+        assert!(!keep_waiting(&err(451, "tube_not_playable")));
     }
 }

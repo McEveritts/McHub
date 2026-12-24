@@ -2124,23 +2124,56 @@ pub(crate) fn WatchDetails(view: Memo<TubeView>) -> impl IntoView {
             _ => String::new(),
         })
     });
-    // What `/play` knows is enough to start, but not to fill this page.
-    let has_watch = Memo::new(move |_| {
+    let page = Memo::new(move |_| {
+        let known = tube.page_known.get();
         let id = video_id.get();
-        tube.watch.with(|w| {
-            w.as_ref()
-                .is_some_and(|w| w.video.video_id == id && !w.partial)
-        })
+        tube.watch
+            .with(|w| page_state(known, w.as_ref().filter(|w| w.video.video_id == id)))
     });
-    move || {
-        if has_watch.get() {
-            match tube.watch.get_untracked() {
-                Some(watch) => view! { <WatchInfo watch=watch /> }.into_any(),
-                None => ().into_any(),
-            }
-        } else {
+    move || match (page.get(), tube.watch.get_untracked()) {
+        (PageState::Pending, _) | (_, None) => {
             view! { <WatchPending video_id=video_id /> }.into_any()
         }
+        (_, Some(watch)) => view! { <WatchInfo watch=watch /> }.into_any(),
+    }
+}
+
+/// How much of the page under the player is there. It is drawn anew when this changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PageState {
+    /// What `/play` knows is enough to start, but not to fill the page.
+    Pending,
+    /// `/watch` answered without what YouTube sends separately, such as the related videos.
+    Short,
+    Complete,
+}
+
+/// `known`: `/watch` has answered, however completely.
+fn page_state(known: bool, watch: Option<&TubeWatchResponse>) -> PageState {
+    match watch {
+        Some(watch) if !watch.partial => PageState::Complete,
+        Some(_) if known => PageState::Short,
+        _ => PageState::Pending,
+    }
+}
+
+/// Says that part of the page is missing, once that is certain.
+fn details_notice(tube: TubeUiContext) -> impl IntoView {
+    move || {
+        tube.details_error.get().map(|message| {
+            view! {
+                <Callout tone="warn" title="The details couldn't be loaded" body=message>
+                    <button
+                        type="button"
+                        class="af-v2-btn af-v2-btn--sm"
+                        on:click=move |_| tube.retry_details()
+                    >
+                        <Icon name=IconName::RefreshCw />
+                        "Try again"
+                    </button>
+                </Callout>
+            }
+        })
     }
 }
 
@@ -2200,23 +2233,9 @@ fn WatchPending(video_id: Memo<String>) -> impl IntoView {
                 .then(|| view! { <div class="mh-tube-watch-main">{title}</div> })
                 .into_any();
         }
-        if let Some(message) = tube.details_error.get() {
-            return view! {
-                <div class="mh-tube-watch-main">
-                    {title}
-                    <Callout tone="warn" title="The details couldn't be loaded" body=message>
-                        <button
-                            type="button"
-                            class="af-v2-btn af-v2-btn--sm"
-                            on:click=move |_| tube.retry_details()
-                        >
-                            <Icon name=IconName::RefreshCw />
-                            "Try again"
-                        </button>
-                    </Callout>
-                </div>
-            }
-            .into_any();
+        if tube.details_error.with(Option::is_some) {
+            return view! { <div class="mh-tube-watch-main">{title} {details_notice(tube)}</div> }
+                .into_any();
         }
         view! {
             <div class="mh-tube-watch-main" aria-busy="true">
@@ -2378,6 +2397,7 @@ fn WatchInfo(watch: TubeWatchResponse) -> impl IntoView {
     let main = view! {
         <div class="mh-tube-watch-main">
             <h1>{move || title.get()}</h1>
+            {details_notice(tube)}
             <Show when=move || latest.with(|l| l.2)>
                 <Callout
                     tone="warn"
@@ -6140,6 +6160,20 @@ mod tests {
             "3f2504e0x4f89-41d3-9a0c-0305e82c3301"
         ));
         assert!(!is_local_playlist_id(""));
+    }
+
+    #[test]
+    fn the_page_is_shown_with_whatever_watch_answered() {
+        let mut watch = TubeWatchResponse {
+            partial: true,
+            ..TubeWatchResponse::default()
+        };
+        assert_eq!(page_state(false, None), PageState::Pending);
+        assert_eq!(page_state(true, None), PageState::Pending);
+        assert_eq!(page_state(false, Some(&watch)), PageState::Pending);
+        assert_eq!(page_state(true, Some(&watch)), PageState::Short);
+        watch.partial = false;
+        assert_eq!(page_state(true, Some(&watch)), PageState::Complete);
     }
 
     #[test]

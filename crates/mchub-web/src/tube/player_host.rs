@@ -269,13 +269,19 @@ fn any_modal_open() -> bool {
         .is_some()
 }
 
-fn buffered_end_at(media: &HtmlMediaElement) -> Option<f64> {
+/// How far `media` can play from here with what is loaded: the playhead itself if that is
+/// nothing, as after a seek to somewhere else.
+pub(super) fn buffered_end(media: &HtmlMediaElement) -> f64 {
     let ranges = media.buffered();
-    let t = media.current_time();
-    (0..ranges.length()).find_map(|i| {
-        let (start, end) = (ranges.start(i).ok()?, ranges.end(i).ok()?);
-        (t >= start - 0.5 && t <= end + 0.5).then_some(end)
-    })
+    let loaded =
+        (0..ranges.length()).filter_map(|i| Some((ranges.start(i).ok()?, ranges.end(i).ok()?)));
+    loaded_until(loaded, media.current_time())
+}
+
+fn loaded_until(mut ranges: impl Iterator<Item = (f64, f64)>, position: f64) -> f64 {
+    ranges
+        .find(|(start, end)| position >= start - 0.5 && position <= end + 0.5)
+        .map_or(position, |(_, end)| end)
 }
 
 // ---------------------------------------------------------------------------
@@ -309,9 +315,11 @@ async fn ensure_shaka(tube: TubeUiContext, video: &HtmlVideoElement) -> Option<R
                 .load_state
                 .try_with_untracked(|s| *s == TubeLoadState::Ready)
                 .unwrap_or(false);
-            if err.is_critical() && ready && !err.is_superseded() {
+            if err.captions {
+                tube.on_captions_missing(err.status);
+            } else if err.is_critical() && ready && !err.is_superseded() {
                 web_sys::console::warn_1(&format!("Playback interrupted: {}", err.detail).into());
-                tube.on_fault(Fault::from_shaka(err.category, err.code, err.status));
+                tube.on_shaka_error(&err);
             }
         }),
         on_buffering: Box::new(move |buffering| tube.on_buffering(buffering)),
@@ -375,13 +383,14 @@ struct Source {
     mime: Option<&'static str>,
 }
 
-/// Every way to play `bundle`, best first.
-fn sources(bundle: &TubeWatchResponse, shaka: bool, native_hls: bool) -> Vec<Source> {
+/// Every way to play `bundle`, best first. Without `mse`, Shaka can only hand addresses to the
+/// browser, and no browser plays a DASH manifest itself.
+fn sources(bundle: &TubeWatchResponse, shaka: bool, mse: bool, native_hls: bool) -> Vec<Source> {
     let through = |url: &Option<String>, mime| non_empty(url).map(|url| Source { url, mime });
     let native = || through(&bundle.hls_url, None).filter(|_| native_hls);
     let list = if shaka {
         [
-            through(&bundle.mpd_url, Some(DASH_MIME)),
+            through(&bundle.mpd_url, Some(DASH_MIME)).filter(|_| mse),
             through(&bundle.hls_url, Some(HLS_MIME)),
             native(),
             through(&bundle.progressive_url, Some(MP4_MIME)),
@@ -430,7 +439,7 @@ pub(crate) fn install_media_session(tube: TubeUiContext, bundle: &TubeWatchRespo
         on_prev: Some(Box::new(move || tube.prev())),
         on_next: Some(Box::new(move || tube.next())),
         on_seek_to: (!on_air)
-            .then(|| -> Box<dyn FnMut(f64)> { Box::new(move |secs| tube.seek_to(secs)) }),
+            .then(|| -> Box<dyn FnMut(f64)> { Box::new(move |secs| tube.seek_to_elapsed(secs)) }),
     };
     tube.install_media_session(TubeMediaSession::install(
         &title,
@@ -552,7 +561,12 @@ async fn load_media(tube: TubeUiContext, epoch: u64) {
     }
     let audio_lang = tube.prefs.with_untracked(|e| e.prefs.audio_lang.clone());
     let desired_audio = preferred_audio_track(&bundle.audio_tracks, audio_lang.as_deref()).cloned();
-    let sources = sources(&bundle, shaka.is_some(), can_play_native_hls(&video));
+    let sources = sources(
+        &bundle,
+        shaka.is_some(),
+        bridge::has_media_source(),
+        can_play_native_hls(&video),
+    );
     let Some(source) = sources.get(tube.pick_source(sources.len())).cloned() else {
         tube.on_fault(Fault::Source);
         return;
@@ -574,7 +588,7 @@ async fn load_media(tube: TubeUiContext, epoch: u64) {
                 Err(err) if err.is_superseded() => return,
                 Err(err) => {
                     web_sys::console::warn_1(&format!("Stream not loaded: {}", err.detail).into());
-                    tube.on_fault(Fault::from_shaka(err.category, err.code, err.status));
+                    tube.on_shaka_error(&err);
                     return;
                 }
             }
@@ -779,9 +793,7 @@ fn on_metadata(tube: TubeUiContext, media: &HtmlMediaElement) {
 }
 
 fn on_progress(tube: TubeUiContext, media: &HtmlMediaElement) {
-    if let Some(end) = buffered_end_at(media) {
-        tube.on_buffered(end);
-    }
+    tube.on_buffered(buffered_end(media));
 }
 
 fn on_media_error(tube: TubeUiContext, media: &HtmlMediaElement) {
@@ -793,7 +805,7 @@ fn on_media_error(tube: TubeUiContext, media: &HtmlMediaElement) {
     if code == web_sys::MediaError::MEDIA_ERR_ABORTED {
         return;
     }
-    tube.on_fault(Fault::from_media_error(code));
+    tube.on_native_error(code);
 }
 
 fn toggle_fullscreen(tube: TubeUiContext, host: Option<web_sys::HtmlElement>) {
@@ -1169,11 +1181,7 @@ pub fn TubePlayerHost() -> impl IntoView {
                         on:loadeddata=media_event(tube, TubeMediaTarget::Video, |t, _| t.settle())
                         on:progress=media_event(tube, TubeMediaTarget::Video, on_progress)
                         on:play=media_event(tube, TubeMediaTarget::Video, |t, _| t.on_play_event())
-                        on:playing=media_event(tube, TubeMediaTarget::Video, |t, _| {
-                            t.on_buffering(false);
-                            t.on_play_event();
-                            t.on_started();
-                        })
+                        on:playing=media_event(tube, TubeMediaTarget::Video, |t, _| t.on_playing_event())
                         on:pause=media_event(tube, TubeMediaTarget::Video, |t, _| t.on_pause_event())
                         on:waiting=media_event(tube, TubeMediaTarget::Video, |t, _| t.on_buffering(true))
                         on:canplay=media_event(tube, TubeMediaTarget::Video, |t, _| t.on_buffering(false))
@@ -1190,11 +1198,7 @@ pub fn TubePlayerHost() -> impl IntoView {
                         on:loadedmetadata=media_event(tube, TubeMediaTarget::Audio, on_metadata)
                         on:progress=media_event(tube, TubeMediaTarget::Audio, on_progress)
                         on:play=media_event(tube, TubeMediaTarget::Audio, |t, _| t.on_play_event())
-                        on:playing=media_event(tube, TubeMediaTarget::Audio, |t, _| {
-                            t.on_buffering(false);
-                            t.on_play_event();
-                            t.on_started();
-                        })
+                        on:playing=media_event(tube, TubeMediaTarget::Audio, |t, _| t.on_playing_event())
                         on:pause=media_event(tube, TubeMediaTarget::Audio, |t, _| t.on_pause_event())
                         on:waiting=media_event(tube, TubeMediaTarget::Audio, |t, _| t.on_buffering(true))
                         on:canplay=media_event(tube, TubeMediaTarget::Audio, |t, _| t.on_buffering(false))
@@ -3307,7 +3311,7 @@ mod tests {
     #[test]
     fn every_way_to_play_is_offered_best_first() {
         let order = |bundle: &TubeWatchResponse, shaka, native| {
-            sources(bundle, shaka, native)
+            sources(bundle, shaka, true, native)
                 .into_iter()
                 .map(|s| (s.url, s.mime))
                 .collect::<Vec<_>>()
@@ -3346,6 +3350,42 @@ mod tests {
         let mut blank = urls(false, false, false);
         blank.mpd_url = Some("  ".into());
         assert!(order(&blank, true, true).is_empty());
+    }
+
+    #[test]
+    fn a_browser_that_only_plays_addresses_is_not_given_a_dash_manifest() {
+        let order = |bundle: &TubeWatchResponse, native| {
+            sources(bundle, true, false, native)
+                .into_iter()
+                .map(|s| s.mime)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            order(&urls(true, true, true), true),
+            [Some(HLS_MIME), None, Some(MP4_MIME)]
+        );
+        assert_eq!(order(&urls(true, false, true), true), [Some(MP4_MIME)]);
+        assert!(order(&urls(true, false, false), true).is_empty());
+    }
+
+    #[test]
+    fn nothing_is_loaded_ahead_after_a_seek_to_somewhere_else() {
+        let ranges = || [(0.0, 20.0), (45.0, 70.0)].into_iter();
+        assert_eq!(loaded_until(ranges(), 54.0), 70.0);
+        assert_eq!(loaded_until(ranges(), 9.0), 20.0);
+        assert_eq!(
+            loaded_until(ranges(), 44.8),
+            70.0,
+            "a gap this small is jumped"
+        );
+        assert_eq!(loaded_until(ranges(), 30.0), 30.0);
+        assert_eq!(loaded_until(std::iter::empty(), 9.0), 9.0);
+        // A slow connection gets the time to load what is missing.
+        let mut watch = crate::tube::recovery::StallWatch::default();
+        for second in 0..20 {
+            let end = loaded_until([(45.0, 70.0)].into_iter(), 9.0);
+            assert_eq!(watch.stuck(9.0, end, f64::from(second) * 1_000.0), None);
+        }
     }
 
     #[test]

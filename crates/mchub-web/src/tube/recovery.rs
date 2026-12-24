@@ -4,6 +4,14 @@
 //! source (DASH, HLS, progressive) -> error card. Every rung may be used a fixed number of
 //! times and the whole climb is capped, so nothing can loop. A stretch of undisturbed playback
 //! resets it. Pure: the player host carries the steps out.
+//!
+//! When the connection is at fault, another source or codec would only make things worse, and
+//! what is loaded already keeps playing. So the climb waits until that runs out, and
+//! [`Comeback`] decides when to leave the error card again.
+
+use std::hash::{DefaultHasher, Hash, Hasher};
+
+use crate::api::ApiErr;
 
 /// Repairs per climb, whatever their kind.
 const MAX_STEPS: u8 = 9;
@@ -14,6 +22,13 @@ const STALL_AFTER_MS: f64 = 20_000.0;
 /// With this much data at hand nothing is left to wait for, so patience ends sooner.
 const PLENTY_SECS: f64 = 6.0;
 const FROZEN_AFTER_MS: f64 = 8_000.0;
+/// A segment is asked for four times, which takes about three seconds. With less than this
+/// loaded ahead, playback would stop before the next answer.
+const SPARE_SECS: f64 = 5.0;
+/// Pauses between attempts to go on streaming while the picture still moves.
+const PATIENT_DELAYS_MS: [u32; 5] = [500, 2_500, 5_000, 10_000, 20_000];
+/// How often McHub is asked whether playback can go on while the error card is shown.
+pub const LOOK_AGAIN_MS: u32 = 20_000;
 /// A gap between two one-second ticks that means the device slept.
 pub const SLEPT_AFTER_MS: f64 = 15_000.0;
 
@@ -41,8 +56,8 @@ pub enum Fault {
 
 impl Fault {
     /// Classifies a Shaka error. `status` is the HTTP status of a failed request, or the
-    /// `MediaError` code of a [`VIDEO_ERROR`].
-    pub fn from_shaka(category: u16, code: u32, status: u16) -> Self {
+    /// `MediaError` code of a [`VIDEO_ERROR`]. `worked`: see [`Self::from_media_error`].
+    pub fn from_shaka(category: u16, code: u32, status: u16, worked: bool) -> Self {
         match (category, code) {
             (NETWORK, BAD_HTTP_STATUS) => match status {
                 401 | 403 | 410 => Self::Expired,
@@ -51,7 +66,7 @@ impl Fault {
                 _ => Self::Network,
             },
             (NETWORK, _) => Self::Network,
-            (MEDIA, VIDEO_ERROR) => Self::from_media_error(status),
+            (MEDIA, VIDEO_ERROR) => Self::from_media_error(status, worked),
             // Too much buffered, not broken media: loading again clears it.
             (MEDIA, QUOTA_EXCEEDED) => Self::Stall,
             (MEDIA, _) => Self::Decode,
@@ -59,14 +74,20 @@ impl Fault {
         }
     }
 
-    /// Classifies a media element's `MediaError.code`.
-    pub fn from_media_error(code: u16) -> Self {
+    /// Classifies a media element's `MediaError.code`. `worked`: this source has played before.
+    pub fn from_media_error(code: u16, worked: bool) -> Self {
         match code {
             2 => Self::Network,
-            // Expired addresses surface as "source not supported" on native playback.
-            4 => Self::Expired,
+            // "Source not supported" also means that the address no longer answers.
+            4 if worked => Self::Expired,
+            4 => Self::Source,
             _ => Self::Decode,
         }
+    }
+
+    /// May be over without anybody doing anything about it.
+    pub fn may_pass(self) -> bool {
+        matches!(self, Self::Network | Self::Stall)
     }
 
     /// What the error card says when nothing helped.
@@ -103,10 +124,12 @@ pub struct Repair {
 }
 
 /// What is possible right now.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Options {
     /// A stream is loaded; without one there is nothing to resume.
     pub loaded: bool,
+    /// Seconds until playback runs out of loaded media. Endless while paused.
+    pub ahead: f64,
     pub more_sources: bool,
     /// A more compatible codec than the current one exists.
     pub safer_codec: bool,
@@ -114,6 +137,10 @@ pub struct Options {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Recovery {
+    began: Option<Fault>,
+    /// Playback goes on after the error card, where the whole climb has failed already.
+    second: bool,
+    patient: usize,
     steps: u8,
     resumes: u8,
     reloads: u8,
@@ -126,6 +153,17 @@ impl Recovery {
     /// The next repair for `fault`.
     pub fn next(&mut self, fault: Fault, options: Options, now_ms: f64) -> Repair {
         self.last_fault_ms = now_ms;
+        self.began.get_or_insert(fault);
+        if fault == Fault::Network && options.loaded && options.ahead > SPARE_SECS {
+            // Nothing is missing yet, and anything but resuming would throw away what is loaded.
+            let usual = PATIENT_DELAYS_MS[self.patient.min(PATIENT_DELAYS_MS.len() - 1)];
+            self.patient += 1;
+            let left_ms = (options.ahead - SPARE_SECS) * 1_000.0;
+            return Repair {
+                step: Step::Resume,
+                delay_ms: f64::from(usual).min(left_ms).max(500.0) as u32,
+            };
+        }
         self.steps = self.steps.saturating_add(1);
         let step = if self.steps > MAX_STEPS {
             Step::GiveUp
@@ -159,6 +197,17 @@ impl Recovery {
         };
         let max_refreshes = if fault == Fault::Expired { 2 } else { 1 };
 
+        if self.second {
+            return if options.loaded && self.resumes < max_resumes {
+                self.resumes += 1;
+                Step::Resume
+            } else if fault == Fault::Expired && self.refreshes < max_refreshes {
+                self.refreshes += 1;
+                Step::Refresh
+            } else {
+                Step::GiveUp
+            };
+        }
         // Some decoders stop without a word, but a player may also just have got stuck once.
         let blame_codec = fault == Fault::Decode || (fault == Fault::Frozen && self.reloads > 0);
         if blame_codec && options.safer_codec && !self.codec_changed {
@@ -179,7 +228,11 @@ impl Recovery {
             self.refreshes += 1;
             return Step::Refresh;
         }
-        if options.more_sources {
+        // Every source comes from the same McHub. While it can't be reached, a plain file also
+        // fails as if its address had expired.
+        let unreachable = fault == Fault::Network
+            || (fault == Fault::Expired && self.began == Some(Fault::Network));
+        if options.more_sources && !unreachable {
             self.resumes = 0;
             self.reloads = 0;
             return Step::NextSource;
@@ -191,15 +244,112 @@ impl Recovery {
         Step::GiveUp
     }
 
-    /// Playback has been moving until `now_ms`: forgets old faults after a while.
-    pub fn note_healthy(&mut self, now_ms: f64) {
-        if self.steps > 0 && now_ms - self.last_fault_ms >= HEALTHY_AFTER_MS {
+    /// What broke first. Everything after it may be a consequence.
+    pub fn began(&self) -> Option<Fault> {
+        self.began
+    }
+
+    /// The error card goes away for another try. New addresses that were asked for before stay
+    /// counted, so trying again and again never turns into a request to YouTube every time.
+    pub fn come_back(&mut self, now_ms: f64) {
+        *self = Self {
+            second: true,
+            refreshes: self.refreshes,
+            codec_changed: self.codec_changed,
+            last_fault_ms: now_ms,
+            ..Self::default()
+        };
+    }
+
+    /// Playback has been moving until `now_ms`: forgets old faults after a while. Returns
+    /// whether it just did.
+    pub fn note_healthy(&mut self, now_ms: f64) -> bool {
+        let troubled = self.began.is_some() || self.second;
+        let healthy = troubled && now_ms - self.last_fault_ms >= HEALTHY_AFTER_MS;
+        if healthy {
             *self = Self {
                 codec_changed: self.codec_changed,
                 ..Self::default()
             };
         }
+        healthy
     }
+}
+
+/// Decides, while the error card is shown for something that may pass, when to load again.
+///
+/// Looking costs one small request to McHub that never leads to one at YouTube. Loading may lead
+/// to some, so it needs a reason, and it happens less often each time it didn't help.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Comeback {
+    away: bool,
+    tries: u32,
+    /// Looks to let pass before the next load.
+    sit_out: u32,
+    /// The segments a broadcast listed at the last look.
+    listed: Option<u64>,
+}
+
+impl Comeback {
+    /// `answer` is a broadcast's manifest, or for anything else McHub's word that it is there.
+    pub fn look(&mut self, answer: Result<&str, &ApiErr>, broadcast: bool) -> bool {
+        let there = match answer {
+            // Not the page of a proxy or of a hotel's Wi-Fi.
+            Ok(text) if broadcast => text.contains("<MPD"),
+            Ok(text) => text.trim_start().starts_with('{'),
+            Err(err) => (400..500).contains(&err.status),
+        };
+        if !there {
+            *self = Self {
+                away: true,
+                ..Self::default()
+            };
+            return false;
+        }
+        let back = std::mem::take(&mut self.away);
+        let news = match answer {
+            Ok(manifest) if broadcast => {
+                let now = listed_segments(manifest);
+                let before = self.listed.replace(now);
+                before.is_some_and(|before| before != now)
+            }
+            _ => true,
+        };
+        if back {
+            self.tries = 0;
+            self.sit_out = 0;
+        } else if !news {
+            return false;
+        } else if self.sit_out > 0 {
+            self.sit_out -= 1;
+            return false;
+        }
+        self.tries += 1;
+        self.sit_out = (1 << self.tries.min(3)) - 1;
+        true
+    }
+
+    /// Somebody came back to the page: the next look counts, however many failed.
+    pub fn hurry(&mut self) {
+        self.sit_out = 0;
+    }
+}
+
+/// Tells manifests apart by what they list. Everything outside the period only says what time
+/// it is, except that the broadcast is over.
+fn listed_segments(manifest: &str) -> u64 {
+    let period = manifest
+        .split_once("<Period")
+        .map_or(manifest, |(_, rest)| rest);
+    let period = period.split("</Period>").next().unwrap_or(period);
+    let mut hasher = DefaultHasher::new();
+    (period, is_over(manifest)).hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Whether a manifest is that of a recording: the broadcast has ended.
+pub fn is_over(manifest: &str) -> bool {
+    manifest.contains(r#"type="static""#)
 }
 
 /// Notices playback that stands still for too long.
@@ -243,6 +393,7 @@ mod tests {
 
     const LOADED: Options = Options {
         loaded: true,
+        ahead: 0.0,
         more_sources: true,
         safer_codec: true,
     };
@@ -274,13 +425,130 @@ mod tests {
                 Step::Resume,
                 Step::Reload,
                 Step::Refresh,
-                Step::NextSource,
+                Step::GiveUp,
+            ],
+            "another source would fail in the same way"
+        );
+        assert_eq!(
+            climb(Fault::Stall, LOADED, 1),
+            [
                 Step::Resume,
+                Step::Reload,
+                Step::Refresh,
+                Step::NextSource,
                 Step::Resume,
                 Step::Reload,
                 Step::GiveUp,
             ]
         );
+    }
+
+    #[test]
+    fn what_is_loaded_plays_on_while_the_connection_is_gone() {
+        let mut recovery = Recovery::default();
+        let mut ahead = 60.0;
+        let mut now = 0.0;
+        let mut attempts = 0;
+        while ahead > SPARE_SECS {
+            let options = Options { ahead, ..LOADED };
+            let repair = recovery.next(Fault::Network, options, now);
+            assert_eq!(repair.step, Step::Resume, "{ahead} s are still loaded");
+            // The pause, and the time until the attempt has failed.
+            let secs = f64::from(repair.delay_ms) / 1_000.0;
+            assert!(
+                ahead - secs >= SPARE_SECS - 0.51,
+                "tried too late: {repair:?}"
+            );
+            ahead -= secs + 3.0;
+            now += (secs + 3.0) * 1_000.0;
+            attempts += 1;
+        }
+        assert!(attempts <= 10, "{attempts} attempts in a minute");
+        let options = Options { ahead, ..LOADED };
+        assert_eq!(
+            recovery.next(Fault::Network, options, now),
+            Repair {
+                step: Step::Resume,
+                delay_ms: 500
+            },
+            "only now does the climb begin"
+        );
+    }
+
+    #[test]
+    fn a_paused_video_is_left_as_it_is() {
+        let mut recovery = Recovery::default();
+        let paused = Options {
+            ahead: f64::INFINITY,
+            ..LOADED
+        };
+        for n in 0..200 {
+            let repair = recovery.next(Fault::Network, paused, f64::from(n) * 20_000.0);
+            assert_eq!(repair.step, Step::Resume);
+            assert!(n < 4 || repair.delay_ms == 20_000);
+        }
+    }
+
+    #[test]
+    fn a_broken_stream_is_not_waited_out() {
+        let options = Options {
+            ahead: 60.0,
+            ..LOADED
+        };
+        assert_eq!(climb(Fault::Decode, options, 0)[0], Step::SafeCodec);
+        assert_eq!(climb(Fault::Expired, options, 0)[0], Step::Refresh);
+    }
+
+    #[test]
+    fn the_first_fault_is_the_one_to_report() {
+        let mut recovery = Recovery::default();
+        let gone = Options {
+            loaded: false,
+            ..LOADED
+        };
+        assert_eq!(recovery.began(), None);
+        recovery.next(Fault::Network, LOADED, 0.0);
+        // A plain file whose server is away fails like one whose address expired.
+        for n in 1..=4 {
+            let step = recovery.next(Fault::Expired, gone, f64::from(n)).step;
+            assert_ne!(step, Step::NextSource);
+        }
+        assert_eq!(recovery.next(Fault::Expired, gone, 5.0).step, Step::GiveUp);
+        assert_eq!(recovery.began(), Some(Fault::Network));
+        assert!(recovery.note_healthy(60_000.0));
+        assert_eq!(recovery.began(), None);
+    }
+
+    #[test]
+    fn coming_back_from_the_card_asks_for_no_new_addresses() {
+        let mut recovery = Recovery::default();
+        while recovery.next(Fault::Stall, LOADED, 0.0).step != Step::GiveUp {}
+        for n in 1..20 {
+            let now = f64::from(n) * 30_000.0;
+            recovery.come_back(now);
+            assert_eq!(recovery.next(Fault::Stall, LOADED, now).step, Step::Resume);
+            assert_eq!(recovery.next(Fault::Stall, LOADED, now).step, Step::GiveUp);
+            recovery.come_back(now);
+            let gone = Options {
+                loaded: false,
+                ..LOADED
+            };
+            assert_eq!(recovery.next(Fault::Network, gone, now).step, Step::GiveUp);
+        }
+        // Addresses do expire while the card is shown. That is worth one more request, not many.
+        recovery.come_back(0.0);
+        assert_eq!(
+            recovery.next(Fault::Expired, LOADED, 0.0).step,
+            Step::Refresh
+        );
+        recovery.come_back(0.0);
+        assert_eq!(
+            recovery.next(Fault::Expired, LOADED, 0.0).step,
+            Step::GiveUp
+        );
+        assert!(!recovery.note_healthy(20_000.0));
+        assert!(recovery.note_healthy(45_000.0));
+        assert_eq!(climb(Fault::Network, LOADED, 0).len(), 5);
     }
 
     #[test]
@@ -342,7 +610,7 @@ mod tests {
     fn expired_addresses_are_renewed_before_anything_else() {
         assert_eq!(climb(Fault::Expired, LOADED, 0)[0], Step::Refresh);
         assert_eq!(
-            Fault::from_shaka(1, 1001, 410),
+            Fault::from_shaka(1, 1001, 410, true),
             Fault::Expired,
             "the server says the token is gone"
         );
@@ -392,7 +660,7 @@ mod tests {
             recovery.next(Fault::Network, LOADED, 1_000.0).step,
             Step::Resume
         );
-        recovery.note_healthy(20_000.0);
+        assert!(!recovery.note_healthy(20_000.0));
         assert_eq!(
             recovery.next(Fault::Network, LOADED, 20_000.0),
             Repair {
@@ -401,7 +669,7 @@ mod tests {
             },
             "twenty seconds are not enough"
         );
-        recovery.note_healthy(70_000.0);
+        assert!(recovery.note_healthy(70_000.0));
         assert_eq!(
             recovery.next(Fault::Network, LOADED, 70_000.0),
             Repair {
@@ -418,17 +686,97 @@ mod tests {
 
     #[test]
     fn shaka_errors_are_classified() {
-        assert_eq!(Fault::from_shaka(1, 1002, 0), Fault::Network);
-        assert_eq!(Fault::from_shaka(1, 1003, 0), Fault::Network);
-        assert_eq!(Fault::from_shaka(1, 1001, 503), Fault::Network);
-        assert_eq!(Fault::from_shaka(1, 1001, 404), Fault::Source);
-        assert_eq!(Fault::from_shaka(1, 1001, 403), Fault::Expired);
-        assert_eq!(Fault::from_shaka(3, 3014, 0), Fault::Decode);
-        assert_eq!(Fault::from_shaka(3, 3016, 3), Fault::Decode);
-        assert_eq!(Fault::from_shaka(3, 3016, 2), Fault::Network);
-        assert_eq!(Fault::from_shaka(3, 3017, 0), Fault::Stall);
-        assert_eq!(Fault::from_shaka(3, 3018, 0), Fault::Decode);
-        assert_eq!(Fault::from_shaka(4, 4032, 0), Fault::Source);
+        let fault = |category, code, status| Fault::from_shaka(category, code, status, true);
+        assert_eq!(fault(1, 1002, 0), Fault::Network);
+        assert_eq!(fault(1, 1003, 0), Fault::Network);
+        assert_eq!(fault(1, 1001, 503), Fault::Network);
+        assert_eq!(fault(1, 1001, 404), Fault::Source);
+        assert_eq!(fault(1, 1001, 403), Fault::Expired);
+        assert_eq!(fault(3, 3014, 0), Fault::Decode);
+        assert_eq!(fault(3, 3016, 3), Fault::Decode);
+        assert_eq!(fault(3, 3016, 2), Fault::Network);
+        assert_eq!(fault(3, 3017, 0), Fault::Stall);
+        assert_eq!(fault(3, 3018, 0), Fault::Decode);
+        assert_eq!(fault(4, 4032, 0), Fault::Source);
+    }
+
+    #[test]
+    fn an_address_the_browser_refuses_expired_only_if_it_ever_played() {
+        for (worked, fault) in [(true, Fault::Expired), (false, Fault::Source)] {
+            assert_eq!(Fault::from_media_error(4, worked), fault);
+            assert_eq!(Fault::from_shaka(3, 3016, 4, worked), fault);
+            assert_eq!(Fault::from_media_error(2, worked), Fault::Network);
+            assert_eq!(Fault::from_media_error(3, worked), Fault::Decode);
+        }
+        let nothing_loaded = Options {
+            loaded: false,
+            ..LOADED
+        };
+        assert_eq!(
+            climb(Fault::from_media_error(4, false), nothing_loaded, 1)[0],
+            Step::NextSource,
+            "no new address makes a browser play what it can't"
+        );
+    }
+
+    fn err(status: u16, code: &str) -> ApiErr {
+        ApiErr {
+            status,
+            code: code.into(),
+            message: "m".into(),
+        }
+    }
+
+    const HERE: Result<&str, &ApiErr> = Ok(r#"{"status":"ok"}"#);
+
+    #[test]
+    fn playback_goes_on_as_soon_as_mchub_is_back() {
+        let (gone, proxy) = (err(0, "network_error"), err(502, "http_502"));
+        let mut comeback = Comeback::default();
+        for _ in 0..30 {
+            assert!(!comeback.look(Err(&gone), false));
+            assert!(!comeback.look(Err(&proxy), false));
+            assert!(!comeback.look(Ok("<html>Please sign in</html>"), false));
+        }
+        assert!(comeback.look(HERE, false));
+        assert!(!comeback.look(HERE, false), "that didn't help");
+        assert!(!comeback.look(Err(&gone), false));
+        assert!(comeback.look(HERE, false), "away and back once more");
+    }
+
+    #[test]
+    fn loading_that_does_not_help_becomes_rare() {
+        let mut comeback = Comeback::default();
+        let loads: Vec<_> = (0..60).filter(|_| comeback.look(HERE, false)).collect();
+        // 20 minutes of looking every 20 seconds.
+        assert_eq!(loads, [0, 2, 6, 14, 22, 30, 38, 46, 54]);
+        assert!(!comeback.look(HERE, false));
+        comeback.hurry();
+        assert!(comeback.look(HERE, false), "the viewer looks again too");
+    }
+
+    fn manifest(now: u32, first: u32, count: u32) -> String {
+        format!(
+            r#"<MPD type="dynamic" publishTime="{now}"><Period id="0" start="PT0S"><SegmentTemplate startNumber="{first}"><SegmentTimeline><S t="{first}000" d="5000" r="{count}"/></SegmentTimeline></SegmentTemplate></Period><UTCTiming value="{now}"/></MPD>"#
+        )
+    }
+
+    #[test]
+    fn a_silent_broadcast_is_loaded_again_once_it_goes_on() {
+        let mut comeback = Comeback::default();
+        for now in 0..30 {
+            assert!(!comeback.look(Ok(&manifest(now, 100, 50)), true), "{now}");
+        }
+        assert!(comeback.look(Ok(&manifest(31, 104, 50)), true));
+        // Over: what is left is a recording.
+        let mut comeback = Comeback::default();
+        assert!(!comeback.look(Ok(&manifest(0, 100, 50)), true));
+        let ended = manifest(1, 100, 50).replace("dynamic", "static");
+        assert!(is_over(&ended) && !is_over(&manifest(1, 100, 50)));
+        assert!(comeback.look(Ok(&ended), true));
+        // Gone for good, or in need of a new address: only a load can tell.
+        assert!(Comeback::default().look(Err(&err(410, "tube_reextract")), true));
+        assert!(!Comeback::default().look(Err(&err(503, "unavailable")), true));
     }
 
     #[test]

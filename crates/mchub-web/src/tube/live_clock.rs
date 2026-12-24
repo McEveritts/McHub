@@ -109,6 +109,12 @@ impl LiveView {
         self.end - self.start
     }
 
+    /// Position counted from the start of the window. Once a broadcast is over, that is what a
+    /// player outside this page, which only knows a length, can work with.
+    pub fn elapsed(&self, secs: f64) -> f64 {
+        (secs - self.start).clamp(0.0, self.span())
+    }
+
     /// Seconds between the playhead and the newest position.
     pub fn behind(&self) -> f64 {
         (self.end - self.position).max(0.0)
@@ -249,6 +255,15 @@ mod tests {
         assert_eq!(v.clamp_seek(10.0), 1_000.0);
         assert_eq!(v.clamp_seek(1e9), 4_600.0);
         assert_eq!(v.clamp_seek(f64::NAN), 4_600.0);
+    }
+
+    #[test]
+    fn a_recording_is_counted_from_its_first_moment() {
+        let v = view(2_800.0, false);
+        assert_eq!(v.elapsed(2_800.0), 1_800.0);
+        assert_eq!(v.start + v.elapsed(2_800.0), 2_800.0, "and back");
+        assert_eq!(v.elapsed(0.0), 0.0);
+        assert_eq!(v.elapsed(9_999.0), v.span());
     }
 
     #[test]

@@ -716,6 +716,8 @@ pub struct TubeUiContext {
     pub recovering: RwSignal<bool>,
     /// The device has no connection.
     pub offline: RwSignal<bool>,
+    /// `/watch` has answered, so [`TubeUiContext::watch`] is enough to fill the page.
+    pub page_known: RwSignal<bool>,
     /// The page details failed to arrive while the video itself plays.
     pub details_error: RwSignal<Option<String>>,
     /// The current video showed its first frame, or won't soon: card images may load now.
@@ -1236,6 +1238,12 @@ impl TubeUiContext {
         self.party_send_seek();
     }
 
+    /// A seek from the system player, which counts from the start of what it shows.
+    pub(crate) fn seek_to_elapsed(&self, secs: f64) {
+        let start = self.live.with_untracked(|v| v.map_or(0.0, |v| v.start));
+        self.seek_to(start + secs);
+    }
+
     pub(super) fn party_send_seek(&self) {
         self.party_send(
             TubePartyControlAction::Seek,
@@ -1520,6 +1528,13 @@ impl TubeUiContext {
             .unwrap_or(false)
     }
 
+    /// The last re-extraction never got as far as McHub.
+    pub(super) fn forget_reextract(&self) {
+        let _ = self
+            .reextracts
+            .try_update_value(|(_, count, _)| *count = count.saturating_sub(1));
+    }
+
     /// Stops playback and hides the player.
     pub fn close(&self) {
         if self.party.with_untracked(Option::is_some) {
@@ -1641,11 +1656,11 @@ impl TubeUiContext {
         let previous = self.current_time.get_untracked();
         set_if_changed(self.current_time, t);
         self.sb_evaluate(false);
-        if t.floor() != previous.floor()
-            && !self.live.with_untracked(|v| v.is_some_and(|v| v.on_air))
-        {
+        let view = self.live.get_untracked();
+        if t.floor() != previous.floor() && !view.is_some_and(|v| v.on_air) {
             let d = self.duration.get_untracked();
             if d.is_finite() && d > 0.0 {
+                let t = view.map_or(t, |v| v.elapsed(t));
                 bridge::update_tube_position_state(d, self.playback_rate(), t.min(d));
             }
         }
@@ -2610,6 +2625,7 @@ pub fn provide_tube_context() -> TubeUiContext {
         live: RwSignal::new(None),
         recovering: RwSignal::new(false),
         offline: RwSignal::new(false),
+        page_known: RwSignal::new(false),
         details_error: RwSignal::new(None),
         settled: RwSignal::new(true),
         device_prefs: RwSignal::new(device_prefs),

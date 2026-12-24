@@ -132,6 +132,8 @@ pub struct ShakaErrorInfo {
     /// HTTP status of a failed request, or the `MediaError` code of a failed element.
     pub status: u16,
     pub detail: String,
+    /// Only a caption file is missing. Picture and sound go on.
+    pub captions: bool,
 }
 
 impl Default for ShakaErrorInfo {
@@ -142,6 +144,7 @@ impl Default for ShakaErrorInfo {
             severity: SHAKA_SEVERITY_CRITICAL,
             status: 0,
             detail: String::new(),
+            captions: false,
         }
     }
 }
@@ -152,8 +155,9 @@ impl ShakaErrorInfo {
         serde_json::from_str(raw).unwrap_or_default()
     }
 
+    /// Playback can't go on without a repair.
     pub fn is_critical(&self) -> bool {
-        self.severity >= SHAKA_SEVERITY_CRITICAL
+        self.severity >= SHAKA_SEVERITY_CRITICAL && !self.captions
     }
 
     /// A newer load or an unload took over; nothing is wrong.
@@ -178,6 +182,31 @@ pub struct ShakaLoad {
     pub audio_lang: String,
     pub audio_label: String,
     pub live: bool,
+}
+
+impl ShakaLoad {
+    /// Equal for loads that need the same data. Where playback starts is left out: a video that
+    /// was loaded ahead can start anywhere.
+    fn key(&self) -> String {
+        let Self {
+            url,
+            mime,
+            start: _,
+            max_height,
+            codec,
+            audio_lang,
+            audio_label,
+            live,
+        } = self;
+        format!("{url} {mime} {max_height} {codec} {audio_lang:?} {audio_label:?} {live}")
+    }
+
+    /// What the bridge reads.
+    pub fn to_json(&self) -> String {
+        let mut options = serde_json::to_value(self).unwrap_or_default();
+        options["key"] = self.key().into();
+        options.to_string()
+    }
 }
 
 /// The seekable window of the loaded stream.
@@ -565,12 +594,11 @@ impl ShakaPlayer {
     }
 
     /// Loads a stream (unloading the previous one first), using what [`ShakaPlayer::preload`]
-    /// already fetched for the same address.
+    /// already fetched for the same address and settings.
     pub async fn load(&self, options: &ShakaLoad) -> Result<(), ShakaErrorInfo> {
         #[cfg(target_arch = "wasm32")]
         {
-            let json = serde_json::to_string(options).unwrap_or_default();
-            let promise = ffi::load_shaka(&self.handle, &json);
+            let promise = ffi::load_shaka(&self.handle, &options.to_json());
             match wasm_bindgen_futures::JsFuture::from(promise).await {
                 Ok(answer) => match answer.as_string().as_deref() {
                     Some("") => Ok(()),
@@ -598,8 +626,7 @@ impl ShakaPlayer {
     pub fn preload(&self, options: &ShakaLoad) {
         #[cfg(target_arch = "wasm32")]
         {
-            let json = serde_json::to_string(options).unwrap_or_default();
-            ffi::preload_shaka(&self.handle, &json);
+            ffi::preload_shaka(&self.handle, &options.to_json());
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -916,6 +943,22 @@ pub async fn is_shaka_supported() -> bool {
     }
 }
 
+/// Whether pages can feed media to the player themselves. Older iPhones can't: they only play
+/// addresses, and among manifests only HLS.
+pub fn has_media_source() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        ["MediaSource", "ManagedMediaSource"].iter().any(|name| {
+            js_sys::Reflect::get(&js_sys::global(), &(*name).into())
+                .is_ok_and(|api| api.is_truthy())
+        })
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        false
+    }
+}
+
 /// What the browser says about the connection.
 pub fn link_hints() -> LinkHints {
     #[cfg(target_arch = "wasm32")]
@@ -1153,9 +1196,8 @@ mod tests {
         assert_eq!(ShakaExpiryReason::parse("???"), ShakaExpiryReason::Gone);
     }
 
-    #[test]
-    fn load_options_use_the_names_the_bridge_reads() {
-        let json = serde_json::to_value(ShakaLoad {
+    fn load() -> ShakaLoad {
+        ShakaLoad {
             url: "/m.mpd".into(),
             mime: "application/dash+xml",
             start: 12.5,
@@ -1164,8 +1206,12 @@ mod tests {
             audio_lang: "en".into(),
             audio_label: "English".into(),
             live: true,
-        })
-        .unwrap();
+        }
+    }
+
+    #[test]
+    fn load_options_use_the_names_the_bridge_reads() {
+        let json: serde_json::Value = serde_json::from_str(&load().to_json()).unwrap();
         for key in [
             "url",
             "mime",
@@ -1175,6 +1221,7 @@ mod tests {
             "audioLang",
             "audioLabel",
             "live",
+            "key",
         ] {
             assert!(json.get(key).is_some(), "{key}");
             assert!(
@@ -1182,6 +1229,59 @@ mod tests {
                 "{key} is not read by the bridge"
             );
         }
+    }
+
+    #[test]
+    fn a_video_loaded_ahead_is_only_used_with_the_same_settings() {
+        let ahead = load();
+        let elsewhere = ShakaLoad {
+            start: 0.0,
+            ..load()
+        };
+        assert_eq!(elsewhere.key(), ahead.key(), "it can start anywhere");
+        for changed in [
+            ShakaLoad {
+                url: "/other.mpd".into(),
+                ..load()
+            },
+            ShakaLoad {
+                codec: "h264",
+                ..load()
+            },
+            ShakaLoad {
+                audio_lang: "de".into(),
+                ..load()
+            },
+            ShakaLoad {
+                audio_label: "Commentary".into(),
+                ..load()
+            },
+            ShakaLoad {
+                max_height: 480,
+                ..load()
+            },
+            ShakaLoad {
+                live: false,
+                ..load()
+            },
+        ] {
+            assert_ne!(changed.key(), ahead.key(), "{changed:?}");
+        }
+    }
+
+    #[test]
+    fn a_missing_caption_file_does_not_break_playback() {
+        let error = |raw: &str| ShakaErrorInfo::parse(raw);
+        assert!(error(r#"{"code":1001,"category":1,"severity":2,"status":503}"#).is_critical());
+        assert!(
+            !error(r#"{"code":1001,"category":1,"severity":2,"status":503,"captions":true}"#)
+                .is_critical()
+        );
+        let bridge = include_str!("../../js/tube-bridge.js");
+        assert!(
+            bridge.contains("ignoreTextStreamFailures: true"),
+            "Shaka stops the whole stream otherwise"
+        );
     }
 
     #[test]

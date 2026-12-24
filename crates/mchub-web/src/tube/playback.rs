@@ -22,15 +22,17 @@ use mchub_models::{
 use wasm_bindgen_futures::spawn_local;
 use web_sys::HtmlMediaElement;
 
-use crate::api::{api_get, api_post_empty, encode_uri_component, ApiErr};
-use crate::tube::bridge::{self, ShakaVariantInfo};
+use crate::api::{api_get, api_get_text, api_post_empty, encode_uri_component, ApiErr};
+use crate::tube::bridge::{self, ShakaErrorInfo, ShakaVariantInfo};
 use crate::tube::live_clock::{self, LiveReading, LiveView};
 use crate::tube::open_flow::{
-    keep_playable, late_resume, renew_streams, retry_open_ms, wait_secs, OpenFlow, Outcome, Route,
-    Verdict,
+    keep_playable, keep_waiting, late_resume, renew_streams, retry_open_ms, unreachable, wait_secs,
+    with_streams, OpenFlow, Outcome, Route, Verdict,
 };
 use crate::tube::player_host;
-use crate::tube::recovery::{Fault, Options, Recovery, StallWatch, Step, SLEPT_AFTER_MS};
+use crate::tube::recovery::{
+    self, Comeback, Fault, Options, Recovery, StallWatch, Step, LOOK_AGAIN_MS, SLEPT_AFTER_MS,
+};
 use crate::tube::seen;
 use crate::tube::state::{
     now_ms, resume_start, set_if_changed, TubeFlushReason, TubeLoadState, TubeMediaTarget,
@@ -53,6 +55,10 @@ const NEXT_KEEP_MS: f64 = 5.0 * 60_000.0;
 const SETTLE_AT_LATEST_MS: u32 = 2_500;
 /// Delays before asking for sponsor segments that weren't ready with the page.
 const SEGMENT_DELAYS_MS: [u32; 3] = [1_200, 4_000, 12_000];
+const LOOK_TIMEOUT_MS: u32 = 10_000;
+/// Captions that failed with the connection are asked for again after this, a few times.
+const CAPTIONS_RETRY_MS: u32 = 10_000;
+const CAPTIONS_RETRIES: u8 = 5;
 const BANDWIDTH_SAVE_SECS: f64 = 15.0;
 const NATIVE_HOLD_BACK_SEGMENTS: f64 = 3.0;
 
@@ -132,10 +138,16 @@ pub(super) struct PlaySession {
     safe_codec: bool,
     /// The browser plays the address itself, so its own errors count.
     native: bool,
+    /// The current source has got as far as a length and a size.
+    worked: bool,
+    caption_retries: u8,
 
     recovery: Recovery,
     pending: Option<Pending>,
     failed_by: Option<Fault>,
+    comeback: Comeback,
+    /// McHub is being asked whether playback can go on.
+    looking: bool,
     stall: StallWatch,
 
     /// The viewer chose a position since the video was opened.
@@ -201,8 +213,37 @@ fn has_begun(media: &HtmlMediaElement) -> bool {
     media.ready_state() >= HtmlMediaElement::HAVE_METADATA
 }
 
+/// Where playback goes on after a repair. `playhead` is `None` while the element has nothing
+/// loaded: it reads 0 then, wherever playback was meant to start.
+fn next_position(wanted: Option<f64>, playhead: Option<f64>, planned: f64) -> f64 {
+    wanted.or(playhead).unwrap_or(planned)
+}
+
+/// Seconds a player can go on without new data. Nothing is used up while it is paused.
+fn lasts_for(ahead: f64, rate: f64, paused: bool) -> f64 {
+    match paused {
+        true if ahead > 0.5 => f64::INFINITY,
+        _ => ahead.max(0.0) / rate.max(0.25),
+    }
+}
+
+/// Whether a `playing` event is about the stream before. Safari still reports that one, after a
+/// change of speed for example, when a repair has already paused and unloaded it.
+fn is_leftover(ready: bool, paused: bool) -> bool {
+    !ready && paused
+}
+
 fn browser_offline() -> bool {
     web_sys::window().is_some_and(|w| !w.navigator().on_line())
+}
+
+impl PlaySession {
+    fn use_source(&mut self, source: usize) {
+        if self.source != source {
+            self.source = source;
+            self.worked = false;
+        }
+    }
 }
 
 impl TubeUiContext {
@@ -340,7 +381,7 @@ impl TubeUiContext {
         let error = result.as_ref().err().cloned();
         let note = result.as_ref().ok().and_then(|b| b.quality_note.clone());
         match result {
-            Ok(bundle) if verdict == Verdict::Start => self.start_bundle(bundle),
+            Ok(bundle) if verdict == Verdict::Start => self.start_bundle(route, bundle),
             Ok(bundle) => self.add_details(route, bundle),
             Err(err) if route == Route::Watch && self.has_started() => {
                 self.details_missing(err.message);
@@ -365,14 +406,13 @@ impl TubeUiContext {
     }
 
     fn opening_failed(&self, error: Option<ApiErr>, note: Option<String>) {
-        let unreachable = error
-            .as_ref()
-            .is_some_and(|e| retry_open_ms(0, e).is_some());
-        if let (true, TubeLoadState::Waiting(message)) =
-            (unreachable, self.load_state.get_untracked())
+        if let (Some(err), TubeLoadState::Waiting(message)) =
+            (&error, self.load_state.get_untracked())
         {
-            self.await_broadcast(message);
-            return;
+            if keep_waiting(err) {
+                self.await_broadcast(message);
+                return;
+            }
         }
         if let Some(err) = &error {
             let attempt = self.read_session(|s| s.open_attempts).unwrap_or(u32::MAX);
@@ -383,18 +423,15 @@ impl TubeUiContext {
                 return;
             }
         }
+        let by = match &error {
+            Some(err) if unreachable(err) => Fault::Network,
+            _ => Fault::Source,
+        };
         let message = error
             .map(|e| e.message)
             .or(note.filter(|n| !n.trim().is_empty()))
             .unwrap_or_else(|| Fault::Source.message().to_string());
-        let _ = self.with_session(|s| {
-            s.failed_by = Some(if unreachable {
-                Fault::Network
-            } else {
-                Fault::Source
-            });
-        });
-        self.show_failure(message);
+        self.show_failure(by, message);
     }
 
     fn has_started(&self) -> bool {
@@ -452,6 +489,7 @@ impl TubeUiContext {
         self.watch.set(None);
         self.live.set(None);
         self.recovering.set(false);
+        self.page_known.set(false);
         self.details_error.set(None);
         self.settled.set(false);
         self.playing.set(false);
@@ -476,7 +514,18 @@ impl TubeUiContext {
         self.media_epoch.update(|e| *e = e.wrapping_add(1));
     }
 
-    fn start_bundle(&self, bundle: TubeWatchResponse) {
+    fn start_bundle(&self, route: Route, bundle: TubeWatchResponse) {
+        // `/watch` may have filled the page already without knowing a stream.
+        let page = self
+            .watch
+            .get_untracked()
+            .filter(|w| route == Route::Play && w.video.video_id == bundle.video.video_id)
+            .filter(|_| self.page_known.get_untracked());
+        let extras_pending = page.as_ref().is_some_and(|page| page.extras_pending);
+        let bundle = match page {
+            Some(page) => with_streams(page, bundle),
+            None => bundle,
+        };
         let on_air = live_clock::is_on_air(bundle.is_live, bundle.live.as_ref());
         let in_party = self.party.with_untracked(Option::is_some);
         let duration = bundle.video.duration_secs.map(|d| d as f64);
@@ -499,6 +548,10 @@ impl TubeUiContext {
         }
         self.reset_reextracts(&bundle.video.video_id);
         self.recovering.set(false);
+        let incomplete = route == Route::Watch && bundle.partial;
+        if route == Route::Watch {
+            self.page_known.set(true);
+        }
         self.watch.set(Some(bundle));
         self.load_state.set(TubeLoadState::Loading);
         self.refresh_sb_markers();
@@ -506,9 +559,12 @@ impl TubeUiContext {
         self.party_announce_video();
         let unanswered = self
             .read_session(|s| s.watch_error.as_ref().map(|e| e.message.clone()))
-            .flatten();
+            .flatten()
+            .or(incomplete.then(|| DETAILS_MISSING.to_string()));
         if let Some(message) = unanswered {
             self.details_missing(message);
+        } else if extras_pending {
+            self.ask_segments_later();
         }
     }
 
@@ -533,6 +589,7 @@ impl TubeUiContext {
             keep_playable(&mut bundle, previous);
         }
         if route == Route::Watch {
+            self.page_known.set(true);
             self.details_error.set(None);
             if bundle.partial {
                 self.details_missing(DETAILS_MISSING.to_string());
@@ -760,6 +817,7 @@ impl TubeUiContext {
 
     /// The stream is known now, and so is what the playhead means.
     pub(crate) fn on_begun(&self) {
+        let _ = self.with_session(|s| s.worked = true);
         self.refresh_live();
         if self
             .read_session(|s| s.wanted_position.is_none())
@@ -807,9 +865,22 @@ impl TubeUiContext {
         let _ = self.with_session(|s| s.autoplay = play);
     }
 
+    pub(crate) fn on_playing_event(&self) {
+        let ready = self
+            .load_state
+            .with_untracked(|s| *s == TubeLoadState::Ready);
+        let paused = self.media().is_some_and(|media| media.paused());
+        if is_leftover(ready, paused) {
+            return;
+        }
+        self.on_buffering(false);
+        self.on_play_event();
+        self.on_started();
+    }
+
     /// Playback runs. From here on only the player's own state says whether it should go on after
     /// a repair.
-    pub(crate) fn on_started(&self) {
+    fn on_started(&self) {
         let first = self
             .with_session(|s| std::mem::take(&mut s.autoplay))
             .unwrap_or(false);
@@ -866,20 +937,22 @@ impl TubeUiContext {
         let _ = self.with_session(|s| s.moved = true);
     }
 
-    /// Where to continue: the playhead, or the position a load still in progress was meant for.
-    fn continue_at(&self) -> f64 {
+    /// The element, once the current load has told it what it plays.
+    fn begun_media(&self) -> Option<HtmlMediaElement> {
         let ready = self
             .load_state
             .with_untracked(|s| *s == TubeLoadState::Ready);
+        self.media().filter(|media| ready && has_begun(media))
+    }
+
+    /// Where to continue: the playhead, or the position a load still in progress was meant for.
+    fn continue_at(&self) -> f64 {
+        let playhead = self.begun_media().map(|_| self.precise_time());
         self.read_session(|s| {
             if s.following {
                 0.0
-            } else if let Some(at) = s.wanted_position {
-                at
-            } else if ready {
-                self.precise_time()
             } else {
-                s.next_start
+                next_position(s.wanted_position, playhead, s.next_start)
             }
         })
         .unwrap_or(0.0)
@@ -904,6 +977,66 @@ impl TubeUiContext {
         self.media_epoch.update(|e| *e = e.wrapping_add(1));
     }
 
+    /// Seconds until playback runs out of what Shaka has loaded. A browser that plays an address
+    /// itself stops at the first error, whatever it has loaded.
+    fn loaded_ahead(&self) -> f64 {
+        let Some(media) = self.begun_media().filter(|_| !self.plays_natively()) else {
+            return 0.0;
+        };
+        let ahead = player_host::buffered_end(&media) - media.current_time();
+        lasts_for(ahead, self.wanted_rate(), media.paused())
+    }
+
+    pub(crate) fn on_shaka_error(&self, err: &ShakaErrorInfo) {
+        let worked = self.read_session(|s| s.worked).unwrap_or(false);
+        self.on_fault(Fault::from_shaka(
+            err.category,
+            err.code,
+            err.status,
+            worked,
+        ));
+    }
+
+    /// `code`: the `MediaError.code` of an element that plays the address itself.
+    pub(crate) fn on_native_error(&self, code: u16) {
+        let worked = self.read_session(|s| s.worked).unwrap_or(false);
+        self.on_fault(Fault::from_media_error(code, worked));
+    }
+
+    /// The captions that are switched on could not be loaded, and Shaka goes on without them.
+    /// `status` is 0 when nobody answered.
+    pub(crate) fn on_captions_missing(&self, status: u16) {
+        let Some(lang) = self.caption_lang.get_untracked() else {
+            return;
+        };
+        let again = status == 0
+            && self
+                .with_session(|s| {
+                    s.caption_retries += 1;
+                    s.caption_retries <= CAPTIONS_RETRIES
+                })
+                .unwrap_or(false);
+        let ctx = *self;
+        let epoch = self.media_epoch.get_untracked();
+        spawn_local(async move {
+            // Not before Shaka is done with the failure it is reporting.
+            TimeoutFuture::new(if again { CAPTIONS_RETRY_MS } else { 0 }).await;
+            let unchanged = ctx.media_epoch.try_get_untracked() == Some(epoch)
+                && ctx.caption_lang.try_get_untracked().flatten().as_ref() == Some(&lang);
+            let Some(player) = ctx.shaka_player().filter(|_| unchanged) else {
+                return;
+            };
+            player.select_text_track(None);
+            if again {
+                player.select_text_track(Some(&lang));
+            } else {
+                // The button shows them as off now, so pressing it asks again.
+                ctx.caption_lang.set(None);
+                ctx.toast("info", "Captions couldn't be loaded.");
+            }
+        });
+    }
+
     /// Something broke. Decides on the next repair and carries it out.
     pub(crate) fn on_fault(&self, fault: Fault) {
         if self.video_id.with_untracked(Option::is_none)
@@ -911,16 +1044,19 @@ impl TubeUiContext {
         {
             return;
         }
-        // One expired address is reported by the request and by the load it broke.
-        let renewing = self
-            .load_state
-            .with_untracked(|s| *s == TubeLoadState::Fetching);
-        if fault == Fault::Expired && renewing {
+        // One expired address is reported by the request and by the load it broke. Behind the
+        // error card, a broadcast may still be asking for its manifest.
+        let settled = self.load_state.with_untracked(|s| {
+            s.error().is_some() || (fault == Fault::Expired && *s == TubeLoadState::Fetching)
+        });
+        if settled {
             return;
         }
-        let loaded = self
+        let ready = self
             .load_state
             .with_untracked(|s| *s == TubeLoadState::Ready);
+        // An address the browser plays itself counts as ready before it has answered.
+        let loaded = ready && (self.begun_media().is_some() || !self.plays_natively());
         if browser_offline() {
             self.offline.set(true);
             self.recovering.set(true);
@@ -934,19 +1070,21 @@ impl TubeUiContext {
             w.as_ref()
                 .is_some_and(|w| has_safer_codec(active.as_ref(), w))
         });
-        let Some(repair) = self.with_session(|s| {
+        let ahead = self.loaded_ahead();
+        let Some((repair, began)) = self.with_session(|s| {
             let options = Options {
                 loaded,
+                ahead,
                 more_sources: s.source + 1 < s.source_count,
                 safer_codec,
             };
-            s.recovery.next(fault, options, now_ms())
+            let repair = s.recovery.next(fault, options, now_ms());
+            (repair, s.recovery.began().unwrap_or(fault))
         }) else {
             return;
         };
         if repair.step == Step::GiveUp {
-            let _ = self.with_session(|s| s.failed_by = Some(fault));
-            self.show_failure(fault.message().to_string());
+            self.show_failure(began, began.message().to_string());
             return;
         }
         // Moving on to the next source while opening is part of loading, not a breakdown.
@@ -956,12 +1094,118 @@ impl TubeUiContext {
         self.schedule(Pending::Repair(repair.step), repair.delay_ms);
     }
 
-    fn show_failure(&self, message: String) {
+    fn show_failure(&self, by: Fault, message: String) {
+        // Where to go on, and whether to, once that is possible again.
+        let (at, play) = (self.continue_at(), self.wants_to_play());
+        let _ = self.with_session(|s| {
+            s.failed_by = Some(by);
+            s.pending = None;
+            s.next_start = at;
+            s.wanted_position = None;
+            s.autoplay = play;
+        });
         self.media_pause();
         self.playing.set(false);
         self.recovering.set(false);
         self.settle();
         self.load_state.set(TubeLoadState::Failed(message));
+        if by.may_pass() {
+            if self.live_manifest().is_some() {
+                // The first look only notes what is listed now.
+                self.look_again();
+            } else {
+                self.look_again_later();
+            }
+        }
+    }
+
+    // -- Out of the error card ----------------------------------------------------------------------
+
+    /// The error card is shown for something that may be over by itself.
+    fn may_come_back(&self) -> bool {
+        self.load_state.with_untracked(|s| s.error().is_some())
+            && self
+                .read_session(|s| s.failed_by.is_some_and(Fault::may_pass))
+                .unwrap_or(false)
+    }
+
+    /// The manifest of the current broadcast. McHub writes it from what it already knows.
+    fn live_manifest(&self) -> Option<String> {
+        self.watch.with_untracked(|w| {
+            w.as_ref()
+                .filter(|w| live_clock::is_on_air(w.is_live, w.live.as_ref()))
+                .and_then(|w| w.mpd_url.clone())
+                .filter(|url| !url.trim().is_empty())
+        })
+    }
+
+    fn look_again_later(&self) {
+        let ctx = *self;
+        let timer = Timeout::new(LOOK_AGAIN_MS, move || ctx.look_again());
+        let _ = self
+            .repair_timer
+            .try_update_value(|slot| *slot = Some(timer));
+    }
+
+    /// Asks McHub, and only McHub, whether the video can go on.
+    fn look_again(&self) {
+        // Nobody waits for a paused video on a hidden page. `on_wake` looks when that changes.
+        let unwatched = page_hidden() && !self.wants_to_play();
+        if !self.may_come_back() || browser_offline() || unwatched {
+            return;
+        }
+        let busy = self
+            .with_session(|s| std::mem::replace(&mut s.looking, true))
+            .unwrap_or(true);
+        if busy {
+            return;
+        }
+        let manifest = self.live_manifest();
+        let seq = self.fetch_seq.get_value();
+        let ctx = *self;
+        spawn_local(async move {
+            let path = manifest.as_deref().unwrap_or("/api/hub/health");
+            let answer = api_get_text(path, LOOK_TIMEOUT_MS).await;
+            if ctx.fetch_seq.try_get_value() != Some(seq) {
+                return;
+            }
+            let load = ctx
+                .with_session(|s| {
+                    s.looking = false;
+                    s.comeback.look(answer.as_deref(), manifest.is_some())
+                })
+                .unwrap_or(false);
+            if !ctx.may_come_back() {
+                return;
+            }
+            if load {
+                let over = manifest.is_some() && answer.is_ok_and(|m| recovery::is_over(&m));
+                ctx.come_back(over);
+            } else {
+                ctx.look_again_later();
+            }
+        });
+    }
+
+    /// Tries to go on where the error card stopped playback. A paused video stays paused.
+    /// `over`: the broadcast ended meanwhile.
+    fn come_back(&self, over: bool) {
+        let last = self.live.with_untracked(|v| v.map(|v| v.position));
+        let _ = self.with_session(|s| {
+            s.recovery.come_back(now_ms());
+            s.failed_by = None;
+            s.use_source(0);
+            if let Some(last) = last.filter(|_| over && s.following) {
+                s.following = false;
+                s.next_start = last;
+            }
+        });
+        self.recovering.set(true);
+        if self.has_started() {
+            self.reload_media();
+        } else {
+            self.ask_both();
+        }
     }
 
     fn schedule(&self, pending: Pending, delay_ms: u32) {
@@ -1001,7 +1245,7 @@ impl TubeUiContext {
                 self.reload_media();
             }
             Pending::Repair(Step::NextSource) => {
-                let _ = self.with_session(|s| s.source += 1);
+                let _ = self.with_session(|s| s.use_source(s.source + 1));
                 self.reload_media();
             }
             Pending::Repair(Step::GiveUp) => {}
@@ -1013,10 +1257,12 @@ impl TubeUiContext {
         let started = self.has_started();
         let _ = self.with_session(|s| {
             s.recovery = Recovery::default();
+            s.comeback = Comeback::default();
+            s.looking = false;
             s.pending = None;
             s.failed_by = None;
             s.open_attempts = 0;
-            s.source = 0;
+            s.use_source(0);
             s.autoplay = true;
         });
         if started {
@@ -1042,8 +1288,7 @@ impl TubeUiContext {
             return;
         };
         if !self.may_reextract(&id) {
-            let _ = self.with_session(|s| s.failed_by = Some(Fault::Expired));
-            self.show_failure(Fault::Expired.message().to_string());
+            self.show_failure(Fault::Expired, Fault::Expired.message().to_string());
             return;
         }
         let (at, play) = (self.continue_at(), self.wants_to_play());
@@ -1072,6 +1317,7 @@ impl TubeUiContext {
                         Some(shown) => renew_streams(shown, fresh),
                         None => fresh,
                     };
+                    ctx.page_known.set(true);
                     ctx.details_error
                         .set(bundle.partial.then(|| DETAILS_MISSING.to_string()));
                     ctx.update_segments(bundle.sponsor_segments.clone(), bundle.ssai_suspected);
@@ -1080,12 +1326,18 @@ impl TubeUiContext {
                     ctx.media_epoch.update(|e| *e = e.wrapping_add(1));
                 }
                 // The addresses at hand may still work; if not, the ladder goes on from here.
-                Err(err) if err.status == 0 && ctx.watch.with_untracked(Option::is_some) => {
+                Err(err) if unreachable(&err) && ctx.watch.with_untracked(Option::is_some) => {
+                    ctx.forget_reextract();
                     ctx.on_fault(Fault::Network);
                 }
                 Err(err) => {
-                    let _ = ctx.with_session(|s| s.failed_by = Some(Fault::Source));
-                    ctx.show_failure(err.message);
+                    // YouTube having a bad moment doesn't make it more than the connection.
+                    let by = ctx
+                        .read_session(|s| s.recovery.began())
+                        .flatten()
+                        .filter(|began| began.may_pass() && err.status >= 500)
+                        .unwrap_or(Fault::Source);
+                    ctx.show_failure(by, err.message);
                 }
             }
         });
@@ -1112,12 +1364,8 @@ impl TubeUiContext {
         match self.load_state.get_untracked() {
             TubeLoadState::Waiting(_) => self.check_broadcast(),
             TubeLoadState::Failed(_) => {
-                let by_network = self
-                    .read_session(|s| s.failed_by == Some(Fault::Network))
-                    .unwrap_or(false);
-                if by_network {
-                    self.try_again();
-                }
+                let _ = self.with_session(|s| s.comeback.hurry());
+                self.look_again();
             }
             TubeLoadState::Ready => {
                 self.run_pending();
@@ -1171,7 +1419,9 @@ impl TubeUiContext {
                 .with_session(|s| {
                     s.played_secs += 1.0;
                     s.stall.reset();
-                    s.recovery.note_healthy(now);
+                    if s.recovery.note_healthy(now) {
+                        s.comeback = Comeback::default();
+                    }
                     s.pending.is_none()
                 })
                 .unwrap_or(false);
@@ -1181,7 +1431,7 @@ impl TubeUiContext {
             self.tune_buffer();
             self.look_ahead(position);
         } else if !browser_offline() {
-            let buffered = self.buffered_end.get_untracked();
+            let buffered = player_host::buffered_end(&media);
             let stuck = self
                 .with_session(|s| {
                     let waiting = s.pending.is_none();
@@ -1197,6 +1447,11 @@ impl TubeUiContext {
 
     /// Playback moves (again).
     pub(super) fn on_playback_moves(&self) {
+        // Pausing makes what is loaded last, and repairs patient. That is over.
+        let resume = Some(Pending::Repair(Step::Resume));
+        if !browser_offline() && self.read_session(|s| s.pending == resume).unwrap_or(false) {
+            self.run_pending();
+        }
         self.settle();
         set_if_changed(self.recovering, false);
         self.start_ticking();
@@ -1295,7 +1550,7 @@ impl TubeUiContext {
         }) else {
             return;
         };
-        let ahead = self.buffered_end.get_untracked() - position;
+        let ahead = player_host::buffered_end(&media) - position;
         let in_party = self.party.with_untracked(Option::is_some);
         let _ = self.with_session(|s| {
             s.following |= view.at_edge && !paused;
@@ -1612,6 +1867,34 @@ mod tests {
             Some(&playing("vp09.00.40.08")),
             &bundle(&["vp09.00.40.08"])
         ));
+    }
+
+    #[test]
+    fn a_repair_never_loses_the_position() {
+        assert_eq!(next_position(None, Some(31.0), 9.0), 31.0);
+        assert_eq!(next_position(None, None, 9.0), 9.0, "nothing loaded yet");
+        assert_eq!(next_position(Some(50.0), Some(31.0), 9.0), 50.0);
+    }
+
+    #[test]
+    fn paused_videos_run_out_of_nothing() {
+        assert_eq!(lasts_for(30.0, 1.0, false), 30.0);
+        assert_eq!(lasts_for(30.0, 2.0, false), 15.0);
+        assert_eq!(lasts_for(-2.0, 1.0, false), 0.0);
+        assert_eq!(lasts_for(3.0, 1.0, true), f64::INFINITY);
+        assert_eq!(
+            lasts_for(0.0, 1.0, true),
+            0.0,
+            "there is no picture to keep"
+        );
+    }
+
+    #[test]
+    fn the_stream_before_does_not_count_as_playing() {
+        assert!(is_leftover(false, true), "unloaded for a repair");
+        assert!(!is_leftover(true, false));
+        assert!(!is_leftover(false, false), "somebody pressed play early");
+        assert!(!is_leftover(true, true), "it did play, and was just paused");
     }
 
     #[test]
