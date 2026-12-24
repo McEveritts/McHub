@@ -20,9 +20,18 @@ SQLite upgrades automatically from schema v15 to v17 (`MIN_READER_SCHEMA_VERSION
 - **Subscription changes from another device**: Open YouTube pages now refresh when your subscriptions change elsewhere. The server already sent the event, but the web app never passed it on.
 - **Outages, slow downloads and crashes in the web app**: McHub keeps you signed in and retries when the server can't be reached, shows a loading screen while it downloads, and explains a crash with a Reload button.
 - **Crashes from some text, and server crashes**: Accented and non-Latin text no longer crashes McHub, and a crash in one request or background job no longer stops the server.
+- **Failed requests are no longer hidden**: The notification badge comes back if "Mark all read" fails, Discuss shows an error with Retry instead of made-up channels, and "Signed out" only appears when you really are. The Moderation tab, the bell, @mentions, "Save to playlist", the alert details in Admin → Backups and "Left room" also say when something didn't load or reach the server.
+- **Announcements and "Chat about …"**: Dismissed announcements stay dismissed and Undo works, and "Chat about …" now attaches the title to your message.
+- **TV guide freezes**: With a large channel list, the freeze every half minute is 10 to 20 times shorter, and the guide keeps your place when you turn the phone.
+- **Alert deliveries**: Failed alerts are deleted after 90 days, and "Last alert error" clears once that channel delivers again.
+- **Archive hook**: A hook that times out now also stops everything it started, and a finished one can no longer hang the job.
+- **`release apply` and update channels**: It follows `MCHUB_UPDATE_CHANNEL` when neither `--channel` nor `--tag` is given, and reports an invalid value instead of using Stable.
 
 ### Changed
 - **Tested releases**: Releases are now published only after the built containers have been started and answered a health check.
+- **Operations guide**: It now matches the current settings, database upgrades, backups and `systemd` install.
+- **Docker image**: The image built from `Dockerfile` uses the current Debian base.
+- **Browser tests**: Sign-in, the main pages, playback, the TV guide, Discuss and admin-only pages are now tested in a real browser on every merge request.
 
 ## [0.2.3] - 2026-12-17
 
