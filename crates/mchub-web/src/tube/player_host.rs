@@ -1159,11 +1159,7 @@ pub fn TubePlayerHost() -> impl IntoView {
                         on:loadeddata=media_event(tube, TubeMediaTarget::Video, |t, _| t.settle())
                         on:progress=media_event(tube, TubeMediaTarget::Video, on_progress)
                         on:play=media_event(tube, TubeMediaTarget::Video, |t, _| t.on_play_event())
-                        on:playing=media_event(tube, TubeMediaTarget::Video, |t, _| {
-                            t.on_buffering(false);
-                            t.on_play_event();
-                            t.on_started();
-                        })
+                        on:playing=media_event(tube, TubeMediaTarget::Video, |t, _| t.on_playing_event())
                         on:pause=media_event(tube, TubeMediaTarget::Video, |t, _| t.on_pause_event())
                         on:waiting=media_event(tube, TubeMediaTarget::Video, |t, _| t.on_buffering(true))
                         on:canplay=media_event(tube, TubeMediaTarget::Video, |t, _| t.on_buffering(false))
@@ -1180,11 +1176,7 @@ pub fn TubePlayerHost() -> impl IntoView {
                         on:loadedmetadata=media_event(tube, TubeMediaTarget::Audio, on_metadata)
                         on:progress=media_event(tube, TubeMediaTarget::Audio, on_progress)
                         on:play=media_event(tube, TubeMediaTarget::Audio, |t, _| t.on_play_event())
-                        on:playing=media_event(tube, TubeMediaTarget::Audio, |t, _| {
-                            t.on_buffering(false);
-                            t.on_play_event();
-                            t.on_started();
-                        })
+                        on:playing=media_event(tube, TubeMediaTarget::Audio, |t, _| t.on_playing_event())
                         on:pause=media_event(tube, TubeMediaTarget::Audio, |t, _| t.on_pause_event())
                         on:waiting=media_event(tube, TubeMediaTarget::Audio, |t, _| t.on_buffering(true))
                         on:canplay=media_event(tube, TubeMediaTarget::Audio, |t, _| t.on_buffering(false))

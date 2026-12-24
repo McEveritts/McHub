@@ -222,6 +222,12 @@ fn lasts_for(ahead: f64, rate: f64, paused: bool) -> f64 {
     }
 }
 
+/// Whether a `playing` event is about the stream before. Safari still reports that one, after a
+/// change of speed for example, when a repair has already paused and unloaded it.
+fn is_leftover(ready: bool, paused: bool) -> bool {
+    !ready && paused
+}
+
 fn browser_offline() -> bool {
     web_sys::window().is_some_and(|w| !w.navigator().on_line())
 }
@@ -850,9 +856,22 @@ impl TubeUiContext {
         let _ = self.with_session(|s| s.autoplay = play);
     }
 
+    pub(crate) fn on_playing_event(&self) {
+        let ready = self
+            .load_state
+            .with_untracked(|s| *s == TubeLoadState::Ready);
+        let paused = self.media().is_some_and(|media| media.paused());
+        if is_leftover(ready, paused) {
+            return;
+        }
+        self.on_buffering(false);
+        self.on_play_event();
+        self.on_started();
+    }
+
     /// Playback runs. From here on only the player's own state says whether it should go on after
     /// a repair.
-    pub(crate) fn on_started(&self) {
+    fn on_started(&self) {
         let first = self
             .with_session(|s| std::mem::take(&mut s.autoplay))
             .unwrap_or(false);
@@ -1859,6 +1878,14 @@ mod tests {
             0.0,
             "there is no picture to keep"
         );
+    }
+
+    #[test]
+    fn the_stream_before_does_not_count_as_playing() {
+        assert!(is_leftover(false, true), "unloaded for a repair");
+        assert!(!is_leftover(true, false));
+        assert!(!is_leftover(false, false), "somebody pressed play early");
+        assert!(!is_leftover(true, true), "it did play, and was just paused");
     }
 
     #[test]
