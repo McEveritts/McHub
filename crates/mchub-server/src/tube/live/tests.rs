@@ -90,7 +90,7 @@ impl Stage {
     }
 }
 
-fn source(minted: u32, lifetime_secs: i64, on_air: bool, dvr: bool) -> Source {
+fn player(minted: u32, lifetime_secs: i64, on_air: bool, dvr: bool) -> ExtractedPlayer {
     let expire = now_unix() + lifetime_secs;
     let url = |itag: u32| {
         format!("https://rr1---sn-x.googlevideo.com/videoplayback?id={VIDEO}.1&expire={expire}&minted={minted}&itag={itag}")
@@ -103,7 +103,7 @@ fn source(minted: u32, lifetime_secs: i64, on_air: bool, dvr: bool) -> Source {
             "height": height, "target_duration_sec": SEGMENT_MS as f64 / 1000.0,
         })
     };
-    let player: ExtractedPlayer = serde_json::from_value(json!({
+    serde_json::from_value(json!({
         "video": TubeVideoSummary { video_id: VIDEO.into(), ..Default::default() },
         "expires_at": "2030-01-01T00:00:00Z",
         "is_live": on_air,
@@ -118,15 +118,23 @@ fn source(minted: u32, lifetime_secs: i64, on_air: bool, dvr: bool) -> Source {
             "segment_secs": SEGMENT_MS as f64 / 1000.0, "max_dvr_secs": 43_200,
         },
     }))
-    .unwrap();
+    .unwrap()
+}
+
+fn profile() -> ClientProfile {
     let registry = ClientRegistry::builtin().unwrap();
-    let mut source = Source::new(&player, registry.get("visionos").unwrap(), 0).unwrap();
+    registry.get("visionos").unwrap().clone()
+}
+
+fn source(minted: u32, lifetime_secs: i64, on_air: bool, dvr: bool) -> Source {
+    let player = player(minted, lifetime_secs, on_air, dvr);
+    let mut source = Source::new(&player, &profile(), 0).unwrap();
     source.facts.captions = vec![LiveCaption {
         id: CAPTIONS.into(),
         lang: "en".into(),
         label: "English".into(),
         is_auto: false,
-        url: url(386),
+        url: format!("https://rr1---sn-x.googlevideo.com/videoplayback?minted={minted}&itag=386"),
     }];
     source
 }
@@ -154,6 +162,20 @@ impl Script {
             }),
             log: Mutex::new(Vec::new()),
         })
+    }
+
+    /// 2000 segments of which every hundredth is short. The playlist lists the last 720.
+    fn irregular() -> Arc<Self> {
+        let lengths: Vec<u64> = (0..2000)
+            .map(|i| if i % 100 == 50 { 1_200 } else { 5_000 })
+            .collect();
+        let mut bounds = vec![70_000];
+        for length in &lengths {
+            bounds.push(bounds[bounds.len() - 1] + length);
+        }
+        let script = Self::with(bounds);
+        script.set(|s| s.playlist = Some((1280, lengths[1280..1999].to_vec())));
+        script
     }
 
     fn set(&self, change: impl FnOnce(&mut Stage)) {
@@ -207,7 +229,8 @@ impl Origin for ScriptedOrigin {
             // Like YouTube: the segment after the newest one is worth waiting for.
             let wanted = seq.unwrap_or(0);
             let mut stage = script.stage.subscribe();
-            let held = stage.borrow().newest() + 1 >= wanted;
+            let refused = minted < stage.borrow().valid_from;
+            let held = !refused && stage.borrow().newest() + 1 >= wanted;
             if held {
                 let _ = stage.wait_for(|s| s.newest() >= wanted).await;
             }
@@ -295,7 +318,15 @@ impl Origin for ScriptedOrigin {
 }
 
 async fn manifest(broadcast: &Arc<Broadcast>) -> String {
-    broadcast.manifest(now_unix(), false).await.unwrap()
+    broadcast.manifest(now_unix(), false, None).await.unwrap()
+}
+
+/// What a player that loaded `xml` gets when it asks again.
+async fn refreshed(broadcast: &Arc<Broadcast>, xml: &str) -> String {
+    let from = xml.split_once("<Location>?from=").unwrap().1;
+    let from = from.split('<').next().unwrap().parse().unwrap();
+    let again = broadcast.manifest(now_unix(), false, Some(from)).await;
+    again.unwrap()
 }
 
 /// `(startNumber, number of segments)` of a manifest.
@@ -437,6 +468,100 @@ async fn a_quiet_broadcast_ends_only_when_the_player_says_so() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_ending_leaves_everybody_where_they_are() {
+    let script = Script::running(2000);
+    let broadcast = script.broadcast();
+    let loaded = manifest(&broadcast).await;
+    assert_eq!(listed(&loaded), (0, 2000));
+    // Four hours later the beginning has been forgotten.
+    let bounds = (2001..=5000).map(|i| i * SEGMENT_MS);
+    script.set(|s| {
+        s.bounds.extend(bounds);
+        s.gone = true;
+    });
+    let mut xml = loaded.clone();
+    while xml.contains(r#"type="dynamic""#) {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        xml = refreshed(&broadcast, &xml).await;
+    }
+    assert!(xml.contains(r#"type="static" mediaPresentationDuration="PT24999.999S""#));
+    assert!(xml.contains(r#"presentationTimeOffset="0""#));
+    let (first, count) = listed(&xml);
+    assert_eq!(first + count, 5000);
+
+    // Somebody whose window began later has another zero.
+    let from = 3000 * SEGMENT_MS;
+    let xml = broadcast.manifest(now_unix(), false, Some(from)).await;
+    let xml = xml.unwrap();
+    assert!(xml.contains(r#"type="static" mediaPresentationDuration="PT9999.999S""#));
+    assert!(xml.contains(r#"presentationTimeOffset="15000000" startNumber="3000""#));
+}
+
+#[tokio::test(start_paused = true)]
+async fn whoever_comes_after_the_end_gets_the_whole_recording() {
+    let script = Script::running(1000);
+    script.set(|s| s.dvr = false);
+    let broadcast = script.broadcast();
+    let loaded = manifest(&broadcast).await;
+    script.set(|s| s.on_air = false);
+    for _ in 0..12 {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        broadcast.watch();
+    }
+    // The tracker found out by itself, and has the URLs of the recording since.
+    assert!(broadcast.outlook().unwrap().ended);
+    assert!(!broadcast.source().facts.on_air);
+    let watching = refreshed(&broadcast, &loaded).await;
+    assert_eq!(listed(&watching), (994, 6));
+
+    // At first YouTube does not say more about it.
+    script.set(|s| s.valid_from = u32::MAX);
+    let known = Source::clone(&broadcast.source());
+    broadcast.offer(known.clone());
+    let recording = || async {
+        let xml = broadcast.manifest(now_unix(), true, None).await;
+        listed(&xml.unwrap())
+    };
+    assert_eq!(recording().await, (994, 6), "better than nothing");
+    script.set(|s| s.valid_from = 0);
+    script.forget();
+    // `/play` offers what it has twice.
+    broadcast.offer(known.clone());
+    let (listed_now, ()) = tokio::join!(recording(), async {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        broadcast.offer(known.clone());
+    });
+    assert_eq!(listed_now, (0, 1000));
+    broadcast.offer(known.clone());
+    assert_eq!(recording().await, (0, 1000));
+    assert_eq!(script.calls("HEAD"), 1, "one look is enough");
+    assert_eq!(listed(&refreshed(&broadcast, &loaded).await), (994, 6));
+}
+
+#[tokio::test(start_paused = true)]
+async fn urls_that_are_refused_when_new_are_not_renewed_all_the_time() {
+    let script = Script::running(2000);
+    let broadcast = script.broadcast();
+    manifest(&broadcast).await;
+    script.set(|s| s.valid_from = u32::MAX);
+    for round in 0..120 {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let viewers = (0..4).map(|v| broadcast.segment(PICTURE, 1000 + v * 200 + round));
+        for body in futures::future::join_all(viewers).await {
+            assert!(matches!(body, Err(MediaFetchError::Expired)));
+        }
+    }
+    let calls = script.calls("player");
+    assert!((10..=25).contains(&calls), "{calls} in ten minutes");
+
+    // Soon after YouTube takes its URLs back, everything goes on.
+    let minted = script.stage.borrow().minted;
+    script.set(|s| s.valid_from = minted + 1);
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    broadcast.segment(PICTURE, 1999).await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
 async fn nobody_watching_means_no_requests() {
     let script = Script::running(1000);
     let broadcast = script.broadcast();
@@ -453,16 +578,8 @@ async fn nobody_watching_means_no_requests() {
 
 #[tokio::test(start_paused = true)]
 async fn irregular_hours_come_from_the_playlist_and_the_rest_from_headers() {
-    // Every hundredth segment is short.
-    let lengths: Vec<u64> = (0..2000)
-        .map(|i| if i % 100 == 50 { 1_200 } else { 5_000 })
-        .collect();
-    let mut bounds = vec![70_000];
-    for length in &lengths {
-        bounds.push(bounds[bounds.len() - 1] + length);
-    }
-    let script = Script::with(bounds.clone());
-    script.set(|s| s.playlist = Some((1280, lengths[1280..1999].to_vec())));
+    let script = Script::irregular();
+    let bounds = script.stage.borrow().bounds.clone();
     let broadcast = script.broadcast();
     let xml = manifest(&broadcast).await;
     assert_eq!(listed(&xml), (1280, 720));
@@ -472,6 +589,11 @@ async fn irregular_hours_come_from_the_playlist_and_the_rest_from_headers() {
 
     // Later viewers can go further back, as far as a bounded number of lookups reached.
     tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(
+        listed(&refreshed(&broadcast, &xml).await),
+        (1280, 720),
+        "a player that is running keeps its window"
+    );
     let (first, count) = listed(&manifest(&broadcast).await);
     assert!(first < 900, "{first}");
     assert_eq!(first + count, 2000);
@@ -510,12 +632,12 @@ async fn a_finished_broadcast_plays_from_its_beginning() {
     let script = Script::running(500);
     script.set(|s| s.on_air = false);
     let broadcast = script.broadcast();
-    let xml = broadcast.manifest(now_unix(), true).await.unwrap();
+    let xml = broadcast.manifest(now_unix(), true, None).await.unwrap();
     assert!(xml.contains(r#"type="static" mediaPresentationDuration="PT2500.000S""#));
     assert_eq!(listed(&xml), (0, 500));
     script.forget();
     tokio::time::sleep(Duration::from_secs(60)).await;
-    broadcast.manifest(now_unix(), true).await.unwrap();
+    broadcast.manifest(now_unix(), true, None).await.unwrap();
     assert_eq!(script.log.lock().unwrap().len(), 0);
 }
 
@@ -541,21 +663,41 @@ async fn a_recording_offered_while_people_watch_is_looked_at_once() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn what_was_seen_stays_until_the_recording_can_be_read() {
+    let script = Script::running(500);
+    let broadcast = script.broadcast();
+    manifest(&broadcast).await;
+    script.set(|s| {
+        s.on_air = false;
+        s.lifetime_secs += 60;
+        s.valid_from = u32::MAX;
+    });
+    broadcast.offer(script.stage.borrow().source());
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    let xml = manifest(&broadcast).await;
+    assert!(xml.contains(r#"type="static""#), "{xml}");
+    assert_eq!(listed(&xml), (0, 500));
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_clock_that_starts_over_sends_viewers_back_to_the_start() {
     let script = Script::running(1000);
     let broadcast = script.broadcast();
     let before = now_unix() - 5;
-    broadcast.manifest(before, false).await.unwrap();
+    broadcast.manifest(before, false, None).await.unwrap();
     script.set(|s| {
         s.first_seq = 1000;
         s.bounds = vec![0, SEGMENT_MS];
     });
     tokio::time::sleep(Duration::from_millis(10)).await;
     assert_eq!(
-        broadcast.manifest(before, false).await,
+        broadcast.manifest(before, false, None).await,
         Err(MediaFetchError::Expired)
     );
-    let after = broadcast.manifest(now_unix() + 1, false).await.unwrap();
+    let after = broadcast
+        .manifest(now_unix() + 1, false, None)
+        .await
+        .unwrap();
     assert_eq!(listed(&after), (1000, 1));
 }
 
@@ -588,7 +730,7 @@ async fn caption_segments_arrive_as_webvtt() {
 async fn warming_up_fetches_what_the_player_starts_with() {
     let script = Script::running(1000);
     let broadcast = script.broadcast();
-    broadcast.warm().await;
+    broadcast.warm(&Semaphore::new(MAX_WARMING)).await;
     // Behind the newest by the usual delay: the default sound and what a slow and a fast
     // connection begin with.
     for wanted in [
@@ -598,6 +740,45 @@ async fn warming_up_fetches_what_the_player_starts_with() {
     }
     broadcast.segment(PICTURE, 996).await.unwrap();
     assert_eq!(script.calls("160 996"), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn warming_up_many_broadcasts_has_one_limit() {
+    let script = Script::running(1000);
+    let broadcasts: Vec<_> = (0..10).map(|_| script.broadcast()).collect();
+    let slots = Semaphore::new(MAX_WARMING);
+    futures::future::join_all(broadcasts.iter().map(|b| b.warm(&slots))).await;
+    let media: usize = ["137", "140", "160", "247"]
+        .map(|id| script.calls(id))
+        .iter()
+        .sum();
+    assert_eq!(media, MAX_WARMING);
+    assert_eq!(slots.available_permits(), MAX_WARMING);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_guess_costs_one_look() {
+    let script = Script::irregular();
+    let broadcast = script.broadcast();
+    broadcast.glance().await;
+    assert!(broadcast.outlook().is_some(), "ready for whoever opens it");
+    let looked = script.log.lock().unwrap().len();
+    assert!(looked <= 8, "{:?}", script.log);
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    let log = script.log.lock().unwrap().clone();
+    let media = log
+        .iter()
+        .any(|l| !matches!(l.split(' ').next(), Some("HEAD" | "probe" | "playlist")));
+    assert!(!media && log.len() <= looked + 4, "{log:?}");
+    assert_eq!(broadcast.outlook(), None, "nobody came");
+
+    // It is followed as usual when somebody opens it after all.
+    broadcast.glance().await;
+    script.forget();
+    let first = listed(&manifest(&broadcast).await).0;
+    assert_eq!(script.log.lock().unwrap().len(), 0, "all of it was known");
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert!(listed(&manifest(&broadcast).await).0 < first);
 }
 
 #[tokio::test(start_paused = true)]
@@ -708,6 +889,28 @@ async fn a_forgotten_broadcast_goes_on_without_the_rest_of_its_page() {
 }
 
 #[tokio::test]
+async fn a_guess_keeps_its_turn_until_the_look_is_over() {
+    let temp = tempfile::tempdir().unwrap();
+    let addr = SocketAddr::from(([127, 0, 0, 1], 0));
+    let config = Config::default_for_tests(addr, temp.path().join("data"), temp.path().into());
+    let state = AppState::new(config).unwrap();
+    let script = Script::running(1000);
+    let hub = &state.tube.live;
+    let broadcast = hub.open(VIDEO, source(0, 9000, true, true), |_| script.broadcast());
+    let watch = ExtractedWatch {
+        player: player(0, 9000, true, true),
+        selection: Default::default(),
+        audio_tracks: Vec::new(),
+        qualities: Vec::new(),
+        client_profile: profile(),
+        complete: false,
+    };
+    crate::tube::warm::warm_guess(&state, &watch, &Default::default(), 0.0).await;
+    assert!(broadcast.outlook().is_some());
+    assert_eq!(script.calls("1"), 0, "no pictures and no sound for a guess");
+}
+
+#[tokio::test]
 async fn routes_serve_only_the_viewer_the_token_names() {
     let temp = tempfile::tempdir().unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -776,6 +979,13 @@ async fn routes_serve_only_the_viewer_the_token_names() {
     assert_eq!(manifest.headers()["cache-control"], "no-store");
     assert_eq!(manifest.headers()["content-encoding"], "gzip");
     assert!(manifest.bytes().await.unwrap().len() < 1500);
+    let again = http
+        .get(format!(
+            "{origin}{ROUTE_PREFIX}/{mine}/manifest.mpd?from=4000000"
+        ))
+        .header("Cookie", &cookie);
+    let again = again.send().await.unwrap().text().await.unwrap();
+    assert_eq!(listed(&again), (800, 200));
 
     let segment = get(format!("{mine}/{SOUND}/990"), true).await;
     assert_eq!(segment.status(), 200);

@@ -22,7 +22,7 @@ pub fn warm_start(
     prefs: &TubePrefs,
     start_secs: f64,
 ) {
-    if watch.player.live.is_some() && !watch.selection.supports_dash() {
+    if is_broadcast(watch) {
         if !super::live::warm(state, watch) {
             super::hls::warm(state, watch);
         }
@@ -41,6 +41,27 @@ pub fn warm_start(
         })
         .collect();
     relay.warm_start(files, start_secs);
+}
+
+fn is_broadcast(watch: &ExtractedWatch) -> bool {
+    watch.player.live.is_some() && !watch.selection.supports_dash()
+}
+
+/// [`warm_start`] for a video that nobody opened yet. A broadcast is only looked at: most guesses
+/// are wrong, and its segments would be old in a moment. Returns when that is done.
+pub async fn warm_guess(
+    state: &Arc<AppState>,
+    watch: &ExtractedWatch,
+    prefs: &TubePrefs,
+    start_secs: f64,
+) {
+    if !is_broadcast(watch) {
+        warm_start(state, watch, prefs, start_secs);
+    } else if !super::live::glance(state, watch).await {
+        if let Some(warming) = super::hls::warm(state, watch) {
+            let _ = warming.await;
+        }
+    }
 }
 
 /// The formats a player is likely to open first; `true` where the first segment is worth

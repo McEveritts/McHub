@@ -6,6 +6,7 @@
 //! the polling there is; viewers only ever read what the tracker published.
 
 use super::origin::{Answer, Origin, Part, Representation, Source};
+use crate::tube::hls::finished;
 use crate::tube::lock;
 use crate::tube::media_cache::{Intent, MediaCache, MediaFetchError, SharedBody, Upstream};
 use bytes::Bytes;
@@ -20,7 +21,7 @@ use mchub_youtube::{ClientProfile, MediaFormat, SingleFlight, YouTubeError};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
 use tokio::task::AbortHandle;
 use tokio::time::Instant;
 
@@ -38,6 +39,8 @@ const SHAKA_TOLERANCE_MS: u64 = 2_000;
 /// The tracker stops this long after the last request of a viewer. Players in a background tab
 /// may only get to run once a minute.
 const IDLE: Duration = Duration::from_secs(120);
+/// The same after a look at a broadcast that nobody opened yet, but may in a moment.
+const GLANCE_IDLE: Duration = Duration::from_secs(20);
 /// How long a manifest request waits for the first look at a broadcast.
 const READY_TIMEOUT: Duration = Duration::from_secs(15);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(6);
@@ -54,6 +57,10 @@ const RECORDING_PROBES: u32 = 64;
 const RENEW_BEFORE_SECS: i64 = 10 * 60;
 /// After a failed renewal the player is not asked again for this long.
 const RENEW_PAUSE: Duration = Duration::from_secs(30);
+/// Renewals within [`REFUSED_SPAN`] because YouTube refused URLs before their time. The first
+/// may bring a new session and the second another client; a third would change nothing.
+const REFUSED_RENEWALS: usize = 2;
+const REFUSED_SPAN: Duration = Duration::from_secs(60);
 /// The tracker waits this long after YouTube refused it.
 const REFUSED_PAUSE: Duration = Duration::from_secs(10);
 /// Attempts at one segment before a viewer sees an error.
@@ -86,12 +93,19 @@ struct View {
     listed_at: Instant,
     /// Nothing more will come.
     ended: bool,
+    /// The timeline was begun while the broadcast was on air, so it may lack most of what the
+    /// recording has.
+    seen_on_air: bool,
+    /// Somebody opened the broadcast since the tracker started.
+    opened: bool,
     /// Unix time media time started over; players that joined earlier have to reload.
     restarted_at: i64,
 }
 
 struct Activity {
     last_seen: Instant,
+    /// The tracker goes on until then.
+    wanted_until: Instant,
     tracker: Option<AbortHandle>,
     /// Number of the newest tracker.
     trackers: u64,
@@ -107,6 +121,8 @@ pub struct Broadcast {
     source: RwLock<(u64, Arc<Source>)>,
     renewals: SingleFlight<u64, Result<(), MediaFetchError>>,
     renewal_failed: Mutex<Option<Instant>>,
+    /// The latest renewals that a refusal caused.
+    refused_renewals: Mutex<Vec<Instant>>,
     view: watch::Sender<View>,
     activity: Mutex<Activity>,
     probe_bytes: AtomicU64,
@@ -187,6 +203,7 @@ impl Broadcast {
             media,
             renewals: SingleFlight::new(),
             renewal_failed: Mutex::new(None),
+            refused_renewals: Mutex::default(),
             view: watch::Sender::new(View {
                 phase: Phase::Idle,
                 timeline: None,
@@ -194,11 +211,14 @@ impl Broadcast {
                 epoch: Utc::now(),
                 listed_at: Instant::now(),
                 ended: false,
+                seen_on_air: false,
+                opened: false,
                 restarted_at: 0,
             }),
             source: RwLock::new((0, Arc::new(source))),
             activity: Mutex::new(Activity {
                 last_seen: Instant::now(),
+                wanted_until: Instant::now(),
                 tracker: None,
                 trackers: 0,
             }),
@@ -218,26 +238,30 @@ impl Broadcast {
     /// Takes over the URLs of a newer extraction of the same run.
     pub fn offer(self: &Arc<Self>, source: Source) {
         let mut current = self.source.write().unwrap_or_else(|e| e.into_inner());
-        if source.expires_at <= current.1.expires_at {
-            return;
+        if source.expires_at > current.1.expires_at {
+            *current = (current.0 + 1, Arc::new(source));
+            *lock(&self.renewal_failed) = None;
         }
-        let finished = current.1.facts.on_air && !source.facts.on_air;
-        *current = (current.0 + 1, Arc::new(source));
+        let finished = !current.1.facts.on_air;
         drop(current);
-        *lock(&self.renewal_failed) = None;
-        if finished {
-            // The next viewer watches a recording, which has a longer timeline.
+        if finished && self.view.borrow().seen_on_air {
+            // The next viewer watches a recording, which has a longer timeline. The tracker may
+            // have noticed the end before, with a source of its own.
             self.stop();
             self.view.send_modify(|view| {
                 view.phase = Phase::Idle;
                 view.ended = false;
+                view.seen_on_air = false;
             });
         }
     }
 
     pub fn stop(&self) {
-        if let Some(tracker) = lock(&self.activity).tracker.take() {
+        let mut activity = lock(&self.activity);
+        if let Some(tracker) = activity.tracker.take() {
             tracker.abort();
+            // It must not clear what the next one builds on.
+            activity.trackers += 1;
         }
     }
 
@@ -248,8 +272,22 @@ impl Broadcast {
 
     /// Notes that somebody watches and makes sure the broadcast is being followed.
     pub fn watch(self: &Arc<Self>) {
+        self.follow_for(IDLE);
+        self.view
+            .send_if_modified(|view| !std::mem::replace(&mut view.opened, true));
+    }
+
+    /// Looks at a broadcast that somebody may open in a moment. Whoever does then gets the
+    /// manifest at once. Its segments are not worth fetching for a guess.
+    pub async fn glance(self: &Arc<Self>) {
+        self.follow_for(GLANCE_IDLE);
+        let _ = self.ready().await;
+    }
+
+    fn follow_for(self: &Arc<Self>, time: Duration) {
         let mut activity = lock(&self.activity);
         activity.last_seen = Instant::now();
+        activity.wanted_until = activity.wanted_until.max(activity.last_seen + time);
         let settled = {
             let view = self.view.borrow();
             view.ended && view.phase == Phase::Ready
@@ -257,7 +295,10 @@ impl Broadcast {
         if activity.tracker.is_some() || settled {
             return;
         }
-        self.view.send_modify(|view| view.phase = Phase::Starting);
+        self.view.send_modify(|view| {
+            view.phase = Phase::Starting;
+            view.opened = false;
+        });
         activity.trackers += 1;
         let number = activity.trackers;
         let me = Arc::clone(self);
@@ -304,11 +345,13 @@ impl Broadcast {
     }
 
     /// The DASH manifest for a viewer who joined at `joined_at` (Unix time). A `recording`
-    /// starts at zero; whoever saw the broadcast live keeps its clock.
+    /// starts at zero; whoever saw the broadcast live keeps its clock. `from_ms`: a player that
+    /// has loaded it asks again, see [`LiveManifest::from_ms`].
     pub async fn manifest(
         self: &Arc<Self>,
         joined_at: i64,
         recording: bool,
+        from_ms: Option<u64>,
     ) -> Result<String, MediaFetchError> {
         self.watch();
         self.ready().await?;
@@ -320,11 +363,15 @@ impl Broadcast {
         let Some(timeline) = view.timeline.as_ref() else {
             return Err(MediaFetchError::Upstream("the broadcast is idle".into()));
         };
+        let mut window_ms = window_ms(&source, view.segment_ms);
         let clock = if view.ended {
+            let zero_ms = if recording { timeline.start_ms() } else { 0 };
             LiveClock::Ended {
-                zero_ms: if recording { timeline.start_ms() } else { 0 },
+                zero_ms: from_ms.unwrap_or(zero_ms),
             }
         } else {
+            // The player may know of the end a moment before the tracker does.
+            window_ms = window_ms.min(REWIND_SECS * 1000);
             LiveClock::OnAir {
                 epoch: view.epoch,
                 now: Utc::now(),
@@ -334,7 +381,8 @@ impl Broadcast {
         };
         Ok(LiveManifest {
             timeline,
-            window_ms: window_ms(&source, view.segment_ms),
+            window_ms,
+            from_ms,
             video: &source.formats.video,
             audio: &source.formats.audio,
             captions: &source.facts.captions,
@@ -395,8 +443,9 @@ impl Broadcast {
             .await
     }
 
-    /// Fetches what a player that opens the broadcast now asks for first.
-    pub async fn warm(self: &Arc<Self>) {
+    /// Fetches what a player that opens the broadcast now asks for first, as far as there are
+    /// free `slots` for it.
+    pub async fn warm(self: &Arc<Self>, slots: &Semaphore) {
         self.watch();
         if self.ready().await.is_err() {
             return;
@@ -418,7 +467,14 @@ impl Broadcast {
             .into_iter()
             .flat_map(|id| [(id.clone(), first), (id, first + 1)]);
         let opened = segments.map(|(id, seq)| async move {
-            if let Err(err) = self.open(&id, seq, Intent::Warm).await {
+            let Ok(_slot) = slots.try_acquire() else {
+                return;
+            };
+            let fetched = async {
+                let body = self.open(&id, seq, Intent::Warm).await?;
+                finished(&body).await
+            };
+            if let Err(err) = fetched.await {
                 tracing::debug!(video_id = %self.video_id, seq, error = %err, "live warm-up failed");
             }
         });
@@ -505,7 +561,7 @@ impl Broadcast {
                 403 | 410 if !renewed => {
                     renewed = true;
                     self.origin.refused(&self.video_id, &source, &url);
-                    self.renew(generation).await?;
+                    self.renew(generation, true).await?;
                     continue;
                 }
                 403 | 410 => Err(MediaFetchError::Expired),
@@ -522,8 +578,12 @@ impl Broadcast {
     // -----------------------------------------------------------------------------------------
 
     /// Replaces the URLs of `generation`. Everybody who runs into the same expired URLs shares
-    /// one player call.
-    async fn renew(self: &Arc<Self>, generation: u64) -> Result<(), MediaFetchError> {
+    /// one player call. `refused`: YouTube would not have the old ones.
+    async fn renew(
+        self: &Arc<Self>,
+        generation: u64,
+        refused: bool,
+    ) -> Result<(), MediaFetchError> {
         let me = Arc::clone(self);
         self.renewals
             .run(generation, move || async move {
@@ -531,7 +591,7 @@ impl Broadcast {
                     return Ok(());
                 }
                 let paused = lock(&me.renewal_failed).is_some_and(|at| at.elapsed() < RENEW_PAUSE);
-                if paused {
+                if paused || refused && !me.may_renew_refused() {
                     return Err(MediaFetchError::Expired);
                 }
                 let failure = match me.origin.refresh(&me.video_id).await {
@@ -554,6 +614,17 @@ impl Broadcast {
                 Err(failure)
             })
             .await
+    }
+
+    /// Whether new URLs may still help against refusals. Counts the attempt.
+    fn may_renew_refused(&self) -> bool {
+        let mut recent = lock(&self.refused_renewals);
+        recent.retain(|at| at.elapsed() < REFUSED_SPAN);
+        let may = recent.len() < REFUSED_RENEWALS;
+        if may {
+            recent.push(Instant::now());
+        }
+        may
     }
 
     /// `false` when there are no URLs for this run of the broadcast.
@@ -592,8 +663,16 @@ impl Broadcast {
         let source = self.source();
         if let Err(err) = self.look(&source).await {
             tracing::debug!(video_id = %self.video_id, error = %err, "broadcast could not be read");
-            self.view
-                .send_modify(|view| view.phase = Phase::Failed(err));
+            self.view.send_modify(|view| {
+                if view.timeline.is_some() && !source.facts.on_air {
+                    // What was seen on air still plays. The next viewer may have more luck.
+                    view.seen_on_air = true;
+                    view.ended = true;
+                    view.phase = Phase::Ready;
+                } else {
+                    view.phase = Phase::Failed(err);
+                }
+            });
             return;
         }
         if !source.facts.on_air {
@@ -603,8 +682,13 @@ impl Broadcast {
             });
             return;
         }
-        self.view.send_modify(|view| view.phase = Phase::Ready);
+        self.view.send_modify(|view| {
+            view.seen_on_air = true;
+            view.phase = Phase::Ready;
+        });
         let backfill = async {
+            // Nobody rewinds a broadcast that was not opened.
+            let _ = self.view.subscribe().wait_for(|view| view.opened).await;
             if source.facts.dvr {
                 self.reach_back(window_ms(&source, 0) / 1000, BACKFILL_PROBES)
                     .await;
@@ -622,14 +706,14 @@ impl Broadcast {
         let mut asked = 0u32;
         let mut ask_after = Duration::ZERO;
         let mut renew_after = Instant::now();
-        while self.idle_for() < IDLE {
+        while Instant::now() < lock(&self.activity).wanted_until {
             let (generation, source) = self.current();
             if source.expires_at - Utc::now().timestamp() < RENEW_BEFORE_SECS
                 && Instant::now() >= renew_after
             {
                 renew_after = Instant::now() + 4 * RENEW_PAUSE;
                 // The old URLs still work, so a failure is only worth another try later.
-                let _ = self.renew(generation).await;
+                let _ = self.renew(generation, false).await;
             }
 
             let (next, segment_ms, quiet) = {

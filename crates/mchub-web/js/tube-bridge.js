@@ -374,7 +374,7 @@ export async function attachShaka(video, onError, onBuffering, onVariantChanged,
   const player = new shaka.Player();
   replaceTrackPlaceholders(video);
   await player.attach(video);
-  playerState.set(player, { onExpired, expiredFired: false, starting: false, liveEnd: 0, preload: null, preloadUris: new Set() });
+  playerState.set(player, { onExpired, expiredFired: false, starting: false, preload: null, preloadUris: new Set() });
   player.configure({
     abr: {
       enabled: true,
@@ -449,7 +449,6 @@ export async function loadShaka(player, optionsJson) {
   let asset = options.url;
   if (state) {
     state.expiredFired = false;
-    state.liveEnd = 0;
     if (state.preload?.url === options.url) {
       const manager = state.preload.manager;
       state.preload = null;
@@ -472,12 +471,25 @@ export async function loadShaka(player, optionsJson) {
   try {
     player.configure(startupConfig(options));
     await player.load(asset, startAt, options.mime || undefined);
+    clampLiveEdge(player);
     return "";
   } catch (err) {
     if (err?.code !== SHAKA_LOAD_INTERRUPTED && isExpiryError(err)) {
       fireExpired(player, "gone");
     }
     return errorJson(err);
+  }
+}
+
+// Shaka goes by the clock. Without this, "Live" leads to where there is nothing yet while a
+// broadcast is late or interrupted, and playback stands still until it has caught up.
+function clampLiveEdge(player) {
+  try {
+    if (player.isDynamic()) {
+      player.getManifest().presentationTimeline.setClampLiveEdgeToSegments(true);
+    }
+  } catch {
+    /* not a public part of Shaka */
   }
 }
 
@@ -540,15 +552,11 @@ export function shakaWindowJson(player) {
     }
     const live = Boolean(player.isDynamic());
     const range = player.seekRange();
-    const state = playerState.get(player);
     let end = range.end;
-    if (live) {
-      state.liveEnd = end;
-    } else if (mode === LOAD_MODE_MEDIA_SOURCE) {
-      // After a broadcast ends, Shaka counts the start of the window twice. That lasts until
-      // the last segment is buffered; from then on the media element has a duration.
+    if (!live && mode === LOAD_MODE_MEDIA_SOURCE) {
+      // Infinite after a broadcast has ended, until the last segment is buffered.
       const duration = player.getMediaElement()?.duration;
-      end = Number.isFinite(duration) ? Math.min(end, duration) : Math.max(state.liveEnd, end - range.start);
+      end = Number.isFinite(duration) ? Math.min(end, duration) : end;
     }
     return JSON.stringify({ live, start: range.start, end, native: mode === LOAD_MODE_SRC_EQUALS });
   } catch {

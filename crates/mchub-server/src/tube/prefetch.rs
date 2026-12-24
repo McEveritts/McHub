@@ -6,7 +6,7 @@
 
 use super::routes::{require_video_id, start_position, viewer_for, StartQuery};
 use super::service::TubeAuthUser;
-use super::warm::warm_start;
+use super::warm::warm_guess;
 use crate::error::ApiResult;
 use crate::state::{AppState, LoginRateLimiter};
 use axum::extract::{Path, Query, State};
@@ -103,7 +103,7 @@ async fn prefetch(state: &Arc<AppState>, user_id: &str, video_id: &str, query: &
     };
     let viewer = viewer_for(state, user_id, video_id).await;
     let start = start_position(query, &viewer, watch.player.duration_secs());
-    warm_start(state, &watch, &viewer.prefs, start);
+    warm_guess(state, &watch, &viewer.prefs, start).await;
 }
 
 #[cfg(test)]

@@ -555,7 +555,8 @@ pub enum LiveClock {
         /// When the player should ask again.
         refresh_ms: u64,
     },
-    /// Ended. The recording begins at `zero_ms` of media time.
+    /// Ended. The recording begins at `zero_ms` of media time. For a player that was watching
+    /// that is [`LiveManifest::from_ms`], because that is where Shaka places its beginning.
     Ended { zero_ms: u64 },
 }
 
@@ -563,7 +564,14 @@ pub enum LiveClock {
 /// manifest as `{representation id}/{sequence number}`.
 pub struct LiveManifest<'a> {
     pub timeline: &'a LiveTimeline,
+    /// How far back viewers may rewind, however much of that is listed. Players drop what is
+    /// older, so on air it must not shrink when the timeline starts over.
     pub window_ms: u64,
+    /// Start of the first segment in the manifest a player loaded. While on air every manifest
+    /// tells the player to send it along as `?from=` when it asks again. Shaka only adds newer
+    /// segments to those it has, and to some qualities it has none yet: listing older ones now
+    /// would give each quality another window. `None` for a player that loads the broadcast.
+    pub from_ms: Option<u64>,
     pub video: &'a [MediaFormat],
     pub audio: &'a [MediaFormat],
     pub captions: &'a [LiveCaption],
@@ -588,7 +596,10 @@ impl LiveManifest<'_> {
 
     fn write(&self, w: &mut Writer<Vec<u8>>) -> XmlResult {
         w.write_event(Event::Decl(BytesDecl::new("1.0", Some("UTF-8"), None)))?;
-        let first = self.timeline.window_start(self.window_ms);
+        let mut first = self.timeline.window_start(self.window_ms);
+        if let Some(from_ms) = self.from_ms {
+            first = first.max(self.timeline.seq_at(from_ms));
+        }
         let start_ms = self.timeline.start_of(first).unwrap_or_default();
         let end_ms = self.timeline.end_ms();
         let mut attrs: Vec<(&str, String)> = vec![
@@ -608,17 +619,20 @@ impl LiveManifest<'_> {
                 ("availabilityStartTime", mpd_time(epoch)),
                 ("publishTime", mpd_time(now)),
                 ("minimumUpdatePeriod", mpd_duration(refresh_ms)),
-                ("timeShiftBufferDepth", mpd_duration(end_ms - start_ms)),
+                ("timeShiftBufferDepth", mpd_duration(self.window_ms)),
                 ("suggestedPresentationDelay", mpd_duration(delay_ms)),
             ]),
             LiveClock::Ended { zero_ms } => {
                 offset_ms = zero_ms;
+                let mut length_ms = end_ms.saturating_sub(zero_ms);
+                if self.from_ms.is_some() {
+                    // Shaka adds the start of its window, rounded up to a millisecond. With an
+                    // end that much too late it waits for ever for the last millisecond.
+                    length_ms = length_ms.saturating_sub(1);
+                }
                 attrs.extend([
                     ("type", "static".into()),
-                    (
-                        "mediaPresentationDuration",
-                        mpd_duration(end_ms.saturating_sub(zero_ms)),
-                    ),
+                    ("mediaPresentationDuration", mpd_duration(length_ms)),
                 ]);
             }
         }
@@ -626,6 +640,11 @@ impl LiveManifest<'_> {
         w.create_element("MPD")
             .with_attributes(attrs)
             .write_inner_content(|w| {
+                if let LiveClock::OnAir { .. } = self.clock {
+                    let from_ms = self.from_ms.unwrap_or(start_ms);
+                    w.create_element("Location")
+                        .write_text_content(BytesText::new(&format!("?from={from_ms}")))?;
+                }
                 w.create_element("Period")
                     .with_attribute(("id", "0"))
                     .with_attribute(("start", "PT0S"))
@@ -1339,6 +1358,15 @@ pub(crate) mod tests {
     }
 
     fn manifest(timeline: &LiveTimeline, window_ms: u64, clock: LiveClock) -> String {
+        manifest_from(timeline, window_ms, None, clock)
+    }
+
+    fn manifest_from(
+        timeline: &LiveTimeline,
+        window_ms: u64,
+        from_ms: Option<u64>,
+        clock: LiveClock,
+    ) -> String {
         let json = broadcast(json!({}));
         let formats = formats_of(&json);
         let selection = select_live_formats(&formats, 0);
@@ -1346,6 +1374,7 @@ pub(crate) mod tests {
         LiveManifest {
             timeline,
             window_ms,
+            from_ms,
             video: &selection.video,
             audio: &selection.audio,
             captions: &facts.captions,
@@ -1374,7 +1403,7 @@ pub(crate) mod tests {
         assert!(xml.contains(r#"suggestedPresentationDelay="PT15.000S""#));
         assert!(xml.contains(r#"startNumber="2547105" media="$RepresentationID$/$Number$""#));
         assert!(xml.contains(r#"<S t="12735480600" d="5000" r="718"/><S d="3200"/>"#));
-        assert!(xml.contains(r#"timeShiftBufferDepth="PT3598.200S""#));
+        assert!(xml.contains(r#"timeShiftBufferDepth="PT3600.000S""#));
         assert!(xml.contains(r#"urn:mpeg:dash:utc:direct:2014"#));
         assert!(xml.len() < 5 * 1024, "{} bytes", xml.len());
         assert!(!xml.contains("googlevideo") && !xml.contains("unknown"));
@@ -1386,7 +1415,54 @@ pub(crate) mod tests {
         assert!(xml.contains("<Label>English (auto-generated)</Label>"));
 
         let short = manifest(&t, 27_500, clock);
-        assert!(short.contains(r#"timeShiftBufferDepth="PT23.200S""#));
+        assert!(short.contains(r#"timeShiftBufferDepth="PT27.500S""#));
+        assert!(short.contains(r#"startNumber="2547820""#));
+    }
+
+    #[test]
+    fn a_player_that_asks_again_keeps_the_window_it_began_with() {
+        // The first manifest listed two segments. Older ones became known since.
+        let mut t = LiveTimeline::new(100, 500_000, 5000);
+        t.append(101, 505_000, 5000);
+        let at = DateTime::from_timestamp(1_798_095_400, 0).unwrap();
+        let on_air = LiveClock::OnAir {
+            epoch: at,
+            now: at,
+            delay_ms: 15_000,
+            refresh_ms: 5_250,
+        };
+        let loaded = manifest(&t, 3_600_000, on_air);
+        assert!(loaded.contains("<Location>?from=500000</Location><Period "));
+        assert!(t.prepend(495_000) && t.prepend(490_000));
+        t.append(102, 510_000, 5000);
+
+        let again = manifest_from(&t, 3_600_000, Some(500_000), on_air);
+        assert!(again.contains(r#"startNumber="100""#), "{again}");
+        assert!(again.contains(r#"<S t="500000" d="5000" r="2"/>"#));
+        assert!(again.contains("<Location>?from=500000</Location>"));
+        let loaded = manifest(&t, 3_600_000, on_air);
+        assert!(loaded.contains(r#"startNumber="98""#));
+        assert!(loaded.contains("<Location>?from=490000</Location>"));
+
+        // What it began with has been forgotten. It still sends the same start along.
+        t.trim(9_000);
+        let later = manifest_from(&t, 3_600_000, Some(500_000), on_air);
+        assert!(later.contains(r#"<S t="505000" d="5000" r="1"/>"#));
+        assert!(later.contains("<Location>?from=500000</Location>"));
+    }
+
+    #[test]
+    fn a_broadcast_that_ends_while_it_plays_keeps_its_place() {
+        let mut t = LiveTimeline::new(100, 500_000, 5000);
+        t.append(101, 505_000, 5000);
+        t.prepend(495_000);
+        let ended = LiveClock::Ended { zero_ms: 500_000 };
+        let xml = manifest_from(&t, u64::MAX, Some(500_000), ended);
+        // Shaka adds 500 s to both: segment 100 stays where it was, the end is not overshot.
+        assert!(xml.contains(r#"type="static" mediaPresentationDuration="PT9.999S""#));
+        assert!(xml.contains(r#"presentationTimeOffset="500000" startNumber="100""#));
+        assert!(xml.contains(r#"<S t="500000" d="5000" r="1"/>"#));
+        assert!(!xml.contains("Location"));
     }
 
     #[test]
