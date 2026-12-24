@@ -165,12 +165,26 @@ function errorStatus(err) {
   return at >= 0 && Array.isArray(err.data) ? Number(err.data[at]) || 0 : 0;
 }
 
+// Whether McHub itself refused a request, rather than a proxy in front of it. Its errors are
+// {"error": message, "code": name}.
+function isAnswered(err) {
+  if (err?.code !== SHAKA_BAD_HTTP_STATUS || !Array.isArray(err.data)) {
+    return false;
+  }
+  try {
+    return typeof JSON.parse(err.data[2]).code === "string";
+  } catch {
+    return false;
+  }
+}
+
 function errorJson(err, captions = false) {
   return JSON.stringify({
     code: Number(err?.code) || 0,
     category: Number(err?.category) || 0,
     severity: Number(err?.severity) || 2,
     status: errorStatus(err),
+    answered: isAnswered(err),
     detail: describeError(err),
     captions,
   });

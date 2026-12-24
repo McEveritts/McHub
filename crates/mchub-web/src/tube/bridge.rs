@@ -131,6 +131,8 @@ pub struct ShakaErrorInfo {
     pub severity: u8,
     /// HTTP status of a failed request, or the `MediaError` code of a failed element.
     pub status: u16,
+    /// The body of the failed request is one of McHub's own error messages.
+    pub answered: bool,
     pub detail: String,
     /// Only a caption file is missing. Picture and sound go on.
     pub captions: bool,
@@ -143,6 +145,7 @@ impl Default for ShakaErrorInfo {
             category: 0,
             severity: SHAKA_SEVERITY_CRITICAL,
             status: 0,
+            answered: false,
             detail: String::new(),
             captions: false,
         }

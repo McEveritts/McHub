@@ -993,6 +993,7 @@ impl TubeUiContext {
             err.category,
             err.code,
             err.status,
+            err.answered,
             worked,
         ));
     }
@@ -1092,6 +1093,11 @@ impl TubeUiContext {
             self.recovering.set(true);
         }
         self.schedule(Pending::Repair(repair.step), repair.delay_ms);
+    }
+
+    fn has_more_sources(&self) -> bool {
+        self.read_session(|s| s.source + 1 < s.source_count)
+            .unwrap_or(false)
     }
 
     fn show_failure(&self, by: Fault, message: String) {
@@ -1311,6 +1317,9 @@ impl TubeUiContext {
             if ctx.fetch_seq.try_get_value() != Some(seq) {
                 return;
             }
+            if !result.as_ref().is_err_and(unreachable) {
+                let _ = ctx.with_session(|s| s.recovery.note_reached());
+            }
             match result {
                 Ok(fresh) => {
                     let bundle = match ctx.watch.get_untracked() {
@@ -1330,8 +1339,16 @@ impl TubeUiContext {
                     ctx.forget_reextract();
                     ctx.on_fault(Fault::Network);
                 }
+                // YouTube has a bad moment. Another source may not need it.
+                Err(err)
+                    if (err.status == 429 || err.status >= 500)
+                        && ctx.watch.with_untracked(Option::is_some)
+                        && ctx.has_more_sources() =>
+                {
+                    ctx.on_fault(Fault::Upstream);
+                }
                 Err(err) => {
-                    // YouTube having a bad moment doesn't make it more than the connection.
+                    // YouTube having a bad moment says nothing about the video.
                     let by = ctx
                         .read_session(|s| s.recovery.began())
                         .flatten()

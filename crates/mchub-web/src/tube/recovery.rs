@@ -42,6 +42,8 @@ const VIDEO_ERROR: u32 = 3016;
 pub enum Fault {
     /// Requests fail or time out.
     Network,
+    /// McHub answered, but could not get this stream from YouTube. Another one may still work.
+    Upstream,
     /// The browser could not append or decode the media.
     Decode,
     /// Playback stands still for want of data and nobody reported why.
@@ -56,13 +58,15 @@ pub enum Fault {
 
 impl Fault {
     /// Classifies a Shaka error. `status` is the HTTP status of a failed request, or the
-    /// `MediaError` code of a [`VIDEO_ERROR`]. `worked`: see [`Self::from_media_error`].
-    pub fn from_shaka(category: u16, code: u32, status: u16, worked: bool) -> Self {
+    /// `MediaError` code of a [`VIDEO_ERROR`]. `answered`: the request was refused by McHub
+    /// itself, not by a proxy in front of it. `worked`: see [`Self::from_media_error`].
+    pub fn from_shaka(category: u16, code: u32, status: u16, answered: bool, worked: bool) -> Self {
         match (category, code) {
             (NETWORK, BAD_HTTP_STATUS) => match status {
                 401 | 403 | 410 => Self::Expired,
                 // Asked and refused: asking for the same again won't help.
                 400 | 404 | 405 | 406 | 415 | 451 => Self::Source,
+                _ if answered => Self::Upstream,
                 _ => Self::Network,
             },
             (NETWORK, _) => Self::Network,
@@ -87,13 +91,16 @@ impl Fault {
 
     /// May be over without anybody doing anything about it.
     pub fn may_pass(self) -> bool {
-        matches!(self, Self::Network | Self::Stall)
+        matches!(self, Self::Network | Self::Upstream | Self::Stall)
     }
 
     /// What the error card says when nothing helped.
     pub fn message(self) -> &'static str {
         match self {
             Self::Network => "McHub couldn't be reached. Check your connection and try again.",
+            Self::Upstream => {
+                "YouTube isn't delivering this stream right now. Try again in a minute."
+            }
             Self::Decode => "This video couldn't be decoded on this device.",
             Self::Stall => "The stream stopped sending data.",
             Self::Frozen => "Playback got stuck on this device.",
@@ -138,6 +145,8 @@ pub struct Options {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Recovery {
     began: Option<Fault>,
+    /// McHub has answered since the climb began, so whatever still fails isn't the connection.
+    reached: bool,
     /// Playback goes on after the error card, where the whole climb has failed already.
     second: bool,
     patient: usize,
@@ -154,7 +163,8 @@ impl Recovery {
     pub fn next(&mut self, fault: Fault, options: Options, now_ms: f64) -> Repair {
         self.last_fault_ms = now_ms;
         self.began.get_or_insert(fault);
-        if fault == Fault::Network && options.loaded && options.ahead > SPARE_SECS {
+        let no_data = matches!(fault, Fault::Network | Fault::Upstream);
+        if no_data && options.loaded && options.ahead > SPARE_SECS {
             // Nothing is missing yet, and anything but resuming would throw away what is loaded.
             let usual = PATIENT_DELAYS_MS[self.patient.min(PATIENT_DELAYS_MS.len() - 1)];
             self.patient += 1;
@@ -171,7 +181,9 @@ impl Recovery {
             self.pick(fault, options)
         };
         let delay_ms = match (step, fault) {
-            (Step::Resume, Fault::Network) => [500, 2_500][usize::from(self.resumes.min(2) - 1)],
+            (Step::Resume, Fault::Network | Fault::Upstream) => {
+                [500, 2_500][usize::from(self.resumes.min(2) - 1)]
+            }
             (Step::Reload, Fault::Network) => 1_500 * u32::from(self.reloads),
             (Step::Refresh, Fault::Network) => 4_000,
             // Brand-new addresses that are refused at once need a moment, not another request.
@@ -183,13 +195,14 @@ impl Recovery {
 
     fn pick(&mut self, fault: Fault, options: Options) -> Step {
         let max_resumes = match fault {
-            Fault::Network => 2,
+            Fault::Network | Fault::Upstream => 2,
             Fault::Stall => 1,
             _ => 0,
         };
         // Without a loaded stream a reload is the cheapest thing left.
         let max_reloads = match fault {
             Fault::Network if !options.loaded => 2,
+            Fault::Upstream => u8::from(!options.loaded),
             Fault::Network | Fault::Stall | Fault::Frozen | Fault::Decode => 1,
             // It did play: a piece of a broadcast that is missing now may exist in a moment.
             Fault::Source if options.loaded => 1,
@@ -223,15 +236,20 @@ impl Recovery {
             return Step::Reload;
         }
         // A source that can't be played won't get better with a new address, another one might.
-        let refresh_first = matches!(fault, Fault::Network | Fault::Stall | Fault::Expired);
+        let refresh_first = match fault {
+            Fault::Network | Fault::Stall | Fault::Expired => true,
+            Fault::Upstream => options.loaded,
+            Fault::Decode | Fault::Frozen | Fault::Source => false,
+        };
         if refresh_first && self.refreshes < max_refreshes {
             self.refreshes += 1;
             return Step::Refresh;
         }
         // Every source comes from the same McHub. While it can't be reached, a plain file also
         // fails as if its address had expired.
-        let unreachable = fault == Fault::Network
-            || (fault == Fault::Expired && self.began == Some(Fault::Network));
+        let unreachable = !self.reached
+            && (fault == Fault::Network
+                || (fault == Fault::Expired && self.began == Some(Fault::Network)));
         if options.more_sources && !unreachable {
             self.resumes = 0;
             self.reloads = 0;
@@ -242,6 +260,14 @@ impl Recovery {
             return Step::Refresh;
         }
         Step::GiveUp
+    }
+
+    /// McHub answered a request.
+    pub fn note_reached(&mut self) {
+        self.reached = true;
+        if self.began == Some(Fault::Network) {
+            self.began = Some(Fault::Upstream);
+        }
     }
 
     /// What broke first. Everything after it may be a consequence.
@@ -444,6 +470,49 @@ mod tests {
     }
 
     #[test]
+    fn a_source_mchub_cannot_get_leads_to_the_next_one() {
+        let opening = Options {
+            loaded: false,
+            ..LOADED
+        };
+        assert_eq!(
+            climb(Fault::Upstream, opening, 1),
+            [
+                Step::Reload,
+                Step::NextSource,
+                Step::Reload,
+                Step::Refresh,
+                Step::GiveUp,
+            ]
+        );
+        // While it plays, new addresses are worth more than a stream of another kind.
+        let mut recovery = Recovery::default();
+        let mut next = |options| recovery.next(Fault::Upstream, options, 0.0).step;
+        assert_eq!(next(LOADED), Step::Resume);
+        assert_eq!(next(LOADED), Step::Resume);
+        assert_eq!(next(LOADED), Step::Refresh);
+        assert_eq!(next(opening), Step::Reload);
+        assert_eq!(next(opening), Step::NextSource);
+    }
+
+    #[test]
+    fn it_is_not_the_connection_once_mchub_has_answered() {
+        // A proxy may replace McHub's answers with an error page of its own.
+        let opening = Options {
+            loaded: false,
+            ..LOADED
+        };
+        let mut recovery = Recovery::default();
+        let next = |recovery: &mut Recovery| recovery.next(Fault::Network, opening, 0.0).step;
+        assert_eq!(next(&mut recovery), Step::Reload);
+        assert_eq!(next(&mut recovery), Step::Reload);
+        assert_eq!(next(&mut recovery), Step::Refresh);
+        recovery.note_reached();
+        assert_eq!(next(&mut recovery), Step::NextSource);
+        assert_eq!(recovery.began(), Some(Fault::Upstream));
+    }
+
+    #[test]
     fn what_is_loaded_plays_on_while_the_connection_is_gone() {
         let mut recovery = Recovery::default();
         let mut ahead = 60.0;
@@ -555,6 +624,7 @@ mod tests {
     fn every_climb_ends() {
         for fault in [
             Fault::Network,
+            Fault::Upstream,
             Fault::Decode,
             Fault::Stall,
             Fault::Frozen,
@@ -610,7 +680,7 @@ mod tests {
     fn expired_addresses_are_renewed_before_anything_else() {
         assert_eq!(climb(Fault::Expired, LOADED, 0)[0], Step::Refresh);
         assert_eq!(
-            Fault::from_shaka(1, 1001, 410, true),
+            Fault::from_shaka(1, 1001, 410, true, true),
             Fault::Expired,
             "the server says the token is gone"
         );
@@ -686,7 +756,11 @@ mod tests {
 
     #[test]
     fn shaka_errors_are_classified() {
-        let fault = |category, code, status| Fault::from_shaka(category, code, status, true);
+        let fault = |category, code, status| Fault::from_shaka(category, code, status, false, true);
+        let answered = |status| Fault::from_shaka(1, 1001, status, true, true);
+        assert_eq!(answered(502), Fault::Upstream);
+        assert_eq!(answered(429), Fault::Upstream);
+        assert_eq!(answered(404), Fault::Source);
         assert_eq!(fault(1, 1002, 0), Fault::Network);
         assert_eq!(fault(1, 1003, 0), Fault::Network);
         assert_eq!(fault(1, 1001, 503), Fault::Network);
@@ -704,7 +778,7 @@ mod tests {
     fn an_address_the_browser_refuses_expired_only_if_it_ever_played() {
         for (worked, fault) in [(true, Fault::Expired), (false, Fault::Source)] {
             assert_eq!(Fault::from_media_error(4, worked), fault);
-            assert_eq!(Fault::from_shaka(3, 3016, 4, worked), fault);
+            assert_eq!(Fault::from_shaka(3, 3016, 4, false, worked), fault);
             assert_eq!(Fault::from_media_error(2, worked), Fault::Network);
             assert_eq!(Fault::from_media_error(3, worked), Fault::Decode);
         }
