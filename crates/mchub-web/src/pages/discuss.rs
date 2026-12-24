@@ -8,9 +8,8 @@ use mchub_models::{
     ChannelSummary, ChannelsResponse, ChatMessage, EditMessageRequest, MarkChannelReadRequest,
     MarkChannelReadResponse, MediaItem, MediaKind, MediaRef, MediaSearchResponse, MessageSegment,
     PinMessageRequest, ReactionSummary, SendMessageRequest, ThreadResponse, ToggleReactionRequest,
-    UserSummary, WsClientEvent, WsServerEvent, DEFAULT_CHANNELS, DEFAULT_CHAT_PAGE_LIMIT,
-    MAX_CHAT_BODY_CHARS, MAX_CHAT_PAGE_LIMIT, MAX_SEARCH_QUERY_CHARS, MAX_THREAD_TITLE_CHARS,
-    REACTION_CHOICES,
+    UserSummary, WsClientEvent, WsServerEvent, DEFAULT_CHAT_PAGE_LIMIT, MAX_CHAT_BODY_CHARS,
+    MAX_CHAT_PAGE_LIMIT, MAX_SEARCH_QUERY_CHARS, MAX_THREAD_TITLE_CHARS, REACTION_CHOICES,
 };
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::JsCast;
@@ -695,24 +694,33 @@ fn channel_label(slug: &str, name: &str) -> String {
     }
 }
 
-fn default_channel_list() -> Vec<ChannelSummary> {
-    DEFAULT_CHANNELS
-        .iter()
-        .map(|(slug, name, desc, icon, order)| ChannelSummary {
-            slug: (*slug).to_string(),
-            name: (*name).to_string(),
-            description: (*desc).to_string(),
-            icon: (*icon).to_string(),
-            sort_order: *order,
-            message_count: 0,
-            thread_count: 0,
-            last_message_at: None,
-            unread_count: 0,
-            last_read_message_id: None,
-            archived_at: None,
-            created_by: None,
-        })
-        .collect()
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ChannelListState {
+    Loading,
+    Failed(String),
+    Ready,
+}
+
+/// A list that has loaded once stays up when a later refresh fails.
+fn channel_list_state(loaded: bool, error: Option<String>) -> ChannelListState {
+    match error {
+        _ if loaded => ChannelListState::Ready,
+        Some(message) => ChannelListState::Failed(message),
+        None => ChannelListState::Loading,
+    }
+}
+
+/// Channel for a draft handed over from another page. Before the list has loaded there is
+/// nothing to check the requested channel against, so it is taken as is.
+fn draft_channel(requested: &str, channels: &[ChannelSummary], loaded: bool) -> String {
+    if is_valid_channel_slug(requested) && (!loaded || channels.iter().any(|c| c.slug == requested))
+    {
+        return requested.to_string();
+    }
+    channels
+        .first()
+        .map(|c| c.slug.clone())
+        .unwrap_or_else(|| "tv".to_string())
 }
 
 fn media_item_to_ref(item: &MediaItem) -> MediaRef {
@@ -1091,8 +1099,11 @@ pub fn DiscussPage() -> impl IntoView {
             }
         });
 
-    let channels = RwSignal::new(default_channel_list());
+    let channels = RwSignal::new(Vec::<ChannelSummary>::new());
     let channels_loaded = RwSignal::new(false);
+    let channels_error = RwSignal::new(None::<String>);
+    let channel_list =
+        Memo::new(move |_| channel_list_state(channels_loaded.get(), channels_error.get()));
     let loaded_channel = RwSignal::new(None::<ChannelSummary>);
     let active_channel = RwSignal::new(initial_slug);
     let opened_via_url_channel = RwSignal::new(url_channel.is_some());
@@ -1228,6 +1239,10 @@ pub fn DiscussPage() -> impl IntoView {
     let viewer_is_admin = move || ctx.session.get().is_some_and(|s| s.user.is_admin);
 
     let sync_unread_chat_count = move || {
+        // Without the list the total is unknown, not zero: leave the badge alone.
+        if !channels_loaded.try_get_untracked().unwrap_or(false) {
+            return;
+        }
         let total = channels
             .try_with_untracked(|list| list.iter().map(|c| c.unread_count.max(0)).sum::<i64>())
             .unwrap_or(0);
@@ -1325,11 +1340,14 @@ pub fn DiscussPage() -> impl IntoView {
         };
         let token = prev_gen.wrapping_add(1);
         let _ = channels_load_gen.try_set(token);
+        let _ = channels_error.try_set(None);
         spawn_local(async move {
-            if let Ok(resp) = api_get::<ChannelsResponse>("/api/hub/chat/channels").await {
-                if channels_load_gen.try_get_untracked() != Some(token) {
-                    return;
-                }
+            let res = api_get::<ChannelsResponse>("/api/hub/chat/channels").await;
+            if channels_load_gen.try_get_untracked() != Some(token) {
+                return;
+            }
+            let _ = channels_error.try_set(res.as_ref().err().map(|err| err.message.clone()));
+            if let Ok(resp) = res {
                 let _ = channels_loaded.try_set(true);
                 if !resp.channels.is_empty() {
                     let Some(cur) = active_channel.try_get_untracked() else {
@@ -2291,15 +2309,7 @@ pub fn DiscussPage() -> impl IntoView {
     Effect::new(move |_| {
         if let Some(draft) = ctx.discuss_draft.get() {
             let target = channels.with_untracked(|list| {
-                if is_valid_channel_slug(&draft.channel)
-                    && list.iter().any(|c| c.slug == draft.channel)
-                {
-                    draft.channel.clone()
-                } else {
-                    list.first()
-                        .map(|c| c.slug.clone())
-                        .unwrap_or_else(|| "tv".to_string())
-                }
+                draft_channel(&draft.channel, list, channels_loaded.get_untracked())
             });
             keep_media_once.set(true);
             composer_media.set(Some(draft.media_ref));
@@ -4674,6 +4684,11 @@ pub fn DiscussPage() -> impl IntoView {
                         <span class="mh-chan-rail-title">"Channels"</span>
                         <span class="mh-chan-rail-desc">
                             {move || {
+                                match channel_list.get() {
+                                    ChannelListState::Loading => return "Loading…".to_string(),
+                                    ChannelListState::Failed(_) => return "Unavailable".to_string(),
+                                    ChannelListState::Ready => {}
+                                }
                                 let unread = channels.with(|list| {
                                     list.iter().filter(|c| c.unread_count > 0).count()
                                 });
@@ -4697,6 +4712,27 @@ pub fn DiscussPage() -> impl IntoView {
                 </div>
 
                 <nav class="mh-chan-list" aria-label="Chat channels">
+                    {move || match channel_list.get() {
+                        ChannelListState::Loading => (0..3)
+                            .map(|_| view! { <div class="af-v2-skeleton" /> })
+                            .collect_view()
+                            .into_any(),
+                        ChannelListState::Failed(err) => view! {
+                            <Callout tone="bad" title="Couldn't load channels" body=err>
+                                <button
+                                    type="button"
+                                    class="af-v2-btn af-v2-btn--sm"
+                                    data-variant="ghost"
+                                    on:click=move |_| fetch_channels()
+                                >
+                                    <Icon name=IconName::RefreshCw class="af-icon--sm" />
+                                    <span>"Retry"</span>
+                                </button>
+                            </Callout>
+                        }
+                        .into_any(),
+                        ChannelListState::Ready => ().into_any(),
+                    }}
                     <For
                         each=move || channels.get()
                         key=|ch| (ch.slug.clone(), ch.name.clone(), ch.icon.clone(), ch.description.clone())
@@ -6664,13 +6700,13 @@ mod tests {
     use mchub_models::{ChannelSummary, ChatMessage, UserSummary, MAX_SEARCH_QUERY_CHARS};
 
     use super::{
-        apply_search_page, channel_jump_target, classify_search_error, classify_search_hit,
-        excerpt_around_match, extract_discuss_thread_id, extract_retry_seconds,
-        format_search_count_summary, mask_spoilers_for_snippet, next_thread_limit,
-        primary_jump_target, resolve_search_channel_meta, search_result_step,
+        apply_search_page, channel_jump_target, channel_list_state, classify_search_error,
+        classify_search_hit, draft_channel, excerpt_around_match, extract_discuss_thread_id,
+        extract_retry_seconds, format_search_count_summary, mask_spoilers_for_snippet,
+        next_thread_limit, primary_jump_target, resolve_search_channel_meta, search_result_step,
         should_clear_stale_thread, split_highlight_spans, strip_thread_query, thread_jump_target,
-        ChatSearchError, SearchHitKind, SearchJumpTarget, SearchScope, INITIAL_THREAD_REPLY_LIMIT,
-        MAX_THREAD_REPLY_LIMIT,
+        ChannelListState, ChatSearchError, SearchHitKind, SearchJumpTarget, SearchScope,
+        INITIAL_THREAD_REPLY_LIMIT, MAX_THREAD_REPLY_LIMIT,
     };
     use crate::api::{build_chat_search_url, ApiErr, ChatSearchResponse, CHAT_SEARCH_MAX_OFFSET};
     use crate::icons::IconName;
@@ -7114,5 +7150,35 @@ mod tests {
         let unicode_spans = split_highlight_spans("İSTANBUL Café 🍿 千と千尋", "café İSTANBUL");
         assert!(unicode_spans.iter().any(|(s, hit)| s == "Café" && *hit));
         assert!(unicode_spans.iter().any(|(s, hit)| s == "İSTANBUL" && *hit));
+    }
+
+    #[test]
+    fn channel_list_says_when_it_could_not_load_and_keeps_a_loaded_list() {
+        let offline = || Some("Network request failed.".to_string());
+
+        assert_eq!(channel_list_state(false, None), ChannelListState::Loading);
+        assert_eq!(
+            channel_list_state(false, offline()),
+            ChannelListState::Failed("Network request failed.".to_string())
+        );
+        assert_eq!(channel_list_state(true, None), ChannelListState::Ready);
+        assert_eq!(
+            channel_list_state(true, offline()),
+            ChannelListState::Ready,
+            "a failed refresh keeps the list already on screen"
+        );
+    }
+
+    #[test]
+    fn draft_keeps_its_channel_until_the_real_list_can_be_checked() {
+        let list = [
+            sample_channel("general", "General", "hash", false),
+            sample_channel("movies", "Movies", "film", false),
+        ];
+
+        assert_eq!(draft_channel("movies", &[], false), "movies");
+        assert_eq!(draft_channel("movies", &list, true), "movies");
+        assert_eq!(draft_channel("live-tv", &list, true), "general");
+        assert_eq!(draft_channel("not a slug", &[], false), "tv");
     }
 }
