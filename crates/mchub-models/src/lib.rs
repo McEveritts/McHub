@@ -18,6 +18,7 @@ pub mod player;
 pub mod push_devices;
 pub mod s3_ops;
 pub mod syncplay;
+pub mod text;
 pub use epg::*;
 pub use player::*;
 pub mod requests;

@@ -496,11 +496,7 @@ const MONTHS: [&str; 12] = [
 
 /// Format an ISO date (`YYYY-MM-DD` or full ISO-8601) as `May 12, 2024`.
 pub(crate) fn format_air_date(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.len() < 10 {
-        return None;
-    }
-    let date_part = &trimmed[..10];
+    let date_part = raw.trim().get(..10)?;
     let mut parts = date_part.split('-');
     let year: u32 = parts.next()?.parse().ok()?;
     let month: usize = parts.next()?.parse().ok()?;
@@ -856,6 +852,7 @@ mod tests {
         );
         assert_eq!(format_air_date("2025-11-03"), Some("Nov 3, 2025".into()));
         assert_eq!(format_air_date("bad"), None);
+        assert_eq!(format_air_date("2024年5月12日"), None);
 
         // 100 min movie with 40 min watched -> 60 min remaining
         assert_eq!(
