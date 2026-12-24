@@ -11,6 +11,7 @@ export const API_VERSION = 3;
 
 const SHAKA_URL = "/player/vendor/shaka-player-5.3.8/shaka-player.compiled.js";
 const REEXTRACT_HEADER = "x-tube-reextract";
+const STREAM_PATH = "/api/hub/tube/s/";
 const HTTP_GONE = 410;
 const SHAKA_BAD_HTTP_STATUS = 1001;
 const SHAKA_VIDEO_ERROR = 3016;
@@ -123,6 +124,18 @@ function isExpiryError(err) {
     return false;
   }
   return Number(err.data[1]) === HTTP_GONE || headerValue(err.data[3], REEXTRACT_HEADER) === "1";
+}
+
+// All segments of a format are ranges of one address, and while Chromium waits for the answer to
+// one range it holds back requests for others at the same address, for up to 20 seconds. So each
+// range gets an address of its own; the server ignores the parameter. Shaka runs request filters
+// again before every retry.
+function separateRanges(request) {
+  const range = headerValue(request.headers, "range").replace("bytes=", "");
+  if (range) {
+    request.uris = request.uris.map((uri) =>
+      uri.includes(STREAM_PATH) && !uri.includes("?") ? `${uri}?r=${range}` : uri);
+  }
 }
 
 function fireExpired(player, reason, uri) {
@@ -390,6 +403,7 @@ export async function attachShaka(video, onError, onBuffering, onVariantChanged,
 
   const net = player.getNetworkingEngine();
   net.registerRequestFilter((_type, request, context) => {
+    separateRanges(request);
     if (context?.isPreload) {
       const state = playerState.get(player);
       request.uris.forEach((uri) => state?.preload && state.preloadUris.add(uri));
