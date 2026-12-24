@@ -32,6 +32,8 @@ pub struct Patience {
     open: Duration,
     /// Longest wait for the next bytes of a body.
     stall: Duration,
+    /// Longest wait for either when there is no other attempt left.
+    last: Duration,
     /// Pauses before another attempt after a failure.
     retry: &'static [Duration],
     /// The same when YouTube asks to slow down.
@@ -42,17 +44,19 @@ pub struct Patience {
 
 impl Patience {
     /// Somebody is waiting. A cold file takes YouTube up to half a second, so silence is mostly
-    /// a dead connection and a second one helps. When YouTube asks to slow down, the player is
-    /// told to wait.
+    /// a dead connection and a second one helps. That one gets the rest of the 8 seconds after
+    /// which the player gives up. When YouTube asks to slow down, the player is told to wait.
     pub const VIEWER: Self = Self {
         open: ms(2_500),
         stall: ms(1_500),
+        last: ms(5_000),
         retry: &[ms(100)],
         slow_down: &[],
         lenient: false,
     };
     /// Nobody is waiting yet: one attempt. A viewer who joins and sees it fail makes his own.
     pub const AHEAD: Self = Self {
+        last: ms(2_500),
         retry: &[],
         ..Self::VIEWER
     };
@@ -60,6 +64,7 @@ impl Patience {
     pub const ARCHIVE: Self = Self {
         open: ms(20_000),
         stall: ms(20_000),
+        last: ms(20_000),
         retry: &[ms(1_000), ms(4_000), ms(10_000)],
         slow_down: &[ms(5_000), ms(10_000), ms(15_000), ms(20_000), ms(25_000)],
         lenient: true,
@@ -359,7 +364,7 @@ impl Transfer {
             };
             let asked = Instant::now();
             let reply = tokio::time::timeout(
-                self.patience.open,
+                self.wait(self.patience.open),
                 self.upstream.request(&url, self.pos, chunk_end),
             )
             .await
@@ -415,6 +420,14 @@ impl Transfer {
         pause.filter(|_| self.reconnects < MAX_RECONNECTS)
     }
 
+    /// How long to wait for upstream when `usual` is right as long as another attempt is left.
+    fn wait(&self, usual: Duration) -> Duration {
+        match self.next_pause() {
+            Some(_) => usual,
+            None => self.patience.last,
+        }
+    }
+
     /// Counts a failed attempt and waits before the next one.
     async fn failed(&mut self, msg: &str) -> Result<(), MediaFetchError> {
         tracing::debug!(
@@ -438,13 +451,14 @@ impl Transfer {
 
     async fn next(&mut self) -> Option<Result<Bytes, MediaFetchError>> {
         while self.pos <= self.end {
+            let patience = self.wait(self.patience.stall);
             let Some(body) = self.body.as_mut() else {
                 if let Err(err) = self.fetch_chunk().await {
                     return Some(Err(err));
                 }
                 continue;
             };
-            let broken = match tokio::time::timeout(self.patience.stall, body.next()).await {
+            let broken = match tokio::time::timeout(patience, body.next()).await {
                 Ok(Some(Ok(mut bytes))) => {
                     let room = self.chunk_end + 1 - self.pos;
                     bytes.truncate(usize::try_from(room).unwrap_or(usize::MAX));
@@ -529,12 +543,16 @@ pub(super) mod fake {
         Unreachable,
         /// Never answers.
         Silent,
+        /// Answers after this long.
+        Late(Duration),
         /// Ends the body after this many bytes.
         Close(u64),
         /// Breaks the connection after this many bytes.
         Break(u64),
         /// Sends nothing more after this many bytes.
         Stall(u64),
+        /// Sends the rest this long after this many bytes.
+        Pause(u64, Duration),
         /// Declares and sends only this many bytes.
         Short(u64),
         /// Declares more than was asked for.
@@ -788,8 +806,11 @@ pub(super) mod fake {
                     content_type: Some(self.file(itag).format.mime_type.clone()),
                     body: futures::stream::empty().boxed(),
                 };
+                if let Step::Late(wait) = step {
+                    tokio::time::sleep(wait).await;
+                }
                 let (sent, then) = match step {
-                    Step::Serve | Step::Page => (wanted, None),
+                    Step::Serve | Step::Page | Step::Late(_) => (wanted, None),
                     Step::Unreachable => return Err("connection refused".into()),
                     Step::Silent => return std::future::pending().await,
                     Step::Status(status) => {
@@ -803,6 +824,14 @@ pub(super) mod fake {
                         Some(futures::stream::iter([Err("reset".into())]).boxed()),
                     ),
                     Step::Stall(n) => (n, Some(futures::stream::pending().boxed())),
+                    Step::Pause(n, wait) => {
+                        let rest = Bytes::from(self.file(itag).bytes(start + n, end));
+                        let rest = async move {
+                            tokio::time::sleep(wait).await;
+                            Ok(rest)
+                        };
+                        (n, Some(futures::stream::once(rest).boxed()))
+                    }
                     Step::Short(n) => {
                         reply.len = Some(n);
                         (n, None)
@@ -967,6 +996,25 @@ mod tests {
             assert!(matches!(failed, Err(MediaFetchError::Upstream(_))));
             assert_eq!(up.asked().len(), asked, "{step:?}");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_last_attempt_waits_for_a_slow_answer() {
+        let slow = ms(4_000);
+        for step in [Step::Late(slow), Step::Pause(700, slow)] {
+            let up = upstream();
+            up.script([step; 2]);
+            arrives(&up, (0, 9_999), MIB).await;
+            assert_eq!(up.asked().len(), 2, "{step:?}");
+        }
+
+        // The player gives up after 8 seconds without a byte.
+        let began = tokio::time::Instant::now();
+        let up = upstream();
+        up.script([Step::Silent; 2]);
+        let failed = fetch(&up, (0, 9_999), MIB, Patience::VIEWER).await;
+        assert!(matches!(failed, Err(MediaFetchError::Upstream(_))));
+        assert!(began.elapsed() < ms(8_000));
     }
 
     #[tokio::test]
