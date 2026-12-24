@@ -303,7 +303,8 @@ impl PolitenessGate {
     }
 
     /// Acquire a foreground slot and a rate token.
-    pub async fn foreground(&self) -> GatePermit {
+    #[cfg(test)]
+    async fn foreground(&self) -> GatePermit {
         self.queued(Lane::Foreground).await
     }
 
@@ -632,7 +633,8 @@ where
     }
 
     /// Number of keys with work in flight.
-    pub fn in_flight(&self) -> usize {
+    #[cfg(test)]
+    fn in_flight(&self) -> usize {
         self.inflight
             .lock()
             .unwrap_or_else(|e| e.into_inner())
