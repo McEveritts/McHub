@@ -21,3 +21,6 @@ js-sys.workspace = true
 gloo-timers.workspace = true
 gloo-events.workspace = true
 web-sys.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+rquickjs.workspace = true

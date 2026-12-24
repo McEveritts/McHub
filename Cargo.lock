@@ -1759,6 +1759,7 @@ dependencies = [
  "js-sys",
  "leptos",
  "mchub-models",
+ "rquickjs",
  "serde",
  "serde_json",
  "wasm-bindgen",

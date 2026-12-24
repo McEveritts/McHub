@@ -2,6 +2,10 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+// QuickJS is a native-only dev dependency.
+#[cfg(not(target_arch = "wasm32"))]
+mod startup_scripts;
+
 fn web_manifest_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
@@ -16,6 +20,20 @@ fn repo_root() -> PathBuf {
 fn read_mchub_css() -> String {
     let path = repo_root().join("styles/mchub.css");
     fs::read_to_string(&path).unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()))
+}
+
+fn read_repo_file(rel: &str) -> String {
+    let path = repo_root().join(rel);
+    fs::read_to_string(&path).unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()))
+}
+
+/// The text between the first `start` in `source` and the `end` that follows it.
+fn between<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
+    source
+        .split_once(start)
+        .and_then(|(_, rest)| rest.split_once(end))
+        .unwrap_or_else(|| panic!("expected text between `{start}` and `{end}`"))
+        .0
 }
 
 fn strip_css_comments(input: &str) -> String {
