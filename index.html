@@ -47,6 +47,11 @@
         function onError(event) {
           var source = event.target;
           if (source && source.tagName && source.type !== "module") return;
+          // A browser extension's own error says nothing about the app. Some of the app's errors
+          // name no file at all, so anything else counts.
+          var error = event.reason || event.error;
+          var where = [event.filename, error && error.stack].join(" ");
+          if (/-extension:|webkit-masked-url:/.test(where) && !where.includes(location.origin)) return;
           var boot = document.getElementById("mh-boot");
           if (!boot) return;
           stopWatching();

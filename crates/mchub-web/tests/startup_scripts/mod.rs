@@ -77,7 +77,7 @@ fn loading_page_after(saved_theme: &str, prefers_light: bool, elapsed_ms: u32) -
           fetched.push(`${{url}} ${{options.cache}}`);
           return url === "/boot.js" ? Promise.resolve({{}}) : Promise.reject(new TypeError("offline"));
         }};
-        globalThis.location = {{ reload: () => {{ reloads += 1; }} }};
+        globalThis.location = {{ origin: "https://hub.test", reload: () => {{ reloads += 1; }} }};
         globalThis.setTimeout = () => 1;
         globalThis.localStorage = {{
           getItem: (key) => (key === "mchub_theme" ? {saved_theme} : null),
@@ -139,6 +139,37 @@ fn loading_screen_says_so_when_the_app_cannot_start() {
     let page = loading_page("null", false);
     page.run(r#"fire("TrunkApplicationStarted", {}); fire("error", { target: globalThis });"#);
     assert_eq!(page.read(failed), "false", "the running app is not judged");
+}
+
+#[test]
+fn loading_screen_ignores_errors_of_browser_extensions() {
+    let own = "at init (https://hub.test/app.js:1:1)";
+    for (event, failed) in [
+        ("error: {}, filename: 'chrome-extension://a/b.js'", "false"),
+        ("reason: { stack: 'f@moz-extension://a/b.js:1:1' }", "false"),
+        (
+            "reason: { stack: '@webkit-masked-url://hidden/:1:1' }",
+            "false",
+        ),
+        // Firefox and Safari name no file when the WASM download is cut off.
+        ("reason: { stack: '' }", "true"),
+        ("reason: undefined", "true"),
+        // The app's download failed inside an extension that wraps `fetch`.
+        (
+            &format!("reason: {{ stack: 'at chrome-extension://a/b.js:1:1 {own}' }}"),
+            "true",
+        ),
+    ] {
+        let page = loading_page("null", false);
+        page.run(&format!(
+            r#"fire("error", {{ target: globalThis, {event} }})"#
+        ));
+        assert_eq!(
+            page.read(r#"nodes["mh-boot"].classes.includes("mh-boot--failed")"#),
+            failed,
+            "{event}"
+        );
+    }
 }
 
 #[test]
