@@ -119,9 +119,13 @@ export function playerVideo(page: Page) {
   return page.getByRole('main').locator('video');
 }
 
+/** The YouTube player, which stays on the page while people browse. */
+export function youtubePlayer(page: Page) {
+  return page.getByLabel('YouTube player');
+}
+
 /** Passes once the clip is really moving, not merely loaded. */
-export async function expectPlaying(page: Page) {
-  const video = playerVideo(page);
+export async function expectPlaying(page: Page, video = playerVideo(page)) {
   const position = () => video.evaluate((el: HTMLVideoElement) => el.currentTime);
   await expect(video).toHaveJSProperty('paused', false);
   const start = await position();
