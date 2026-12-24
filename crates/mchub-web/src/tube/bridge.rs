@@ -180,6 +180,31 @@ pub struct ShakaLoad {
     pub live: bool,
 }
 
+impl ShakaLoad {
+    /// Equal for loads that need the same data. Where playback starts is left out: a video that
+    /// was loaded ahead can start anywhere.
+    fn key(&self) -> String {
+        let Self {
+            url,
+            mime,
+            start: _,
+            max_height,
+            codec,
+            audio_lang,
+            audio_label,
+            live,
+        } = self;
+        format!("{url} {mime} {max_height} {codec} {audio_lang:?} {audio_label:?} {live}")
+    }
+
+    /// What the bridge reads.
+    pub fn to_json(&self) -> String {
+        let mut options = serde_json::to_value(self).unwrap_or_default();
+        options["key"] = self.key().into();
+        options.to_string()
+    }
+}
+
 /// The seekable window of the loaded stream.
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
 pub struct ShakaWindow {
@@ -565,12 +590,11 @@ impl ShakaPlayer {
     }
 
     /// Loads a stream (unloading the previous one first), using what [`ShakaPlayer::preload`]
-    /// already fetched for the same address.
+    /// already fetched for the same address and settings.
     pub async fn load(&self, options: &ShakaLoad) -> Result<(), ShakaErrorInfo> {
         #[cfg(target_arch = "wasm32")]
         {
-            let json = serde_json::to_string(options).unwrap_or_default();
-            let promise = ffi::load_shaka(&self.handle, &json);
+            let promise = ffi::load_shaka(&self.handle, &options.to_json());
             match wasm_bindgen_futures::JsFuture::from(promise).await {
                 Ok(answer) => match answer.as_string().as_deref() {
                     Some("") => Ok(()),
@@ -598,8 +622,7 @@ impl ShakaPlayer {
     pub fn preload(&self, options: &ShakaLoad) {
         #[cfg(target_arch = "wasm32")]
         {
-            let json = serde_json::to_string(options).unwrap_or_default();
-            ffi::preload_shaka(&self.handle, &json);
+            ffi::preload_shaka(&self.handle, &options.to_json());
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -1153,9 +1176,8 @@ mod tests {
         assert_eq!(ShakaExpiryReason::parse("???"), ShakaExpiryReason::Gone);
     }
 
-    #[test]
-    fn load_options_use_the_names_the_bridge_reads() {
-        let json = serde_json::to_value(ShakaLoad {
+    fn load() -> ShakaLoad {
+        ShakaLoad {
             url: "/m.mpd".into(),
             mime: "application/dash+xml",
             start: 12.5,
@@ -1164,8 +1186,12 @@ mod tests {
             audio_lang: "en".into(),
             audio_label: "English".into(),
             live: true,
-        })
-        .unwrap();
+        }
+    }
+
+    #[test]
+    fn load_options_use_the_names_the_bridge_reads() {
+        let json: serde_json::Value = serde_json::from_str(&load().to_json()).unwrap();
         for key in [
             "url",
             "mime",
@@ -1175,12 +1201,51 @@ mod tests {
             "audioLang",
             "audioLabel",
             "live",
+            "key",
         ] {
             assert!(json.get(key).is_some(), "{key}");
             assert!(
                 include_str!("../../js/tube-bridge.js").contains(&format!("options.{key}")),
                 "{key} is not read by the bridge"
             );
+        }
+    }
+
+    #[test]
+    fn a_video_loaded_ahead_is_only_used_with_the_same_settings() {
+        let ahead = load();
+        let elsewhere = ShakaLoad {
+            start: 0.0,
+            ..load()
+        };
+        assert_eq!(elsewhere.key(), ahead.key(), "it can start anywhere");
+        for changed in [
+            ShakaLoad {
+                url: "/other.mpd".into(),
+                ..load()
+            },
+            ShakaLoad {
+                codec: "h264",
+                ..load()
+            },
+            ShakaLoad {
+                audio_lang: "de".into(),
+                ..load()
+            },
+            ShakaLoad {
+                audio_label: "Commentary".into(),
+                ..load()
+            },
+            ShakaLoad {
+                max_height: 480,
+                ..load()
+            },
+            ShakaLoad {
+                live: false,
+                ..load()
+            },
+        ] {
+            assert_ne!(changed.key(), ahead.key(), "{changed:?}");
         }
     }
 

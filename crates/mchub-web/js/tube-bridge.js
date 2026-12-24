@@ -42,7 +42,7 @@ let emptyVttUrl = "";
 // Per-player bridge state. Never exposed to Rust.
 //   onExpired, expiredFired: callback and its once-per-load latch
 //   starting: the startup thresholds are still in force
-//   preload: { url, manager } of the video expected next
+//   preload: { key, manager } of the video expected next
 //   preloadUris: requests made for it, whose failures must not touch what is playing
 const playerState = new WeakMap();
 
@@ -427,7 +427,8 @@ export async function attachShaka(video, onError, onBuffering, onVariantChanged,
   return player;
 }
 
-// `optionsJson`: { url, mime, start, maxHeight, codec, audioLang, audioLabel, live }.
+// `optionsJson`: { url, mime, start, maxHeight, codec, audioLang, audioLabel, live, key }, where
+// `key` is equal for loads that differ only in where they start.
 // Resolves to "" once loaded, or to the error as JSON.
 export async function loadShaka(player, optionsJson) {
   const options = JSON.parse(optionsJson);
@@ -436,7 +437,7 @@ export async function loadShaka(player, optionsJson) {
   if (state) {
     state.expiredFired = false;
     state.liveEnd = 0;
-    if (state.preload?.url === options.url) {
+    if (state.preload?.key === options.key) {
       const manager = state.preload.manager;
       state.preload = null;
       state.preloadUris.clear();
@@ -472,7 +473,7 @@ export async function loadShaka(player, optionsJson) {
 export function preloadShaka(player, optionsJson) {
   const state = playerState.get(player);
   const options = JSON.parse(optionsJson);
-  if (!state || state.preload?.url === options.url || Number(player.getLoadMode?.()) !== LOAD_MODE_MEDIA_SOURCE) {
+  if (!state || state.preload?.key === options.key || Number(player.getLoadMode?.()) !== LOAD_MODE_MEDIA_SOURCE) {
     return;
   }
   dropPreload(state);
@@ -490,7 +491,7 @@ export function preloadShaka(player, optionsJson) {
   config.preferredVideo = wanted.preferredVideo;
   const start = Number(options.start);
   // The entry exists before the first request, so the request filter recognises it.
-  state.preload = { url: options.url, manager: Promise.resolve(null) };
+  state.preload = { key: options.key, manager: Promise.resolve(null) };
   state.preload.manager = player
     .preload(options.url, Number.isFinite(start) && start > 0 ? start : null, options.mime || undefined, config)
     .catch(() => null);
