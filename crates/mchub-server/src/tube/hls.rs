@@ -31,7 +31,7 @@ use mchub_models::is_valid_yt_video_id;
 use mchub_youtube::hls::manifest_url_value;
 use mchub_youtube::{
     validate_hls_manifest_url, ExtractedWatch, HlsContainer, HlsKind, HlsMaster, HlsMedia,
-    HlsRendition, SingleFlight, YouTubeEngine, YouTubeError,
+    HlsRendition, Lane, SingleFlight, YouTubeEngine, YouTubeError,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -192,10 +192,16 @@ impl HlsUpstream for EngineUpstream {
     ) -> BoxFuture<'static, Result<HlsLocation, MediaFetchError>> {
         let engine = self.0.clone();
         async move {
-            let watch = engine
-                .extract_watch(&video_id, renew)
-                .await
-                .map_err(fetch_error)?;
+            let found = if renew {
+                engine.extract_watch(&video_id, true).await
+            } else if let Some(known) = engine.cached_watch(&video_id) {
+                // Asking the engine would tell it that somebody opens the video, but this may
+                // be part of a guess.
+                Ok(known)
+            } else {
+                engine.extract_play(&video_id, Lane::Playback).await
+            };
+            let watch = found.map_err(fetch_error)?;
             // A broadcast that ended may come back without HLS: the player has to open it anew.
             let url = watch
                 .player
@@ -1292,6 +1298,7 @@ mod tests {
     use crate::tube::service::AuthLite;
     use axum::http::Request;
     use mchub_models::UserSummary;
+    use mchub_youtube::innertube::transport::{HttpReply, HttpRequest, Transport};
     use tower::ServiceExt;
 
     const VIDEO: &str = "liveVideo01";
@@ -1809,6 +1816,95 @@ mod tests {
         hub.broadcast(VIDEO, Some(RUN));
         tokio::time::sleep(SWEEP_EVERY * 3).await;
         assert_eq!(count(), 1, "only the one in use is left");
+    }
+
+    // ---- Finding a broadcast --------------------------------------------------------------
+
+    /// Knows broadcasts that only HLS can play. What else belongs to their pages never arrives.
+    #[derive(Default)]
+    struct SlowPages {
+        asked: Mutex<Vec<String>>,
+    }
+
+    impl Transport for SlowPages {
+        fn send(
+            &self,
+            request: HttpRequest,
+        ) -> BoxFuture<'static, Result<HttpReply, YouTubeError>> {
+            let path = request.url.split('?').next().unwrap();
+            let endpoint = path.rsplit('/').next().unwrap().to_string();
+            lock(&self.asked).push(endpoint.clone());
+            async move {
+                if endpoint != "player" {
+                    futures::future::pending::<()>().await;
+                }
+                let id = request.body.unwrap()["videoId"].clone();
+                let url = format!(
+                    "https://manifest.googlevideo.com/api/manifest/hls_variant/expire/{}/id/{}.1/file/index.m3u8",
+                    now_unix() + 20_000,
+                    id.as_str().unwrap()
+                );
+                let answer = serde_json::json!({
+                    "playabilityStatus": {"status": "OK"},
+                    "videoDetails": {
+                        "videoId": id, "title": "On air", "isLive": true, "isLiveContent": true,
+                        "channelId": "UCabcdefghijklmnopqrstuv", "author": "A channel",
+                    },
+                    "streamingData": {"expiresInSeconds": "21540", "hlsManifestUrl": url},
+                });
+                Ok(HttpReply {
+                    status: 200,
+                    body: answer.to_string().into(),
+                })
+            }
+            .boxed()
+        }
+    }
+
+    fn slow_pages() -> (Arc<SlowPages>, YouTubeEngine) {
+        let youtube = Arc::new(SlowPages::default());
+        let engine =
+            YouTubeEngine::with_transport(Default::default(), Arc::clone(&youtube) as _).unwrap();
+        let visitor = engine.visitor_session();
+        assert!(visitor.seed_visitor_data("CgtWaXNpdG9yMTIz", chrono::Utc::now()));
+        (youtube, engine)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_broadcast_starts_without_the_rest_of_its_page() {
+        let (youtube, engine) = slow_pages();
+        let upstream = EngineUpstream(engine);
+        let begun = tokio::time::Instant::now();
+        let at = upstream.locate(VIDEO.into(), false).await.unwrap();
+        assert_eq!(begun.elapsed(), Duration::ZERO);
+        assert!(at.url.path().contains(VIDEO));
+        upstream.locate(VIDEO.into(), false).await.unwrap();
+        assert_eq!(begun.elapsed(), Duration::ZERO);
+        let players = lock(&youtube.asked)
+            .iter()
+            .filter(|a| *a == "player")
+            .count();
+        assert_eq!(players, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_guess_about_a_broadcast_remains_a_guess() {
+        let (youtube, engine) = slow_pages();
+        let upstream = EngineUpstream(engine.clone());
+        let mut made = 0;
+        for n in 0..20 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let id = format!("liveGuess{n:02}");
+            if engine.extract_play(&id, Lane::Likely).await.is_ok() {
+                made += 1;
+                upstream.locate(id, false).await.unwrap();
+            }
+        }
+        assert!(
+            (8..=10).contains(&made),
+            "wrong guesses are limited: {made}"
+        );
+        assert!(lock(&youtube.asked).iter().all(|asked| asked == "player"));
     }
 
     // ---- HTTP -----------------------------------------------------------------------------

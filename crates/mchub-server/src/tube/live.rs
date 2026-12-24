@@ -27,7 +27,7 @@ use broadcast::{delay_ms, Broadcast, CAPTION_MIME};
 use chrono::SecondsFormat;
 use futures::StreamExt;
 use mchub_models::TubeLiveInfo;
-use mchub_youtube::ExtractedWatch;
+use mchub_youtube::{ExtractedWatch, Lane};
 use origin::{Representation, Source, YouTubeOrigin};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -244,7 +244,7 @@ async fn authorize(
             let watch = state
                 .tube
                 .engine
-                .extract_watch(&token.vid, false)
+                .extract_play(&token.vid, Lane::Playback)
                 .await
                 .map_err(|e| map_yt_error(e).into_response())?;
             broadcast_of(state, &watch)

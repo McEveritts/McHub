@@ -4,8 +4,8 @@ mod extract;
 
 use crate::clients::{ClientProfile, ClientRegistry, ClientRole, DEFAULT_PLAYER_CHAIN};
 use crate::egress::{
-    build_innertube_client, build_media_client, build_playlist_client, validate_caption_url,
-    validate_hls_manifest_url, EgressFamily,
+    build_innertube_client, build_media_client, build_offline_client, build_playlist_client,
+    validate_caption_url, validate_hls_manifest_url, EgressFamily,
 };
 use crate::error::{most_severe, YouTubeError};
 use crate::formats::{
@@ -397,12 +397,6 @@ fn find_format(player: &ExtractedPlayer, itag: u32, xtags_hash: &str) -> Option<
         .cloned()
 }
 
-/// When the `/player` response behind `player` was received.
-fn minted_at(player: &ExtractedPlayer) -> DateTime<Utc> {
-    let lifetime = player.expires_in_secs.min(86_400) as i64;
-    player.expires_at - chrono::Duration::seconds(lifetime)
-}
-
 fn url_still_fresh(format: &MediaFormat) -> bool {
     match format.url_expiry() {
         Some(exp) => exp > Utc::now().timestamp() + MIN_URL_LIFETIME_SECS,
@@ -479,14 +473,30 @@ fn append_note(note: &mut Option<String>, text: String) {
 impl YouTubeEngine {
     /// Build the engine (no network I/O happens here).
     pub fn new(config: YouTubeEngineConfig) -> Result<Self, YouTubeError> {
-        let http = build_innertube_client(config.egress_family)?;
-        Self::with_transport(config, Arc::new(HttpTransport(http)))
+        let family = config.egress_family;
+        Self::build(
+            config,
+            Arc::new(HttpTransport(build_innertube_client(family)?)),
+            build_media_client(family)?,
+            build_playlist_client(family)?,
+        )
     }
 
-    /// An engine that sends its InnerTube requests through `transport`.
+    /// An engine for tests, with a scripted YouTube behind `transport`. Media and playlists do
+    /// not go through it and are out of reach, so such an engine never opens a connection.
     pub fn with_transport(
         config: YouTubeEngineConfig,
         transport: Arc<dyn Transport>,
+    ) -> Result<Self, YouTubeError> {
+        let offline = build_offline_client()?;
+        Self::build(config, transport, offline.clone(), offline)
+    }
+
+    fn build(
+        config: YouTubeEngineConfig,
+        transport: Arc<dyn Transport>,
+        media_http: reqwest::Client,
+        playlist_http: reqwest::Client,
     ) -> Result<Self, YouTubeError> {
         let registry = ClientRegistry::load(config.clients_override_file.as_deref())?;
         let gate = Arc::new(PolitenessGate::new(
@@ -498,8 +508,6 @@ impl YouTubeEngine {
         }
         gate.register_client(&registry.metadata_profile()?.key);
         let visitor = Arc::new(VisitorSessionManager::new());
-        let media_http = build_media_client(config.egress_family)?;
-        let playlist_http = build_playlist_client(config.egress_family)?;
         let mut jsc = JscSolver::new(config.jsc_mode)?;
         if let Some(exe) = &config.jsc_worker_exe {
             jsc = jsc.with_worker_exe(exe.clone());
@@ -925,10 +933,13 @@ impl YouTubeEngine {
         let Some(player) = self.player_behind(video_id, client, format) else {
             return;
         };
+        let Some(session_at) = player.session_at else {
+            return;
+        };
         match self
             .inner
             .visitor
-            .note_media_refused(minted_at(&player), Utc::now())
+            .note_media_refused(session_at, Utc::now())
         {
             MediaRefusal::EarlierSession => {}
             MediaRefusal::Rotating => {
@@ -959,8 +970,9 @@ impl YouTubeEngine {
         if self.inner.visitor.is_media_proven() {
             return;
         }
-        if let Some(player) = self.player_behind(video_id, client, format) {
-            self.inner.visitor.note_media_served(minted_at(&player));
+        let player = self.player_behind(video_id, client, format);
+        if let Some(session_at) = player.and_then(|p| p.session_at) {
+            self.inner.visitor.note_media_served(session_at);
         }
     }
 
@@ -1273,7 +1285,8 @@ impl YouTubeEngine {
             lane: Lane::Foreground,
             clock: None,
         };
-        self.inner.api.call(call, |json| json).await
+        let answer = self.inner.api.call(call, |json| json).await?;
+        Ok(answer.value)
     }
 
     /// Current player build id + STS for a variant (probe / diagnostics).
@@ -1407,7 +1420,7 @@ impl EngineInner {
         match self.api.call(call, read).await {
             Ok(answer) => {
                 self.gate.record_success(&web.key);
-                Ok(answer)
+                Ok(answer.value)
             }
             Err(err) => {
                 self.note_client_error(&web.key, &err);
@@ -1512,7 +1525,7 @@ impl EngineInner {
     }
 
     /// One `/player` extraction with one client (no fallback). `clock` starts when the client
-    /// is asked, or right away if it takes more than its answer to extract the video.
+    /// is asked.
     async fn extract_player_for(
         &self,
         video_id: &str,
@@ -1520,9 +1533,6 @@ impl EngineInner {
         lane: Lane,
         clock: Option<&AttemptClock>,
     ) -> Result<ExtractedPlayer, YouTubeError> {
-        if let Some(clock) = clock.filter(|_| profile.needs_js || profile.needs_pot) {
-            clock.start();
-        }
         let registry = self.registry();
         let web = registry.metadata_profile()?.clone();
         if profile.needs_pot && self.pot.is_none() {
@@ -1550,9 +1560,10 @@ impl EngineInner {
 
         let (player_pot, gvs_pot) = match (&self.pot, profile.needs_pot) {
             (Some(pot), true) => {
-                let visitor = self.api.visitor_data(&web).await.ok_or_else(|| {
+                let session = self.api.visitor_session(&web).await.ok_or_else(|| {
                     YouTubeError::PotUnavailable("no visitorData to bind a GVS token".into())
                 })?;
+                let visitor = session.visitor_data;
                 let ctx = profile.context_json(self.api.hl(), self.api.gl(), Some(&visitor));
                 let gvs = pot.get_pot(&visitor, Some(&ctx)).await;
                 match &gvs {
@@ -1579,14 +1590,15 @@ impl EngineInner {
             clock,
         };
         let id = video_id.to_string();
-        let parsed = self
+        let answer = self
             .api
             .call(call, move |json| {
                 check_playability(&json)?;
                 parse_player_response(&json, &id)
             })
             .await
-            .map_err(|e| client_rejection(&profile.key, e))??;
+            .map_err(|e| client_rejection(&profile.key, e))?;
+        let parsed = answer.value?;
 
         let n = parsed.n_challenges();
         let sig = parsed.sig_challenges();
@@ -1626,6 +1638,7 @@ impl EngineInner {
             hls_manifest_url: parsed.hls_manifest_url,
             expires_at,
             expires_in_secs: parsed.expires_in_secs,
+            session_at: answer.session_at,
             client_used: profile.key.clone(),
             is_live: parsed.is_live,
             is_upcoming: parsed.is_upcoming,
@@ -2046,10 +2059,12 @@ mod tests {
         )
         .expect("format")
         .format;
+        let session = engine.visitor_session().snapshot();
         let player = ExtractedPlayer {
             formats: vec![format.clone()],
             expires_at: Utc::now() + chrono::Duration::seconds(21_600),
             expires_in_secs: 21_600,
+            session_at: session.map(|s| s.updated_at),
             client_used: client.into(),
             ..Default::default()
         };

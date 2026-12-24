@@ -7,9 +7,10 @@ use crate::config::Config;
 use crate::tube::media_cache::MediaCache;
 use bytes::Bytes;
 use futures::future::BoxFuture;
-use mchub_models::TubeVideoSummary;
+use mchub_models::{TubeVideoSummary, UserSummary};
+use mchub_youtube::innertube::transport::{HttpReply, HttpRequest, Transport};
 use mchub_youtube::live::LiveCaption;
-use mchub_youtube::{ClientProfile, ClientRegistry, ExtractedPlayer, YouTubeError};
+use mchub_youtube::{ClientProfile, ClientRegistry, ExtractedPlayer, YouTubeEngine, YouTubeError};
 use serde_json::json;
 use std::net::SocketAddr;
 use tokio::sync::watch;
@@ -628,6 +629,82 @@ async fn the_hub_keeps_one_view_per_run_and_forgets_the_oldest() {
     }
     assert_eq!(hub.lock().len(), MAX_BROADCASTS);
     assert!(hub.get(VIDEO).is_none() && hub.get("video127").is_some());
+}
+
+/// Knows one broadcast. What else belongs to its page never arrives.
+struct SlowPage;
+
+impl Transport for SlowPage {
+    fn send(&self, request: HttpRequest) -> BoxFuture<'static, Result<HttpReply, YouTubeError>> {
+        Box::pin(async move {
+            if !request.url.contains("/player?") {
+                std::future::pending::<()>().await;
+            }
+            let expire = now_unix() + 20_000;
+            let format = |itag: u32, mime: &str| {
+                json!({
+                    "itag": itag, "mimeType": mime, "bitrate": 100_000, "height": 720,
+                    "url": format!("https://rr1---sn-x.googlevideo.com/videoplayback?id={VIDEO}.1&expire={expire}&itag={itag}"),
+                    "targetDurationSec": 5.0, "maxDvrDurationSec": 43_200.0,
+                })
+            };
+            let answer = json!({
+                "playabilityStatus": {"status": "OK"},
+                "videoDetails": {
+                    "videoId": VIDEO, "title": "On air", "isLive": true, "isLiveContent": true,
+                    "channelId": "UCabcdefghijklmnopqrstuv", "author": "A channel",
+                },
+                "streamingData": {
+                    "expiresInSeconds": "21540",
+                    "adaptiveFormats": [
+                        format(136, "video/mp4; codecs=\"avc1.4d401f\""),
+                        format(140, "audio/mp4; codecs=\"mp4a.40.2\""),
+                    ],
+                },
+            });
+            Ok(HttpReply {
+                status: 200,
+                body: answer.to_string().into(),
+            })
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_forgotten_broadcast_goes_on_without_the_rest_of_its_page() {
+    let temp = tempfile::tempdir().unwrap();
+    let addr = "127.0.0.1:0".parse().unwrap();
+    let config = Config::default_for_tests(addr, temp.path().join("data"), temp.path().into());
+    let engine = YouTubeEngine::with_transport(Default::default(), Arc::new(SlowPage)).unwrap();
+    let visitor = engine.visitor_session();
+    assert!(visitor.seed_visitor_data("CgtWaXNpdG9yMTIz", chrono::Utc::now()));
+    let state = AppState::with_youtube(config, Some(engine)).unwrap();
+    let engine = &state.tube.engine;
+    let watch = engine.extract_play(VIDEO, Lane::Playback).await.unwrap();
+    let url = manifest_url(&state, "ann", &watch).unwrap();
+    let sealed = url.split('/').rev().nth(1).unwrap();
+
+    // Both the view and the extraction are gone, as after a restart.
+    state.tube.live.lock().clear();
+    tokio::time::sleep(Duration::from_secs(3600)).await;
+    assert!(engine.cached_watch(VIDEO).is_none());
+
+    let ann = TubeAuthUser {
+        user_id: "ann".into(),
+        token_hash: String::new(),
+        user: UserSummary {
+            id: "ann".into(),
+            username: "ann".into(),
+            display_name: "Ann".into(),
+            is_admin: false,
+            has_avatar: false,
+            avatar_url: None,
+        },
+    };
+    let begun = tokio::time::Instant::now();
+    let found = authorize(&state, &ann, sealed).await;
+    assert!(found.is_ok_and(|(_, broadcast)| broadcast.video_id == VIDEO));
+    assert_eq!(begun.elapsed(), Duration::ZERO);
 }
 
 #[tokio::test]

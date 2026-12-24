@@ -10,6 +10,7 @@ use super::media_cache::{Intent, MediaFetchError, Upstream};
 use super::now_unix;
 use super::ranges::MediaFile;
 use super::relay::{Relay, Wanted};
+use super::routes::admit_extraction;
 use super::service::{blocking, TubeAuthUser, TubeStreamBusy, TubeStreamPermit};
 use crate::crypto::Crypto;
 use crate::error::{ApiError, ApiResult};
@@ -517,7 +518,7 @@ fn vtt_response(body: Bytes) -> Response {
 /// `GET /api/hub/tube/captions/{video_id}/{lang}[?auto=1]`: normalized WebVTT.
 pub async fn captions_handler(
     State(state): State<Arc<AppState>>,
-    _auth: TubeAuthUser,
+    auth: TubeAuthUser,
     Path((video_id, lang)): Path<(String, String)>,
     Query(query): Query<CaptionQuery>,
 ) -> ApiResult<Response> {
@@ -537,6 +538,7 @@ pub async fn captions_handler(
             return Ok(vtt_response(Bytes::from_static(asset.bytes)));
         }
     }
+    admit_extraction(&state, &auth.user_id, &video_id, false)?;
     let engine = &state.tube.engine;
     let watch = engine
         .extract_play(&video_id, Lane::Playback)

@@ -14,6 +14,7 @@ use reqwest::{Method, StatusCode};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
@@ -21,6 +22,8 @@ use tokio::sync::watch;
 
 const VID: &str = "AbCdEfGhIjK";
 const RELATED: &str = "ZyXwVuTsRqP";
+/// A broadcast that only HLS can play.
+const ON_AIR: &str = "OnAirNowXyz";
 
 /// Answers at once and keeps a list of what it was asked.
 #[derive(Default)]
@@ -41,6 +44,7 @@ impl Transport for FakeYouTube {
         let endpoint = path.rsplit('/').next().unwrap_or_default().to_string();
         let body = request.body.unwrap_or_default();
         let answer = match endpoint.as_str() {
+            "player" if body["videoId"] == ON_AIR => on_air().to_string(),
             "player" => player(body["videoId"].as_str().unwrap()).to_string(),
             "next" => include_str!("../../mchub-youtube/tests/fixtures/next.json").to_string(),
             "timedtext" => "WEBVTT\n\n00:00.000 --> 00:01.000\nHello\n".to_string(),
@@ -90,11 +94,22 @@ fn player(video_id: &str) -> Value {
     })
 }
 
+fn on_air() -> Value {
+    let mut answer = player(ON_AIR);
+    answer["videoDetails"]["isLive"] = json!(true);
+    answer["streamingData"] = json!({
+        "expiresInSeconds": "21540",
+        "hlsManifestUrl": format!("https://manifest.googlevideo.com/api/manifest/hls_variant/id/{ON_AIR}.1/sig/SECRET/file/index.m3u8"),
+    });
+    answer
+}
+
 /// SponsorBlock, DeArrow and Return YouTube Dislike, which answer once `open` is set.
 #[derive(Clone)]
 struct Community {
     open: watch::Receiver<bool>,
     asked: Arc<Mutex<Vec<&'static str>>>,
+    sponsorblock_is_down: Arc<AtomicBool>,
 }
 
 impl Community {
@@ -112,14 +127,15 @@ impl Community {
         Router::new()
             .route(
                 "/api/skipSegments/{prefix}",
-                get(|State(me): State<Self>, Path(_): Path<String>| {
-                    me.answer(
-                        "segments",
-                        json!([{"videoID": VID, "segments": [{
-                            "segment": [10.0, 20.0], "UUID": "uuid-0001", "category": "sponsor",
-                            "actionType": "skip", "videoDuration": 213.0, "votes": 3,
-                        }]}]),
-                    )
+                get(|State(me): State<Self>, Path(_): Path<String>| async move {
+                    if me.sponsorblock_is_down.load(Ordering::SeqCst) {
+                        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+                    }
+                    let segments = json!([{"videoID": VID, "segments": [{
+                        "segment": [10.0, 20.0], "UUID": "uuid-0001", "category": "sponsor",
+                        "actionType": "skip", "videoDuration": 213.0, "votes": 3,
+                    }]}]);
+                    Ok(me.answer("segments", segments).await)
                 }),
             )
             .route(
@@ -142,6 +158,7 @@ struct TestServer {
     youtube: Arc<FakeYouTube>,
     community: watch::Sender<bool>,
     asked_community: Arc<Mutex<Vec<&'static str>>>,
+    sponsorblock_is_down: Arc<AtomicBool>,
     cookie: String,
     http: reqwest::Client,
     _temp: tempfile::TempDir,
@@ -157,9 +174,11 @@ async fn listen() -> (TcpListener, SocketAddr) {
 async fn spawn_server(community_answers: bool) -> TestServer {
     let (community, open) = watch::channel(community_answers);
     let asked_community = Arc::new(Mutex::new(Vec::new()));
+    let sponsorblock_is_down = Arc::new(AtomicBool::new(false));
     let services = Community {
         open,
         asked: asked_community.clone(),
+        sponsorblock_is_down: sponsorblock_is_down.clone(),
     };
     let (listener, addr) = listen().await;
     tokio::spawn(async move { axum::serve(listener, services.router()).await });
@@ -178,7 +197,6 @@ async fn spawn_server(community_answers: bool) -> TestServer {
     config.demo_mode = false;
     config.tube.sponsorblock_api_url = services_url.clone();
     config.tube.dearrow_api_url = services_url.clone();
-    let mut state = AppState::new(config).unwrap();
 
     let youtube = Arc::new(FakeYouTube::default());
     let engine_config = YouTubeEngineConfig {
@@ -190,10 +208,10 @@ async fn spawn_server(community_answers: bool) -> TestServer {
     assert!(engine
         .visitor_session()
         .seed_visitor_data("CgtWaXNpdG9yMTIz", now));
+    let mut state = AppState::with_youtube(config, Some(engine)).unwrap();
     {
         let app = Arc::get_mut(&mut state).expect("nothing else holds the state yet");
         let tube = Arc::get_mut(&mut app.tube).expect("nor the tube service");
-        tube.engine = engine;
         tube.branding = mchub_server::tube::dearrow::BrandingClient::new(
             reqwest::Client::new(),
             &services_url,
@@ -237,6 +255,7 @@ async fn spawn_server(community_answers: bool) -> TestServer {
         youtube,
         community,
         asked_community,
+        sponsorblock_is_down,
         cookie: format!("mchub_session={token}"),
         http: reqwest::Client::new(),
         _temp: temp,
@@ -361,6 +380,78 @@ async fn watch_does_not_wait_for_slow_community_services() {
 }
 
 #[tokio::test]
+async fn without_sponsorblock_the_other_services_are_still_heard() {
+    let server = spawn_server(false).await;
+    server.sponsorblock_is_down.store(true, Ordering::SeqCst);
+    let watch: TubeWatchResponse = server.get_json(&format!("/api/hub/tube/watch/{VID}")).await;
+    assert!(watch.extras_pending && watch.dislike_count.is_none());
+
+    server.community.send_replace(true);
+    let path = format!("/api/hub/tube/segments/{VID}");
+    let rest: TubeSegmentsResponse = server.get_json(&path).await;
+    assert!(rest.segments_missing && rest.segments.is_empty());
+    assert_eq!(rest.dislike_count, Some(42));
+    assert_eq!(rest.dearrow_title.as_deref(), Some("A better title"));
+
+    // The page asks again, and gets the segments once they can be had.
+    server.sponsorblock_is_down.store(false, Ordering::SeqCst);
+    let all: TubeSegmentsResponse = server.get_json(&path).await;
+    assert!(!all.segments_missing);
+    assert_eq!((all.segments.len(), all.dislike_count), (1, Some(42)));
+}
+
+#[tokio::test]
+async fn one_person_can_only_have_so_many_videos_extracted() {
+    let server = spawn_server(true).await;
+    let get = |path: String| {
+        let request = server.request(Method::GET, &format!("/api/hub/tube/{path}"));
+        async { request.send().await.unwrap() }
+    };
+    let limiter = &server.state.tube.extraction_limiter;
+    for _ in 0..58 {
+        limiter.record("u1");
+    }
+    // Whatever is asked about a video that is known costs nothing.
+    let known = [
+        format!("play/{VID}"),
+        format!("watch/{VID}"),
+        format!("watch/{VID}/manifest.mpd"),
+        format!("captions/{VID}/en"),
+    ];
+    for path in known.iter().cycle().take(12) {
+        assert_eq!(get(path.clone()).await.status(), StatusCode::OK, "{path}");
+    }
+    // A player whose streams ran out gets new ones.
+    let refresh = format!("watch/{VID}?refresh=1");
+    assert_eq!(get(refresh.clone()).await.status(), StatusCode::OK);
+    assert_eq!(server.youtube.count("player"), 2);
+
+    for path in [
+        refresh,
+        "play/AbCdEfGhIj0".into(),
+        "watch/AbCdEfGhIj0".into(),
+        "watch/AbCdEfGhIj0/manifest.mpd".into(),
+        "captions/AbCdEfGhIj0/en".into(),
+    ] {
+        let resp = get(path.clone()).await;
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS, "{path}");
+        let wait: u64 = resp.headers()["retry-after"]
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((1..=60).contains(&wait), "{wait}");
+        let error: Value = resp.json().await.unwrap();
+        assert_eq!(error["code"], "too_many_requests");
+    }
+    assert_eq!(server.youtube.count("player"), 2);
+    for path in known {
+        assert_eq!(get(path.clone()).await.status(), StatusCode::OK, "{path}");
+    }
+    assert!(limiter.check_only("somebody else").is_ok());
+}
+
+#[tokio::test]
 async fn watch_brings_along_what_answers_in_time() {
     let server = spawn_server(true).await;
     let path = format!("/api/hub/tube/watch/{VID}");
@@ -412,6 +503,42 @@ async fn prefetching_yields_under_pressure_and_is_for_viewers_only() {
     assert_eq!(server.prefetch(VID).await, StatusCode::FORBIDDEN);
     let play = server.request(Method::GET, &format!("/api/hub/tube/play/{VID}"));
     assert_eq!(play.send().await.unwrap().status(), StatusCode::FORBIDDEN);
+}
+
+/// Extraction, HLS and media all have to know the same videos.
+#[tokio::test]
+async fn every_part_talks_to_the_same_youtube() {
+    let server = spawn_server(true).await;
+    let path = format!("/api/hub/tube/play/{ON_AIR}");
+    let play: TubeWatchResponse = server.get_json(&path).await;
+    let master = play.hls_url.expect("only HLS can play it");
+    let resp = server.request(Method::GET, &master).send().await.unwrap();
+    // The address is known without another extraction; the playlist itself is out of reach.
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    let error = resp.text().await.unwrap();
+    assert!(
+        error.contains("https://manifest.googlevideo.com"),
+        "{error}"
+    );
+    assert!(!error.contains("SECRET"), "{error}");
+    assert_eq!(server.youtube.count("player"), 1);
+
+    let resp = server
+        .request(
+            Method::GET,
+            &format!("/api/hub/tube/watch/{VID}/manifest.mpd"),
+        )
+        .send();
+    let mpd = resp.await.unwrap().text().await.unwrap();
+    let media = mpd.split("<BaseURL>").nth(1).unwrap();
+    let media = media.split("</BaseURL>").next().unwrap();
+    let resp = server
+        .request(Method::GET, media)
+        .header(reqwest::header::RANGE, "bytes=0-99")
+        .send();
+    assert!(resp.await.unwrap().status().is_server_error());
+    // Only the relay renews an address it could not read from.
+    assert!(server.youtube.count("player") <= 3);
 }
 
 #[tokio::test]

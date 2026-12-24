@@ -666,6 +666,8 @@ pub struct TubeService {
     pub search_limiter: LoginRateLimiter,
     /// The page asks at most once for each list it shows, so nobody gets near this.
     pub branding_limiter: LoginRateLimiter,
+    /// Videos opened that nobody had opened lately.
+    pub extraction_limiter: LoginRateLimiter,
     pub sponsorblock_write_limiter: LoginRateLimiter,
     pub archive_slots: Arc<Semaphore>,
     /// Media bytes shared between viewers, rewinds and read-ahead.
@@ -764,13 +766,15 @@ fn wire_visitor_session(engine: &YouTubeEngine, cache: &TubeCache) {
 }
 
 impl TubeService {
-    /// Builds every component; performs no network I/O. The PO-token helper is only looked up
-    /// here: `pot_helper::run_pot_helper` starts it.
+    /// Builds every component around one engine: `engine`, or without it the one `config` asks
+    /// for. Performs no network I/O. The PO-token helper is only looked up here:
+    /// `pot_helper::run_pot_helper` starts it.
     pub fn new(
         config: &Config,
         db: Db,
         crypto: Crypto,
         http: reqwest::Client,
+        engine: Option<YouTubeEngine>,
     ) -> anyhow::Result<Self> {
         let tube_cfg = &config.tube;
         let cache = TubeCache::open(&config.data_dir)
@@ -779,13 +783,16 @@ impl TubeService {
         let thumbs = ThumbDiskCache::open(&config.data_dir)
             .context("Failed to open tube thumbnail cache")?;
         let pot_helper = PotHelperStatus::detect(config);
-        let engine = build_engine(&TubeConfig {
-            pot_provider_url: pot_helper
-                .ready()
-                .map(|h| h.url())
-                .or_else(|| tube_cfg.pot_provider_url.clone()),
-            ..tube_cfg.clone()
-        })?;
+        let engine = match engine {
+            Some(engine) => engine,
+            None => build_engine(&TubeConfig {
+                pot_provider_url: pot_helper
+                    .ready()
+                    .map(|h| h.url())
+                    .or_else(|| tube_cfg.pot_provider_url.clone()),
+                ..tube_cfg.clone()
+            })?,
+        };
         wire_visitor_session(&engine, &cache);
         if config.demo_mode {
             if let Err(err) = demo::seed_demo_branding(&cache) {
@@ -827,6 +834,7 @@ impl TubeService {
             feed_refresh_limiter: LoginRateLimiter::new(1, Duration::from_secs(60)),
             search_limiter: LoginRateLimiter::new(30, Duration::from_secs(60)),
             branding_limiter: LoginRateLimiter::new(120, Duration::from_secs(60)),
+            extraction_limiter: LoginRateLimiter::new(60, Duration::from_secs(60)),
             sponsorblock_write_limiter: LoginRateLimiter::new(15, Duration::from_secs(60)),
             archive_slots: Arc::new(Semaphore::new(TUBE_ARCHIVE_MAX_GLOBAL_CONCURRENT)),
             media,

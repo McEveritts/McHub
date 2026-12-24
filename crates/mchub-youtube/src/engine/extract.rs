@@ -16,6 +16,8 @@ use futures::stream::{FuturesUnordered, StreamExt};
 pub(super) const NEXT_PATIENCE: Duration = Duration::from_secs(4);
 /// How long `/next` metadata is reused when the streams of a video are extracted again.
 const NEXT_TTL: Duration = Duration::from_secs(30 * 60);
+/// The same for a video without comments: a premiere or broadcast gets them when it is over.
+const NEXT_WITHOUT_COMMENTS_TTL: Duration = Duration::from_secs(60);
 /// How long "this video cannot be played" is believed. Pressing play asks twice within a moment
 /// (once to start, once for the page), and so do the retries of a player that got the error.
 const REFUSAL_TTL: Duration = Duration::from_secs(10);
@@ -50,6 +52,12 @@ struct Attempt {
     patience: Duration,
 }
 
+impl Attempt {
+    fn is_late(&self) -> bool {
+        self.clock.elapsed() >= self.patience
+    }
+}
+
 impl ExtractedWatch {
     fn with_next(&self, next: &NextInfo) -> Self {
         let mut watch = self.clone();
@@ -70,6 +78,7 @@ impl ExtractedWatch {
         watch.player.hls_manifest_url = fresh.hls_manifest_url.clone();
         watch.player.expires_at = fresh.expires_at;
         watch.player.expires_in_secs = fresh.expires_in_secs;
+        watch.player.session_at = fresh.session_at;
         watch.selection = select_formats(&watch.player.formats, max_height);
         watch.audio_tracks = watch.selection.audio_tracks();
         watch.qualities = watch.selection.qualities();
@@ -172,6 +181,13 @@ impl YouTubeEngine {
     /// The cached watch, complete or not.
     pub fn cached_watch(&self, video_id: &str) -> Option<Arc<ExtractedWatch>> {
         self.inner.watches.get(&video_id.to_string())
+    }
+
+    /// Whether [`Self::extract_play`] would ask YouTube for this video, rather than know it or
+    /// join somebody who is asking already.
+    pub fn needs_extraction(&self, video_id: &str) -> bool {
+        let inner = &self.inner;
+        inner.known(video_id).is_none() && !inner.play_flight.is_running(&video_id.to_string())
     }
 
     /// Housekeeping that would otherwise be done in a viewer's request. Call it at startup and
@@ -295,7 +311,11 @@ impl EngineInner {
                 return Ok(next);
             }
             let next = Arc::new(inner.fetch_next(&vid, Lane::Foreground).await?);
-            inner.nexts.insert(vid.clone(), Arc::clone(&next), NEXT_TTL);
+            let ttl = match next.comments_cursor {
+                Some(_) => NEXT_TTL,
+                None => NEXT_WITHOUT_COMMENTS_TTL,
+            };
+            inner.nexts.insert(vid.clone(), Arc::clone(&next), ttl);
             inner.complete_cached(&vid, &next);
             Ok(next)
         })
@@ -340,8 +360,12 @@ impl EngineInner {
     }
 
     /// Asks the player clients in fallback order until one has the video in full quality. The
-    /// next one is asked when the last one failed or is clearly late; the first good answer
-    /// wins.
+    /// next one is asked when the last one failed; the first good answer wins.
+    ///
+    /// While somebody waits for the picture, the next one is also asked when the last one is
+    /// clearly late. Not once YouTube has refused a client, though: a second request at that
+    /// moment is what gets the address limited. And not if it takes more than one request to ask
+    /// that client: the player script alone is 2.5 MB.
     pub(super) async fn extract_chain(
         &self,
         video_id: &str,
@@ -349,7 +373,7 @@ impl EngineInner {
     ) -> Result<(Arc<ExtractedPlayer>, ClientProfile), YouTubeError> {
         let (available, chain_len) = self.available_player_chain(video_id)?;
         let shortened = available.len() < chain_len;
-        let mut upcoming = available.into_iter().enumerate();
+        let mut upcoming = available.into_iter().enumerate().peekable();
         let mut running = FuturesUnordered::new();
         // The attempts in `running`, oldest first.
         let mut asked: Vec<Arc<Attempt>> = Vec::with_capacity(MAX_ATTEMPTS_AT_ONCE);
@@ -363,9 +387,16 @@ impl EngineInner {
         let mut degraded: Option<(ExtractedPlayer, ClientProfile)> = None;
         // The attempt whose lateness or failure brings in the next one; none once all were asked.
         let mut last: Option<Arc<Attempt>> = None;
+        // The next one is due, but may have to wait until nobody else is being asked.
         let mut ask_next = true;
         loop {
-            if ask_next {
+            let may_ask_two = lane == Lane::Playback
+                && non_pot_pressure_hits == 0
+                && upcoming
+                    .peek()
+                    .is_some_and(|(_, next)| !next.needs_js && !next.needs_pot);
+            if ask_next && (may_ask_two || running.is_empty()) {
+                ask_next = false;
                 last = upcoming
                     .find(|(_, profile)| profile.needs_pot || non_pot_pressure_hits < 2)
                     .map(|(idx, profile)| {
@@ -404,13 +435,13 @@ impl EngineInner {
                     Some(answer) => answer,
                     None => break,
                 },
-                () = late, if running.len() < MAX_ATTEMPTS_AT_ONCE => {
+                () = late, if !ask_next && running.len() < MAX_ATTEMPTS_AT_ONCE => {
                     ask_next = true;
                     continue;
                 }
             };
             asked.retain(|a| a.idx != attempt.idx);
-            ask_next = running.is_empty() || last.as_ref().is_some_and(|a| a.idx == attempt.idx);
+            ask_next |= last.as_ref().is_some_and(|a| a.idx == attempt.idx);
             let profile = &attempt.profile;
             match result {
                 Ok(mut player) => {
@@ -434,7 +465,7 @@ impl EngineInner {
                             format!("Served via fallback client {}", profile.key),
                         );
                     }
-                    self.strike_late(&asked);
+                    self.strike_overtaken(&asked, &attempt);
                     let player = self.cache_player(video_id, profile, player);
                     return Ok((player, profile.clone()));
                 }
@@ -457,7 +488,7 @@ impl EngineInner {
                     }
                     self.note_client_error(&profile.key, &err);
                     if err.is_definitive() {
-                        self.strike_late(&asked);
+                        self.strike_overtaken(&asked, &attempt);
                         return Err(err);
                     }
                     errors.push(err);
@@ -478,13 +509,16 @@ impl EngineInner {
         Err(aggregate_chain_errors(errors))
     }
 
-    /// Counts a client that was given up on as failed, so that one that hangs every time is
-    /// benched like one that answers with errors. A client that merely had no time to answer
-    /// has done nothing wrong.
-    fn strike_late(&self, given_up: &[Arc<Attempt>]) {
-        for attempt in given_up {
-            let waited = attempt.clock.elapsed();
-            if waited >= attempt.patience {
+    /// Counts a client as failed when one that was asked after it answered first, so that one
+    /// that hangs every time is benched like one that answers with errors. When the answer was
+    /// late as well, YouTube or the line is slow and nobody is to blame.
+    fn strike_overtaken(&self, given_up: &[Arc<Attempt>], winner: &Attempt) {
+        if winner.is_late() {
+            return;
+        }
+        for attempt in given_up.iter().filter(|a| a.idx < winner.idx) {
+            if attempt.is_late() {
+                let waited = attempt.clock.elapsed();
                 let error = format!("no answer within {} ms", waited.as_millis());
                 self.gate
                     .record_failure(&attempt.profile.key, &error, false);

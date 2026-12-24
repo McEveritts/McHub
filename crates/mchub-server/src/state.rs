@@ -1048,7 +1048,15 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(mut config: Config) -> anyhow::Result<Arc<Self>> {
+    pub fn new(config: Config) -> anyhow::Result<Arc<Self>> {
+        Self::with_youtube(config, None)
+    }
+
+    /// [`Self::new`] on a given YouTube engine. Tests script theirs.
+    pub fn with_youtube(
+        mut config: Config,
+        engine: Option<mchub_youtube::YouTubeEngine>,
+    ) -> anyhow::Result<Arc<Self>> {
         config.validate_demo_guard()?;
 
         // Pin `dist_dir` to its canonical release slot directory once at startup so a
@@ -1182,6 +1190,7 @@ impl AppState {
                 db.clone(),
                 crypto.clone(),
                 http.clone(),
+                engine,
             )
             .context("Failed to initialize the Tube subsystem")?,
         );

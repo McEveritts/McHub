@@ -50,8 +50,9 @@ impl AnswerTimes {
     }
 }
 
-/// When an attempt really began. Time spent queueing at our own politeness gate is not the
-/// client's fault, and asking yet another client would only make that queue longer.
+/// When a client was really asked. Time spent before that (queueing at our own politeness gate,
+/// fetching a visitor session or the player script) is not the client's fault, and asking yet
+/// another client would only make it longer.
 #[derive(Debug, Default)]
 pub struct AttemptClock {
     started: OnceLock<Instant>,

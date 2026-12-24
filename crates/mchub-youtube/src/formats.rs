@@ -532,6 +532,9 @@ pub struct ExtractedPlayer {
     pub expires_at: DateTime<Utc>,
     #[serde(default)]
     pub expires_in_secs: u64,
+    /// When the visitor session these URLs belong to was minted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub client_used: String,
     #[serde(default)]

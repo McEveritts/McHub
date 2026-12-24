@@ -9,6 +9,9 @@ use tokio::time::Instant;
 const VID: &str = "AbCdEfGhIjK";
 const FIRST: &str = "VISIONOS";
 const SECOND: &str = "IOS_PRODUCER";
+/// The clients after them need the player script, each its own build of it.
+const TV: &str = "TVHTML5";
+const SCRIPTS: [&str; 2] = ["tv-player-ias.js", "base.js"];
 
 fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
@@ -17,6 +20,7 @@ fn ms(n: u64) -> Duration {
 #[derive(Clone)]
 enum Answer {
     Json(Value),
+    Text(String),
     Status(u16),
     Never,
 }
@@ -72,6 +76,7 @@ impl Transport for FakeYouTube {
             tokio::time::sleep(after).await;
             let (status, body) = match answer {
                 Answer::Json(json) => (200, json.to_string()),
+                Answer::Text(text) => (200, text),
                 Answer::Status(status) => (status, String::new()),
                 Answer::Never => std::future::pending().await,
             };
@@ -142,13 +147,33 @@ fn youtube() -> Arc<FakeYouTube> {
     let fake = FakeYouTube::default();
     fake.say(FIRST, ms(150), Answer::Json(player("rr1---sn-a", 9_000)));
     fake.say(SECOND, ms(150), Answer::Json(player("rr2---sn-b", 9_000)));
+    fake.say(TV, ms(150), Answer::Json(player("rr9---sn-tv", 9_000)));
+    let iframe_api = r#"x = "https:\/\/www.youtube.com\/s\/player\/0004de42\/www-widgetapi""#;
+    fake.say("iframe_api", ms(50), Answer::Text(iframe_api.into()));
+    for name in SCRIPTS {
+        fake.say(name, ms(200), script());
+    }
     fake.say("next", ms(600), Answer::Json(next()));
     Arc::new(fake)
 }
 
 fn engine_on(fake: &Arc<FakeYouTube>) -> YouTubeEngine {
+    engine_with(JscMode::Off, &DEFAULT_PLAYER_CHAIN, fake)
+}
+
+/// An engine that can also ask the clients which need the player script.
+fn engine_with_js(fake: &Arc<FakeYouTube>) -> YouTubeEngine {
+    engine_with(JscMode::InProcess, &DEFAULT_PLAYER_CHAIN, fake)
+}
+
+fn script() -> Answer {
+    Answer::Text("var a={signatureTimestamp:20450}".into())
+}
+
+fn engine_with(jsc_mode: JscMode, clients: &[&str], fake: &Arc<FakeYouTube>) -> YouTubeEngine {
     let config = YouTubeEngineConfig {
-        jsc_mode: JscMode::Off,
+        jsc_mode,
+        clients: clients.iter().map(|c| c.to_string()).collect(),
         ..Default::default()
     };
     let engine = YouTubeEngine::with_transport(config, fake.clone()).unwrap();
@@ -279,6 +304,29 @@ async fn a_hanging_next_is_waited_for_only_so_long() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn only_the_first_to_ask_needs_an_extraction() {
+    let fake = youtube();
+    let engine = engine_on(&fake);
+    assert!(engine.needs_extraction(VID));
+    let first = {
+        let engine = engine.clone();
+        tokio::spawn(async move { engine.extract_play(VID, Lane::Playback).await })
+    };
+    tokio::time::sleep(ms(100)).await;
+    assert!(!engine.needs_extraction(VID), "on its way");
+    first.await.unwrap().unwrap();
+    assert!(!engine.needs_extraction(VID), "known");
+
+    // Nor does a video that has just been found to be unplayable.
+    fake.say(FIRST, ms(100), Answer::Json(unavailable()));
+    let other = "AbCdEfGhIj0";
+    assert!(engine.extract_play(other, Lane::Playback).await.is_err());
+    assert!(!engine.needs_extraction(other));
+    tokio::time::sleep(REFUSAL_TTL).await;
+    assert!(engine.needs_extraction(other));
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_unplayable_video_is_reported_at_once_and_not_asked_for_twice() {
     let fake = youtube();
     fake.say(FIRST, ms(100), Answer::Json(unavailable()));
@@ -393,6 +441,143 @@ async fn the_first_good_answer_wins_and_losing_is_no_offence() {
     let play = engine.extract_play(VID, Lane::Playback).await.unwrap();
     assert_eq!(begun.elapsed(), ms(2000));
     assert_eq!(host_of(&play), "rr1---sn-a");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_spell_benches_nobody() {
+    let fake = youtube();
+    for client in [FIRST, SECOND] {
+        let answer = Answer::Json(player("rr1---sn-a", 9_000));
+        fake.say(client, ms(2500), answer);
+    }
+    let engine = engine_on(&fake);
+    for n in 0..BREAKER_FAILURE_THRESHOLD + 1 {
+        let id = format!("AbCdEfGhIj{n}");
+        let play = engine.extract_play(&id, Lane::Playback).await.unwrap();
+        assert_eq!(play.client_used(), "visionos");
+        assert_eq!(play.player.quality_note, None, "all clients are there");
+        tokio::time::sleep(ms(3000)).await;
+    }
+    assert!(fake.count(SECOND) > 0, "was asked to help");
+
+    // Also when the first never answers: the second one took too long as well.
+    let fake = youtube();
+    fake.say(FIRST, ms(0), Answer::Never);
+    fake.say(SECOND, ms(1300), Answer::Json(player("rr2---sn-b", 9_000)));
+    let engine = engine_on(&fake);
+    engine.extract_play(VID, Lane::Playback).await.unwrap();
+    let health = engine.health();
+    assert!(health.clients.iter().all(|c| c.consecutive_failures == 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn nobody_else_is_asked_beside_a_slow_client_once_one_was_refused() {
+    let refused_too = Answer::Status(429);
+    let good = Answer::Json(player("rr2---sn-b", 9_000));
+    for (answer, served) in [(good, true), (refused_too, false)] {
+        let fake = youtube();
+        let engine = engine_with_js(&fake);
+        fake.say(FIRST, ms(100), Answer::Status(429));
+        fake.say(SECOND, ms(4000), answer);
+        let play = engine.extract_play(VID, Lane::Playback).await;
+        assert_eq!(play.is_ok(), served);
+        tokio::time::sleep(ms(5000)).await;
+        let asked = fake.asked.lock().unwrap().clone();
+        assert_eq!(asked, ["next", FIRST, SECOND]);
+    }
+
+    // The other way round: the helper is refused while the first one is still at it.
+    let fake = youtube();
+    let engine = engine_with_js(&fake);
+    fake.say(FIRST, ms(3000), Answer::Json(player("rr1---sn-a", 9_000)));
+    fake.say(SECOND, ms(100), Answer::Status(429));
+    let play = engine.extract_play(VID, Lane::Playback).await.unwrap();
+    assert_eq!(host_of(&play), "rr1---sn-a");
+    let asked = fake.asked.lock().unwrap().clone();
+    assert_eq!(asked, ["next", FIRST, SECOND]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn clients_that_need_the_player_script_are_asked_one_after_the_other() {
+    let bench = |engine: &YouTubeEngine, client: &str| {
+        for _ in 0..BREAKER_FAILURE_THRESHOLD {
+            engine.gate().record_failure(client, "HTTP 500", false);
+        }
+    };
+    // The last one without it is slow.
+    let fake = youtube();
+    let engine = engine_with_js(&fake);
+    bench(&engine, "visionos");
+    let answer = Answer::Json(player("rr2---sn-b", 9_000));
+    fake.say(SECOND, ms(6000), answer);
+    let play = engine.extract_play(VID, Lane::Playback).await.unwrap();
+    assert_eq!(host_of(&play), "rr2---sn-b");
+    assert_eq!(fake.asked.lock().unwrap()[..], ["next", SECOND]);
+
+    // Only they are left: one build of the script is enough.
+    let fake = youtube();
+    let engine = engine_with_js(&fake);
+    bench(&engine, "visionos");
+    bench(&engine, "ios_producer");
+    let answer = Answer::Json(player("rr9---sn-tv", 9_000));
+    fake.say(TV, ms(6000), answer);
+    engine.extract_play(VID, Lane::Playback).await.unwrap();
+    let scripts = SCRIPTS.map(|name| fake.count(name));
+    assert_eq!((scripts, fake.count(TV)), ([1, 0], 1));
+
+    // A failure still hands over to them.
+    let fake = youtube();
+    let engine = engine_with_js(&fake);
+    for client in [FIRST, SECOND] {
+        fake.say(client, ms(100), Answer::Status(500));
+    }
+    let play = engine.extract_play(VID, Lane::Playback).await.unwrap();
+    assert_eq!(host_of(&play), "rr9---sn-tv");
+}
+
+#[tokio::test(start_paused = true)]
+async fn nobody_waits_for_a_guess_so_one_client_is_enough() {
+    for lane in [Lane::Likely, Lane::Background] {
+        let fake = youtube();
+        fake.say(FIRST, ms(3000), Answer::Json(player("rr1---sn-a", 9_000)));
+        let engine = engine_on(&fake);
+        engine.extract_play(VID, lane).await.unwrap();
+        assert_eq!((fake.count(FIRST), fake.count(SECOND)), (1, 0), "{lane:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn our_own_errands_do_not_make_a_client_late() {
+    // Enough quick answers for the shortest patience, then a new session has to be fetched.
+    let fake = youtube();
+    fake.say(
+        "visitor_id",
+        ms(700),
+        Answer::Json(json!({"responseContext": {"visitorData": "CgtOZXdWaXNpdG9y"}})),
+    );
+    let engine = engine_on(&fake);
+    for n in 0..8 {
+        let id = format!("AbCdEfGhIj{n}");
+        engine.extract_play(&id, Lane::Playback).await.unwrap();
+        tokio::time::sleep(ms(2000)).await;
+    }
+    let long_ago = Utc::now() - chrono::Duration::hours(25);
+    let session = engine.visitor_session();
+    assert!(session.seed_visitor_data("CgtWaXNpdG9yMTIz", long_ago));
+    let begun = Instant::now();
+    engine.extract_play(VID, Lane::Playback).await.unwrap();
+    assert_eq!(begun.elapsed(), ms(700 + 150));
+    assert_eq!((fake.count(FIRST), fake.count(SECOND)), (9, 0));
+
+    // The same goes for the player script.
+    let fake = youtube();
+    let engine = engine_with(JscMode::InProcess, &["tv_samsung", "visionos"], &fake);
+    fake.say(SCRIPTS[0], ms(5000), script());
+    let play = engine.extract_play(VID, Lane::Playback).await.unwrap();
+    assert_eq!(play.client_used(), "tv_samsung");
+    assert_eq!(fake.count(FIRST), 0);
+    let health = engine.health();
+    assert!(health.clients.iter().all(|c| c.consecutive_failures == 0));
 }
 
 #[tokio::test(start_paused = true)]
@@ -575,4 +760,73 @@ async fn comments_and_the_page_share_their_first_request() {
     comments.unwrap();
     engine.comments(VID, None).await.unwrap();
     assert_eq!((fake.count("next"), fake.count("comments")), (1, 2));
+}
+
+#[tokio::test(start_paused = true)]
+async fn comments_open_soon_after_a_premiere_is_over() {
+    let fake = youtube();
+    fake.say("comments", ms(100), Answer::Json(json!({})));
+    let after = next();
+    assert!(parse_next_response(&after).comments_cursor.is_some());
+    // While it runs there is a chat instead.
+    fake.say("next", ms(100), Answer::Json(json!({"contents": {}})));
+    let engine = engine_on(&fake);
+    engine.extract_watch(VID, false).await.unwrap();
+    for _ in 0..3 {
+        let err = engine.comments(VID, None).await.unwrap_err();
+        assert!(matches!(err, YouTubeError::NotFound(_)), "{err:?}");
+    }
+    assert_eq!(fake.count("next"), 1, "not asked again at once");
+
+    fake.say("next", ms(100), Answer::Json(after));
+    tokio::time::sleep(NEXT_WITHOUT_COMMENTS_TTL).await;
+    engine.comments(VID, None).await.unwrap();
+    assert_eq!(fake.count("next"), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_session_is_not_blamed_for_what_the_old_one_was_given() {
+    let fake = youtube();
+    fake.say(
+        "visitor_id",
+        ms(100),
+        Answer::Json(json!({"responseContext": {"visitorData": "CgtOZXdWaXNpdG9y"}})),
+    );
+    let engine = engine_on(&fake);
+    let first = engine
+        .extract_play("AbCdEfGhIj0", Lane::Playback)
+        .await
+        .unwrap();
+    let refused = first.player.formats[0].clone();
+
+    // Asked for with the old session, and answered when there is a new one.
+    fake.say(FIRST, ms(450), Answer::Json(player("rr1---sn-old", 9_000)));
+    let slow = {
+        let engine = engine.clone();
+        tokio::spawn(async move { engine.extract_play(VID, Lane::Playback).await })
+    };
+    tokio::time::sleep(ms(20)).await;
+    fake.say(FIRST, ms(150), Answer::Json(player("rr1---sn-new", 9_000)));
+    engine.note_media_refused("AbCdEfGhIj0", "visionos", &refused);
+    engine
+        .remint_format("AbCdEfGhIj0", "visionos", refused.itag, "0")
+        .await
+        .unwrap();
+    let session = engine.visitor_session();
+    assert_eq!(session.visitor_data().as_deref(), Some("CgtOZXdWaXNpdG9y"));
+    let slow = slow.await.unwrap().unwrap();
+    assert_eq!(host_of(&slow), "rr1---sn-old");
+
+    let old_media = &slow.player.formats[0];
+    engine.note_media_served(VID, "visionos", old_media);
+    assert!(!session.is_media_proven());
+    engine.note_media_refused(VID, "visionos", old_media);
+    let next = engine.extract_play("AbCdEfGhIj1", Lane::Playback).await;
+    assert_eq!(next.unwrap().client_used(), "visionos");
+    assert_eq!(fake.count("visitor_id"), 1);
+
+    // The new one is held to its own.
+    let own = engine.cached_watch("AbCdEfGhIj1").unwrap();
+    engine.note_media_served("AbCdEfGhIj1", "visionos", &own.player.formats[0]);
+    assert!(session.is_media_proven());
 }

@@ -201,14 +201,19 @@ impl VisitorSessionManager {
         state.flagged = true;
     }
 
-    /// A media URL minted at `minted_at` was refused although it had not expired.
+    /// A media URL that was asked for with the session minted at `session_at` was refused
+    /// although it had not expired.
     ///
     /// YouTube limits some anonymous sessions to the first part of every file.
     /// Such a session never recovers, so it is replaced; at most once per
     /// [`MEDIA_ROTATE_COOLDOWN_SECS`], because the next one can be limited too.
-    pub fn note_media_refused(&self, minted_at: DateTime<Utc>, now: DateTime<Utc>) -> MediaRefusal {
+    pub fn note_media_refused(
+        &self,
+        session_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> MediaRefusal {
         let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
-        if state.updated_at.is_some_and(|at| minted_at < at) {
+        if state.updated_at.is_some_and(|at| session_at < at) {
             return MediaRefusal::EarlierSession;
         }
         if state.media_refused {
@@ -225,11 +230,11 @@ impl VisitorSessionManager {
         MediaRefusal::Rotating
     }
 
-    /// A media URL minted at `minted_at` was served past the point where a limited
-    /// session is refused.
-    pub fn note_media_served(&self, minted_at: DateTime<Utc>) {
+    /// A media URL that was asked for with the session minted at `session_at` was served past
+    /// the point where a limited session is refused.
+    pub fn note_media_served(&self, session_at: DateTime<Utc>) {
         let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
-        if state.updated_at.is_some_and(|at| minted_at >= at) {
+        if state.updated_at.is_some_and(|at| session_at >= at) {
             state.media_proven = true;
         }
     }
@@ -262,7 +267,7 @@ impl VisitorSessionManager {
         self.persist(visitor_data, adopted);
     }
 
-    fn install(&self, visitor_data: String) -> String {
+    fn install(&self, visitor_data: String) -> VisitorSnapshot {
         let now = Utc::now();
         {
             let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
@@ -273,7 +278,10 @@ impl VisitorSessionManager {
             state.media_proven = false;
         }
         self.persist(&visitor_data, now);
-        visitor_data
+        VisitorSnapshot {
+            visitor_data,
+            updated_at: now,
+        }
     }
 
     fn persist(&self, visitor_data: &str, at: DateTime<Utc>) {
@@ -287,7 +295,7 @@ impl VisitorSessionManager {
         }
     }
 
-    /// Return a usable `visitorData`, bootstrapping/rotating when required.
+    /// Return a usable session, bootstrapping/rotating when required.
     ///
     /// When bootstrapping fails but an older value exists, the stale value is
     /// returned (degraded but functional) rather than failing the request.
@@ -297,27 +305,29 @@ impl VisitorSessionManager {
         web: &ClientProfile,
         hl: &str,
         gl: &str,
-    ) -> Result<String, YouTubeError> {
+    ) -> Result<VisitorSnapshot, YouTubeError> {
         if !self.needs_rotation(Utc::now()) {
-            if let Some(vd) = self.visitor_data() {
-                return Ok(vd);
+            if let Some(session) = self.snapshot() {
+                return Ok(session);
             }
         }
         let _guard = self.bootstrap_lock.lock().await;
         // Another task may have finished bootstrapping while we waited.
         if !self.needs_rotation(Utc::now()) {
-            if let Some(vd) = self.visitor_data() {
-                return Ok(vd);
+            if let Some(session) = self.snapshot() {
+                return Ok(session);
             }
         }
         match bootstrap_visitor_data(transport, web, hl, gl).await {
             Ok(fresh) => Ok(self.install(fresh)),
             Err(err) => {
                 tracing::warn!(error = %err, "visitorData bootstrap failed");
-                let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
                 // Keep the old session rather than bootstrapping on every request.
-                state.media_refused = false;
-                state.visitor_data.clone().ok_or(err)
+                self.state
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .media_refused = false;
+                self.snapshot().ok_or(err)
             }
         }
     }

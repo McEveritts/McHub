@@ -303,7 +303,8 @@ impl PolitenessGate {
     }
 
     /// Acquire a foreground slot and a rate token.
-    pub async fn foreground(&self) -> GatePermit {
+    #[cfg(test)]
+    async fn foreground(&self) -> GatePermit {
         self.queued(Lane::Foreground).await
     }
 
@@ -632,11 +633,18 @@ where
     }
 
     /// Number of keys with work in flight.
-    pub fn in_flight(&self) -> usize {
+    #[cfg(test)]
+    fn in_flight(&self) -> usize {
         self.inflight
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .len()
+    }
+
+    /// Whether work for `key` is under way.
+    pub fn is_running(&self, key: &K) -> bool {
+        let map = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+        map.contains_key(key)
     }
 
     /// Joins the work for `key` or starts it with `make()`, without waiting for it. Needs a
