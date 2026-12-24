@@ -38,7 +38,7 @@ fn is_about_the_video(err: &YouTubeError) -> bool {
     matches!(
         err,
         YouTubeError::NotFound(_) | YouTubeError::Playability { .. }
-    )
+    ) && !err.is_client_refusal()
 }
 
 /// One client being asked for a video.
@@ -252,15 +252,21 @@ impl EngineInner {
         let mut player = (*player).clone();
         player.chapters = chapters_from_description(&player.description);
         let selection = select_formats(&player.formats, self.config.max_height);
-        if selection.capped_by_max_height {
+        let live = player
+            .live
+            .as_ref()
+            .filter(|_| !selection.supports_dash())
+            .map(|_| select_live_formats(&player.formats, self.config.max_height));
+        let offered = live.as_ref().unwrap_or(&selection);
+        if offered.capped_by_max_height {
             append_note(
                 &mut player.quality_note,
                 format!("Limited to {}p by server policy", self.config.max_height),
             );
         }
         let watch = Arc::new(ExtractedWatch {
-            audio_tracks: selection.audio_tracks(),
-            qualities: selection.qualities(),
+            audio_tracks: offered.audio_tracks(),
+            qualities: offered.qualities(),
             player,
             selection,
             client_profile: profile,
@@ -336,7 +342,7 @@ impl EngineInner {
     /// Asks the player clients in fallback order until one has the video in full quality. The
     /// next one is asked when the last one failed or is clearly late; the first good answer
     /// wins.
-    async fn extract_chain(
+    pub(super) async fn extract_chain(
         &self,
         video_id: &str,
         lane: Lane,
@@ -413,7 +419,12 @@ impl EngineInner {
                         .note(&profile.key, attempt.clock.elapsed());
                     if !is_full_quality(&player) {
                         tracing::debug!(client = %profile.key, video_id, "client returned no DASH-capable formats");
-                        degraded.get_or_insert((player, profile.clone()));
+                        if player.is_live {
+                            // Nothing plays a broadcast without HLS or adaptive formats.
+                            errors.push(YouTubeError::NoPlayableFormats);
+                        } else {
+                            degraded.get_or_insert((player, profile.clone()));
+                        }
                         continue;
                     }
                     player.is_made_for_kids |= made_for_kids;
@@ -507,7 +518,7 @@ impl EngineInner {
         left: Duration,
     ) {
         if left >= RENEW_BEFORE.min(player_ttl(player) / 4)
-            || player.is_live
+            || player.live.is_some()
             || player.is_upcoming
             || profile.reextract_unstable
         {

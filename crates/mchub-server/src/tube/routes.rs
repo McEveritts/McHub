@@ -626,13 +626,10 @@ fn same_origin_response(
     let client = watch.client_profile.key.as_str();
     let mut resp = watch.to_watch_response();
 
-    resp.mpd_url = if watch.player.is_live {
-        super::live::manifest_url(state, user_id, watch)
+    resp.mpd_url = if watch.selection.supports_dash() && !watch.player.is_live {
+        Some(manifest_url(video_id))
     } else {
-        watch
-            .selection
-            .supports_dash()
-            .then(|| manifest_url(video_id))
+        super::live::manifest_url(state, user_id, watch)
     };
     resp.live = super::live::live_info(state, watch);
     if let Some(hls) = watch.player.hls_manifest_url.as_deref() {

@@ -22,7 +22,7 @@ pub fn warm_start(
     prefs: &TubePrefs,
     start_secs: f64,
 ) {
-    if watch.player.is_live {
+    if watch.player.live.is_some() && !watch.selection.supports_dash() {
         super::live::warm(state, watch);
         return;
     }

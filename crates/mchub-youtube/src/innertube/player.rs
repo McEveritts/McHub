@@ -14,6 +14,7 @@ use crate::formats::{
     xtags_is_drc, AudioTrackInfo, ByteRange, CodecFamily, FormatKind, MediaFormat,
 };
 use crate::jsc::JscSolution;
+use crate::live::{is_text_mime, parse_live_facts, LiveFacts};
 use crate::util::with_query_param;
 use mchub_models::{
     is_valid_yt_channel_id, TubeCaptionTrack, TubeChapter, TubeStoryboardSpec, TubeVideoKind,
@@ -328,6 +329,7 @@ pub struct PlayerResponse {
     pub keywords: Vec<String>,
     pub is_live: bool,
     pub is_upcoming: bool,
+    pub live: Option<LiveFacts>,
     pub is_made_for_kids: bool,
     pub upload_date: Option<String>,
     pub formats: Vec<PendingFormat>,
@@ -452,7 +454,13 @@ pub fn parse_player_response(
     if let Some(sd) = streaming {
         for (list, progressive) in [("formats", true), ("adaptiveFormats", false)] {
             if let Some(items) = sd.get(list).and_then(Value::as_array) {
-                formats.extend(items.iter().filter_map(|f| parse_format(f, progressive)));
+                formats.extend(
+                    items
+                        .iter()
+                        .filter_map(|f| parse_format(f, progressive))
+                        // Caption segments of a broadcast; see `LiveFacts::captions`.
+                        .filter(|f| !is_text_mime(&f.format.mime_type)),
+                );
             }
         }
     }
@@ -484,6 +492,7 @@ pub fn parse_player_response(
             .unwrap_or_default(),
         is_live,
         is_upcoming,
+        live: parse_live_facts(json, is_live, is_upcoming),
         is_made_for_kids,
         upload_date: micro
             .and_then(|m| m.get("uploadDate"))

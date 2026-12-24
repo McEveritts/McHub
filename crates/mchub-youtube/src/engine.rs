@@ -33,6 +33,7 @@ use crate::innertube::transport::{HttpTransport, Transport};
 use crate::innertube::{validate_cursor, ApiCall, InnerTubeApi};
 use crate::jsc::{JscMode, JscSolver, MAX_PLAYER_JS_BYTES};
 use crate::limits::{Lane, PolitenessGate, SingleFlight};
+use crate::live::select_live_formats;
 use crate::pot::PotClient;
 use crate::rss::{channel_feed_url, parse_youtube_atom_feed, RssFeedEntry, MAX_FEED_BYTES};
 use crate::session::{MediaRefusal, VisitorSessionManager};
@@ -40,9 +41,9 @@ use crate::util::{read_text_limited, with_query_param, TtlCache};
 use chrono::{DateTime, SecondsFormat, Utc};
 use mchub_models::{
     is_valid_yt_channel_id, is_valid_yt_handle, is_valid_yt_playlist_id, is_valid_yt_video_id,
-    TubeAudioTrackOption, TubeChannelDetail, TubeClientHealthEntry, TubeCommentsResponse,
-    TubeQualityOption, TubeRemotePlaylistDetail, TubeResolveResponse, TubeSearchResponse,
-    TubeVideoSummary, TubeWatchResponse,
+    TubeAudioTrackOption, TubeCaptionTrack, TubeChannelDetail, TubeClientHealthEntry,
+    TubeCommentsResponse, TubeQualityOption, TubeRemotePlaylistDetail, TubeResolveResponse,
+    TubeSearchResponse, TubeVideoSummary, TubeWatchResponse,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -165,6 +166,14 @@ impl ExtractedWatch {
     /// replace them with its own proxied routes before returning this.
     pub fn to_watch_response(&self) -> TubeWatchResponse {
         let p = &self.player;
+        // A broadcast has no caption files, its manifest carries the tracks.
+        let live_captions = p.live.iter().flat_map(|live| &live.captions);
+        let live_captions = live_captions.map(|c| TubeCaptionTrack {
+            lang: c.lang.clone(),
+            label: c.label.clone(),
+            is_auto: c.is_auto,
+            vtt_url: c.url.clone(),
+        });
         TubeWatchResponse {
             video: p.video.clone(),
             description: p.description.clone(),
@@ -183,7 +192,7 @@ impl ExtractedWatch {
             audio_tracks: self.audio_tracks.clone(),
             qualities: self.qualities.clone(),
             chapters: p.chapters.clone(),
-            captions: p.captions.clone(),
+            captions: p.captions.iter().cloned().chain(live_captions).collect(),
             storyboard: p.storyboard.clone(),
             sponsor_segments: Vec::new(),
             ssai_suspected: false,
@@ -332,15 +341,20 @@ fn client_rejection(client: &str, err: YouTubeError) -> YouTubeError {
     }
 }
 
-/// Good enough to stop the fallback chain: DASH-capable adaptive formats, or
-/// any playable stream for live / upcoming broadcasts. SABR-enforced clients
+/// Good enough to stop the fallback chain: DASH-capable adaptive formats, HLS
+/// for a broadcast, or any stream for an upcoming one. SABR-enforced clients
 /// expose only the muxed progressive format (itag 18) with a URL; such a
 /// result is kept as a last resort instead.
 fn is_full_quality(player: &ExtractedPlayer) -> bool {
-    if player.is_live || player.is_upcoming {
+    if player.is_upcoming {
         return player.hls_manifest_url.is_some() || !player.formats.is_empty();
     }
-    select_formats(&player.formats, 0).supports_dash()
+    let live_dash =
+        player.live.is_some() && select_live_formats(&player.formats, 0).supports_dash();
+    if player.is_live {
+        return live_dash || player.hls_manifest_url.is_some();
+    }
+    live_dash || select_formats(&player.formats, 0).supports_dash()
 }
 
 /// Re-mint order: the original client first, then the rest of the chain;
@@ -359,8 +373,11 @@ fn remint_candidates(original: &ClientProfile, chain: &[ClientProfile]) -> Vec<C
 }
 
 fn player_ttl(player: &ExtractedPlayer) -> Duration {
-    let secs = if player.is_live || player.is_upcoming {
+    let secs = if player.is_upcoming {
         120
+    } else if player.live.is_some() {
+        // The URLs are good for hours; title, viewer count and "on air" are not.
+        600
     } else {
         player
             .expires_in_secs
@@ -392,15 +409,15 @@ fn url_still_fresh(format: &MediaFormat) -> bool {
 }
 
 /// All failures `Playability(ERROR, "...unavailable...")` across the chain
-/// almost always mean the video is gone.
+/// almost always mean the video is gone. Clients that refused to answer have no say.
 fn aggregate_chain_errors(errors: Vec<YouTubeError>) -> YouTubeError {
-    let all_unavailable = !errors.is_empty()
-        && errors.iter().all(|e| {
+    let mut answers = errors.iter().filter(|e| !e.is_client_refusal()).peekable();
+    if let Some(YouTubeError::Playability { reason, .. }) = answers.peek().copied() {
+        let unavailable = |e: &YouTubeError| {
             matches!(e, YouTubeError::Playability { status, reason }
                 if status == "ERROR" && reason.to_ascii_lowercase().contains("unavailable"))
-        });
-    if all_unavailable {
-        if let Some(YouTubeError::Playability { reason, .. }) = errors.first() {
+        };
+        if answers.all(unavailable) {
             return YouTubeError::NotFound(reason.clone());
         }
     }
@@ -569,6 +586,17 @@ impl YouTubeEngine {
     /// Player profile by key.
     pub fn client_profile(&self, key: &str) -> Option<ClientProfile> {
         self.inner.registry().get(key).cloned()
+    }
+
+    /// Fresh stream URLs for a broadcast somebody is already watching: the client chain without
+    /// the rest of the watch page.
+    pub async fn refresh_player(
+        &self,
+        video_id: &str,
+        lane: Lane,
+    ) -> Result<(Arc<ExtractedPlayer>, ClientProfile), YouTubeError> {
+        validate_video_id(video_id)?;
+        self.inner.extract_chain(video_id, lane).await
     }
 
     /// YouTube's related list for a video, without resolving its streams. Runs in the paced
@@ -1597,6 +1625,7 @@ impl EngineInner {
             client_used: profile.key.clone(),
             is_live: parsed.is_live,
             is_upcoming: parsed.is_upcoming,
+            live: parsed.live,
             is_made_for_kids: parsed.is_made_for_kids,
             quality_note: None,
             like_count: None,
@@ -1705,6 +1734,7 @@ impl EngineInner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::live::LiveFacts;
 
     fn offline_engine() -> YouTubeEngine {
         YouTubeEngine::new(YouTubeEngineConfig {
@@ -1831,7 +1861,7 @@ mod tests {
     }
 
     #[test]
-    fn progressive_only_results_do_not_stop_the_chain() {
+    fn only_playable_results_stop_the_chain() {
         let mut player = ExtractedPlayer::default();
         let progressive = crate::innertube::player::parse_format(
             &serde_json::json!({
@@ -1847,10 +1877,39 @@ mod tests {
         player.formats = vec![progressive];
         assert!(!is_full_quality(&player));
         player.is_live = true;
+        player.live = Some(LiveFacts::default());
+        assert!(
+            !is_full_quality(&player),
+            "no player can follow a broadcast through a progressive file"
+        );
+        player.hls_manifest_url = Some("https://manifest.googlevideo.com/x".into());
+        assert!(is_full_quality(&player));
+
+        player.hls_manifest_url = None;
+        let segmented = |itag: u32, mime: &str| {
+            let format = serde_json::json!({
+                "itag": itag,
+                "url": format!("https://rr1---sn-x.googlevideo.com/videoplayback?itag={itag}"),
+                "mimeType": mime,
+                "targetDurationSec": 5,
+            });
+            crate::innertube::player::parse_format(&format, false)
+                .unwrap()
+                .format
+        };
+        player.formats = vec![segmented(136, "video/mp4; codecs=\"avc1.4d401f\"")];
+        assert!(!is_full_quality(&player), "picture without sound");
+        player
+            .formats
+            .push(segmented(140, "audio/mp4; codecs=\"mp4a.40.2\""));
+        assert!(is_full_quality(&player));
+        player.is_live = false;
         assert!(
             is_full_quality(&player),
-            "live streams stop the chain with any stream"
+            "a broadcast that just ended plays from its segments"
         );
+        player.live = None;
+        assert!(!is_full_quality(&player));
     }
 
     #[test]
@@ -1867,6 +1926,25 @@ mod tests {
             aggregate_chain_errors(vec![unavailable(), YouTubeError::Network("x".into())]),
             YouTubeError::Playability { .. }
         ));
+        let reload = || YouTubeError::Playability {
+            status: "UNPLAYABLE".into(),
+            reason: "The page needs to be reloaded.".into(),
+        };
+        assert!(
+            matches!(
+                aggregate_chain_errors(vec![unavailable(), reload(), reload()]),
+                YouTubeError::NotFound(_)
+            ),
+            "a client that refuses to answer does not contradict the others"
+        );
+        assert_eq!(
+            aggregate_chain_errors(vec![reload(), YouTubeError::Network("x".into())]).kind(),
+            "network"
+        );
+        assert_eq!(
+            aggregate_chain_errors(vec![reload()]).http_status_hint(),
+            503
+        );
     }
 
     #[test]

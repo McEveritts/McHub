@@ -98,13 +98,13 @@ pub struct SealedHls {
     pub exp: i64,
 }
 
-fn seal_json<T: Serialize>(crypto: &Crypto, value: &T) -> Option<String> {
+pub(super) fn seal_json<T: Serialize>(crypto: &Crypto, value: &T) -> Option<String> {
     let json = serde_json::to_string(value).ok()?;
     let blob = crypto.encrypt_str(&json).ok()?;
     Some(URL_SAFE_NO_PAD.encode(blob))
 }
 
-fn open_json<T: DeserializeOwned>(crypto: &Crypto, sealed: &str) -> Option<T> {
+pub(super) fn open_json<T: DeserializeOwned>(crypto: &Crypto, sealed: &str) -> Option<T> {
     if sealed.is_empty() || sealed.len() > MAX_SEALED_CHARS {
         return None;
     }
@@ -210,7 +210,11 @@ pub fn map_yt_error(err: YouTubeError) -> ApiError {
         404 => ApiError::NotFound(msg),
         451 => ApiError::with_code(
             StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS,
-            "tube_not_playable",
+            if err.is_live_offline() {
+                "tube_live_offline"
+            } else {
+                "tube_not_playable"
+            },
             msg,
         ),
         503 => ApiError::ServiceUnavailable(msg),
@@ -229,7 +233,7 @@ pub fn reextract_response(message: &str) -> Response {
     resp
 }
 
-fn retry_later_response(message: &str) -> Response {
+pub(super) fn retry_later_response(message: &str) -> Response {
     let mut resp = ApiError::ServiceUnavailable(message.to_string()).into_response();
     resp.headers_mut()
         .insert(header::RETRY_AFTER, HeaderValue::from_static("2"));
@@ -357,7 +361,7 @@ fn ranged_response_head(spec: RangeSpec, len: u64, content_type: &str) -> (Statu
     (status, headers)
 }
 
-async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
+pub(super) async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
     if rx.wait_for(|v| *v).await.is_err() {
         std::future::pending::<()>().await;
     }
@@ -1069,6 +1073,27 @@ pub async fn load_prefs_or_default(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_broadcast_that_is_off_the_air_has_its_own_code() {
+        let code = |status: &str, reason: &str| {
+            let error = map_yt_error(YouTubeError::Playability {
+                status: status.into(),
+                reason: reason.into(),
+            });
+            let text = format!("{error:?}");
+            assert!(text.contains(reason), "{text}");
+            (error.into_response().status().as_u16(), text)
+        };
+        let (status, text) = code("LIVE_STREAM_OFFLINE", "Starts in 2 hours");
+        assert_eq!(status, 451);
+        assert!(text.contains("tube_live_offline"), "{text}");
+        let (status, text) = code("LOGIN_REQUIRED", "Sign in to confirm your age");
+        assert_eq!(status, 451);
+        assert!(text.contains("tube_not_playable"), "{text}");
+        // How some clients answer for every broadcast; the next attempt may get another client.
+        assert_eq!(code("UNPLAYABLE", "The page needs to be reloaded.").0, 503);
+    }
 
     #[test]
     fn range_parsing_covers_forms_and_bounds() {
