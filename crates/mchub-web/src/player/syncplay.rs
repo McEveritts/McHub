@@ -22,7 +22,7 @@ use web_sys::{
 
 use crate::api::{
     api_post, api_post_empty, clean_display_name, copy_to_clipboard, focus_by_id,
-    get_json_cancellable, initials, ws_endpoint, RequestCanceler,
+    get_json_cancellable, initials, ws_endpoint, ApiErr, RequestCanceler,
 };
 use crate::dialog::{collect_focusables, trap_tab_in_element};
 use crate::icons::{Icon, IconName};
@@ -334,6 +334,20 @@ fn format_room_status_line(room: &SyncPlayRoomState) -> String {
         format!("{base} · {}", format_rate_short(room.playback_rate))
     } else {
         base.to_string()
+    }
+}
+
+/// Tone and text of the message after leaving a room. This device is out either way, but only the
+/// server can take you off the list the others see. A room it no longer knows (404) has no list.
+fn left_room_message(code: &str, failure: Option<&ApiErr>) -> (&'static str, String) {
+    match failure {
+        Some(err) if err.status != 404 => (
+            "bad",
+            format!(
+                "You left room {code} on this device, but the server didn't confirm it. Others may still see you there for a while."
+            ),
+        ),
+        _ => ("ok", format!("Left room {code}.")),
     }
 }
 
@@ -1477,13 +1491,14 @@ pub fn SyncPlayBar(controller: PlayerController) -> impl IntoView {
             ctx.replace_path(&stripped);
         }
         spawn_local(async move {
-            let _ = api_post_empty::<LeaveSyncPlayRoomResponse>(&format!(
+            let res = api_post_empty::<LeaveSyncPlayRoomResponse>(&format!(
                 "/api/hub/syncplay/rooms/{code}/leave"
             ))
             .await;
             let _ = leaving.try_set(false);
             fetch_rooms();
-            ctx.show_toast("ok", format!("Left room {code}."));
+            let (tone, message) = left_room_message(&code, res.as_ref().err());
+            ctx.show_toast(tone, message);
         });
     };
 
@@ -2039,6 +2054,26 @@ pub fn SyncPlayBar(controller: PlayerController) -> impl IntoView {
 mod tests {
     use super::*;
     use mchub_models::TICKS_PER_SECOND;
+
+    #[test]
+    fn leaving_a_room_is_only_reported_as_done_when_the_server_agrees() {
+        let failure = |status| ApiErr {
+            status,
+            code: String::new(),
+            message: String::new(),
+        };
+        assert_eq!(
+            left_room_message("K7M2XP", None),
+            ("ok", "Left room K7M2XP.".to_string())
+        );
+        // The room is already gone, so there is nothing left to leave.
+        assert_eq!(left_room_message("K7M2XP", Some(&failure(404))).0, "ok");
+        for status in [0, 403, 500] {
+            let (tone, message) = left_room_message("K7M2XP", Some(&failure(status)));
+            assert_eq!(tone, "bad");
+            assert!(message.contains("didn't confirm"), "{message}");
+        }
+    }
 
     #[test]
     fn extracts_and_strips_sync_query_param() {
