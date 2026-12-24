@@ -1,4 +1,4 @@
-//! Same-origin media, caption, HLS and image proxies for `/api/hub/tube/*`.
+//! Same-origin media, caption and image proxies for `/api/hub/tube/*`.
 //!
 //! Stream URLs never reach the browser: every playable format is referenced through a sealed
 //! (AES-GCM, base64url) *format identity* token `{uid, vid, itag, xh, cl, mime, len, exp}` and
@@ -26,10 +26,7 @@ use bytes::Bytes;
 use futures::stream::BoxStream;
 use futures::StreamExt;
 use mchub_models::is_valid_yt_video_id;
-use mchub_youtube::{
-    classify_media_status, rewrite_hls_playlist, validate_hls_manifest_url, validate_yt_image_url,
-    Lane, MediaFormat, MediaStatus, YouTubeError,
-};
+use mchub_youtube::{validate_yt_image_url, Lane, MediaFormat, YouTubeError};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::future::Future;
@@ -39,14 +36,10 @@ use tokio::sync::watch;
 
 /// Route prefix of the sealed format stream proxy.
 pub const STREAM_ROUTE_PREFIX: &str = "/api/hub/tube/s";
-/// Route prefix of the sealed HLS proxy.
-pub const HLS_ROUTE_PREFIX: &str = "/api/hub/tube/hls";
 /// Route prefix of the caption proxy.
 pub const CAPTIONS_ROUTE_PREFIX: &str = "/api/hub/tube/captions";
 /// Lifetime of a sealed format token (URLs inside are re-minted on demand).
 pub const SEALED_FORMAT_TTL_SECS: i64 = 12 * 3_600;
-/// Lifetime of a sealed HLS token (live playlists are short-lived upstream anyway).
-pub const SEALED_HLS_TTL_SECS: i64 = 6 * 3_600;
 /// Container types a sealed format may be served as (never sniffed from upstream).
 pub const STREAM_MIME_ALLOWLIST: [&str; 4] = ["video/mp4", "video/webm", "audio/mp4", "audio/webm"];
 /// Remote image types the image proxy relays (SVG is never accepted from upstream).
@@ -55,17 +48,9 @@ pub const IMG_MIME_ALLOWLIST: [&str; 4] = ["image/jpeg", "image/webp", "image/pn
 pub const MAX_PROXIED_IMAGE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SEALED_CHARS: usize = 8 * 1024;
 const IMAGE_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
-const SEGMENT_MIME_ALLOWLIST: [&str; 5] = [
-    "video/mp2t",
-    "video/mp4",
-    "audio/mp4",
-    "audio/aac",
-    "audio/mpeg",
-];
 const SVG_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
 const IMMUTABLE_IMG_CACHE: &str = "public, max-age=604800, immutable";
 const FORMAT_TOKEN_KIND: &str = "fmt";
-const HLS_TOKEN_KIND: &str = "hls";
 
 // =============================================================================================
 // Sealed tokens
@@ -83,18 +68,6 @@ pub struct SealedFormat {
     pub cl: String,
     pub mime: String,
     pub len: u64,
-    pub exp: i64,
-}
-
-/// Sealed HLS playlist / segment reference (live streams).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SealedHls {
-    pub k: String,
-    pub uid: String,
-    pub url: String,
-    #[serde(default)]
-    pub cl: Option<String>,
-    pub is_playlist: bool,
     pub exp: i64,
 }
 
@@ -159,33 +132,6 @@ pub fn open_format(crypto: &Crypto, sealed: &str) -> Option<SealedFormat> {
     open_json::<SealedFormat>(crypto, sealed).filter(|t| t.k == FORMAT_TOKEN_KIND)
 }
 
-/// `/api/hub/tube/hls/{sealed}` for an upstream HLS playlist or segment URL.
-pub fn hls_proxy_url(
-    crypto: &Crypto,
-    user_id: &str,
-    upstream_url: &str,
-    client: Option<&str>,
-    is_playlist: bool,
-) -> Option<String> {
-    let url = validate_hls_manifest_url(upstream_url).ok()?;
-    seal_json(
-        crypto,
-        &SealedHls {
-            k: HLS_TOKEN_KIND.to_string(),
-            uid: user_id.to_string(),
-            url: url.to_string(),
-            cl: client.map(str::to_string),
-            is_playlist,
-            exp: now_unix() + SEALED_HLS_TTL_SECS,
-        },
-    )
-    .map(|sealed| format!("{HLS_ROUTE_PREFIX}/{sealed}"))
-}
-
-pub fn open_hls(crypto: &Crypto, sealed: &str) -> Option<SealedHls> {
-    open_json::<SealedHls>(crypto, sealed).filter(|t| t.k == HLS_TOKEN_KIND)
-}
-
 /// `/api/hub/tube/captions/{video_id}/{lang}[?auto=1]`.
 pub fn caption_proxy_url(video_id: &str, lang: &str, is_auto: bool) -> String {
     let mut url = format!(
@@ -240,7 +186,7 @@ pub(super) fn retry_later_response(message: &str) -> Response {
     resp
 }
 
-fn range_not_satisfiable(len: u64) -> Response {
+pub(super) fn range_not_satisfiable(len: u64) -> Response {
     let mut resp = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
     if let Ok(v) = HeaderValue::from_str(&format!("bytes */{len}")) {
         resp.headers_mut().insert(header::CONTENT_RANGE, v);
@@ -331,12 +277,16 @@ pub fn resolve_range(
     Ok(RangeSpec::Partial { start, end })
 }
 
-fn range_header(headers: &HeaderMap) -> Option<&str> {
+pub(super) fn range_header(headers: &HeaderMap) -> Option<&str> {
     headers.get(header::RANGE).and_then(|v| v.to_str().ok())
 }
 
 /// Status + `Content-Length` / `Content-Range` / `Accept-Ranges` for a ranged entity.
-fn ranged_response_head(spec: RangeSpec, len: u64, content_type: &str) -> (StatusCode, HeaderMap) {
+pub(super) fn ranged_response_head(
+    spec: RangeSpec,
+    len: u64,
+    content_type: &str,
+) -> (StatusCode, HeaderMap) {
     let mut headers = HeaderMap::new();
     headers.insert(header::CONTENT_TYPE, header_str(content_type));
     headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
@@ -498,21 +448,6 @@ async fn serve_file(
     (status, out_headers, body).into_response()
 }
 
-// =============================================================================================
-// GET /hls/{sealed}
-// =============================================================================================
-
-fn looks_like_hls_playlist(url: &str) -> bool {
-    let Ok(parsed) = url::Url::parse(url) else {
-        return false;
-    };
-    let path = parsed.path();
-    parsed.host_str() == Some("manifest.googlevideo.com")
-        || path.ends_with(".m3u8")
-        || path.contains("/hls_playlist/")
-        || path.contains("/hls_variant/")
-}
-
 struct PassthroughRelay<E> {
     body: BoxStream<'static, Result<Bytes, E>>,
     shutdown: watch::Receiver<bool>,
@@ -537,132 +472,6 @@ where
         Some(Err(err)) => Err(std::io::Error::other(err)),
         None => Ok(None),
     }
-}
-
-/// `GET /api/hub/tube/hls/{sealed}`: rewritten HLS playlists and relayed live segments.
-pub async fn hls_handler(
-    State(state): State<Arc<AppState>>,
-    auth: TubeAuthUser,
-    Path(sealed): Path<String>,
-) -> Response {
-    let Some(token) = open_hls(&state.crypto, &sealed) else {
-        return ApiError::NotFound("Unknown stream".into()).into_response();
-    };
-    if token.uid != auth.user_id {
-        return ApiError::Forbidden("This stream belongs to another user".into()).into_response();
-    }
-    if now_unix() >= token.exp {
-        return reextract_response("Stream token expired; re-extract the video");
-    }
-    let engine = &state.tube.engine;
-    if token.is_playlist {
-        let (body, final_url) = match engine
-            .fetch_hls_playlist(&token.url, token.cl.as_deref())
-            .await
-        {
-            Ok(found) => found,
-            Err(YouTubeError::NotFound(_)) => {
-                return reextract_response("Live playlist expired; re-extract the video")
-            }
-            Err(err) => return map_yt_error(err).into_response(),
-        };
-        let crypto = &state.crypto;
-        let uid = auth.user_id.as_str();
-        let client = token.cl.as_deref();
-        let rewritten = rewrite_hls_playlist(&body, &final_url, |absolute| {
-            validate_hls_manifest_url(absolute).ok()?;
-            hls_proxy_url(
-                crypto,
-                uid,
-                absolute,
-                client,
-                looks_like_hls_playlist(absolute),
-            )
-        });
-        let mut resp = (StatusCode::OK, rewritten).into_response();
-        let h = resp.headers_mut();
-        h.insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/vnd.apple.mpegurl"),
-        );
-        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-        h.insert(
-            header::X_CONTENT_TYPE_OPTIONS,
-            HeaderValue::from_static("nosniff"),
-        );
-        return resp;
-    }
-
-    let Ok(url) = validate_hls_manifest_url(&token.url) else {
-        return ApiError::NotFound("Unknown stream".into()).into_response();
-    };
-    let mut shutdown = state.tube.shutdown_rx();
-    if *shutdown.borrow_and_update() {
-        return retry_later_response("Server is shutting down");
-    }
-    let permit = match state
-        .tube
-        .stream_guard
-        .acquire(&auth.user_id, auth.session_key())
-        .await
-    {
-        Ok(permit) => permit,
-        Err(busy) => return busy.into_response(),
-    };
-    let mut req = engine.media_http().get(url).header("Accept", "*/*");
-    if let Some(profile) = token.cl.as_deref().and_then(|c| engine.client_profile(c)) {
-        for (k, v) in profile.media_headers() {
-            req = req.header(k, v);
-        }
-    }
-    let resp = match req.send().await {
-        Ok(resp) => resp,
-        Err(err) => {
-            return ApiError::BadGateway(format!("Upstream segment request failed: {err}"))
-                .into_response()
-        }
-    };
-    let status = resp.status().as_u16();
-    match classify_media_status(status) {
-        MediaStatus::Ok => {}
-        MediaStatus::Expired => return reextract_response("Live segment expired"),
-        MediaStatus::RateLimited => {
-            return retry_later_response("YouTube is rate limiting media requests")
-        }
-        _ => {
-            return ApiError::BadGateway(format!("Upstream segment request failed (HTTP {status})"))
-                .into_response()
-        }
-    }
-    let upstream_type = resp
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(';').next())
-        .map(|v| v.trim().to_ascii_lowercase())
-        .filter(|v| SEGMENT_MIME_ALLOWLIST.contains(&v.as_str()))
-        .unwrap_or_else(|| "video/mp2t".to_string());
-    let content_length = resp.content_length();
-    let relay = PassthroughRelay {
-        body: resp.bytes_stream().boxed(),
-        shutdown,
-        _permit: permit,
-    };
-    let mut out = Response::new(Body::from_stream(futures::stream::try_unfold(
-        relay,
-        relay_passthrough_next,
-    )));
-    let h = out.headers_mut();
-    h.insert(header::CONTENT_TYPE, header_str(&upstream_type));
-    if let Some(len) = content_length {
-        h.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
-    }
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("private"));
-    h.insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
-    out
 }
 
 // =============================================================================================
@@ -1172,26 +981,11 @@ mod tests {
         let sealed = seal_json(&crypto, &token).expect("seal");
         assert!(!sealed.contains('/') && !sealed.contains('+') && !sealed.contains('='));
         assert_eq!(open_format(&crypto, &sealed), Some(token));
-        // HLS tokens never open as format tokens.
-        assert!(open_hls(&crypto, &sealed).is_none());
         assert!(open_format(&crypto, "not-a-token").is_none());
         let mut tampered = sealed.clone().into_bytes();
         let last = tampered.len() - 2;
         tampered[last] = if tampered[last] == b'A' { b'B' } else { b'A' };
         assert!(open_format(&crypto, &String::from_utf8(tampered).unwrap()).is_none());
-
-        let hls = hls_proxy_url(
-            &crypto,
-            "u1",
-            "https://manifest.googlevideo.com/api/manifest/hls_variant/x/y",
-            Some("tv_simply"),
-            true,
-        )
-        .expect("hls url");
-        let sealed_hls = hls.trim_start_matches("/api/hub/tube/hls/");
-        let opened = open_hls(&crypto, sealed_hls).expect("open hls");
-        assert!(opened.is_playlist);
-        assert!(hls_proxy_url(&crypto, "u1", "https://evil.example/x.m3u8", None, true).is_none());
     }
 
     #[test]
@@ -1216,12 +1010,6 @@ mod tests {
             sniff_image_mime(b"<svg xmlns='http://www.w3.org/2000/svg'/>"),
             None
         );
-        assert!(looks_like_hls_playlist(
-            "https://manifest.googlevideo.com/api/manifest/hls_playlist/a/index.m3u8"
-        ));
-        assert!(!looks_like_hls_playlist(
-            "https://rr1---sn-abc.googlevideo.com/videoplayback/id/x/sq/5"
-        ));
     }
 
     use crate::tube::ranges::fake::{FakeFile, FakeUpstream, Step};

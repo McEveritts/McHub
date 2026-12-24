@@ -23,7 +23,9 @@ pub fn warm_start(
     start_secs: f64,
 ) {
     if watch.player.live.is_some() && !watch.selection.supports_dash() {
-        super::live::warm(state, watch);
+        if !super::live::warm(state, watch) {
+            super::hls::warm(state, watch);
+        }
         return;
     }
     let relay = &state.tube.relay;

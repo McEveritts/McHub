@@ -4,8 +4,8 @@ mod extract;
 
 use crate::clients::{ClientProfile, ClientRegistry, ClientRole, DEFAULT_PLAYER_CHAIN};
 use crate::egress::{
-    build_innertube_client, build_media_client, validate_caption_url, validate_hls_manifest_url,
-    EgressFamily,
+    build_innertube_client, build_media_client, build_playlist_client, validate_caption_url,
+    validate_hls_manifest_url, EgressFamily,
 };
 use crate::error::{most_severe, YouTubeError};
 use crate::formats::{
@@ -60,7 +60,8 @@ const PLAYER_SCRIPT_CACHE: usize = 4;
 const OVERRIDE_CHECK_EVERY: Duration = Duration::from_secs(30);
 const MAX_RELATED: usize = 40;
 const MAX_CAPTION_BYTES: usize = 4 * 1024 * 1024;
-const MAX_HLS_BYTES: usize = 4 * 1024 * 1024;
+/// A recording of a 12 hour broadcast is ~10 MB of segment URLs.
+const MAX_HLS_BYTES: usize = 16 * 1024 * 1024;
 const MIN_URL_LIFETIME_SECS: i64 = 120;
 /// How long a video served by a `reextract_unstable` client keeps preferring
 /// stable clients on re-extraction (comfortably beyond URL lifetime).
@@ -274,6 +275,7 @@ struct EngineInner {
     visitor: Arc<VisitorSessionManager>,
     api: InnerTubeApi,
     media_http: reqwest::Client,
+    playlist_http: reqwest::Client,
     jsc: JscSolver,
     pot: Option<PotClient>,
     /// 0 = unknown, 1 = healthy, 2 = failing.
@@ -497,6 +499,7 @@ impl YouTubeEngine {
         gate.register_client(&registry.metadata_profile()?.key);
         let visitor = Arc::new(VisitorSessionManager::new());
         let media_http = build_media_client(config.egress_family)?;
+        let playlist_http = build_playlist_client(config.egress_family)?;
         let mut jsc = JscSolver::new(config.jsc_mode)?;
         if let Some(exe) = &config.jsc_worker_exe {
             jsc = jsc.with_worker_exe(exe.clone());
@@ -539,6 +542,7 @@ impl YouTubeEngine {
                 visitor,
                 api,
                 media_http,
+                playlist_http,
                 jsc,
                 pot,
                 pot_health: AtomicU8::new(0),
@@ -558,7 +562,7 @@ impl YouTubeEngine {
         &self.inner.config
     }
 
-    /// Shared HTTP client for googlevideo media / HLS traffic.
+    /// Shared HTTP client for googlevideo media traffic.
     pub fn media_http(&self) -> &reqwest::Client {
         &self.inner.media_http
     }
@@ -846,7 +850,7 @@ impl YouTubeEngine {
         client: Option<&str>,
     ) -> Result<(String, Url), YouTubeError> {
         let url = validate_hls_manifest_url(raw_url)?;
-        let mut req = self.inner.media_http.get(url).header("Accept", "*/*");
+        let mut req = self.inner.playlist_http.get(url).header("Accept", "*/*");
         if let Some(profile) = client.and_then(|c| self.client_profile(c)) {
             for (k, v) in profile.media_headers() {
                 req = req.header(k, v);

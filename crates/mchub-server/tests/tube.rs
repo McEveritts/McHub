@@ -246,6 +246,10 @@ async fn tube_auth_gating_admin_toggle_and_logout_eviction() {
         "/api/hub/tube/feed",
         "/api/hub/tube/watch/mcdAurora01",
         "/api/hub/tube/s/not-a-token",
+        "/api/hub/tube/hls/not-a-token",
+        "/api/hub/tube/hls/not-a-token/master.m3u8",
+        "/api/hub/tube/hls/not-a-token/270/index.m3u8",
+        "/api/hub/tube/hls/not-a-token/270/1.ts",
         "/api/hub/tube/demo-media/mcdAurora01",
     ] {
         let resp = anon.get(srv.url(path)).send().await.expect("anon request");
@@ -268,10 +272,18 @@ async fn tube_auth_gating_admin_toggle_and_logout_eviction() {
         alex.get("/api/hub/tube/s/not-a-token").await.status(),
         StatusCode::NOT_FOUND
     );
-    assert_eq!(
-        alex.get("/api/hub/tube/hls/not-a-token").await.status(),
-        StatusCode::NOT_FOUND
-    );
+    for path in [
+        "/api/hub/tube/hls/not-a-token",
+        "/api/hub/tube/hls/not-a-token/master.m3u8",
+        "/api/hub/tube/hls/not-a-token/270/index.m3u8",
+        "/api/hub/tube/hls/not-a-token/270/1.ts",
+    ] {
+        assert_eq!(
+            alex.get(path).await.status(),
+            StatusCode::NOT_FOUND,
+            "{path}"
+        );
+    }
 
     let mut alex_ws = connect_ws(&alex).await;
 

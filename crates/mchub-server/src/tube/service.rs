@@ -13,6 +13,7 @@ use super::classify::ImportClassifier;
 use super::dearrow::BrandingClient;
 use super::extras::ExtrasFlights;
 use super::for_you::ForYouCache;
+use super::hls::HlsHub;
 use super::live::LiveHub;
 use super::media_cache::{MediaCache, MediaFetchError};
 use super::party::TubePartyHub;
@@ -666,6 +667,7 @@ pub struct TubeService {
     pub relay: Relay,
     media_upstream: Arc<dyn RangeUpstream>,
     pub live: LiveHub,
+    pub hls: HlsHub,
     pub demo_mode: bool,
     shutdown_tx: watch::Sender<bool>,
 }
@@ -796,6 +798,7 @@ impl TubeService {
             shutdown_rx,
         );
         Ok(Self {
+            hls: HlsHub::new(engine.clone(), media.clone()),
             engine,
             pot_helper,
             cache,

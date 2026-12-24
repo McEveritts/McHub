@@ -208,11 +208,14 @@ pub fn live_info(state: &AppState, watch: &ExtractedWatch) -> Option<TubeLiveInf
     })
 }
 
-/// Starts fetching what a player opening this broadcast asks for first. Returns at once.
-pub fn warm(state: &Arc<AppState>, watch: &ExtractedWatch) {
-    if let Some(broadcast) = broadcast_of(state, watch) {
-        tokio::spawn(async move { broadcast.warm().await });
-    }
+/// Starts fetching what a player opening this broadcast asks for first. Returns at once: `false`
+/// when it cannot be played from here.
+pub fn warm(state: &Arc<AppState>, watch: &ExtractedWatch) -> bool {
+    let Some(broadcast) = broadcast_of(state, watch) else {
+        return false;
+    };
+    tokio::spawn(async move { broadcast.warm().await });
+    true
 }
 
 /// Checks a token and finds its broadcast, extracting it again when the server forgot it.

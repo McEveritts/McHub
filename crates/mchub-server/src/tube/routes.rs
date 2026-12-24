@@ -12,7 +12,7 @@ use super::filters::{annotate_watched, filter_search_items, filter_videos, Compi
 use super::party::{normalize_party_code, TubePartyHub};
 use super::prefetch::prefetch_handler;
 use super::proxy::{
-    self, caption_proxy_url, format_stream_url, hls_proxy_url, load_prefs_or_default, map_yt_error,
+    self, caption_proxy_url, format_stream_url, load_prefs_or_default, map_yt_error,
 };
 use super::service::{blocking, TubeAuthUser};
 use super::signals::is_learning;
@@ -70,12 +70,12 @@ const MAX_URL_CHARS: usize = 2_048;
 pub fn api_router() -> Router<Arc<AppState>> {
     Router::new()
         .merge(super::live::router())
+        .merge(super::hls::router())
         .route("/watch/{video_id}", get(watch_handler))
         .route("/play/{video_id}", get(play_handler))
         .route("/prefetch/{video_id}", post(prefetch_handler))
         .route("/watch/{video_id}/manifest.mpd", get(manifest_handler))
         .route("/s/{sealed}", get(proxy::stream_format_handler))
-        .route("/hls/{sealed}", get(proxy::hls_handler))
         .route("/captions/{video_id}/{lang}", get(proxy::captions_handler))
         .route("/img/{kind}/{id}", get(proxy::image_handler))
         .route("/demo-media/{video_id}", get(proxy::demo_media_handler))
@@ -633,7 +633,7 @@ fn same_origin_response(
     };
     resp.live = super::live::live_info(state, watch);
     if let Some(hls) = watch.player.hls_manifest_url.as_deref() {
-        resp.hls_url = hls_proxy_url(crypto, user_id, hls, Some(client), true);
+        resp.hls_url = super::hls::master_url(crypto, user_id, video_id, hls);
     }
     let sealed = |f: &Option<mchub_youtube::MediaFormat>| {
         f.as_ref()

@@ -17,7 +17,8 @@
 //! - [`pot_helper`]: starts and supervises the PO-token helper shipped with releases.
 //! - [`demo`]: deterministic `MCHUB_DEMO_MODE` fixtures.
 //! - [`service`]: `TubeService` (engine + stores), auth cache, stream guard, RSS breaker.
-//! - [`proxy`]: sealed same-origin media / HLS / caption / image proxies.
+//! - [`proxy`]: sealed same-origin media / caption / image proxies.
+//! - [`hls`]: broadcasts as HLS: shared compact playlists, segments through [`media_cache`].
 //! - [`media_cache`]: media shared between viewers, readable while it is still arriving.
 //! - [`prefetch`]: gets a video ready that somebody is about to open.
 //! - [`ranges`]: one byte range from googlevideo, kept going when upstream breaks or refuses.
@@ -40,6 +41,7 @@ pub mod extras;
 pub mod feed;
 pub mod filters;
 pub mod for_you;
+pub mod hls;
 pub mod import_review;
 pub mod live;
 pub mod media_cache;

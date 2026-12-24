@@ -377,16 +377,20 @@ pub fn media_redirect_allowed(target: &str, hops_so_far: usize) -> Result<(), Yo
     }
 }
 
-/// HTTP client for googlevideo media/HLS traffic. No total timeout (long
-/// range reads), no transparent decompression (bytes are relayed verbatim).
-pub fn build_media_client(family: EgressFamily) -> Result<reqwest::Client, YouTubeError> {
-    let policy = redirect::Policy::custom(|attempt| {
+/// Redirects a googlevideo client may follow.
+fn googlevideo_redirects() -> redirect::Policy {
+    redirect::Policy::custom(|attempt| {
         let hops = attempt.previous().len();
         match media_redirect_allowed(attempt.url().as_str(), hops) {
             Ok(()) => attempt.follow(),
             Err(err) => attempt.error(err),
         }
-    });
+    })
+}
+
+/// HTTP client for googlevideo media traffic. No total timeout (long
+/// range reads), no transparent decompression (bytes are relayed verbatim).
+pub fn build_media_client(family: EgressFamily) -> Result<reqwest::Client, YouTubeError> {
     base_builder(family)
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(Duration::from_secs(20))
@@ -396,9 +400,23 @@ pub fn build_media_client(family: EgressFamily) -> Result<reqwest::Client, YouTu
         .pool_idle_timeout(Duration::from_secs(90))
         .pool_max_idle_per_host(8)
         .tcp_keepalive(Duration::from_secs(30))
-        .redirect(policy)
+        .redirect(googlevideo_redirects())
         .build()
         .map_err(|e| YouTubeError::Network(format!("build media client: {e}")))
+}
+
+/// HTTP client for HLS playlists: like the media client, but compressed. A
+/// live playlist is ~880 KB of nearly identical URLs and 10 KB as gzip.
+pub fn build_playlist_client(family: EgressFamily) -> Result<reqwest::Client, YouTubeError> {
+    base_builder(family)
+        .timeout(Duration::from_secs(15))
+        .connect_timeout(Duration::from_secs(10))
+        .pool_idle_timeout(Duration::from_secs(90))
+        .pool_max_idle_per_host(8)
+        .tcp_keepalive(Duration::from_secs(30))
+        .redirect(googlevideo_redirects())
+        .build()
+        .map_err(|e| YouTubeError::Network(format!("build playlist client: {e}")))
 }
 
 #[cfg(test)]
