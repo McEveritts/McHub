@@ -90,7 +90,7 @@ pub struct ApiCall<'a> {
     /// Must be an object; its `context` is filled in from `profile`.
     pub body: Value,
     pub lane: Lane,
-    /// Started when the request leaves the politeness gate.
+    /// Started when the request goes out.
     pub clock: Option<&'a AttemptClock>,
 }
 
@@ -195,11 +195,11 @@ impl InnerTubeApi {
         }
         let HttpReply { status, body } = {
             let _permit = self.permit(lane).await?;
+            let visitor = self.visitor_data(metadata_profile).await;
+            body["context"] = profile.context_json(&self.hl, &self.gl, visitor.as_deref());
             if let Some(clock) = clock {
                 clock.start();
             }
-            let visitor = self.visitor_data(metadata_profile).await;
-            body["context"] = profile.context_json(&self.hl, &self.gl, visitor.as_deref());
             self.transport
                 .send(HttpRequest {
                     url: format!("{YOUTUBEI_BASE}{endpoint}?prettyPrint=false"),

@@ -1512,7 +1512,7 @@ impl EngineInner {
     }
 
     /// One `/player` extraction with one client (no fallback). `clock` starts when the client
-    /// is asked, or right away if it takes more than its answer to extract the video.
+    /// is asked.
     async fn extract_player_for(
         &self,
         video_id: &str,
@@ -1520,9 +1520,6 @@ impl EngineInner {
         lane: Lane,
         clock: Option<&AttemptClock>,
     ) -> Result<ExtractedPlayer, YouTubeError> {
-        if let Some(clock) = clock.filter(|_| profile.needs_js || profile.needs_pot) {
-            clock.start();
-        }
         let registry = self.registry();
         let web = registry.metadata_profile()?.clone();
         if profile.needs_pot && self.pot.is_none() {
