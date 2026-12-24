@@ -664,6 +664,8 @@ pub struct TubeService {
     pub rss_breaker: Arc<Mutex<RssBreakerState>>,
     pub feed_refresh_limiter: LoginRateLimiter,
     pub search_limiter: LoginRateLimiter,
+    /// The page asks at most once for each list it shows, so nobody gets near this.
+    pub branding_limiter: LoginRateLimiter,
     pub sponsorblock_write_limiter: LoginRateLimiter,
     pub archive_slots: Arc<Semaphore>,
     /// Media bytes shared between viewers, rewinds and read-ahead.
@@ -824,6 +826,7 @@ impl TubeService {
             rss_breaker: Arc::new(Mutex::new(RssBreakerState::default())),
             feed_refresh_limiter: LoginRateLimiter::new(1, Duration::from_secs(60)),
             search_limiter: LoginRateLimiter::new(30, Duration::from_secs(60)),
+            branding_limiter: LoginRateLimiter::new(120, Duration::from_secs(60)),
             sponsorblock_write_limiter: LoginRateLimiter::new(15, Duration::from_secs(60)),
             archive_slots: Arc::new(Semaphore::new(TUBE_ARCHIVE_MAX_GLOBAL_CONCURRENT)),
             media,

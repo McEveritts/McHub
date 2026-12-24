@@ -5,13 +5,14 @@
 //! transfer, and a rewind is answered from memory. Read-ahead uses the same door, so a segment
 //! fetched early is simply already there when the player asks.
 
+use super::lock;
 use bytes::Bytes;
 use futures::stream::BoxStream;
 use futures::{Stream, StreamExt};
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
@@ -99,10 +100,6 @@ pub struct SharedBody {
     /// Set once a `Play` reader joins a `Warm` transfer or the other way round.
     keep: std::sync::atomic::AtomicBool,
     last_used: Mutex<Instant>,
-}
-
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl SharedBody {

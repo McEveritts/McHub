@@ -39,7 +39,7 @@ use crate::api::{
 use crate::components::{Callout, EmptyState};
 use crate::icons::{Icon, IconName};
 use crate::pages::tube_import::PendingImportNotice;
-use crate::tube::branding::LateBranding;
+use crate::tube::branding::put_on;
 use crate::tube::importer::{
     chunk_history_batches, parse_import, TubeImportData, TubeImportParsed, IMPORT_MAX_BATCH_BYTES,
     IMPORT_MAX_BATCH_ITEMS,
@@ -447,7 +447,10 @@ pub(crate) fn load_playlist_queue(tube: TubeUiContext, list: String, video_id: S
         } else {
             api_get::<TubeRemotePlaylistDetail>(&format!("{API}/playlist/{encoded}"))
                 .await
-                .map(|d| d.items.iter().map(TubeQueueItem::from).collect())
+                .map(|d| {
+                    tube.ask_branding(&d.items);
+                    d.items.iter().map(|v| tube.queue_item(v)).collect()
+                })
         };
         match items {
             Ok(items) => {
@@ -903,7 +906,7 @@ pub(crate) fn VideoCard(
     });
     let mode = Memo::new(move |_| tube.prefs.with(|e| e.prefs.filters.watched));
     let watched = Memo::new(move |_| progress.get().is_some_and(|f| f >= 0.9));
-    let branding = late_branding(&video);
+    let branding = late_branding(tube, &video);
     let hidden = Memo::new(move |_| {
         mode.get() == TubeWatchedMode::Hide && watched.get()
             || !unfiltered && branding.with(|b| b.as_ref().is_some_and(|b| b.filtered))
@@ -936,13 +939,10 @@ pub(crate) fn VideoCard(
 }
 
 /// The community title and thumbnail of a card that was sent before they were known.
-fn late_branding(video: &TubeVideoSummary) -> Memo<Option<TubeBranding>> {
-    let late = use_context::<LateBranding>().filter(|_| video.branding_pending);
-    if let Some(late) = late {
-        late.ask(&video.video_id);
-    }
-    let id = video.video_id.clone();
-    Memo::new(move |_| late.and_then(|late| late.get(&id)))
+fn late_branding(tube: TubeUiContext, video: &TubeVideoSummary) -> Memo<Option<TubeBranding>> {
+    tube.ask_branding(std::slice::from_ref(video));
+    let video = video.clone();
+    Memo::new(move |_| tube.late_branding(&video))
 }
 
 /// `srcset` for a thumbnail shown larger than its 320 pixels, or on a sharper screen. Only YouTube's
@@ -974,8 +974,7 @@ fn video_card_body(
         move |_| {
             let mut v = v.clone();
             if let Some(late) = branding.get() {
-                v.dearrow_title = late.title;
-                v.dearrow_thumbnail_url = late.thumbnail_url;
+                put_on(&mut v, &late);
             }
             (tube.display_title(&v), tube.display_thumb(&v))
         }
@@ -987,7 +986,7 @@ fn video_card_body(
     let badge = card_badge(&video);
     let meta = meta_line([views_text(video.views), video.published_text.clone()]);
     let kind = video.kind.as_str();
-    let queue_item = TubeQueueItem::from(&video);
+    let queue_video = video.clone();
     let in_wl = RwSignal::new(false);
     let wl_busy = RwSignal::new(false);
     let menu_key = format!(
@@ -1006,7 +1005,7 @@ fn video_card_body(
         move |()| toggle_builtin_flag(tube, "watch_later", wl_video.clone(), in_wl, wl_busy)
     });
     let on_enqueue = Callback::new(move |()| {
-        let _ = tube.enqueue(queue_item.clone());
+        let _ = tube.enqueue(tube.queue_item(&queue_video));
     });
     let suggested = suggestion.is_some();
     let place = suggestion.as_ref().map(|s| s.place.clone());
@@ -2291,7 +2290,7 @@ fn WatchInfo(watch: TubeWatchResponse) -> impl IntoView {
 
     let like_video = video.clone();
     let wl_video = video.clone();
-    let queue_item = TubeQueueItem::from(&video);
+    let queue_video = video.clone();
     let share_video = video.clone();
     let report_video = video.clone();
     let archive_video = video.clone();
@@ -2471,7 +2470,14 @@ fn WatchInfo(watch: TubeWatchResponse) -> impl IntoView {
                     aria-label="Add to queue"
                     title="Add to queue"
                     on:click=move |_| {
-                        let _ = tube.enqueue(queue_item.clone());
+                        // Its community title may have come after the page.
+                        let latest = tube.watch.with_untracked(|w| {
+                            w.as_ref()
+                                .map(|w| w.video.clone())
+                                .filter(|v| v.video_id == queue_video.video_id)
+                        });
+                        let video = latest.as_ref().unwrap_or(&queue_video);
+                        let _ = tube.enqueue(tube.queue_item(video));
                     }
                 >
                     <Icon name=IconName::ListVideo />
@@ -4180,7 +4186,7 @@ fn RemotePlaylistView(id: Memo<String>) -> impl IntoView {
     let play_all = move |_| {
         let items: Vec<TubeQueueItem> = pager
             .items
-            .with_untracked(|list| list.iter().map(TubeQueueItem::from).collect());
+            .with_untracked(|list| list.iter().map(|v| tube.queue_item(v)).collect());
         tube.play_all(items, 0, Some(id.get_untracked()));
     };
 

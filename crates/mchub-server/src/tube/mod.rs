@@ -76,6 +76,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use rand::rngs::SysRng;
 use rand::TryRng;
 use sha2::{Digest, Sha256};
+use std::sync::{Mutex, MutexGuard};
 
 /// Signature domain for `/api/hub/tube/img/{kind}/{id}?sig=...` proxy URLs.
 pub const IMG_SIG_DOMAIN: &str = "mchub-tube-img-v1";
@@ -112,6 +113,12 @@ pub struct TubeWatchedMark {
     pub position_secs: f64,
     pub duration_secs: f64,
     pub completed: bool,
+}
+
+/// Locks `m`, also after a holder panicked: these locks guard caches and bookkeeping that are never
+/// left half changed.
+pub(crate) fn lock<T: ?Sized>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 pub(crate) fn now_iso() -> String {

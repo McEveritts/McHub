@@ -23,7 +23,6 @@ use crate::pages::tube_views::{
     is_plain_click, load_playlist_queue, ChannelView, FeedView, ForYouView, HistoryView,
     LibraryView, PlaylistView, SearchView, SettingsView, WatchDetails,
 };
-use crate::tube::branding::LateBranding;
 use crate::tube::player_host::TubeDialog;
 use crate::tube::routing::{
     extract_youtube_url_from_text, is_youtube_path, parse_tube_view, tube_channel_href,
@@ -177,7 +176,6 @@ fn drive_view(app: AppContext, tube: TubeUiContext, view: TubeView) {
 pub fn TubePage() -> impl IntoView {
     let app = crate::app();
     let tube = tube_ctx().unwrap_or_else(provide_tube_context);
-    provide_context(LateBranding::new());
 
     // Non-YouTube paths (the shell is about to swap pages) keep the last view.
     let view = Memo::new(move |prev: Option<&TubeView>| {

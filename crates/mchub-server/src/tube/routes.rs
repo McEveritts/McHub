@@ -510,6 +510,11 @@ async fn branding_handler(
             ..Default::default()
         });
     }
+    if let Err(retry) = state.tube.branding_limiter.check_and_record(&auth.user_id) {
+        return Err(ApiError::TooManyRequests(format!(
+            "Too many lookups; try again in {retry}s"
+        )));
+    }
     let prefs = load_prefs_or_default(&state, &auth.user_id).await;
     let known = |mut videos: Vec<TubeVideoSummary>| {
         let st = Arc::clone(&state);

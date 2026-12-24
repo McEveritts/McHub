@@ -32,6 +32,7 @@ use wasm_bindgen_futures::spawn_local;
 use web_sys::{HtmlAudioElement, HtmlMediaElement, HtmlVideoElement};
 
 use crate::api::{api_get, api_post, api_post_empty, api_put, encode_uri_component, ApiErr};
+use crate::tube::branding::LateBranding;
 use crate::tube::bridge::{self, ShakaPlayer, ShakaVariantInfo, TubeMediaSession};
 use crate::tube::live_clock::LiveView;
 use crate::tube::playback::{PlaySession, Primed};
@@ -668,8 +669,15 @@ where
     }
 }
 
+#[cfg(target_arch = "wasm32")]
 pub(super) fn now_ms() -> f64 {
     js_sys::Date::now()
+}
+
+/// There is no browser clock where the tests run.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn now_ms() -> f64 {
+    0.0
 }
 
 // ---------------------------------------------------------------------------
@@ -747,6 +755,8 @@ pub struct TubeUiContext {
     pub party_open: RwSignal<bool>,
     pub party_busy: RwSignal<bool>,
     pub open_card_menu: RwSignal<Option<String>>,
+    /// Community titles that arrive after the lists they belong to.
+    pub(super) branding: LateBranding,
     /// Videos marked "Not interested" since this page loaded.
     pub not_interested: RwSignal<HashSet<String>>,
 
@@ -1717,7 +1727,7 @@ impl TubeUiContext {
         self.watch.with_untracked(|w| {
             self.not_interested.with_untracked(|skip| {
                 next_related(w.as_ref()?, current.as_deref(), skip)
-                    .map(|v| (TubeQueueItem::from(v), false))
+                    .map(|v| (self.queue_item(v), false))
             })
         })
     }
@@ -2626,6 +2636,7 @@ pub fn provide_tube_context() -> TubeUiContext {
         party_open: RwSignal::new(false),
         party_busy: RwSignal::new(false),
         open_card_menu: RwSignal::new(None),
+        branding: LateBranding::new(),
         not_interested: RwSignal::new(HashSet::new()),
         progress_marks: RwSignal::new(HashMap::new()),
         import_progress: RwSignal::new(None),

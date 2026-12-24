@@ -4,6 +4,7 @@
 //! other. Each is one cache entry, so a watch party shares a transfer and a rewind costs nothing.
 //! The index says where the segments are, so the next ones are fetched before they are asked for.
 
+use super::lock;
 use super::media_cache::{Intent, MediaCache, MediaFetchError, SharedBody, Upstream};
 use super::ranges::{open_range, MediaFile, Patience, RangeUpstream};
 use super::segments::SegmentMap;
@@ -16,7 +17,7 @@ use mchub_youtube::{MediaFormat, LIMITED_SESSION_BYTES};
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{watch, Semaphore};
 
@@ -49,10 +50,6 @@ const INDEX_TTL: Duration = Duration::from_secs(6 * 3_600);
 const START_TTL: Duration = Duration::from_secs(10 * 60);
 /// First choices of players remembered for [`Relay::start_picks`].
 const PICKS_KEPT: usize = 16;
-
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
-}
 
 /// The bytes a request asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

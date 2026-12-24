@@ -66,11 +66,12 @@ pub(super) struct Primed {
 }
 
 /// Adds the late answer of `/segments` to the page. What is already known stays where nothing new
-/// arrived.
-fn add_extras(answer: TubeSegmentsResponse, watch: &mut TubeWatchResponse) {
+/// arrived. True if the video got another title or picture.
+fn add_extras(answer: TubeSegmentsResponse, watch: &mut TubeWatchResponse) -> bool {
     watch.sponsor_segments = answer.segments;
     watch.ssai_suspected |= answer.ssai_suspected;
     let video = &mut watch.video;
+    let mut renamed = false;
     for (known, new) in [
         (&mut video.dearrow_title, answer.dearrow_title),
         (
@@ -78,13 +79,15 @@ fn add_extras(answer: TubeSegmentsResponse, watch: &mut TubeWatchResponse) {
             answer.dearrow_thumbnail_url,
         ),
     ] {
-        if new.is_some() {
+        if new.is_some() && *known != new {
             *known = new;
+            renamed = true;
         }
     }
     if answer.dislike_count.is_some() {
         watch.dislike_count = answer.dislike_count;
     }
+    renamed
 }
 
 /// What the viewer picked in the player menus. A repair that loads the video again puts it back.
@@ -652,11 +655,12 @@ impl TubeUiContext {
             match result {
                 Ok(answer) => {
                     ctx.update_segments(answer.segments.clone(), answer.ssai_suspected);
-                    let _ = ctx.watch.try_update(|w| {
-                        if let Some(w) = w.as_mut() {
-                            add_extras(answer, w);
-                        }
-                    });
+                    let renamed = ctx
+                        .watch
+                        .try_update(|w| w.as_mut().is_some_and(|w| add_extras(answer, w)));
+                    if renamed == Some(true) {
+                        player_host::renew_media_session(ctx);
+                    }
                 }
                 Err(_) => ctx.ask_segments_later(),
             }
@@ -1620,7 +1624,8 @@ mod tests {
             ..TubeWatchResponse::default()
         };
         watch.video.dearrow_title = Some("Known".into());
-        add_extras(TubeSegmentsResponse::default(), &mut watch);
+        let renamed = add_extras(TubeSegmentsResponse::default(), &mut watch);
+        assert!(!renamed);
         assert_eq!(watch.dislike_count, Some(4));
         assert_eq!(watch.video.dearrow_title.as_deref(), Some("Known"));
         assert!(watch.ssai_suspected);
@@ -1629,7 +1634,8 @@ mod tests {
             dearrow_title: Some("Better".into()),
             ..TubeSegmentsResponse::default()
         };
-        add_extras(better, &mut watch);
+        assert!(add_extras(better.clone(), &mut watch));
+        assert!(!add_extras(better, &mut watch), "nothing new");
         assert_eq!(watch.dislike_count, Some(9));
         assert_eq!(watch.video.dearrow_title.as_deref(), Some("Better"));
     }
