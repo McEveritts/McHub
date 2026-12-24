@@ -430,7 +430,7 @@ pub(crate) fn install_media_session(tube: TubeUiContext, bundle: &TubeWatchRespo
         on_prev: Some(Box::new(move || tube.prev())),
         on_next: Some(Box::new(move || tube.next())),
         on_seek_to: (!on_air)
-            .then(|| -> Box<dyn FnMut(f64)> { Box::new(move |secs| tube.seek_to(secs)) }),
+            .then(|| -> Box<dyn FnMut(f64)> { Box::new(move |secs| tube.seek_to_elapsed(secs)) }),
     };
     tube.install_media_session(TubeMediaSession::install(
         &title,

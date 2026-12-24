@@ -1226,6 +1226,12 @@ impl TubeUiContext {
         self.party_send_seek();
     }
 
+    /// A seek from the system player, which counts from the start of what it shows.
+    pub(crate) fn seek_to_elapsed(&self, secs: f64) {
+        let start = self.live.with_untracked(|v| v.map_or(0.0, |v| v.start));
+        self.seek_to(start + secs);
+    }
+
     pub(super) fn party_send_seek(&self) {
         self.party_send(
             TubePartyControlAction::Seek,
@@ -1631,11 +1637,11 @@ impl TubeUiContext {
         let previous = self.current_time.get_untracked();
         set_if_changed(self.current_time, t);
         self.sb_evaluate(false);
-        if t.floor() != previous.floor()
-            && !self.live.with_untracked(|v| v.is_some_and(|v| v.on_air))
-        {
+        let view = self.live.get_untracked();
+        if t.floor() != previous.floor() && !view.is_some_and(|v| v.on_air) {
             let d = self.duration.get_untracked();
             if d.is_finite() && d > 0.0 {
+                let t = view.map_or(t, |v| v.elapsed(t));
                 bridge::update_tube_position_state(d, self.playback_rate(), t.min(d));
             }
         }
