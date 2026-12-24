@@ -1518,6 +1518,13 @@ impl TubeUiContext {
             .unwrap_or(false)
     }
 
+    /// The last re-extraction never got as far as McHub.
+    pub(super) fn forget_reextract(&self) {
+        let _ = self
+            .reextracts
+            .try_update_value(|(_, count, _)| *count = count.saturating_sub(1));
+    }
+
     /// Stops playback and hides the player.
     pub fn close(&self) {
         if self.party.with_untracked(Option::is_some) {
