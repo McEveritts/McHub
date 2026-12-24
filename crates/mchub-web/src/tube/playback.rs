@@ -53,6 +53,9 @@ const NEXT_KEEP_MS: f64 = 5.0 * 60_000.0;
 const SETTLE_AT_LATEST_MS: u32 = 2_500;
 /// Delays before asking for sponsor segments that weren't ready with the page.
 const SEGMENT_DELAYS_MS: [u32; 3] = [1_200, 4_000, 12_000];
+/// Captions that failed with the connection are asked for again after this, a few times.
+const CAPTIONS_RETRY_MS: u32 = 10_000;
+const CAPTIONS_RETRIES: u8 = 5;
 const BANDWIDTH_SAVE_SECS: f64 = 15.0;
 const NATIVE_HOLD_BACK_SEGMENTS: f64 = 3.0;
 
@@ -127,6 +130,7 @@ pub(super) struct PlaySession {
     safe_codec: bool,
     /// The browser plays the address itself, so its own errors count.
     native: bool,
+    caption_retries: u8,
 
     recovery: Recovery,
     pending: Option<Pending>,
@@ -893,6 +897,40 @@ impl TubeUiContext {
         });
         self.load_state.set(TubeLoadState::Loading);
         self.media_epoch.update(|e| *e = e.wrapping_add(1));
+    }
+
+    /// The captions that are switched on could not be loaded, and Shaka goes on without them.
+    /// `status` is 0 when nobody answered.
+    pub(crate) fn on_captions_missing(&self, status: u16) {
+        let Some(lang) = self.caption_lang.get_untracked() else {
+            return;
+        };
+        let again = status == 0
+            && self
+                .with_session(|s| {
+                    s.caption_retries += 1;
+                    s.caption_retries <= CAPTIONS_RETRIES
+                })
+                .unwrap_or(false);
+        let ctx = *self;
+        let epoch = self.media_epoch.get_untracked();
+        spawn_local(async move {
+            // Not before Shaka is done with the failure it is reporting.
+            TimeoutFuture::new(if again { CAPTIONS_RETRY_MS } else { 0 }).await;
+            let unchanged = ctx.media_epoch.try_get_untracked() == Some(epoch)
+                && ctx.caption_lang.try_get_untracked().flatten().as_ref() == Some(&lang);
+            let Some(player) = ctx.shaka_player().filter(|_| unchanged) else {
+                return;
+            };
+            player.select_text_track(None);
+            if again {
+                player.select_text_track(Some(&lang));
+            } else {
+                // The button shows them as off now, so pressing it asks again.
+                ctx.caption_lang.set(None);
+                ctx.toast("info", "Captions couldn't be loaded.");
+            }
+        });
     }
 
     /// Something broke. Decides on the next repair and carries it out.

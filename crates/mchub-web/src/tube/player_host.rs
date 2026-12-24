@@ -309,7 +309,9 @@ async fn ensure_shaka(tube: TubeUiContext, video: &HtmlVideoElement) -> Option<R
                 .load_state
                 .try_with_untracked(|s| *s == TubeLoadState::Ready)
                 .unwrap_or(false);
-            if err.is_critical() && ready && !err.is_superseded() {
+            if err.captions {
+                tube.on_captions_missing(err.status);
+            } else if err.is_critical() && ready && !err.is_superseded() {
                 web_sys::console::warn_1(&format!("Playback interrupted: {}", err.detail).into());
                 tube.on_fault(Fault::from_shaka(err.category, err.code, err.status));
             }

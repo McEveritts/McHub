@@ -15,6 +15,7 @@ const HTTP_GONE = 410;
 const SHAKA_BAD_HTTP_STATUS = 1001;
 const SHAKA_VIDEO_ERROR = 3016;
 const SHAKA_LOAD_INTERRUPTED = 7000;
+const SHAKA_OPERATION_ABORTED = 7001;
 const LOAD_MODE_MEDIA_SOURCE = 2;
 const LOAD_MODE_SRC_EQUALS = 3;
 
@@ -151,14 +152,25 @@ function errorStatus(err) {
   return at >= 0 && Array.isArray(err.data) ? Number(err.data[at]) || 0 : 0;
 }
 
-function errorJson(err) {
+function errorJson(err, captions = false) {
   return JSON.stringify({
     code: Number(err?.code) || 0,
     category: Number(err?.category) || 0,
     severity: Number(err?.severity) || 2,
     status: errorStatus(err),
     detail: describeError(err),
+    captions,
   });
+}
+
+// Whether this failed attempt was the last one at a caption file. `aborted` means that it took
+// too long; without it, an abort only means that nobody wants the file any more.
+function isMissingCaptions({ context, error, request, aborted }) {
+  if (context?.stream?.type !== "text" || !error || (error.code === SHAKA_OPERATION_ABORTED && !aborted)) {
+    return false;
+  }
+  const left = request.retryParameters.maxAttempts - request.attempt - 1;
+  return left === 0 || (left > 0 && error.severity === 2);
 }
 
 function connectionType() {
@@ -379,6 +391,8 @@ export async function attachShaka(video, onError, onBuffering, onVariantChanged,
       // connection: try again quickly, four times, then let the recovery ladder decide.
       retryParameters: { maxAttempts: 4, baseDelay: 400, stallTimeout: 8000 },
       failureCallback: (_error) => {},
+      // Without captions there is still a video to watch.
+      ignoreTextStreamFailures: true,
       // A pause longer than the rewindable window continues live, not at a vanished position.
       returnToEndOfLiveWindowWhenOutside: true,
       // Stay where playback is stable. Closing a gap after a stall is done gently elsewhere.
@@ -419,6 +433,11 @@ export async function attachShaka(video, onError, onBuffering, onVariantChanged,
       return;
     }
     safeCall(onError, errorJson(err));
+  });
+  player.addEventListener("downloadfailed", (event) => {
+    if (isMissingCaptions(event)) {
+      safeCall(onError, errorJson(event.error, true));
+    }
   });
   player.addEventListener("buffering", (event) => safeCall(onBuffering, Boolean(event?.buffering)));
   const variantChanged = () => safeCall(onVariantChanged, activeVariantJson(player));

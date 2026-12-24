@@ -132,6 +132,8 @@ pub struct ShakaErrorInfo {
     /// HTTP status of a failed request, or the `MediaError` code of a failed element.
     pub status: u16,
     pub detail: String,
+    /// Only a caption file is missing. Picture and sound go on.
+    pub captions: bool,
 }
 
 impl Default for ShakaErrorInfo {
@@ -142,6 +144,7 @@ impl Default for ShakaErrorInfo {
             severity: SHAKA_SEVERITY_CRITICAL,
             status: 0,
             detail: String::new(),
+            captions: false,
         }
     }
 }
@@ -152,8 +155,9 @@ impl ShakaErrorInfo {
         serde_json::from_str(raw).unwrap_or_default()
     }
 
+    /// Playback can't go on without a repair.
     pub fn is_critical(&self) -> bool {
-        self.severity >= SHAKA_SEVERITY_CRITICAL
+        self.severity >= SHAKA_SEVERITY_CRITICAL && !self.captions
     }
 
     /// A newer load or an unload took over; nothing is wrong.
@@ -1247,6 +1251,21 @@ mod tests {
         ] {
             assert_ne!(changed.key(), ahead.key(), "{changed:?}");
         }
+    }
+
+    #[test]
+    fn a_missing_caption_file_does_not_break_playback() {
+        let error = |raw: &str| ShakaErrorInfo::parse(raw);
+        assert!(error(r#"{"code":1001,"category":1,"severity":2,"status":503}"#).is_critical());
+        assert!(
+            !error(r#"{"code":1001,"category":1,"severity":2,"status":503,"captions":true}"#)
+                .is_critical()
+        );
+        let bridge = include_str!("../../js/tube-bridge.js");
+        assert!(
+            bridge.contains("ignoreTextStreamFailures: true"),
+            "Shaka stops the whole stream otherwise"
+        );
     }
 
     #[test]
