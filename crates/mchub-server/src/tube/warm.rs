@@ -16,5 +16,8 @@ pub fn warm_start(
 ) {
     if watch.player.is_live {
         super::live::warm(state, watch);
+        if super::live::manifest_url(state, "", watch).is_none() {
+            super::hls::warm(state, watch);
+        }
     }
 }

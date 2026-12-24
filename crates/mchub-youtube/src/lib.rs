@@ -13,6 +13,7 @@ pub mod egress;
 pub mod engine;
 pub mod error;
 pub mod formats;
+pub mod hls;
 pub mod innertube;
 pub mod jsc;
 pub mod limits;
@@ -23,16 +24,18 @@ pub mod util;
 
 pub use clients::{ClientProfile, ClientRegistry, ClientRole};
 pub use egress::{
-    build_innertube_client, build_media_client, validate_caption_url, validate_googlevideo_url,
-    validate_hls_manifest_url, validate_yt_image_url, EgressFamily, FilteringResolver,
+    build_innertube_client, build_media_client, build_playlist_client, validate_caption_url,
+    validate_googlevideo_url, validate_hls_manifest_url, validate_yt_image_url, EgressFamily,
+    FilteringResolver,
 };
 pub use engine::{CanaryReport, EngineHealth, ExtractedWatch, YouTubeEngine, YouTubeEngineConfig};
 pub use error::YouTubeError;
 pub use formats::{
-    classify_media_status, normalize_youtube_vtt, rewrite_hls_playlist, select_formats,
-    synthesize_dash_mpd, DirectRangeStreamSource, ExtractedPlayer, FormatSelection, MediaFormat,
-    MediaStatus, MpdTextTrack, RangeRequest, StreamSource,
+    classify_media_status, normalize_youtube_vtt, select_formats, synthesize_dash_mpd,
+    DirectRangeStreamSource, ExtractedPlayer, FormatSelection, MediaFormat, MediaStatus,
+    MpdTextTrack, RangeRequest, StreamSource,
 };
+pub use hls::{HlsContainer, HlsKind, HlsMaster, HlsMedia, HlsRendition};
 pub use jsc::{run_jsc_worker_stdio, JscMode, JscSolver, JSC_WORKER_ARG};
 pub use limits::{Lane, PolitenessGate, SingleFlight};
 pub use pot::PotClient;

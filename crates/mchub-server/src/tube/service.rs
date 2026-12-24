@@ -12,6 +12,7 @@ use super::cache::{ThumbDiskCache, TubeCache};
 use super::classify::ImportClassifier;
 use super::dearrow::BrandingClient;
 use super::for_you::ForYouCache;
+use super::hls::HlsHub;
 use super::live::LiveHub;
 use super::media_cache::MediaCache;
 use super::party::TubePartyHub;
@@ -627,6 +628,7 @@ pub struct TubeService {
     /// Media bytes shared between viewers, rewinds and read-ahead.
     pub media: MediaCache,
     pub live: LiveHub,
+    pub hls: HlsHub,
     pub demo_mode: bool,
     shutdown_tx: watch::Sender<bool>,
 }
@@ -755,7 +757,9 @@ impl TubeService {
             }
         }
         let (shutdown_tx, _) = watch::channel(false);
+        let media = MediaCache::new(tube_cfg.media_cache_mb.saturating_mul(1024 * 1024));
         Ok(Self {
+            hls: HlsHub::new(engine.clone(), media.clone()),
             engine,
             pot_helper,
             cache,
@@ -775,7 +779,7 @@ impl TubeService {
             sponsorblock_write_limiter: LoginRateLimiter::new(15, Duration::from_secs(60)),
             archive_slots: Arc::new(Semaphore::new(TUBE_ARCHIVE_MAX_GLOBAL_CONCURRENT)),
             remints: FormatRemintCache::default(),
-            media: MediaCache::new(tube_cfg.media_cache_mb.saturating_mul(1024 * 1024)),
+            media,
             live: LiveHub::default(),
             demo_mode: config.demo_mode,
             shutdown_tx,

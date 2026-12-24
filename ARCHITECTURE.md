@@ -206,6 +206,17 @@ All native Requests paths match `mchub_models::requests_paths`, targeting Seerr 
 - `POST   /api/hub/admin/updates/rollback` (`RollbackUpdateRequest`) -> `202 UpdateOperationReceipt` (CSRF-checked, password step-up; rolls back `systemd` installation to previous release)
 - `GET    /api/hub/admin/updates/operations/{id}` -> `200 UpdateOperationReceipt` + `Cache-Control: no-store`
 
+### Native YouTube broadcasts over HLS (`tube/hls.rs`) — requires session with YouTube access
+
+`TubeWatchResponse.hls_url` points at the first route; the others are relative names in its playlists. `{sealed}` is bound to one user, one broadcast and 12 hours.
+
+- `GET  /api/hub/tube/hls/{sealed}/master.m3u8` -> qualities, audio tracks and captions as `{rendition}/index.m3u8`
+- `GET  /api/hub/tube/hls/{sealed}/{rendition}/index.m3u8` -> the whole rewind window with segments named by media sequence number (about 3 KB with gzip or Brotli). All viewers share one upstream poll per half target duration
+- `GET  /api/hub/tube/hls/{sealed}/{rendition}/{sequence}.{ts|aac|vtt|mp4}` -> a segment from the shared media cache, typed by its content; supports `Range`. `HEAD` needs no upstream request
+- `GET  /api/hub/tube/hls/{sealed}` -> URLs handed out up to 0.2.3: playlists redirect to the routes above, segments are still served
+
+Refused upstream URLs are renewed on the server. `410` with `X-Tube-Reextract: 1` means that failed and the player has to load the video again.
+
 ### Native YouTube subscription import review (`tube/import_review.rs`) — requires session with YouTube access
 A Google Takeout `subscriptions.csv` is stored as a pending review (one per user) before anything is subscribed. Channels are grouped as Topic (by name), official artist, other, unavailable or not checked yet; lookup outcomes come from `tube_channel_kinds` in `tube-cache.sqlite`, read outside the `mchub.sqlite` transaction. Mutations echo `review_id`; errors are `404 import_review_missing`, `409 import_review_replaced` and `409 subscription_limit`.
 - `GET    /api/hub/tube/import/review` -> `200 TubeImportReviewResponse` (channels already subscribed to are left out and counted)
@@ -277,7 +288,7 @@ Every ranking is per person: the only inputs are that person's own history, like
 | `upcoming.rs` | Aggregates upcoming TV episodes and movie releases from Sonarr, Radarr, and Jellyseerr into `Vec<UpcomingDrop>` with in-memory TTL caching. |
 | `webhooks.rs` | Outbound admin alert formatter and durable `alert_outbox` enqueue + worker (`process_alert_outbox`) supporting Discord, ntfy, Pushover, Gotify, and Telegram (`NewIssue`, `OutageIssue`, `VoteThreshold`, `TestAlert`) with per-channel independent delivery, pending deduplication, bounded concurrency (`4`) and timeouts (`10s`), deterministic backoff (`30s`/`2m`/`8m`/`30m`/`2h`, max `6` attempts), HTTP `429 Retry-After` handling, and URL/secret-redacted errors. |
 | `ingest.rs` | Bounded `JustAddedBatcher` debouncer and `POST /api/hub/webhooks/just-added` handler parsing Jellyfin Webhook Plugin, Sonarr, and Radarr payloads into batched Library Bot posts. |
-| `tube/` | Native YouTube backend (`routes.rs` `/api/hub/tube/*`, `service.rs` engine state, `account.rs` per-user state in `mchub.sqlite`, `cache.rs` shared metadata in `tube-cache.sqlite`, `import_review.rs` pending subscription import review storage and handlers, `channel_kinds.rs` official-artist lookup results, `classify.rs` their background worker, `for_you.rs` per-person suggestions, autoplay pick and handlers, `signals.rs` what each person was shown and did with it, `taste.rs` the ranking maths with no I/O, `pot_helper.rs` starts and supervises the PO-token helper from `helpers/pot-provider`, a separate GPL-3.0 Node.js program shipped in the Linux release archives). |
+| `tube/` | Native YouTube backend (`routes.rs` `/api/hub/tube/*`, `service.rs` engine state, `account.rs` per-user state in `mchub.sqlite`, `cache.rs` shared metadata in `tube-cache.sqlite`, `import_review.rs` pending subscription import review storage and handlers, `channel_kinds.rs` official-artist lookup results, `classify.rs` their background worker, `for_you.rs` per-person suggestions, autoplay pick and handlers, `signals.rs` what each person was shown and did with it, `taste.rs` the ranking maths with no I/O, `hls.rs` broadcasts as HLS with playlists and segments shared between viewers, `pot_helper.rs` starts and supervises the PO-token helper from `helpers/pot-provider`, a separate GPL-3.0 Node.js program shipped in the Linux release archives). |
 
 ---
 
