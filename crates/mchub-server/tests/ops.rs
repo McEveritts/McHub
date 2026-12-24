@@ -19,7 +19,10 @@ use mchub_server::{
     config::Config,
     db::{Db, LATEST_SCHEMA_VERSION},
     state::AppState,
-    webhooks::{self, AlertEvent, MAX_OUTBOX_ATTEMPTS, OUTBOX_DELIVERED_RETENTION_DAYS},
+    webhooks::{
+        self, AlertEvent, MAX_OUTBOX_ATTEMPTS, OUTBOX_DELIVERED_RETENTION_DAYS,
+        OUTBOX_FAILED_RETENTION_DAYS,
+    },
 };
 use rusqlite::{params, Connection};
 use tokio::net::TcpListener;
@@ -1071,7 +1074,10 @@ async fn migration_converts_pending_vote_alerts_and_prunes_old_delivered_rows() 
 
     let pruned = state
         .db
-        .prune_delivered_alert_outbox(OUTBOX_DELIVERED_RETENTION_DAYS)
+        .prune_alert_outbox(
+            OUTBOX_DELIVERED_RETENTION_DAYS,
+            OUTBOX_FAILED_RETENTION_DAYS,
+        )
         .expect("prune delivered");
     assert_eq!(pruned, 1);
     assert_eq!(
@@ -1081,5 +1087,118 @@ async fn migration_converts_pending_vote_alerts_and_prunes_old_delivered_rows() 
             .expect("fresh row still exists")
             .len(),
         1
+    );
+}
+
+/// Inserts one `alert_outbox` row that finished (or, when `pending`, is due) `days_ago`.
+fn seed_outbox_row(conn: &Connection, id: &str, channel: &str, status: &str, days_ago: i64) {
+    let at =
+        (Utc::now() - ChronoDuration::days(days_ago)).to_rfc3339_opts(SecondsFormat::Millis, true);
+    let delivered = status == "delivered";
+    conn.execute(
+        "INSERT INTO alert_outbox (id, event_kind, channel, payload_json, dedupe_key, status,
+                                   attempts, next_attempt_at, last_error, created_at, delivered_at)
+         VALUES (?1, 'test_alert', ?2, '{}', ?1, ?3, 1, ?4, ?5, ?4, ?6)",
+        params![
+            id,
+            channel,
+            status,
+            at,
+            (!delivered).then(|| format!("error of {id}")),
+            delivered.then_some(&at),
+        ],
+    )
+    .expect("seed outbox row");
+}
+
+fn outbox_ids(conn: &Connection) -> Vec<String> {
+    conn.prepare("SELECT id FROM alert_outbox ORDER BY id")
+        .expect("prepare ids")
+        .query_map([], |r| r.get(0))
+        .expect("query ids")
+        .collect::<Result<_, _>>()
+        .expect("collect ids")
+}
+
+#[test]
+fn pruning_drops_old_failures_later_than_successes_and_never_waiting_alerts() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("mchub.sqlite");
+    let db = Db::open(&path).expect("open db");
+    let conn = Connection::open(&path).expect("open sqlite");
+    for (id, status, days_ago) in [
+        ("delivered-new", "delivered", 1),
+        (
+            "delivered-old",
+            "delivered",
+            OUTBOX_DELIVERED_RETENTION_DAYS + 1,
+        ),
+        ("failed-new", "failed", OUTBOX_DELIVERED_RETENTION_DAYS + 1),
+        ("failed-old", "failed", OUTBOX_FAILED_RETENTION_DAYS + 1),
+        ("pending-old", "pending", OUTBOX_FAILED_RETENTION_DAYS + 1),
+    ] {
+        seed_outbox_row(&conn, id, "discord", status, days_ago);
+    }
+
+    let pruned = db
+        .prune_alert_outbox(
+            OUTBOX_DELIVERED_RETENTION_DAYS,
+            OUTBOX_FAILED_RETENTION_DAYS,
+        )
+        .expect("prune");
+    assert_eq!(pruned, 2);
+    assert_eq!(
+        outbox_ids(&conn),
+        ["delivered-new", "failed-new", "pending-old"]
+    );
+}
+
+#[test]
+fn last_alert_error_clears_once_its_channel_delivers_again() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("mchub.sqlite");
+    let db = Db::open(&path).expect("open db");
+    let conn = Connection::open(&path).expect("open sqlite");
+    let health = || db.alert_outbox_health().expect("health");
+    let discord_error = Some("error of discord-failed".to_string());
+
+    seed_outbox_row(&conn, "discord-before", "discord", "delivered", 61);
+    seed_outbox_row(&conn, "discord-failed", "discord", "failed", 60);
+    assert_eq!(health().last_error, discord_error);
+    assert!(health().last_error_at.is_some(), "a final failure is dated");
+
+    seed_outbox_row(&conn, "ntfy-after", "ntfy", "delivered", 59);
+    assert_eq!(
+        health().last_error,
+        discord_error,
+        "another channel working says nothing about this one"
+    );
+
+    seed_outbox_row(&conn, "discord-after", "discord", "delivered", 58);
+    assert_eq!(health().last_error, None);
+    assert_eq!(health().last_error_at, None);
+
+    // The failure outlives the delivery's own retention, and must not come back with it gone.
+    db.prune_alert_outbox(
+        OUTBOX_DELIVERED_RETENTION_DAYS,
+        OUTBOX_FAILED_RETENTION_DAYS,
+    )
+    .expect("prune");
+    assert_eq!(
+        outbox_ids(&conn),
+        ["discord-after", "discord-failed", "ntfy-after"]
+    );
+    assert_eq!(health().last_error, None);
+
+    // An alert still being retried is not over, whatever else got through.
+    seed_outbox_row(&conn, "discord-retrying", "discord", "pending", 59);
+    assert_eq!(
+        health().last_error.as_deref(),
+        Some("error of discord-retrying")
+    );
+    assert_eq!(
+        health().last_error_at,
+        None,
+        "the next retry is not when it failed"
     );
 }

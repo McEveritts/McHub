@@ -226,7 +226,7 @@ Alerts fire on new issues, `Outage` severity reports, when an issue's `Me too` v
 
 - **Durable queue & dedupe:** Every outbound alert (including test alerts from `POST /api/hub/admin/alerts/test`) is queued in SQLite's `alert_outbox` table per configured channel and deduplicated while pending.
 - **Concurrency & backoff:** Delivered independently with bounded concurrency (`4` concurrent requests, `10s` per-request timeout), deterministic exponential backoff (`30s`, `2m`, `8m`, `30m`, `2h`, capped at `6` attempts), and HTTP `429 Retry-After` handling.
-- **Redaction & pruning:** `last_error` strips URLs and secrets; delivered rows older than `30` days are pruned automatically.
+- **Redaction & pruning:** `last_error` strips URLs and secrets; delivered rows are pruned after `30` days (each channel keeps its newest one) and failed rows after `90` days. Alerts still waiting to retry are never pruned. The last error clears once its channel delivers again.
 - **Ops visibility:** Pending queue depth, 24h failures, and last sanitized error appear in the Admin Operations drawer (`GET /api/hub/admin/ops-status`).
 
 | Variable | Description | Default | Secret |

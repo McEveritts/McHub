@@ -348,6 +348,15 @@ fn tube_rss_status(health: &TubeAdminHealthResponse) -> (&'static str, &'static 
     }
 }
 
+/// The newest alert delivery error that is not over yet, with how long ago it happened.
+fn alert_last_error_text(error: Option<&str>, when: Option<String>) -> String {
+    match (error, when) {
+        (Some(error), Some(when)) => format!("{error} ({when})"),
+        (Some(error), None) => error.to_string(),
+        (None, _) => "None".to_string(),
+    }
+}
+
 /// Last live canary `(label, tone)`.
 fn tube_canary_status(last_ok: Option<bool>) -> (&'static str, &'static str) {
     match last_ok {
@@ -3951,11 +3960,10 @@ pub fn AdminOpsDrawer(
                                             } else {
                                                 format!("{} failed", st.alert_outbox.failed_last_24h)
                                             };
-                                            let last_error_text = st
-                                                .alert_outbox
-                                                .last_error
-                                                .clone()
-                                                .unwrap_or_else(|| "None".to_string());
+                                            let last_error_text = alert_last_error_text(
+                                                st.alert_outbox.last_error.as_deref(),
+                                                st.alert_outbox.last_error_at.as_deref().map(fmt_relative_time),
+                                            );
                                             view! {
                                                 <dl class="af-v2-facts mh-ops-facts">
                                                     <div class="af-v2-fact">
@@ -4606,6 +4614,17 @@ mod tests {
             jsc_mode: "worker".to_string(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn last_alert_error_says_when_it_happened() {
+        assert_eq!(alert_last_error_text(None, None), "None");
+        assert_eq!(
+            alert_last_error_text(Some("HTTP 500"), Some("3d ago".to_string())),
+            "HTTP 500 (3d ago)"
+        );
+        // Still being retried: there is no final failure to date yet.
+        assert_eq!(alert_last_error_text(Some("HTTP 500"), None), "HTTP 500");
     }
 
     #[test]

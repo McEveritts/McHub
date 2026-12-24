@@ -51,6 +51,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 thiserror = "2.0"
 anyhow = "1.0"
 dotenvy = "0.15"
+rustix = { version = "1.1", default-features = false, features = ["std", "process"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream", "gzip", "brotli", "deflate"] }
 bytes = "1.9"
 mime_guess = "2.0"
