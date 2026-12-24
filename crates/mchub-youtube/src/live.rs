@@ -776,10 +776,10 @@ impl LiveManifest<'_> {
 }
 
 /// Formats that belong in one AdaptationSet, keeping the order they came in.
-fn grouped<'a>(
-    formats: &'a [MediaFormat],
+fn grouped(
+    formats: &[MediaFormat],
     same: impl Fn(&MediaFormat, &MediaFormat) -> bool,
-) -> Vec<Vec<&'a MediaFormat>> {
+) -> Vec<Vec<&MediaFormat>> {
     let mut sets: Vec<Vec<&MediaFormat>> = Vec::new();
     for f in formats {
         match sets.iter_mut().find(|set| same(set[0], f)) {

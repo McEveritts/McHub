@@ -14,7 +14,7 @@ pub fn warm_start(
     _prefs: &TubePrefs,
     _start_secs: f64,
 ) {
-    if watch.player.is_live {
+    if watch.player.live.is_some() {
         super::live::warm(state, watch);
     }
 }
