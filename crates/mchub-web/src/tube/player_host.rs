@@ -443,6 +443,17 @@ pub(crate) fn install_media_session(tube: TubeUiContext, bundle: &TubeWatchRespo
     }
 }
 
+/// The system player follows a title or picture that came late. Before the stream is loaded there is
+/// nothing to renew: [`finish_load`] takes what is known by then.
+pub(super) fn renew_media_session(tube: TubeUiContext) {
+    let ready = tube
+        .load_state
+        .with_untracked(|s| *s == TubeLoadState::Ready);
+    if let Some(bundle) = tube.watch.get_untracked().filter(|_| ready) {
+        install_media_session(tube, &bundle);
+    }
+}
+
 /// How Shaka should load `source` of `bundle` for this viewer.
 fn shaka_options(
     tube: TubeUiContext,
@@ -649,7 +660,9 @@ async fn load_media(tube: TubeUiContext, epoch: u64) {
 /// The stream is loaded: controls, metadata and playback.
 fn finish_load(tube: TubeUiContext, bundle: &TubeWatchResponse, loaded_at: f64) {
     tube.apply_device_prefs_to_media();
-    install_media_session(tube, bundle);
+    // The page details may have arrived while the stream was loading.
+    let latest = tube.watch.get_untracked();
+    install_media_session(tube, latest.as_ref().unwrap_or(bundle));
     tube.mark_ready();
     tube.catch_up_with_plan(loaded_at);
     // Read now, not before loading: the viewer may have changed their mind meanwhile.
@@ -975,6 +988,15 @@ pub fn TubePlayerHost() -> impl IntoView {
         if epoch > 0 {
             spawn_local(load_media(tube, epoch));
         }
+    });
+
+    // Not left to the cards beside the video: autoplay goes on where no page shows them.
+    Effect::new(move |_| {
+        tube.watch.with(|w| {
+            if let Some(w) = w {
+                tube.ask_branding(&w.related);
+            }
+        });
     });
 
     // Seekbar markers follow SponsorBlock prefs and the real duration.

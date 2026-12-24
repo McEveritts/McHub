@@ -2,7 +2,7 @@
 //! native YouTube dock. Pure Rust (only [`TubeDevicePrefs::load`] / [`TubeDevicePrefs::save`]
 //! touch `localStorage`, and only on `wasm32`).
 
-use mchub_models::{TubePlaylistItem, TubeVideoSummary, TubeWatchHistoryItem};
+use mchub_models::{TubeBranding, TubePlaylistItem, TubeVideoSummary, TubeWatchHistoryItem};
 use serde::{Deserialize, Serialize};
 
 /// Upper bound on queued items (keeps the queue UI and `localStorage` snapshots small).
@@ -105,6 +105,27 @@ impl TubeQueueState {
 
     pub fn position_of(&self, video_id: &str) -> Option<usize> {
         self.items.iter().position(|i| i.video_id == video_id)
+    }
+
+    /// Gives entries the community titles and thumbnails that arrived after they were queued. True
+    /// if there were any.
+    pub fn rebrand(&mut self, found: &[TubeBranding]) -> bool {
+        let mut changed = false;
+        for item in &mut self.items {
+            let Some(late) = found.iter().find(|b| b.video_id == item.video_id) else {
+                continue;
+            };
+            for (shown, new) in [
+                (&mut item.title, &late.title),
+                (&mut item.thumbnail_url, &late.thumbnail_url),
+            ] {
+                if let Some(new) = new {
+                    shown.clone_from(new);
+                    changed = true;
+                }
+            }
+        }
+        changed
     }
 
     /// Index the next item would be inserted at by [`TubeQueueState::add_next`].
