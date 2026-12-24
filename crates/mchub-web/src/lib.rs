@@ -826,6 +826,8 @@ pub struct AppContext {
     chrome_hydrated_for: RwSignal<Option<String>>,
     pub announcements: RwSignal<Vec<Announcement>>,
     pub notifications: RwSignal<Vec<NotificationItem>>,
+    /// `None` while the notification list has yet to load.
+    pub notifications_load: RwSignal<Option<Result<(), String>>>,
     pub notification_prefs: RwSignal<NotificationPrefs>,
     pub unread_notifications: RwSignal<i64>,
     pub unread_chat_count: RwSignal<i64>,
@@ -1191,6 +1193,7 @@ impl AppContext {
         let _ = self.update_available_tag.try_set(None);
         let _ = self.announcements.try_set(Vec::new());
         let _ = self.notifications.try_set(Vec::new());
+        let _ = self.notifications_load.try_set(None);
         let _ = self
             .notification_prefs
             .try_set(NotificationPrefs::default());
@@ -2200,6 +2203,7 @@ impl AppContext {
                 || chan_res.is_ok()
                 || iss_res.is_ok()
                 || sync_res.is_ok();
+            ctx.apply_notifications(notif_res);
             if let Some(uid) = boot_uid {
                 if !any_ok {
                     let _ = ctx.chrome_hydrated_for.try_update(|slot| {
@@ -2211,11 +2215,7 @@ impl AppContext {
                 }
             }
             if let Ok(ann) = ann_res {
-                let _ = ctx.announcements.try_set(ann.announcements);
-            }
-            if let Ok(notif) = notif_res {
-                let _ = ctx.unread_notifications.try_set(notif.unread_count);
-                let _ = ctx.notifications.try_set(notif.notifications);
+                ctx.apply_announcements(ann.announcements);
             }
             if let Ok(chans) = chan_res {
                 let total_unread: i64 = chans.channels.iter().map(|c| c.unread_count.max(0)).sum();
@@ -2453,6 +2453,7 @@ pub fn App() -> impl IntoView {
         chrome_hydrated_for: RwSignal::new(None),
         announcements: RwSignal::new(Vec::new()),
         notifications: RwSignal::new(Vec::new()),
+        notifications_load: RwSignal::new(None),
         notification_prefs: RwSignal::new(NotificationPrefs::default()),
         unread_notifications: RwSignal::new(0),
         unread_chat_count: RwSignal::new(0),
