@@ -144,8 +144,9 @@ async fn run_server() -> anyhow::Result<()> {
                             db.prune_expired_sessions(),
                             db.prune_expired_mutes(),
                             db.prune_expired_bans(),
-                            db.prune_delivered_alert_outbox(
+                            db.prune_alert_outbox(
                                 mchub_server::webhooks::OUTBOX_DELIVERED_RETENTION_DAYS,
+                                mchub_server::webhooks::OUTBOX_FAILED_RETENTION_DAYS,
                             ),
                         );
                         db.optimize();
@@ -169,9 +170,9 @@ async fn run_server() -> anyhow::Result<()> {
                             Err(err) => tracing::warn!(error = %err, "Failed to prune expired bans"),
                         }
                         match outbox_res {
-                            Ok(n) if n > 0 => tracing::debug!(pruned = n, "Pruned delivered alert outbox rows"),
+                            Ok(n) if n > 0 => tracing::debug!(pruned = n, "Pruned finished alert outbox rows"),
                             Ok(_) => {}
-                            Err(err) => tracing::warn!(error = %err, "Failed to prune delivered alert outbox rows"),
+                            Err(err) => tracing::warn!(error = %err, "Failed to prune finished alert outbox rows"),
                         }
                     }
                 }

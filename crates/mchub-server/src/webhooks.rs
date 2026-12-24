@@ -33,6 +33,9 @@ pub const OUTBOX_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// Delivered outbox rows older than this many days are pruned automatically.
 pub const OUTBOX_DELIVERED_RETENTION_DAYS: i64 = 30;
 
+/// Rows that ran out of attempts are kept longer than delivered ones so they can be looked into.
+pub const OUTBOX_FAILED_RETENTION_DAYS: i64 = 90;
+
 /// Legacy constant kept for compatibility with callers referencing vote alert attempt caps.
 pub const MAX_VOTE_ALERT_ATTEMPTS: i64 = MAX_OUTBOX_ATTEMPTS;
 
