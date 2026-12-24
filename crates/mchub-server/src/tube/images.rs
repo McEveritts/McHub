@@ -106,7 +106,8 @@ impl ImageProxy {
             .unwrap_or(Err(502))
     }
 
-    /// The first of `renditions` that exists.
+    /// The first of `renditions` that can be had. A download that fails says nothing about the
+    /// others, which may even be on disk.
     async fn first_of<F, Fut>(
         &self,
         disk: &ThumbDiskCache,
@@ -117,6 +118,7 @@ impl ImageProxy {
         F: Fn(String) -> Fut + Clone + Send + 'static,
         Fut: Future<Output = Fetched> + Send,
     {
+        let mut failed = 404;
         for rendition in renditions {
             if self.missing.get(&rendition.cache_key).is_some() {
                 continue;
@@ -124,10 +126,11 @@ impl ImageProxy {
             let key = rendition.cache_key.clone();
             match self.load(disk, rendition, fetch.clone()).await {
                 Err(404) => self.missing.insert(key, (), MISSING_FOR),
-                other => return other,
+                Err(status) => failed = status,
+                found => return found,
             }
         }
-        Err(404)
+        Err(failed)
     }
 }
 
@@ -465,6 +468,24 @@ mod tests {
         assert_eq!(stored.as_deref(), Some(JPEG));
         assert!(images.first_of(&disk, sd(), fetch.clone()).await.is_ok());
         assert_eq!(taken(), 0, "from disk, without asking for the missing one");
+    }
+
+    #[tokio::test]
+    async fn a_failed_download_leaves_the_other_renditions() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = ThumbDiskCache::open(dir.path()).unwrap();
+        let jpeg = Bytes::from_static(JPEG);
+        disk.put(&format!("vi/{ID}/mq"), jpeg).await.unwrap();
+        let images = ImageProxy::default();
+        let down = |_| async { Err(502) };
+        let mq = video_renditions(ID, None, true);
+        let shown = images.first_of(&disk, mq, down).await;
+        assert_eq!(shown.map(|image| image.mime), Ok("image/jpeg"));
+
+        // One size does not exist and the other cannot be fetched: that may pass.
+        let no_sd = |url: String| async move { Err(if url.contains("/sd") { 404 } else { 502 }) };
+        let sd = video_renditions(ID, Some("sd"), true);
+        assert_eq!(images.first_of(&disk, sd, no_sd).await, Err(502));
     }
 
     #[tokio::test]
